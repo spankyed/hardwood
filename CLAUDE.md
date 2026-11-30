@@ -25,6 +25,12 @@ is what to know before changing it. Nothing of the kernel is built: stage 0 of `
 - **What holds a claim is found, never declared.** A check that holds a claim carries `// holds: <claim>` above it,
   in the directory that is its kind of evidence. Nothing anywhere says a claim is held, verified or done except
   `docs/claims.md`, which is generated.
+- **The kernel is built alone.** Nothing of elmdb runs on it before the last gate of `docs/plan.md`, and nothing
+  here is shaped to fit elmdb v2: no adapter to its `KvStore`, no second backend, no interim format. elmdb meets
+  the kernel once, as v3, after v2 has landed on LMDB.
+- **A primitive has a use.** What the door offers is there because a need in `docs/elmdb.md` is served by it, and
+  that need is an exemplar: a small program on the door written the way its consumer would write it. If the
+  exemplar is awkward, the door is wrong.
 - **The kernel cannot see a system.** Kernel logic is `no_std` and reaches files, locks, clocks and threads only
   through the system seam. `unsafe` is only in the crates `layers.rs` names. Never widen what a crate sees to make
   something easier: move the code to the crate that already sees it.

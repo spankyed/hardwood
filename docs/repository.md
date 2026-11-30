@@ -19,6 +19,7 @@ What a claim *has* is never written down. It is found in the tree:
 | A simulation | The kernel itself on the simulated system, against the reference | `crates/checks/` | a `// holds: <claim>` line |
 | A run on the system | What the design assumes of a real system, or the kernel killed on one | `crates/probes/` | a `// holds: <claim>` line |
 | A fuzz target | A target with the claim as its property | `fuzz/` | a `// holds: <claim>` line |
+| An exemplar | Something a consumer needs, done on the door the way that consumer would | `crates/exemplars/` | a `// holds: <claim>` line |
 | A record | A reading, with the conditions it was read under | `records/` | a file named for the claim |
 
 A test that holds a claim carries the line above it:
@@ -83,6 +84,7 @@ crate:
 | `sys` | The real system: map, locks, sync, wake | `std`, the system's bindings | yes | 1 |
 | `fuzz/` | Any bytes as a file | `std` | no | 1 |
 | `lmdb-rust` | The door: `Db::open` | `std` | no | 2 |
+| `exemplars` | Each thing elmdb needs, done on the door the way its consumer would | `std`, the door | no | 2 |
 
 Nothing at run time depends on a crate outside this workspace except `sys` on the system's own bindings.
 
@@ -99,6 +101,12 @@ A protocol climbs three rungs, and what fails on one is a test on the next.
 3. **The real system.** What the first two rungs assume of a system (that a lock dies with its process, that a hole
    can be punched under a live mapping) is not a sentence in a document here. It is a probe that runs on that system
    in CI. And the kernel is killed for real at each step on each system.
+
+An exemplar is beside the ladder, not on it. The rungs say the kernel does what it claims; an exemplar says what
+it claims is what a consumer needs. Nothing of elmdb runs on the kernel until the kernel's last gate
+([plan.md](plan.md)), so until v3's design reads the door, the exemplars are its only consumer: each need in
+[elmdb.md](elmdb.md) written as a small program on the door, the way apack-state or elmdb would write it. An
+exemplar that is awkward to write is a finding about the door.
 
 Speed is on no rung. A speed claim needs a record: a reading with the machine, the system and the commit it was
 read at. A record does not fail a check when the reading moves; a claim that depends on one is re-read at its gate.
@@ -130,5 +138,7 @@ show it false.
 
 - **Compatibility with LMDB**, of file or of interface. The lineage is in the name and the model; the format and the
   commit protocol are the kernel's own.
+- **A way to run under elmdb v2.** No adapter to v2's storage interface, no second backend for v2, no format that
+  exists to carry v2 across. elmdb meets the kernel once, as v3.
 - **A second language for models.** [plan.md](plan.md) says why, and what would change that.
 - **Options that trade away integrity.** There is no flag to add later either: the design's fifth principle.

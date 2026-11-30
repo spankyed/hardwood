@@ -14,37 +14,59 @@ replace them with numbers.
 
 The design has had one independent adversarial review and no implementation. That review found the first draft
 unsound in six places: large commits, big values under replay, stamps under structural change, reissued sequence
-numbers, index trees across a recovery, and the text tail as a read set. It also found one overclaim: that nothing
-above elmdb's storage trait changes under v2. Each is fixed in the design. None of the fixes has been checked by a
-model yet, and that is the first work of stage 0.
+numbers, index trees across a recovery, and the text tail as a read set. Each is fixed in the design. None of the
+fixes has been checked by a model yet, and that is the first work of stage 0.
+
+## Two tracks, and the rule between them
+
+The kernel is built here, alone. elmdb meets it once, as v3, after v2 has landed on LMDB.
+
+**No elmdb code runs on the kernel before the kernel's last gate, and the kernel is never fitted to v2's storage
+interface.** There is no adapter behind v2's `KvStore`, no stage where v2 runs on two backends, and no file format
+that exists only to carry v2 across.
+
+| When | The kernel, here | elmdb, in its own repository |
+| --- | --- | --- |
+| While v2 lands | Stages 0 to 2: measured, modelled, a tree, a commit protocol | v2 lands on LMDB, with LMDB's defects fixed on LMDB. Nothing in it changes for the kernel |
+| Once v2 has landed | Stages 3 to 5, the ones shaped most by what a consumer needs | v3's design opens: how each layer is re-made on the kernel's primitives. It reads the kernel as built so far and can ask it to change |
+| After stage 5's gate | Changes v3 asks for; stage 6 | v3 is built. One format change, and one migration: v2's `dump` into v3's `load` |
+
+- **v2 never waits for the kernel and never depends on it.** If stage 5's gate is not met within the budget stage 0
+  sets, elmdb stays on v2 over LMDB, which by then is a landed product, and libmdbx is the fallback to measure.
+- **The kernel is not frozen at stage 5.** v3's design is the first real consumer, and what it finds wrong in the
+  door or the format is changed here. The format freezes when v3 ships, not before.
+- **v3 is elmdb's plan, not this one.** What this repository holds of it is what elmdb needs
+  ([elmdb.md](elmdb.md)), and an exemplar of each need on the door.
+
+Building alone has one risk: a kernel that meets no consumer until it is finished is shaped by guesses. Two things
+stand in for the consumer until v3's design does:
+
+- **Exemplars.** Each thing elmdb needs is a small program on the door that does it the way its consumer would: a
+  step of three nested units undone by an error, a streamed reply as appends, a watch that must not miss, a feed read
+  with a cursor kept in the same commit. A primitive whose exemplar is awkward to write has the wrong interface, and
+  that is found at the stage that builds it. Each exemplar is also what is measured against LMDB's baseline.
+- **LMDB itself**, as a second reference: the same sequences of operations on both, wherever both have the
+  operation.
 
 ## Stages
 
-The kernel is built in eight stages. No stage starts until the one before it has passed its gate, and a gate is a
-check, not a judgement.
+Seven stages. No stage starts until the one before it has passed its gate, and a gate is a check, not a judgement.
 
 | Stage | Builds | Gate: what must hold before the next stage starts |
 | --- | --- | --- |
-| 0 · Measure and model | LMDB baselines; protocol models first; what the design assumes of each system, probed | Baselines recorded. Models of commit, recovery, reclamation and stamps pass |
-| 1 · Tree and page store | Door, simulator, tree, savepoints, space | Matches a `BTreeMap` model and LMDB on random operations. Load-level fuzzer and mutation gate clean |
-| 2 · Commit protocol | Journal, checkpoints, recovery, locks, wake | Every crash ordering opens to a durable prefix. `kill -9` at every commit step on three systems |
-| 3 · Under v2, storage crate only | Adapter behind elmdb's `KvStore`; LMDB selectable | The whole v2 suite passes on both backends. Reads no slower, durable commits faster than LMDB |
-| 4 · Inside v2 | Door through readers; journal as the feed | LMDB wrapper deleted. `changedSince` and cross-process wake work with no host polling |
-| 5 · v3: trees reach the layers | Counts, tracked reads, rows, binary results | Paged, limited and unpaged answers agree bitwise. Tracked reads shown to miss nothing |
-| 6 · v3: materialized indexes | Deltas, segments, optimistic units | Folded and unfolded answers agree bitwise. Heavy index writes leave the commit path |
-| 7 · Ecosystem | Format spec, C ABI, buffer-pool page store | A second reader of the format passes the golden files |
+| 0 · Measure and model | LMDB baselines; protocol models first; what the design assumes of each system, probed | Baselines recorded. Models of commit, recovery, reclamation and stamps pass. Probes pass on each system |
+| 1 · Tree and page store | Simulator, page store, tree with counts and summaries, savepoints, space | Matches an ordered-map reference and LMDB on random operations. Load-level fuzzer and mutation gate clean |
+| 2 · Commit protocol | Journal, checkpoints, recovery, locks, reader slots and leases, wake, `durable(seq)`, the door | Every crash ordering opens to a durable prefix. `kill -9` at every commit step on three systems. A step, an output gate and several processes each work as an exemplar |
+| 3 · Reads that know what they read | Tracked reads, changed-since, the journal as a feed with cursors, optimistic units | Tracked reads shown to miss nothing. A stamp never hides a change. A watch and a feed consumer each work as an exemplar |
+| 4 · Big values and derived trees | Staged extents, stream-in and append; trees that are not journaled, brought forward by stamp; bulk load, scratch trees, root swap, maintenance commits; restore and reset as commits | Replay never allocates over a staged extent. A derived tree equals its rebuild after any crash. A streamed reply and a text index each work as an exemplar |
+| 5 · The kernel, whole | The door's interface settled against v3's design; the format specification and golden files; `verify`, `stat` and `dump`; every baseline read again | Every claim held. Reads no slower and durable commits faster than LMDB's baselines |
+| 6 · Ecosystem | A C ABI and a Node binding for the raw kernel; a buffer-pool page store; an LMDB importer | A second reader of the format passes the golden files |
 
-Stage 3 is the first point where elmdb runs on the kernel, and LMDB stays the shipping backend until that gate
-passes.
-
-- **Stages 0 to 2 touch nothing in elmdb.** They are the kernel, its simulator and its models. v2's review fixes
-  proceed in parallel.
-- **Stage 3 is the decision point.** If its gate isn't met within a budget set at stage 0, elmdb stays on LMDB with
-  v1's mechanisms, and libmdbx is the fallback to measure.
-- **Stages 5 and 6 ship separately.** Stage 5 changes the file format once; stage 6 adds index kinds without changing
-  primary data.
-- **Each stage deletes something.** Stage 3 makes elmdb's durability scaffolding dead code, stage 4 removes it and
-  the LMDB wrapper, stage 5 removes the invalidation tiers, stage 6 removes in-commit index maintenance.
+- **Stages 0 to 2 need nothing from elmdb.** A tree and a commit protocol are right or wrong on their own.
+- **Stages 3 and 4 are where a consumer shapes the kernel**, and they are the ones v3's design reads while they are
+  built. They can start before that design opens; they do not close stage 5 without it.
+- **Stage 5 is the decision point.** Its gate is what v3's build waits for.
+- **Stage 6 waits for no one and blocks nothing.** It can run beside v3.
 
 ## How a gate is passed
 
@@ -55,14 +77,9 @@ written down ([repository.md](repository.md)).
 A gate is passed by the change that raises `working_on` in `xtask/src/claims.rs`. From then on `cargo xtask check`
 fails if any claim of a passed stage loses what held it.
 
-Not every gate is this repository's to hold. These parts are checks in elmdb's repository, and a stage is not passed
-until they pass there:
-
-- Stage 3: the whole v2 suite on both backends.
-- Stage 4: the LMDB wrapper deleted; `changedSince` and cross-process wake with no host polling.
-- Stage 5: paged, limited and unpaged answers agreeing bit for bit.
-- Stage 6: folded and unfolded answers agreeing bit for bit; heavy index writes off the commit path; a maintenance
-  commit never changing a query's answer.
+Every gate is this repository's to hold, since nothing outside it runs on the kernel until the last one. The one
+part a check here cannot compute is stage 5's "settled against v3's design": that is passed by v3's design saying, in
+elmdb's repository, that the door and the format serve it as they are.
 
 From stage 1 on, mutation testing over the kernel is part of every gate: a surviving mutant is killed by a check or
 listed with its reason.
@@ -84,7 +101,8 @@ Three kinds of work, each a set of claims in [claims.md](claims.md):
   Windows, writing through a view, growing a reserved range without remapping, and how long `LockFileEx` takes to
   release after a death; that a file lock belongs to its open on each system; what `F_BARRIERFSYNC` costs.
 
-Stage 0 also sets the budget stage 3 is held to.
+Stage 0 also sets the budget the kernel is held to: how long stage 5's gate may take before elmdb is said to stay on
+LMDB.
 
 ## Open questions
 
@@ -99,7 +117,7 @@ Not claims yet: each needs a decision before it can be one.
 - Fallible allocation throughout, or abort on out-of-memory.
 - Whether Electron's Crashpad pre-empts the fault handler on macOS. It can only be answered inside Electron, so its
   check will live with elmdb's Node binding.
-- OPFS `flush` states no power-loss guarantee. This bounds what the buffer-pool page store of stage 7 can promise.
+- OPFS `flush` states no power-loss guarantee. This bounds what the buffer-pool page store of stage 6 can promise.
 - The name. `lmdb-rust` signals the lineage, and the file format and the commit model are not LMDB's. A rename is
   cheapest before anything depends on it.
 
@@ -107,6 +125,8 @@ Not claims yet: each needs a decision before it can be one.
 
 | Decision | Why | What would walk it back |
 | --- | --- | --- |
+| The kernel never runs under elmdb v2. elmdb meets it once, as v3, after v2 has landed (2026-11-30; the first plan put it behind v2's `KvStore` at a stage of its own) | That stage needed an adapter that copied values and transcoded keys, a replacement for v2's durability gate, and reader leases switched off: glue that ships, is deleted one stage later, and bends the door toward an interface made for LMDB. It also tied v2's landing to the kernel's schedule. Alone, the kernel is shaped by what a consumer needs and not by what v2 happens to call | v2 on LMDB proving unshippable for a reason only the kernel removes. Then the question is reopened with that reason named |
+| Exemplars stand in for the consumer until v3's design exists | Without v2 running on it, nothing else would use the door before it is finished | None foreseen; v3's design adds to them and does not replace them |
 | Protocol models are Rust, visited by an explorer in this repository (`crates/models`), not TLA+ or P | A counterexample is a list of actions in the language the simulator is written in, so it can be replayed against the kernel as a test. Models run in `cargo test` with no second toolchain, and the explorer has no dependency | A property that needs fairness or liveness, which the explorer cannot state. Then that one model is written in TLA+ beside its Rust twin |
 | The ledger is Rust (`xtask/src/claims.rs`), not a data file | The compiler checks its shape, and the tooling stays free of a parser and so of every dependency | Another tool needing to read it. `docs/claims.md` is the rendering for readers |
 | What holds a claim is found in the tree, never declared | A declared status drifts; a found one cannot say more than is there | None foreseen |
@@ -127,8 +147,8 @@ This plan supersedes parts of [elmdb-lmdb Rewrite Design](https://claude.ai/arti
 | A change ring stored as a tree (rewrite design) | The journal | An append-only file is the right shape for append-only data | Journal reversal above |
 | Sealed files typed by kernel guarantee (mapped-storage design) | Segments are big values inside the data file | One file, atomic with the commit, no orphan files, one backup. The typed sealed-file design stays valid for standalone use | A consumer that needs plain slices over immutable data |
 | Boot ids to tell a reboot from a restart (v1, v2, rewrite design) | None | A live process implies no reboot; no live process means recover | Recovery proving too slow to run at every cold open |
-| A pure-Rust copy-on-write tree is a multi-year project whose bugs dwarf LMDB's quirks (`v2-design.md`) | Build it, staged, with LMDB kept as the shipping backend until gates pass | The audit found the quirks are not small: three of six blockers were LMDB-interface defects | Stage 2's gates not met after a fixed budget; then stay on LMDB with v1's mechanisms |
-| libmdbx: licence unconfirmed | Apache-2.0 since v0.13 (May 2024) | Checked. It still isn't adopted: counts, stamps in branch entries, the journal and big values need ownership of the tree format | Stage 2 failing, as above. It is the best fallback |
+| A pure-Rust copy-on-write tree is a multi-year project whose bugs dwarf LMDB's quirks (`v2-design.md`) | Build it, staged and alone, with elmdb on LMDB until v3 | The audit found the quirks are not small: three of six blockers were LMDB-interface defects | Stage 5's gate not met within the budget stage 0 sets; then elmdb stays on v2 over LMDB |
+| libmdbx: licence unconfirmed | Apache-2.0 since v0.13 (May 2024) | Checked. It still isn't adopted: counts, stamps in branch entries, the journal and big values need ownership of the tree format | Stage 5's gate failing, as above. It is the best fallback |
 | redb: closest prior art | Still not a fit | It gained multi-writer modes in 4.5.0 (Nov 2026) and has no mmap by decision | Reading in place no longer mattering |
 
 ## Sources

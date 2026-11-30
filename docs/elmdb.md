@@ -1,12 +1,12 @@
 # elmdb on the kernel
 
 Who the kernel is first built for: what elmdb needs of it, what elmdb pays today for LMDB's interface, and how elmdb
-moves onto it, under v2 first and as v3 after. [design.md](design.md) is the kernel itself; the stages named here are
+moves onto it: once, as v3, after v2 has landed on LMDB. [design.md](design.md) is the kernel itself; the stages named here are
 [plan.md](plan.md)'s.
 
 ## Verdict
 
-Build one storage kernel that elmdb owns end to end, then re-layer elmdb on the kernel's native primitives as v3. The kernel first goes in underneath v2, with changes confined to the storage crate behind the `KvStore` seam, so v2 does not wait for v3.
+Build one storage kernel that elmdb owns end to end, alone, while v2 lands on LMDB. Then re-make elmdb on the kernel's native primitives as v3. The kernel is never put under v2, so v2 waits for nothing and the kernel is fitted to nothing of v2's.
 
 The kernel keeps what LMDB gets right: a copy-on-write B+tree, read through `mmap`, one writer at a time, many processes on one file. It adds five things LMDB's interface cannot give, and each one deletes a layer elmdb builds by hand today.
 
@@ -22,7 +22,7 @@ On top of those, elmdb's heavy indexes (text, trigram, vector, rank) stop doing 
 
 Writes go down through one path and end at a journal record. Reads come up from the data file in place. Changes reach watches from the journal and from the tree's own stamps, not from code that mirrors the tree.
 
-**v2 or v3.** Three of the audit's blockers on [PR 273](https://github.com/spankyed/elmdb/pull/273) (grouped rollback, the missing periodic sync, the macOS dead writer) are defects of LMDB's interface. The kernel removes them under v2 by replacing what sits behind `KvStore`. Everything in the table's right-hand column needs changes in elmdb's layers 1 to 4 and a new file format. That is v3. [v2 or v3](#v2-or-v3) has the split and what it means for the review fixes in flight.
+**v3, after v2.** Three of the audit's blockers on [PR 273](https://github.com/spankyed/elmdb/pull/273) (grouped rollback, the missing periodic sync, the macOS dead writer) are defects of LMDB's interface. v2 fixes them on LMDB, with the mechanisms v1 already had, and lives on LMDB until v3. Everything in the table's right-hand column needs elmdb's layers re-made and a new file format. That is v3. [v3, after v2](#v3-after-v2) has what v2 settles now so that v3 is seamless, and what this means for the review fixes in flight.
 
 ## What elmdb needs
 
@@ -78,7 +78,7 @@ Most of v2's storage-facing code exists to work around something LMDB's interfac
 
 ## elmdb on top
 
-Each elmdb layer gets smaller, and its hot path changes shape.
+Each elmdb layer gets smaller, and its hot path changes shape. This is a sketch made before v2 landed. v3's design, which opens once v2 has, replaces it layer by layer.
 
 | Layer | What it becomes | What changes algorithmically |
 | --- | --- | --- |
@@ -98,30 +98,36 @@ Each elmdb layer gets smaller, and its hot path changes shape.
 
 Two effects on size: prefix compression, full-fill loads and the end of bucket overhead attack v2's 905 bytes per note; hole punching and the vacuum let the file shrink.
 
-## v2 or v3
+## v3, after v2
 
-Both. The kernel fits under v2 with changes confined to the storage crate, and the gains that come from owning the stack need a redesign of the layers above it. v2 hasn't shipped, so "v3" here means that second format and redesign, whatever number it ships under.
+elmdb moves onto the kernel once, as v3, after v2 has landed on LMDB. The kernel is not put under v2 first.
 
-| Step | What changes | What it buys |
-| --- | --- | --- |
-| Under v2, storage crate only | The kernel implements `KvStore`. An adapter copies values into a transaction arena and transcodes integer keys, because the trait hands out byte slices and the door doesn't. The durability gate sits above the trait and compares root hashes at open, so it is replaced, not kept. The LMDB-only methods become no-ops. Reader leases stay off. The adapter's copies count against the kernel in this step's read measurements | The three interface blockers from the audit go away structurally: grouped rollback, the missing periodic sync, the macOS dead writer. Also no map-full errors, lazy drops, cheap savepoints, a format version |
-| Inside v2, same public API | Reads go through the door, so every reader in the upper crates is ported. The journal replaces `commit_log`. Wake is built in. `changedSince` and cursors return | The LMDB wrapper and the storage scaffolding are deleted. Cross-process watches stop needing a host poll |
-| v3 | New tree features reach the layers: counts and summaries in the planner, tracked reads, postings as plain keys, the new row layout, materialized indexes, binary results, `durable(seq)`, optimistic transactions | Everything in [elmdb on top](#elmdb-on-top) |
+An earlier plan did put it there, behind v2's `KvStore`, in a stage of its own. That needed an adapter copying values into a transaction arena and transcoding integer keys, a replacement for the durability gate that sits above the trait, the LMDB-only methods as no-ops, and reader leases switched off. All of it would have shipped and then been deleted, and it would have fitted the door to an interface made for LMDB. [plan.md](plan.md) records the decision.
 
-**What this means for the review fixes in flight on PR 273.** Some fixes outlive LMDB and some are deleted with it. Spending the excellent version of a fix on code the kernel removes is the one waste this plan can prevent.
+**What v3 is.** Everything in [elmdb on top](#elmdb-on-top), with one change of file format. It is designed after v2 lands, by asking how each layer is best re-made on the kernel as it then stands, and that design can ask the kernel to change. v2 hasn't shipped, so "v3" here means that redesign and that format, whatever number it ships under.
 
-| Fix | Outlives the kernel? | So on LMDB, do |
+**What v2 settles now so that v3 is seamless.** v3 should be a change callers don't see and a migration that needs no one. Three things in v2 decide that, and none of them touches v2's storage. They are recommendations to v2, not decisions it has made.
+
+| v2 settles | Because in v3 |
+| --- | --- |
+| The public shape of a commit: a sequence number and something to wait on for durability, not only a mode chosen at open | `durable(seq)` replaces strict versus grouped. If v2's callers already hold a sequence number and wait on it, v3 changes what is behind the call and not the call |
+| A `dump` that is lossless and carries its version | v2's `dump` into v3's `load` is the migration. Whatever `dump` loses in v2 is lost for good in v3. The audit found the value codec lossy at the JS boundary |
+| A format version at the level of the database | v3 has to recognise a v2 file and import it or refuse it, never misread it. The audit found v2 has none |
+
+What v2 does not do is grow a storage seam shaped for the kernel. `KvStore` stays what LMDB needs, and v3 deletes it.
+
+**What this means for the review fixes in flight on PR 273.** v2 runs on LMDB until v3 ships, so every one of these fixes is in production for that long and each has to be correct. The split is only about where to invent.
+
+| Fix | Survives into v3? | So in v2 |
 | --- | --- | --- |
 | Auto ids, unique on unordered kinds, score determinism, Extra-field resolution, the value codec, watch-pump ownership, group-commit isolation | Yes | The structural fix now |
-| Grouped-mode rollback, periodic sync, freelist backpressure | No | Port v1's mechanism, which v2 only half carried over: the synced record that holds the meta page itself, the restore at open, the sync timer and the retention bound. v1 wrote and modelled all four. Strict-only isn't an option for apack, whose steps cost 45 µs unsynced and 10 ms strict. On the kernel this all becomes `durable(seq)` |
-| macOS dead writer | No | Port v1's `writer.lock`, which is already written and proven |
-| Map-guard hardening, the Windows read-only remap, backup sub-DB discovery | No | The minimal correct patch |
-
-That split is a recommendation. It depends on how soon the kernel reaches the first row above, which [the stages](plan.md#stages) put behind two gates.
+| Grouped-mode rollback, periodic sync, freelist backpressure | No: `durable(seq)` replaces them | Port v1's mechanism whole, which v2 only half carried over: the synced record that holds the meta page itself, the restore at open, the sync timer and the retention bound. v1 wrote and modelled all four. Strict-only isn't an option for apack, whose steps cost 45 µs unsynced and 10 ms strict, and a gather window gathers nothing for a caller that is synchronous and on one thread |
+| macOS dead writer | No: file locks replace the semaphore | Port v1's `writer.lock`, which is already written and proven |
+| Map-guard hardening, the Windows read-only remap, backup sub-DB discovery | No | The correct patch and no more |
 
 ## What gets deleted
 
-The measure of this plan is how much of elmdb stops existing. Line counts are from v2 at `367829c4`.
+The measure of v3 is how much of elmdb stops existing. Line counts are from v2 at `367829c4`.
 
 | Deleted | Size | Replaced by |
 | --- | --- | --- |

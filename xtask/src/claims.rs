@@ -1,14 +1,13 @@
-//! The ledger itself: every claim the design makes that this repository can hold, and what each needs by which
-//! stage's gate.
+//! The ledger itself: every claim the design makes, and what each needs by which stage's gate.
 //!
 //! A claim is added here when `docs/design.md` comes to say something that could be false, in the same change. What
 //! holds a claim is not written here: `ledger.rs` finds it in the tree. `docs/claims.md` is this file and the tree
 //! rendered, and `cargo xtask claims --write` writes it.
 //!
-//! Gates of stages 3 to 6 are mostly elmdb's to hold (its suite on both backends, its answers bit for bit), and are
-//! in `docs/plan.md` only. What is here for those stages is the kernel's part.
+//! Every gate is held here. Nothing of elmdb runs on the kernel before the last one (`docs/plan.md`), so what elmdb
+//! needs is here as exemplars: each need done on the door the way its consumer would do it.
 
-use crate::ledger::Evidence::{Fuzz, Model, Os, Record, Sim};
+use crate::ledger::Evidence::{Exemplar, Fuzz, Model, Os, Record, Sim};
 use crate::ledger::{Claim, Evidence, Ledger, Need, Standing};
 
 pub const LEDGER: Ledger = Ledger { working_on: 0, stages: STAGES, claims: CLAIMS };
@@ -18,10 +17,9 @@ const STAGES: &[&str] = &[
     "Measure and model",
     "Tree and page store",
     "Commit protocol",
-    "Under v2, storage crate only",
-    "Inside v2",
-    "v3: trees reach the layers",
-    "v3: materialized indexes",
+    "Reads that know what they read",
+    "Big values and derived trees",
+    "The kernel, whole",
     "Ecosystem",
 ];
 
@@ -86,7 +84,7 @@ const CLAIMS: &[Claim] = &[
         "stamp.covers-change",
         "Where `changed_since(range, S)` says no, the range holds what it held at snapshot S, across leaf removal, \
          range delete and root swap.",
-        &[by(0, Model), by(2, Sim)],
+        &[by(0, Model), by(3, Sim)],
     ),
     claim(
         "sequence.never-reissued",
@@ -96,7 +94,7 @@ const CLAIMS: &[Claim] = &[
     claim(
         "replay.spares-staged-extents",
         "Replay never allocates over an extent a staged big value has reserved.",
-        &[by(0, Model), by(2, Sim)],
+        &[by(0, Model), by(4, Sim)],
     ),
     // What the design assumes of each system: a probe that runs on it, not a sentence about it.
     claim(
@@ -191,26 +189,90 @@ const CLAIMS: &[Claim] = &[
          must clear, on Linux, macOS and Windows.",
         &[by(2, Os)],
     ),
-    // Under elmdb.
-    claim(
-        "speed.reads-no-slower",
-        "Behind elmdb v2's storage seam, reads are no slower than LMDB's.",
-        &[by(3, Record)],
-    ),
-    claim(
-        "speed.durable-commit-faster",
-        "Behind elmdb v2's storage seam, a durable commit is faster than LMDB's.",
-        &[by(3, Record)],
-    ),
+    // Reads that know what they read.
     claim(
         "tracked.misses-nothing",
         "If running a tracked read again after a commit gives a different result, its ranges meet that commit's \
          dirty ranges.",
-        &[by(5, Sim)],
+        &[by(3, Sim)],
+    ),
+    // Big values and derived trees.
+    claim(
+        "derived.equals-rebuild",
+        "A tree that is not journaled, brought forward by stamp after any crash, equals its rebuild from the trees \
+         it is derived from.",
+        &[by(4, Sim)],
+    ),
+    claim(
+        "value.append-writes-its-tail",
+        "An append to a big value writes its new bytes and its last chunk, however large the value is.",
+        &[by(4, Sim)],
+    ),
+    // What elmdb needs, each done on the door the way its consumer would: what stands in for a consumer until
+    // v3's design is one (`docs/elmdb.md`, What elmdb needs).
+    claim(
+        "use.step",
+        "An apack-state step, three units nested and undone by an error, is one write with savepoints.",
+        &[by(2, Exemplar)],
+    ),
+    claim(
+        "use.output-gate",
+        "What a step says is held until `durable(seq)` and released by it, with no mode chosen at open.",
+        &[by(2, Exemplar)],
+    ),
+    claim(
+        "use.several-processes",
+        "A writer, readers and a backup in separate processes share one database, and each hears the others' \
+         commits without polling.",
+        &[by(2, Exemplar)],
+    ),
+    claim("use.count-and-page", "A count, an offset and the page after a cursor are each a seek.", &[by(2, Exemplar)]),
+    claim(
+        "use.live-query",
+        "A watch runs again when what it read changed and at no other time, whichever process made the change.",
+        &[by(3, Exemplar)],
+    ),
+    claim(
+        "use.feed-cursor",
+        "A consumer reads the feed 500 changes at a time and keeps its cursor in the commit that holds what it \
+         derived: each change is processed once.",
+        &[by(3, Exemplar)],
+    ),
+    claim(
+        "use.streamed-reply",
+        "A streamed reply is 41 appends to one value, each a commit that writes its new bytes.",
+        &[by(4, Exemplar)],
+    ),
+    claim(
+        "use.text-index",
+        "A text-indexed write adds small keys to a delta tree, a fold moves them into a segment, and every answer is \
+         the same bits before the fold and after.",
+        &[by(4, Exemplar)],
+    ),
+    claim(
+        "use.restore-while-open",
+        "Backup, restore, reset and bulk load each run while other processes have the database open.",
+        &[by(4, Exemplar)],
+    ),
+    // The kernel, whole: against the baselines of stage 0.
+    claim(
+        "speed.reads-no-slower",
+        "A point read and a range scan through the door are no slower than LMDB's baselines.",
+        &[by(5, Record)],
+    ),
+    claim(
+        "speed.durable-commit-faster",
+        "A small durable commit, alone and from four processes, is faster than LMDB's baseline.",
+        &[by(5, Record)],
+    ),
+    claim(
+        "speed.step-and-reply",
+        "The step and the streamed reply, as their exemplars, are faster than LMDB's baselines for them.",
+        &[by(5, Record)],
     ),
     claim(
         "format.second-reader",
         "A second reader, written from the format specification alone, passes the golden files.",
-        &[by(7, Sim)],
+        &[by(6, Sim)],
     ),
 ];

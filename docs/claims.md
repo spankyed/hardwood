@@ -52,38 +52,57 @@ Stage 0 is in progress.
 
 ## Stage 2 · Commit protocol
 
-0 of 9 held.
+0 of 11 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `commit.durable-prefix` | Any crash opens to a committed prefix no older than the last durable acknowledgement, with a writer dying at any step of commit, checkpoint or recovery. | a simulation | nothing yet |
 | `commit.durable-after-sync` | No commit is acknowledged durable before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a simulation | nothing yet |
 | `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a simulation | nothing yet |
-| `stamp.covers-change` | Where `changed_since(range, S)` says no, the range holds what it held at snapshot S, across leaf removal, range delete and root swap. | a simulation | nothing yet |
 | `sequence.never-reissued` | A sequence number is never issued twice, across any recovery. | a simulation | nothing yet |
-| `replay.spares-staged-extents` | Replay never allocates over an extent a staged big value has reserved. | a simulation | nothing yet |
 | `replay.equals-live` | Recovering from any checkpoint and the journal after it gives the keys and values of the live state. | a simulation | nothing yet |
 | `reader.expired-reads-nothing-reused` | A reader whose lease has expired never returns bytes of a page that was reused. | a simulation | nothing yet |
 | `death.leaves-nothing` | A process killed at any step of commit, checkpoint or recovery, with others waiting, leaves nothing a person must clear, on Linux, macOS and Windows. | a run on the system | nothing yet |
+| `use.step` | An apack-state step, three units nested and undone by an error, is one write with savepoints. | an exemplar | nothing yet |
+| `use.output-gate` | What a step says is held until `durable(seq)` and released by it, with no mode chosen at open. | an exemplar | nothing yet |
+| `use.several-processes` | A writer, readers and a backup in separate processes share one database, and each hears the others' commits without polling. | an exemplar | nothing yet |
+| `use.count-and-page` | A count, an offset and the page after a cursor are each a seek. | an exemplar | nothing yet |
 
-## Stage 3 · Under v2, storage crate only
+## Stage 3 · Reads that know what they read
 
-0 of 2 held.
-
-| Claim | Says | Needs | Held by |
-| --- | --- | --- | --- |
-| `speed.reads-no-slower` | Behind elmdb v2's storage seam, reads are no slower than LMDB's. | a record | nothing yet |
-| `speed.durable-commit-faster` | Behind elmdb v2's storage seam, a durable commit is faster than LMDB's. | a record | nothing yet |
-
-## Stage 5 · v3: trees reach the layers
-
-0 of 1 held.
+0 of 4 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
+| `stamp.covers-change` | Where `changed_since(range, S)` says no, the range holds what it held at snapshot S, across leaf removal, range delete and root swap. | a simulation | nothing yet |
 | `tracked.misses-nothing` | If running a tracked read again after a commit gives a different result, its ranges meet that commit's dirty ranges. | a simulation | nothing yet |
+| `use.live-query` | A watch runs again when what it read changed and at no other time, whichever process made the change. | an exemplar | nothing yet |
+| `use.feed-cursor` | A consumer reads the feed 500 changes at a time and keeps its cursor in the commit that holds what it derived: each change is processed once. | an exemplar | nothing yet |
 
-## Stage 7 · Ecosystem
+## Stage 4 · Big values and derived trees
+
+0 of 6 held.
+
+| Claim | Says | Needs | Held by |
+| --- | --- | --- | --- |
+| `replay.spares-staged-extents` | Replay never allocates over an extent a staged big value has reserved. | a simulation | nothing yet |
+| `derived.equals-rebuild` | A tree that is not journaled, brought forward by stamp after any crash, equals its rebuild from the trees it is derived from. | a simulation | nothing yet |
+| `value.append-writes-its-tail` | An append to a big value writes its new bytes and its last chunk, however large the value is. | a simulation | nothing yet |
+| `use.streamed-reply` | A streamed reply is 41 appends to one value, each a commit that writes its new bytes. | an exemplar | nothing yet |
+| `use.text-index` | A text-indexed write adds small keys to a delta tree, a fold moves them into a segment, and every answer is the same bits before the fold and after. | an exemplar | nothing yet |
+| `use.restore-while-open` | Backup, restore, reset and bulk load each run while other processes have the database open. | an exemplar | nothing yet |
+
+## Stage 5 · The kernel, whole
+
+0 of 3 held.
+
+| Claim | Says | Needs | Held by |
+| --- | --- | --- | --- |
+| `speed.reads-no-slower` | A point read and a range scan through the door are no slower than LMDB's baselines. | a record | nothing yet |
+| `speed.durable-commit-faster` | A small durable commit, alone and from four processes, is faster than LMDB's baseline. | a record | nothing yet |
+| `speed.step-and-reply` | The step and the streamed reply, as their exemplars, are faster than LMDB's baselines for them. | a record | nothing yet |
+
+## Stage 6 · Ecosystem
 
 0 of 1 held.
 

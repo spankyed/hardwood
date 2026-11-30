@@ -5,7 +5,8 @@ time, many processes on one set of files. It adds what LMDB's interface cannot g
 of durability, trees that carry counts, summaries and the commit that last changed each page, reads that record what
 they touched, and values of any size read in place.
 
-It is built first for [elmdb](https://github.com/spankyed/elmdb) and is meant to stand alone.
+It is built alone, first for [elmdb](https://github.com/spankyed/elmdb), which moves onto it as its v3, and is meant
+to serve projects that are not elmdb.
 
 **Nothing of the kernel is built yet.** Stage 0, measuring and modelling, is in progress. What is here is the design,
 the plan, and the repository that the kernel will be built in.
@@ -13,7 +14,7 @@ the plan, and the repository that the kernel will be built in.
 | Read | For |
 | --- | --- |
 | [docs/design.md](docs/design.md) | What the kernel is |
-| [docs/plan.md](docs/plan.md) | The eight stages, what closes each, what is open, what was decided against |
+| [docs/plan.md](docs/plan.md) | The stages, what closes each, what is open, what was decided against |
 | [docs/claims.md](docs/claims.md) | Everything the design claims, and what holds each so far |
 | [docs/elmdb.md](docs/elmdb.md) | What elmdb needs of it, and how elmdb moves onto it |
 | [docs/repository.md](docs/repository.md) | Why the repository is shaped as it is |

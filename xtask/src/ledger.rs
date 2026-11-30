@@ -24,12 +24,15 @@ pub enum Evidence {
     Os,
     /// A fuzz target that has the claim as its property.
     Fuzz,
+    /// Something a consumer needs, done on the door the way that consumer would do it.
+    Exemplar,
     /// A reading, written down with the conditions it was read under.
     Record,
 }
 
 impl Evidence {
-    const ALL: [Evidence; 5] = [Evidence::Model, Evidence::Sim, Evidence::Os, Evidence::Fuzz, Evidence::Record];
+    const ALL: [Evidence; 6] =
+        [Evidence::Model, Evidence::Sim, Evidence::Os, Evidence::Fuzz, Evidence::Exemplar, Evidence::Record];
 
     /// As a need reads in `docs/claims.md`.
     pub fn name(self) -> &'static str {
@@ -38,6 +41,7 @@ impl Evidence {
             Evidence::Sim => "a simulation",
             Evidence::Os => "a run on the system",
             Evidence::Fuzz => "a fuzz target",
+            Evidence::Exemplar => "an exemplar",
             Evidence::Record => "a record",
         }
     }
@@ -49,6 +53,7 @@ impl Evidence {
             Evidence::Sim => "crates/checks/",
             Evidence::Os => "crates/probes/",
             Evidence::Fuzz => "fuzz/",
+            Evidence::Exemplar => "crates/exemplars/",
             Evidence::Record => "records/",
         }
     }
@@ -220,7 +225,7 @@ pub fn problems(ledger: &Ledger, found: &Found) -> Vec<String> {
                 problems.push(format!(
                     "stage {}'s gate is passed, and `{id}` has no {} in `{}`",
                     need.by,
-                    need.evidence.name().trim_start_matches("a "),
+                    need.evidence.name().split_once(' ').map_or("", |(_, noun)| noun),
                     need.evidence.home()
                 ));
             }
@@ -386,6 +391,7 @@ mod tests {
                 ("crates/checks/tests/crash.rs", "// holds: commit.prefix\n"),
                 ("crates/probes/src/locks.rs", "// holds:   os.lock  \n"),
                 ("fuzz/fuzz_targets/open.rs", "// holds: file.safe\n"),
+                ("crates/exemplars/src/step.rs", "// holds: use.step\n"),
             ],
             &["records/baseline.commit.md"],
         );
@@ -397,6 +403,7 @@ mod tests {
                 ("commit.prefix", Evidence::Sim),
                 ("os.lock", Evidence::Os),
                 ("file.safe", Evidence::Fuzz),
+                ("use.step", Evidence::Exemplar),
                 ("baseline.commit", Evidence::Record),
             ]
         );
@@ -435,6 +442,10 @@ mod tests {
         assert_eq!(problems, ["stage 0's gate is passed, and `commit.prefix` has no model in `crates/models/`"]);
         let held = found(&[("crates/models/src/commit.rs", "// holds: commit.prefix\n")], &[]);
         assert!(super::problems(&ledger(1, MODELLED), &held).is_empty());
+
+        const USED: &[Claim] = &[claim("use.step", &[Need { by: 0, evidence: Evidence::Exemplar }])];
+        let problems = super::problems(&ledger(1, USED), &Found::default());
+        assert_eq!(problems, ["stage 0's gate is passed, and `use.step` has no exemplar in `crates/exemplars/`"]);
     }
 
     #[test]

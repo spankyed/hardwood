@@ -147,7 +147,7 @@ Every cross-process wait is on a lock the kernel releases at death, or on a word
 
 - **Slots.** Each process claims a block of reader slots once, held by that process's own lock file. Starting a read is one atomic store and a re-check; ending it stores zero. Blocks are added on demand, so there is no reader limit to hit.
 - **Idle readers hold nothing.** A pooled read transaction pins no snapshot between uses. v1 recorded an idle cached reader growing a 1.6 MB file to 52 MB; that can't happen here.
-- **Reader leases.** A snapshot older than its lease is marked expired by the writer, which may then reuse its pages. Every read operation ends with one atomic check of its own slot, so an expired reader gets `SNAPSHOT_EXPIRED`, never stale bytes. File growth is bounded even when a caller forgets a snapshot. Every error path and the fault handler check the slot first, so an expired reader that lands on a reused or punched page reports expiry and poisons nothing. Leases stay off until every read goes through the door. Backups don't use leases; they take a retained root.
+- **Reader leases.** A snapshot older than its lease is marked expired by the writer, which may then reuse its pages. Every read operation ends with one atomic check of its own slot, so an expired reader gets `SNAPSHOT_EXPIRED`, never stale bytes. File growth is bounded even when a caller forgets a snapshot. Every error path and the fault handler check the slot first, so an expired reader that lands on a reused or punched page reports expiry and poisons nothing. Backups don't use leases; they take a retained root.
 - **Oldest reader.** Computed once per write transaction, not once per page allocation.
 
 **Writers**
