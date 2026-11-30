@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+# A crate is added here, to `xtask/src/layers.rs` and to `docs/repository.md` in the same change: the table in
+# `layers.rs` is what says what it may see and depend on, and a crate under `crates/` that it does not list fails
+# `cargo xtask check`.
+members = ["crates/models", "xtask"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Every crate inherits these, and `cargo xtask check` refuses one that does not. The crates that hold `unsafe` (see
+# `docs/repository.md`) will carry their own table, and `layers.rs` will name them.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+# Backtraces and panics keep their files and lines; nothing here is debugged by stepping through locals.
+[profile.dev]
+debug = "line-tables-only"

@@ -1,0 +1,11 @@
+[package]
+name = "lmdb-rust-models"
+description = "The kernel's protocols as models small enough to visit every state of, and what visits them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

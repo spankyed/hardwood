@@ -1,0 +1,3 @@
+# One line ending on every system: `docs/claims.md` is compared byte for byte with what `cargo xtask claims --write`
+# makes, and golden files will be compared the same way.
+* text=auto eol=lf
