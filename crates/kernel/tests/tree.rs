@@ -344,3 +344,96 @@ fn a_tree_cut_down_to_a_few_rows_and_to_none_is_read_as_what_is_left() {
     db.commit().expect("it is committed");
     assert_eq!(db.scan(At::Newest, b"t", &all, false, 9), Ok(vec![(b"again".to_vec(), b"1".to_vec())]));
 }
+
+/// A tree that sums four bytes of each value and orders by another three, against the same of an ordered map:
+/// sums, the least and the greatest over drawn ranges, how many keys come before a key, the key at a place, and
+/// the content hash, in the open write and at each commit, through puts, deletes and deletes of ranges.
+#[test]
+fn what_a_tree_sums_and_counts_is_what_its_rows_come_to() {
+    let layout = Layout { sum: Some(Field { at: 1, width: 4 }), least_and_greatest: Some(Field { at: 6, width: 3 }) };
+    let number = |bytes: &[u8]| bytes.iter().fold(0u128, |number, byte| (number << 8) | u128::from(*byte));
+    for (seed, keys, steps) in [(1u64, 400, 3_000), (2, 30_000, 9_000)] {
+        let mut drawn = Drawn(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut db = made(Sim::new());
+        let mut rows = Rows::new();
+        db.begin().expect("no write is open");
+        db.create_tree(b"t", layout).expect("it is not there");
+        let (mut asked, mut most) = (0, 0);
+        for step in 0..steps {
+            let said = format!("seed {seed}, step {step}");
+            let key = drawn.key(keys);
+            most = most.max(rows.len());
+            match drawn.below(30) {
+                0 => {
+                    let range = drawn.range(keys);
+                    let gone = within(&rows, &range);
+                    assert_eq!(db.delete_range(b"t", &range), Ok(gone.len() as u64), "{said}");
+                    gone.iter().for_each(|(key, _)| drop(rows.remove(key)));
+                }
+                1..=6 => assert_eq!(db.delete(b"t", &key), Ok(rows.remove(&key).is_some()), "{said}"),
+                _ => {
+                    let value: Vec<u8> = (0..9 + drawn.below(300)).map(|_| drawn.below(256) as u8).collect();
+                    assert_eq!(db.put(b"t", &key, &value), Ok(rows.insert(key, value).is_some()), "{said}");
+                }
+            }
+            if drawn.below(steps / 20) != 0 {
+                continue;
+            }
+            for at in [At::Writing, At::Newest] {
+                if at == At::Newest {
+                    db.commit().expect("it is committed");
+                }
+                let hash = rows.iter().fold(0u128, |hash, (key, value)| hash.wrapping_add(lift(key, value)));
+                assert_eq!(db.content_hash(at, b"t"), Ok(hash), "{said}: the content hash at {at:?}");
+                for _ in 0..10 {
+                    let range = drawn.range(keys);
+                    let these = within(&rows, &range);
+                    let sum = these.iter().map(|(_, value)| number(&value[1..5])).sum::<u128>();
+                    assert_eq!(db.sum(at, b"t", &range), Ok(sum), "{said}: a sum over {range:?}");
+                    let ordered = these.iter().map(|(_, value)| number(&value[6..9]));
+                    let expected = ordered.clone().min().zip(ordered.max());
+                    assert_eq!(db.least_and_greatest(at, b"t", &range), Ok(expected), "{said}: {range:?}");
+                    let key = drawn.key(keys);
+                    let before = rows.range::<Vec<u8>, _>(..&key).count() as u64;
+                    assert_eq!(db.rank(at, b"t", &key), Ok(before), "{said}: how many come before a key");
+                    let n = drawn.below(rows.len() as u64 + 3);
+                    let nth = rows.iter().nth(n as usize).map(|(key, value)| (key.clone(), value.clone()));
+                    assert_eq!(db.select(at, b"t", n), Ok(nth), "{said}: the key at place {n}");
+                    asked += 1;
+                }
+            }
+            db.begin().expect("no write is open");
+        }
+        assert!(asked > 200 && most > 150, "seed {seed}: asked {asked} times, of {most} rows at the most");
+    }
+}
+
+#[test]
+fn a_tree_is_asked_only_for_what_it_keeps() {
+    let mut db = made(Sim::new());
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    db.begin().expect("no write is open");
+    db.put(b"plain", b"k", b"some value").expect("a write is open");
+    let summed = Layout { sum: Some(Field { at: 0, width: 8 }), least_and_greatest: None };
+    db.create_tree(b"summed", summed).expect("it is not there");
+    for at in [At::Writing, At::Newest] {
+        if at == At::Newest {
+            db.commit().expect("it is committed");
+        }
+        assert_eq!(db.sum(at, b"plain", &all), Err(Error::NoSuchSummary));
+        assert_eq!(db.sum(at, b"none", &all), Err(Error::NoSuchSummary));
+        assert_eq!(db.least_and_greatest(at, b"summed", &all), Err(Error::NoSuchSummary));
+        // Of nothing, a sum is nothing, and nothing is at any place.
+        assert_eq!(db.sum(at, b"summed", &all), Ok(0));
+        assert_eq!((db.select(at, b"summed", 0), db.rank(at, b"summed", b"k")), (Ok(None), Ok(0)));
+        assert_eq!((db.content_hash(at, b"summed"), db.content_hash(at, b"none")), (Ok(0), Ok(0)));
+        assert_eq!(db.content_hash(at, b"plain"), Ok(lift(b"k", b"some value")));
+    }
+    // Eight bytes of all ones, many times: a sum of them is past sixty-four bits and is exact.
+    db.begin().expect("no write is open");
+    for n in 0..1000u32 {
+        db.put(b"summed", &n.to_be_bytes(), &[0xFF; 8]).expect("a write is open");
+    }
+    db.commit().expect("it is committed");
+    assert_eq!(db.sum(At::Newest, b"summed", &all), Ok(1000 * u128::from(u64::MAX)));
+}
