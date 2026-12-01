@@ -10,8 +10,12 @@
 //!
 //! The kernel's formats are not fixed yet. Where one is open, [`Format::CAUTIOUS`] takes the side that makes the
 //! journal look worse beside the data file: a record's header at its largest, a put journaled as the whole value,
-//! leaves loaded full, branches at their widest, an append rewriting one page and no more. A reading made with it
-//! says at least how much smaller the journal is, not how much.
+//! branches at their widest, an append rewriting one page and no more. A reading made with it says at least how
+//! much smaller the journal is, not how much.
+//!
+//! One choice is on neither side. The file is loaded with its leaves full, as a bulk load leaves them. That puts
+//! more keys in a leaf, so two operations share one more often and fewer pages are written; and a full leaf splits
+//! at the first insert that grows it, which writes two.
 //!
 //! A text that carries an index brings more than itself. [`TextIndex`] adds what an engine on the kernel would
 //! keep for one, as `docs/design.md` sketches it: a small key for each term of what was added to the text, and one
@@ -257,6 +261,20 @@ impl Layout {
         (leaves, levels)
     }
 
+    /// How many pages the trees take: every leaf and every branch above one.
+    pub fn pages(&self) -> usize {
+        let fan_out = self.fan_out();
+        let of_a_tree = |leaves: &Vec<Leaf>| {
+            let (mut level, mut pages) = (leaves.len(), leaves.len());
+            while level > 1 {
+                level = level.div_ceil(fan_out);
+                pages += level;
+            }
+            pages
+        };
+        self.trees.values().map(of_a_tree).sum()
+    }
+
     /// The size of a page.
     pub fn page(&self) -> usize {
         self.page
@@ -463,6 +481,16 @@ mod tests {
         assert!((3300..3500).contains(&small_leaves), "{small_leaves}");
         assert!((820..880).contains(&large_leaves), "{large_leaves}");
         assert_eq!((small_levels, large_levels), (2, 2));
+        // One leaf and nothing above it; 65 leaves of 63 children a branch and so two branches and a root.
+        let mut layout = Layout::new(4096, Format::CAUTIOUS);
+        layout.commit(&commit(vec![put(1, 100)]));
+        assert_eq!(layout.pages(), 1);
+        for number in 0..3000 {
+            layout.commit(&commit(vec![put(number, 100)]));
+        }
+        let (leaves, levels) = layout.shape_of(Tree::Rows);
+        assert_eq!(levels, 2);
+        assert_eq!(layout.pages(), leaves + leaves.div_ceil(63) + 1);
     }
 
     #[test]
