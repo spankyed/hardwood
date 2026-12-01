@@ -19,10 +19,13 @@
 //!   LMDB.
 //! - `streamed-reply` (Unix): a reply streamed into a message, as the app writes one and as an append, lowered
 //!   likewise.
+//! - `page-size` (Unix): what a page of 4, 8 and 16 KiB does to the trace's file, counted, and what writing and
+//!   syncing a commit's pages at each size costs, timed with the pages scattered and with them in one run.
 //! - `all`: every one of those that is a reading of this system, one after another, under one set of conditions.
 
 mod durable_commit;
 mod journal_volume;
+mod page_size;
 mod reads;
 mod step;
 mod streamed_reply;
@@ -43,6 +46,7 @@ const USAGE: &str = "hardwood-measure <reading> [--record] [--loaded]
   journal-volume   a commit's journal record against the pages it writes, counted from the trace
   step             Unix: an apack-state step of three nested units and ten handlers, as elmdb v2 puts it
   streamed-reply   Unix: a reply of 240 flushes, as the app writes one and appended to, as elmdb v2 puts it
+  page-size        Unix: the trace's file at 4, 8 and 16 KiB pages, and what a commit's pages cost at each
   all              every reading above that is of this system, one after another";
 
 /// How a reading that is not of this system begins what it says, so that `all` passes over it.
@@ -59,7 +63,7 @@ enum Kind {
 }
 
 /// Every reading by name, in the order `all` takes them.
-const READINGS: [(&str, Kind, Reading); 8] = [
+const READINGS: [(&str, Kind, Reading); 9] = [
     ("sync-cost", Kind::Timed, sync_cost::read),
     ("durable-commit", Kind::Timed, durable_commit::read),
     ("point-read", Kind::Timed, reads::point_read),
@@ -68,6 +72,7 @@ const READINGS: [(&str, Kind, Reading); 8] = [
     ("journal-volume", Kind::Counted, journal_volume::read),
     ("step", Kind::Timed, step::read),
     ("streamed-reply", Kind::Timed, streamed_reply::read),
+    ("page-size", Kind::Timed, page_size::read),
 ];
 
 fn main() -> ExitCode {
