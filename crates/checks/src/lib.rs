@@ -17,6 +17,7 @@
 
 pub mod bytes;
 pub mod kernel;
+pub mod runs;
 pub mod walk;
 
 use std::fmt;

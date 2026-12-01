@@ -13,5 +13,9 @@ hardwood-kernel = { path = "../kernel" }
 hardwood-reference = { path = "../reference" }
 hardwood-sim = { path = "../sim" }
 
+# LMDB, to hold the kernel to: linked in `hardwood-measure` and nowhere else, and reached from the tests here.
+[dev-dependencies]
+hardwood-measure = { path = "../measure" }
+
 [lints]
 workspace = true
