@@ -267,16 +267,25 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   are given places and written (`kernel::store`, and the tree over it). The design says they come from a bounded
   pool and that a large transaction spills as a whole; a bulk load of the trace's file is 141 MB of nodes
   otherwise. Stage 2, with the records a large transaction writes before its commit.
-- **Pages taken from free extents**, the smallest that holds a commit's pages. `Store::take` gives runs from the
-  end of the file. Stage 1, with the code that frees pages (`space.commit-in-runs`).
+- **What is free is kept in memory.** The free extents, the queue and the subtrees dropped and not yet read
+  are the kernel's while it runs (`kernel::space`, and the tree over it), and the file has no place that says
+  them. Stage 2, with the checkpoint, which is what a recovery starts from.
+- **A value in pages of its own is written again whenever its leaf is.** A leaf read into memory holds its
+  values whole, and written again it spills each of them again, changed or not: a put beside a large value
+  costs that value's pages. Stage 4, with big values, where a value's pages are named and left where they lie.
+- **A commit is packed twice.** Its pages are counted before they are placed, since the smallest free extent
+  that holds them is found by their count, and counting packs every changed leaf and branch as writing does.
+  Stage 5, where what a commit costs is read.
+- **A small leaf is not joined to one beside it**, so a tree written over and over with rows of changing size
+  grows: 870 pages reached after 600 commits of 40 puts over 2,000 keys, from 280 after 150 with the keys all
+  there by then. Stage 1, in the pull request after the one that frees pages.
 
 - **The tree as first written is right before it is fast.** A read reads a whole page into memory and
   searches that; a changed leaf's content hash is summed again from its rows when it is written; rows are
   packed into leaves in order with no thought for how full the neighbours are, and a leaf that has become
-  small is not joined to one beside it. So a tree that shrinks keeps the pages of its largest size until
-  something writes them again: `space.every-page-accounted` says where every page is and nothing of how many
-  a tree should need. Stage 5, where reads are held to LMDB's and the format is fixed; how many pages a tree
-  needs, with the code that frees them.
+  small is not joined to one beside it. `space.every-page-accounted` says where every page is and nothing of
+  how many a tree should need. Stage 5, where reads are held to LMDB's and the format is fixed; joining small
+  leaves is stage 1's, above.
 - **The interval stamp and the commit a root was last swapped at.** A page written by a commit says so of every
   entry in it, which is more than changed and never less, and the catalog's `swapped` is not kept yet. Stage 3,
   with `changed_since`, which is what reads them.
@@ -290,6 +299,8 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 | The journal is the only root. A checkpoint is a record in it, and the data file has no meta (2026-11-30; the first design had two metas) | Five of the first round's eight findings were the order of syncs between two roots going wrong. With one root there is no such order, and nothing recovery depends on is written in place | The previous checkpoint's journal and pages proving too much to hold; then the choice is between that and refusing a database whose newest checkpoint does not verify |
 | No large commits. Content is journaled at any size, or staged and linked | A record without operations cannot be replayed, and everything else about it was a rule for living with that | A transaction that edits so much in place that its journal bytes cannot be paid; then it is built aside and swapped in |
 | A savepoint is the write's trees as they were, their nodes shared with the write and copied where it changes them. There is no undo log (2026-12-01; the first design had a mark in an undo log over one dirty-page table) | A changed page has no place in the file until its commit, so there is no table of pages to log changes over: there are nodes in memory. Sharing them makes a mark cost what the log would, the nodes changed inside it, with nothing to replay backwards and no way for a change stopped part-way to leave a log half written. The same sharing is what lets a tree be read out of the write without being taken from it | The bounded pool of stage 2 spilling changed nodes to the file, if a spilled node cannot be shared between a mark and the write |
+| Within the runs a commit was given, a page goes into the smallest that has room for it, and not the first (2026-12-01) | Given the largest free extents first and filling them in order, single pages used up the long runs and every value too big for a cell went to the end of the file: a tree written over and over grew the file by 5 pages with 196 free, at its 221st commit. Into the smallest that holds it, the same run never grows the file while what is free holds the commit | None foreseen: it is the rule the free extents are taken by, one level down |
+| What a commit stops using is found when it is made, from the pages its nodes in memory were read from, and nothing is noted as the write goes | A note made as the write goes has to be undone by a mark gone back to and by a change stopped part-way, and each is a place to lose a page or free one twice. Found at the commit, a write that is given up has freed nothing because nothing was written down | A commit whose changed part is so large that walking it twice, once to find what it leaves, is what the commit costs |
 | Replay is logical and checked by a content hash, not bit for bit | Bit-exact replay would make page layout part of the format, every fix to the tree a format change, and a crash followed by an update unopenable | None foreseen |
 | A staged value's extents are leased in the lock file | A reservation that is durable outlives its writer and has to be found and freed. One that is not durable cannot | A writer that must survive its own process, which nothing needs |
 | An open syncs nothing | Every cold open paid several flushes, including the ones that found nothing wrong | None foreseen |

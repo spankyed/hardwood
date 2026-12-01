@@ -82,7 +82,7 @@ crate:
 | Crate | Holds | Sees | `unsafe` | Stage |
 | --- | --- | --- | --- | --- |
 | `format` | It is there. To come: the leaf, the branch, the catalog entry, and the journal's records at stage 2 | `core` | no | 1 |
-| `kernel` | Its seam is there. To come: tree, commit, recovery, free space, tracked reads | `core`, `alloc` | no | 1 |
+| `kernel` | Its seam, the page store, the tree and free space are there. To come: commit, recovery, tracked reads | `core`, `alloc` | no | 1 |
 | `sys` | The real system: map, locks, sync, wake | `std`, the system's bindings | yes | 1 |
 | `fuzz/` | Any bytes as a file | `std` | no | 1 |
 | `hardwood` | The door: `Db::open` | `std` | no | 2 |
