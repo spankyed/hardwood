@@ -12,9 +12,11 @@
 //! - [`mod@file`]: the data file's header.
 //! - [`page`]: what every page begins with, and a page's number.
 //! - [`leaf`]: keys in order and what is under each.
+//! - [`branch`]: separators in order, and the page each leads to with what is known of everything under it.
 
 #![no_std]
 
+pub mod branch;
 pub mod file;
 pub mod hash;
 pub mod leaf;

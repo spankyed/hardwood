@@ -71,13 +71,13 @@ impl Spill {
         self.len > 0 && self.page.get() > 0
     }
 
-    fn write(&self, into: &mut [u8]) {
+    pub(crate) fn write(&self, into: &mut [u8]) {
         into[..8].copy_from_slice(&self.len.to_le_bytes());
         into[8..14].copy_from_slice(&self.page.to_bytes());
         into[14..30].copy_from_slice(&self.hash);
     }
 
-    fn read(from: &[u8; Spill::BYTES]) -> Spill {
+    pub(crate) fn read(from: &[u8; Spill::BYTES]) -> Spill {
         let (mut len, mut page, mut hash) = ([0; 8], [0; PageNumber::BYTES], [0; 16]);
         len.copy_from_slice(&from[..8]);
         page.copy_from_slice(&from[8..14]);
@@ -102,7 +102,7 @@ impl<'p> Part<'p> {
         Part { here, rest: None }
     }
 
-    fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         self.here.len() + if self.rest.is_some() { Spill::BYTES } else { 0 }
     }
 }
@@ -143,12 +143,18 @@ impl Limits {
         Limits { prefix: page / 8, key: page / 8, value: page / 4 }
     }
 
+    /// Whether `key` is as a cell or a branch's entry may hold one: no more of it here than may be, and going on
+    /// elsewhere only from all that may be here.
+    pub(crate) fn takes_key(&self, key: &Part<'_>) -> bool {
+        match key.rest {
+            Some(rest) => key.here.len() == self.key && rest.is_one(),
+            None => key.here.len() <= self.key,
+        }
+    }
+
     /// Whether `cell` is one a leaf may hold, and written the one way it can be.
     fn takes(&self, cell: &Cell<'_>) -> bool {
-        let key = match cell.key.rest {
-            Some(rest) => cell.key.here.len() == self.key && rest.is_one(),
-            None => cell.key.here.len() <= self.key,
-        };
+        let key = self.takes_key(&cell.key);
         let value = match cell.value.rest {
             Some(rest) => cell.value.here.is_empty() && rest.len > self.value as u64 && rest.is_one(),
             None => cell.value.here.len() <= self.value,
