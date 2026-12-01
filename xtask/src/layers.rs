@@ -15,7 +15,7 @@ use crate::Outcome;
 
 /// How much of a system a crate can reach.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "the crates that see less than `std` arrive at stage 1")]
+#[allow(dead_code, reason = "`format` is the one that sees `core` alone, and arrives with the page format")]
 pub enum Sees {
     /// `core` alone: no allocation.
     Core,
@@ -40,6 +40,14 @@ pub struct Layer {
 }
 
 pub const LAYERS: &[Layer] = &[
+    Layer {
+        dir: "crates/kernel",
+        package: "hardwood-kernel",
+        sees: Sees::Alloc,
+        unsafe_code: false,
+        deps: &[],
+        dev: &[],
+    },
     Layer {
         dir: "crates/measure",
         package: "hardwood-measure",
