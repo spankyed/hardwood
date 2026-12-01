@@ -34,8 +34,9 @@
 //! is noted as the write goes, so a write given up or gone back to a mark has nothing to undo.
 //!
 //! **A commit's pages are counted, then placed, then written.** The smallest free extent that holds them all is
-//! found by their count, so a commit is packed once to count and once to write. Where no extent holds them it is
-//! given the largest first and then the end of the file, and a page goes into the smallest run with room for it.
+//! found by their count, so a commit is packed once to count and once to write. Where no extent holds them, each
+//! key or value that spills into several pages is kept a run of its own, from the smallest extent that holds it,
+//! and the pages that go one at a time then fill the largest extents left, largest first.
 //! A commit that fails gives back every run it took.
 //!
 //! **How full a page is.** What needs more than one page is cut so that its last two are as full as each other,
@@ -329,9 +330,16 @@ pub struct Db<F: File> {
 struct Plan {
     /// Whether pages are being counted and nothing written.
     counting: bool,
+    /// How many pages it has that go one at a time: its leaves and branches, and what spills into one page.
     count: u64,
-    /// What is left of the runs the commit was given.
+    /// How many pages each run of more than one has: a key or a value that spills into several.
+    values: Vec<u64>,
+    /// What is left of the runs the commit was given for its pages that go one at a time, in the order they
+    /// are filled.
     runs: Vec<Extent>,
+    /// The runs kept for what spills into several pages, each as long as one of them, where the commit was
+    /// not given one run for everything.
+    kept: Vec<Extent>,
     /// Every run the commit took, from free space or the end of the file: if it fails, they are free.
     taken: Vec<Extent>,
     /// Pages the commit wrote and then had no use for.
@@ -1343,27 +1351,32 @@ impl<F: File> Db<F> {
         Ok(Spill { len: bytes.len() as u64, page, hash: Blake3::of(bytes) })
     }
 
-    /// Say where `pages` pages of the commit being made go, one after another: in the first run it was given
-    /// that has room for them, and in a run of their own if none has. Counting, they are counted and go nowhere.
+    /// Say where `pages` pages of the commit being made go, one after another. Counting, they are counted
+    /// and go nowhere. A run of several goes where one as long was kept for it; anything else goes into the
+    /// first of the commit's runs with room, which are filled in the order they were given; and what has
+    /// nowhere takes a run of its own.
     fn place(&mut self, pages: u64) -> Result<PageNumber, Error> {
         if self.plan.counting {
-            self.plan.count += pages;
+            match pages {
+                0 | 1 => self.plan.count += pages,
+                _ => self.plan.values.push(pages),
+            }
             return PageNumber::new(1).ok_or(FULL);
         }
-        let first = match self.plan.runs.iter_mut().filter(|(_, room)| *room >= pages).min_by_key(|(_, room)| *room) {
-            Some(run) => {
-                let first = run.0;
-                *run = (run.0 + pages, run.1 - pages);
-                first
-            }
-            None => {
-                let first = match self.space.take(pages) {
-                    Some(first) => first,
-                    None => self.store.take(pages)?.get(),
-                };
-                self.plan.taken.push((first, pages));
-                first
-            }
+        let kept = self.plan.kept.iter().position(|(_, held)| *held == pages).filter(|_| pages > 1);
+        let first = if let Some(kept) = kept {
+            self.plan.kept.swap_remove(kept).0
+        } else if let Some(run) = self.plan.runs.iter_mut().find(|(_, room)| *room >= pages) {
+            let first = run.0;
+            *run = (run.0 + pages, run.1 - pages);
+            first
+        } else {
+            let first = match self.space.take(pages) {
+                Some(first) => first,
+                None => self.store.take(pages)?.get(),
+            };
+            self.plan.taken.push((first, pages));
+            first
         };
         PageNumber::new(first).ok_or(FULL)
     }
@@ -1376,18 +1389,51 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
-    /// Take runs for `pages` pages: one, from the smallest free extent that holds them all; and where none
-    /// does, the largest free extents first, and the end of the file for what they do not hold.
-    fn runs(&mut self, pages: u64) -> Result<Vec<Extent>, Error> {
-        if pages == 0 {
-            return Ok(Vec::new());
+    /// Take runs for a commit of `singles` pages that go one at a time and a run of each length in `values`.
+    ///
+    /// One run for all of it, from the smallest free extent that holds it, if one does. If none does, the two
+    /// are placed apart, because they want opposite things. Each of `values` is kept a run of its own, the
+    /// longest first, from the smallest free extent that holds it or else the end of the file: so a value
+    /// leaves the long extents alone. Then the pages that go one at a time are given the largest extents
+    /// left, largest first, and the end of the file for the rest: so they lie in as few runs as what is free
+    /// allows. The values are kept theirs first, or the single pages would break up the extents they need.
+    ///
+    /// What it answers is the runs for single pages in the order to fill them, and the runs kept for values.
+    fn runs(&mut self, singles: u64, values: &[u64]) -> Result<(Vec<Extent>, Vec<Extent>), Error> {
+        let all = singles + values.iter().sum::<u64>();
+        if all == 0 {
+            return Ok((Vec::new(), Vec::new()));
         }
-        if let Some(first) = self.space.take(pages) {
-            return Ok(vec![(first, pages)]);
+        if let Some(first) = self.space.take(all) {
+            return Ok((vec![(first, all)], Vec::new()));
         }
-        let (mut runs, mut rest) = (Vec::new(), pages);
+        let (mut runs, mut kept) = (Vec::new(), Vec::new());
+        let taken = self.runs_apart(singles, values, &mut runs, &mut kept);
+        if let Err(refused) = taken {
+            runs.into_iter().chain(kept).for_each(|run| self.space.give(run));
+            return Err(refused);
+        }
+        Ok((runs, kept))
+    }
+
+    fn runs_apart(
+        &mut self,
+        singles: u64,
+        values: &[u64],
+        runs: &mut Vec<Extent>,
+        kept: &mut Vec<Extent>,
+    ) -> Result<(), Error> {
+        let mut values = values.to_vec();
+        values.sort_unstable_by(|one, other| other.cmp(one));
+        for pages in values {
+            let first = match self.space.take(pages) {
+                Some(first) => first,
+                None => self.store.take(pages)?.get(),
+            };
+            kept.push((first, pages));
+        }
+        let mut rest = singles;
         while rest > 0 {
-            // None holds them all, so none holds more than are wanted but, at the last, more than are left.
             let Some((first, held)) = self.space.take_largest() else { break };
             let took = held.min(rest);
             self.space.give((first + took, held - took));
@@ -1395,15 +1441,9 @@ impl<F: File> Db<F> {
             rest -= took;
         }
         if rest > 0 {
-            match self.store.take(rest) {
-                Ok(first) => runs.push((first.get(), rest)),
-                Err(refused) => {
-                    runs.into_iter().for_each(|run| self.space.give(run));
-                    return Err(refused.into());
-                }
-            }
+            runs.push((self.store.take(rest)?.get(), rest));
         }
-        Ok(runs)
+        Ok(())
     }
 
     /// What a page has under it: the runs its keys and values spill into, and its children.
@@ -1886,11 +1926,12 @@ impl<F: File> Db<F> {
     fn commit_of(&mut self, write: &Write) -> Result<u64, Error> {
         self.plan = Plan { counting: true, ..Plan::default() };
         let counted = self.build(write);
-        let pages = core::mem::take(&mut self.plan).count;
+        let Plan { count: singles, values, .. } = core::mem::take(&mut self.plan);
         let (_, _, catalog) = counted?;
         let Left { freed, dropped } = self.left(write, &catalog)?;
-        let runs = self.runs(pages)?;
-        self.plan = Plan { taken: runs.clone(), runs, ..Plan::default() };
+        let (runs, kept) = self.runs(singles, &values)?;
+        let taken = runs.iter().chain(&kept).copied().collect();
+        self.plan = Plan { taken, runs, kept, ..Plan::default() };
         let built = self.build(write);
         let plan = core::mem::take(&mut self.plan);
         let (catalog, height, _) = match built {
@@ -1901,7 +1942,7 @@ impl<F: File> Db<F> {
             }
         };
         let number = self.commits.len() as u64;
-        plan.runs.into_iter().chain(plan.unused).for_each(|run| self.space.give(run));
+        plan.runs.into_iter().chain(plan.kept).chain(plan.unused).for_each(|run| self.space.give(run));
         freed.into_iter().chain(plan.passed).for_each(|run| self.space.queue(number, run));
         self.dropped.extend(dropped.into_iter().map(|(child, level)| (number, child, level)));
         self.commits.push(Commit { catalog, height });
