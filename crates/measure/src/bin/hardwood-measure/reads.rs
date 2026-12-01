@@ -33,9 +33,9 @@ mod unix {
 
     use hardwood_measure::conditions::{Conditions, volume};
     use hardwood_measure::lmdb::{Database, Env};
-    use hardwood_measure::random::Random;
     use hardwood_measure::record::Record;
     use hardwood_measure::timing::{Timing, say};
+    use hardwood_measure::trace::Rng;
 
     /// The commit of elmdb whose use of LMDB these follow.
     const ELMDB: &str = "dbee3136";
@@ -114,7 +114,8 @@ mod unix {
                 read(row, &reading).map_err(failed)?;
             }
         }
-        let mut random = Random::new(1);
+        let tree = env.read().and_then(|reading| reading.shape(rows)).map_err(failed)?;
+        let mut random = Rng::new(1);
         let mut inside = Vec::with_capacity(ROUNDS);
         let mut around = Vec::with_capacity(ROUNDS);
         for _ in 0..ROUNDS {
@@ -160,7 +161,8 @@ mod unix {
              comparison, which is what prefix compression and a different page size would change.",
         )
         .with("What was timed", "Inside one read transaction", &inside.phrase())
-        .with("Inside one read transaction", "With a read transaction around each read", &around.phrase());
+        .with("Inside one read transaction", "With a read transaction around each read", &around.phrase())
+        .with("With a read transaction around each read", "The tree", &tree.said());
         Ok(about(record, page, repository))
     }
 
@@ -181,7 +183,7 @@ mod unix {
         if reading.count(index, &index_key(0), &index_key(KEYS)).map_err(failed)? != KEYS {
             return Err("the index does not hold what was put in it".to_string());
         }
-        let mut random = Random::new(2);
+        let mut random = Rng::new(2);
         let mut samples = Vec::with_capacity(ROUNDS);
         for _ in 0..ROUNDS {
             let from = random.below(KEYS - RANGE);
@@ -227,8 +229,10 @@ mod unix {
         let (dir, env) = environment(repository, "drop-index").map_err(failed)?;
         let index = env.database(c"index").map_err(failed)?;
         let mut samples = Vec::with_capacity(TIMES);
+        let mut tree = None;
         for _ in 0..TIMES {
             fill(&env, index, index_key, &[0; 8]).map_err(failed)?;
+            tree = Some(env.read().and_then(|reading| reading.shape(index)).map_err(failed)?);
             let began = Instant::now();
             env.empty(index).map_err(failed)?;
             samples.push(began.elapsed());
@@ -255,9 +259,13 @@ mod unix {
             command,
             conditions,
             "LMDB empties a database by walking its branch pages to hand every page back, so the cost grows with \
-             the index. Five times is few; the spread is in the row above.",
+             the index, and here that is a few branch pages for some thousands of leaves, which is why it is \
+             quick. These values are 8 bytes, which is its good case: where values are too large for a leaf it \
+             reads every leaf as well, so this is not what dropping anything costs. An index never holds such \
+             values. Five times is few; the spread is in the row above.",
         )
-        .with("What was timed", "One emptying", &drops.phrase());
+        .with("What was timed", "One emptying", &drops.phrase())
+        .with("One emptying", "The tree before it", &tree.map_or_else(String::new, |tree| tree.said()));
         Ok(about(record, page, repository))
     }
 }

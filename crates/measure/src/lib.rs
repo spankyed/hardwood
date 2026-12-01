@@ -12,7 +12,6 @@
 pub mod conditions;
 #[cfg(unix)]
 pub mod lmdb;
-pub mod random;
 pub mod record;
 pub mod timing;
 pub mod trace;

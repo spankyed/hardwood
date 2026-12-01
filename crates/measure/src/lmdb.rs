@@ -190,6 +190,31 @@ impl Drop for Env {
 #[derive(Clone, Copy, Debug)]
 pub struct Database(ffi::MDB_dbi);
 
+/// The shape of a database's tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    /// Levels from the root to a leaf, both counted.
+    pub depth: usize,
+    /// Branch pages.
+    pub branches: u64,
+    /// Leaf pages.
+    pub leaves: u64,
+    /// Pages of values too large for a leaf.
+    pub overflow: u64,
+    /// Entries.
+    pub entries: u64,
+}
+
+impl Shape {
+    /// As a record says it.
+    pub fn said(&self) -> String {
+        format!(
+            "{} entries in {} leaf pages under {} branch pages, {} levels deep, and {} pages of values too large for a leaf",
+            self.entries, self.leaves, self.branches, self.depth, self.overflow
+        )
+    }
+}
+
 /// A read transaction, ended when it is dropped.
 pub struct Reading<'env> {
     txn: *mut ffi::MDB_txn,
@@ -245,6 +270,22 @@ impl Reading<'_> {
         // SAFETY: the cursor was opened above and is not used again.
         unsafe { ffi::mdb_cursor_close(cursor) };
         counted
+    }
+
+    /// The shape of `database`'s tree as LMDB reports it: its depth, its branch pages, its leaf pages, the pages
+    /// of values too large for a leaf, and its entries.
+    pub fn shape(&self, database: Database) -> io::Result<Shape> {
+        // SAFETY: `MDB_stat` is integers, for which all zeroes is a value, and the call fills it in.
+        let mut stat: ffi::MDB_stat = unsafe { std::mem::zeroed() };
+        // SAFETY: the transaction is live, the handle is its environment's, and `stat` is somewhere to write.
+        checked(unsafe { ffi::mdb_stat(self.txn, database.0, &raw mut stat) })?;
+        Ok(Shape {
+            depth: stat.ms_depth as usize,
+            branches: stat.ms_branch_pages as u64,
+            leaves: stat.ms_leaf_pages as u64,
+            overflow: stat.ms_overflow_pages as u64,
+            entries: stat.ms_entries as u64,
+        })
     }
 
     /// The environment this reads.

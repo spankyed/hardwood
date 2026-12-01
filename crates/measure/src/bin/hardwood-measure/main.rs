@@ -111,7 +111,9 @@ fn main() -> ExitCode {
     }
     let mut failed = Vec::new();
     for (name, take) in chosen {
-        let command = format!("cargo run {profile}-p hardwood-measure -- {name}{flags}");
+        // Under `all` the command that was run is `all`, whichever reading this is.
+        let ran = if *reading == "all" { "all" } else { name };
+        let command = format!("cargo run {profile}-p hardwood-measure -- {ran}{flags}");
         match take(&repository, &command, &conditions) {
             Ok(taken) => {
                 println!("\n{}", taken.markdown());
