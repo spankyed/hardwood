@@ -125,12 +125,6 @@ impl Kept {
             };
         }
     }
-
-    fn drop_page(&mut self, number: u64) {
-        if self.pages.remove(&number).is_some() {
-            self.order.retain(|kept| *kept != number);
-        }
-    }
 }
 
 /// The data file as numbered pages.
@@ -307,8 +301,8 @@ impl<F: File> Store<F> {
             if expected.is_none_or(|expected| Store::<F>::is_the_child(bytes, expected) == Ok(true)) {
                 return Ok(Rc::clone(bytes));
             }
-            // An earlier page of this number: the number has been used again since it was kept.
-            kept.drop_page(number);
+            // An earlier page of this number: the number has been used again since it was kept. What is kept of
+            // it is replaced by what is read now, and the page is held to its checksum again.
             self.believe(number, false);
         }
         let mut bytes = vec![0; self.page_size()];
