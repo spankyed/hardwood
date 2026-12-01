@@ -626,7 +626,7 @@ fn rows_put_in_order_fill_their_leaves() {
                 if each == 1 && n % 500 == 499 {
                     let stamped = |stamp: &Seq| *stamp == Seq::new(1, number as u32);
                     let wrote = reached(&db, At::Newest, "").into_values().filter(stamped).count();
-                    assert!(wrote <= 5, "row {n} put at the end wrote {wrote} pages");
+                    assert!(wrote <= 4, "row {n} put at the end wrote {wrote} pages");
                 }
             }
         }
@@ -681,36 +681,55 @@ fn a_tree_thinned_all_through_is_written_as_what_is_left_needs() {
 }
 
 /// A branch a write read into memory, emptied with a range, and then put a row into is small, and is joined
-/// to the branch before it under a separator of its own: every row is found where it was.
+/// to the branch before it under a separator of its own: every row is found where it was. The branch is read
+/// by a put, which reads a leaf of it too and leaves that leaf there with nothing in it; or by a range that
+/// takes one leaf of it whole, which leaves the branch with nothing under it at all.
 #[test]
 fn a_branch_emptied_and_put_into_is_joined_under_its_own_separator() {
     let row = |n: u32| format!("row/{n:08}").into_bytes();
     let all = (Bound::Unbounded, Bound::Unbounded);
-    let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
-    db.begin().expect("no write is open");
-    for n in 0..40_000 {
-        db.put(b"t", &row(n), &[n as u8; 150]).expect("a write is open");
+    // One row put into it makes a leaf that is small too, and is joined to the leaf before it once its branch
+    // has been; twenty make one that is not, and stays under the separator its branch had.
+    for (read_by_a_put, rows) in [(true, 1), (true, 20), (false, 1), (false, 20)] {
+        let said = &format!("{}, {rows} put", if read_by_a_put { "read by a put" } else { "read by a range" });
+        let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+        db.begin().expect("no write is open");
+        for n in 0..40_000 {
+            db.put(b"t", &row(n), &[n as u8; 150]).expect("a write is open");
+        }
+        db.commit().expect("it is committed");
+        db.begin().expect("no write is open");
+        if read_by_a_put {
+            assert_eq!(db.put(b"t", &row(12_000), b"read into memory"), Ok(true), "{said}");
+        } else {
+            // From the separator before the leaf's first row to the one after its last: the leaf goes unread.
+            let leaf = (Bound::Included(b"row/00012".to_vec()), Bound::Excluded(row(12_025)));
+            assert_eq!(db.delete_range(b"t", &leaf), Ok(25), "{said}");
+        }
+        let gone = if read_by_a_put { 4000 } else { 3975 };
+        let range = (Bound::Included(row(10_000)), Bound::Excluded(row(14_000)));
+        assert_eq!(db.delete_range(b"t", &range), Ok(gone), "{said}");
+        for n in 12_000..12_000 + rows {
+            assert_eq!(db.put(b"t", &row(n), &[7; 150]), Ok(false), "{said}");
+        }
+        let left: Vec<(Vec<u8>, Vec<u8>)> = (0..40_000)
+            .filter(|n| !(10_000..14_000).contains(n))
+            .map(|n| (row(n), vec![n as u8; 150]))
+            .chain((12_000..12_000 + rows).map(|n| (row(n), vec![7; 150])))
+            .collect::<BTreeMap<_, _>>()
+            .into_iter()
+            .collect();
+        assert!(
+            db.scan(At::Writing, b"t", &all, false, usize::MAX).expect("it is read") == left,
+            "{said}: in the write"
+        );
+        db.commit().expect("it is committed");
+        accounted(&db, &BTreeMap::new(), said);
+        assert!(db.scan(At::Newest, b"t", &all, false, usize::MAX).expect("it is read") == left, "{said}: committed");
+        for n in [9_974, 9_999, 12_000, 11_999 + rows, 14_000, 14_001, 39_999] {
+            let expected = left.iter().find(|(key, _)| *key == row(n)).map(|(_, value)| value.clone());
+            assert_eq!(db.get(At::Newest, b"t", &row(n)), Ok(expected), "{said}: row {n}");
+        }
+        no_page_is_nearly_empty(&db, said);
     }
-    db.commit().expect("it is committed");
-    db.begin().expect("no write is open");
-    // The put reads the branch over the row into memory, so the range empties it and does not take it whole.
-    assert_eq!(db.put(b"t", &row(12_000), b"read into memory"), Ok(true));
-    assert_eq!(db.delete_range(b"t", &(Bound::Included(row(10_000)), Bound::Excluded(row(14_000)))), Ok(4000));
-    assert_eq!(db.put(b"t", &row(12_000), b"put into what was emptied"), Ok(false));
-    let left: Vec<(Vec<u8>, Vec<u8>)> = (0..40_000)
-        .filter(|n| !(10_000..14_000).contains(n))
-        .map(|n| (row(n), vec![n as u8; 150]))
-        .chain([(row(12_000), b"put into what was emptied".to_vec())])
-        .collect::<BTreeMap<_, _>>()
-        .into_iter()
-        .collect();
-    assert!(db.scan(At::Writing, b"t", &all, false, usize::MAX).expect("it is read") == left, "in the write");
-    db.commit().expect("it is committed");
-    accounted(&db, &BTreeMap::new(), "emptied and put into");
-    assert!(db.scan(At::Newest, b"t", &all, false, usize::MAX).expect("it is read") == left, "committed");
-    for n in [9_999, 12_000, 14_000, 14_001, 39_999] {
-        let expected = left.iter().find(|(key, _)| *key == row(n)).map(|(_, value)| value.clone());
-        assert_eq!(db.get(At::Newest, b"t", &row(n)), Ok(expected), "row {n}");
-    }
-    no_page_is_nearly_empty(&db, "emptied and put into");
 }

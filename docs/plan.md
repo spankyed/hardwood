@@ -276,16 +276,19 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 - **A commit is packed twice.** Its pages are counted before they are placed, since the smallest free extent
   that holds them is found by their count, and counting packs every changed leaf and branch as writing does.
   Stage 5, where what a commit costs is read.
-- **A small leaf is not joined to one beside it**, so a tree written over and over with rows of changing size
-  grows: 870 pages reached after 600 commits of 40 puts over 2,000 keys, from 280 after 150 with the keys all
-  there by then. Stage 1, in the pull request after the one that frees pages.
+- **The catalog's pages are not joined.** Its entries are of one size and a tree made or dropped is rare, so
+  it does not grow as a tree of rows did, but nothing holds it to how many pages its names need. Stage 5, with
+  the rest of how many pages a tree needs.
+- **Joining is of what a write has in memory, to the page before it under the same parent.** A page alone
+  under its parent stays as small as it is, and a page is never joined to one under another branch. A tree of
+  40,000 rows with nine in ten deleted was 170 pages when they were deleted in one write and 242 when a
+  hundred at a time, for rows that need 157; which of the two limits the 72 pages are, nothing has read.
+  Stage 5.
 
 - **The tree as first written is right before it is fast.** A read reads a whole page into memory and
-  searches that; a changed leaf's content hash is summed again from its rows when it is written; rows are
-  packed into leaves in order with no thought for how full the neighbours are, and a leaf that has become
-  small is not joined to one beside it. `space.every-page-accounted` says where every page is and nothing of
-  how many a tree should need. Stage 5, where reads are held to LMDB's and the format is fixed; joining small
-  leaves is stage 1's, above.
+  searches that, and a changed leaf's content hash is summed again from its rows when it is written.
+  `space.every-page-accounted` says where every page is and nothing of how many a tree should need: no claim
+  says that yet. Stage 5, where reads are held to LMDB's and the format is fixed.
 - **The interval stamp and the commit a root was last swapped at.** A page written by a commit says so of every
   entry in it, which is more than changed and never less, and the catalog's `swapped` is not kept yet. Stage 3,
   with `changed_since`, which is what reads them.
@@ -301,6 +304,7 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 | A savepoint is the write's trees as they were, their nodes shared with the write and copied where it changes them. There is no undo log (2026-12-01; the first design had a mark in an undo log over one dirty-page table) | A changed page has no place in the file until its commit, so there is no table of pages to log changes over: there are nodes in memory. Sharing them makes a mark cost what the log would, the nodes changed inside it, with nothing to replay backwards and no way for a change stopped part-way to leave a log half written. The same sharing is what lets a tree be read out of the write without being taken from it | The bounded pool of stage 2 spilling changed nodes to the file, if a spilled node cannot be shared between a mark and the write |
 | Within the runs a commit was given, a page goes into the smallest that has room for it, and not the first (2026-12-01) | Given the largest free extents first and filling them in order, single pages used up the long runs and every value too big for a cell went to the end of the file: a tree written over and over grew the file by 5 pages with 196 free, at its 221st commit. Into the smallest that holds it, the same run never grows the file while what is free holds the commit | None foreseen: it is the rule the free extents are taken by, one level down |
 | What a commit stops using is found when it is made, from the pages its nodes in memory were read from, and nothing is noted as the write goes | A note made as the write goes has to be undone by a mark gone back to and by a change stopped part-way, and each is a place to lose a page or free one twice. Found at the commit, a write that is given up has freed nothing because nothing was written down | A commit whose changed part is so large that walking it twice, once to find what it leaves, is what the commit costs |
+| A page that overflows is cut in halves, a page under half full is joined to the one before it, and the end of a tree is filled and left alone (2026-12-01) | A tree written over and over grew without end when each page was filled before the next was begun and nothing was joined: 280 pages at 150 commits, 870 at 600, with the keys all there by 150. Four rules were read on 12,000 keys written over at random for 6,000 commits of 40: halves and joining under a half held 9,600 rows in 260 pages and wrote 45 pages a commit; halves and joining under a quarter, 309 and 46; filling each page, with either, 340 to 430 and 48 to 51. At the end of a tree halves would leave rows put in order in pages half full, 1,563 pages for rows that need 783 | A workload whose rows are put in order somewhere other than the end of a tree, which halves leave half full |
 | Replay is logical and checked by a content hash, not bit for bit | Bit-exact replay would make page layout part of the format, every fix to the tree a format change, and a crash followed by an update unopenable | None foreseen |
 | A staged value's extents are leased in the lock file | A reservation that is durable outlives its writer and has to be found and freed. One that is not durable cannot | A writer that must survive its own process, which nothing needs |
 | An open syncs nothing | Every cold open paid several flushes, including the ones that found nothing wrong | None foreseen |

@@ -38,6 +38,10 @@
 //! given the largest first and then the end of the file, and a page goes into the smallest run with room for it.
 //! A commit that fails gives back every run it took.
 //!
+//! **How full a page is.** What needs more than one page is cut so that its last two are as full as each other,
+//! and what a write leaves under half a page is joined, when the commit is made, to the node before it under
+//! the same branch. The end of a tree is filled and left alone, so rows put in order fill their pages.
+//!
 //! **A mark is the write's trees as they were.** A node in memory is shared, and copied only where it is
 //! changed, so a mark shares every node with the write until the write changes it: setting one costs a count for
 //! each tree touched, and what it then holds is what is changed after it. Going back to a mark is having those
