@@ -8,7 +8,7 @@ Stage 0 is in progress.
 
 ## Stage 0 · Measure and model
 
-20 of 29 held.
+23 of 32 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -34,12 +34,15 @@ Stage 0 is in progress.
 | `os.reserve-grow.windows` | On Windows, a reserved address range comes to cover a file that has grown without remapping what was mapped. | a run on the system | `crates/probes/tests/views.rs` |
 | `os.lock-release.windows` | On Windows, a `LockFileEx` lock is released once its process is killed, within a time read here. | a run on the system | `crates/probes/tests/locks.rs` |
 | `os.lock-release.windows` | On Windows, a `LockFileEx` lock is released once its process is killed, within a time read here. | a record | `records/os.lock-release.windows.md` |
-| `os.lock-per-open.linux` | On Linux, an open-file-description lock is refused to a second open of the file in the same process, is kept when another open of the file is closed, and is released when its process is killed, unless a child inherited the descriptor. | a run on the system | `crates/probes/tests/locks.rs` |
-| `os.lock-per-open.macos` | On macOS, a `flock` lock is refused to a second open of the file in the same process, is kept when another open of the file is closed, and is released when its process is killed, unless a child inherited the descriptor. | a run on the system | `crates/probes/tests/locks.rs` |
+| `os.lock-per-open.linux` | On Linux, an open-file-description lock is refused to a second open of the file in the same process, is kept when another open of the file is closed, and is released soon after its process is killed, unless a child inherited the descriptor. | a run on the system | `crates/probes/tests/locks.rs` |
+| `os.lock-per-open.macos` | On macOS, a `flock` lock is refused to a second open of the file in the same process, is kept when another open of the file is closed, and is released soon after its process is killed, unless a child inherited the descriptor. | a run on the system | `crates/probes/tests/locks.rs` |
 | `os.lock-per-open.windows` | On Windows, a `LockFileEx` lock is refused to a second open of the file in the same process, is kept when another open of the file is closed, and is not kept by a child of the process that took it. | a run on the system | `crates/probes/tests/locks.rs` |
-| `os.lock-shared.linux` | On Linux, an open-file-description lock is held shared by any number of opens, is refused exclusively while one of them holds it, and is given exclusively once the last is closed or its process killed. | a run on the system | `crates/probes/tests/locks.rs` |
-| `os.lock-shared.macos` | On macOS, a `flock` lock is held shared by any number of opens, is refused exclusively while one of them holds it, and is given exclusively once the last is closed or its process killed. | a run on the system | `crates/probes/tests/locks.rs` |
-| `os.lock-shared.windows` | On Windows, a `LockFileEx` lock is held shared by any number of opens, is refused exclusively while one of them holds it, and is given exclusively once the last is closed or its process killed. | a run on the system | `crates/probes/tests/locks.rs` |
+| `os.lock-shared.linux` | On Linux, an open-file-description lock is held shared by any number of opens, is refused exclusively while one of them holds it, and is given exclusively once the last has unlocked it, or soon after the last is killed. | a run on the system | `crates/probes/tests/locks.rs` |
+| `os.lock-shared.macos` | On macOS, a `flock` lock is held shared by any number of opens, is refused exclusively while one of them holds it, and is given exclusively once the last has unlocked it, or soon after the last is killed. | a run on the system | `crates/probes/tests/locks.rs` |
+| `os.lock-shared.windows` | On Windows, a `LockFileEx` lock is held shared by any number of opens, is refused exclusively while one of them holds it, and is given exclusively once the last has unlocked it, or soon after the last is killed. | a run on the system | `crates/probes/tests/locks.rs` |
+| `os.lock-unlock.linux` | On Linux, an open-file-description lock is free as soon as it is unlocked, whatever children its process is starting. One that is closed and not unlocked can stay held until a child that was being started has replaced itself. | a run on the system | `crates/probes/tests/locks.rs` |
+| `os.lock-unlock.macos` | On macOS, a `flock` lock is free as soon as it is unlocked, whatever children its process is starting. One that is closed and not unlocked can stay held until a child that was being started has replaced itself. | a run on the system | `crates/probes/tests/locks.rs` |
+| `os.lock-unlock.windows` | On Windows, a `LockFileEx` lock is free as soon as it is unlocked, whatever children its process is starting. | a run on the system | `crates/probes/tests/locks.rs` |
 | `reader.expired-reads-nothing-reused` | A reader whose lease has expired never returns bytes of a page that was reused. | a model | `crates/models/src/reclaim.rs` |
 
 ## Stage 1 · Tree and page store
