@@ -205,6 +205,8 @@ Precedent: WiredTiger pairs no-overwrite checkpoints with a journal replayed fro
 
 Every cross-process wait is on a lock the kernel releases at death, or on a word in shared memory. There are no named semaphores.
 
+**What is assumed of a lock that is waited for.** That one who waits for it is given it at some time, however often others take it and let it go in between. With that, every process that begins to open is open, or dead, at some time, whatever dies and restarts around it. Without it, two processes that open and close in turn can keep a third from the recovery lock for ever: it is free now and then, and never when the third looks. No system the kernel runs on promises an order among those waiting for a file lock, so this is an assumption and is written as one; a wait that is a blocking call and not a loop of tries is what makes it as good as the system's own queue.
+
 **Locks**
 
 - **Writer lock.** `flock` on macOS, an open-file-description lock on Linux, `LockFileEx` on Windows. macOS only made open-file-description locks public in macOS 14, so `flock` is the portable choice there.

@@ -108,6 +108,12 @@ const CLAIMS: &[Claim] = &[
         &[by(0, Model), by(2, Sim)],
     ),
     claim(
+        "open.every-opener-opens",
+        "A process that begins to open is open at some time unless it dies, whatever dies and restarts around it, \
+         if a lock that is waited for is given to each that waits.",
+        &[by(1, Model)],
+    ),
+    claim(
         "open.recovers-or-joins",
         "A process has the database open only after a recovery that finished on a machine that has not restarted \
          since, and no recovery runs while another process has it open, whatever the order of opens, deaths and \

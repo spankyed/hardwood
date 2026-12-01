@@ -35,6 +35,10 @@
 //! wants its own lock, and the model has a process's file as one it uses again each time it opens, so that the wait
 //! is there to be found. The design makes a new file for each open, which has no such wait.
 //!
+//! **Whether an opener gets in.** A run in which opens are not counted ([`Opening::opens_for_ever`]) is asked
+//! whether a process that begins to open is open at some time. It is, if a lock that is waited for is given to
+//! each that waits; and with locks that promise a waiter nothing it can wait for ever, which a test shows.
+//!
 //! What it leaves out: recovery because of the poison flag, which runs with processes open and is told to them by
 //! the flag, and everything recovery does, which is `journal.rs`.
 
@@ -86,6 +90,9 @@ pub struct Opening {
     pub deaths: u8,
     /// Restarts of the machine, which every process dies in.
     pub restarts: u8,
+    /// Opens are not counted: processes open and close for ever, with the deaths and restarts the run has. Such
+    /// a run can be asked what comes at some time, that a process which begins to open is open.
+    pub opens_for_ever: bool,
 }
 
 /// How many processes there are.
@@ -160,6 +167,49 @@ pub enum Action {
     TheAskersLockOfTheDeadGoes,
     /// The machine restarts.
     Restarts,
+}
+
+impl Action {
+    /// The process whose step it is, if it is one a process takes: dying is not.
+    #[must_use]
+    pub fn process(&self) -> Option<usize> {
+        match *self {
+            Action::Begins(process)
+            | Action::TakesTheRecoveryLock(process)
+            | Action::Tries(process, _)
+            | Action::Asks(process)
+            | Action::BeginsRecovery(process)
+            | Action::EndsRecovery(process)
+            | Action::LetsTheRecoveryLockGo(process)
+            | Action::TakesItsOwnLock(process)
+            | Action::Opens(process)
+            | Action::Closes(process) => Some(process),
+            Action::Dies(_)
+            | Action::TheRecoveryLockOfTheDeadGoes
+            | Action::AnOwnLockOfTheDeadGoes(_)
+            | Action::ATryOfTheDeadGoes(_)
+            | Action::TheAskersLockOfTheDeadGoes
+            | Action::Restarts => None,
+        }
+    }
+
+    /// Whether it is this process being given a lock it waits for: the recovery lock, or its own.
+    #[must_use]
+    pub fn gives_a_lock_to(&self, process: usize) -> bool {
+        matches!(*self, Action::TakesTheRecoveryLock(to) | Action::TakesItsOwnLock(to) if to == process)
+    }
+
+    /// Whether it is the system letting go of a lock the dead held.
+    #[must_use]
+    pub fn is_a_lock_of_the_dead_going(&self) -> bool {
+        matches!(
+            self,
+            Action::TheRecoveryLockOfTheDeadGoes
+                | Action::AnOwnLockOfTheDeadGoes(_)
+                | Action::ATryOfTheDeadGoes(_)
+                | Action::TheAskersLockOfTheDeadGoes
+        )
+    }
 }
 
 /// What the processes and the locks hold: everything a step can read.
@@ -272,7 +322,7 @@ impl Opening {
         let free = !state.asked_with_by_another(process) && !state.exclusively(process) && !state.shared(process);
         let its_own = || free.then_some(Action::TakesItsOwnLock(process));
         match state.at[process] {
-            At::Away => (spent.opens < self.opens).then_some(Action::Begins(process)),
+            At::Away => (spent.opens < self.opens || self.opens_for_ever).then_some(Action::Begins(process)),
             At::Opening if !rules.its_own_lock_taken_last && !state.holds_its_own_lock(process) => its_own(),
             At::Opening if rules.asked_under_the_recovery_lock && !holds => the_recovery_lock(),
             // Which lock it holds at the moment is a choice, and `actions` gives each.
@@ -482,7 +532,7 @@ impl Parted for Opening {
     fn spend(&self, spent: &Spent, action: &Action) -> Spent {
         let mut spent = *spent;
         match action {
-            Action::Begins(_) => spent.opens += 1,
+            Action::Begins(_) => spent.opens += u8::from(!self.opens_for_ever),
             Action::Dies(_) => spent.deaths += 1,
             Action::Restarts => spent.restarts += 1,
             _ => {}
@@ -594,7 +644,14 @@ mod tests {
         }
     }
 
-    const RUN: Opening = Opening { protocol: Protocol::DESIGN, locks_linger: true, opens: 7, deaths: 3, restarts: 2 };
+    const RUN: Opening = Opening {
+        protocol: Protocol::DESIGN,
+        locks_linger: true,
+        opens: 7,
+        deaths: 3,
+        restarts: 2,
+        opens_for_ever: false,
+    };
 
     fn without(rule: impl FnOnce(&mut Protocol)) -> Opening {
         let mut protocol = Protocol::DESIGN;
@@ -665,5 +722,62 @@ mod tests {
         // With locks that are gone when their holder is, that design holds: it is what the first model of this
         // showed, and why that was not enough.
         check(&Opening { locks_linger: false, ..model }).run().assert_holds();
+    }
+
+    /// Processes that open and close for ever, with three deaths and two restarts among them.
+    const FOR_EVER: Opening = Opening { opens_for_ever: true, ..RUN };
+
+    /// The first process has begun to open and is not yet open.
+    fn opening(state: &super::State) -> bool {
+        !matches!(state.system.at[0], super::At::Away | super::At::Open)
+    }
+
+    /// It is open, or it is gone: it died, or the machine restarted under it.
+    fn open_or_gone(state: &super::State) -> bool {
+        matches!(state.system.at[0], super::At::Away | super::At::Open)
+    }
+
+    /// Whether a process that begins to open, and does not die, is open at some time. Every run asked about is
+    /// one in which each process is run while it has a step that is not waiting for a lock, and the system lets
+    /// go of what the dead held. `locks` says what is asked of the locks themselves.
+    fn opens(model: &Opening, locks: Locks) -> Check<'_, Opening> {
+        let mut check = Check::new(model).fair(super::Action::is_a_lock_of_the_dead_going);
+        for process in 0..super::PROCESSES {
+            check = check.fair(move |action| action.process() == Some(process) && !action.gives_a_lock_to(process));
+            check = match locks {
+                Locks::GivenToWhoeverAsksFirst => check.fair(move |action| action.gives_a_lock_to(process)),
+                Locks::GivenToEachThatWaits => check.strongly_fair(move |action| action.gives_a_lock_to(process)),
+            };
+        }
+        check.leads_to("a process that begins to open is open, or is gone", opening, open_or_gone).limit(6_000_000)
+    }
+
+    /// What a lock promises one that waits for it.
+    #[derive(Clone, Copy)]
+    enum Locks {
+        /// Nothing more than that it is given to somebody: one that finds it free every time it looks gets it,
+        /// and one that keeps finding it taken again may wait for ever.
+        GivenToWhoeverAsksFirst,
+        /// One that waits is given it at some time, however often others take it in between.
+        GivenToEachThatWaits,
+    }
+
+    // holds: open.every-opener-opens
+    #[test]
+    fn a_process_that_begins_to_open_is_open_if_a_lock_is_given_to_each_that_waits() {
+        let report = opens(&FOR_EVER, Locks::GivenToEachThatWaits).run();
+        report.assert_holds();
+        eprintln!("session: opening for ever: {} states, depth {}", report.states, report.depth);
+    }
+
+    /// With locks that promise a waiter nothing, two processes that open and close in turn can keep a third from
+    /// the recovery lock for ever: it is free now and then, and never when the third looks.
+    #[test]
+    fn a_lock_that_promises_a_waiter_nothing_can_keep_an_opener_waiting_for_ever() {
+        let report = opens(&FOR_EVER, Locks::GivenToWhoeverAsksFirst).run();
+        let Finding::Never { round, trace, .. } = &report.finding else { panic!("{report}") };
+        eprintln!("session: kept waiting: after {} steps, round {} for ever", trace.steps.len(), round.len());
+        assert!(!round.iter().any(|(action, _)| action.process() == Some(0)), "{round:?}");
+        assert!(round.iter().any(|(action, _)| action.gives_a_lock_to(1) || action.gives_a_lock_to(2)), "{round:?}");
     }
 }
