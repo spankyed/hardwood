@@ -3,7 +3,15 @@ resolver = "3"
 # A crate is added here, to `xtask/src/layers.rs` and to `docs/repository.md` in the same change: the table in
 # `layers.rs` is what says what it may see and depend on, and a crate under `crates/` that it does not list fails
 # `cargo xtask check`.
-members = ["crates/format", "crates/kernel", "crates/measure", "crates/models", "crates/probes", "xtask"]
+members = [
+    "crates/format",
+    "crates/kernel",
+    "crates/measure",
+    "crates/models",
+    "crates/probes",
+    "crates/reference",
+    "xtask",
+]
 
 [workspace.package]
 version = "0.0.0"

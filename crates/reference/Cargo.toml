@@ -1,0 +1,11 @@
+[package]
+name = "hardwood-reference"
+description = "The contract as the simplest program that meets it: an ordered map and a list of commits"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

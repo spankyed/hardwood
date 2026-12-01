@@ -79,6 +79,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hardwood-reference"
+version = "0.0.0"
+
+[[package]]
 name = "jobserver"
 version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
