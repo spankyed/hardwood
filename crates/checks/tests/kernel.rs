@@ -173,16 +173,17 @@ fn the_kernel_answers_as_the_reference_stopped_at_every_call_of_every_operation(
     let mut stops = 0;
     for seed in 1..=30 {
         let ops = draw(seed, 200, &Drawing::of(&KINDS), lift);
-        stops += stopped_at_every_call(4096, &ops, &KINDS).unwrap_or_else(|what| panic!("seed {seed}: {what}"));
+        stops += stopped_at_every_call(4096, &ops, &KINDS, false).unwrap_or_else(|what| panic!("seed {seed}: {what}"));
     }
     // Hundreds of trees, so that finding one reads the catalog; and runs in order, so that a commit is of many
     // pages and is stopped at each.
     for seed in 1..=3 {
         let ops = draw(seed, 400, &Drawing::many_trees(&KINDS), lift);
-        stops +=
-            stopped_at_every_call(4096, &ops, &KINDS).unwrap_or_else(|what| panic!("many trees, seed {seed}: {what}"));
+        stops += stopped_at_every_call(4096, &ops, &KINDS, false)
+            .unwrap_or_else(|what| panic!("many trees, seed {seed}: {what}"));
         let ops = draw(seed, 700, &Drawing::deep(&KINDS), lift);
-        stops += stopped_at_every_call(4096, &ops, &KINDS).unwrap_or_else(|what| panic!("deep, seed {seed}: {what}"));
+        stops +=
+            stopped_at_every_call(4096, &ops, &KINDS, false).unwrap_or_else(|what| panic!("deep, seed {seed}: {what}"));
     }
     // Fewer than when the kernel had twenty-three kinds, where this asked for a thousand: the three of marks are
     // drawn now and ask the system for nothing, and a rollback takes away what a commit would have written.
@@ -344,4 +345,28 @@ fn held_commits_are_read_and_every_page_accounted_for_over_long_runs_under_refus
         }
     }
     assert!(walks > 500 && held_at_once >= 4, "{walks} walks, {held_at_once} commits held at once");
+}
+
+/// The same of a kernel that has forgotten every page it kept before each operation, so that the operation reads
+/// its pages from the file and is stopped at each of those reads: at the read of the catalog that finds a tree,
+/// at each page on the way down, at the pages at the ends of a range, at the pages a commit joins.
+#[test]
+fn the_kernel_answers_as_the_reference_stopped_at_every_read_of_a_cold_kernel() {
+    use hardwood_checks::draw;
+    use hardwood_checks::kernel::stopped_at_every_call;
+
+    let mut stops = 0;
+    for seed in 1..=12 {
+        let ops = draw(seed, 150, &Drawing::of(&KINDS), lift);
+        stops += stopped_at_every_call(4096, &ops, &KINDS, true).unwrap_or_else(|what| panic!("seed {seed}: {what}"));
+    }
+    for seed in 1..=2 {
+        let ops = draw(seed, 250, &Drawing::many_trees(&KINDS), lift);
+        let said = |what| panic!("many trees, seed {seed}: {what}");
+        stops += stopped_at_every_call(4096, &ops, &KINDS, true).unwrap_or_else(said);
+        let ops = draw(seed, 400, &Drawing::deep(&KINDS), lift);
+        stops +=
+            stopped_at_every_call(4096, &ops, &KINDS, true).unwrap_or_else(|what| panic!("deep, seed {seed}: {what}"));
+    }
+    assert!(stops > 500, "{stops} stops");
 }

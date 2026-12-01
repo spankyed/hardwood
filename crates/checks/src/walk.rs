@@ -61,6 +61,9 @@ fn lift(key: &[u8], value: &[u8]) -> u128 {
     u128::from_le_bytes(hash.finish_128())
 }
 
+/// What is done with each row of a tree as it is walked: its key and its value.
+type Row<'r> = dyn FnMut(&[u8], &[u8]) -> Result<(), String> + 'r;
+
 /// The file, and what has been found of it so far.
 struct Walk<'f> {
     file: &'f [u8],
@@ -128,7 +131,7 @@ impl<'f> Walk<'f> {
         levels: u8,
         fence: Option<&[u8]>,
         last: &mut Option<Vec<u8>>,
-        row: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), String>,
+        row: &mut Row<'_>,
     ) -> Result<Under, String> {
         let number = child.page.get();
         if levels == 0 {
@@ -212,12 +215,7 @@ impl<'f> Walk<'f> {
     }
 
     /// Walk a whole tree from what is said of its root, and hold what is found under it to that.
-    fn tree(
-        &mut self,
-        root: &Child,
-        height: u8,
-        row: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), String>,
-    ) -> Result<(), String> {
+    fn tree(&mut self, root: &Child, height: u8, row: &mut Row<'_>) -> Result<(), String> {
         self.found.deepest = self.found.deepest.max(height);
         // Down the leftmost spine the fence is of no bytes, which every key is at or after.
         let under = self.under(root, height, Some(&[]), &mut None, row)?;

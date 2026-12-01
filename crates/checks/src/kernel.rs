@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 use hardwood_kernel::store;
 use hardwood_kernel::tree::{self, Db, Error};
 use hardwood_reference::{Answer, At, Field, Kind, Layout, Op, Reference, Refusal};
-use hardwood_sim::{Refusing, Sim};
+use hardwood_sim::{Call, Refusing, Sim};
 
 use crate::Subject;
 use crate::walk::{self, Said, Walked};
@@ -265,6 +265,25 @@ impl Kernel {
     }
 }
 
+impl Kernel {
+    /// Whether the call just refused under `op` is the one a commit may put off and still answer.
+    ///
+    /// Once a commit is made, its pages written and what it left queued, it reads some pages of subtrees that
+    /// earlier commits stopped using whole, to queue them. A page of those it cannot read is left for the next
+    /// commit: the subtree stays among those yet to be taken apart, and its pages wait under it. The commit
+    /// answers that it was made, because it was. So this is that case and no other: the operation is a commit,
+    /// the refused call is a read, nothing was written after it, and a subtree is still waiting to be taken
+    /// apart.
+    fn put_off(&self, op: &Op) -> bool {
+        let log = self.db.store().file().log();
+        let refused = log.iter().position(|(_, did)| did.is_err());
+        let a_read_and_nothing_written_after = refused.is_some_and(|at| {
+            log[at].0.call() == Call::CopyOut && log[at..].iter().all(|(asked, _)| asked.call() != Call::Write)
+        });
+        *op == Op::Commit && a_read_and_nothing_written_after && self.db.dropped().next().is_some()
+    }
+}
+
 /// Stop every operation of a list at every one of its calls in turn, and hold the kernel to the reference at
 /// each stop. How many stops were made.
 ///
@@ -276,10 +295,13 @@ impl Kernel {
 /// operation is asked again and answers as the reference does; and everything is read once more. When an
 /// operation gets through without reaching the call to be refused, it has no more calls to stop it at.
 ///
+/// With `cold`, the kernel forgets every page it keeps before each operation that is to be stopped, so that the
+/// operation reads from the file and is stopped at each of those reads too.
+///
 /// # Errors
 ///
 /// Where the kernel was not the reference: the operation, how many calls were let through, and what differed.
-pub fn stopped_at_every_call(page_size: u32, ops: &[Op], kinds: &[Kind]) -> Result<u64, String> {
+pub fn stopped_at_every_call(page_size: u32, ops: &[Op], kinds: &[Kind], cold: bool) -> Result<u64, String> {
     let mut stops = 0;
     for (nth, op) in ops.iter().enumerate() {
         for through in 0.. {
@@ -303,6 +325,12 @@ pub fn stopped_at_every_call(page_size: u32, ops: &[Op], kinds: &[Kind]) -> Resu
                 }
                 Ok(())
             };
+            if cold {
+                // Everything the kernel kept is forgotten, so the operation reads its pages from the file, as one
+                // asked of a database just opened would: each of those reads is one it can be stopped at.
+                kernel.db.forget();
+            }
+            kernel.db.store_mut().file_mut().forget_log();
             kernel.db.store_mut().file_mut().refuse_after(Some(through));
             let first = kernel.once(op);
             let reached = !kernel.db.store().file().is_to_refuse();
@@ -326,11 +354,16 @@ pub fn stopped_at_every_call(page_size: u32, ops: &[Op], kinds: &[Kind]) -> Resu
                     if answer != reference.ask(op) {
                         return Err(said("it got through and is not as the reference"));
                     }
-                    if reached {
+                    if reached && !kernel.put_off(op) {
                         // The call was refused and the kernel went on as if it had not been.
                         return Err(said("a call was refused under it and it answered all the same"));
                     }
-                    break;
+                    if !reached {
+                        break;
+                    }
+                    // The one read a commit may put off was refused: the commit is made, and has more calls to
+                    // be stopped at.
+                    stops += 1;
                 }
             }
         }
