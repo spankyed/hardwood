@@ -10,6 +10,8 @@
 //! machine is [quiet](conditions::Conditions::quiet), and every record carries the load it was read under.
 
 pub mod conditions;
+#[cfg(unix)]
+pub mod elmdb_v2;
 pub mod layout;
 #[cfg(unix)]
 pub mod lmdb;
