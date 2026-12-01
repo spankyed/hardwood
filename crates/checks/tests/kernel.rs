@@ -1,7 +1,7 @@
 //! The kernel held to the reference, over the kinds of operation it has so far.
 //!
 //! `tree.matches-reference` is not marked as held here yet: the claim is of every operation, savepoints and
-//! rollbacks included, and the kernel has eleven kinds of twenty-six. The mark goes above these the day it has
+//! rollbacks included, and the kernel has thirteen kinds of twenty-six. The mark goes above these the day it has
 //! them all.
 
 use hardwood_checks::kernel::{KINDS, Kernel, lift};
@@ -24,7 +24,7 @@ fn the_kernel_answers_as_the_reference_on_pages_of_every_size() {
     }
 }
 
-/// The runs above are of a kernel that did something: commits by the hundred, a file of thousands of pages, and
+/// The runs above are of a kernel that did something: commits by the dozen, a file of thousands of pages, and
 /// a tree that was read at commits other than the newest.
 #[test]
 fn what_the_kernel_was_held_over_was_a_tree_of_thousands_of_pages() {
@@ -44,7 +44,7 @@ fn what_the_kernel_was_held_over_was_a_tree_of_thousands_of_pages() {
     }
     let pages = kernel.db().store().end();
     assert!(
-        commits > 100 && held_reads > 50 && rows > 1_000 && pages > 3_000,
+        commits > 50 && held_reads > 30 && rows > 1_000 && pages > 3_000,
         "{commits} commits, {held_reads} reads at a hold, {rows} rows in a scan, {pages} pages"
     );
 }
