@@ -437,6 +437,33 @@ fn a_tree_dropped_whole_is_freed_a_few_pages_a_commit() {
     assert_eq!(db.space().free_pages(), 0, "the commit that reads it is held");
     assert_eq!(db.count(At::Held(handle), b"big", &(Bound::Unbounded, Bound::Unbounded)), Ok(30_001));
     assert_eq!(db.get(At::Held(handle), b"big", b"spilled"), Ok(Some(vec![9; 50_000])));
+    // A read of what was dropped that the system refuses is put off and counted: the commit is made, the
+    // subtree is still to be read, and the next commit reads it.
+    {
+        let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+        db.begin().expect("no write is open");
+        for n in 0..30_000 {
+            db.put(b"big", format!("row/{n:08}").as_bytes(), &[n as u8; 200]).expect("a write is open");
+        }
+        db.commit().expect("it is committed");
+        db.begin().expect("no write is open");
+        assert_eq!(db.drop_tree(b"big"), Ok(true));
+        db.commit().expect("it is committed");
+        let waiting = db.dropped().count();
+        assert!(waiting > 0 && db.put_off() == 0, "{waiting} subtrees wait");
+        accounted(&db, &BTreeMap::new(), "a read put off");
+        db.begin().expect("no write is open");
+        db.store_mut().file_mut().refuse_next(hardwood_sim::Call::CopyOut);
+        assert_eq!(db.commit(), Ok(db.newest()), "a commit of nothing reads only what was dropped, and is made");
+        assert_eq!((db.put_off(), db.dropped().count()), (1, waiting), "the read was put off, and nothing read");
+        accounted(&db, &BTreeMap::new(), "a read put off");
+        while db.dropped().count() > 0 {
+            db.begin().expect("no write is open");
+            db.commit().expect("it is committed");
+        }
+        assert_eq!(db.put_off(), 1);
+        accounted(&db, &BTreeMap::new(), "read after all");
+    }
     db.let_go(handle).expect("it is held");
     accounted(&db, &BTreeMap::new(), "let go");
     assert_eq!(db.space().queued().count(), 0);
