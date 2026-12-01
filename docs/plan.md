@@ -5,14 +5,16 @@ is what is being built; [claims.md](claims.md) is each gate as the claims it nee
 
 ## Where it stands
 
-Stage 0 has passed its gate and stage 1 is in progress. Nothing of the kernel is built. What exists is the repository itself (the ledger of
-claims, the rules for what each crate may see, one command that checks all of it: [repository.md](repository.md))
-and the protocol models of stage 0, which every claim that needs a model now has. Its probes pass on Linux, macOS
-and Windows (`crates/probes`). Its nine readings are recorded in `records/`:
+Stages 0 and 1 have passed their gates and stage 2 is in progress. The kernel is a page store, a tree over it with
+counts and summaries, savepoints, and free space: one writer, no journal, no second process, and a database that
+cannot yet be opened again once it is let go. [Stage 1](#stage-1) says what was built, what it found and what it
+changed. Beside it are the repository itself (the ledger of claims, the rules for what each crate may see, one
+command that checks all of it: [repository.md](repository.md)), the protocol models of stage 0, its probes, which
+pass on Linux, macOS and Windows (`crates/probes`), and its nine readings in `records/`:
 [what the readings found](#what-the-readings-found).
 
-Nothing of the kernel has been benchmarked, since there is none. Every speed claim for it is still a consequence of
-the design. What stage 0 has replaced with numbers is the other side of each: what LMDB costs as elmdb v2 uses it.
+Nothing of the kernel has been benchmarked: it is written to be right before it is fast, and what that leaves is
+in [Owed](#owed). Every speed claim for it is still a consequence of the design. What stage 0 has replaced with numbers is the other side of each: what LMDB costs as elmdb v2 uses it.
 
 The design has had one independent adversarial review and no implementation. That review found the first draft
 unsound in six places: large commits, big values under replay, stamps under structural change, reissued sequence
@@ -243,6 +245,107 @@ What the models do not cover: a failed write, a sync of the journal that lies, a
 lies (which nothing recovers from: [design.md](design.md), the failure table), damage to the medium, a record that spans segments, merges of half-empty leaves, extents of more than one unit, a fall back
 past two checkpoints that do not verify, and more than two or three of anything. The
 content hash is a check made at run time, not an ordering, so no model has it.
+
+## Stage 1
+
+The gate: the tree matches an ordered-map reference and LMDB on random operations; the load-level fuzzer and the
+mutation gate are clean. Its fifteen claims are in [claims.md](claims.md), each with what holds it.
+
+### What was built
+
+- **`format`**: the data file's header, a page's header, the leaf, the branch, the catalog entry, sequence
+  numbers, BLAKE3 and CRC32C written in the tree from their published descriptions.
+- **`kernel`**: the seam to a system (`system::File`); the page store over it, which believes a page once and
+  poisons itself on damage; the tree, with put, delete, range delete, scans, counts, rank and select, sums and
+  least and greatest, a content hash, a catalog of named trees that are made, dropped, renamed and swapped; marks
+  in a write; and free space, which finds what a commit stops using, queues it under the commit, frees it once
+  nothing holds an older one, and places a commit's pages in runs.
+- **Around it, by the session that did not write it**: an ordered-map reference; a simulated file that refuses
+  calls from a seed; a harness that draws operations from a seed, asks the kernel and the reference the same and
+  shrinks a difference; a walk of the file that uses none of the kernel; LMDB as a second subject; a fuzz body
+  over the readers and the store; and a nightly tier.
+
+Whoever writes a thing does not write what it is held to. That rule is why most of what follows was found.
+
+### What the stage found
+
+In the kernel and the format, each fixed with the check that would have caught it:
+
+- **A swap of two trees, refused part-way, lost a tree from the write.** Found by the harness with the system
+  refusing calls from a seed.
+- **A range delete stopped at a later read had already cut earlier pages.** Found by reading, after the swap, and
+  not by any check then written: refusals by rate never fell on that read. Every operation is now stopped at every
+  one of its calls in turn, warm and with everything forgotten first.
+- **A branch left with one child was written as that child, so leaves lay at two depths.** Found when a tree's
+  height was added to its catalog entry; every descent is held to the height since, and the walk holds it from
+  outside.
+- **A commit's values went to the end of the file with free pages behind them**, because single pages had used up
+  the long runs: the file grew by 5 pages with 196 free. The cure, each page into the smallest run with room,
+  scattered a tree's own pages: six in five places with three extents of two free. Values and single pages are now
+  counted and placed apart. The first was found by a test of the implementer's, the second by the check of
+  `space.commit-in-runs`.
+- **A tree written over and over grew without end**: 280 pages at 150 commits, 870 at 600, with the keys all there
+  by 150. Nothing joined a small leaf to its neighbour. Found by accounting for pages over a long run.
+- **A small leaf joined to a leaf that held nothing stayed small**, because what a node was joined to was not looked
+  at again. Found by holding every page with a sibling to being at least two fifths full.
+- **A write of no bytes** was asked of the system before any spilled bytes shorter than a page. Seen in the log of
+  writes the runs check reads.
+- **A page was "whole" whose slots said one cell twice.** Found by the fuzz body. A whole page is now byte for byte
+  what the writer writes of its cells.
+- **Memory was taken on a page's word**, for bytes a cell said lay elsewhere, before the file was asked whether it
+  held them. Found by review, ahead of the fuzzer: at this stage no bytes in a file can reach the tree, since a
+  page is read only if its checksum is what its parent says, up to a root held in memory. It is Owed to stage 2.
+
+In the checks, each of which would have hidden something:
+
+- The first drawings made only shallow trees: where kinds that take things away are drawn as often as the rest,
+  nothing grows.
+- Refusals by rate missed the range delete. Stopping every operation at every call found it.
+- A kernel that has run a list keeps its pages, so its reads ask the system for nothing and cannot be stopped.
+  `Db::forget` is there for a check until a database can be opened again.
+- The first check of runs told a value from the shape of the writes and misread a value of two pages. The walk now
+  says which pages are a value's.
+- The first fuzz body asked for every page with a wrong parent, which poisons the store at page 1: nothing after
+  was tested, until a planted bug survived and showed it.
+- The gate counted a claim as held on a system that never compiled its check. A mark in a file compiled only
+  somewhere now holds only what the ledger says it may.
+- `docs/claims.md`, which is generated, was once merged as text into a table that was wrong.
+
+A check is not evidence until a planted fault has failed it. The walk, the check of runs, the fuzz body and LMDB
+as a subject were each run on a copy with a fault put in before they were believed, and the implementer's own
+tests of space and of joining were held the same way, by hand.
+
+What agreed without a finding, which is also a result: every encoder with bytes written by hand from its
+description; CRC32C with RFC 3720's vectors and with one written a bit at a time, at every length to three pages;
+BLAKE3 with its 35 official vectors, however the bytes arrive; and the kernel with LMDB on every run.
+
+### What it changed in the design
+
+Each is a row of [the decisions table](#decisions-made-in-this-repository) with why and what would walk it back,
+and is in [design.md](design.md).
+
+- The page is 4 KiB and a commit's pages are taken in runs, placed when the commit is made.
+- The chain hash, content hash and link checksum are BLAKE3 cut to 128 bits; a page's own checksum is CRC32C.
+- A sequence number is 64 bits, an epoch and a place; a page number is 48; the header carries a database's
+  identity; page 0 is never a tree's; a file whose first page is zeros is a database not yet made.
+- A branch's first separator is a fence, and every branch entry carries its child's count and content hash, which
+  is what lets a range be deleted and a tree dropped without reading it. A tree's height is in its catalog entry.
+- A page is believed once by the store, and what is kept is the page, not the file.
+- A reader starts by marking its slot, loading and swapping, and is given the newest commit by the writer if it
+  is still marked: it no longer loops.
+- A savepoint is the write's trees as they were, their nodes shared with the write. There is no undo log.
+- What a commit stops using is found when the commit is made, and a subtree that goes whole is read a few pages
+  a commit by the commits after. The one read a commit may put off is that one.
+- Where no free extent holds a commit, its values are kept runs of their own first and its other pages fill the
+  largest extents left.
+- A page that overflows is cut in halves, one under half full is joined to the one before it, and the end of a
+  tree is filled and left alone.
+
+### What it leaves
+
+[Owed](#owed) has each with the stage that pays it. The ones a reader of the gate should know: `tree.matches-lmdb`
+is held on macOS and Linux and not on Windows until stage 5; no file's bytes reach the tree until a database is
+opened from one at stage 2; what is free is kept in memory; and nothing of the kernel has been timed.
 
 ## Open questions
 
