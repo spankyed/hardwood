@@ -91,7 +91,7 @@ Each elmdb layer gets smaller, and its hot path changes shape. This is a sketch 
 | `elmdb-vec` | Graph and quantized vectors in an aligned segment; a small delta scanned directly | A neighbour fetch is offset arithmetic, not a `get` of a 1.7 KB node. A back-link stops rewriting a whole node |
 | `elmdb-query` | Plans from exact range counts. Read sets from the tracked transaction | `count`, offsets and `after` become seeks. Min, max and integer sum read summaries. Intersections leapfrog cursors and skip by summary. Float sums use exact summation, so every plan gives the same bits |
 | `elmdb-invalidation` | An interval index stabbed by dirty ranges | The tiers, the commit ring and the catch-up window are deleted. Cross-process watches work with no host polling |
-| `elmdb` facade | `transact`, optimistic transactions, `durable(seq)`, incremental backup, restore and reset as commits | Load builds trees bottom-up at full fill |
+| `elmdb` facade | `transact`, `durable(seq)`, incremental backup, restore and reset as commits. Optimistic transactions, if it wants them, are elmdb's to build from a tracked read and compare-and-put | Load builds trees bottom-up at full fill |
 | `elmdb-node` | Binary results; wake built in | One copy per result. No semaphore cleanup at exit |
 | `@elmdb/ears` | One watch pump per handle, owned by the binding | Two engines on one handle can't unregister each other's watches |
 | apack-state | `transact` unchanged | It can hold what a step says until `durable(seq)`, which is the output gate its plan defers. Outbox rows and kept state cost one journal append |

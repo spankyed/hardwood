@@ -18,9 +18,8 @@ const STAGES: &[&str] = &[
     "Tree and page store",
     "Commit protocol",
     "Reads that know what they read",
-    "Big values and derived trees",
+    "Staged values and space",
     "The kernel, whole",
-    "Ecosystem",
 ];
 
 const fn by(stage: u8, evidence: Evidence) -> Need {
@@ -97,6 +96,12 @@ const CLAIMS: &[Claim] = &[
         &[by(0, Model), by(2, Sim)],
     ),
     claim(
+        "commit.unfinished-never-replayed",
+        "A transaction whose commit record is missing is never replayed, in whole or in part, and what it wrote to \
+         the journal is written over.",
+        &[by(0, Model), by(2, Sim)],
+    ),
+    claim(
         "sequence.never-reissued",
         "A sequence number is never issued twice, across any recovery.",
         &[by(0, Model), by(2, Sim)],
@@ -116,13 +121,13 @@ const CLAIMS: &[Claim] = &[
     claim(
         "os.punch-hole-under-map.macos",
         "On macOS, punching a hole in a file leaves a live shared mapping of it valid and every other page as it was.",
-        &[by(0, Os)],
+        &[by(4, Os)],
     ),
     claim(
         "os.punch-hole-under-map.windows",
         "On Windows, zeroing a range of a sparse file leaves a live mapped view of it valid and every other page as \
          it was.",
-        &[by(0, Os)],
+        &[by(4, Os)],
     ),
     claim(
         "os.view-write.windows",
@@ -208,12 +213,16 @@ const CLAIMS: &[Claim] = &[
         &[by(2, Model), by(3, Sim)],
     ),
     // Big values and derived trees.
-    claim(
-        "derived.equals-rebuild",
-        "A tree that is not journaled, brought forward by stamp after any crash, equals its rebuild from the trees \
-         it is derived from.",
-        &[by(3, Model), by(4, Sim)],
-    ),
+    Claim {
+        id: "derived.equals-rebuild",
+        says: "A tree that is not journaled, brought forward by stamp after any crash, equals its rebuild from the trees \
+               it is derived from.",
+        needs: &[],
+        standing: Standing::Withdrawn(
+            "Every tree is journaled now, so none is brought forward after a crash. That an index equals its rebuild \
+             is elmdb's to check.",
+        ),
+    },
     claim(
         "value.append-writes-its-tail",
         "An append to a big value writes its new bytes and its last chunk, however large the value is.",
@@ -281,9 +290,13 @@ const CLAIMS: &[Claim] = &[
         "The step and the streamed reply, as their exemplars, are faster than LMDB's baselines for them.",
         &[by(5, Record)],
     ),
-    claim(
-        "format.second-reader",
-        "A second reader, written from the format specification alone, passes the golden files.",
-        &[by(6, Sim)],
-    ),
+    Claim {
+        id: "format.second-reader",
+        says: "A second reader, written from the format specification alone, passes the golden files.",
+        needs: &[],
+        standing: Standing::Withdrawn(
+            "It was the gate of a stage that is not being built until someone asks for what it held. The format \
+             specification and the golden files are still built, in stage 5.",
+        ),
+    },
 ];

@@ -5,7 +5,8 @@
 //! nothing that says where the database is. What the model keeps of the system:
 //!
 //! - **The journal**, segment by segment and position by position, as it is in the page cache and as it is on
-//!   disk. Every record is chained to the one before it, whatever its kind, and a reader is given nothing but the
+//!   disk. A transaction is one record or several, the last of them its commit. Every record is chained to the one
+//!   before it, whatever its kind, and a reader is given nothing but the
 //!   segments it finds: where to start, which checkpoint to take and which epoch is newest are read, not known.
 //!   The journal is written only at its tail, and what lies past the tail stays where it was until it is written
 //!   over.
@@ -21,8 +22,7 @@
 //!   release output, and recovery.
 //!
 //! What it leaves out: what a commit holds (a commit is its place in a history), page reuse (`reclaim.rs`), staged
-//! values (`staging.rs`), a record that spans segments, a failed write, a sync of the journal that lies, and damage
-//! to the medium. A sync of the data file that lies is in: it is the fault the previous checkpoint is kept for.
+//! values (`staging.rs`), a failed write, a sync of the journal that lies, and damage to the medium. A sync of the data file that lies is in: it is the fault the previous checkpoint is kept for.
 //!
 //! [`Protocol`] is the design, one field per rule; a rule set to `false` is the design without it, which is how a
 //! test shows the rule is needed.
@@ -50,10 +50,15 @@ pub struct Seq {
 struct Born {
     seq: Seq,
     prev: Id,
+    /// How many records its transaction wrote before its commit record.
+    parts: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Kind {
+    /// A record of a transaction that is not its last: it commits nothing by itself.
+    Part,
+    /// A transaction's last record, and the only one of a small transaction.
     Commit(Id),
     /// The data file, synced, holds the tree as of this commit. It carries that commit's sequence number and roots.
     Checkpoint(Id),
@@ -95,8 +100,9 @@ struct Segment {
 pub struct Protocol {
     /// The writer sets the in-progress word, and the next writer mends what a dead one left.
     pub in_progress_word: bool,
-    /// The tail does not move past a record that is not whole: the next record is written over it.
-    pub torn_record_written_over: bool,
+    /// The tail goes back over a transaction whose commit record is missing, and never steps past a record that
+    /// is not whole: what was written of it is written over.
+    pub unfinished_written_over: bool,
     /// A sync publishes as durable the committed sequence number it noted before it began, not the one it finds
     /// when it returns.
     pub sync_publishes_what_it_noted: bool,
@@ -126,7 +132,7 @@ impl Protocol {
     /// Every rule.
     pub const DESIGN: Protocol = Protocol {
         in_progress_word: true,
-        torn_record_written_over: true,
+        unfinished_written_over: true,
         sync_publishes_what_it_noted: true,
         output_gate: true,
         data_synced_before_checkpoint_record: true,
@@ -157,6 +163,8 @@ pub struct Bounds {
     pub lying_syncs: u8,
     /// Journal segments made beyond the first.
     pub segments: u8,
+    /// Records written by transactions before their commit records.
+    pub parts: u8,
 }
 
 /// The database under one protocol and one set of bounds.
@@ -179,6 +187,7 @@ struct Spent {
     power_losses: u8,
     lying_syncs: u8,
     segments: u8,
+    parts: u8,
 }
 
 /// The lock file's shared memory.
@@ -188,6 +197,8 @@ struct Lock {
     /// Where the next record goes, as a segment and a position in it, and the record it will follow.
     tail: (usize, usize),
     head: Serial,
+    /// The tail and the head as the transaction in progress found them.
+    began: ((usize, usize), Serial),
     /// The commit whose roots are published.
     committed: Id,
     /// The commit the journal is published as synced through.
@@ -207,10 +218,10 @@ enum Writer {
     Idle,
     /// Holds the writer lock; the word is set.
     Begun,
-    /// Its pages are in the data file and it has no record yet.
-    Paged,
-    /// Part of its record is in the journal.
-    Appending,
+    /// Its pages are in the data file, and it has written this many records short of its commit record.
+    Paged(u8),
+    /// Part of its commit record is in the journal.
+    Appending(u8),
     /// Its record is whole, or it is a dead writer's whole record that this writer has replayed.
     Recorded(Id),
     Published,
@@ -256,6 +267,8 @@ struct Recovering {
     replayed: bool,
     crossed_segments: bool,
     mid_chain: bool,
+    unfinished: bool,
+    replayed_parts: bool,
 }
 
 /// One thing that can happen.
@@ -267,6 +280,8 @@ pub enum Action {
     Begin,
     /// The dirty pages are written into the data file (commit step 2).
     WritePages,
+    /// A record of the transaction that is not its last reaches the journal.
+    AppendPart,
     /// Part of the commit's record reaches the journal.
     AppendStart,
     /// The rest of it does (commit step 3).
@@ -326,6 +341,11 @@ pub struct State {
     /// The newest commit published since the power last went.
     seen: Id,
     refused: bool,
+    /// Recovery replayed a transaction it had not read all the records of.
+    corrupt: bool,
+    /// A transaction went on into the next segment, and one was left unfinished and written over.
+    crossed_a_seal: bool,
+    wrote_over_unfinished: bool,
     /// The newest commit a writer has reused pages up to: no tree before it is whole.
     reused: Id,
     /// A deleted segment has come back after a power loss, and one whose creation was not synced has stayed.
@@ -357,8 +377,10 @@ pub struct State {
 
 /// What the journal says, read by someone who is given only its segments.
 struct History {
-    /// The commits whose records were read, in order.
+    /// The commits whose commit records were read, in order, and those of them whose transactions were not read
+    /// whole.
     commits: Vec<Id>,
+    partial: Vec<Id>,
     /// The commits of the checkpoints it records, in order.
     checkpoints: Vec<Id>,
     /// The newest epoch of any record read.
@@ -370,6 +392,8 @@ struct History {
     crossed_segments: bool,
     /// Whether reading started at a record that follows one not there to read.
     mid_chain: bool,
+    /// Whether reading ended in a transaction with no commit record.
+    unfinished: bool,
 }
 
 fn bit(id: Id) -> u8 {
@@ -379,7 +403,7 @@ fn bit(id: Id) -> u8 {
 impl State {
     fn born(&self, id: Id) -> Born {
         match id {
-            0 => Born { seq: Seq { epoch: 0, number: 0 }, prev: 0 },
+            0 => Born { seq: Seq { epoch: 0, number: 0 }, prev: 0, parts: 0 },
             id => self.commits[usize::from(id) - 1],
         }
     }
@@ -413,12 +437,14 @@ impl State {
     fn history(&self, on_disk: bool) -> History {
         let mut history = History {
             commits: Vec::new(),
+            partial: Vec::new(),
             checkpoints: Vec::new(),
             epoch: 0,
             end: (0, 0),
             head: 0,
             crossed_segments: false,
             mid_chain: false,
+            unfinished: false,
         };
         let there: Vec<(usize, &Segment)> =
             self.segments.iter().enumerate().filter(|(_, segment)| !on_disk || segment.on_disk).collect();
@@ -435,6 +461,8 @@ impl State {
         }
         let mut last: Option<Serial> = None;
         let mut read_from = None;
+        // The transaction being read: how many of its records so far, where the first is, and what that one follows.
+        let mut open: Option<(u8, (usize, usize), Serial)> = None;
         // A seal read, until the segment it leads into is entered: where it is, and what it follows.
         let mut sealed: Option<((usize, usize), Serial)> = None;
         for (at, &(index, segment)) in there.iter().enumerate().skip(first) {
@@ -463,13 +491,24 @@ impl State {
                 history.end = (index, position + 1);
                 history.head = record.serial;
                 match record.kind {
+                    Kind::Part => {
+                        open = Some(open.map_or((1, (index, position), record.follows), |(parts, at, follows)| {
+                            (parts + 1, at, follows)
+                        }));
+                    }
                     Kind::Commit(id) => {
                         history.crossed_segments |= read_from.is_some_and(|from| from != index);
                         read_from = Some(index);
                         history.commits.push(id);
+                        if open.take().map_or(0, |(parts, ..)| parts) != self.born(id).parts {
+                            history.partial.push(id);
+                        }
                     }
-                    Kind::Checkpoint(at) => history.checkpoints.push(at),
-                    Kind::Epoch => {}
+                    Kind::Checkpoint(at) => {
+                        history.checkpoints.push(at);
+                        open = None;
+                    }
+                    Kind::Epoch => open = None,
                     Kind::Seal => {
                         goes_on = true;
                         sealed = Some(((index, position), record.follows));
@@ -485,6 +524,11 @@ impl State {
         // Sealed into a segment that is not there: the next record goes over the seal.
         if let Some((at, follows)) = sealed {
             (history.end, history.head) = (at, follows);
+        }
+        // A transaction whose commit record is not there: the next record goes over its first.
+        if let Some((_, at, follows)) = open {
+            (history.end, history.head) = (at, follows);
+            history.unfinished = true;
         }
         history
     }
@@ -655,6 +699,8 @@ impl Database {
                 // Every record that verifies is replayed: none is skipped and none is stopped at.
                 let replay = &history.commits[after..];
                 for &id in replay {
+                    // A transaction is replayed from all its records or not at all.
+                    state.corrupt |= history.partial.contains(&id);
                     state.pages |= bit(id);
                 }
                 state.recovery = Some(Recovering {
@@ -669,6 +715,8 @@ impl Database {
                     replayed: !replay.is_empty(),
                     crossed_segments: history.crossed_segments,
                     mid_chain: history.mid_chain,
+                    unfinished: history.unfinished,
+                    replayed_parts: replay.iter().any(|id| state.born(*id).parts > 0),
                 });
             }
             RecoveryStep::Open => {
@@ -678,6 +726,7 @@ impl Database {
                     in_progress: false,
                     tail: at.end,
                     head: at.head,
+                    began: (at.end, at.head),
                     committed: at.reached,
                     journal_durable: at.from,
                     checkpoint: at.from,
@@ -721,15 +770,25 @@ impl Database {
     }
 
     fn mend(&self, state: &mut State) {
-        if state.at_tail() == Some(Slot::Torn) && !self.protocol.torn_record_written_over {
-            // Without the rule, the tail steps over what is not whole and the next record lands after it.
-            state.lock.tail.1 += 1;
-        } else if let Some(orphan) = state.orphan() {
-            // A whole record is a commit. Its writer published no roots, so the record is replayed through the
-            // normal write path, and the pages that writer wrote are free space nothing refers to.
+        let lock = state.lock;
+        // Whether the dead writer's transaction got as far as its commit record.
+        let committed = lock.tail.1.checked_sub(1).is_some_and(|before| {
+            let last = state.segments[lock.tail.0].cache.get(before);
+            matches!(last, Some(Slot::Whole(Record { kind: Kind::Commit(_), .. })))
+        });
+        if let Some(orphan) = state.orphan() {
+            // A whole commit record is a commit. Its writer published no roots, so the transaction is replayed
+            // through the normal write path, and the pages that writer wrote are free space nothing refers to.
             state.pages |= bit(orphan);
             state.mended = true;
             state.writer = Writer::Recorded(orphan);
+        } else if self.protocol.unfinished_written_over && !committed && (lock.tail, lock.head) != lock.began {
+            // It has no commit record: the tail goes back to where the transaction began.
+            state.wrote_over_unfinished = true;
+            (state.lock.tail, state.lock.head) = lock.began;
+        } else if !self.protocol.unfinished_written_over && state.at_tail() == Some(Slot::Torn) {
+            // Without the rule, the tail stays past what the dead writer wrote and steps over what is not whole.
+            state.lock.tail.1 += 1;
         } else {
             state.lock.in_progress = false;
         }
@@ -789,6 +848,8 @@ impl Database {
             replayed: false,
             crossed_segments: false,
             mid_chain: false,
+            unfinished: false,
+            replayed_parts: false,
         });
     }
 }
@@ -797,6 +858,7 @@ const CLOSED: Lock = Lock {
     in_progress: false,
     tail: (0, 0),
     head: 0,
+    began: ((0, 0), 0),
     committed: 0,
     journal_durable: 0,
     checkpoint: 0,
@@ -820,6 +882,9 @@ impl Model for Database {
             released: 0,
             seen: 0,
             refused: false,
+            corrupt: false,
+            crossed_a_seal: false,
+            wrote_over_unfinished: false,
             reused: 0,
             came_back: false,
             stayed: false,
@@ -892,8 +957,13 @@ impl Model for Database {
             Writer::Idle if lock.ready && spent.commits < bounds.commits => actions.push(Action::Begin),
             Writer::Idle => {}
             Writer::Begun => actions.push(Action::WritePages),
-            Writer::Paged => actions.push(Action::AppendStart),
-            Writer::Appending => actions.push(Action::AppendFinish),
+            Writer::Paged(_) => {
+                actions.push(Action::AppendStart);
+                if spent.parts < bounds.parts {
+                    actions.push(Action::AppendPart);
+                }
+            }
+            Writer::Appending(_) => actions.push(Action::AppendFinish),
             Writer::Recorded(_) => actions.push(Action::Publish),
             Writer::Published => actions.push(Action::ClearWord),
         }
@@ -932,7 +1002,9 @@ impl Model for Database {
         }
         if let Some(next) = state.segments.get(lock.tail.0 + 1) {
             let made = next.on_disk || !self.protocol.segment_durable_before_use;
-            if made && writer_lock_free && lock.ready {
+            // Between two records: of different transactions, or of one that has written a record already.
+            let between = (writer_lock_free && lock.ready) || matches!(state.writer, Writer::Paged(parts) if parts > 0);
+            if made && between {
                 actions.push(Action::Roll);
             }
         }
@@ -954,6 +1026,7 @@ impl Model for Database {
             Action::Begin => {
                 state.spent.commits += 1;
                 state.lock.in_progress = self.protocol.in_progress_word;
+                state.lock.began = (state.lock.tail, state.lock.head);
                 state.writer = Writer::Begun;
             }
             Action::WritePages => {
@@ -961,16 +1034,25 @@ impl Model for Database {
                 if state.within(state.reused, state.lock.pin) {
                     state.reused = state.lock.pin;
                 }
-                state.writer = Writer::Paged;
+                state.writer = Writer::Paged(0);
+            }
+            Action::AppendPart => {
+                let Writer::Paged(parts) = state.writer else { wrong(&state) };
+                state.spent.parts += 1;
+                state.append(Kind::Part);
+                state.writer = Writer::Paged(parts + 1);
             }
             Action::AppendStart => {
+                let Writer::Paged(parts) = state.writer else { wrong(&state) };
                 state.write(Slot::Torn);
-                state.writer = Writer::Appending;
+                state.writer = Writer::Appending(parts);
             }
             Action::AppendFinish => {
+                let Writer::Appending(parts) = state.writer else { wrong(&state) };
                 let prev = state.lock.committed;
                 let epoch = state.lock.epoch.expect("the session has started");
-                state.commits.push(Born { seq: Seq { epoch, number: state.born(prev).seq.number + 1 }, prev });
+                let seq = Seq { epoch, number: state.born(prev).seq.number + 1 };
+                state.commits.push(Born { seq, prev, parts });
                 let id = state.commits.len() as Id;
                 state.append(Kind::Commit(id));
                 // Its pages were written before it had a record.
@@ -1026,6 +1108,7 @@ impl Model for Database {
                 state.deleted.clear();
             }
             Action::Roll => {
+                state.crossed_a_seal |= matches!(state.writer, Writer::Paged(_));
                 if self.protocol.segment_sealed_before_roll {
                     state.append(Kind::Seal);
                 }
@@ -1075,6 +1158,11 @@ pub mod holds {
     /// Recovery never refuses the files a crash left.
     pub fn every_crash_opens(state: &State) -> bool {
         !state.refused
+    }
+
+    /// What recovery opens is made of whole transactions: none is replayed from some of its records.
+    pub fn what_opens_is_whole_transactions(state: &State) -> bool {
+        !state.corrupt
     }
 
     /// No two commits were ever given the same sequence number.
@@ -1151,6 +1239,26 @@ pub mod holds {
         pub fn before_publishing(state: &State) -> bool {
             left(state) && state.orphan().is_some()
         }
+    }
+
+    /// Recovery replayed a transaction of more than one record.
+    pub fn a_transaction_of_several_records_is_replayed(state: &State) -> bool {
+        state.recovery.is_some_and(|at| at.replayed_parts)
+    }
+
+    /// A transaction went on into the next segment between two of its records.
+    pub fn a_transaction_crosses_a_seal(state: &State) -> bool {
+        state.crossed_a_seal && state.recovery.is_some_and(|at| at.replayed_parts)
+    }
+
+    /// A writer died part-way through a transaction, and the next writer went back over what it wrote.
+    pub fn a_dead_writers_unfinished_transaction_is_written_over(state: &State) -> bool {
+        state.wrote_over_unfinished
+    }
+
+    /// Recovery read a transaction with no commit record, and the session's first record went over it.
+    pub fn recovery_finds_an_unfinished_transaction(state: &State) -> bool {
+        state.recovery.is_some_and(|at| at.unfinished)
     }
 
     /// A writer replayed a dead writer's record and published it.
@@ -1256,14 +1364,23 @@ mod tests {
     use super::{Bounds, Database, Protocol, State};
     use crate::explore::{Check, Finding, Report};
 
-    const NONE: Bounds =
-        Bounds { commits: 0, checkpoints: 0, deaths: 0, die_alls: 0, power_losses: 0, lying_syncs: 0, segments: 0 };
+    const NONE: Bounds = Bounds {
+        commits: 0,
+        checkpoints: 0,
+        deaths: 0,
+        die_alls: 0,
+        power_losses: 0,
+        lying_syncs: 0,
+        segments: 0,
+        parts: 0,
+    };
 
     /// Everything the claims say, of one database.
     fn check(database: &Database) -> Check<'_, Database> {
         Check::new(database)
             .may_end(holds::at_rest)
             .always("every crash opens", holds::every_crash_opens)
+            .always("what opens is whole transactions", holds::what_opens_is_whole_transactions)
             .always("no sequence number is issued twice", holds::no_sequence_number_is_issued_twice)
             .always("what is acknowledged durable is on disk", holds::what_is_acknowledged_is_on_disk)
             .step("no acknowledged commit is lost", holds::no_acknowledged_commit_is_lost)
@@ -1410,6 +1527,36 @@ mod tests {
         held("deleted segments", report);
     }
 
+    /// No commit is too large: a transaction is as many chained records as it needs, the last of them its commit,
+    /// and the journal can leave a segment between any two.
+    // holds: commit.durable-prefix
+    // holds: commit.unfinished-never-replayed
+    #[test]
+    fn a_transaction_of_several_records_is_replayed_whole_or_not_at_all() {
+        let bounds = Bounds { commits: 2, parts: 2, deaths: 1, die_alls: 1, power_losses: 1, segments: 1, ..NONE };
+        let report = check(&design(bounds))
+            .sometimes(
+                "a transaction of several records is replayed",
+                holds::a_transaction_of_several_records_is_replayed,
+            )
+            .sometimes("a transaction crosses a seal", holds::a_transaction_crosses_a_seal)
+            .sometimes(
+                "a dead writer's unfinished transaction is written over",
+                holds::a_dead_writers_unfinished_transaction_is_written_over,
+            )
+            .sometimes("recovery finds an unfinished transaction", holds::recovery_finds_an_unfinished_transaction)
+            .run();
+        held("transactions of several records", report);
+    }
+
+    #[test]
+    fn a_tail_left_past_an_unfinished_transaction_joins_its_records_to_the_next_commit() {
+        let bounds = Bounds { commits: 2, parts: 1, deaths: 1, die_alls: 1, ..NONE };
+        let database = without(|rules| rules.unfinished_written_over = false, bounds);
+        let property = "what opens is whole transactions";
+        assert_eq!(always(&database, property, holds::what_opens_is_whole_transactions), property);
+    }
+
     // holds: open.syncs-nothing
     #[test]
     fn an_open_after_every_process_died_reads_the_page_cache_and_loses_nothing() {
@@ -1522,7 +1669,7 @@ mod tests {
     #[test]
     fn a_tail_that_steps_over_a_torn_record_loses_a_commit_with_the_power_on() {
         let bounds = Bounds { commits: 2, deaths: 1, die_alls: 1, ..NONE };
-        let database = without(|rules| rules.torn_record_written_over = false, bounds);
+        let database = without(|rules| rules.unfinished_written_over = false, bounds);
         let property = "only a power loss loses a commit";
         assert_eq!(step(&database, property, holds::only_a_power_loss_loses_a_commit), property);
     }
