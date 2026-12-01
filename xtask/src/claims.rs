@@ -304,6 +304,12 @@ const CLAIMS: &[Claim] = &[
         &[by(2, Sim)],
     ),
     claim(
+        "reader.starts",
+        "A reader that starts has its snapshot at some time, however long commits and expiries go on, if it and the \
+         writer are each run while they have a step to take.",
+        &[by(1, Model)],
+    ),
+    claim(
         "reader.expired-reads-nothing-reused",
         "A reader whose lease has expired never returns bytes of a page that was reused.",
         &[by(0, Model), by(2, Sim)],
