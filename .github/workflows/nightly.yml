@@ -71,7 +71,10 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri
-      - run: cargo "+$NIGHTLY" miri test -p hardwood-format -p hardwood-reference -p hardwood-sim
+      # A step each, so that a night says which crate its time went to.
+      - run: cargo "+$NIGHTLY" miri test -p hardwood-format
+      - run: cargo "+$NIGHTLY" miri test -p hardwood-reference
+      - run: cargo "+$NIGHTLY" miri test -p hardwood-sim
       - run: cargo "+$NIGHTLY" miri test -p hardwood-kernel --lib
 
   # The crates that may hold `unsafe` (`xtask/src/layers.rs`), their tests run under AddressSanitizer.
@@ -107,6 +110,10 @@ jobs:
           persist-credentials: false
       - run: cargo install cargo-mutants --version 27.1.0 --locked
       - name: mutants
+        env:
+          # A check that fails says so at once and does not first make its list small: a mutant is wrong
+          # everywhere, and shrinking under one is what a timeout was in this job's first run.
+          HARDWOOD_NO_SHRINK: "1"
         run: |
           set +e
           cargo mutants --package hardwood-format --package hardwood-kernel \

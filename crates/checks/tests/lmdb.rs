@@ -31,7 +31,7 @@ use std::thread::JoinHandle;
 use std::{fs, io};
 
 use hardwood_checks::kernel::{Kernel, lift};
-use hardwood_checks::{Drawing, Subject, differs, draw, shrunk};
+use hardwood_checks::{Drawing, Subject, differs, draw, shrinks, shrunk};
 use hardwood_measure::lmdb::{Database, Env, Reading, Writing};
 use hardwood_reference::{Answer, At, Kind, Layout, Op, Range, Refusal};
 
@@ -362,9 +362,8 @@ fn drawn(seed: u64, steps: usize, drawing: &Drawing) -> Vec<Op> {
 fn hold(drawing: &Drawing, seeds: std::ops::RangeInclusive<u64>, steps: usize) {
     for seed in seeds {
         let ops = drawn(seed, steps, drawing);
-        if differs(&Both::new, &ops, drawing, lift).is_none() {
-            continue;
-        }
+        let Some(found) = differs(&Both::new, &ops, drawing, lift) else { continue };
+        assert!(shrinks(), "seed {seed}: the kernel, LMDB and the reference do not answer alike.\n{found}");
         let small = shrunk(&Both::new, &ops, drawing, lift);
         let each = Drawing { sweep_every: 1, ..drawing.clone() };
         let difference = differs(&Both::new, &small, &each, lift).expect("what it shrank to still differs");
