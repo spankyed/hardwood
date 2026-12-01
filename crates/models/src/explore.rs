@@ -8,8 +8,14 @@
 //! - [`Check::sometimes`]: true of at least one state. A model whose interesting states are never reached passes
 //!   every `always` for nothing, and this is what says so.
 //! - [`Check::may_end`]: the states with nothing left to do. Any other state with no action is stuck.
+//! - [`Check::ends`]: true of every state a run ends in. A model bounded by counters has no loop to find, so what
+//!   can be asked of its runs is where they stop: with nothing left half done.
 //!
 //! States are visited in order of distance from the start, so the trace to a broken state is a shortest one.
+//!
+//! A model is better written in three parts, as a [`Parted`]: what the system holds, what the checks keep to judge
+//! it by, and how much of the run's bounds is spent. The compiler then holds what a comment could only ask for:
+//! no step of the protocol reads what only a check should know, and none depends on how much of a bound is left.
 //!
 //! A model with interchangeable parts (which of two writers, which of three extents) has many states that differ
 //! only in which part is which, and [`Model::canonical`] lets one of them be visited for all. A trace is still a
@@ -49,6 +55,86 @@ pub trait Model {
     }
 }
 
+/// A model in three parts that the compiler keeps apart.
+///
+/// A model's state holds three kinds of thing, and only one of them is the system. Some of it is what the checks
+/// keep to judge the system by: what a caller was told, whether something went wrong, what has been seen happen.
+/// Some of it is how much of the run's bounds is used up. Held in one struct, nothing stops a step of the protocol
+/// from reading the first, and then the model passes because it knows what the kernel cannot.
+///
+/// Here each is a type of its own, and each function is given only what it may use. Every `Parted` is a [`Model`],
+/// whose state is the three together.
+pub trait Parted {
+    /// What the system itself holds, the systems under it included: everything a step can read.
+    type System: Clone + Eq + Hash + fmt::Debug;
+    /// What the checks keep to judge the system by. No step reads it.
+    type Ghost: Clone + Eq + Hash + fmt::Debug;
+    /// How much of what a run may do has been done.
+    type Spent: Clone + Eq + Hash + fmt::Debug;
+    /// One thing that can happen, whole.
+    type Action: Clone + fmt::Debug;
+
+    /// The states the system may start in: at least one.
+    fn initial(&self) -> Vec<Whole<Self::System, Self::Ghost, Self::Spent>>;
+    /// Every action that may happen: what the system allows, within what is left of the bounds. In the same order
+    /// each time it is asked.
+    fn actions(&self, system: &Self::System, spent: &Self::Spent) -> Vec<Self::Action>;
+    /// The system after an action that [`Parted::actions`] gave for it.
+    fn step(&self, system: &Self::System, action: &Self::Action) -> Self::System;
+    /// What the checks keep, after an action took the system from `before` to `after`.
+    fn note(
+        &self,
+        ghost: &Self::Ghost,
+        before: &Self::System,
+        action: &Self::Action,
+        after: &Self::System,
+    ) -> Self::Ghost;
+    /// How much is spent once an action has happened.
+    fn spend(&self, spent: &Self::Spent, action: &Self::Action) -> Self::Spent;
+
+    /// As [`Model::canonical`]: the state visited for `state` and every state like it.
+    fn canonical(
+        &self,
+        state: Whole<Self::System, Self::Ghost, Self::Spent>,
+    ) -> Whole<Self::System, Self::Ghost, Self::Spent> {
+        state
+    }
+}
+
+/// The three parts of a [`Parted`] model's state together: what a check is given.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Whole<System, Ghost, Spent> {
+    /// What the system holds.
+    pub system: System,
+    /// What the checks keep.
+    pub ghost: Ghost,
+    /// How much of the bounds is spent.
+    pub spent: Spent,
+}
+
+impl<P: Parted> Model for P {
+    type State = Whole<P::System, P::Ghost, P::Spent>;
+    type Action = P::Action;
+
+    fn initial(&self) -> Vec<Self::State> {
+        Parted::initial(self)
+    }
+
+    fn actions(&self, state: &Self::State) -> Vec<Self::Action> {
+        Parted::actions(self, &state.system, &state.spent)
+    }
+
+    fn apply(&self, state: &Self::State, action: &Self::Action) -> Self::State {
+        let system = self.step(&state.system, action);
+        let ghost = self.note(&state.ghost, &state.system, action, &system);
+        Whole { system, ghost, spent: self.spend(&state.spent, action) }
+    }
+
+    fn canonical(&self, state: Self::State) -> Self::State {
+        Parted::canonical(self, state)
+    }
+}
+
 type OfState<'m, M> = Box<dyn Fn(&<M as Model>::State) -> bool + 'm>;
 type OfStep<'m, M> = Box<dyn Fn(&<M as Model>::State, &<M as Model>::Action, &<M as Model>::State) -> bool + 'm>;
 
@@ -58,6 +144,7 @@ pub struct Check<'m, M: Model> {
     always: Vec<(&'static str, OfState<'m, M>)>,
     steps: Vec<(&'static str, OfStep<'m, M>)>,
     sometimes: Vec<(&'static str, OfState<'m, M>)>,
+    ends: Vec<(&'static str, OfState<'m, M>)>,
     may_end: Option<OfState<'m, M>>,
     limit: usize,
 }
@@ -68,7 +155,15 @@ impl<'m, M: Model> Check<'m, M> {
 
     /// A check of `model` with nothing yet to hold: every state must still have an action.
     pub fn new(model: &'m M) -> Self {
-        Self { model, always: Vec::new(), steps: Vec::new(), sometimes: Vec::new(), may_end: None, limit: Self::LIMIT }
+        Self {
+            model,
+            always: Vec::new(),
+            steps: Vec::new(),
+            sometimes: Vec::new(),
+            ends: Vec::new(),
+            may_end: None,
+            limit: Self::LIMIT,
+        }
     }
 
     /// `holds` is true of every reachable state.
@@ -90,6 +185,12 @@ impl<'m, M: Model> Check<'m, M> {
     /// `holds` is true of at least one reachable state.
     pub fn sometimes(mut self, property: &'static str, holds: impl Fn(&M::State) -> bool + 'm) -> Self {
         self.sometimes.push((property, Box::new(holds)));
+        self
+    }
+
+    /// `holds` is true of every state a run ends in: every state with no action, of those that may have none.
+    pub fn ends(mut self, property: &'static str, holds: impl Fn(&M::State) -> bool + 'm) -> Self {
+        self.ends.push((property, Box::new(holds)));
         self
     }
 
@@ -146,9 +247,15 @@ impl<'m, M: Model> Check<'m, M> {
             let state = Rc::clone(&seen.states[from]);
             let state = &*state;
             let actions = self.model.actions(state);
-            if actions.is_empty() && !self.may_end.as_ref().is_some_and(|ends| ends(state)) {
-                let trace = seen.trace(from);
-                return seen.report(Finding::Stuck { trace });
+            if actions.is_empty() {
+                if !self.may_end.as_ref().is_some_and(|ends| ends(state)) {
+                    let trace = seen.trace(from);
+                    return seen.report(Finding::Stuck { trace });
+                }
+                if let Some((property, _)) = self.ends.iter().find(|(_, holds)| !holds(state)) {
+                    let trace = seen.trace(from);
+                    return seen.report(Finding::Broken { property, trace });
+                }
             }
             for action in actions {
                 let to = self.model.apply(state, &action);
@@ -295,7 +402,8 @@ pub enum Finding<M: Model> {
     /// Every reachable state was visited, every `always` and `step` held, every `sometimes` was reached, and no
     /// state was stuck.
     Holds,
-    /// An `always` is false of the last state of `trace`, or a `step` of its last move.
+    /// An `always` is false of the last state of `trace`, or a `step` of its last move, or an `ends` of the state
+    /// a run ended in.
     Broken {
         /// The property as it was named to the check.
         property: &'static str,
@@ -379,7 +487,7 @@ pub(crate) fn reached<M: Model>(model: &M, one_for_many: bool) -> std::collectio
 
 #[cfg(test)]
 mod tests {
-    use super::{Check, Finding, Model, reached};
+    use super::{Check, Finding, Model, Parted, Whole, reached};
 
     /// Two counters, either of which may be stepped up to a bound. Which is which makes no difference, and with
     /// `one_for_both` the pair is visited smaller one first, for both ways round.
@@ -473,6 +581,67 @@ mod tests {
             let report = check(&pair).always("the counters are less than three apart", apart).run();
             assert_eq!(walked(&pair, &report), [3, 0]);
         }
+    }
+
+    /// A light that is switched on and off, some number of times. The switch is the system; whether it was ever
+    /// on is what a check keeps; and how many times it may still be thrown is the bound.
+    struct Light {
+        throws: u8,
+    }
+
+    impl Parted for Light {
+        type System = bool;
+        type Ghost = bool;
+        type Spent = u8;
+        type Action = ();
+
+        fn initial(&self) -> Vec<Whole<bool, bool, u8>> {
+            vec![Whole { system: false, ghost: false, spent: 0 }]
+        }
+
+        fn actions(&self, _: &bool, spent: &u8) -> Vec<()> {
+            if *spent < self.throws { vec![()] } else { Vec::new() }
+        }
+
+        fn step(&self, on: &bool, (): &()) -> bool {
+            !on
+        }
+
+        fn note(&self, was_on: &bool, _: &bool, (): &(), on: &bool) -> bool {
+            *was_on || *on
+        }
+
+        fn spend(&self, spent: &u8, (): &()) -> u8 {
+            spent + 1
+        }
+    }
+
+    #[test]
+    fn a_model_in_three_parts_is_a_model_whose_state_is_the_three_together() {
+        let light = Light { throws: 3 };
+        let report = Check::new(&light)
+            .may_end(|state| state.spent == 3)
+            .always("what was noted follows the switch", |state| state.ghost || !state.system)
+            .sometimes("it was on and is off", |state| state.ghost && !state.system)
+            .run();
+        report.assert_holds();
+        // Off; on; off having been on; on again.
+        assert_eq!((report.states, report.depth), (4, 3));
+    }
+
+    #[test]
+    fn where_a_run_ends_is_held_to_what_is_asked_of_it_and_the_way_there_given() {
+        let light = Light { throws: 3 };
+        let check = || Check::new(&light).may_end(|state| state.spent == 3);
+        check().ends("it was switched on at some time", |state| state.ghost).run().assert_holds();
+        // It ends on, three throws from off; and a state that does not end is not asked.
+        let report = check().ends("it ends off", |state| !state.system).run();
+        let Finding::Broken { property, trace } = &report.finding else { panic!("{report}") };
+        assert_eq!((*property, trace.steps.len()), ("it ends off", 3));
+        assert!(trace.last().system);
+        // A state with no action that may not end is stuck, whatever is asked of an end.
+        let stuck = Check::new(&light).ends("anything", |_| true).run();
+        assert!(matches!(stuck.finding, Finding::Stuck { .. }), "{stuck}");
     }
 
     #[test]

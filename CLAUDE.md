@@ -17,7 +17,8 @@ is what to know before changing it. Nothing of the kernel is built: stage 0 of `
 - `crates/models` is the explorer (`explore`), which visits every state of a small model, and the protocol models,
   one file each: `journal`, `staging`, `session`, `poison`, `failed_sync`, `reclaim`, `stamps`. A model's `Protocol` has a field for each
   rule of the design it depends on, and a test that turns the rule off and asserts the break. A rule added to the
-  design is added there the same way.
+  design is added there the same way. A new model is an `explore::Parted`: its system, what the checks keep, and
+  what is spent of its bounds are three types, and `step` is given the first alone.
 - `records/` will hold readings, each file named for the claim it is a reading for. It is not there until the first
   one is.
 
