@@ -26,3 +26,7 @@ unimplemented = "deny"
 # Backtraces and panics keep their files and lines; nothing here is debugged by stepping through locals.
 [profile.dev]
 debug = "line-tables-only"
+
+# The models visit millions of states: unoptimized, a run of them takes minutes.
+[profile.test]
+opt-level = 3

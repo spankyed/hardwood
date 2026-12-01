@@ -87,6 +87,11 @@ const CLAIMS: &[Claim] = &[
         &[by(0, Model), by(3, Sim)],
     ),
     claim(
+        "checkpoint.stalled-blocks-none",
+        "A checkpointer stalled or dead at any step keeps no other process from checkpointing.",
+        &[by(0, Model), by(2, Sim)],
+    ),
+    claim(
         "sequence.never-reissued",
         "A sequence number is never issued twice, across any recovery.",
         &[by(0, Model), by(2, Sim)],

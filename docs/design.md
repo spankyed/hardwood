@@ -29,7 +29,7 @@ A database is one data file of fixed-size pages, a journal beside it, and a lock
 
 - **Data file.** Two alternating checkpoint metas at the head, then pages. Each meta carries a magic value, a format version and the journal position it pairs with; an unknown version is refused, and so is a file with pages but no valid meta. Page size is chosen at creation and doesn't follow the OS.
 - **Journal.** Append-only segment files. [Commit, durability and recovery](#commit-durability-and-recovery) covers it.
-- **Lock file.** Shared memory holding the current commit's roots, an in-progress word, reader slots, the committed, durable and checkpoint sequence numbers, a poison flag and a wake word. Reached only through atomics.
+- **Lock file.** Shared memory holding the current commit's roots, an in-progress word, reader slots, the committed, durable and checkpoint sequence numbers, a checkpoint install that is pending, a poison flag and a wake word. Reached only through atomics.
 
 **Pages**
 
@@ -43,7 +43,7 @@ A database is one data file of fixed-size pages, a journal beside it, and a lock
 - **Catalog.** A tree of named trees. An entry holds the root, the flags (journaled or derived), the summary id and the creating commit. There is no handle table and no tree limit.
 - **Counts, always.** Every tree answers `count(range)`, `rank(key)` and `select(n)` in O(log n). That gives exact selectivity to a planner, O(log n) offsets, medians and uniform samples.
 - **Summaries, when registered.** A summary is a fixed-size value with a `lift(key, value)` and an associative `combine`. Built in: min and max of a fixed-width field, exact 128-bit integer sum, and block-max for postings. A scan can skip any subtree its summary rules out. A summary id carries a version, and a tree whose id and version aren't registered in this process opens read-only.
-- **Changed-since.** A parent's stamp is the newest stamp beneath it, so `changed_since(range, seq)` prunes every subtree at or below `seq`. It finds what changed in O(changed × log n) with no log at all. It reads interval stamps, and each catalog entry records when its root was last swapped, so a removed leaf, a range delete and a replaced tree all count as changes.
+- **Changed-since.** A parent's stamp is the newest stamp beneath it, so `changed_since(range, seq)` prunes every subtree at or below `seq`. It finds what changed in O(changed × log n) with no log at all. It reads two more stamps, because a subtree's own stamp misses two kinds of change. An entry whose interval stamp is newer than `seq` counts as changed over its whole range: a removed leaf or a subtree a range delete cut out leaves a neighbouring entry covering its keys, and that neighbour's page was not rewritten. And each catalog entry records the commit that last made its root a page that commit did not write: a tree swapped in, and also a root with one child left giving way to that child, whose page is older than the delete that caused it.
 
 **Values**
 
@@ -79,7 +79,7 @@ A commit is visible when its roots are published and durable when its journal re
 
 **Durability**, outside the lock:
 
-- A process that needs durability syncs the journal to its tail and publishes the durable sequence number. One sync covers every commit appended before it began. That is group commit across processes, which LMDB cannot do.
+- A process that needs durability notes the committed sequence number, syncs the journal, and publishes the number it noted as durable. It never publishes the number it finds when the sync returns: a commit published while the sync ran may not be on disk. One sync covers every commit published before it began. That is group commit across processes, which LMDB cannot do.
 - A commit is acknowledged by a sync its own process issued, or by one from a process that had the journal open before the record was appended. Linux reports a writeback error once per open descriptor, so a later opener's sync could miss it.
 - `commit` returns `{ seq, durable }`. Waiting on `durable` before returning is strict mode. Not waiting is all that grouped mode ever was.
 - Syncs run back to back while unsynced commits exist. The durability lag is about two sync times (4 ms each on an M1 Pro), not v1's one second.
@@ -91,33 +91,45 @@ A commit is visible when its roots are published and durable when its journal re
 2. Fill and sync them outside the lock.
 3. Link them to their key in a second journaled commit.
 
-Recovery reserves every extent the journal tail names before it replays anything, so replay can't allocate over them. An unlinked reservation is reclaimed at the next checkpoint.
+An ordinary commit's record names no pages: replay allocates again and may choose differently. So during replay an extent that a record still to be replayed names is given to nothing but that record, and replay can't put pages over a value's bytes. Reserving the named extents once before replay starts is not enough: a reservation freed part-way through the tail would hand its extent to the next replayed commit, ahead of the record that reserves it again.
+
+A reservation that is never linked is freed only when its writer is dead. While other processes live, the next writer that finds the reservation's owner gone frees it in a journaled commit of its own. Recovery frees every one left when replay ends, since it runs only when no process is. A checkpoint carries reservations as they are: freeing one that is still being filled would give its extent to someone else.
 
 **Checkpoint**, in the background:
 
 1. Note the committed sequence number C and its roots.
-2. Sync the data file.
-3. Write the other checkpoint meta with C's roots, the journal position and the chain hash at C. Sync it.
-4. Journal segments at or before C become deletable.
+2. Make the journal durable through C: wait for the durable sequence number to reach C, or sync. A meta must never name a journal position the disk doesn't have, or a power loss leaves a data file its own journal doesn't reach, which recovery refuses.
+3. Sync the data file.
+4. Install the other checkpoint meta with C's roots, the journal position and the chain hash at C, as below.
+5. Journal segments at or before C become deletable.
+
+**Installing a meta** is three moves, and only the first is the checkpointer's alone:
+
+1. Under the writer lock: if no install is pending and the published checkpoint is still the one this checkpoint started from, write the meta that does not hold the newest durable checkpoint and mark the install pending in the lock file. Otherwise give up; another checkpoint got there first.
+2. Sync the meta.
+3. Publish the checkpoint sequence number and clear the mark. Only then is the journal trimmed.
+
+Any process that finds an install pending finishes it first: sync, publish, clear, trim. So a checkpointer that stalls or dies at any step blocks no other, and a meta is never overwritten while it is the only durable one or about to become it. Comparing the checkpoint sequence number alone does not give that, wherever the compare is put: published at the write, the next checkpoint overwrites the only meta on disk; published after the sync, two checkpoints write the same meta and the older can win; compared only at the publish, a late write tears the newest durable meta.
 
 - **Pin rule.** Pages reachable from the newest durable checkpoint aren't reused until a newer one is durable.
 - **Backpressure.** A checkpoint is forced when retained pages or journal size pass a bound. This is v1's `max(16 MiB, file/4)` rule, built in.
-- **Large commits are barriers.** A commit over a size bound writes a record with no operations. Nothing after it is acknowledged durable until a checkpoint at or after it is durable, and replay stops at a barrier that has no such checkpoint.
-- **Leases are advisory.** A checkpoint lease only prevents duplicate work. The meta is installed by compare-and-put of the checkpoint sequence number, so a stalled checkpointer blocks nobody.
+- **Large commits are barriers.** A commit over a size bound writes a record with no operations. Nothing at or after it is acknowledged durable until a checkpoint at or after it is durable, and replay stops at a barrier that has no such checkpoint. So a commit is acknowledged once the journal is durable through it and the newest checkpoint is at or after the last large commit at or before it. Until that checkpoint a large commit is published and cannot be made again: if every process dies first, it and every commit after it are gone, with the power on or off.
+- **Leases are advisory.** A checkpoint lease only prevents duplicate work. What keeps two checkpoints safe is the install above, and it is also why a stalled checkpointer blocks nobody.
 
 **Recovery** runs under the recovery lock when an opener finds no live process and no clean-close mark, or finds the poison flag:
 
-1. Take the newest checkpoint meta whose own checksum verifies.
-2. Walk every page stamped since the previous checkpoint and verify it against the checksum and stamp its parent holds. That is one interval of writes, not the whole file.
-3. Check that the journal continues from the position and chain hash the meta names. A data file copied without its journal after an unclean exit is refused, not opened silently at the checkpoint.
-4. Reserve every extent the tail names. Replay the tail in order through the normal write path, stopping at the first broken link or at a barrier.
-5. Start a new epoch. Sequence numbers carry an epoch that recovery advances durably, so no sequence number or stamp is ever issued twice, even when unsynced commits were lost.
-6. Bring index trees forward from their watermarks, as [Derived indexes](#derived-indexes) describes.
-7. Write a fresh checkpoint and open.
+1. Sync the journal and the data file as they are. On the boot the processes died in, recovery reads the page cache, which can hold a meta that never reached the disk. Trusting it and then writing the other meta would overwrite the only one the disk has.
+2. Take the newest checkpoint meta whose own checksum verifies.
+3. Walk every page stamped since the previous checkpoint and verify it against the checksum and stamp its parent holds. That is one interval of writes, not the whole file. A meta that verifies over pages that don't is damage, not a crash, because the data file was synced before the meta was written. The database is refused: the other meta is no fallback, since its journal has been trimmed.
+4. Check that the journal continues from the position and chain hash the meta names. A data file copied without its journal after an unclean exit is refused, not opened silently at the checkpoint.
+5. Replay the tail in order through the normal write path, keeping every extent a record still ahead names for that record, and stopping at the first broken link or at a barrier. What lies past the stop is discarded. A discarded record can still be on disk after a later crash; the chain hash is what keeps it from being replayed onto a history it doesn't belong to.
+6. Start a new epoch. Sequence numbers carry an epoch that recovery advances durably, so no sequence number or stamp is ever issued twice, even when unsynced commits were lost.
+7. Bring index trees forward from their watermarks, as [Derived indexes](#derived-indexes) describes.
+8. Write a fresh checkpoint, by the same steps as any other, and open only once its meta is synced. It carries the new epoch, and the journal behind it is trimmed at the open; a database opened on an unsynced checkpoint is refused after the next power loss.
 
 | Failure | What the kernel does | What callers see |
 | --- | --- | --- |
-| A writer dies mid-commit, others alive | The in-progress word is set. The next writer replays a complete tail record or discards a torn one | Readers never saw it. A complete record is a commit |
+| A writer dies mid-commit, others alive | The in-progress word is set. The next writer discards a torn record at the tail, or writes a complete one's pages and publishes it, then clears the word | Readers never saw it. A complete record is a commit |
 | Every process dies, same boot or not | Recovery, as above | Every commit acknowledged durable is there, plus any later ones whose records reached disk in order |
 | A sync fails | Poison flag for every process; no further commits; recovery at next open | An error on that commit. Nothing later is acknowledged |
 | A write fails after the record was appended | Poison, as above | "Committed or unknown", never "aborted" |
@@ -140,7 +152,7 @@ Every cross-process wait is on a lock the kernel releases at death, or on a word
 
 - **Writer lock.** `flock` on macOS, an open-file-description lock on Linux, `LockFileEx` on Windows. macOS only made open-file-description locks public in macOS 14, so `flock` is the portable choice there.
 - **Close-on-exec, always.** These locks belong to the open file description, so a spawned child that inherited the descriptor would keep the lock alive after its parent died.
-- **Leases.** Leases for checkpointing and maintenance only prevent duplicate work. Their results are installed by compare-and-put under the writer lock, so a stalled holder blocks nobody. Each lock is its own small file, because flock has no byte ranges and POSIX range locks drop when any descriptor in the process closes. The set is: writer, recovery, a liveness lock every process holds shared for its lifetime, and one per process for its reader slots.
+- **Leases.** Leases for checkpointing and maintenance only prevent duplicate work. A maintainer's result is installed by compare-and-put under the writer lock, and a checkpoint's by its own install; either way a stalled holder blocks nobody. Each lock is its own small file, because flock has no byte ranges and POSIX range locks drop when any descriptor in the process closes. The set is: writer, recovery, a liveness lock every process holds shared for its lifetime, and one per process for its reader slots.
 - **One environment per file per process.** A process-wide registry keyed by device and inode hands every opener the same environment. A second open in the same process, or from a worker thread, just works. The app's planned code index wants exactly that.
 
 **Readers**
@@ -220,7 +232,7 @@ Every read goes through one door that never creates a Rust reference into the ma
 
 The read set of a query is then a fact the kernel reports, not something each operator must remember to record. A watch is that read set plus the snapshot's sequence number.
 
-**Invalidation becomes one rule.** A watch is stale when any of its ranges has a stamp newer than its snapshot. Fan-out is an interval index of watch ranges, stabbed by each commit's dirty ranges. It is exact to the key for journaled trees, as v2's read sets are today. Only the stamp check is conservative, at leaf granularity, and elmdb already drops a re-run whose result hash is unchanged. It cannot miss, because both sides are produced by the tree, not by code that mirrors it.
+**Invalidation becomes one rule.** A watch is stale when any of its ranges has a stamp newer than its snapshot. Fan-out is an interval index of watch ranges, stabbed by each commit's dirty ranges. It is exact to the key for journaled trees, as v2's read sets are today. Only the stamp check is conservative: a leaf is one unit, and so is an entry whose interval moved. elmdb already drops a re-run whose result hash is unchanged. It cannot miss, because both sides are produced by the tree, not by code that mirrors it.
 
 **Other processes.** They tail the journal for dirty ranges. One that falls behind the journal's retention checks its watches by stamp. Nothing falls back to invalidating everything, and there is no 4,096-commit window.
 
@@ -268,7 +280,7 @@ Precedent: Lucene and Tantivy segments for text; FreshDiskANN and LanceDB for ve
 
 ## Verification
 
-Every guarantee has a check that fails if the guarantee breaks, and the protocol models are written before the code they model.
+Every guarantee has a check that fails if the guarantee breaks, and the protocol models are written before the code they model. The models of commit, checkpoint and recovery, of two checkpointers, of reclamation, of stamps and of staged values are in `crates/models`, and each rule above that a model was run without is a test there.
 
 | Guarantee | Held by |
 | --- | --- |
