@@ -19,26 +19,36 @@
 
 use hardwood_kernel::store;
 use hardwood_kernel::tree::{self, Db, Error};
-use hardwood_reference::{Answer, At, Kind, Op, Refusal};
+use hardwood_reference::{Answer, At, Field, Kind, Layout, Op, Refusal};
 use hardwood_sim::{Refusing, Sim};
 
 use crate::Subject;
 
 /// The kinds of operation the kernel has so far.
-pub const KINDS: [Kind; 13] = [
+pub const KINDS: [Kind; 23] = [
     Kind::Begin,
     Kind::Commit,
     Kind::Abort,
     Kind::Hold,
     Kind::LetGo,
+    Kind::Create,
+    Kind::Drop,
+    Kind::Rename,
+    Kind::Swap,
     Kind::Put,
     Kind::InsertIfAbsent,
     Kind::CompareAndPut,
     Kind::Delete,
+    Kind::DeleteRange,
     Kind::Trees,
     Kind::Get,
     Kind::Scan,
     Kind::Count,
+    Kind::Rank,
+    Kind::Select,
+    Kind::Sum,
+    Kind::LeastAndGreatest,
+    Kind::ContentHash,
 ];
 
 /// What the content hash is a sum of, for the reference to be given: the kernel's own.
@@ -92,6 +102,13 @@ fn at(at: At) -> tree::At {
     }
 }
 
+/// The reference's layout as the kernel's. The two are kept as two types on purpose, so that what a sound field
+/// is is said twice and compared here, and not once and agreed with itself.
+fn of_layout(layout: Layout) -> tree::Layout {
+    let field = |field: Field| tree::Field { at: field.at, width: field.width };
+    tree::Layout { sum: layout.sum.map(field), least_and_greatest: layout.least_and_greatest.map(field) }
+}
+
 /// What the kernel returned as an answer: a refusal the contract has, or a failure that is no answer.
 fn answered<T>(returned: Result<T, Error>, answer: impl FnOnce(T) -> Answer) -> Result<Answer, Failed> {
     match returned {
@@ -99,6 +116,11 @@ fn answered<T>(returned: Result<T, Error>, answer: impl FnOnce(T) -> Answer) -> 
         Err(Error::NoWrite) => Ok(Answer::Refused(Refusal::NoWrite)),
         Err(Error::WriteOpen) => Ok(Answer::Refused(Refusal::WriteOpen)),
         Err(Error::NoSuchHold) => Ok(Answer::Refused(Refusal::NoSuchHold)),
+        Err(Error::NoSuchTree) => Ok(Answer::Refused(Refusal::NoSuchTree)),
+        Err(Error::TreeThere) => Ok(Answer::Refused(Refusal::TreeThere)),
+        Err(Error::FieldUnsound) => Ok(Answer::Refused(Refusal::FieldUnsound)),
+        Err(Error::ValueLacksField) => Ok(Answer::Refused(Refusal::ValueLacksField)),
+        Err(Error::NoSuchSummary) => Ok(Answer::Refused(Refusal::NoSuchSummary)),
         Err(Error::Store(store::Error::System(_))) => Err(Failed::Refused),
         Err(failed) => Err(Failed::Otherwise(format!("{failed:?}"))),
     }
@@ -148,12 +170,24 @@ impl Kernel {
                 answered(db.compare_and_put(tree, key, expected.as_deref(), new.as_deref()), Answer::Did)
             }
             Op::Delete { tree, key } => answered(db.delete(tree, key), Answer::Was),
+            Op::DeleteRange { tree, range } => answered(db.delete_range(tree, range), Answer::Number),
+            Op::Create { tree, layout } => answered(db.create_tree(tree, of_layout(*layout)), |()| Answer::Done),
+            Op::Drop { tree } => answered(db.drop_tree(tree), Answer::Was),
+            Op::Rename { from, to } => answered(db.rename(from, to), |()| Answer::Done),
+            Op::Swap { one, other } => answered(db.swap(one, other), |()| Answer::Done),
             Op::Trees { at: read } => answered(db.trees(at(*read)), Answer::Names),
             Op::Get { at: read, tree, key } => answered(db.get(at(*read), tree, key), Answer::Value),
             Op::Scan { at: read, tree, range, backward, limit } => {
                 answered(db.scan(at(*read), tree, range, *backward, *limit), Answer::Pairs)
             }
             Op::Count { at: read, tree, range } => answered(db.count(at(*read), tree, range), Answer::Number),
+            Op::Rank { at: read, tree, key } => answered(db.rank(at(*read), tree, key), Answer::Number),
+            Op::Select { at: read, tree, n } => answered(db.select(at(*read), tree, *n), Answer::Pair),
+            Op::Sum { at: read, tree, range } => answered(db.sum(at(*read), tree, range), Answer::Sum),
+            Op::LeastAndGreatest { at: read, tree, range } => {
+                answered(db.least_and_greatest(at(*read), tree, range), Answer::LeastAndGreatest)
+            }
+            Op::ContentHash { at: read, tree } => answered(db.content_hash(at(*read), tree), Answer::Hash),
             other => {
                 Err(Failed::Otherwise(format!("the kernel has no {:?} yet, and it was asked for one", other.kind())))
             }
