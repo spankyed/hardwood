@@ -18,7 +18,7 @@
 //! What the model leaves out: values (a key is there or not), merging two half-empty leaves (the leaf that takes
 //! the keys is rewritten, so its own stamp covers it), and more than one named tree.
 
-use crate::explore::Model;
+use crate::explore::{Parted, Whole};
 
 /// The stamps `changed_since` reads beyond a page's own. [`Protocol::DESIGN`] is both.
 #[derive(Clone, Copy, Debug)]
@@ -132,21 +132,36 @@ pub enum Action {
     Swap,
 }
 
-/// Everything that tells one moment from another.
+/// What the system holds: the tree, its catalog entry, and a tree being built aside.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct State {
-    /// The commit that made this state.
+pub struct System {
+    /// The commit that made this tree.
     seq: u8,
     root: Node,
     /// The commit that last made the root a page it did not write.
     swapped: u8,
     staged: Option<Node>,
+}
+
+/// What the checks keep.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Ghost {
     /// The keys the tree held after each commit: what a snapshot at that commit reads.
     history: Vec<Keys>,
     /// What has happened to the tree, for the checks that it did.
     seen: Seen,
 }
 
+/// How much of what [`Stamped`] allows has happened.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Spent {
+    commits: u8,
+}
+
+/// Everything that tells one moment from another.
+pub type State = Whole<System, Ghost, Spent>;
+
+/// What a commit did to the tree's shape, or what all of them have.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 struct Seen {
     split: bool,
@@ -154,6 +169,18 @@ struct Seen {
     cut: bool,
     collapsed: bool,
     swapped: bool,
+}
+
+impl Seen {
+    fn and(self, more: Seen) -> Seen {
+        Seen {
+            split: self.split || more.split,
+            absorbed: self.absorbed || more.absorbed,
+            cut: self.cut || more.cut,
+            collapsed: self.collapsed || more.collapsed,
+            swapped: self.swapped || more.swapped,
+        }
+    }
 }
 
 impl Stamped {
@@ -270,11 +297,11 @@ impl Stamped {
     }
 
     /// Whether `[from, to)` may hold something other than it held at commit `since`.
-    pub fn changed_since(&self, state: &State, (from, to): (u8, u8), since: u8) -> bool {
-        if self.protocol.root_swap_stamped && state.swapped > since {
+    pub fn changed_since(&self, system: &System, (from, to): (u8, u8), since: u8) -> bool {
+        if self.protocol.root_swap_stamped && system.swapped > since {
             return true;
         }
-        state.root.stamp() > since && self.walk(&state.root, (0, self.keys), (from, to), since)
+        system.root.stamp() > since && self.walk(&system.root, (0, self.keys), (from, to), since)
     }
 
     /// The same of a node whose stamp is newer than `since`.
@@ -302,27 +329,68 @@ impl Stamped {
     }
 }
 
-impl Model for Stamped {
-    type State = State;
+impl Stamped {
+    /// The tree after a commit, and what the commit did to its shape.
+    fn commit(&self, system: &System, action: &Action) -> (System, Seen) {
+        let mut system = system.clone();
+        system.seq += 1;
+        let (seq, mut seen) = (system.seq, Seen::default());
+        let whole = (0, self.keys);
+        match *action {
+            Action::Put(key) => {
+                if let Some((low, child)) = self.put(&mut system.root, key, seq, &mut seen) {
+                    let lower = std::mem::replace(&mut system.root, Node::Leaf { stamp: seq, keys: 0 });
+                    let entry = |low, child| Entry { low, child_stamp: seq, interval_stamp: seq, child };
+                    system.root = Node::Branch { stamp: seq, entries: vec![entry(0, lower), entry(low, child)] };
+                }
+            }
+            Action::Delete(key) => {
+                self.delete(&mut system.root, whole, (key, key + 1), seq, &mut seen);
+            }
+            Action::DeleteRange { from, to } => {
+                self.delete(&mut system.root, whole, (from, to), seq, &mut seen);
+            }
+            Action::Stage(set) => system.staged = Some(self.bulk(self.staged_sets()[usize::from(set)], seq)),
+            Action::Swap => {
+                system.root = system.staged.take().expect("a tree was built aside");
+                system.swapped = seq;
+                seen.swapped = true;
+            }
+        }
+        // A root left with one child gives way to it, and that child's page is older than this commit.
+        loop {
+            match &mut system.root {
+                Node::Branch { entries, .. } if entries.len() == 1 => {
+                    system.root = entries.remove(0).child;
+                    system.swapped = seq;
+                    seen.collapsed = true;
+                }
+                Node::Branch { entries, .. } if entries.is_empty() => system.root = Node::Leaf { stamp: seq, keys: 0 },
+                _ => break,
+            }
+        }
+        (system, seen)
+    }
+}
+
+impl Parted for Stamped {
+    type System = System;
+    type Ghost = Ghost;
+    type Spent = Spent;
     type Action = Action;
 
     fn initial(&self) -> Vec<State> {
-        vec![State {
-            seq: 0,
-            root: Node::Leaf { stamp: 0, keys: 0 },
-            swapped: 0,
-            staged: None,
-            history: vec![0],
-            seen: Seen::default(),
-        }]
+        let system = System { seq: 0, root: Node::Leaf { stamp: 0, keys: 0 }, swapped: 0, staged: None };
+        let ghost = Ghost { history: vec![0], seen: Seen::default() };
+        vec![Whole { system, ghost, spent: Spent::default() }]
     }
 
-    fn actions(&self, state: &State) -> Vec<Action> {
+    fn actions(&self, system: &System, spent: &Spent) -> Vec<Action> {
         let mut actions = Vec::new();
-        if state.seq == self.commits {
+        if spent.commits == self.commits {
             return actions;
         }
-        let held = state.root.keys();
+        let held = system.root.keys();
         for key in 0..self.keys {
             actions.push(if held & (1 << key) == 0 { Action::Put(key) } else { Action::Delete(key) });
         }
@@ -333,7 +401,7 @@ impl Model for Stamped {
             }
         }
         if self.swaps {
-            match state.staged {
+            match system.staged {
                 None => actions.extend((0..3).map(Action::Stage)),
                 Some(_) => actions.push(Action::Swap),
             }
@@ -341,47 +409,21 @@ impl Model for Stamped {
         actions
     }
 
-    fn apply(&self, state: &State, action: &Action) -> State {
-        let mut state = state.clone();
-        state.seq += 1;
-        let (seq, mut seen) = (state.seq, state.seen);
-        let whole = (0, self.keys);
-        match *action {
-            Action::Put(key) => {
-                if let Some((low, child)) = self.put(&mut state.root, key, seq, &mut seen) {
-                    let lower = std::mem::replace(&mut state.root, Node::Leaf { stamp: seq, keys: 0 });
-                    let entry = |low, child| Entry { low, child_stamp: seq, interval_stamp: seq, child };
-                    state.root = Node::Branch { stamp: seq, entries: vec![entry(0, lower), entry(low, child)] };
-                }
-            }
-            Action::Delete(key) => {
-                self.delete(&mut state.root, whole, (key, key + 1), seq, &mut seen);
-            }
-            Action::DeleteRange { from, to } => {
-                self.delete(&mut state.root, whole, (from, to), seq, &mut seen);
-            }
-            Action::Stage(set) => state.staged = Some(self.bulk(self.staged_sets()[usize::from(set)], seq)),
-            Action::Swap => {
-                state.root = state.staged.take().expect("a tree was built aside");
-                state.swapped = seq;
-                seen.swapped = true;
-            }
-        }
-        // A root left with one child gives way to it, and that child's page is older than this commit.
-        loop {
-            match &mut state.root {
-                Node::Branch { entries, .. } if entries.len() == 1 => {
-                    state.root = entries.remove(0).child;
-                    state.swapped = seq;
-                    seen.collapsed = true;
-                }
-                Node::Branch { entries, .. } if entries.is_empty() => state.root = Node::Leaf { stamp: seq, keys: 0 },
-                _ => break,
-            }
-        }
-        state.history.push(state.root.keys());
-        state.seen = seen;
-        state
+    fn step(&self, system: &System, action: &Action) -> System {
+        self.commit(system, action).0
+    }
+
+    /// The commit is made again from the tree as it was, for what it did to the tree's shape: a step says what
+    /// the tree is, and not how it came to be.
+    fn note(&self, ghost: &Ghost, before: &System, action: &Action, after: &System) -> Ghost {
+        let (_, did) = self.commit(before, action);
+        let mut history = ghost.history.clone();
+        history.push(after.root.keys());
+        Ghost { history, seen: ghost.seen.and(did) }
+    }
+
+    fn spend(&self, spent: &Spent, _: &Action) -> Spent {
+        Spent { commits: spent.commits + 1 }
     }
 }
 
@@ -392,11 +434,11 @@ pub mod holds {
     /// Where `changed_since(range, S)` says no, the range holds what it held at `S`: for every range and every `S`.
     pub fn a_stamp_never_hides_a_change(model: &Stamped) -> impl Fn(&State) -> bool + '_ {
         move |state| {
-            let now = state.root.keys();
-            (0..=state.seq).all(|since| {
-                let then = state.history[usize::from(since)];
+            let now = state.system.root.keys();
+            (0..=state.system.seq).all(|since| {
+                let then = state.ghost.history[usize::from(since)];
                 model.ranges().all(|(from, to)| {
-                    model.changed_since(state, (from, to), since) || (now ^ then) & range(from, to) == 0
+                    model.changed_since(&state.system, (from, to), since) || (now ^ then) & range(from, to) == 0
                 })
             })
         }
@@ -404,7 +446,7 @@ pub mod holds {
 
     /// Nothing has changed since the newest commit, and `changed_since` says so of every range.
     pub fn nothing_has_changed_since_now(model: &Stamped) -> impl Fn(&State) -> bool + '_ {
-        move |state| model.ranges().all(|range| !model.changed_since(state, range, state.seq))
+        move |state| model.ranges().all(|range| !model.changed_since(&state.system, range, state.system.seq))
     }
 
     /// The tree is consistent with itself: an entry holds its child's stamp, no node but the root is empty, and
@@ -424,47 +466,47 @@ pub mod holds {
                 }
             }
         }
-        move |state| well_formed(&state.root, (0, model.keys), model.fanout)
+        move |state| well_formed(&state.system.root, (0, model.keys), model.fanout)
     }
 
     /// `changed_since` says no of one range while it says yes of another: it prunes, and is not saying yes to all.
     pub fn a_range_is_pruned(model: &Stamped) -> impl Fn(&State) -> bool + '_ {
         move |state| {
-            (0..state.seq).any(|since| {
-                model.changed_since(state, (0, model.keys), since)
-                    && model.ranges().any(|range| !model.changed_since(state, range, since))
+            (0..state.system.seq).any(|since| {
+                model.changed_since(&state.system, (0, model.keys), since)
+                    && model.ranges().any(|range| !model.changed_since(&state.system, range, since))
             })
         }
     }
 
     /// A leaf overflowed and was split.
     pub fn a_leaf_splits(state: &State) -> bool {
-        state.seen.split
+        state.ghost.seen.split
     }
 
     /// An entry came to cover keys another entry covered, without its own page being rewritten.
     pub fn an_entry_absorbs_a_removed_neighbour(state: &State) -> bool {
-        state.seen.absorbed
+        state.ghost.seen.absorbed
     }
 
     /// A range delete cut a subtree out whole.
     pub fn a_subtree_is_cut_out(state: &State) -> bool {
-        state.seen.cut
+        state.ghost.seen.cut
     }
 
     /// A root with one child left gave way to it.
     pub fn a_root_collapses(state: &State) -> bool {
-        state.seen.collapsed
+        state.ghost.seen.collapsed
     }
 
     /// A tree built aside was swapped in.
     pub fn a_tree_is_swapped_in(state: &State) -> bool {
-        state.seen.swapped
+        state.ghost.seen.swapped
     }
 
     /// The tree is three pages deep.
     pub fn the_tree_has_three_levels(state: &State) -> bool {
-        state.root.depth() >= 3
+        state.system.root.depth() >= 3
     }
 }
 
