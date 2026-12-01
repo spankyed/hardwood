@@ -30,6 +30,15 @@ A test that holds a claim carries the line above it:
 fn any_crash_opens_to_a_durable_prefix() { /* ... */ }
 ```
 
+**A mark in a file that is compiled only somewhere holds only what the ledger says it may.** A mark is text, and a
+file under `#![cfg(unix)]` is text the compiler never reads on Windows. So the ledger reads a file's own
+`#![cfg(..)]` with its marks, and refuses one unless the claim says in `xtask/src/claims.rs` that it is held only
+there (`.only_where("unix", Some(5))`): either because the claim is of that system and no other, or until the gate
+of a stage it names, from which on only a check every system compiles holds it. `docs/claims.md` says so beside
+the claim, and `cargo xtask check` and `cargo xtask gate` say on each run which claims they count as held that the
+system they ran on did not compile. A `#[cfg(..)]` on one test is not read: a claim held by such a test is named
+for its system, as the `os.*` claims are.
+
 So a claim cannot be called held when nothing holds it, and deleting the test takes the claim back to open. A mark
 that names no claim, names a withdrawn one, or sits where its kind of evidence is not needed fails the check.
 [claims.md](claims.md) is the ledger and the tree rendered, and the check fails when it is stale.
