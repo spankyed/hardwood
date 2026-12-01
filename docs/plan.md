@@ -114,6 +114,8 @@ A protocol has a model before its stage starts: the ledger asks for the model by
 one that builds it. The first design passed an adversarial review and then failed its models in eight places, so no
 review stands in for one.
 
+A check too large for a hosted runner is marked `#[ignore]` with its states and its memory said, and is run by hand at each gate (`cargo test -- --ignored`), its result put on the pull request that passes the gate, until the nightly tier runs it.
+
 From stage 1 on, mutation testing over the kernel is part of every gate: a surviving mutant is killed by a check or
 listed with its reason.
 
