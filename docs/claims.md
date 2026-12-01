@@ -47,7 +47,7 @@ Stage 0 is in progress.
 
 ## Stage 1 · Tree and page store
 
-7 of 13 held.
+7 of 14 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -62,6 +62,7 @@ Stage 0 is in progress.
 | `tree.matches-lmdb` | The tree answers as LMDB does on any sequence of operations both have. | a simulation | nothing yet |
 | `summary.exact` | Counts and registered summaries equal a plain scan after any sequence of operations. | a simulation | nothing yet |
 | `space.every-page-accounted` | Every page is exactly one of meta, reachable from a held root, queued, or free. | a simulation | nothing yet |
+| `space.commit-in-runs` | A commit's pages are taken from free space in runs: all in one where a free extent holds them, and in no more than the free space forces where none does. | a simulation | nothing yet |
 | `file.any-bytes-safe` | No file contents cause a panic, undefined behaviour or an allocation the file's size does not bound. | a fuzz target | nothing yet |
 | `format.golden` | Every on-disk encoding has golden bytes, and a changed byte without a version change fails. | a simulation | nothing yet |
 

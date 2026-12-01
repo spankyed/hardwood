@@ -27,7 +27,7 @@ A database is one data file of fixed-size pages, a journal beside it, and a lock
 
 **Files**
 
-- **Data file.** A header written once, with a magic value, the format version and the page size, then pages. An unknown version is refused. It holds nothing that says where the database is; that is the journal's. Page size is chosen at creation and doesn't follow the OS.
+- **Data file.** A header written once, with a magic value, the format version and the page size, then pages. An unknown version is refused. It holds nothing that says where the database is; that is the journal's. Page size is chosen at creation and doesn't follow the OS. It is 4 KiB unless a database is made with another: a small page writes least for a commit, and with a commit's pages in runs it is also the one a checkpoint syncs fastest (`page.size`).
 - **Journal.** Segment files, each a run of chained records. It is the only root: commits, checkpoints and the start of each session are records in it. [Commit, durability and recovery](#commit-durability-and-recovery) covers it.
 - **Lock file.** Shared memory holding the current commit's roots, an in-progress word, reader slots, the committed, durable and checkpoint sequence numbers, the session's epoch, a generation with the poison flag as one of its bits, the extents leased to writers and by which, and a wake word. Reached only through atomics.
 
@@ -233,6 +233,7 @@ One rule decides when a page may be reused, and everything that needs old pages 
 - **Garbage queue.** Freed extents wait in a queue keyed by the commit that freed them.
 - **The rule.** An entry is reusable once it is older than every holder: the oldest unexpired reader, the checkpoint before the newest durable one, and every retained root.
 - **Free-extent tree.** Keyed by page number, merging neighbours on insert, with a size index so a contiguous run for a big value is an O(log n) lookup.
+- **A commit's pages are taken in runs.** A commit is given its pages one after another from the smallest free extent that holds them all, and where none does, from the largest first. It is never given the lowest free page each time. A checkpoint syncs every page written since the one before, and what that sync costs turns on where those pages lie far more than on how large they are (`page.size`). The size index is what finds the extent, and taking the smallest that fits leaves the long ones for big values.
 - **Drops and range deletes** queue a subtree's root and return. Later commits walk and free it in bounded batches.
 
 **Retained roots**

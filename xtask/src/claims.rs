@@ -269,6 +269,12 @@ const CLAIMS: &[Claim] = &[
         &[by(1, Sim)],
     ),
     claim(
+        "space.commit-in-runs",
+        "A commit's pages are taken from free space in runs: all in one where a free extent holds them, and in no \
+         more than the free space forces where none does.",
+        &[by(1, Sim)],
+    ),
+    claim(
         "file.any-bytes-safe",
         "No file contents cause a panic, undefined behaviour or an allocation the file's size does not bound.",
         &[by(1, Fuzz)],
