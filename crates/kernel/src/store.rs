@@ -380,7 +380,9 @@ impl<F: File> Store<F> {
         let page = self.page_size();
         let at = self.within(first, (bytes.len() as u64).div_ceil(page as u64))?;
         let whole = bytes.len() - bytes.len() % page;
-        self.file.write(at, &bytes[..whole])?;
+        if whole > 0 {
+            self.file.write(at, &bytes[..whole])?;
+        }
         if whole < bytes.len() {
             let mut last = vec![0; page];
             last[..bytes.len() - whole].copy_from_slice(&bytes[whole..]);

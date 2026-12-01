@@ -348,3 +348,15 @@ fn a_call_the_system_refuses_has_changed_nothing_and_may_be_made_again() {
         assert!(refusals > 20, "seed {seed}: {refusals} refusals");
     }
 }
+
+#[test]
+fn bytes_that_fill_less_than_a_page_are_one_write_and_no_write_is_of_nothing() {
+    let mut store = made();
+    let first = store.take(3).expect("there is room");
+    for len in [1, PAGE - 1, PAGE, PAGE + 1, 3 * PAGE] {
+        store.file_mut().forget_log();
+        store.write_spilled(first, &vec![7; len]).expect("three pages hold them");
+        let writes: Vec<_> = store.file().log().into_iter().filter(|(asked, _)| asked.call() == Call::Write).collect();
+        assert_eq!(writes.len(), usize::from(len >= PAGE) + usize::from(len % PAGE > 0), "{len} bytes");
+    }
+}
