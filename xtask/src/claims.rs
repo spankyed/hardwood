@@ -305,8 +305,14 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "reader.starts",
-        "A reader that starts has its snapshot at some time, however long commits and expiries go on, if it and the \
-         writer are each run while they have a step to take.",
+        "A reader that starts and is not stopped for a lease's time has its snapshot at some time, however long \
+         commits and expiries go on, if it and the writer are each run while they have a step to take.",
+        &[by(1, Model)],
+    ),
+    claim(
+        "reader.lease-bounds-what-is-held",
+        "No reader holds a snapshot back past its lease: a slot behind the newest commit whose lease has run out \
+         may be marked expired, one given to a reader that was starting and has not seen it among them.",
         &[by(1, Model)],
     ),
     claim(
