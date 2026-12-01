@@ -1,0 +1,453 @@
+//! Every page of the file accounted for, by a walk of the file that uses none of the kernel's own reading.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+
+use hardwood_format::branch::Branch;
+use hardwood_format::leaf::{Leaf, Part};
+use hardwood_format::page::{self, Kind};
+use hardwood_format::seq::Seq;
+use hardwood_format::{PageNumber, catalog};
+use hardwood_kernel::store;
+use hardwood_kernel::system::Fault;
+use hardwood_kernel::tree::{At, Db, Error, Layout, Range};
+use hardwood_sim::{Refusing, Sim};
+
+const WHICH: [u8; 16] = *b"a database's own";
+const PAGE: usize = 4096;
+
+type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+type Trees = BTreeMap<Vec<u8>, Rows>;
+
+struct Drawn(u64);
+
+impl Drawn {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % bound
+    }
+
+    /// A key from a space of `keys`; one in forty is long, some past a page, so that keys spill.
+    fn key(&mut self, keys: u64) -> Vec<u8> {
+        let number = format!("{:06}", self.below(keys));
+        if self.below(40) == 0 {
+            let shared = [300, 700, 5000][self.below(3) as usize];
+            return [vec![b'L'; shared], number.into_bytes()].concat();
+        }
+        [&b"key/"[..], number.as_bytes()].concat()
+    }
+
+    /// A value of up to `most` bytes; one in thirty is too big for a cell, and takes pages of its own.
+    fn value(&mut self, most: u64) -> Vec<u8> {
+        let len = if self.below(30) == 0 { 1100 + self.below(20_000) } else { self.below(most + 1) };
+        (0..len).map(|_| self.below(256) as u8).collect()
+    }
+
+    fn range(&mut self, keys: u64) -> Range {
+        let bound = |drawn: &mut Drawn| match drawn.below(4) {
+            0 => Bound::Unbounded,
+            1 | 2 => Bound::Included(drawn.key(keys)),
+            _ => Bound::Excluded(drawn.key(keys)),
+        };
+        (bound(self), bound(self))
+    }
+}
+
+fn within(rows: &Rows, range: &Range) -> Vec<Vec<u8>> {
+    let after = |key: &Vec<u8>| match &range.0 {
+        Bound::Included(start) => key >= start,
+        Bound::Excluded(start) => key > start,
+        Bound::Unbounded => true,
+    };
+    let before = |key: &Vec<u8>| match &range.1 {
+        Bound::Included(end) => key <= end,
+        Bound::Excluded(end) => key < end,
+        Bound::Unbounded => true,
+    };
+    rows.keys().filter(|key| after(key) && before(key)).cloned().collect()
+}
+
+/// A page of the file, held to the checksum its parent has for it.
+fn page(file: &[u8], number: PageNumber, checksum: u32) -> &[u8] {
+    let at = number.get() as usize * PAGE;
+    let bytes = &file[at..at + PAGE];
+    assert_eq!(page::checksum(bytes), Ok(checksum), "page {} is not what its parent says", number.get());
+    bytes
+}
+
+/// Every page under a page, itself with them, each with the stamp of the page of the tree it belongs to: a
+/// page a key or a value spilled into belongs to the page that names it. A catalog's leaves name trees, whose
+/// pages are under the catalog.
+fn under(file: &[u8], (number, checksum): (PageNumber, u32), level: u8, is_catalog: bool, into: &mut Vec<(u64, Seq)>) {
+    let bytes = page(file, number, checksum);
+    let header = page::Header::read(bytes).expect("it has a header");
+    into.push((number.get(), header.stamp));
+    let mut spilled = |part: &Part<'_>| {
+        if let Some(spill) = part.rest {
+            let pages = spill.len.div_ceil(PAGE as u64);
+            into.extend((spill.page.get()..spill.page.get() + pages).map(|page| (page, header.stamp)));
+        }
+    };
+    let mut below = Vec::new();
+    match (header.kind, level) {
+        (Kind::Leaf, 1) => {
+            for cell in Leaf::open(bytes).expect("it is a leaf").cells() {
+                let cell = cell.expect("it is a cell");
+                spilled(&cell.key);
+                spilled(&cell.value);
+                if is_catalog {
+                    let entry = catalog::Entry::read(cell.value.here).expect("it is an entry");
+                    below.extend(entry.root.map(|(page, checksum, _)| ((page, checksum), entry.height, false)));
+                }
+            }
+        }
+        (Kind::Branch, 2..) => {
+            for entry in Branch::open(bytes).expect("it is a branch").entries() {
+                let entry = entry.expect("it is an entry");
+                spilled(&entry.key);
+                below.push(((entry.child.page, entry.child.checksum), level - 1, is_catalog));
+            }
+        }
+        (kind, level) => panic!("page {} is a {kind:?} at level {level}", number.get()),
+    }
+    for (child, level, is_catalog) in below {
+        under(file, child, level, is_catalog, into);
+    }
+}
+
+/// The pages a commit reaches, each once, with the stamp of the page it belongs to.
+fn reached(db: &Db<Sim>, at: At, said: &str) -> BTreeMap<u64, Seq> {
+    let mut pages = Vec::new();
+    if let Some(root) = db.root(at).expect("it is held") {
+        under(db.store().file().bytes(), (root.child.page, root.child.checksum), root.height, true, &mut pages);
+    }
+    let reached: BTreeMap<u64, Seq> = pages.iter().copied().collect();
+    assert_eq!(reached.len(), pages.len(), "{said}: a page is reached twice from {at:?}");
+    reached
+}
+
+/// Every page of the file is the first, which is the file's own, or exactly one of: reached from the newest
+/// commit, waiting, or free. A page waits in the queue or under a subtree that was dropped whole. No page a
+/// held commit reaches is free, and nothing waits that no held commit could read.
+fn accounted(db: &Db<Sim>, holds: &BTreeMap<u64, u64>, said: &str) -> BTreeMap<u64, Seq> {
+    let newest = reached(db, At::Newest, said);
+    let mut owner: BTreeMap<u64, &str> = BTreeMap::new();
+    owner.insert(0, "the file's own");
+    let mut own = |page: u64, who: &'static str| {
+        if let Some(other) = owner.insert(page, who) {
+            panic!("{said}: page {page} is {who} and {other}");
+        }
+    };
+    newest.keys().for_each(|&page| own(page, "reached from the newest commit"));
+    for (first, pages) in db.space().free() {
+        (first..first + pages).for_each(|page| own(page, "free"));
+    }
+    let oldest = holds.values().copied().min().unwrap_or(db.newest()).min(db.newest());
+    for (commit, (first, pages)) in db.space().queued() {
+        assert!(
+            commit > oldest,
+            "{said}: commit {commit} stopped using what still waits, and the oldest held is {oldest}"
+        );
+        (first..first + pages).for_each(|page| own(page, "waiting in the queue"));
+    }
+    for (commit, child, level) in db.dropped() {
+        assert!(commit <= db.newest(), "{said}");
+        let mut pages = Vec::new();
+        under(db.store().file().bytes(), (child.page, child.checksum), level, false, &mut pages);
+        pages.into_iter().for_each(|(page, _)| own(page, "waiting under a subtree that was dropped"));
+    }
+    let end = db.store().end();
+    assert_eq!(owner.len() as u64, end, "{said}: a page of {end} is nobody's");
+    assert!(owner.keys().all(|&page| page < end), "{said}: a page past the end is somebody's");
+    for &handle in holds.keys() {
+        for page in reached(db, At::Held(handle), said).keys() {
+            assert_ne!(
+                owner[page], "free",
+                "{said}: page {page} is free, and the commit handle {handle} holds reaches it"
+            );
+        }
+    }
+    newest
+}
+
+fn refused(error: &Error) -> bool {
+    matches!(error, Error::Store(store::Error::System(Fault::Io(_) | Fault::Full)))
+}
+
+/// Ask until the system does not refuse.
+fn asked<T>(
+    db: &mut Db<Sim>,
+    refusals: &mut u32,
+    mut ask: impl FnMut(&mut Db<Sim>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    loop {
+        match ask(db) {
+            Err(error) if refused(&error) => *refusals += 1,
+            answered => return answered,
+        }
+    }
+}
+
+/// What is read of the trees at `at` is what the map has.
+fn same(db: &mut Db<Sim>, at: At, trees: &Trees, refusals: &mut u32, said: &str) {
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    assert_eq!(
+        asked(db, refusals, |db| db.trees(at)),
+        Ok(trees.keys().cloned().collect()),
+        "{said}: the trees at {at:?}"
+    );
+    for (name, rows) in trees {
+        let read = asked(db, refusals, |db| db.scan(at, name, &all, false, usize::MAX)).expect("it is read");
+        assert!(read.into_iter().collect::<Rows>() == *rows, "{said}: the rows of {name:?} at {at:?}");
+    }
+}
+
+/// Puts, deletes, ranges deleted, trees dropped, swapped and named again, committed every so often, with
+/// commits held and let go, and for some seeds a system that refuses one call in three hundred. After every
+/// commit and every hold let go, every page is accounted for; a commit's pages are where free space was or
+/// past the end, in one run when a free extent held them; and what a held commit reads is what it was.
+#[test]
+fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one() {
+    for seed in 1..=10u64 {
+        let refusing = seed % 2 == 0;
+        let (keys, most) = [(300, 60), (3000, 200), (12_000, 40)][(seed % 3) as usize];
+        let mut drawn = Drawn(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut refusals = 0;
+        let mut tries = 0;
+        let mut db = loop {
+            let file =
+                if refusing { Sim::refusing(Refusing::every_call(seed + 1000 * tries, 300)) } else { Sim::new() };
+            match Db::create(file, PAGE as u32, WHICH) {
+                Ok(db) => break db,
+                Err(error) if refused(&error) => tries += 1,
+                Err(other) => panic!("seed {seed}: {other:?}"),
+            }
+        };
+        let names: [&[u8]; 3] = [b"a", b"b", &[b'n'; 1500]];
+        let mut now = Trees::new();
+        // What each handle holds: the commit's number, and what the trees were.
+        let mut holds: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut held: BTreeMap<u64, Trees> = BTreeMap::new();
+        let (mut in_one, mut in_more, mut reused, mut let_go, mut dropped_most) = (0, 0, 0u64, 0, 0);
+        db.begin().expect("no write is open");
+        for step in 0..6000 {
+            let said = format!("seed {seed}, step {step}");
+            let name = names[drawn.below(3) as usize];
+            let other = names[drawn.below(3) as usize];
+            let key = drawn.key(keys);
+            match drawn.below(120) {
+                0 | 1 => {
+                    let range = drawn.range(keys);
+                    let gone = now.get(name).map(|rows| within(rows, &range)).unwrap_or_default();
+                    let answered = asked(&mut db, &mut refusals, |db| db.delete_range(name, &range));
+                    assert_eq!(answered, Ok(gone.len() as u64), "{said}: a range deleted");
+                    gone.iter().for_each(|key| drop(now.get_mut(name).expect("it is there").remove(key)));
+                }
+                2 => {
+                    let both = now.contains_key(name) && now.contains_key(other);
+                    let answered = asked(&mut db, &mut refusals, |db| db.swap(name, other));
+                    assert_eq!(answered, if both { Ok(()) } else { Err(Error::NoSuchTree) }, "{said}: a swap");
+                    if both && name != other {
+                        let (one, two) = (now.remove(name).expect("it is there"), now.remove(other).expect("it is"));
+                        now.insert(name.to_vec(), two);
+                        now.insert(other.to_vec(), one);
+                    }
+                }
+                3 => {
+                    let expected = match (now.contains_key(name), now.contains_key(other)) {
+                        (false, _) => Err(Error::NoSuchTree),
+                        (true, true) => Err(Error::TreeThere),
+                        (true, false) => Ok(()),
+                    };
+                    assert_eq!(asked(&mut db, &mut refusals, |db| db.rename(name, other)), expected, "{said}");
+                    if expected.is_ok() {
+                        let moved = now.remove(name).expect("it is there");
+                        now.insert(other.to_vec(), moved);
+                    }
+                }
+                4 if drawn.below(3) == 0 => {
+                    let answered = asked(&mut db, &mut refusals, |db| db.drop_tree(name));
+                    assert_eq!(answered, Ok(now.remove(name).is_some()), "{said}: a tree dropped");
+                }
+                5 => {
+                    let expected = if now.contains_key(name) { Err(Error::TreeThere) } else { Ok(()) };
+                    let answered = asked(&mut db, &mut refusals, |db| db.create_tree(name, Layout::default()));
+                    assert_eq!(answered, expected, "{said}: a tree made");
+                    now.entry(name.to_vec()).or_default();
+                }
+                6..=9 if !holds.is_empty() => {
+                    // A commit is let go, after a look at what it reads: the oldest as often as any other.
+                    let nth = if drawn.below(2) == 0 { 0 } else { drawn.below(holds.len() as u64) as usize };
+                    let handle = *holds.keys().nth(nth).expect("it is there");
+                    same(&mut db, At::Held(handle), &held[&handle], &mut refusals, &said);
+                    assert_eq!(db.let_go(handle), Ok(()), "{said}");
+                    holds.remove(&handle);
+                    held.remove(&handle);
+                    accounted(&db, &holds, &said);
+                    let_go += 1;
+                }
+                10..=13 => {
+                    let free: Vec<(u64, u64)> = db.space().free().collect();
+                    let end = db.store().end();
+                    let number = asked(&mut db, &mut refusals, |db| db.commit()).expect("it is committed");
+                    let newest = accounted(&db, &holds, &said);
+                    dropped_most = dropped_most.max(db.dropped().count());
+                    // What the commit wrote: the pages it stamped, and what they spilled.
+                    let seq = Seq::new(1, number as u32);
+                    let wrote: BTreeSet<u64> =
+                        newest.iter().filter(|(_, stamp)| **stamp == seq).map(|(page, _)| *page).collect();
+                    let was_free =
+                        |page: &u64| free.iter().any(|&(first, pages)| (first..first + pages).contains(page));
+                    assert!(wrote.iter().all(|page| was_free(page) || *page >= end), "{said}: a page written over");
+                    reused += wrote.iter().filter(|page| was_free(page)).count() as u64;
+                    if let (Some(&first), Some(&last)) = (wrote.first(), wrote.last()) {
+                        // A page or two may have been written and given way, so a run may have that many gaps.
+                        let pages = wrote.len() as u64;
+                        let longest = free.iter().map(|&(_, pages)| pages).max().unwrap_or(0);
+                        if longest >= pages + 4 {
+                            assert!(
+                                last - first < pages + 4,
+                                "{said}: {pages} pages lie over {}, and {longest} were free in a run",
+                                last - first + 1
+                            );
+                            let took = free
+                                .iter()
+                                .find(|&&(from, held)| (from..from + held).contains(&first))
+                                .expect("it was free");
+                            let smaller = free.iter().any(|&(_, held)| held >= pages + 4 && held < took.1);
+                            assert!(
+                                !smaller,
+                                "{said}: {pages} pages taken from {} free, and a smaller run held them",
+                                took.1
+                            );
+                            in_one += 1;
+                        } else if last - first >= pages {
+                            in_more += 1;
+                        }
+                    }
+                    if drawn.below(3) == 0 {
+                        let handle = db.hold();
+                        holds.insert(handle, number);
+                        held.insert(handle, now.clone());
+                    }
+                    db.begin().expect("no write is open");
+                }
+                rest if rest % 4 == 0 => {
+                    let was = asked(&mut db, &mut refusals, |db| db.delete(name, &key)).expect("a write is open");
+                    let had = now.get_mut(name).is_some_and(|rows| rows.remove(&key).is_some());
+                    assert_eq!(was, had, "{said}: whether what was deleted was there");
+                }
+                _ => {
+                    let value = drawn.value(most);
+                    let was = asked(&mut db, &mut refusals, |db| db.put(name, &key, &value)).expect("a write is open");
+                    let had = now.entry(name.to_vec()).or_default().insert(key, value).is_some();
+                    assert_eq!(was, had, "{said}: whether what was put was there");
+                }
+            }
+        }
+        db.abort().expect("a write is open");
+        for (&handle, trees) in &held {
+            same(&mut db, At::Held(handle), trees, &mut refusals, &format!("seed {seed}, at the end"));
+        }
+        // With every hold let go and nothing more dropped than a few commits read, nothing waits.
+        holds.keys().for_each(|&handle| db.let_go(handle).expect("it is held"));
+        db.store_mut().file_mut().refuse_no_more();
+        for _ in 0..200 {
+            db.begin().expect("no write is open");
+            db.commit().expect("it is committed");
+        }
+        accounted(&db, &BTreeMap::new(), &format!("seed {seed}, at the end"));
+        assert_eq!((db.space().queued().count(), db.dropped().count()), (0, 0), "seed {seed}: something still waits");
+        assert!(!db.store().is_poisoned(), "seed {seed}");
+        assert!(
+            in_one > 20 && reused > 200 && let_go > 10,
+            "seed {seed}: {in_one} commits in one run, {in_more} in more, {reused} pages used again, {let_go} holds let go"
+        );
+        assert!(refusals > 5 || !refusing, "seed {seed}: {refusals} refusals");
+        eprintln!(
+            "account: seed {seed}: {in_one} commits in one run of free space and {in_more} in more, {reused} pages used again, {let_go} holds let go, {dropped_most} subtrees waiting at most, {refusals} refusals, {} pages",
+            db.store().end()
+        );
+    }
+}
+
+/// A tree written over and over with nothing held: what one commit stops using the next ones write into, so
+/// the free pages stay a small part of the file however long it goes on, and a commit takes its pages from
+/// them before it takes any from the end.
+#[test]
+fn what_is_freed_is_written_into_and_does_not_pile_up() {
+    let mut drawn = Drawn(0x9e37_79b9_7f4a_7c15);
+    let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+    let mut most_free = 0;
+    for commit in 0..600 {
+        db.begin().expect("no write is open");
+        for _ in 0..40 {
+            let (key, value) = (drawn.key(500), drawn.value(120));
+            db.put(b"t", &key, &value).expect("a write is open");
+        }
+        let (free, end) = (db.space().free_pages(), db.store().end());
+        db.commit().expect("it is committed");
+        // The file grew only if what was free did not hold the commit: so by no more than the commit is.
+        let wrote =
+            reached(&db, At::Newest, "").values().filter(|stamp| **stamp == Seq::new(1, commit + 1)).count() as u64;
+        let grew = db.store().end() - end;
+        assert!(
+            grew == 0 || grew + free <= wrote + 64 + 6,
+            "commit {commit}: the file grew by {grew} with {free} free, for {wrote} pages"
+        );
+        if commit >= 100 {
+            most_free = most_free.max(db.space().free_pages());
+        }
+    }
+    let reached = accounted(&db, &BTreeMap::new(), "at the end").len() as u64;
+    assert!(most_free * 2 < reached, "{most_free} pages were free at once, and the tree has {reached}");
+    eprintln!("account: {} pages, {reached} reached, {most_free} free at most", db.store().end());
+}
+
+/// A tree of many pages dropped is read a few pages a commit: until it has all been read its pages wait, held
+/// by the subtrees not yet read, and then they are free and written into.
+#[test]
+fn a_tree_dropped_whole_is_freed_a_few_pages_a_commit() {
+    let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+    db.begin().expect("no write is open");
+    for n in 0..30_000 {
+        db.put(b"big", format!("row/{n:08}").as_bytes(), &[n as u8; 200]).expect("a write is open");
+    }
+    db.put(b"big", b"spilled", &[9; 50_000]).expect("a write is open");
+    db.commit().expect("it is committed");
+    let pages = reached(&db, At::Newest, "").len() as u64;
+    assert!(pages > 1500, "the tree has {pages} pages");
+    // Held while it is dropped, it is read as it was, and nothing of it is free.
+    let handle = db.hold();
+    db.begin().expect("no write is open");
+    assert_eq!(db.drop_tree(b"big"), Ok(true));
+    db.commit().expect("it is committed");
+    let holds = BTreeMap::from([(handle, 1)]);
+    let mut commits = 0;
+    while db.dropped().count() > 0 {
+        accounted(&db, &holds, "dropped and held");
+        db.begin().expect("no write is open");
+        db.commit().expect("it is committed");
+        commits += 1;
+    }
+    accounted(&db, &holds, "dropped, read and held");
+    assert!(commits >= pages / 64 - 1, "{pages} pages were read in {commits} commits");
+    assert_eq!(db.space().free_pages(), 0, "the commit that reads it is held");
+    assert_eq!(db.count(At::Held(handle), b"big", &(Bound::Unbounded, Bound::Unbounded)), Ok(30_001));
+    assert_eq!(db.get(At::Held(handle), b"big", b"spilled"), Ok(Some(vec![9; 50_000])));
+    db.let_go(handle).expect("it is held");
+    accounted(&db, &BTreeMap::new(), "let go");
+    assert_eq!(db.space().queued().count(), 0);
+    assert!(db.space().free_pages() >= pages - 2, "{} pages are free of {pages}", db.space().free_pages());
+    // And another as large is written where it was.
+    let end = db.store().end();
+    db.begin().expect("no write is open");
+    for n in 0..30_000 {
+        db.put(b"again", format!("row/{n:08}").as_bytes(), &[n as u8; 200]).expect("a write is open");
+    }
+    db.commit().expect("it is committed");
+    assert!(db.store().end() <= end + 64, "the file was {end} pages and is {}", db.store().end());
+    accounted(&db, &BTreeMap::new(), "written again");
+}
