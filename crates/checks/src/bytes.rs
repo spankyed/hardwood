@@ -7,8 +7,8 @@
 //! - nothing panics, whatever the bytes are;
 //! - what a reader hands back lies within the bytes it was given: no key, value, prefix or summary is longer
 //!   than the page, and a page has no more cells than it says;
-//! - a page a reader believes whole is one the writer writes: given the cells or entries the reader found, the
-//!   writer refuses none of them as not a cell, and what it writes reads back as the same;
+//! - a page a reader believes whole is the page the writer writes: given the cells or entries the reader found,
+//!   the writer refuses none of them, and what it writes is the same bytes;
 //! - a header or a catalog entry that is read writes back as the bytes it was read from;
 //! - a store opened over the bytes answers for every page with the page or with an error; and all it asks of
 //!   the system is bytes that the file has: none past its end, and nothing written.
@@ -121,15 +121,11 @@ fn a_leaf_read(page: &[u8]) {
     for cell in &cells {
         match writer.push(cell) {
             Ok(()) => {}
-            // Two slots can say one cell, and then the page holds more cells than it has room to write apart.
-            Err(leaf::Refused::Full) => return,
             Err(refused) => panic!("a whole leaf has a cell the writer does not take: {refused:?}"),
         }
     }
     writer.finish();
-    let reread = Leaf::whole(&again).expect("what the writer wrote is whole");
-    assert_eq!(reread.prefix(), whole.prefix());
-    assert!(reread.cells().map(|cell| cell.expect("a cell")).eq(cells), "a leaf written again reads differently");
+    assert!(again == page, "a whole leaf is not the bytes the writer writes of its cells");
 }
 
 fn a_branch_read(page: &[u8]) {
@@ -158,17 +154,11 @@ fn a_branch_read(page: &[u8]) {
     for entry in &entries {
         match writer.push(entry) {
             Ok(()) => {}
-            Err(branch::Refused::Full) => return,
             Err(refused) => panic!("a whole branch has an entry the writer does not take: {refused:?}"),
         }
     }
     writer.finish();
-    let reread = Branch::whole(&again).expect("what the writer wrote is whole");
-    assert_eq!(reread.prefix(), whole.prefix());
-    assert!(
-        reread.entries().map(|entry| entry.expect("an entry")).eq(entries),
-        "a branch written again reads differently"
-    );
+    assert!(again == page, "a whole branch is not the bytes the writer writes of its entries");
 }
 
 /// Give `bytes` to every reader of the format as a page, as a header and as a catalog entry.
