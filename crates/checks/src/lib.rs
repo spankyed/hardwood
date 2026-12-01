@@ -486,7 +486,7 @@ impl fmt::Display for Difference {
 
 /// Every read of everything a read can see, as the reference stands: the trees and, of each, its rows, its count
 /// and its content hash, of the newest commit, of each commit held, and of the write if one is open.
-fn sweep(reference: &mut Reference, kinds: &[Kind]) -> Vec<Op> {
+pub(crate) fn sweep(reference: &mut Reference, kinds: &[Kind]) -> Vec<Op> {
     let has = |kind| kinds.contains(&kind);
     let all = || (Bound::Unbounded, Bound::Unbounded);
     let held = reference.holds().into_iter().map(At::Held);
