@@ -5,21 +5,25 @@
 //! model is asked the other kind of question, of runs that do not stop, and keeps of the same protocol only what
 //! the answers turn on:
 //!
-//! - **The writer lock and the in-progress word.** A writer takes the lock, sets the word, appends, publishes,
-//!   clears the word and lets go. One that dies leaves the word set and its lock held until the system lets it
-//!   go; the next to take the lock mends what was left before it does anything of its own.
-//! - **The checkpointer** notes the newest commit, syncs the data file, waits for the commit it noted to be
-//!   durable, and appends its record under the writer lock, which it waits for like any writer. Then the checkpoint it had is the
-//!   previous one.
-//! - **The syncer** makes what is committed durable.
+//! - **The writer lock and the in-progress word.** A writer takes the lock, sets the word, appends, and then
+//!   publishes, clears the word and lets go in one step: the commit is the publish, not the append. One that dies
+//!   leaves the word set and its lock held until the system lets it go. The next to take the lock mends first:
+//!   a record that is whole is a commit and is published, and one that is not is written over.
+//! - **The checkpointer** notes the newest commit published, syncs the data file, waits for the commit it noted
+//!   to be durable, appends its record under the writer lock and the word, as any append is, syncs the journal
+//!   through that record, publishes the checkpoint, and then deletes what may be deleted. Until it publishes,
+//!   the checkpoint before is still the newest.
+//! - **The syncer** makes what is published durable.
 //! - **Segments**, as an order and nothing else: whether there is a segment wholly before the previous
 //!   checkpoint's commit, and whether each of the previous checkpoint's commit, the newest's, the one a
-//!   checkpointer has noted, and the tail lies in a later segment than the one before it in that list. A roll
-//!   puts the tail in a segment of its own. Trimming deletes every segment wholly before the previous
-//!   checkpoint's commit. No segment is counted, so a run may roll as often as it likes.
+//!   checkpointer has noted, the newest commit published, and the tail lies in a later segment than the one
+//!   before it in that list. A roll puts the tail in a segment of its own. The checkpointer's trim deletes
+//!   every segment wholly before the previous checkpoint's commit. No segment is counted, so a run may roll as
+//!   often as it likes.
 //!
 //! What it leaves out is everything `journal.rs` is for: what a record holds, what a crash keeps, recovery, a sync
-//! that lies, the directory. A death here is one process dying with the others alive, and is counted, since what
+//! that lies, the directory. It also leaves out a feed's cursors, which hold segments back as long as a consumer
+//! has not read them: what is asked of the old end is asked with no cursor on it. A death here is one process dying with the others alive, and is counted, since what
 //! is asked is what comes once deaths stop.
 //!
 //! **What is asked.** That a writer which waits for the lock has committed at some time, or is dead. And that
@@ -75,6 +79,19 @@ pub enum Who {
     Checkpointer,
 }
 
+/// The in-progress word, and with it what the journal's tail holds that is not yet published.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Word {
+    Clear,
+    /// Set, with no whole record after the published tail.
+    Set,
+    /// Set, with a writer's record whole and unpublished: a commit, to whoever mends.
+    WithACommit,
+    /// Set, with a checkpoint's record whole. Nothing is published by it: the checkpointer does that, after a
+    /// sync, if it lives.
+    WithACheckpoint,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Lock {
     Free,
@@ -107,6 +124,12 @@ enum Checkpoint {
     Noted,
     /// It has synced the data file.
     Synced,
+    /// Its record is in the journal, and the lock let go.
+    Recorded,
+    /// It has synced the journal through its record.
+    JournalSynced,
+    /// It has published its checkpoint, and deletes what may be deleted next.
+    Published,
 }
 
 /// One thing that can happen.
@@ -122,15 +145,19 @@ pub enum Action {
     Appends(Who),
     /// The journal moves into a new segment, by a writer that holds the lock.
     Rolls(usize),
-    /// It publishes, clears the word and lets the lock go.
+    /// It clears the word and lets the lock go. A writer's commit is published by this, and not before.
     LetsGo(Who),
     /// The checkpointer notes the newest commit.
     Notes,
     /// The checkpointer's sync of the data file returns.
     SyncsTheDataFile,
+    /// The checkpointer's sync of the journal through its record returns.
+    SyncsTheJournal,
+    /// The checkpointer publishes its checkpoint: the one before is now the previous.
+    Publishes,
     /// The syncer makes what is committed durable.
     Syncs,
-    /// Segments wholly before the previous checkpoint's commit are deleted.
+    /// The checkpointer deletes the segments wholly before the previous checkpoint's commit.
     Trims,
     /// It dies. Its lock, if it holds it, is the dead's.
     Dies(Who),
@@ -142,14 +169,13 @@ pub enum Action {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct System {
     lock: Lock,
-    /// The in-progress word.
-    word: bool,
+    word: Word,
     writers: [At; WRITERS],
     checkpointer: At,
     checkpoint: Checkpoint,
-    /// Something is committed that is not durable.
+    /// Something is published that is not durable.
     undurable: bool,
-    /// A commit has been made since the one the newest checkpoint is of, or since the one noted.
+    /// A commit has been published since the one the newest checkpoint is of, or since the one noted.
     newer: bool,
     /// The commit the checkpointer noted is not durable yet.
     noted_undurable: bool,
@@ -159,8 +185,10 @@ pub struct System {
     previous_then_newest: bool,
     /// The commit noted is in a later segment than the newest checkpoint's.
     newest_then_noted: bool,
-    /// The tail is in a later segment than the last of those there is: the commit noted, or the newest
-    /// checkpoint's.
+    /// The newest commit published is in a later segment than the last of those there is: the commit noted, or
+    /// the newest checkpoint's.
+    then_the_commit: bool,
+    /// The tail is in a later segment than the newest commit published: the journal has rolled since.
     then_the_tail: bool,
 }
 
@@ -178,9 +206,11 @@ struct Seen {
     /// A process took the lock after waiting while another held it, and while the dead did.
     waited_for_a_holder: bool,
     waited_for_the_dead: bool,
-    /// A process mended what a dead writer left.
+    /// A process mended what a dead writer left: a record that was not whole or none, and a whole one, which it
+    /// published.
     mended: bool,
-    /// The checkpointer appended its record after waiting for the lock.
+    mended_a_commit: bool,
+    /// The checkpointer published a checkpoint.
     checkpointer_waited: bool,
     /// Segments were deleted.
     trimmed: bool,
@@ -214,7 +244,18 @@ impl System {
 
     /// There is a segment older than the tail's.
     fn has_an_old_segment(&self) -> bool {
-        self.before_previous || self.previous_then_newest || self.newest_then_noted || self.then_the_tail
+        self.before_previous
+            || self.previous_then_newest
+            || self.newest_then_noted
+            || self.then_the_commit
+            || self.then_the_tail
+    }
+
+    /// A commit is published: it is where the tail is, and neither durable nor checkpointed.
+    fn publish_a_commit(&mut self) {
+        self.then_the_commit |= self.then_the_tail;
+        self.then_the_tail = false;
+        (self.undurable, self.newer) = (true, true);
     }
 }
 
@@ -229,8 +270,10 @@ impl Action {
             | Action::Appends(who)
             | Action::LetsGo(who) => Some(who),
             Action::Rolls(writer) => Some(Who::Writer(writer)),
-            Action::Notes | Action::SyncsTheDataFile => Some(Who::Checkpointer),
-            Action::Syncs | Action::Trims | Action::Dies(_) | Action::TheLockOfTheDeadGoes => None,
+            Action::Notes | Action::SyncsTheDataFile | Action::SyncsTheJournal | Action::Publishes | Action::Trims => {
+                Some(Who::Checkpointer)
+            }
+            Action::Syncs | Action::Dies(_) | Action::TheLockOfTheDeadGoes => None,
         }
     }
 
@@ -253,7 +296,7 @@ impl Parted for Going {
     fn initial(&self) -> Vec<State> {
         let system = System {
             lock: Lock::Free,
-            word: false,
+            word: Word::Clear,
             writers: [At::Idle; WRITERS],
             checkpointer: At::Idle,
             checkpoint: Checkpoint::None,
@@ -263,6 +306,7 @@ impl Parted for Going {
             before_previous: false,
             previous_then_newest: false,
             newest_then_noted: false,
+            then_the_commit: false,
             then_the_tail: false,
         };
         vec![Whole { system, ghost: Ghost::default(), spent: Spent::default() }]
@@ -303,14 +347,15 @@ impl Parted for Going {
                 actions.push(Action::Notes);
             }
             Checkpoint::Noted => actions.push(Action::SyncsTheDataFile),
+            Checkpoint::Recorded => actions.push(Action::SyncsTheJournal),
+            Checkpoint::JournalSynced => actions.push(Action::Publishes),
+            // Deleting is the checkpointer's last step of a checkpoint, whether or not there is anything to delete.
+            Checkpoint::Published => actions.push(Action::Trims),
             Checkpoint::None | Checkpoint::Synced => {}
         }
         let quiet = system.writers.iter().all(|writer| *writer == At::Idle);
         if system.undurable && (rules.syncs_whatever_the_writers_do || quiet) {
             actions.push(Action::Syncs);
-        }
-        if system.before_previous && rules.trimmed_to_the_previous_checkpoint {
-            actions.push(Action::Trims);
         }
         if system.lock == Lock::ByTheDead {
             actions.push(Action::TheLockOfTheDeadGoes);
@@ -325,49 +370,78 @@ impl Parted for Going {
             Action::Takes(who) => {
                 assert_eq!(system.lock, Lock::Free, "the writer lock is held by one at a time");
                 system.lock = Lock::By(who);
-                system.put(who, if system.word { At::Mending } else { At::Writing });
-                system.word = true;
+                if system.word == Word::Clear {
+                    system.word = Word::Set;
+                    system.put(who, At::Writing);
+                } else {
+                    system.put(who, At::Mending);
+                }
             }
-            Action::Mends(who) => system.put(who, At::Writing),
+            Action::Mends(who) => {
+                // A writer's record that is whole is a commit, and is published. A checkpoint's that is whole is
+                // left: nothing was published by it, and a later checkpoint is taken in its place. What is not
+                // whole is written over.
+                if system.word == Word::WithACommit {
+                    system.publish_a_commit();
+                }
+                system.word = Word::Set;
+                system.put(who, At::Writing);
+            }
             Action::Appends(Who::Checkpointer) => {
-                // The checkpoint it had is the previous one, and the one noted is the newest.
-                system.before_previous |= system.previous_then_newest;
-                system.previous_then_newest = system.newest_then_noted;
-                system.newest_then_noted = false;
-                system.checkpoint = Checkpoint::None;
+                system.word = Word::WithACheckpoint;
                 system.checkpointer = At::Appended;
             }
             Action::Appends(who @ Who::Writer(_)) => {
-                (system.undurable, system.newer) = (true, true);
+                system.word = Word::WithACommit;
                 system.put(who, At::Appended);
             }
             // The tail is in a segment of its own, later than every commit there is.
             Action::Rolls(_) => system.then_the_tail = true,
             Action::LetsGo(who) => {
-                (system.word, system.lock) = (false, Lock::Free);
+                match who {
+                    Who::Writer(_) => system.publish_a_commit(),
+                    Who::Checkpointer => system.checkpoint = Checkpoint::Recorded,
+                }
+                (system.word, system.lock) = (Word::Clear, Lock::Free);
                 system.put(who, At::Idle);
             }
             Action::Notes => {
-                // The newest commit is where the tail is.
-                system.newest_then_noted = system.then_the_tail;
-                system.then_the_tail = false;
+                // What is noted is the newest commit published, wherever the tail has got to since.
+                system.newest_then_noted = system.then_the_commit;
+                system.then_the_commit = false;
                 system.newer = false;
                 system.noted_undurable = system.undurable;
                 system.checkpoint = Checkpoint::Noted;
             }
             Action::SyncsTheDataFile => system.checkpoint = Checkpoint::Synced,
+            Action::SyncsTheJournal => {
+                (system.undurable, system.noted_undurable) = (false, false);
+                system.checkpoint = Checkpoint::JournalSynced;
+            }
+            Action::Publishes => {
+                // The checkpoint it had is the previous one, and the one noted is the newest.
+                system.before_previous |= system.previous_then_newest;
+                system.previous_then_newest = system.newest_then_noted;
+                system.newest_then_noted = false;
+                system.checkpoint = Checkpoint::Published;
+            }
             Action::Syncs => (system.undurable, system.noted_undurable) = (false, false),
-            Action::Trims => system.before_previous = false,
+            Action::Trims => {
+                if self.protocol.trimmed_to_the_previous_checkpoint {
+                    system.before_previous = false;
+                }
+                system.checkpoint = Checkpoint::None;
+            }
             Action::Dies(who) => {
                 if system.lock == Lock::By(who) {
                     system.lock = Lock::ByTheDead;
                 }
                 system.put(who, At::Idle);
                 if who == Who::Checkpointer {
-                    // What it noted is forgotten: the commit is as any other, and the tail is past the newest
-                    // checkpoint's commit if it was past the one noted or that one was.
-                    if system.checkpoint != Checkpoint::None {
-                        system.then_the_tail |= system.newest_then_noted;
+                    // What it noted and had not published is forgotten: the commit is as any other, and the
+                    // newest commit is past the newest checkpoint's if it was past the one noted or that one was.
+                    if !matches!(system.checkpoint, Checkpoint::None | Checkpoint::Published) {
+                        system.then_the_commit |= system.newest_then_noted;
                         system.newest_then_noted = false;
                         system.newer = true;
                     }
@@ -383,9 +457,13 @@ impl Parted for Going {
     fn note(&self, ghost: &Ghost, before: &System, action: &Action, after: &System) -> Ghost {
         let mut ghost = *ghost;
         match *action {
-            Action::Trims => (ghost.watched, ghost.seen.trimmed) = (false, true),
-            Action::Mends(_) => ghost.seen.mended = true,
-            Action::Appends(Who::Checkpointer) => ghost.seen.checkpointer_waited = true,
+            // A trim that deletes nothing leaves the oldest segment where it was.
+            Action::Trims if before.before_previous && !after.before_previous => {
+                (ghost.watched, ghost.seen.trimmed) = (false, true);
+            }
+            Action::Mends(_) if before.word != Word::WithACommit => ghost.seen.mended = true,
+            Action::Publishes => ghost.seen.checkpointer_waited = true,
+            Action::Mends(_) if before.word == Word::WithACommit => ghost.seen.mended_a_commit = true,
             Action::Rolls(_) => ghost.seen.rolled_within_a_checkpoint |= before.checkpoint != Checkpoint::None,
             _ => {}
         }
@@ -393,8 +471,10 @@ impl Parted for Going {
         ghost.seen.waited_for_a_holder |= waits && matches!(after.lock, Lock::By(_));
         ghost.seen.waited_for_the_dead |= waits && after.lock == Lock::ByTheDead;
         // The oldest segment is watched from when it is not the only one until it is deleted. The one that is
-        // oldest after a deletion is another segment, and is watched from the step after.
-        if !matches!(action, Action::Trims) {
+        // oldest after a deletion is another segment, and is watched from the step after. Only a trim makes an
+        // old segment not be there: noting, publishing a checkpoint and a checkpointer's death each move one of
+        // the bits to the next and leave whether any is set as it was, and a roll and a commit only set them.
+        if !matches!(action, Action::Trims) || before.before_previous == after.before_previous {
             ghost.watched |= after.has_an_old_segment();
         }
         ghost
@@ -430,13 +510,14 @@ pub mod holds {
     }
 
     /// A process waited for the lock while another held it, and while the dead did; one mended what a dead writer
-    /// left; the checkpointer appended a record; the journal rolled inside a checkpoint; and segments were
-    /// deleted.
+    /// left, with a whole record and without; the checkpointer published a checkpoint; the journal rolled inside
+    /// a checkpoint; and segments were deleted.
     pub fn everything_was_seen(state: &State) -> bool {
         let seen = state.ghost.seen;
         seen.waited_for_a_holder
             && seen.waited_for_the_dead
             && seen.mended
+            && seen.mended_a_commit
             && seen.checkpointer_waited
             && seen.rolled_within_a_checkpoint
             && seen.trimmed
@@ -460,12 +541,11 @@ mod tests {
         GivenToEachThatWaits,
     }
 
-    /// A check of runs that are fair to each process's steps that are not the taking of the lock, to the syncer,
-    /// to trimming, and to the system letting go of what the dead held.
+    /// A check of runs that are fair to each process's steps that are not the taking of the lock, the
+    /// checkpointer's trimming among them, to the syncer, and to the system letting go of what the dead held.
     fn fair(model: &Going, locks: Locks) -> Check<'_, Going> {
         let mut check = Check::new(model)
             .fair(|action| matches!(action, Action::Syncs))
-            .fair(|action| matches!(action, Action::Trims))
             .fair(|action| matches!(action, Action::TheLockOfTheDeadGoes));
         for who in ALL {
             // A process that holds the lock goes on to let it go, and one that does not need it does its own
@@ -492,7 +572,7 @@ mod tests {
         for (who, name) in [
             (Who::Writer(0), "the first writer, waiting for the lock, commits or dies"),
             (Who::Writer(1), "the second writer, waiting for the lock, commits or dies"),
-            (Who::Checkpointer, "the checkpointer, waiting for the lock, appends its record or dies"),
+            (Who::Checkpointer, "the checkpointer, waiting for the lock, has its record in the journal or dies"),
         ] {
             check = check.leads_to(name, holds::waits(who), holds::is_done(who));
         }
@@ -555,7 +635,7 @@ mod tests {
         let model = Going { protocol: Protocol { syncs_whatever_the_writers_do: false, ..Protocol::DESIGN }, ..RUN };
         let (property, round) = never("syncs between commits only", &model, Locks::GivenToEachThatWaits);
         assert_eq!(property, "the oldest segment is deleted");
-        assert!(!round.iter().any(|action| matches!(action, Action::Appends(Who::Checkpointer))), "{round:?}");
+        assert!(!round.iter().any(|action| matches!(action, Action::Publishes)), "{round:?}");
         assert!(!round.iter().any(|action| matches!(action, Action::Syncs)), "{round:?}");
     }
 
