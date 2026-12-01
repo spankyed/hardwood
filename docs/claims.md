@@ -8,7 +8,7 @@ Stage 0 is in progress.
 
 ## Stage 0 · Measure and model
 
-7 of 25 held.
+9 of 27 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -20,13 +20,14 @@ Stage 0 is in progress.
 | `baseline.point-read` | LMDB as elmdb v2 uses it is read for a point read among keys that share long prefixes. | a record | nothing yet |
 | `journal.volume` | On a trace shaped like apack's production file, the journal's bytes per commit are below what the data file would have written for the same commits. | a record | nothing yet |
 | `page.size` | The page size is chosen from readings at 4, 8 and 16 KiB on Apple Silicon. | a record | nothing yet |
-| `commit.durable-prefix` | Any crash opens to a committed prefix no older than the last durable acknowledgement, with a writer dying at any step of commit, checkpoint or recovery. | a model | `crates/models/src/checkpoint.rs`, `crates/models/src/commit.rs` |
-| `commit.durable-after-sync` | No commit is acknowledged durable before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a model | `crates/models/src/commit.rs` |
+| `commit.durable-prefix` | Any crash opens to a committed prefix no older than the last durable acknowledgement, with a writer dying at any step of commit, checkpoint or recovery. | a model | `crates/models/src/journal.rs` |
+| `commit.durable-after-sync` | No commit is acknowledged durable before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a model | `crates/models/src/journal.rs` |
 | `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a model | `crates/models/src/reclaim.rs` |
 | `stamp.covers-change` | Where `changed_since(range, S)` says no, the range holds what it held at snapshot S, across leaf removal, range delete and root swap. | a model | `crates/models/src/stamps.rs` |
-| `checkpoint.stalled-blocks-none` | A checkpointer stalled or dead at any step keeps no other process from checkpointing. | a model | `crates/models/src/checkpoint.rs` |
-| `sequence.never-reissued` | A sequence number is never issued twice, across any recovery. | a model | `crates/models/src/commit.rs` |
-| `replay.spares-staged-extents` | Replay never allocates over an extent a staged big value has reserved. | a model | `crates/models/src/extents.rs` |
+| `checkpoint.stalled-blocks-none` | A checkpointer stalled or dead at any step keeps no other process from checkpointing. | a model | `crates/models/src/journal.rs` |
+| `open.syncs-nothing` | An open syncs nothing, and where it has nothing to replay it writes nothing. | a model | `crates/models/src/journal.rs` |
+| `sequence.never-reissued` | A sequence number is never issued twice, across any recovery. | a model | `crates/models/src/journal.rs` |
+| `replay.spares-staged-extents` | Replay never gives a commit an extent a staged value was written into, and no extent is left held by a writer that is gone. | a model | `crates/models/src/staging.rs` |
 | `os.barrier-fsync-cost.macos` | `F_BARRIERFSYNC` is read against `F_FULLFSYNC` and `fsync` on APFS. | a record | nothing yet |
 | `os.punch-hole-under-map.macos` | On macOS, punching a hole in a file leaves a live shared mapping of it valid and every other page as it was. | a run on the system | nothing yet |
 | `os.punch-hole-under-map.windows` | On Windows, zeroing a range of a sparse file leaves a live mapped view of it valid and every other page as it was. | a run on the system | nothing yet |
@@ -37,6 +38,7 @@ Stage 0 is in progress.
 | `os.lock-per-open.linux` | On Linux, an open-file-description lock is refused to a second open of the file in the same process, and is released when its process is killed. | a run on the system | nothing yet |
 | `os.lock-per-open.macos` | On macOS, a `flock` lock is refused to a second open of the file in the same process, and is released when its process is killed. | a run on the system | nothing yet |
 | `os.lock-per-open.windows` | On Windows, a `LockFileEx` lock is refused to a second open of the file in the same process. | a run on the system | nothing yet |
+| `reader.expired-reads-nothing-reused` | A reader whose lease has expired never returns bytes of a page that was reused. | a model | `crates/models/src/reclaim.rs` |
 
 ## Stage 1 · Tree and page store
 
@@ -53,7 +55,7 @@ Stage 0 is in progress.
 
 ## Stage 2 · Commit protocol
 
-0 of 12 held.
+0 of 14 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -61,10 +63,12 @@ Stage 0 is in progress.
 | `commit.durable-after-sync` | No commit is acknowledged durable before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a simulation | nothing yet |
 | `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a simulation | nothing yet |
 | `checkpoint.stalled-blocks-none` | A checkpointer stalled or dead at any step keeps no other process from checkpointing. | a simulation | nothing yet |
+| `open.syncs-nothing` | An open syncs nothing, and where it has nothing to replay it writes nothing. | a simulation | nothing yet |
 | `sequence.never-reissued` | A sequence number is never issued twice, across any recovery. | a simulation | nothing yet |
 | `replay.equals-live` | Recovering from any checkpoint and the journal after it gives the keys and values of the live state. | a simulation | nothing yet |
 | `reader.expired-reads-nothing-reused` | A reader whose lease has expired never returns bytes of a page that was reused. | a simulation | nothing yet |
 | `death.leaves-nothing` | A process killed at any step of commit, checkpoint or recovery, with others waiting, leaves nothing a person must clear, on Linux, macOS and Windows. | a run on the system | nothing yet |
+| `tracked.misses-nothing` | If running a tracked read again after a commit gives a different result, its ranges meet that commit's dirty ranges. | a model | nothing yet |
 | `use.step` | An apack-state step, three units nested and undone by an error, is one write with savepoints. | an exemplar | nothing yet |
 | `use.output-gate` | What a step says is held until `durable(seq)` and released by it, with no mode chosen at open. | an exemplar | nothing yet |
 | `use.several-processes` | A writer, readers and a backup in separate processes share one database, and each hears the others' commits without polling. | an exemplar | nothing yet |
@@ -72,12 +76,13 @@ Stage 0 is in progress.
 
 ## Stage 3 · Reads that know what they read
 
-0 of 4 held.
+0 of 5 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `stamp.covers-change` | Where `changed_since(range, S)` says no, the range holds what it held at snapshot S, across leaf removal, range delete and root swap. | a simulation | nothing yet |
 | `tracked.misses-nothing` | If running a tracked read again after a commit gives a different result, its ranges meet that commit's dirty ranges. | a simulation | nothing yet |
+| `derived.equals-rebuild` | A tree that is not journaled, brought forward by stamp after any crash, equals its rebuild from the trees it is derived from. | a model | nothing yet |
 | `use.live-query` | A watch runs again when what it read changed and at no other time, whichever process made the change. | an exemplar | nothing yet |
 | `use.feed-cursor` | A consumer reads the feed 500 changes at a time and keeps its cursor in the commit that holds what it derived: each change is processed once. | an exemplar | nothing yet |
 
@@ -87,7 +92,7 @@ Stage 0 is in progress.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
-| `replay.spares-staged-extents` | Replay never allocates over an extent a staged big value has reserved. | a simulation | nothing yet |
+| `replay.spares-staged-extents` | Replay never gives a commit an extent a staged value was written into, and no extent is left held by a writer that is gone. | a simulation | nothing yet |
 | `derived.equals-rebuild` | A tree that is not journaled, brought forward by stamp after any crash, equals its rebuild from the trees it is derived from. | a simulation | nothing yet |
 | `value.append-writes-its-tail` | An append to a big value writes its new bytes and its last chunk, however large the value is. | a simulation | nothing yet |
 | `use.streamed-reply` | A streamed reply is 41 appends to one value, each a commit that writes its new bytes. | an exemplar | nothing yet |
