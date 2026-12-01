@@ -7,6 +7,7 @@
 //! be killed. With `--inherited` the child is let inherit the file's descriptor (Unix).
 //! `hardwood-probe linger` says `lingering`, answers each line it is sent with `here`, and ends when no more can
 //! come.
+//! `hardwood-probe nothing` does nothing and ends: a child for a probe that only needs one to be started.
 //! `hardwood-probe peek <file> <offset> <len>` prints, as hex, what a view of the file holds there (Windows).
 
 use std::fs::File;
@@ -22,11 +23,12 @@ fn main() -> ExitCode {
         ["hold-with-child", path] => hold(path, Lock::Exclusive, Child::Apart),
         ["hold-with-child", path, "--inherited"] => hold(path, Lock::Exclusive, Child::Inheriting),
         ["linger"] => linger(),
+        ["nothing"] => Ok(()),
         ["peek", path, offset, len] => match (offset.parse(), len.parse()) {
             (Ok(offset), Ok(len)) => peek(path, offset, len),
             _ => Err("the offset and the length are numbers".into()),
         },
-        _ => Err("hardwood-probe hold <file> | share <file> | hold-with-child <file> [--inherited] | linger | peek <file> <offset> <len>".into()),
+        _ => Err("hardwood-probe hold <file> | share <file> | hold-with-child <file> [--inherited] | linger | nothing | peek <file> <offset> <len>".into()),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,

@@ -1,49 +1,70 @@
 //! Opening: which process recovers, and which joins the ones already there.
 //!
 //! `docs/design.md` has no boot id. Whether the machine has restarted since the database was last open is asked of
-//! a lock: every process that has the database open holds the liveness lock shared, and an opener that can take it
-//! exclusively has found nobody. If nobody is there, the shared state cannot be trusted and the opener recovers.
-//! If somebody is, the machine has not restarted, and the opener joins.
+//! locks, which a restart leaves none of: if a process that has the database open is still there, the machine has
+//! not restarted and the shared state can be trusted; if none is, it cannot, and the opener recovers.
 //!
-//! Two locks do this, and what the model is for is the order they are taken and let go in:
+//! Each process that has the database open holds a lock of its own, exclusively, for as long as it does. An opener
+//! asks whether anyone is there by trying each of those locks shared. Being refused one means an exclusive holder,
+//! and only a process that has the database open is ever that.
 //!
-//! - **The opener asks while it holds the recovery lock.** One that asked without it could be refused by a process
-//!   that is in recovery, take that for a process that is open, and join when the recovering process dies.
-//! - **It keeps the recovery lock until it holds the liveness lock shared**, whether it recovered or was refused.
-//!   Between letting the one go and taking the other, another opener can find nobody, start recovery, and die in
-//!   it. `flock` changes a lock's kind by dropping it first, so one that recovered is in that gap however it goes
-//!   from exclusive to shared.
-//! - **A process holds the liveness lock for as long as it is open.**
+//! What the model is for is the order in which the opener takes and lets go of the recovery lock and its own:
 //!
-//! A process can die at any step and the machine can restart at any time. A recovery that has begun and not ended
-//! leaves the shared state as untrustworthy as a restart does: it is what rewrites it.
+//! - **The opener asks while it holds the recovery lock.** One that asked without it could find nobody while
+//!   another, that had also found nobody, was about to recover or had just done so.
+//! - **It keeps the recovery lock until it holds its own lock**, whether it recovered or was refused. Between
+//!   letting the one go and taking the other it holds nothing that says it is there, and another opener finds
+//!   nobody and recovers under it.
+//! - **It takes its own lock last**, once it has recovered or been refused. Two openers that each held their own
+//!   from the start would each be what the other found: neither has the database open, and one of them joins.
+//! - **A process holds its own lock for as long as it is open.**
+//! - **Asking takes nothing that another asker could be refused by.** The design once asked by trying to take one
+//!   lock exclusively that every open process held shared. An opener that found nobody then held that lock, and one
+//!   that was refused could not tell it from a lock held shared.
 //!
-//! What it leaves out: recovery because of the poison flag, which runs with processes open and is told to them by
-//! the flag, and everything recovery does, which is `journal.rs`.
+//! The last of those matters only because a lock can outlive its holder. A process can die at any step, and when
+//! it does its locks are not gone at once: each is let go later, on its own, in no order (`crates/probes` shows
+//! why, in `os.lock-unlock`). A process that dies holding two locks therefore passes through holding either one
+//! alone, which no live process does. The machine can also restart at any time, and then nothing is held.
+//!
+//! A recovery that has begun and not ended leaves the shared state as untrustworthy as a restart does: it is what
+//! rewrites it.
+//!
+//! What it leaves out: the shared lock an asker holds for the moment it takes to try one, which refuses nobody
+//! but the owner of a lock that is already gone; recovery because of the poison flag, which runs with processes
+//! open and is told to them by the flag; and everything recovery does, which is `journal.rs`.
 
 use crate::explore::Model;
 
 /// The rules. [`Protocol::DESIGN`] is all of them.
 #[derive(Clone, Copy, Debug)]
 pub struct Protocol {
-    /// An opener asks whether anyone is alive while it holds the recovery lock. Without this it takes the recovery
+    /// An opener asks whether anyone is there while it holds the recovery lock. Without this it takes the recovery
     /// lock only once it has found nobody, to recover under.
     pub asked_under_the_recovery_lock: bool,
-    /// An opener that was refused keeps the recovery lock until it holds the liveness lock shared.
-    pub kept_until_shared_by_one_refused: bool,
-    /// An opener that recovered keeps the recovery lock until it holds the liveness lock shared.
-    pub kept_until_shared_by_one_that_recovered: bool,
-    /// A process holds the liveness lock, shared, for as long as it is open.
-    pub liveness_held_while_open: bool,
+    /// An opener that was refused keeps the recovery lock until it holds its own.
+    pub kept_until_its_own_by_one_refused: bool,
+    /// An opener that recovered keeps the recovery lock until it holds its own.
+    pub kept_until_its_own_by_one_that_recovered: bool,
+    /// A process takes its own lock once it has recovered or been refused, and not when it begins to open.
+    pub its_own_lock_taken_last: bool,
+    /// A process holds its own lock for as long as it is open.
+    pub its_own_lock_held_while_open: bool,
+    /// Asking takes no lock that another asker would be refused by. Without this, an opener that finds nobody
+    /// holds, from then until it has its own lock, a lock that the next asker cannot tell from an open process's:
+    /// the liveness lock taken exclusively, as the design first had it.
+    pub asking_takes_nothing: bool,
 }
 
 impl Protocol {
     /// Every rule.
     pub const DESIGN: Protocol = Protocol {
         asked_under_the_recovery_lock: true,
-        kept_until_shared_by_one_refused: true,
-        kept_until_shared_by_one_that_recovered: true,
-        liveness_held_while_open: true,
+        kept_until_its_own_by_one_refused: true,
+        kept_until_its_own_by_one_that_recovered: true,
+        its_own_lock_taken_last: true,
+        its_own_lock_held_while_open: true,
+        asking_takes_nothing: true,
     };
 }
 
@@ -52,6 +73,9 @@ impl Protocol {
 pub struct Opening {
     /// The rules in force.
     pub protocol: Protocol,
+    /// Whether a dead process's locks are let go later, each on its own, or all at once as it dies. They linger on
+    /// every system the kernel runs on; the other is here to show which rules are needed only because they do.
+    pub locks_linger: bool,
     /// Opens begun, by all the processes together.
     pub opens: u8,
     /// Processes that die, at any step of opening or while open.
@@ -70,20 +94,27 @@ enum At {
     Away,
     /// It has begun to open.
     Opening,
-    /// It asked, and found nobody: it holds the liveness lock exclusively.
+    /// It asked, and found nobody.
     Alone,
     /// It is recovering.
     Recovering,
-    /// It has recovered, and still holds the liveness lock exclusively.
+    /// It has recovered.
     Recovered,
-    /// It has let the exclusive lock go and does not yet hold it shared.
-    Between,
-    /// It asked, and was refused: somebody holds the liveness lock.
+    /// It asked, and was refused: somebody is there.
     Refused,
-    /// It holds the liveness lock shared, and is about to be open.
+    /// It has recovered or been refused, holds its own lock, and is about to be open.
     Joined,
     /// It has the database open, and reads and writes it.
     Open,
+}
+
+/// Who holds a lock that one holder has at a time.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Held {
+    ByNobody,
+    By(usize),
+    /// By a process that is dead, until the system lets it go.
+    ByTheDead,
 }
 
 /// One thing that can happen. The number is the process.
@@ -93,7 +124,7 @@ pub enum Action {
     Begins(usize),
     /// It takes the recovery lock, which it has waited for.
     TakesTheRecoveryLock(usize),
-    /// It tries to take the liveness lock exclusively, and has it or is refused.
+    /// It asks whether anyone is there, and finds nobody or is refused.
     Asks(usize),
     /// It begins recovery: from here until recovery ends, the shared state is not to be trusted.
     BeginsRecovery(usize),
@@ -101,16 +132,20 @@ pub enum Action {
     EndsRecovery(usize),
     /// It lets the recovery lock go.
     LetsTheRecoveryLockGo(usize),
-    /// It lets the liveness lock go, which it held exclusively.
-    LetsTheExclusiveLockGo(usize),
-    /// It takes the liveness lock shared, which it has waited for while another held it exclusively.
-    TakesTheLockShared(usize),
+    /// It takes its own lock.
+    TakesItsOwnLock(usize),
     /// It is open, having let go of the recovery lock if it still held it.
     Opens(usize),
-    /// It closes the database.
+    /// It closes the database, unlocking what it holds.
     Closes(usize),
-    /// It dies, and the system lets go of every lock it held.
+    /// It dies. What it held is held by the dead, or gone, as [`Opening::locks_linger`] says.
     Dies(usize),
+    /// The system lets go of the recovery lock a dead process held.
+    TheRecoveryLockOfTheDeadGoes,
+    /// The system lets go of a dead process's own lock.
+    AnOwnLockOfTheDeadGoes,
+    /// The system lets go of the lock a dead process held from having asked and found nobody.
+    TheAskersLockOfTheDeadGoes,
     /// The machine restarts.
     Restarts,
 }
@@ -119,11 +154,12 @@ pub enum Action {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct State {
     at: [At; PROCESSES],
-    /// Which process holds the recovery lock.
-    recovery_lock: Option<usize>,
-    /// Which process holds the liveness lock exclusively, and which hold it shared, a bit each.
-    exclusive: Option<usize>,
-    shared: u8,
+    recovery_lock: Held,
+    /// Which processes hold their own locks, a bit each, and how many own locks the dead hold.
+    own: u8,
+    own_of_the_dead: u8,
+    /// The lock an opener holds from finding nobody until it has its own, where asking takes one.
+    askers: Held,
     /// The shared state is what the last recovery left and the processes since have kept: the machine has not
     /// restarted since a recovery ended, and no recovery is part-way.
     whole: bool,
@@ -139,24 +175,34 @@ struct Seen {
     died_recovering: bool,
     /// A recovery ended after another process had died in one.
     recovered_after_a_death_in_recovery: bool,
-    /// A process that was refused joined when nobody else held the liveness lock: the one that refused it was gone.
-    joined_alone: bool,
-    /// A process waited for the liveness lock shared while another held it exclusively, and then had it.
-    joined_one_that_recovered: bool,
     /// The machine has restarted, and no recovery has ended since.
     restarted: bool,
     /// A recovery ended after a restart.
     recovered_after_a_restart: bool,
+    /// An opener was refused when the only own locks held were the dead's.
+    refused_by_the_dead: bool,
+    /// The recovery lock of a dead process went while its own lock was still held, and the other way round.
+    recovery_lock_went_first: bool,
+    own_lock_went_first: bool,
 }
 
 impl State {
     fn holds_the_recovery_lock(&self, process: usize) -> bool {
-        self.recovery_lock == Some(process)
+        self.recovery_lock == Held::By(process)
     }
 
-    /// Nobody holds the liveness lock, in either way.
-    fn nobody(&self) -> bool {
-        self.exclusive.is_none() && self.shared == 0
+    fn holds_its_own_lock(&self, process: usize) -> bool {
+        self.own & (1 << process) != 0
+    }
+
+    /// The lock asking takes, where it takes one, is held by another, alive or dead.
+    fn asked_with_by_another(&self, process: usize) -> bool {
+        self.askers != Held::ByNobody && self.askers != Held::By(process)
+    }
+
+    /// What an asker finds: some lock it tries is refused it. The dead's count as anyone's do.
+    fn somebody_but(&self, process: usize) -> bool {
+        self.own & !(1 << process) != 0 || self.own_of_the_dead > 0 || self.asked_with_by_another(process)
     }
 }
 
@@ -165,39 +211,32 @@ impl Opening {
     fn next(&self, state: &State, process: usize) -> Option<Action> {
         let rules = self.protocol;
         let holds = state.holds_the_recovery_lock(process);
-        let the_recovery_lock = || state.recovery_lock.is_none().then_some(Action::TakesTheRecoveryLock(process));
-        let shared = || state.exclusive.is_none().then_some(Action::TakesTheLockShared(process));
+        let the_recovery_lock =
+            || (state.recovery_lock == Held::ByNobody).then_some(Action::TakesTheRecoveryLock(process));
+        // Where asking takes a lock, a process that wants to say it is there waits for that lock to be let go:
+        // shared waits for exclusive.
+        let its_own = || (!state.asked_with_by_another(process)).then_some(Action::TakesItsOwnLock(process));
         match state.at[process] {
             At::Away => (state.opens < self.opens).then_some(Action::Begins(process)),
+            At::Opening if !rules.its_own_lock_taken_last && !state.holds_its_own_lock(process) => its_own(),
             At::Opening if rules.asked_under_the_recovery_lock && !holds => the_recovery_lock(),
             At::Opening => Some(Action::Asks(process)),
             // Recovery is under the recovery lock, whenever it was taken.
             At::Alone if !holds => the_recovery_lock(),
             At::Alone => Some(Action::BeginsRecovery(process)),
             At::Recovering => Some(Action::EndsRecovery(process)),
-            At::Recovered if holds && !rules.kept_until_shared_by_one_that_recovered => {
+            At::Recovered if holds && !rules.kept_until_its_own_by_one_that_recovered => {
                 Some(Action::LetsTheRecoveryLockGo(process))
             }
-            At::Recovered => Some(Action::LetsTheExclusiveLockGo(process)),
-            At::Refused if holds && !rules.kept_until_shared_by_one_refused => {
+            At::Refused if holds && !rules.kept_until_its_own_by_one_refused => {
                 Some(Action::LetsTheRecoveryLockGo(process))
             }
-            At::Between | At::Refused if !rules.liveness_held_while_open => Some(Action::Opens(process)),
-            At::Between | At::Refused => shared(),
+            At::Recovered | At::Refused if !rules.its_own_lock_held_while_open => Some(Action::Opens(process)),
+            At::Recovered | At::Refused if state.holds_its_own_lock(process) => Some(Action::Opens(process)),
+            At::Recovered | At::Refused => its_own(),
             At::Joined => Some(Action::Opens(process)),
             At::Open => Some(Action::Closes(process)),
         }
-    }
-
-    /// Every lock a process holds is let go: by the process as it closes, or by the system when it dies.
-    fn let_go(state: &mut State, process: usize) {
-        if state.recovery_lock == Some(process) {
-            state.recovery_lock = None;
-        }
-        if state.exclusive == Some(process) {
-            state.exclusive = None;
-        }
-        state.shared &= !(1 << process);
     }
 }
 
@@ -208,9 +247,10 @@ impl Model for Opening {
     fn initial(&self) -> Vec<State> {
         vec![State {
             at: [At::Away; PROCESSES],
-            recovery_lock: None,
-            exclusive: None,
-            shared: 0,
+            recovery_lock: Held::ByNobody,
+            own: 0,
+            own_of_the_dead: 0,
+            askers: Held::ByNobody,
             // A database that has never been opened is to be made, which is the first recovery.
             whole: false,
             opens: 0,
@@ -228,8 +268,21 @@ impl Model for Opening {
                 actions.push(Action::Dies(process));
             }
         }
-        // A restart with nothing open and nothing recovered is the state it starts from.
-        let anything = state.whole || state.at.iter().any(|at| *at != At::Away);
+        if state.recovery_lock == Held::ByTheDead {
+            actions.push(Action::TheRecoveryLockOfTheDeadGoes);
+        }
+        if state.own_of_the_dead > 0 {
+            actions.push(Action::AnOwnLockOfTheDeadGoes);
+        }
+        if state.askers == Held::ByTheDead {
+            actions.push(Action::TheAskersLockOfTheDeadGoes);
+        }
+        // A restart with nothing open, nothing held and nothing recovered is the state it starts from.
+        let anything = state.whole
+            || state.at.iter().any(|at| *at != At::Away)
+            || state.recovery_lock != Held::ByNobody
+            || state.own_of_the_dead > 0
+            || state.askers != Held::ByNobody;
         if anything && state.restarts < self.restarts {
             actions.push(Action::Restarts);
         }
@@ -244,15 +297,18 @@ impl Model for Opening {
                 state.at[process] = At::Opening;
             }
             Action::TakesTheRecoveryLock(process) => {
-                assert!(state.recovery_lock.is_none(), "the recovery lock is held by one process at a time");
-                state.recovery_lock = Some(process);
+                assert_eq!(state.recovery_lock, Held::ByNobody, "the recovery lock is held by one at a time");
+                state.recovery_lock = Held::By(process);
             }
             Action::Asks(process) => {
-                if state.nobody() {
-                    state.exclusive = Some(process);
-                    state.at[process] = At::Alone;
-                } else {
+                if state.somebody_but(process) {
+                    state.seen.refused_by_the_dead |= state.own & !(1 << process) == 0 && state.own_of_the_dead > 0;
                     state.at[process] = At::Refused;
+                } else {
+                    if !self.protocol.asking_takes_nothing {
+                        state.askers = Held::By(process);
+                    }
+                    state.at[process] = At::Alone;
                 }
             }
             Action::BeginsRecovery(process) => {
@@ -269,45 +325,66 @@ impl Model for Opening {
             }
             Action::LetsTheRecoveryLockGo(process) => {
                 assert!(state.holds_the_recovery_lock(process));
-                state.recovery_lock = None;
+                state.recovery_lock = Held::ByNobody;
             }
-            Action::LetsTheExclusiveLockGo(process) => {
-                assert_eq!(state.exclusive, Some(process));
-                state.exclusive = None;
-                state.at[process] = At::Between;
-            }
-            Action::TakesTheLockShared(process) => {
-                assert!(state.exclusive.is_none(), "a lock held exclusively is shared with nobody");
-                state.seen.joined_alone |= state.at[process] == At::Refused && state.shared == 0;
-                state.seen.joined_one_that_recovered |=
-                    state.at[process] == At::Refused && state.at.contains(&At::Between);
-                state.shared |= 1 << process;
-                state.at[process] = At::Joined;
+            Action::TakesItsOwnLock(process) => {
+                state.own |= 1 << process;
+                // The lock it asked with is let go for its own: exclusive for shared, as the design first had it.
+                if state.askers == Held::By(process) {
+                    state.askers = Held::ByNobody;
+                }
+                if state.at[process] != At::Opening {
+                    state.at[process] = At::Joined;
+                }
             }
             Action::Opens(process) => {
                 if state.holds_the_recovery_lock(process) {
-                    state.recovery_lock = None;
+                    state.recovery_lock = Held::ByNobody;
+                }
+                if state.askers == Held::By(process) {
+                    state.askers = Held::ByNobody;
                 }
                 state.at[process] = At::Open;
             }
             Action::Closes(process) => {
-                Self::let_go(&mut state, process);
+                // Unlocked, and so gone at once.
+                state.own &= !(1 << process);
                 state.at[process] = At::Away;
             }
             Action::Dies(process) => {
                 state.deaths += 1;
                 state.seen.died_recovering |= state.at[process] == At::Recovering;
-                Self::let_go(&mut state, process);
+                let linger = self.locks_linger;
+                if state.holds_the_recovery_lock(process) {
+                    state.recovery_lock = if linger { Held::ByTheDead } else { Held::ByNobody };
+                }
+                if state.askers == Held::By(process) {
+                    state.askers = if linger { Held::ByTheDead } else { Held::ByNobody };
+                }
+                if state.holds_its_own_lock(process) {
+                    state.own &= !(1 << process);
+                    state.own_of_the_dead += u8::from(linger);
+                }
                 state.at[process] = At::Away;
             }
+            Action::TheRecoveryLockOfTheDeadGoes => {
+                state.seen.recovery_lock_went_first |= state.own_of_the_dead > 0;
+                state.recovery_lock = Held::ByNobody;
+            }
+            Action::AnOwnLockOfTheDeadGoes => {
+                state.seen.own_lock_went_first |= state.recovery_lock == Held::ByTheDead;
+                state.own_of_the_dead -= 1;
+            }
+            Action::TheAskersLockOfTheDeadGoes => state.askers = Held::ByNobody,
             Action::Restarts => {
                 state.restarts += 1;
                 state.seen.died_recovering |= state.at.contains(&At::Recovering);
                 state.seen.restarted = true;
                 state.at = [At::Away; PROCESSES];
-                state.recovery_lock = None;
-                state.exclusive = None;
-                state.shared = 0;
+                state.recovery_lock = Held::ByNobody;
+                state.own = 0;
+                state.own_of_the_dead = 0;
+                state.askers = Held::ByNobody;
                 state.whole = false;
             }
         }
@@ -317,7 +394,7 @@ impl Model for Opening {
 
 /// What must hold, and what must be reached for the rest to mean anything.
 pub mod holds {
-    use super::{At, State};
+    use super::{At, Held, State};
 
     /// While a process recovers, no other has the database open and no other recovers.
     pub fn recovery_runs_alone(state: &State) -> bool {
@@ -331,9 +408,11 @@ pub mod holds {
         state.whole || !state.at.contains(&At::Open)
     }
 
-    /// Nothing is opening and nothing is open.
+    /// Nothing is opening, nothing is open, and the dead hold nothing.
     pub fn at_rest(state: &State) -> bool {
-        state.at.iter().all(|at| *at == At::Away)
+        let the_dead_hold_nothing =
+            state.recovery_lock == Held::ByNobody && state.own_of_the_dead == 0 && state.askers == Held::ByNobody;
+        state.at.iter().all(|at| *at == At::Away) && the_dead_hold_nothing
     }
 
     /// Two processes have the database open at once.
@@ -351,15 +430,19 @@ pub mod holds {
         state.seen.recovered_after_a_restart
     }
 
-    /// A process that was refused joined with nobody else there: whoever refused it had gone.
-    pub fn one_that_was_refused_joins_alone(state: &State) -> bool {
-        state.seen.joined_alone
+    /// An opener was refused by a lock that only the dead still held: whoever had the database open was gone.
+    pub fn an_opener_is_refused_by_the_dead(state: &State) -> bool {
+        state.seen.refused_by_the_dead
     }
 
-    /// A process that was refused took the lock shared while the one that had recovered was between exclusive and
-    /// shared.
-    pub fn one_joins_in_the_gap_of_one_that_recovered(state: &State) -> bool {
-        state.seen.joined_one_that_recovered
+    /// A dead process's recovery lock was let go while its own lock was still held.
+    pub fn the_recovery_lock_of_the_dead_goes_first(state: &State) -> bool {
+        state.seen.recovery_lock_went_first
+    }
+
+    /// A dead process's own lock was let go while its recovery lock was still held.
+    pub fn an_own_lock_of_the_dead_goes_first(state: &State) -> bool {
+        state.seen.own_lock_went_first
     }
 }
 
@@ -392,7 +475,7 @@ mod tests {
         }
     }
 
-    const RUN: Opening = Opening { protocol: Protocol::DESIGN, opens: 7, deaths: 3, restarts: 2 };
+    const RUN: Opening = Opening { protocol: Protocol::DESIGN, locks_linger: true, opens: 7, deaths: 3, restarts: 2 };
 
     fn without(rule: impl FnOnce(&mut Protocol)) -> Opening {
         let mut protocol = Protocol::DESIGN;
@@ -407,49 +490,59 @@ mod tests {
             .sometimes("two are open", holds::two_are_open)
             .sometimes("a recovery follows a death in recovery", holds::a_recovery_follows_a_death_in_recovery)
             .sometimes("a recovery follows a restart", holds::a_recovery_follows_a_restart)
-            .sometimes("one that was refused joins alone", holds::one_that_was_refused_joins_alone)
+            .sometimes("an opener is refused by the dead", holds::an_opener_is_refused_by_the_dead)
+            .sometimes("the recovery lock of the dead goes first", holds::the_recovery_lock_of_the_dead_goes_first)
+            .sometimes("an own lock of the dead goes first", holds::an_own_lock_of_the_dead_goes_first)
             .run();
         report.assert_holds();
         eprintln!("session: opening: {} states, depth {}", report.states, report.depth);
     }
 
-    /// The opener is refused by a process that is recovering, which then dies there. The opener takes the lock
-    /// shared, as if the one that refused it had been open.
+    /// Two openers each find nobody. One recovers and is open; the other then recovers under it.
     #[test]
-    fn an_opener_that_asks_without_the_recovery_lock_joins_a_recovery_nobody_finished() {
+    fn openers_that_ask_without_the_recovery_lock_recover_one_under_the_other() {
         let model = without(|rules| rules.asked_under_the_recovery_lock = false);
-        assert_eq!(broken(&model), "what is open was recovered");
-    }
-
-    /// The one that refused it goes, another opener finds nobody, begins recovery and dies in it, and the first
-    /// then takes the lock shared.
-    #[test]
-    fn one_refused_that_lets_the_recovery_lock_go_early_joins_a_recovery_nobody_finished() {
-        let model = without(|rules| rules.kept_until_shared_by_one_refused = false);
-        assert_eq!(broken(&model), "what is open was recovered");
-    }
-
-    /// It recovered, and in the gap before it holds the lock shared another opener finds nobody, begins recovery
-    /// and dies in it.
-    #[test]
-    fn one_that_recovered_and_lets_the_recovery_lock_go_early_opens_a_recovery_nobody_finished() {
-        let model = without(|rules| rules.kept_until_shared_by_one_that_recovered = false);
-        assert_eq!(broken(&model), "what is open was recovered");
-    }
-
-    /// With the recovery lock kept until the lock is shared, the gap `flock` leaves between exclusive and shared is
-    /// one nobody can ask in: an opener that joins then was refused before it.
-    #[test]
-    fn nobody_asks_between_exclusive_and_shared() {
-        let report = check(&RUN)
-            .always("nobody is refused in the gap", |state| !holds::one_joins_in_the_gap_of_one_that_recovered(state))
-            .run();
-        report.assert_holds();
-    }
-
-    #[test]
-    fn a_process_open_without_the_liveness_lock_has_recovery_run_under_it() {
-        let model = without(|rules| rules.liveness_held_while_open = false);
         assert_eq!(broken(&model), "recovery runs alone");
+    }
+
+    /// The one that refused it goes, another opener finds nobody and begins recovery, and the first takes its own
+    /// lock and is open.
+    #[test]
+    fn one_refused_that_lets_the_recovery_lock_go_early_has_recovery_run_under_it() {
+        let model = without(|rules| rules.kept_until_its_own_by_one_refused = false);
+        assert_eq!(broken(&model), "recovery runs alone");
+    }
+
+    /// It recovered, and before it holds its own lock another opener finds nobody and begins recovery.
+    #[test]
+    fn one_that_recovered_and_lets_the_recovery_lock_go_early_has_recovery_run_under_it() {
+        let model = without(|rules| rules.kept_until_its_own_by_one_that_recovered = false);
+        assert_eq!(broken(&model), "recovery runs alone");
+    }
+
+    #[test]
+    fn a_process_open_without_its_own_lock_has_recovery_run_under_it() {
+        let model = without(|rules| rules.its_own_lock_held_while_open = false);
+        assert_eq!(broken(&model), "recovery runs alone");
+    }
+
+    /// Two openers each take their own lock as they begin. The one that has the recovery lock asks, is refused by
+    /// the other's, and joins a database nobody has recovered.
+    #[test]
+    fn openers_that_take_their_own_locks_first_are_each_taken_for_a_process_that_is_open() {
+        let model = without(|rules| rules.its_own_lock_taken_last = false);
+        assert_eq!(broken(&model), "what is open was recovered");
+    }
+
+    /// The design as it first was. An opener finds nobody, holds the liveness lock exclusively, and dies before it
+    /// has recovered. Its recovery lock goes first; the next opener takes that, is refused the liveness lock, and
+    /// joins as if a process that had the database open had refused it.
+    #[test]
+    fn an_asker_that_takes_a_lock_and_dies_is_taken_for_a_process_that_is_open() {
+        let model = without(|rules| rules.asking_takes_nothing = false);
+        assert_eq!(broken(&model), "what is open was recovered");
+        // With locks that are gone when their holder is, that design holds: it is what the first model of this
+        // showed, and why that was not enough.
+        check(&Opening { locks_linger: false, ..model }).run().assert_holds();
     }
 }

@@ -6,7 +6,7 @@
 //! safe, and they are what this models:
 //!
 //! - **A lease is in the lock file and nowhere else.** It is no part of the tree, the journal or a checkpoint. A
-//!   writer that dies gives it up with its liveness lock, and after a crash the lock file is not read, so an extent
+//!   writer that dies gives it up with its own lock, and after a crash the lock file is not read, so an extent
 //!   that was leased and never linked is simply free. No record reserves, and none has to free.
 //! - **An ordinary commit's record names no pages.** Replay runs it through the normal write path, which allocates
 //!   again and may choose differently. So replay keeps every extent that a link record still ahead of it names for
@@ -583,7 +583,7 @@ impl Model for Staging {
             Action::Dies(who) => {
                 let Writer::Staging { extent, .. } = state.writers[who] else { wrong(&state) };
                 state.deaths += 1;
-                // Its liveness lock is released, and its leases with it: no commit, no record.
+                // Its own lock is released, and its leases with it: no commit, no record.
                 state.leased[usize::from(extent)] = false;
                 state.seen.orphaned |= 1 << extent;
                 state.writers[who] = Writer::Idle;

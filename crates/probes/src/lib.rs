@@ -29,6 +29,15 @@ pub fn try_lock_shared(file: &File) -> io::Result<bool> {
     lock::try_lock(file, true)
 }
 
+/// Let go of whichever of those locks this open of `file` holds.
+///
+/// Closing the file is not the same thing. These locks belong to the open, and on Unix a child the process is
+/// starting holds a copy of the open from its start until it replaces itself, so the lock of a file that is closed
+/// and not unlocked can stay held for that long.
+pub fn unlock(file: &File) -> io::Result<()> {
+    lock::unlock(file)
+}
+
 /// Let a process this one starts inherit the file's descriptor, which the design never does: a file is opened
 /// close-on-exec, and this takes that away so a probe can show what it is for.
 #[cfg(unix)]
@@ -64,6 +73,17 @@ mod lock {
             _ => Err(error),
         }
     }
+
+    pub(crate) fn unlock(file: &File) -> io::Result<()> {
+        // SAFETY: as in `try_lock`: all zeroes is a `flock`, and one that covers the file.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_UNLCK as libc::c_short;
+        lock.l_whence = libc::SEEK_SET as libc::c_short;
+        // SAFETY: the descriptor is open for as long as `file` is borrowed, and `lock` is a valid `flock` that the
+        // call only reads.
+        let done = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &raw const lock) };
+        if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -85,6 +105,12 @@ mod lock {
             _ => Err(error),
         }
     }
+
+    pub(crate) fn unlock(file: &File) -> io::Result<()> {
+        // SAFETY: the descriptor is open for as long as `file` is borrowed, and `flock` takes nothing else.
+        let done = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
 }
 
 #[cfg(windows)]
@@ -94,7 +120,9 @@ mod lock {
     use std::os::windows::io::AsRawHandle;
 
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, ERROR_LOCK_VIOLATION};
-    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
+    use windows_sys::Win32::Storage::FileSystem::{
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, UnlockFileEx,
+    };
     use windows_sys::Win32::System::IO::OVERLAPPED;
 
     pub(crate) fn try_lock(file: &File, shared: bool) -> io::Result<bool> {
@@ -123,6 +151,14 @@ mod lock {
             Some(ERROR_LOCK_VIOLATION | ERROR_IO_PENDING) => Ok(false),
             _ => Err(error),
         }
+    }
+
+    pub(crate) fn unlock(file: &File) -> io::Result<()> {
+        // SAFETY: as in `try_lock`: all zeroes is an `OVERLAPPED`, and zero the offset the lock starts at.
+        let mut from_the_start: OVERLAPPED = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is open for as long as `file` is borrowed, and `from_the_start` outlives the call.
+        let done = unsafe { UnlockFileEx(file.as_raw_handle(), 0, u32::MAX, u32::MAX, &raw mut from_the_start) };
+        if done != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
     }
 }
 
