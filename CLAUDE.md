@@ -1,7 +1,7 @@
 # hardwood
 
 A storage kernel in Rust that elmdb will run on and that is meant to stand alone. `README.md` says what it is; this
-is what to know before changing it. Nothing of the kernel is built: stage 0 of `docs/plan.md` is in progress.
+is what to know before changing it. Nothing of the kernel is built: stage 0 of `docs/plan.md` has passed its gate and stage 1 is in progress.
 
 ## Layout
 

@@ -5,14 +5,14 @@ is what is being built; [claims.md](claims.md) is each gate as the claims it nee
 
 ## Where it stands
 
-Stage 0 is in progress and nothing of the kernel is built. What exists is the repository itself (the ledger of
+Stage 0 has passed its gate and stage 1 is in progress. Nothing of the kernel is built. What exists is the repository itself (the ledger of
 claims, the rules for what each crate may see, one command that checks all of it: [repository.md](repository.md))
 and the protocol models of stage 0, which every claim that needs a model now has. Its probes pass on Linux, macOS
-and Windows (`crates/probes`). Of its nine readings one is recorded, `journal.volume`, which is counted and not
-timed; the timed ones wait for a quiet machine.
+and Windows (`crates/probes`). Its nine readings are recorded in `records/`:
+[what the readings found](#what-the-readings-found).
 
-Nothing in the design has been benchmarked. Every speed claim is a consequence of the design, and stage 0 exists to
-replace them with numbers.
+Nothing of the kernel has been benchmarked, since there is none. Every speed claim for it is still a consequence of
+the design. What stage 0 has replaced with numbers is the other side of each: what LMDB costs as elmdb v2 uses it.
 
 The design has had one independent adversarial review and no implementation. That review found the first draft
 unsound in six places: large commits, big values under replay, stamps under structural change, reissued sequence
@@ -135,6 +135,31 @@ Three kinds of work, each a set of claims in [claims.md](claims.md):
 - **Probes** of what the design assumes of each system: on Windows, writing through a view, growing a reserved range without remapping, and how long `LockFileEx` takes to
   release after a death; that a file lock belongs to its open on each system; what `F_BARRIERFSYNC` costs.
 
+### What the readings found
+
+All nine were read on a desk, an Apple M1 Pro, at one commit. No desk came quiet while stage 0 ran, so each was
+recorded with the load it was read under, 15 on ten cores, which its record says.
+
+- **A hosted runner's flush is not a flush.** The readings were first taken on a runner GitHub hosts, which did come
+  quiet. Its `F_FULLFSYNC` took 452 µs, less than its `F_BARRIERFSYNC`; on the desk the same call takes 3.03 ms
+  against 450 µs. So nothing that turns on a sync is kept from a runner, and none of these records is one.
+- **A small durable commit on LMDB as elmdb v2 makes one is 7.99 ms alone, and 129 a second from four processes.**
+  elmdb v2 reads 10.1 ms and 91 of its own. It is two full flushes a commit, and what a journal with one sync a
+  group is to beat.
+- **A reply appended to costs about sixteen times one written as the app writes it**, 2.70 s against 164 ms for 240
+  flushes with nothing synced, and nearly all of it is the text index taking every term out and putting every term
+  back. Sealed at every flush it is 12.8 s against 2.71 s. Both are floors: no text is cut into terms under the
+  clock.
+- **The journal is the smaller thing to sync by 16 times at the least**, counted, at every page size.
+- **Where a commit's pages are put matters more than how large they are.** A hundred steps' pages synced in 15.8,
+  21.1 and 29.5 ms at 4, 8 and 16 KiB when each commit's pages lay in a run, and in 68, 60 and 54 ms scattered.
+  The tree is as deep at all three. So the page is 4 KiB and the allocator takes a commit's pages in runs
+  ([design.md](design.md), Free space), which `space.commit-in-runs` holds it to at stage 1.
+- A point read is 1.2 µs, a count 10 ns a key, emptying an index of a million entries 121 µs, and a step of ten
+  handlers 318 µs with nothing synced and 10.8 ms sealed: what stage 5 reads the kernel beside.
+
+Each is read again at stage 5 on one machine, the kernel beside LMDB. A reading here is a baseline, not a bar.
+
 Stage 0 also sets the budget the kernel is held to: how long stage 5's gate may take before elmdb is said to stay on
 LMDB.
 
@@ -201,6 +226,7 @@ What the second round's models found, each now a rule in [design.md](design.md) 
 | The explorer | Moving a model to three parts found two places where one read what it could not know. `poison` let a process attach only to a state that was whole, which is the model's knowledge, not a word in the lock file. `failed_sync` let a sync run only while a caller had been told less than was committed, where the kernel knows only what the lock file has as durable. Neither changed what holds | `explore`: a model in three parts |
 | Staged values | A recovery after a failed sync runs with the writers still there, and one part-way through a value goes on filling its extent. A recovery that reads no leases, as one after a crash reads none, gives that extent to a commit it replays. It keeps the lease of each process whose own lock is held. Found in review, before the model had the case | `staging`: a recovery that drops the leases of the attached |
 | Recovery | With the leases kept, the model broke where nobody had looked. After a fall back, the checkpoint that did not verify is still the newest the journal records, and replay from the one before it may put a commit's page somewhere else. The extent that checkpoint has the page in is free, and a writer leases it. A sync fails; the checkpoint's missing page was written again by replay, so it verifies now; and a recovery that chooses its checkpoint again takes it, with a leased extent as a page. A recovery with processes attached starts from the checkpoint the session stands on, which the lock file says. Two commits were needed to see it: with one, 26,656,752 states held without the rule | `staging`: a recovery with a writer attached that chooses its checkpoint again |
+| Recovery | The rule as first written was the session's own checkpoint and no other. Asked what happens when that one does not verify at a recovery with a writer attached, with the system dropping pages it gave up on so that a lie is found only then, the model takes the one before and meets no lease there. The rule is that none newer is taken. Asked in review | `staging`: a recovery under a writer finds its own checkpoint does not verify |
 | The explorer | Moving `staging` to three parts changed no count of states: 1,381,228, 4,103,109 and 6,659,119 as before. Its steps had stopped on two flags that only the checks should know, an extent given twice and a value misread, and now go on past them. A fall back and a failed sync with two writers is the first model too large for a runner, at 5.7 GB, and is run by hand (`--ignored`): it is what the explorer's work on scale is for | `staging`: a recovery with two writers attached and a fall back |
 | Durability | Moving `journal` to three parts found its reader's output gate reading what the checks remember a caller was told, across every crash, where a reader has only the durable number in the lock file. Read from the lock file, the gate opened on a commit that was on no disk. A checkpoint had synced the data file and appended its record; every process died with the machine up; recovery read that record from the page cache and published its commit as durable; a reader released; the power went. A checkpoint's record is now appended only once its commit is published durable, so a checkpoint record tells the truth about its commit whether or not it reached the disk itself. That the lock file's durable number is on disk is a check of its own, which the first model lacked | `journal`: a checkpoint record of a commit not yet durable |
 | The explorer | `reclaim` and `stamps` moved with nothing found and no count changed. `journal`'s counts moved, with the gate and with a reader that is a process and dies with the rest; every run without a rule breaks the property it broke before. Its checks are in one table, each with its name, and the most states a run visits is written once | `journal`: the tests' `ALWAYS` and `STEPS` |

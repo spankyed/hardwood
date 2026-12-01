@@ -13,11 +13,11 @@ On a trace shaped like apack's production file, the journal's bytes per commit a
 | The trace | `Shape::APACK`, seed 0x68617264776f6f64: 68600 entities of which 7500 are messages, loaded, then 1000 steps and 20 replies of 240 flushes written each way. The tree of rows: 3397 leaves under 2 levels of branch at 4 KiB; 1669 leaves under 2 levels of branch at 8 KiB; 827 leaves under 2 levels of branch at 16 KiB |
 | Sizes assumed | Each on the side that makes the journal look worse: a record's header 96 bytes and 8 an operation, every put journaled as its whole value, a text put whole at a fold included; a page's header 32 bytes, a leaf entry 8, a branch entry 64, a large value 32 in its leaf; a value inline up to a quarter of a page. On neither side: leaves are loaded full, which has operations share a leaf more often and has a leaf split at the first insert that grows it |
 | Program | `hardwood-measure`, in `crates/measure` |
-| Command | `cargo run --release -p hardwood-measure -- journal-volume --record` |
-| Commit | `cd3162c` |
+| Command | `cargo run --release -p hardwood-measure -- all --record --loaded` |
+| Commit | `d35e491` |
 | Machine | Apple M1 Pro, MacBookPro18,1 |
 | System | macOS 26.3.1 (25D771280a) |
-| Load | 70.73, 48.05, 33.80 over the last 1, 5 and 15 minutes, on 10 cores |
+| Load | 15.22, 17.96, 36.13 over the last 1, 5 and 15 minutes, on 10 cores |
 | Read | 2026-12-01 |
 
 This is arithmetic on a trace, not a reading of the kernel, which is not built. It says the journal is the smaller thing to sync by a wide margin on commits of these shapes, and that the margin does not depend on the sizes still open. It does not say what either costs in time. The page counts leave out free-space bookkeeping and leaves that merge, both of which would add to the pages. What is assumed, besides the sizes: the size of an ordinary row, one indexed field a row, half of a step's handlers changing a row that is there, and what an index on a text keeps, which is elmdb's to design: here a key for each term of what a flush added and one for each trigram the text had not held, with nothing folded away.
