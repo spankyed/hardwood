@@ -5,14 +5,14 @@ is what is being built; [claims.md](claims.md) is each gate as the claims it nee
 
 ## Where it stands
 
-Stage 0 is in progress and nothing of the kernel is built. What exists is the repository itself (the ledger of
+Stage 0 has passed its gate and stage 1 is in progress. Nothing of the kernel is built. What exists is the repository itself (the ledger of
 claims, the rules for what each crate may see, one command that checks all of it: [repository.md](repository.md))
 and the protocol models of stage 0, which every claim that needs a model now has. Its probes pass on Linux, macOS
-and Windows (`crates/probes`). Of its nine readings one is recorded, `journal.volume`, which is counted and not
-timed; the timed ones wait for a quiet machine.
+and Windows (`crates/probes`). Its nine readings are recorded in `records/`:
+[what the readings found](#what-the-readings-found).
 
-Nothing in the design has been benchmarked. Every speed claim is a consequence of the design, and stage 0 exists to
-replace them with numbers.
+Nothing of the kernel has been benchmarked, since there is none. Every speed claim for it is still a consequence of
+the design. What stage 0 has replaced with numbers is the other side of each: what LMDB costs as elmdb v2 uses it.
 
 The design has had one independent adversarial review and no implementation. That review found the first draft
 unsound in six places: large commits, big values under replay, stamps under structural change, reissued sequence
@@ -132,6 +132,31 @@ Three kinds of work, each a set of claims in [claims.md](claims.md):
   sequence number visible for it to work.
 - **Probes** of what the design assumes of each system: on Windows, writing through a view, growing a reserved range without remapping, and how long `LockFileEx` takes to
   release after a death; that a file lock belongs to its open on each system; what `F_BARRIERFSYNC` costs.
+
+### What the readings found
+
+No desk came quiet while stage 0 ran, so the readings were taken where each could mean something. What turns on a
+drive was read on a desk, an Apple M1 Pro, with its load said: the three ways to sync, and the small durable commit.
+The rest were read on a runner GitHub hosts, which did come quiet, and each record says it is a runner's.
+
+- **A runner's flush is not a flush.** On the runner `F_FULLFSYNC` took 452 µs, less than `F_BARRIERFSYNC`; on the
+  desk it took 4.13 ms against 560 µs. So no record of a sync is kept from a runner, and the sealed rows of the step
+  and the streamed reply, which were read there, are its host's and not a drive's.
+- **A small durable commit on LMDB as elmdb v2 makes one is 9.95 ms alone, and 90 a second from four processes.**
+  elmdb v2 reads 10.1 ms and 91 of its own. Two full flushes a commit is what that is, and what a journal with one
+  sync a group is to beat.
+- **A reply appended to costs about ten times one written as the app writes it**, 3.83 s against 368 ms for 240
+  flushes with nothing synced, and nearly all of it is the text index taking every term out and putting every term
+  back. That is a floor: no text is cut into terms under the clock.
+- **The journal is the smaller thing to sync by 16 times at the least**, counted, at every page size.
+- **Where a commit's pages are put matters more than how large they are.** A hundred steps' pages synced in 9.7,
+  12.0 and 17.3 ms at 4, 8 and 16 KiB when each commit's pages lay in a run, and in 127, 112 and 95 ms scattered.
+  The tree is as deep at all three. So the page is 4 KiB and the allocator takes a commit's pages in runs; the
+  second is a rule of the design and a claim of stage 1.
+- A point read is 1.4 µs, a count 11 ns a key, emptying an index of a million entries 143 µs, and a step of ten
+  handlers 1.04 ms with nothing synced: what stage 5 reads the kernel beside.
+
+Each is read again at stage 5 on one machine, the kernel beside LMDB. A reading here is a baseline, not a bar.
 
 Stage 0 also sets the budget the kernel is held to: how long stage 5's gate may take before elmdb is said to stay on
 LMDB.

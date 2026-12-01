@@ -4,22 +4,22 @@
 
 What the design says holds, by the stage whose gate needs it, and what in the tree holds each so far. [repository.md](repository.md) says how a claim comes to be held; [plan.md](plan.md) says what each stage builds.
 
-Stage 0 is in progress.
+Stage 1 is in progress.
 
 ## Stage 0 · Measure and model
 
-24 of 32 held.
+32 of 32 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
-| `baseline.durable-commit` | LMDB as elmdb v2 uses it is read for a small durable commit, alone and from four processes at once. | a record | nothing yet |
-| `baseline.streamed-reply` | LMDB as elmdb v2 uses it is read for a streamed reply of 240 flushes ending at 19 KiB, as the app writes one today and as a caller would write one with no workaround. | a record | nothing yet |
-| `baseline.step` | LMDB as elmdb v2 uses it is read for an apack-state step with three nested units and ten handlers. | a record | nothing yet |
-| `baseline.drop-index` | LMDB as elmdb v2 uses it is read for dropping a large index. | a record | nothing yet |
-| `baseline.range-count` | LMDB as elmdb v2 uses it is read for a count over a range. | a record | nothing yet |
-| `baseline.point-read` | LMDB as elmdb v2 uses it is read for a point read among keys that share long prefixes. | a record | nothing yet |
+| `baseline.durable-commit` | LMDB as elmdb v2 uses it is read for a small durable commit, alone and from four processes at once. | a record | `records/baseline.durable-commit.md` |
+| `baseline.streamed-reply` | LMDB as elmdb v2 uses it is read for a streamed reply of 240 flushes ending at 19 KiB, as the app writes one today and as a caller would write one with no workaround. | a record | `records/baseline.streamed-reply.md` |
+| `baseline.step` | LMDB as elmdb v2 uses it is read for an apack-state step with three nested units and ten handlers. | a record | `records/baseline.step.md` |
+| `baseline.drop-index` | LMDB as elmdb v2 uses it is read for dropping a large index. | a record | `records/baseline.drop-index.md` |
+| `baseline.range-count` | LMDB as elmdb v2 uses it is read for a count over a range. | a record | `records/baseline.range-count.md` |
+| `baseline.point-read` | LMDB as elmdb v2 uses it is read for a point read among keys that share long prefixes. | a record | `records/baseline.point-read.md` |
 | `journal.volume` | On a trace shaped like apack's production file, the journal's bytes per commit are below what the data file would have written for the same commits. | a record | `records/journal.volume.md` |
-| `page.size` | The page size is chosen from readings at 4, 8 and 16 KiB on Apple Silicon. | a record | nothing yet |
+| `page.size` | The page size is chosen from readings at 4, 8 and 16 KiB on Apple Silicon. | a record | `records/page.size.md` |
 | `commit.durable-prefix` | Any crash opens to a committed prefix no older than the last durable acknowledgement, with a writer dying at any step of commit, checkpoint or recovery. | a model | `crates/models/src/journal.rs` |
 | `commit.durable-after-sync` | No commit is acknowledged durable before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a model | `crates/models/src/journal.rs` |
 | `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a model | `crates/models/src/reclaim.rs` |
@@ -29,7 +29,7 @@ Stage 0 is in progress.
 | `commit.unfinished-never-replayed` | A transaction whose commit record is missing is never replayed, in whole or in part, and what it wrote to the journal is written over. | a model | `crates/models/src/journal.rs` |
 | `sequence.never-reissued` | A sequence number is never issued twice, across any recovery. | a model | `crates/models/src/journal.rs` |
 | `replay.spares-staged-extents` | Replay never gives a commit an extent a staged value was written into, or one a writer still there is filling, a commit it replays reads what was linked there, a fall back included, and no extent is left held by a writer that is gone. | a model | `crates/models/src/staging.rs` |
-| `os.barrier-fsync-cost.macos` | `F_BARRIERFSYNC` is read against `F_FULLFSYNC` and `fsync` on APFS. | a record | nothing yet |
+| `os.barrier-fsync-cost.macos` | `F_BARRIERFSYNC` is read against `F_FULLFSYNC` and `fsync` on APFS. | a record | `records/os.barrier-fsync-cost.macos.md` |
 | `os.view-write.windows` | On Windows, a page written through a mapped view is what another process's view of the file holds. | a run on the system | `crates/probes/tests/views.rs` |
 | `os.reserve-grow.windows` | On Windows, a reserved address range comes to cover a file that has grown without remapping what was mapped. | a run on the system | `crates/probes/tests/views.rs` |
 | `os.lock-release.windows` | On Windows, a `LockFileEx` lock is released once its process is killed, within a time read here. | a run on the system | `crates/probes/tests/locks.rs` |
