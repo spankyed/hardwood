@@ -69,9 +69,9 @@ impl Kernel {
         for commit in commits {
             let (record, pages) = self.commit(commit);
             counted.journal = (counted.journal.0 + record as f64 / commits.len() as f64, counted.journal.1.max(record));
-            for at in 0..3 {
-                counted.pages[at] += pages[at] as f64 / commits.len() as f64;
-                counted.least_times[at] = counted.least_times[at].min(pages[at] as f64 / record as f64);
+            for (at, bytes) in pages.into_iter().enumerate() {
+                counted.pages[at] += bytes as f64 / commits.len() as f64;
+                counted.least_times[at] = counted.least_times[at].min(bytes as f64 / record as f64);
             }
         }
         counted
