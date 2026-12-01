@@ -1,0 +1,54 @@
+# Mutants that survive the checks, each with why it may stand.
+#
+# A name is cargo-mutants' with its line and column taken out. The nightly's `survivors` job fails a night on
+# a name it missed that is not here, or a name here it did not miss; `cargo xtask gate` holds the same.
+
+crates/format/src/branch.rs: replace << with >>
+    why: `1 << 0` and `1 >> 0` are both 1: the flag's value is the same either way.
+
+crates/format/src/catalog.rs: replace << with >>
+    why: `1 << 0` and `1 >> 0` are both 1: the flag's value is the same either way.
+
+crates/format/src/catalog.rs: replace | with ^ in Entry<'s>::read
+    why: The two flags have no bit in common, so `|` and `^` of them are one number.
+
+crates/format/src/hash.rs: delete ! in Blake3::update
+    why: Timeout: with the `!` gone, an update of no bytes loops for ever, and the checks of the official vectors give
+    empty updates, so they hang. That is caught in effect; it is listed because a hang is not a failure.
+
+crates/format/src/hash.rs: replace << with >>
+    why: `1 << 0` and `1 >> 0` are both 1: the flag's value is the same either way.
+
+crates/format/src/hash.rs: replace > with >= in compress
+    why: At rounds_left 0 the mutant permutes the message words once more after the last round, and nothing reads them
+    after.
+
+crates/format/src/hash.rs: replace >> with << in compress
+    why: The counter's high word is zero below 2^32 chunks, 4 TiB of input, and `counter << 32` cut to 32 bits is zero
+    always. They part only past 4 TiB, which nothing here hashes and no check can.
+
+crates/format/src/hash.rs: replace ^= with &= in compress
+    why: Words 8 to 15 of the output are read only by BLAKE3's extended output, which the kernel does not have:
+    `finish` takes the first eight words. If the line is taken out, this entry goes with it.
+
+crates/format/src/hash.rs: replace ^= with |= in compress
+    why: Words 8 to 15 of the output are read only by BLAKE3's extended output, which the kernel does not have:
+    `finish` takes the first eight words. If the line is taken out, this entry goes with it.
+
+crates/format/src/hash.rs: replace | with ^ in Chunk::node
+    why: `start()` is CHUNK_START or nothing, which shares no bit with CHUNK_END.
+
+crates/format/src/hash.rs: replace | with ^ in Node::root
+    why: No node's flags hold ROOT before this sets it, so `|` and `^` give one number.
+
+crates/format/src/leaf.rs: replace << with >>
+    why: `1 << 0` and `1 >> 0` are both 1: the flag's value is the same either way.
+
+crates/format/src/leaf.rs: replace | with ^ in Leaf<'p>::cell
+    why: The two flags have no bit in common, so `|` and `^` of them are one number.
+
+crates/format/src/leaf.rs: replace | with ^ in Writer<'p>::push
+    why: Each term is one flag or zero and no two share a bit, so `|` and `^` of them are one number.
+
+crates/format/src/lib.rs: replace | with ^ in u64_at
+    why: The high word is shifted past the low one, so they share no bit and `|` and `^` are one number.
