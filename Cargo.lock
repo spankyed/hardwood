@@ -47,6 +47,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hardwood-checks"
+version = "0.0.0"
+dependencies = [
+ "hardwood-reference",
+]
+
+[[package]]
 name = "hardwood-format"
 version = "0.0.0"
 

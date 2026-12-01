@@ -66,6 +66,7 @@ What exists today:
 
 | Crate | Holds | Sees | `unsafe` |
 | --- | --- | --- | --- |
+| `crates/checks` | The kernel held to the reference: operations drawn from a seed, asked of both, everything read from both after each, and the first difference shrunk to a handful of operations. So far that harness, held to itself; the kernel is its subject from the day it has a get and a put | `std` | no |
 | `crates/format` | Every on-disk layout, each with its bytes written out beside it, and the two hash functions. So far the sequence number, the data file's header, a page's, the leaf, the branch and the catalog entry | `core` | no |
 | `crates/kernel` | The kernel, as a machine over what it asks of a system. So far that seam (`system`), as stage 1 needs it, the page store over it (`store`), and the tree over that (`tree`): put, delete, get, scan and count so far | `core`, `alloc` | no |
 | `crates/measure` | The readings: the program that takes one and writes its record into `records/`. LMDB will be linked here and nowhere else, for the baselines | `std`, `libc` | yes |
@@ -82,7 +83,6 @@ crate:
 | --- | --- | --- | --- | --- |
 | `format` | It is there. To come: the leaf, the branch, the catalog entry, and the journal's records at stage 2 | `core` | no | 1 |
 | `kernel` | Its seam is there. To come: tree, commit, recovery, free space, tracked reads | `core`, `alloc` | no | 1 |
-| `checks` | The kernel on `sim` against `reference` | `std` | no | 1 |
 | `sys` | The real system: map, locks, sync, wake | `std`, the system's bindings | yes | 1 |
 | `fuzz/` | Any bytes as a file | `std` | no | 1 |
 | `hardwood` | The door: `Db::open` | `std` | no | 2 |
