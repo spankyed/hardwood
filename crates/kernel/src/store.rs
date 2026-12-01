@@ -273,6 +273,12 @@ impl<F: File> Store<F> {
         }
     }
 
+    /// Believe no page: each is held to its checksum again the next time it is read from the file. It is for a
+    /// check, which has no other way to a store that has read nothing until a database can be opened again.
+    pub fn forget(&self) {
+        self.believed.iter().for_each(|bits| bits.store(0, Ordering::Relaxed));
+    }
+
     fn poison<T>(&self, error: Error) -> Result<T, Error> {
         self.poisoned.store(true, Ordering::Relaxed);
         Err(error)
