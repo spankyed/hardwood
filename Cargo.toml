@@ -4,6 +4,7 @@ resolver = "3"
 # `layers.rs` is what says what it may see and depend on, and a crate under `crates/` that it does not list fails
 # `cargo xtask check`.
 members = [
+    "crates/checks",
     "crates/format",
     "crates/kernel",
     "crates/measure",
