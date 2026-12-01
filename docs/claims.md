@@ -61,11 +61,7 @@ Stage 1 is in progress.
 | `tree.matches-reference` | The tree answers as an ordered map does on any sequence of operations, savepoints and rollbacks included. | a simulation | `crates/checks/tests/kernel.rs` |
 | `tree.matches-lmdb` | The tree answers as LMDB does on any sequence of operations both have. | a simulation | nothing yet |
 | `summary.exact` | Counts and registered summaries equal a plain scan after any sequence of operations. | a simulation | `crates/checks/tests/kernel.rs` |
-<<<<<<< HEAD
 | `space.every-page-accounted` | Every page is exactly one of the file's own, reached from the newest commit, waiting, or free, and no page a held commit reaches is free. | a simulation | `crates/checks/tests/kernel.rs` |
-=======
-| `space.every-page-accounted` | Every page is exactly one of the file's own, reached from the newest commit, waiting, or free, and no page a held commit reaches is free. | a simulation | nothing yet |
->>>>>>> origin/kernel/space
 | `space.commit-in-runs` | A commit's pages are taken from free space in runs: all in one where a free extent holds them, and in no more than the free space forces where none does. | a simulation | nothing yet |
 | `hash.official-vectors` | BLAKE3 and CRC32C as the kernel has them give what their official test vectors give, at every length the vectors have. | a simulation | nothing yet |
 | `file.any-bytes-safe` | No file contents cause a panic, undefined behaviour or an allocation the file's size does not bound. | a fuzz target | nothing yet |

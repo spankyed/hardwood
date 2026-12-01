@@ -16,7 +16,7 @@
 //! changed, a commit half written or a node taken apart, then the second asking answers differently or a later
 //! read does, and the harness reports it like any other difference.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hardwood_kernel::store;
 use hardwood_kernel::tree::{self, Db, Error};
@@ -68,8 +68,8 @@ pub struct Kernel {
     again: u64,
     /// How many times one operation may be stopped before refusing is held off for it.
     stops: u32,
-    /// The handles that hold a commit, for the walk to read each of.
-    held: BTreeSet<u64>,
+    /// The handles that hold a commit and the number of the commit each holds, for the walk to read each of.
+    held: BTreeMap<u64, u64>,
 }
 
 impl Kernel {
@@ -80,7 +80,7 @@ impl Kernel {
     /// If the kernel will not make one: nothing here refuses it.
     pub fn new(page_size: u32) -> Kernel {
         let db = Db::create(Sim::new(), page_size, *b"held to the ref.").expect("an empty file takes a database");
-        Kernel { db, again: 0, stops: 1, held: BTreeSet::new() }
+        Kernel { db, again: 0, stops: 1, held: BTreeMap::new() }
     }
 
     /// The same, over a file that refuses calls as `refusing` says from here on. The database is made first, so
@@ -121,7 +121,7 @@ impl Kernel {
         };
         let newest = walk::walk(file, root(tree::At::Newest)?).map_err(|what| format!("the newest commit: {what}"))?;
         let mut held = Vec::new();
-        for handle in &self.held {
+        for handle in self.held.keys() {
             let walked = walk::walk(file, root(tree::At::Held(*handle))?);
             held.push(walked.map_err(|what| format!("the commit handle {handle} holds: {what}"))?);
         }
@@ -131,7 +131,17 @@ impl Kernel {
             true => Ok(()),
             false => Err(format!("page {page} waits twice: the second time {why}")),
         };
-        for (_, (first, pages)) in space.queued() {
+        // Nothing waits that nothing holds. What a commit stopped using is wanted by the commits before it, so
+        // it waits only while one of those is held: its commit's number is past the oldest commit held, or the
+        // newest if none is.
+        let oldest = self.held.values().copied().min().unwrap_or(self.db.newest());
+        for (commit, (first, pages)) in space.queued() {
+            if commit <= oldest {
+                return Err(format!(
+                    "pages {first} to {} wait for commit {commit}, and the oldest commit held is {oldest}",
+                    first + pages
+                ));
+            }
             for page in first..first + pages {
                 wait(page, "in the queue")?;
             }
@@ -224,7 +234,7 @@ impl Kernel {
             Op::Abort => answered(db.abort(), |()| Answer::Done),
             Op::Hold => {
                 let handle = db.hold();
-                self.held.insert(handle);
+                self.held.insert(handle, db.newest());
                 Ok(Answer::Held(handle))
             }
             Op::LetGo(handle) => {

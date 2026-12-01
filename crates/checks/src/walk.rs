@@ -276,9 +276,9 @@ pub fn walk(file: &[u8], root: Option<(Child, u8)>) -> Result<Walked, String> {
 pub fn pages_under(file: &[u8], root: &Child, levels: u8) -> Result<BTreeSet<u64>, String> {
     let mut walk = Walk::new(file)?;
     let under = walk.under(root, levels, None, &mut None, &mut |_, _| Ok(()))?;
-    if under.count != root.count {
+    if under.count != root.count || under.hash != u128::from_le_bytes(root.hash) {
         return Err(format!(
-            "a subtree at page {} is said to hold {} keys and holds {}",
+            "a subtree at page {} is said to hold {} keys, and holds {}, or they hash to something else",
             root.page.get(),
             root.count,
             under.count
