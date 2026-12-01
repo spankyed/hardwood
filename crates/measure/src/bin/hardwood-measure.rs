@@ -4,17 +4,17 @@
 //!
 //! Without `--record` the reading is printed and nothing is kept. With it, the record is written into `records/`
 //! unless the machine is loaded, since a reading taken then is not worth keeping. `--loaded` writes it anyway; the
-//! record says what the load was either way. A record is never written from a repository with changes that are
-//! not committed: commit the program, take the reading, then commit the record.
+//! record says what the load was either way. A record is never written from a debug build, nor from a repository
+//! with changes that are not committed: commit the program, take the reading, then commit the record.
 //!
-//! Readings: `sync-cost` (macOS), what each of the three ways to sync a file costs after a small append.
+//! Readings: `sync-cost` (macOS), what each of the three ways to sync a file costs after a small write.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use hardwood_measure::conditions::Conditions;
 
-const USAGE: &str = "hardwood-measure <reading> [--record] [--loaded]\n\n  sync-cost   macOS: fsync, F_BARRIERFSYNC and F_FULLFSYNC after a 4 KiB append";
+const USAGE: &str = "hardwood-measure <reading> [--record] [--loaded]\n\n  sync-cost   macOS: fsync, F_BARRIERFSYNC and F_FULLFSYNC after a 4 KiB write";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -39,6 +39,12 @@ fn main() -> ExitCode {
         conditions.load_said(),
         conditions.commit
     );
+    if record && cfg!(debug_assertions) {
+        eprintln!(
+            "\nthis is a debug build: a reading from it is not what the program costs. Run it with `--release`. Nothing was read."
+        );
+        return ExitCode::FAILURE;
+    }
     if record && conditions.changed {
         eprintln!(
             "\nthe repository has changes that are not committed: the reading would be of a program no commit holds. Nothing was read."
@@ -50,7 +56,9 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let command = format!("cargo run --release -p hardwood-measure -- {}", args.join(" "));
+    // What was run, not what should have been: a debug build says so.
+    let profile = if cfg!(debug_assertions) { "" } else { "--release " };
+    let command = format!("cargo run {profile}-p hardwood-measure -- {}", args.join(" "));
     let taken = match *reading {
         "sync-cost" => sync_cost::read(&repository, &command, &conditions),
         _ => Err(USAGE.to_string()),
@@ -97,11 +105,11 @@ mod sync_cost {
     #[cfg(target_os = "macos")]
     mod macos {
         use std::fs::{self, File};
+        use std::io;
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::FileExt as _;
         use std::path::Path;
         use std::time::Instant;
-        use std::{io, iter};
 
         use hardwood_measure::conditions::{Conditions, volume};
         use hardwood_measure::record::Record;
@@ -109,9 +117,13 @@ mod sync_cost {
 
         const CLAIM: &str = "os.barrier-fsync-cost.macos";
         const SAYS: &str = "`F_BARRIERFSYNC` is read against `F_FULLFSYNC` and `fsync` on APFS.";
-        /// Rounds kept, after the ones thrown away while the file and the device settle.
-        const ROUNDS: usize = 200;
-        const WARMING: usize = 20;
+        /// Each kind of sync is timed in runs of its own, since what a sync costs depends on what the one before
+        /// it left in the drive's cache, and a kernel that picks one kind calls it again and again.
+        const RUNS: usize = 5;
+        /// Rounds kept of each run.
+        const KEPT: usize = 40;
+        /// Rounds at the head of each run that are not kept: they carry what the run before left behind.
+        const SETTLING: usize = 4;
         const BLOCK: usize = 4096;
 
         #[derive(Clone, Copy)]
@@ -147,24 +159,47 @@ mod sync_cost {
             }
         }
 
+        /// Where in the file the write before each sync goes.
+        #[derive(Clone, Copy)]
+        enum Place {
+            /// Inside space that was written and synced before anything was timed: what a journal that writes into
+            /// segments made ahead of need does.
+            Inside,
+            /// At the end of the file, so that every sync carries a change of its size: what making a segment late
+            /// would cost.
+            Extending,
+        }
+
         pub fn read(repository: &Path, command: &str, conditions: &Conditions) -> Result<Record, String> {
             let dir = repository.join("target").join("measure");
             fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-            let timings = time(&dir).map_err(|error| format!("the reading failed: {error}"))?;
+            let failed = |error: io::Error| format!("the reading failed: {error}");
+            let inside = time(&dir, Place::Inside).map_err(failed)?;
+            let extending = time(&dir, Place::Extending).map_err(failed)?;
 
             let medians: Vec<String> = Sync::ALL
                 .iter()
-                .zip(&timings)
+                .zip(&inside)
                 .map(|(sync, timing)| format!("{} took {}", sync.name(), say(timing.median())))
                 .collect();
-            let reading = format!("at the median of {ROUNDS}, {}, {} and {}.", medians[0], medians[1], medians[2]);
+            let reading = format!(
+                "writing inside space already there, at the median of {}, {}, {} and {}.",
+                RUNS * KEPT,
+                medians[0],
+                medians[1],
+                medians[2]
+            );
             let mut record = Record::new(
                 CLAIM,
                 SAYS,
                 &reading,
                 &format!(
-                    "The sync call alone, after a {BLOCK}-byte write at the end of one file. The three kinds take turns, \
-                     one of each a round, so that drift falls on all of them alike. The first {WARMING} rounds are not kept"
+                    "The sync call alone, after a {BLOCK}-byte write. Each kind is timed in {RUNS} runs of its own \
+                     of {KEPT} rounds, the kinds taking the runs in turn and in a different order each time, and \
+                     the first {SETTLING} rounds of every run are not kept, since they carry what the run before \
+                     left in the drive's cache. The write goes inside a file that was written to its full size \
+                     and synced with `F_FULLFSYNC` before anything was timed; the rows marked as extending the \
+                     file write at its end instead, so each sync also carries a change of its size"
                 ),
                 command,
                 conditions,
@@ -173,29 +208,43 @@ mod sync_cost {
                  and not for durability, and only `F_FULLFSYNC` asks for the write to be on the medium.",
             )
             .with("System", "Volume", &volume(&dir));
-            // Each goes straight after "What was timed", so the last added is the first read.
-            for (sync, timing) in Sync::ALL.iter().zip(&timings).rev() {
+            // Each row goes straight after "What was timed", so the last added is the first read.
+            for (sync, timing) in Sync::ALL.iter().zip(&extending).rev() {
+                record =
+                    record.with("What was timed", &format!("{}, extending the file", sync.name()), &timing.phrase());
+            }
+            for (sync, timing) in Sync::ALL.iter().zip(&inside).rev() {
                 record = record.with("What was timed", sync.name(), &timing.phrase());
             }
             Ok(record)
         }
 
-        /// The time each kind of sync took, a round of each at a time.
-        fn time(dir: &Path) -> io::Result<Vec<Timing>> {
+        /// The time each kind of sync took, in runs of its own, after a write at `place`.
+        fn time(dir: &Path, place: Place) -> io::Result<Vec<Timing>> {
             let path = dir.join("sync-cost.dat");
             let file = File::options().read(true).write(true).create(true).truncate(true).open(&path)?;
             let block = [0x5a_u8; BLOCK];
-            let mut samples: Vec<Vec<_>> = iter::repeat_with(Vec::new).take(Sync::ALL.len()).collect();
+            let rounds = RUNS * Sync::ALL.len() * (SETTLING + KEPT);
+            if let Place::Inside = place {
+                for round in 0..rounds {
+                    file.write_all_at(&[0; BLOCK], (round * BLOCK) as u64)?;
+                }
+                Sync::Full.sync(&file)?;
+            }
+            let mut samples: Vec<Vec<_>> = Sync::ALL.iter().map(|_| Vec::new()).collect();
             let mut offset = 0;
-            for round in 0..WARMING + ROUNDS {
-                for (kind, sync) in Sync::ALL.into_iter().enumerate() {
-                    file.write_all_at(&block, offset)?;
-                    offset += BLOCK as u64;
-                    let began = Instant::now();
-                    sync.sync(&file)?;
-                    let took = began.elapsed();
-                    if round >= WARMING {
-                        samples[kind].push(took);
+            for run in 0..RUNS {
+                for turn in 0..Sync::ALL.len() {
+                    let kind = (run + turn) % Sync::ALL.len();
+                    for round in 0..SETTLING + KEPT {
+                        file.write_all_at(&block, offset)?;
+                        offset += BLOCK as u64;
+                        let began = Instant::now();
+                        Sync::ALL[kind].sync(&file)?;
+                        let took = began.elapsed();
+                        if round >= SETTLING {
+                            samples[kind].push(took);
+                        }
                     }
                 }
             }

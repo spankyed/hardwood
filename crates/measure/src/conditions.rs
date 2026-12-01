@@ -84,10 +84,15 @@ fn kind_of(mounts: &str, device: &str, mounted: &str) -> Option<String> {
     Some(kind.trim().to_string()).filter(|kind| !kind.is_empty())
 }
 
+/// What a command printed, trimmed, if it ran and succeeded: nothing at all is an answer too.
+fn ran(command: &mut Command) -> Option<String> {
+    let output = command.output().ok().filter(|output| output.status.success())?;
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 /// What a command printed, trimmed, if it ran and succeeded and printed anything.
 fn said(command: &mut Command) -> Option<String> {
-    let output = command.output().ok().filter(|output| output.status.success())?;
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string()).filter(|text| !text.is_empty())
+    ran(command).filter(|text| !text.is_empty())
 }
 
 fn machine() -> String {
@@ -124,13 +129,19 @@ fn system() -> String {
 
 /// The commit, as a record says it, and whether anything differs from it.
 fn commit(repository: &Path) -> (String, bool) {
-    let git = |args: &[&str]| said(Command::new("git").arg("-C").arg(repository).args(args));
-    match git(&["rev-parse", "--short", "HEAD"]) {
-        Some(commit) if git(&["status", "--porcelain"]).is_some() => {
-            (format!("`{commit}`, with changes not committed"), true)
-        }
-        Some(commit) => (format!("`{commit}`"), false),
-        None => ("unknown".to_string(), true),
+    let git = |args: &[&str]| ran(Command::new("git").arg("-C").arg(repository).args(args));
+    commit_said(git(&["rev-parse", "--short", "HEAD"]), git(&["status", "--porcelain"]))
+}
+
+/// The same, from what `git rev-parse` and `git status --porcelain` printed, each `None` if it did not run or
+/// failed. The repository is unchanged only if the second ran, succeeded and printed nothing: one that could not
+/// be asked is not called clean.
+fn commit_said(commit: Option<String>, changes: Option<String>) -> (String, bool) {
+    let Some(commit) = commit.filter(|commit| !commit.is_empty()) else { return ("unknown".to_string(), true) };
+    match changes {
+        Some(changes) if changes.is_empty() => (format!("`{commit}`"), false),
+        Some(_) => (format!("`{commit}`, with changes not committed"), true),
+        None => (format!("`{commit}`, and whether anything was changed since could not be told"), true),
     }
 }
 
@@ -192,6 +203,21 @@ mod tests {
         let linux = "/dev/root on / type ext4 (rw,relatime,discard)\ntmpfs on /run type tmpfs (rw,nosuid)\n";
         assert_eq!(kind_of(linux, "/dev/root", "/").as_deref(), Some("ext4"));
         assert_eq!(kind_of(linux, "/dev/sdb1", "/mnt"), None);
+    }
+
+    #[test]
+    fn a_repository_is_unchanged_only_if_git_said_so() {
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(commit_said(some("abc1234"), some("")), ("`abc1234`".to_string(), false));
+        assert_eq!(
+            commit_said(some("abc1234"), some(" M Cargo.toml")),
+            ("`abc1234`, with changes not committed".to_string(), true)
+        );
+        // `git status` did not run or failed: that is not the same as its finding nothing.
+        let (said, changed) = commit_said(some("abc1234"), None);
+        assert!(changed && said.starts_with("`abc1234`, and whether"));
+        assert_eq!(commit_said(None, some("")), ("unknown".to_string(), true));
+        assert_eq!(commit_said(some(""), some("")), ("unknown".to_string(), true));
     }
 
     #[test]
