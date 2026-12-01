@@ -500,3 +500,65 @@ fn a_page_that_gives_way_is_accounted_for_whoever_wrote_it() {
         assert_eq!(db.space().queued().count(), 0, "{said}");
     }
 }
+
+/// A tree whose rows are written over and over with values of other sizes, and deleted and put again, is
+/// never many more pages than it was once its keys were all there: a leaf that has become small is joined to
+/// the one beside it, and one that overflows is cut in two halves. And the file stops growing.
+#[test]
+fn a_tree_written_over_and_over_stays_the_size_it_was() {
+    let mut drawn = Drawn(0x9e37_79b9_7f4a_7c15);
+    let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+    let (mut early, mut early_end, mut most) = (0, 0, 0);
+    for commit in 0..3000 {
+        db.begin().expect("no write is open");
+        for _ in 0..40 {
+            // Two thousand keys, all of them there before long: what changes after that is the values.
+            let key = format!("key/{:06}", drawn.below(2000)).into_bytes();
+            if drawn.below(5) == 0 {
+                db.delete(b"t", &key).expect("a write is open");
+            } else {
+                let len = drawn.below(121);
+                let value: Vec<u8> = (0..len).map(|_| drawn.below(256) as u8).collect();
+                db.put(b"t", &key, &value).expect("a write is open");
+            }
+        }
+        db.commit().expect("it is committed");
+        if commit == 300 {
+            (early, early_end) = (reached(&db, At::Newest, "").len(), db.store().end());
+        }
+        if commit > 300 && commit % 50 == 0 {
+            most = most.max(reached(&db, At::Newest, "").len());
+        }
+    }
+    let end = db.store().end();
+    accounted(&db, &BTreeMap::new(), "at the end");
+    assert!(most <= early + early / 8, "the tree was {early} pages after 300 commits and {most} at most after");
+    assert!(
+        end <= early_end + early_end / 8,
+        "the file was {early_end} pages after 300 commits and is {end} after 3000"
+    );
+    eprintln!("account: {early} pages reached of {early_end} after 300 commits, {most} at most after, of {end}");
+}
+
+/// Rows put in order fill their leaves: the tree is no more pages than its rows need, and a tenth.
+#[test]
+fn rows_put_in_order_fill_their_leaves() {
+    for each in [1, 40, 5000] {
+        let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+        let mut bytes = 0;
+        db.begin().expect("no write is open");
+        for n in 0..20_000u32 {
+            let (key, value) = (format!("row/{n:08}").into_bytes(), [n as u8; 150]);
+            bytes += 7 + 2 + value.len();
+            db.put(b"t", &key, &value).expect("a write is open");
+            if n % each == each - 1 {
+                db.commit().expect("it is committed");
+                db.begin().expect("no write is open");
+            }
+        }
+        db.commit().expect("it is committed");
+        let pages = reached(&db, At::Newest, "").len();
+        let needed = bytes.div_ceil(PAGE - 30);
+        assert!(pages <= needed + needed / 10, "{each} rows a commit: {pages} pages for rows that need {needed}");
+    }
+}

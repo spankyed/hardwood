@@ -236,11 +236,12 @@ impl Summary {
 enum Node {
     /// A page, and what its parent says of it.
     Page(Under),
-    /// Keys in order and what is under each, and the page they were read from, if they were read from one.
-    Leaf(Rc<Vec<(Bytes, Bytes)>>, Option<PageNumber>),
-    /// Separators in order and the node each leads to, and the page they were read from. The first is the
+    /// Keys in order and what is under each, and the pages they were read from: none if it was made in memory,
+    /// and more than one if leaves were joined.
+    Leaf(Rc<Vec<(Bytes, Bytes)>>, Vec<PageNumber>),
+    /// Separators in order and the node each leads to, and the pages they were read from. The first is the
     /// branch's fence.
-    Branch(Rc<Vec<(Bytes, Node)>>, Option<PageNumber>),
+    Branch(Rc<Vec<(Bytes, Node)>>, Vec<PageNumber>),
 }
 
 /// A tree as a write has it.
@@ -352,6 +353,35 @@ const KEEPS: usize = 256;
 
 /// The first commit's epoch. Sessions and their epochs arrive with the journal.
 const EPOCH: u32 = 1;
+
+/// Where a run of things is cut into pages: for each page, the first thing in it, the one after its last, and
+/// the prefix they share.
+type Cuts = Vec<(usize, usize, usize)>;
+
+/// Cut the things of the last two pages again so that the two are as full as each other, if they then fit.
+/// `size` is how many bytes one thing takes under a prefix, `shared` is the prefix a run of them shares, and
+/// `fit` is that prefix if the run fits in a page.
+fn evened(
+    cuts: &mut Cuts,
+    size: impl Fn(usize, usize) -> usize,
+    shared: impl Fn(usize, usize) -> usize,
+    fit: impl Fn(usize, usize) -> Option<usize>,
+) {
+    let [.., (from, _, _), (_, to, _)] = cuts[..] else { return };
+    let prefix = shared(from, to);
+    let all: usize = (from..to).map(|at| size(at, prefix)).sum();
+    let mut before = 0;
+    let half = (from..to).find(|&at| {
+        before += size(at, prefix);
+        before * 2 >= all
+    });
+    let Some(cut) = half.map(|at| at + 1).filter(|&cut| cut < to) else { return };
+    if let (Some(one), Some(other)) = (fit(from, cut), fit(cut, to)) {
+        let pages = cuts.len();
+        cuts[pages - 2] = (from, cut, one);
+        cuts[pages - 1] = (cut, to, other);
+    }
+}
 
 fn common(one: &[u8], other: &[u8]) -> usize {
     one.iter().zip(other).take_while(|(one, other)| one == other).count()
@@ -547,7 +577,7 @@ impl<F: File> Db<F> {
                     let cell = cell?;
                     rows.push((self.whole(leaf.prefix(), &cell.key)?, self.whole(&[], &cell.value)?));
                 }
-                Ok(Node::Leaf(Rc::new(rows), Some(child.page)))
+                Ok(Node::Leaf(Rc::new(rows), vec![child.page]))
             }
             (Kind::Branch, 2..) => {
                 let branch = Branch::open(&bytes)?;
@@ -557,7 +587,7 @@ impl<F: File> Db<F> {
                     let under = Under::new(entry.child, entry.summary);
                     entries.push((self.whole(branch.prefix(), &entry.key)?, Node::Page(under)));
                 }
-                Ok(Node::Branch(Rc::new(entries), Some(child.page)))
+                Ok(Node::Branch(Rc::new(entries), vec![child.page]))
             }
             (Kind::Leaf, _) => Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
             (Kind::Branch, _) => Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
@@ -937,8 +967,8 @@ impl<F: File> Db<F> {
     /// A node of `level` levels that holds nothing.
     fn nothing(level: u8) -> Node {
         match level {
-            0 | 1 => Node::Leaf(Rc::default(), None),
-            _ => Node::Branch(Rc::new(vec![(Vec::new(), Self::nothing(level - 1))]), None),
+            0 | 1 => Node::Leaf(Rc::default(), Vec::new()),
+            _ => Node::Branch(Rc::new(vec![(Vec::new(), Self::nothing(level - 1))]), Vec::new()),
         }
     }
 
@@ -1150,7 +1180,7 @@ impl<F: File> Db<F> {
                 return Err(Error::ValueLacksField);
             }
             let height = held.height.max(1);
-            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), None));
+            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
             // Nothing is changed until the leaf is reached, and a page read on the way is the page it was.
             let was = db.change(&mut root, height, key, Some(value));
             (held.root, held.height) = (Some(root), height);
@@ -1384,9 +1414,9 @@ impl<F: File> Db<F> {
     fn pages_of(node: &Node, kept: &mut BTreeSet<u64>, read: &mut BTreeSet<u64>) {
         match node {
             Node::Page(child) => drop(kept.insert(child.page.get())),
-            Node::Leaf(_, from) => read.extend(from.map(PageNumber::get)),
+            Node::Leaf(_, from) => read.extend(from.iter().map(|page| page.get())),
             Node::Branch(entries, from) => {
-                read.extend(from.map(PageNumber::get));
+                read.extend(from.iter().map(|page| page.get()));
                 entries.iter().for_each(|(_, child)| Self::pages_of(child, kept, read));
             }
         }
@@ -1480,28 +1510,34 @@ impl<F: File> Db<F> {
         fence: &[u8],
         seq: Seq,
         layout: Layout,
+        last: bool,
     ) -> Result<Vec<(Bytes, Under)>, Error> {
         let size = self.store.page_size();
         let limits = Limits::of(size);
         let mut written = Vec::new();
+        let cell = |at: usize, prefix: usize| 7 + Self::sizes(&rows[at].0, Some(&rows[at].1), prefix, limits);
+        // The prefix rows share if they fit in a leaf together, which is that of the first and the last.
+        let shared = |from: usize, to: usize| common(&rows[from].0, &rows[to - 1].0).min(limits.prefix);
+        let fit = |from: usize, to: usize| {
+            let prefix = shared(from, to);
+            (18 + prefix + (from..to).map(|at| cell(at, prefix)).sum::<usize>() <= size).then_some(prefix)
+        };
+        // As many rows as fit in each leaf, under the prefix they then share.
+        let mut cuts = Vec::new();
         let mut from = 0;
         while from < rows.len() {
-            // As many rows as fit, under the prefix they would then share.
             let (mut to, mut prefix) = (from + 1, rows[from].0.len().min(limits.prefix));
-            loop {
-                let fits = |to: usize, prefix: usize| {
-                    let cell = |(key, value): &(Bytes, Bytes)| 7 + Self::sizes(key, Some(value), prefix, limits);
-                    18 + prefix + rows[from..to].iter().map(cell).sum::<usize>() <= size
-                };
-                if to == rows.len() {
-                    break;
-                }
-                let shared = common(&rows[from].0, &rows[to].0).min(limits.prefix);
-                if !fits(to + 1, shared) {
-                    break;
-                }
+            while to < rows.len() {
+                let Some(shared) = fit(from, to + 1) else { break };
                 (to, prefix) = (to + 1, shared);
             }
+            cuts.push((from, to, prefix));
+            from = to;
+        }
+        if !last {
+            evened(&mut cuts, cell, shared, fit);
+        }
+        for (from, to, prefix) in cuts {
             let mut page = vec![0; size];
             let (mut count, mut hash, mut summary) = (0, 0u128, Summary::NONE);
             {
@@ -1536,7 +1572,6 @@ impl<F: File> Db<F> {
                 _ => rows[from].0[..common(&rows[from - 1].0, &rows[from].0) + 1].to_vec(),
             };
             written.push((separator, child));
-            from = to;
         }
         Ok(written)
     }
@@ -1547,29 +1582,35 @@ impl<F: File> Db<F> {
         entries: &[(Bytes, Under)],
         seq: Seq,
         layout: Layout,
+        last: bool,
     ) -> Result<Vec<(Bytes, Under)>, Error> {
         let wide = layout.summary();
         let size = self.store.page_size();
         let limits = Limits::of(size);
         let mut written = Vec::new();
+        let entry =
+            |at: usize, prefix: usize| 5 + Child::BYTES + wide + Self::sizes(&entries[at].0, None, prefix, limits);
+        // The first separator is a fence, which may be shorter than what the rest share and is never longer.
+        let shared = |from: usize, to: usize| common(&entries[from].0, &entries[to - 1].0).min(limits.prefix);
+        let fit = |from: usize, to: usize| {
+            let prefix = shared(from, to);
+            (20 + prefix + (from..to).map(|at| entry(at, prefix)).sum::<usize>() <= size).then_some(prefix)
+        };
+        let mut cuts = Vec::new();
         let mut from = 0;
         while from < entries.len() {
             let (mut to, mut prefix) = (from + 1, entries[from].0.len().min(limits.prefix));
-            loop {
-                let fits = |to: usize, prefix: usize| {
-                    let entry =
-                        |(key, _): &(Bytes, Under)| 5 + Child::BYTES + wide + Self::sizes(key, None, prefix, limits);
-                    20 + prefix + entries[from..to].iter().map(entry).sum::<usize>() <= size
-                };
-                if to == entries.len() {
-                    break;
-                }
-                let shared = common(&entries[from].0, &entries[to].0).min(prefix);
-                if !fits(to + 1, shared) {
-                    break;
-                }
+            while to < entries.len() {
+                let Some(shared) = fit(from, to + 1) else { break };
                 (to, prefix) = (to + 1, shared);
             }
+            cuts.push((from, to, prefix));
+            from = to;
+        }
+        if !last {
+            evened(&mut cuts, entry, shared, fit);
+        }
+        for (from, to, prefix) in cuts {
             let mut page = vec![0; size];
             let (mut count, mut hash, mut summary) = (0u64, 0u128, Summary::NONE);
             {
@@ -1593,7 +1634,6 @@ impl<F: File> Db<F> {
             let checksum = page::checksum(&page)?;
             let child = Child { page: number, checksum, stamp: seq, interval: seq, count, hash: hash.to_le_bytes() };
             written.push((entries[from].0.clone(), Under { child, summary: summary.bytes(layout) }));
-            from = to;
         }
         Ok(written)
     }
@@ -1606,13 +1646,15 @@ impl<F: File> Db<F> {
         fence: &[u8],
         seq: Seq,
         layout: Layout,
+        last: bool,
     ) -> Result<Vec<(Bytes, Under)>, Error> {
         let mut below = Vec::new();
-        for (separator, child) in entries {
+        for (at, (separator, child)) in entries.iter().enumerate() {
             // The first thing written is under the fence, whatever separator its entry had: what was first may
             // hold nothing now.
             let fence = if below.is_empty() { fence } else { separator.as_slice() };
-            below.extend(self.write_out(child, level - 1, fence, seq, layout)?);
+            let last = last && at + 1 == entries.len();
+            below.extend(self.write_out(child, level - 1, fence, seq, layout, last)?);
         }
         Ok(below)
     }
@@ -1620,6 +1662,11 @@ impl<F: File> Db<F> {
     /// Write what of a node is in memory, the lowest first, and say what it is to its parent: nothing, if it
     /// holds nothing; more than one thing, if it needed more than one page. What it says is of pages at the
     /// node's own level: a branch left with one child is written as a branch of one.
+    ///
+    /// `last` is whether nothing of the tree comes after the node. What needs more than one page is cut so
+    /// that its last two pages are as full as each other, except at the end of the tree, where each page is
+    /// filled and what is left over starts the next: rows put in order then fill their leaves, and rows put
+    /// anywhere leave no page nearly empty beside a full one.
     fn write_out(
         &mut self,
         node: &Node,
@@ -1627,15 +1674,108 @@ impl<F: File> Db<F> {
         fence: &[u8],
         seq: Seq,
         layout: Layout,
+        last: bool,
     ) -> Result<Vec<(Bytes, Under)>, Error> {
         match node {
             Node::Page(child) => Ok(vec![(fence.to_vec(), *child)]),
-            Node::Leaf(rows, _) => self.write_leaves(rows, fence, seq, layout),
+            Node::Leaf(rows, _) => self.write_leaves(rows, fence, seq, layout, last),
             Node::Branch(entries, _) => {
-                let below = self.write_below(entries, level, fence, seq, layout)?;
-                if below.is_empty() { Ok(below) } else { self.write_branches(&below, seq, layout) }
+                let below = self.write_below(entries, level, fence, seq, layout, last)?;
+                if below.is_empty() { Ok(below) } else { self.write_branches(&below, seq, layout, last) }
             }
         }
+    }
+
+    /// Join what a write has left small to what is beside it, in every tree it has touched.
+    fn join(&mut self, write: &mut Write) -> Result<(), Error> {
+        for tree in write.trees.values_mut().flatten() {
+            if let Some(root) = &mut tree.root {
+                self.settle(root, tree.height, tree.layout.summary(), true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// How many bytes of a page a node in memory would take if it were one page, by what it holds itself.
+    fn weight(&self, node: &Node, wide: usize) -> usize {
+        let limits = Limits::of(self.store.page_size());
+        let shared = |first: &Bytes, last: &Bytes| common(first, last).min(limits.prefix);
+        match node {
+            Node::Page(_) => 0,
+            Node::Leaf(rows, _) => {
+                let (Some(first), Some(last)) = (rows.first(), rows.last()) else { return 0 };
+                let prefix = shared(&first.0, &last.0);
+                let cell = |(key, value): &(Bytes, Bytes)| 7 + Self::sizes(key, Some(value), prefix, limits);
+                18 + prefix + rows.iter().map(cell).sum::<usize>()
+            }
+            Node::Branch(entries, _) => {
+                let (Some(first), Some(last)) = (entries.first(), entries.last()) else { return 0 };
+                let prefix = shared(&first.0, &last.0);
+                let entry = |(key, _): &(Bytes, Node)| 5 + Child::BYTES + wide + Self::sizes(key, None, prefix, limits);
+                20 + prefix + entries.iter().map(entry).sum::<usize>()
+            }
+        }
+    }
+
+    /// Join each small node under a branch in memory to the node before it, lowest level first: or the first
+    /// to the one after it. A node is small that holds something and would fill less than a quarter of a page.
+    /// The node it is joined to is read into memory if it is a page, and written again with it, as one page or
+    /// as two that are as full as each other; so a page is at least a quarter full when it is written, unless
+    /// it is alone under its parent or is the end of the tree, which is left to be put after.
+    ///
+    /// What is joined is one node, read from the pages of both. Nothing a read can see is changed: the rows
+    /// are the same rows under the same branch, and the separator that was between them is gone with the entry.
+    fn settle(&mut self, node: &mut Node, level: u8, wide: usize, last: bool) -> Result<(), Error> {
+        let Node::Branch(entries, _) = node else { return Ok(()) };
+        let small = self.store.page_size() / 4;
+        let is_small = |db: &Self, child: &Node| (1..small).contains(&db.weight(child, wide));
+        // Only what is in memory is joined: a branch all of whose children are pages has nothing small in it
+        // that this write made so.
+        if level > 2 && entries.iter().any(|(_, child)| matches!(child, Node::Branch(..))) {
+            let entries = Rc::make_mut(entries);
+            let count = entries.len();
+            for (at, (_, child)) in entries.iter_mut().enumerate() {
+                self.settle(child, level - 1, wide, last && at + 1 == count)?;
+            }
+        }
+        let mut at = 0;
+        while at < entries.len() {
+            let ends = last && at + 1 == entries.len();
+            if entries.len() < 2 || ends || !is_small(self, &entries[at].1) {
+                at += 1;
+                continue;
+            }
+            // What is shared with a mark is copied here, as it is where it is changed.
+            let entries = Rc::make_mut(entries);
+            let (into, from) = if at == 0 { (0, 1) } else { (at - 1, at) };
+            for which in [into, from] {
+                if let Node::Page(child) = &entries[which].1 {
+                    entries[which].1 = self.load(child, level - 1)?;
+                }
+            }
+            let (separator, joined) = entries.remove(from);
+            match (&mut entries[into].1, joined) {
+                (Node::Leaf(rows, read), Node::Leaf(mut more, mut also)) => {
+                    Rc::make_mut(rows).append(Rc::make_mut(&mut more));
+                    read.append(&mut also);
+                }
+                (Node::Branch(under, read), Node::Branch(mut more, mut also)) => {
+                    let more = Rc::make_mut(&mut more);
+                    // Its first separator was its fence, and is now a separator like the rest: the one its
+                    // parent had for it.
+                    if let Some(first) = more.first_mut() {
+                        first.0 = separator;
+                    }
+                    Rc::make_mut(under).append(more);
+                    read.append(&mut also);
+                }
+                // Every node under a branch is at one level, so they are both leaves or both branches.
+                _ => return Err(Error::NotTheTree(Malformed::Reserved)),
+            }
+            // The first is looked at again, with what was after it gone. Any other was joined to the one
+            // before, and the one after it is now where it was.
+        }
+        Ok(())
     }
 
     /// Write a tree, and say what its root is, how many levels it has, and whether its root is a page this
@@ -1650,8 +1790,8 @@ impl<F: File> Db<F> {
         // A root that is a branch is written as what is under it, so that one left with a single child gives way
         // to the child, and that one to its own, down to a root with more than one or to a leaf.
         let (mut top, mut level) = match root {
-            Node::Branch(entries, _) => (self.write_below(entries, height, &[], seq, layout)?, height - 1),
-            root => (self.write_out(root, height, &[], seq, layout)?, height),
+            Node::Branch(entries, _) => (self.write_below(entries, height, &[], seq, layout, true)?, height - 1),
+            root => (self.write_out(root, height, &[], seq, layout, true)?, height),
         };
         let mut gave_way = false;
         // Counting, nothing was written to be read, and what gives way was counted: no page is written here.
@@ -1674,7 +1814,7 @@ impl<F: File> Db<F> {
             (top, level, gave_way) = (vec![(Vec::new(), child)], level - 1, true);
         }
         while top.len() > 1 {
-            top = self.write_branches(&top, seq, layout)?;
+            top = self.write_branches(&top, seq, layout, true)?;
             level = level.checked_add(1).ok_or(Error::TooDeep)?;
         }
         Ok(match top.pop() {
@@ -1690,8 +1830,10 @@ impl<F: File> Db<F> {
     /// [`Error::NoWrite`]; [`Error::TooDeep`]; and what the page store can answer, with the write then as it
     /// was, to be committed again or given up.
     pub fn commit(&mut self) -> Result<u64, Error> {
-        let write = self.write.take().ok_or(Error::NoWrite)?;
-        let committed = self.commit_of(&write);
+        let mut write = self.write.take().ok_or(Error::NoWrite)?;
+        // Joining changes where rows lie in memory and nothing a read can see: stopped part-way, the write is
+        // what it was to every read.
+        let committed = self.join(&mut write).and_then(|()| self.commit_of(&write));
         if committed.is_err() {
             self.write = Some(write);
         }
@@ -1736,7 +1878,7 @@ impl<F: File> Db<F> {
     fn build(&mut self, write: &Write) -> Result<(Option<Under>, u8, Node), Error> {
         let before = self.commits[self.commits.len() - 1];
         let seq = self.making();
-        let mut catalog = before.catalog.map(Node::Page).unwrap_or(Node::Leaf(Rc::default(), None));
+        let mut catalog = before.catalog.map(Node::Page).unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
         let height = before.height.max(1);
         for (name, tree) in &write.trees {
             let Some(tree) = tree else {
