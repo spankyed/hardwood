@@ -263,12 +263,25 @@ impl<'p> Branch<'p> {
     ///
     /// # Errors
     ///
-    /// What [`page::check`], [`Branch::open`] and [`Branch::entry`] refuse.
+    /// What [`page::check`], [`Branch::open`] and [`Branch::entry`] refuse; and [`Malformed::Reserved`] for entries that
+    /// are not laid as the writer lays them: the first against the end of the page, each of the rest against the
+    /// one before, and zeros between the slots and the last. So no two overlap and none is said twice.
     pub fn whole(page: &'p [u8]) -> Result<Branch<'p>, Malformed> {
         page::check(page)?;
         let branch = Branch::open(page)?;
-        for entry in branch.entries() {
-            entry?;
+        // As the writer lays them: the first against the end of the page, each of the rest against the one
+        // before it, and nothing but zeros between the slots and the last. So no two lie over each other, none
+        // is said twice, and a page has one way to be written.
+        let mut above = page.len();
+        for nth in 0..branch.len() {
+            let begins = usize::from(u16_at(page, PREFIX + branch.prefix + 2 * nth));
+            if begins + branch.entry(nth)?.bytes() - 2 != above {
+                return Err(Malformed::Reserved);
+            }
+            above = begins;
+        }
+        if page[branch.slots_end()..above].iter().any(|byte| *byte != 0) {
+            return Err(Malformed::Reserved);
         }
         Ok(branch)
     }
@@ -439,6 +452,36 @@ mod tests {
     fn entries() -> [Entry<'static>; 2] {
         let first = Entry { key: Part::whole(b""), child: LOWER, summary: &[0xD1, 0xD2] };
         [first, Entry { key: Part::whole(b"m"), child: UPPER, summary: &[0xD3, 0xD4] }]
+    }
+
+    /// As a leaf: a branch is whole only as the writer lays it.
+    #[test]
+    fn a_branch_laid_as_no_writer_lays_one_is_not_whole() {
+        let mut page = [0xEE; 4096];
+        let mut writer = Writer::new(&mut page, Seq::new(1, 5), b"k:", 2).expect("it has room");
+        for key in [&b""[..], b"m", b"t"] {
+            writer.push(&Entry { key: Part::whole(key), child: LOWER, summary: &[0xD1, 0xD2] }).expect("it has room");
+        }
+        writer.finish();
+        assert!(Branch::whole(&page).is_ok());
+        let slot = |nth: usize| super::PREFIX + 2 + 2 * nth;
+        let laid = |change: &dyn Fn(&mut [u8; 4096])| {
+            let mut page = page;
+            change(&mut page);
+            page::seal(&mut page).expect("it is a page");
+            let entries = Branch::open(&page).expect("it opens").entries().filter(|entry| entry.is_ok()).count();
+            (entries, Branch::whole(&page).err())
+        };
+        let twice = laid(&|page| page.copy_within(slot(1)..slot(1) + 2, slot(2)));
+        assert_eq!(twice, (3, Some(Malformed::Reserved)));
+        let swapped = laid(&|page| {
+            let (first, second) = ([page[slot(1)], page[slot(1) + 1]], [page[slot(2)], page[slot(2) + 1]]);
+            page[slot(1)..slot(1) + 2].copy_from_slice(&second);
+            page[slot(2)..slot(2) + 2].copy_from_slice(&first);
+        });
+        assert_eq!(swapped, (3, Some(Malformed::Reserved)));
+        assert_eq!(laid(&|page| page[2000] = 1), (3, Some(Malformed::Reserved)));
+        assert_eq!(laid(&|_| {}), (3, None));
     }
 
     #[test]
