@@ -32,7 +32,7 @@ impl Conditions {
     pub fn read(repository: &Path) -> Conditions {
         let (commit, changed) = commit(repository);
         Conditions {
-            machine: machine(),
+            machine: on(machine(), std::env::var("GITHUB_ACTIONS").ok(), std::env::var("ImageOS").ok()),
             system: system(),
             cores: std::thread::available_parallelism().map_or(1, usize::from),
             load: load(),
@@ -93,6 +93,19 @@ fn ran(command: &mut Command) -> Option<String> {
 /// What a command printed, trimmed, if it ran and succeeded and printed anything.
 fn said(command: &mut Command) -> Option<String> {
     ran(command).filter(|text| !text.is_empty())
+}
+
+/// The machine as a record names it. One that GitHub hosts says so, with the image it runs: a reading there is
+/// of a virtual machine, whose disk is its host's to flush and whose neighbours are not in its load.
+fn on(machine: String, github_actions: Option<String>, image: Option<String>) -> String {
+    if github_actions.as_deref() != Some("true") {
+        return machine;
+    }
+    let image = image.map_or_else(String::new, |image| format!(", image `{image}`"));
+    format!(
+        "{machine}; a runner hosted by GitHub{image}: a virtual machine, whose disk is its host's to flush and \
+         whose neighbours are not in the load below"
+    )
 }
 
 fn machine() -> String {
@@ -179,6 +192,21 @@ mod tests {
         assert!(conditions(8, Some([2.0, 9.0, 9.0])).quiet());
         assert!(!conditions(8, Some([2.01, 0.0, 0.0])).quiet());
         assert!(conditions(10, Some([0.0, 0.0, 0.0])).quiet());
+    }
+
+    #[test]
+    fn a_machine_github_hosts_says_so_and_another_is_named_as_it_is() {
+        let named = |actions: Option<&str>, image: Option<&str>| {
+            on("a machine".to_string(), actions.map(str::to_string), image.map(str::to_string))
+        };
+        assert_eq!(named(None, None), "a machine");
+        assert_eq!(named(Some("false"), Some("macos15")), "a machine");
+        let hosted = named(Some("true"), Some("macos15"));
+        assert!(
+            hosted.starts_with("a machine; a runner hosted by GitHub, image `macos15`: a virtual machine"),
+            "{hosted}"
+        );
+        assert!(named(Some("true"), None).starts_with("a machine; a runner hosted by GitHub: a virtual"));
     }
 
     #[test]

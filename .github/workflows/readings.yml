@@ -1,0 +1,55 @@
+name: readings
+
+# Takes every reading of `hardwood-measure` on a hosted runner and prints the records, for when no desk is quiet
+# enough to take them on. It is started by hand, changes nothing in the repository, and holds no secret: the
+# records are printed as an archive in the log, and whoever started it commits them.
+#
+# A record taken here says so in its machine row. A runner is a virtual machine: its times are a runner's, and a
+# sync on it is its host's to make.
+on:
+  workflow_dispatch:
+    inputs:
+      reading:
+        description: The reading to take, or `all`
+        default: all
+      loaded:
+        description: Record even if the runner does not come quiet
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  read:
+    # Apple Silicon: the system `os.barrier-fsync-cost.macos` and `page.size` are claims about.
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build
+        run: cargo build --release -p hardwood-measure
+      - name: Wait for the build's load to pass
+        run: |
+          cores=$(sysctl -n hw.ncpu)
+          for minute in $(seq 1 15); do
+            load=$(sysctl -n vm.loadavg | awk '{print $2}')
+            echo "minute $minute: load $load on $cores cores"
+            if awk -v load="$load" -v cores="$cores" 'BEGIN { exit !(load <= cores * 0.25) }'; then exit 0; fi
+            sleep 60
+          done
+          echo "the runner did not come quiet: the next step refuses to record unless it was started with loaded"
+      - name: Read
+        env:
+          READING: ${{ inputs.reading }}
+          LOADED: ${{ inputs.loaded && '--loaded' || '' }}
+        run: cargo run --release -p hardwood-measure -- "$READING" --record $LOADED
+      - name: Print the records
+        if: always()
+        run: |
+          git status --short records
+          echo "-----BEGIN RECORDS-----"
+          git ls-files --others --modified --exclude-standard records | tar -czf - -T - | base64 -b 76
+          echo "-----END RECORDS-----"
