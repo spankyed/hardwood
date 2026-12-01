@@ -127,6 +127,8 @@ fn nothing_given_or_queued_is_nothing() {
     let mut space = Space::new();
     space.give((7, 0));
     space.queue(1, (7, 0));
+    // Nothing waits, before anything is released as after.
+    assert_eq!(space.queued().count(), 0);
     space.release(9);
     assert_eq!(space.free().count() + space.queued().count(), 0);
     assert_eq!((space.take(1), space.take_largest()), (None, None));

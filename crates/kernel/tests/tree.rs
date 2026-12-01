@@ -787,3 +787,18 @@ fn a_database_that_forgets_reads_the_file_again_and_answers_the_same() {
         .expect("written");
     assert!(matches!(db.get(At::Newest, b"t", b"row/00000007"), Err(Error::Store(store::Error::Damaged { .. }))));
 }
+
+/// What a commit begins at is asked of a write only while one is open.
+#[test]
+fn the_root_of_the_open_write_is_asked_only_while_a_write_is_open() {
+    let mut db = made(Sim::new());
+    assert_eq!(db.root(At::Writing).err(), Some(Error::NoWrite));
+    assert_eq!(db.root(At::Newest), Ok(None));
+    db.begin().expect("no write is open");
+    db.put(b"t", b"k", b"v").expect("a write is open");
+    // The write has no root until it is committed: asked of it, this is the commit it began from.
+    assert_eq!(db.root(At::Writing), Ok(None));
+    db.commit().expect("it is committed");
+    assert_eq!(db.root(At::Writing).err(), Some(Error::NoWrite));
+    assert!(db.root(At::Newest).expect("it is asked").is_some());
+}
