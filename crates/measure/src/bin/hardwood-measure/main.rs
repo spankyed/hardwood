@@ -15,10 +15,13 @@
 //!   on LMDB as elmdb v2 uses it.
 //! - `journal-volume`: what a commit puts in the journal against what it makes the data file write, counted from
 //!   the trace.
+//! - `page-size` (Unix): what a page of 4, 8 and 16 KiB does to the trace's file, counted, and what writing and
+//!   syncing a commit's pages at each size costs, timed.
 //! - `all`: every one of those that is a reading of this system, one after another, under one set of conditions.
 
 mod durable_commit;
 mod journal_volume;
+mod page_size;
 mod reads;
 mod sync_cost;
 
@@ -35,6 +38,7 @@ const USAGE: &str = "hardwood-measure <reading> [--record] [--loaded]
   range-count      Unix: a count over a range on LMDB
   drop-index       Unix: emptying a large index on LMDB
   journal-volume   a commit's journal record against the pages it writes, counted from the trace
+  page-size        Unix: the trace's file at 4, 8 and 16 KiB pages, and what a commit's pages cost at each
   all              every reading above that is of this system, one after another";
 
 /// How a reading that is not of this system begins what it says, so that `all` passes over it.
@@ -51,13 +55,14 @@ enum Kind {
 }
 
 /// Every reading by name, in the order `all` takes them.
-const READINGS: [(&str, Kind, Reading); 6] = [
+const READINGS: [(&str, Kind, Reading); 7] = [
     ("sync-cost", Kind::Timed, sync_cost::read),
     ("durable-commit", Kind::Timed, durable_commit::read),
     ("point-read", Kind::Timed, reads::point_read),
     ("range-count", Kind::Timed, reads::range_count),
     ("drop-index", Kind::Timed, reads::drop_index),
     ("journal-volume", Kind::Counted, journal_volume::read),
+    ("page-size", Kind::Timed, page_size::read),
 ];
 
 fn main() -> ExitCode {
