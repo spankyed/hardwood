@@ -86,9 +86,9 @@ pub struct Protocol {
     /// A recovery with processes attached leaves each lease whose process still holds its own lock, and replay
     /// allocates around it.
     pub a_recovery_keeps_the_leases_of_the_attached: bool,
-    /// A recovery with processes attached starts from the checkpoint the session's tree came from, which the lock
-    /// file says, and does not choose between the two again.
-    pub a_recovery_with_the_attached_takes_the_session_s_checkpoint: bool,
+    /// A recovery with processes attached takes no checkpoint newer than the one the session's tree came from,
+    /// which the lock file says. If that one does not verify it takes the one before, and never a newer one.
+    pub a_recovery_with_the_attached_takes_none_newer_than_the_session_s: bool,
 }
 
 impl Protocol {
@@ -101,7 +101,7 @@ impl Protocol {
         counted_from_the_checkpoint_s_commit: true,
         recovery_counts_every_checkpoint_recorded: true,
         a_recovery_keeps_the_leases_of_the_attached: true,
-        a_recovery_with_the_attached_takes_the_session_s_checkpoint: true,
+        a_recovery_with_the_attached_takes_none_newer_than_the_session_s: true,
     };
 }
 
@@ -245,6 +245,9 @@ pub enum Action {
     FailedSync {
         /// How many records of the journal can still be read: the rest the system gave up on and has dropped.
         journal: u8,
+        /// Which of the extents written and not synced it gave up on and has dropped too, a bit each: they read
+        /// as the disk has them.
+        dropped: u8,
     },
     /// Recovery replays the next record; for an ordinary commit, giving it this extent.
     Replay(Option<u8>),
@@ -359,6 +362,9 @@ struct Seen {
     /// A recovery began under a writer in a session whose tree came from the checkpoint before the newest, and
     /// the newest verified.
     passed_over_one_that_verifies: bool,
+    /// A recovery began under a writer and the checkpoint the session came from did not verify: a lie found only
+    /// then. It took the one before.
+    own_did_not_verify: bool,
 }
 
 impl Checkpoint {
@@ -522,12 +528,12 @@ impl Staging {
     fn recover(&self, system: &mut System, attached: bool) {
         system.noted = None;
         let [before, newest] = system.checkpoints;
-        let the_session_s = system.fell_back;
-        let only_the_session_s = attached && self.protocol.a_recovery_with_the_attached_takes_the_session_s_checkpoint;
-        let may_take = |fell_back: bool| !only_the_session_s || fell_back == the_session_s;
-        let (from, fell_back) = if may_take(false) && system.verifies(&newest) {
+        let none_newer = attached && self.protocol.a_recovery_with_the_attached_takes_none_newer_than_the_session_s;
+        // The newest is newer than the session's own if the session came from the one before it.
+        let may_take_the_newest = !(none_newer && system.fell_back);
+        let (from, fell_back) = if may_take_the_newest && system.verifies(&newest) {
             (newest, false)
-        } else if may_take(true) && system.verifies(&before) {
+        } else if system.verifies(&before) {
             (before, true)
         } else {
             system.refused = true;
@@ -636,8 +642,16 @@ impl Parted for Staging {
         }
         if spent.failed_syncs < self.failed_syncs {
             // Any of the records that were not synced may be ones the system has given up on and dropped.
+            let unsynced = system.unsynced();
             for journal in system.synced..=system.journal.len() as u8 {
-                actions.push(Action::FailedSync { journal });
+                let mut dropped = unsynced;
+                loop {
+                    actions.push(Action::FailedSync { journal, dropped });
+                    if dropped == 0 {
+                        break;
+                    }
+                    dropped = (dropped - 1) & unsynced;
+                }
             }
         }
         if spent.commits < self.commits {
@@ -790,10 +804,16 @@ impl Parted for Staging {
                 system.writers = [Writer::Idle; 2];
                 self.recover(&mut system, false);
             }
-            Action::FailedSync { journal } => {
-                // Every process is still there, and the page cache with them. What the system has dropped of the
-                // journal's unsynced stretch is gone, and the rest of it is appended again.
+            Action::FailedSync { journal, dropped } => {
+                // Every process is still there, and the page cache with them, but for what the system gave up
+                // on. What it has dropped of the journal's unsynced stretch is gone, and the rest of it is
+                // appended again.
                 system.journal.truncate(usize::from(journal));
+                for at in 0..EXTENTS {
+                    if dropped & (1 << at) != 0 {
+                        system.bytes[at] = system.bytes_disk[at];
+                    }
+                }
                 // The flag is set from here until recovery ends, and then the generation has moved: either way a
                 // writer that began a value before this links nothing.
                 for writer in &mut system.writers {
@@ -878,12 +898,13 @@ impl Parted for Staging {
                     ghost.seen.fell_back_after_a_reuse |= fell_back && ghost.seen.freed_extent_reused;
                 }
             }
-            Action::FailedSync { journal } => {
+            Action::FailedSync { journal, .. } => {
                 let mid_value = |writer: &Writer| matches!(writer, Writer::Staging { linked: false, .. });
                 let under_a_writer = before.writers.iter().any(mid_value);
                 ghost.seen.recovered_under_a_writer |= under_a_writer;
                 ghost.seen.passed_over_one_that_verifies |=
-                    under_a_writer && before.fell_back && before.verifies(&before.checkpoints[1]);
+                    under_a_writer && before.fell_back && after.verifies(&after.checkpoints[1]);
+                ghost.seen.own_did_not_verify |= under_a_writer && !before.fell_back && after.fell_back;
                 let lost = &before.journal[usize::from(journal)..];
                 ghost.seen.link_lost |= lost.iter().any(|record| matches!(record, Record::Link { .. }));
             }
@@ -1107,6 +1128,12 @@ pub mod holds {
         state.ghost.seen.power_lost_after_a_failed_sync
     }
 
+    /// A recovery began under a writer, found that the checkpoint its session came from did not verify, and took
+    /// the one before.
+    pub fn a_recovery_under_a_writer_finds_its_own_checkpoint_does_not_verify(state: &State) -> bool {
+        state.ghost.seen.own_did_not_verify
+    }
+
     /// A recovery began under a writer and did not take the newest checkpoint, though its pages verified: the
     /// session had fallen back from it.
     pub fn a_recovery_under_a_writer_passes_over_a_checkpoint_that_verifies(state: &State) -> bool {
@@ -1288,6 +1315,10 @@ mod tests {
                 "a recovery under a writer passes over a checkpoint that verifies",
                 holds::a_recovery_under_a_writer_passes_over_a_checkpoint_that_verifies,
             )
+            .sometimes(
+                "a recovery under a writer finds its own checkpoint does not verify",
+                holds::a_recovery_under_a_writer_finds_its_own_checkpoint_does_not_verify,
+            )
             .sometimes("a writer fills during a recovery", holds::a_writer_fills_during_a_recovery)
             .sometimes("the power goes after a failed sync", holds::the_power_goes_after_a_failed_sync)
             .sometimes(
@@ -1431,7 +1462,7 @@ mod tests {
     #[test]
     fn a_recovery_with_a_writer_attached_that_chooses_its_checkpoint_again_takes_back_a_leased_extent() {
         let model = without(
-            |rules| rules.a_recovery_with_the_attached_takes_the_session_s_checkpoint = false,
+            |rules| rules.a_recovery_with_the_attached_takes_none_newer_than_the_session_s = false,
             ATTACHED_AND_A_FALL_BACK,
         );
         assert_eq!(broken(&model), "a page is where its commit put it");
