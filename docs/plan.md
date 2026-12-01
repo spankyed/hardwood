@@ -199,7 +199,7 @@ And what they show holds that the first design could not: two checkpointers with
 that syncs nothing and, after a clean close, writes nothing; every commit a reader saw surviving every process
 dying; no extent left held by a writer that is gone.
 
-What the models do not cover: recovery because of the poison flag, which runs with processes open; a failed write, a sync of the journal that lies, a sync of a staged value's bytes that
+What the models do not cover: a sync that fails and that the system then forgets, whose rule (the unsynced stretch written again before any sync of it is believed) is in the design and owes a model by stage 1's gate; a failed write, a sync of the journal that lies, a sync of a staged value's bytes that
 lies (which nothing recovers from: [design.md](design.md), the failure table), damage to the medium, a record that spans segments, merges of half-empty leaves, extents of more than one unit, a fall back
 past two checkpoints that do not verify, and more than two or three of anything. The
 content hash is a check made at run time, not an ordering, so no model has it.
@@ -212,7 +212,7 @@ Not claims yet: each needs a decision before it can be one.
 - How a new segment's creation is made durable on each system. A sync of the directory does it on Linux and macOS;
   what Windows promises needs finding out, since no probe can show durability.
 - How wide the content hash is, and the checksum a link record holds for its extents.
-- A sync of the journal that fails or lies. It is where databases have lost data, and no model has it yet.
+- A sync that lies: returns success and has not written. A sync that fails is decided ([design.md](design.md), A sync that fails ends the session); one that lies is found only by a checkpoint that does not verify, and the journal has no such check.
 - How damage to the medium is handled at all. Every record carries the durable sequence number known when it was
   appended, reserved for this: a whole record past the point reading stopped, saying the missing one was durable,
   shows damage where today the session writes over the evidence. Nothing reads the field yet.
@@ -233,6 +233,7 @@ Not claims yet: each needs a decision before it can be one.
 | A staged value's extents are leased in the lock file | A reservation that is durable outlives its writer and has to be found and freed. One that is not durable cannot | A writer that must survive its own process, which nothing needs |
 | An open syncs nothing | Every cold open paid several flushes, including the ones that found nothing wrong | None foreseen |
 | Protocol models are Rust, visited by an explorer in this repository (`crates/models`), not TLA+ or P | A counterexample is a list of actions in the language the simulator is written in, so it can be replayed against the kernel as a test. Models run in `cargo test` with no second toolchain, and the explorer has no dependency | A property that needs fairness or liveness, which the explorer cannot state. Then that one model is written in TLA+ beside its Rust twin |
+| A failed sync ends the session, and recovery runs with every process still attached, each expired by a generation in the lock file that the recovering process raises first | After a failed sync nothing in memory can be made durable by asking again, so the session cannot go on. Waiting for every process to let go would leave an idle one, such as an agent waiting on a model, holding everyone out. A read already ends by checking its slot, so the generation is one more word on a path that exists (`poison`) | A way to make an idle process act, which no system gives a library |
 | Each process holds a lock of its own exclusively, and is asked whether it is there by a try for that lock shared. There is no liveness lock held shared by all | A lock outlives its holder on every system, and asking by taking a lock exclusively leaves one behind that the next asker cannot tell from a live process's (`session`). A shared try leaves nothing that refuses another asker, and uses the same three calls on every system | A system call that asks who holds a lock without taking one, on all three systems. Linux has it for these locks, and macOS and Windows do not |
 | The ledger is Rust (`xtask/src/claims.rs`), not a data file | The compiler checks its shape, and the tooling stays free of a parser and so of every dependency | Another tool needing to read it. `docs/claims.md` is the rendering for readers |
 | What holds a claim is found in the tree, never declared | A declared status drifts; a found one cannot say more than is there | None foreseen |
