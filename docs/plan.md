@@ -296,6 +296,10 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 - **The interval stamp and the commit a root was last swapped at.** A page written by a commit says so of every
   entry in it, which is more than changed and never less, and the catalog's `swapped` is not kept yet. Stage 3,
   with `changed_since`, which is what reads them.
+- **The tree is held to LMDB on macOS and Linux, and not on Windows.** LMDB is linked where elmdb v2 links it,
+  and `tree.matches-lmdb` is held by a check that is compiled only there (`crates/checks/tests/lmdb.rs`). On
+  Windows the same operations are held to the reference alone. Stage 5, whose gate is of three systems: LMDB
+  built there, or the claim said to be of two.
 
 ## Decisions made in this repository
 
