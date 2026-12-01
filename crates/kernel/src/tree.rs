@@ -17,11 +17,17 @@
 //! **What every branch entry says of its child** it is given when the child is written: how many keys are under
 //! it, and their content hash, which is the sum of [`lift`] over them.
 //!
-//! What is here so far: put, insert if absent, compare and put, delete, get, scan, count and the names of the
-//! trees, on trees that are there once something is put into them. A read is of the open write, of the newest
-//! commit, or of a commit that is held: nothing is freed yet, so every commit's pages are there, and the kernel
-//! reads one only while something holds it all the same, since that is the contract a caller has. No marks and
-//! no trees taken away.
+//! **Every way down is held to the tree's height.** The catalog says how many levels a tree has. A page so many
+//! levels below the root is a branch and the last is a leaf, and a page of the other kind is an error on that
+//! read. So every leaf of a tree is as far down as every other, and a tree is written so: a branch left with one
+//! child is still a branch, unless it is the root, which then gives way to its child.
+//!
+//! What is here so far: trees made with a layout or by what is put into them, dropped, renamed and swapped; put,
+//! insert if absent, compare and put, delete, and delete of a range, which cuts out whole pages it does not
+//! read; get, scan, count and the names of the trees. A read is of the open write, of the newest commit, or of a
+//! commit that is held: nothing is freed yet, so every commit's pages are there, and the kernel reads one only
+//! while something holds it all the same, since that is the contract a caller has. No marks yet, and a tree's
+//! summaries are named and not yet kept.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -31,6 +37,7 @@ use core::ops::Bound;
 use hardwood_format::Malformed;
 use hardwood_format::branch::{self, Branch, Child};
 use hardwood_format::catalog;
+pub use hardwood_format::catalog::{Field, Layout};
 use hardwood_format::file::Database;
 use hardwood_format::hash::Blake3;
 use hardwood_format::leaf::{self, Cell, Leaf, Limits, Part, Spill};
@@ -66,6 +73,16 @@ pub enum Error {
     WriteOpen,
     /// The handle it names holds nothing: it was never given, or was let go.
     NoSuchHold,
+    /// The tree it names is not there.
+    NoSuchTree,
+    /// A tree of the name it would give is there already.
+    TreeThere,
+    /// A field of the layout it would make a tree with is of a width that field may not be.
+    FieldUnsound,
+    /// The value is too short to hold a field the tree keeps a summary of.
+    ValueLacksField,
+    /// The tree would be more than 255 levels.
+    TooDeep,
     /// The page store refused, or found a page that is not to be believed.
     Store(store::Error),
     /// A page is whole and is not what the tree has there: a leaf where a branch must be, an entry that is not
@@ -111,21 +128,42 @@ enum Node {
 /// A tree as a write has it.
 #[derive(Clone, Debug)]
 struct Tree {
+    /// Its root, if it has one, and how many levels it has as it stands: of a root in memory, the level the root
+    /// is at, whatever it holds.
     root: Option<Node>,
+    height: u8,
     created: Seq,
+    /// The commit that last made its root a page that commit did not write.
+    swapped: Seq,
+    layout: Layout,
+}
+
+impl Tree {
+    fn new(created: Seq, layout: Layout) -> Tree {
+        Tree { root: None, height: 0, created, swapped: Seq::NONE, layout }
+    }
+
+    /// Whether `value` holds every field the tree keeps a summary of.
+    fn takes(&self, value: &[u8]) -> bool {
+        let holds = |field: Field| usize::from(field.at) + usize::from(field.width) <= value.len();
+        [self.layout.sum, self.layout.least_and_greatest].into_iter().flatten().all(holds)
+    }
 }
 
 /// A write that is open.
 #[derive(Clone, Debug)]
 struct Write {
-    /// The trees it has touched. The rest are as the commit it began from has them.
-    trees: BTreeMap<Bytes, Tree>,
+    /// The trees it has touched, and those it has taken away, which are `None`. The rest are as the commit it
+    /// began from has them.
+    trees: BTreeMap<Bytes, Option<Tree>>,
 }
 
-/// A commit: the root of its catalog, if it has any tree. Its number is its place among the commits.
+/// A commit: the root of its catalog, if it has any tree, and how many levels the catalog has. Its number is its
+/// place among the commits.
 #[derive(Clone, Copy, Debug)]
 struct Commit {
     catalog: Option<Child>,
+    height: u8,
 }
 
 /// A database: its commits and the write that is open, over a page store.
@@ -200,7 +238,7 @@ impl<F: File> Db<F> {
     /// What [`Store::create`] refuses.
     pub fn create(file: F, page_size: u32, database: Database) -> Result<Db<F>, Error> {
         let store = Store::create(file, page_size, database)?;
-        let none = Commit { catalog: None };
+        let none = Commit { catalog: None, height: 0 };
         Ok(Db { store, kept: Kept::new(KEEPS), commits: vec![none], held: BTreeMap::new(), handles: 0, write: None })
     }
 
@@ -286,11 +324,12 @@ impl<F: File> Db<F> {
         Ok(bytes)
     }
 
-    /// The node a page is, read into memory.
-    fn load(&mut self, child: &Child) -> Result<Node, Error> {
+    /// The node a page is, read into memory. A page `level` levels above nothing is a leaf at one and a branch
+    /// above that, or it is not the tree's.
+    fn load(&mut self, child: &Child, level: u8) -> Result<Node, Error> {
         let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
-        match page::Header::read(&bytes)?.kind {
-            Kind::Leaf => {
+        match (page::Header::read(&bytes)?.kind, level) {
+            (Kind::Leaf, 1) => {
                 let leaf = Leaf::open(&bytes)?;
                 let mut rows = Vec::with_capacity(leaf.len());
                 for cell in leaf.cells() {
@@ -299,7 +338,7 @@ impl<F: File> Db<F> {
                 }
                 Ok(Node::Leaf(rows))
             }
-            Kind::Branch => {
+            (Kind::Branch, 2..) => {
                 let branch = Branch::open(&bytes)?;
                 let mut entries = Vec::with_capacity(branch.len());
                 for entry in branch.entries() {
@@ -308,6 +347,8 @@ impl<F: File> Db<F> {
                 }
                 Ok(Node::Branch(entries))
             }
+            (Kind::Leaf, _) => Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
+            (Kind::Branch, _) => Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
         }
     }
 
@@ -316,33 +357,34 @@ impl<F: File> Db<F> {
         entries.iter().skip(1).take_while(|(separator, _)| separator.as_slice() <= key).count()
     }
 
-    fn get_in(&mut self, node: &Node, key: &[u8]) -> Result<Option<Bytes>, Error> {
+    fn get_in(&mut self, node: &Node, level: u8, key: &[u8]) -> Result<Option<Bytes>, Error> {
         match node {
             Node::Page(child) => {
-                let node = self.load(child)?;
-                self.get_in(&node, key)
+                let node = self.load(child, level)?;
+                self.get_in(&node, level, key)
             }
             Node::Leaf(rows) => {
                 Ok(rows.binary_search_by(|(held, _)| held.as_slice().cmp(key)).ok().map(|at| rows[at].1.clone()))
             }
             Node::Branch(entries) if entries.is_empty() => Ok(None),
-            Node::Branch(entries) => self.get_in(&entries[Self::under(entries, key)].1, key),
+            Node::Branch(entries) => self.get_in(&entries[Self::under(entries, key)].1, level - 1, key),
         }
     }
 
-    /// Every row of `node` that is in `range`, in order or backward, until `each` says to stop. Whether it said
-    /// so. `low` and `high` are what the node covers.
+    /// Every row of `node` that is in `range`, in order or backward, until `each` says to stop. Whether it went
+    /// on to the end.
     fn walk(
         &mut self,
         node: &Node,
+        level: u8,
         range: &Range,
         backward: bool,
         each: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<bool, Error> {
         match node {
             Node::Page(child) => {
-                let node = self.load(child)?;
-                self.walk(&node, range, backward, each)
+                let node = self.load(child, level)?;
+                self.walk(&node, level, range, backward, each)
             }
             Node::Leaf(rows) => {
                 let within = |(key, _): &&(Bytes, Bytes)| after_start(range, key) && before_end(range, key);
@@ -364,7 +406,7 @@ impl<F: File> Db<F> {
                     if misses(range, low, high) {
                         continue;
                     }
-                    if !self.walk(&entries[at].1, range, backward, each)? {
+                    if !self.walk(&entries[at].1, level - 1, range, backward, each)? {
                         return Ok(false);
                     }
                 }
@@ -377,6 +419,7 @@ impl<F: File> Db<F> {
     fn count_in(
         &mut self,
         node: &Node,
+        level: u8,
         range: &Range,
         low: &[u8],
         high: Option<&[u8]>,
@@ -388,8 +431,8 @@ impl<F: File> Db<F> {
         match node {
             Node::Page(child) if all => Ok(child.count),
             Node::Page(child) => {
-                let node = self.load(child)?;
-                self.count_in(&node, range, low, high, leftmost)
+                let node = self.load(child, level)?;
+                self.count_in(&node, level, range, low, high, leftmost)
             }
             Node::Leaf(rows) => {
                 Ok(rows.iter().filter(|(key, _)| after_start(range, key) && before_end(range, key)).count() as u64)
@@ -403,43 +446,51 @@ impl<F: File> Db<F> {
                     if !first && misses(range, below, above) {
                         continue;
                     }
-                    count += self.count_in(child, range, below, above, first)?;
+                    count += self.count_in(child, level - 1, range, below, above, first)?;
                 }
                 Ok(count)
             }
         }
     }
 
-    /// The root a tree has in a commit, from the commit's catalog.
+    /// The tree a commit has under a name, from the commit's catalog.
     fn committed(&mut self, commit: Commit, tree: &[u8]) -> Result<Option<Tree>, Error> {
         let Some(catalog) = commit.catalog else { return Ok(None) };
-        let Some(bytes) = self.get_in(&Node::Page(catalog), tree)? else { return Ok(None) };
+        let Some(bytes) = self.get_in(&Node::Page(catalog), commit.height, tree)? else { return Ok(None) };
         let entry = catalog::Entry::read(&bytes)?;
         let root = entry.root.map(|(page, checksum, stamp)| {
             Node::Page(Child { page, checksum, stamp, interval: entry.swapped, count: entry.count, hash: entry.hash })
         });
-        Ok(Some(Tree { root, created: entry.created }))
+        Ok(Some(Tree {
+            root,
+            height: entry.height,
+            created: entry.created,
+            swapped: entry.swapped,
+            layout: entry.layout,
+        }))
     }
 
-    /// Read the tree a read at `at` sees: `read` is given its root, or nothing if the tree is not there or holds
-    /// nothing. A tree the open write has touched is taken out of the write while it is read and put back.
+    /// Read the tree a read at `at` sees: `read` is given the tree, or nothing if it is not there. A tree the
+    /// open write has touched is taken out of the write while it is read and put back.
     fn reading<T>(
         &mut self,
         at: At,
         tree: &[u8],
-        read: impl FnOnce(&mut Self, Option<&Node>) -> Result<T, Error>,
+        read: impl FnOnce(&mut Self, Option<&Tree>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let commit = self.commit_at(at)?;
         let touched = self.write.as_mut().filter(|_| at == At::Writing).and_then(|write| write.trees.remove(tree));
         match touched {
             Some(touched) => {
-                let answered = read(self, touched.root.as_ref());
-                self.put_back(tree, touched);
+                let answered = read(self, touched.as_ref());
+                if let Some(write) = &mut self.write {
+                    write.trees.insert(tree.to_vec(), touched);
+                }
                 answered
             }
             None => {
                 let committed = self.committed(commit, tree)?;
-                read(self, committed.and_then(|tree| tree.root).as_ref())
+                read(self, committed.as_ref())
             }
         }
     }
@@ -454,16 +505,15 @@ impl<F: File> Db<F> {
         let mut names: Vec<Bytes> = Vec::new();
         if let Some(catalog) = commit.catalog {
             let all = (Bound::Unbounded, Bound::Unbounded);
-            self.walk(&Node::Page(catalog), &all, false, &mut |name, _| {
+            self.walk(&Node::Page(catalog), commit.height, &all, false, &mut |name, _| {
                 names.push(name.to_vec());
                 true
             })?;
         }
-        if at == At::Writing {
-            let touched = self.write.iter().flat_map(|write| write.trees.keys());
-            names.extend(touched.cloned());
+        if let Some(write) = self.write.as_ref().filter(|_| at == At::Writing) {
+            names.retain(|name| !write.trees.contains_key(name));
+            names.extend(write.trees.iter().filter(|(_, tree)| tree.is_some()).map(|(name, _)| name.clone()));
             names.sort();
-            names.dedup();
         }
         Ok(names)
     }
@@ -474,9 +524,11 @@ impl<F: File> Db<F> {
     ///
     /// As [`Db::trees`].
     pub fn get(&mut self, at: At, tree: &[u8], key: &[u8]) -> Result<Option<Bytes>, Error> {
-        self.reading(at, tree, |db, root| match root {
-            Some(root) => db.get_in(root, key),
-            None => Ok(None),
+        self.reading(at, tree, |db, tree| {
+            match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
+                Some((root, height)) => db.get_in(root, height, key),
+                None => Ok(None),
+            }
         })
     }
 
@@ -494,10 +546,11 @@ impl<F: File> Db<F> {
         backward: bool,
         limit: usize,
     ) -> Result<Vec<(Bytes, Bytes)>, Error> {
-        self.reading(at, tree, |db, root| {
+        self.reading(at, tree, |db, tree| {
             let mut rows = Vec::new();
-            if let (Some(root), true) = (root, limit > 0) {
-                db.walk(root, range, backward, &mut |key, value| {
+            let root = tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height)));
+            if let (Some((root, height)), true) = (root, limit > 0) {
+                db.walk(root, height, range, backward, &mut |key, value| {
                     rows.push((key.to_vec(), value.to_vec()));
                     rows.len() < limit
                 })?;
@@ -512,16 +565,26 @@ impl<F: File> Db<F> {
     ///
     /// As [`Db::trees`].
     pub fn count(&mut self, at: At, tree: &[u8], range: &Range) -> Result<u64, Error> {
-        self.reading(at, tree, |db, root| match root {
-            Some(root) => db.count_in(root, range, &[], None, true),
-            None => Ok(0),
+        self.reading(at, tree, |db, tree| {
+            match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
+                Some((root, height)) => db.count_in(root, height, range, &[], None, true),
+                None => Ok(0),
+            }
         })
     }
 
+    /// A node of `level` levels that holds nothing.
+    fn nothing(level: u8) -> Node {
+        match level {
+            0 | 1 => Node::Leaf(Vec::new()),
+            _ => Node::Branch(vec![(Vec::new(), Self::nothing(level - 1))]),
+        }
+    }
+
     /// Change a node that is in memory, reading it there first if it is a page. Whether the key was there.
-    fn change(&mut self, node: &mut Node, key: &[u8], value: Option<&[u8]>) -> Result<bool, Error> {
+    fn change(&mut self, node: &mut Node, level: u8, key: &[u8], value: Option<&[u8]>) -> Result<bool, Error> {
         if let Node::Page(child) = node {
-            *node = self.load(child)?;
+            *node = self.load(child, level)?;
         }
         match node {
             Node::Page(_) => unreachable!("it was read into memory"),
@@ -535,13 +598,75 @@ impl<F: File> Db<F> {
                 }
                 Ok(found.is_ok())
             }
-            Node::Branch(entries) if entries.is_empty() => {
-                *node = Node::Leaf(Vec::new());
-                self.change(node, key, value)
+            Node::Branch(entries) => {
+                if entries.is_empty() {
+                    // Everything under it was cut out. What is put goes into a way down made for it.
+                    entries.push((Vec::new(), Self::nothing(level - 1)));
+                }
+                let at = Self::under(entries, key);
+                self.change(&mut entries[at].1, level - 1, key, value)
+            }
+        }
+    }
+
+    /// Take every key of `range` out of a node that is in memory, and say how many there were. A page all of
+    /// whose keys are in the range goes whole, counted by what its parent says of it and not read.
+    fn cut(
+        &mut self,
+        node: &mut Node,
+        level: u8,
+        range: &Range,
+        low: &[u8],
+        high: Option<&[u8]>,
+        leftmost: bool,
+    ) -> Result<u64, Error> {
+        if let Node::Page(child) = node {
+            *node = self.load(child, level)?;
+        }
+        match node {
+            Node::Page(_) => unreachable!("it was read into memory"),
+            Node::Leaf(rows) => {
+                let before = rows.len();
+                rows.retain(|(key, _)| !(after_start(range, key) && before_end(range, key)));
+                Ok((before - rows.len()) as u64)
             }
             Node::Branch(entries) => {
-                let at = Self::under(entries, key);
-                self.change(&mut entries[at].1, key, value)
+                let (mut gone, mut at) = (0, 0);
+                // The first entry stays the first while it is there, so what is leftmost is found again each time.
+                let mut is_first = leftmost;
+                while at < entries.len() {
+                    let below = if at == 0 { low.to_vec() } else { entries[at].0.clone() };
+                    let above =
+                        entries.get(at + 1).map(|(separator, _)| separator.clone()).or(high.map(<[u8]>::to_vec));
+                    let first = is_first && at == 0;
+                    let all =
+                        covers(range, &below, above.as_deref()) && (!first || matches!(range.0, Bound::Unbounded));
+                    match &entries[at].1 {
+                        Node::Page(child) if all => {
+                            gone += child.count;
+                            entries.remove(at);
+                            // What comes after is no longer the leftmost of anything, and neither is its page.
+                            is_first = false;
+                            continue;
+                        }
+                        _ if !first && misses(range, &below, above.as_deref()) => {}
+                        _ => gone += self.cut(&mut entries[at].1, level - 1, range, &below, above.as_deref(), first)?,
+                    }
+                    at += 1;
+                }
+                Ok(gone)
+            }
+        }
+    }
+
+    /// Whether the open write has a tree of this name.
+    fn there(&mut self, tree: &[u8]) -> Result<bool, Error> {
+        let write = self.write.as_ref().ok_or(Error::NoWrite)?;
+        match write.trees.get(tree) {
+            Some(touched) => Ok(touched.is_some()),
+            None => {
+                let newest = self.commits[self.commits.len() - 1];
+                Ok(self.committed(newest, tree)?.is_some())
             }
         }
     }
@@ -550,8 +675,9 @@ impl<F: File> Db<F> {
     /// the change, since a node read into memory is the node it was.
     fn taken(&mut self, tree: &[u8]) -> Result<Option<Tree>, Error> {
         let write = self.write.as_mut().ok_or(Error::NoWrite)?;
-        match write.trees.remove(tree) {
-            Some(touched) => Ok(Some(touched)),
+        match write.trees.get(tree) {
+            Some(None) => Ok(None),
+            Some(Some(_)) => Ok(write.trees.remove(tree).flatten()),
             None => {
                 let newest = self.commits[self.commits.len() - 1];
                 self.committed(newest, tree)
@@ -559,27 +685,108 @@ impl<F: File> Db<F> {
         }
     }
 
-    fn put_back(&mut self, name: &[u8], tree: Tree) {
+    fn put_back(&mut self, name: &[u8], tree: Option<Tree>) {
         if let Some(write) = &mut self.write {
             write.trees.insert(name.to_vec(), tree);
         }
+    }
+
+    fn making(&self) -> Seq {
+        Seq::new(EPOCH, self.commits.len() as u32)
+    }
+
+    /// Make a tree that carries the summaries of `layout`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`]; [`Error::TreeThere`] if a tree has the name; [`Error::FieldUnsound`] if a field of
+    /// the layout is of a width it may not be.
+    pub fn create_tree(&mut self, tree: &[u8], layout: Layout) -> Result<(), Error> {
+        if self.there(tree)? {
+            return Err(Error::TreeThere);
+        }
+        if !layout.is_sound() {
+            return Err(Error::FieldUnsound);
+        }
+        self.put_back(tree, Some(Tree::new(self.making(), layout)));
+        Ok(())
+    }
+
+    /// Take a tree away, with everything in it. Whether it was there.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`], and what reading a page can answer.
+    pub fn drop_tree(&mut self, tree: &[u8]) -> Result<bool, Error> {
+        let was = self.there(tree)?;
+        if was {
+            self.put_back(tree, None);
+        }
+        Ok(was)
+    }
+
+    /// Give a tree another name.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`]; [`Error::NoSuchTree`] if no tree has the name it has; [`Error::TreeThere`] if a tree
+    /// has the name it is to have.
+    pub fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Error> {
+        if !self.there(from)? {
+            return Err(Error::NoSuchTree);
+        }
+        if self.there(to)? {
+            return Err(Error::TreeThere);
+        }
+        let moved = self.taken(from)?;
+        self.put_back(from, None);
+        self.put_back(to, moved);
+        Ok(())
+    }
+
+    /// Give each of two trees what the other holds, its layout with it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`], and [`Error::NoSuchTree`] if either is not there.
+    pub fn swap(&mut self, one: &[u8], other: &[u8]) -> Result<(), Error> {
+        if !self.there(one)? || !self.there(other)? {
+            return Err(Error::NoSuchTree);
+        }
+        if one != other {
+            let (held, others) = (self.taken(one)?, self.taken(other)?);
+            self.put_back(one, others);
+            self.put_back(other, held);
+        }
+        Ok(())
     }
 
     /// Put a value under a key, over whatever is there. Whether the key was there.
     ///
     /// # Errors
     ///
-    /// [`Error::NoWrite`], and what reading a page can answer: the write is then as it was.
+    /// [`Error::NoWrite`]; [`Error::ValueLacksField`] if the value is too short for a field the tree keeps a
+    /// summary of; and what reading a page can answer. The write is then as it was.
     pub fn put(&mut self, tree: &[u8], key: &[u8], value: &[u8]) -> Result<bool, Error> {
-        let created = Seq::new(EPOCH, self.commits.len() as u32);
-        let Some(mut held) = self.taken(tree)?.or(Some(Tree { root: None, created })) else { return Ok(false) };
         // A tree is made by what is put into it, and only once the put is done.
-        let made = held.root.is_none();
-        let mut root = held.root.take().unwrap_or(Node::Leaf(Vec::new()));
-        let was = self.change(&mut root, key, Some(value));
+        let (mut held, made) = match self.taken(tree)? {
+            Some(held) => (held, false),
+            None => (Tree::new(self.making(), Layout::default()), true),
+        };
+        if !held.takes(value) {
+            self.put_back(tree, Some(held));
+            return Err(Error::ValueLacksField);
+        }
+        if held.root.is_none() {
+            (held.root, held.height) = (Some(Node::Leaf(Vec::new())), 1);
+        }
+        let height = held.height;
+        let was = match &mut held.root {
+            Some(root) => self.change(root, height, key, Some(value)),
+            None => Ok(false),
+        };
         if was.is_ok() || !made {
-            held.root = Some(root);
-            self.put_back(tree, held);
+            self.put_back(tree, Some(held));
         }
         was
     }
@@ -623,14 +830,37 @@ impl<F: File> Db<F> {
     /// As [`Db::put`].
     pub fn delete(&mut self, tree: &[u8], key: &[u8]) -> Result<bool, Error> {
         let Some(mut held) = self.taken(tree)? else { return Ok(false) };
+        let height = held.height;
         let was = match &mut held.root {
-            Some(root) => self.change(root, key, None),
+            Some(root) => self.change(root, height, key, None),
             None => Ok(false),
         };
-        // A tree a delete only looked at is not one the write has touched, unless it had touched it already:
-        // putting it back is harmless either way, since it is the tree the commit has.
-        self.put_back(tree, held);
+        self.put_back(tree, Some(held));
         was
+    }
+
+    /// Take every key of a range away, and say how many there were.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::put`].
+    pub fn delete_range(&mut self, tree: &[u8], range: &Range) -> Result<u64, Error> {
+        let Some(mut held) = self.taken(tree)? else { return Ok(0) };
+        let height = held.height;
+        let everything = matches!(range, (Bound::Unbounded, Bound::Unbounded));
+        let gone = match &mut held.root {
+            // All of a tree goes without a page of it read.
+            Some(Node::Page(child)) if everything => {
+                let gone = child.count;
+                held.root = None;
+                held.height = 0;
+                Ok(gone)
+            }
+            Some(root) => self.cut(root, height, range, &[], None, true),
+            None => Ok(0),
+        };
+        self.put_back(tree, Some(held));
+        gone
     }
 
     /// Bytes too long for a cell, written to pages of their own.
@@ -670,11 +900,8 @@ impl<F: File> Db<F> {
             let (mut to, mut prefix) = (from + 1, rows[from].0.len().min(limits.prefix));
             loop {
                 let fits = |to: usize, prefix: usize| {
-                    let cells: usize = rows[from..to]
-                        .iter()
-                        .map(|(key, value)| 7 + Self::sizes(key, Some(value), prefix, limits))
-                        .sum();
-                    18 + prefix + cells <= size
+                    let cell = |(key, value): &(Bytes, Bytes)| 7 + Self::sizes(key, Some(value), prefix, limits);
+                    18 + prefix + rows[from..to].iter().map(cell).sum::<usize>() <= size
                 };
                 if to == rows.len() {
                     break;
@@ -732,11 +959,8 @@ impl<F: File> Db<F> {
             let (mut to, mut prefix) = (from + 1, entries[from].0.len().min(limits.prefix));
             loop {
                 let fits = |to: usize, prefix: usize| {
-                    let all: usize = entries[from..to]
-                        .iter()
-                        .map(|(key, _)| 5 + Child::BYTES + Self::sizes(key, None, prefix, limits))
-                        .sum();
-                    20 + prefix + all <= size
+                    let entry = |(key, _): &(Bytes, Child)| 5 + Child::BYTES + Self::sizes(key, None, prefix, limits);
+                    20 + prefix + entries[from..to].iter().map(entry).sum::<usize>() <= size
                 };
                 if to == entries.len() {
                     break;
@@ -759,9 +983,8 @@ impl<F: File> Db<F> {
                 let mut writer = branch::Writer::new(&mut page, seq, &entries[from].0[..prefix], 0)
                     .map_err(|_| Malformed::OverLimit)?;
                 for (key, (_, child)) in parts.iter().zip(&entries[from..to]) {
-                    writer
-                        .push(&branch::Entry { key: *key, child: *child, summary: &[] })
-                        .map_err(|_| Malformed::OverLimit)?;
+                    let entry = branch::Entry { key: *key, child: *child, summary: &[] };
+                    writer.push(&entry).map_err(|_| Malformed::OverLimit)?;
                 }
                 writer.finish();
             }
@@ -775,43 +998,72 @@ impl<F: File> Db<F> {
         Ok(written)
     }
 
+    /// What a branch in memory comes to a level down: what each of its children is to it, once written.
+    fn write_below(
+        &mut self,
+        entries: &[(Bytes, Node)],
+        level: u8,
+        fence: &[u8],
+        seq: Seq,
+    ) -> Result<Vec<(Bytes, Child)>, Error> {
+        let mut below = Vec::new();
+        for (separator, child) in entries {
+            // The first thing written is under the fence, whatever separator its entry had: what was first may
+            // hold nothing now.
+            let fence = if below.is_empty() { fence } else { separator.as_slice() };
+            below.extend(self.write_out(child, level - 1, fence, seq)?);
+        }
+        Ok(below)
+    }
+
     /// Write what of a node is in memory, the lowest first, and say what it is to its parent: nothing, if it
-    /// holds nothing; more than one thing, if it needed more than one page.
-    fn write_out(&mut self, node: &Node, fence: &[u8], seq: Seq) -> Result<Vec<(Bytes, Child)>, Error> {
+    /// holds nothing; more than one thing, if it needed more than one page. What it says is of pages at the
+    /// node's own level: a branch left with one child is written as a branch of one.
+    fn write_out(&mut self, node: &Node, level: u8, fence: &[u8], seq: Seq) -> Result<Vec<(Bytes, Child)>, Error> {
         match node {
             Node::Page(child) => Ok(vec![(fence.to_vec(), *child)]),
             Node::Leaf(rows) => self.write_leaves(rows, fence, seq),
             Node::Branch(entries) => {
-                let mut below = Vec::new();
-                for (separator, child) in entries {
-                    // The first thing written is under the fence, whatever separator its entry had: what was
-                    // first may hold nothing now.
-                    let fence = if below.is_empty() { fence } else { separator.as_slice() };
-                    below.extend(self.write_out(child, fence, seq)?);
-                }
-                match below.len() {
-                    0 | 1 => Ok(below),
-                    _ => self.write_branches(&below, seq),
-                }
+                let below = self.write_below(entries, level, fence, seq)?;
+                if below.is_empty() { Ok(below) } else { self.write_branches(&below, seq) }
             }
         }
     }
 
-    /// Write a tree, and say what its root is: nothing if it holds nothing.
-    fn write_tree(&mut self, root: &Node, seq: Seq) -> Result<Option<Child>, Error> {
-        let mut top = self.write_out(root, &[], seq)?;
+    /// Write a tree, and say what its root is, how many levels it has, and whether its root is a page this
+    /// commit did not write: nothing and none if it holds nothing.
+    fn write_tree(&mut self, root: &Node, height: u8, seq: Seq) -> Result<(Option<Child>, u8, bool), Error> {
+        // A root that is a branch is written as what is under it, so that one left with a single child gives way
+        // to the child, and that one to its own, down to a root with more than one or to a leaf.
+        let (mut top, mut level) = match root {
+            Node::Branch(entries) => (self.write_below(entries, height, &[], seq)?, height - 1),
+            root => (self.write_out(root, height, &[], seq)?, height),
+        };
+        let mut gave_way = false;
+        while top.len() == 1 && level > 1 && matches!(root, Node::Branch(_)) {
+            let Node::Branch(entries) = self.load(&top[0].1, level)? else { break };
+            if entries.len() != 1 {
+                break;
+            }
+            let Some((_, Node::Page(child))) = entries.into_iter().next() else { break };
+            (top, level, gave_way) = (vec![(Vec::new(), child)], level - 1, true);
+        }
         while top.len() > 1 {
             top = self.write_branches(&top, seq)?;
+            level = level.checked_add(1).ok_or(Error::TooDeep)?;
         }
-        Ok(top.pop().map(|(_, child)| child))
+        Ok(match top.pop() {
+            Some((_, child)) => (Some(child), level, gave_way && child.stamp != seq),
+            None => (None, 0, false),
+        })
     }
 
     /// Commit the write that is open, and say the commit's number.
     ///
     /// # Errors
     ///
-    /// [`Error::NoWrite`]; and what the page store can answer, with the write then as it was, to be committed
-    /// again or given up.
+    /// [`Error::NoWrite`]; [`Error::TooDeep`]; and what the page store can answer, with the write then as it
+    /// was, to be committed again or given up.
     pub fn commit(&mut self) -> Result<u64, Error> {
         let write = self.write.take().ok_or(Error::NoWrite)?;
         let committed = self.commit_of(&write);
@@ -823,33 +1075,35 @@ impl<F: File> Db<F> {
 
     fn commit_of(&mut self, write: &Write) -> Result<u64, Error> {
         let before = self.commits[self.commits.len() - 1];
-        let seq = Seq::new(EPOCH, self.commits.len() as u32);
-        let mut catalog = before.catalog.map(Node::Page);
+        let seq = self.making();
+        let mut catalog = before.catalog.map(Node::Page).unwrap_or(Node::Leaf(Vec::new()));
+        let height = before.height.max(1);
         for (name, tree) in &write.trees {
-            let root = match &tree.root {
-                Some(root) => self.write_tree(root, seq)?,
-                None => None,
+            let Some(tree) = tree else {
+                self.change(&mut catalog, height, name, None)?;
+                continue;
             };
+            let (root, levels, gave_way) = match &tree.root {
+                Some(root) => self.write_tree(root, tree.height, seq)?,
+                None => (None, 0, false),
+            };
+            let summary = [0; catalog::SUMMARY];
             let entry = catalog::Entry {
                 root: root.map(|child| (child.page, child.checksum, child.stamp)),
-                swapped: Seq::NONE,
+                swapped: if gave_way { seq } else { tree.swapped },
+                height: levels,
                 count: root.map_or(0, |child| child.count),
                 hash: root.map_or([0; 16], |child| child.hash),
                 created: tree.created,
-                layout: catalog::Layout::default(),
-                summary: &[],
+                layout: tree.layout,
+                summary: &summary[..tree.layout.summary()],
             };
             let mut bytes = [0; catalog::Entry::MOST];
             let len = entry.write(&mut bytes)?;
-            let mut node = catalog.take().unwrap_or(Node::Leaf(Vec::new()));
-            self.change(&mut node, name, Some(&bytes[..len]))?;
-            catalog = Some(node);
+            self.change(&mut catalog, height, name, Some(&bytes[..len]))?;
         }
-        let catalog = match &catalog {
-            Some(node) => self.write_tree(node, seq)?,
-            None => None,
-        };
-        self.commits.push(Commit { catalog });
+        let (catalog, height, _) = self.write_tree(&catalog, height, seq)?;
+        self.commits.push(Commit { catalog, height });
         Ok(self.newest())
     }
 }

@@ -6,7 +6,7 @@ use std::ops::Bound;
 
 use hardwood_kernel::store;
 use hardwood_kernel::system::Fault;
-use hardwood_kernel::tree::{At, Db, Error, Range, lift};
+use hardwood_kernel::tree::{At, Db, Error, Field, Layout, Range, lift};
 use hardwood_sim::{Refusing, Sim};
 
 const WHICH: [u8; 16] = *b"a database's own";
@@ -97,6 +97,8 @@ fn what_is_read_is_what_was_put_at_every_commit_and_in_the_open_write() {
         let mut db = made(Sim::new());
         let trees: [&[u8]; 2] = [b"a", b"b"];
         let mut now: [Rows; 2] = [Rows::new(), Rows::new()];
+        let mut there = [false; 2];
+        let (mut cut, mut cut_most, mut swaps, mut drops) = (0, 0, 0, 0);
         let mut commits: Vec<[Rows; 2]> = vec![now.clone()];
         let mut handles = vec![db.hold()];
         db.begin().expect("no write is open");
@@ -104,13 +106,33 @@ fn what_is_read_is_what_was_put_at_every_commit_and_in_the_open_write() {
             let said = format!("seed {seed}, step {step}");
             let which = drawn.below(2) as usize;
             let key = drawn.key(keys);
-            if drawn.below(4) == 0 {
+            let rare = drawn.below(60);
+            if rare == 0 {
+                // A range between two keys drawn apart is a good part of the tree: whole pages of it go unread.
+                let range = drawn.range(keys);
+                let gone = within(&now[which], &range);
+                assert_eq!(db.delete_range(trees[which], &range), Ok(gone.len() as u64), "{said}: a range deleted");
+                gone.iter().for_each(|(key, _)| drop(now[which].remove(key)));
+                (cut, cut_most) = (cut + 1, cut_most.max(gone.len()));
+            } else if rare == 1 {
+                let swapped = db.swap(trees[0], trees[1]);
+                assert_eq!(swapped, if there[0] && there[1] { Ok(()) } else { Err(Error::NoSuchTree) }, "{said}");
+                if swapped.is_ok() {
+                    now.swap(0, 1);
+                    swaps += 1;
+                }
+            } else if rare == 2 && step > steps / 2 {
+                assert_eq!(db.drop_tree(trees[which]), Ok(there[which]), "{said}: a tree dropped");
+                (there[which], drops) = (false, drops + 1);
+                now[which].clear();
+            } else if drawn.below(4) == 0 {
                 let was = db.delete(trees[which], &key).expect("a write is open");
                 assert_eq!(was, now[which].remove(&key).is_some(), "{said}: whether what was deleted was there");
             } else {
                 let value = drawn.value(most);
                 let was = db.put(trees[which], &key, &value).expect("a write is open");
                 assert_eq!(was, now[which].insert(key, value).is_some(), "{said}: whether what was put was there");
+                there[which] = true;
             }
             if drawn.below(steps / 12) == 0 {
                 same(&mut db, At::Writing, trees[which], &now[which], &mut drawn, keys, &said);
@@ -123,6 +145,8 @@ fn what_is_read_is_what_was_put_at_every_commit_and_in_the_open_write() {
         }
         db.abort().expect("a write is open");
         assert!(commits.len() > 6, "seed {seed}: {} commits", commits.len());
+        assert!(cut > 10 && swaps > 3 && drops > 0, "seed {seed}: {cut} ranges, {swaps} swaps, {drops} drops");
+        assert!(cut_most > 100, "seed {seed}: the largest range deleted held {cut_most}");
         for (number, rows) in commits.iter().enumerate() {
             for which in 0..2 {
                 let said = format!("seed {seed}, commit {number}");
@@ -239,4 +263,84 @@ fn a_commit_the_system_refuses_is_made_again_and_nothing_is_lost() {
         assert!(read == within(&rows, &all), "seed {seed}: what is read at the end");
         assert!(!db.store().is_poisoned() && refusals > 5, "seed {seed}: {refusals} refusals");
     }
+}
+
+#[test]
+fn trees_are_made_with_a_layout_named_again_and_taken_away() {
+    let mut db = made(Sim::new());
+    let summed = Layout { sum: Some(Field { at: 2, width: 4 }), least_and_greatest: None };
+    assert_eq!(db.create_tree(b"t", summed), Err(Error::NoWrite));
+    db.begin().expect("no write is open");
+    let wide = Layout { sum: Some(Field { at: 0, width: 9 }), least_and_greatest: None };
+    assert_eq!(db.create_tree(b"t", wide), Err(Error::FieldUnsound));
+    assert_eq!(db.create_tree(b"t", summed), Ok(()));
+    assert_eq!(db.create_tree(b"t", wide), Err(Error::TreeThere));
+    // A value too short for the field the tree sums is refused, and nothing is put.
+    assert_eq!(db.put(b"t", b"k", b"12345"), Err(Error::ValueLacksField));
+    assert_eq!(db.put(b"t", b"k", b"123456"), Ok(false));
+    assert_eq!(db.compare_and_put(b"t", b"k", Some(b"123456"), Some(b"1")), Err(Error::ValueLacksField));
+    assert_eq!(db.get(At::Writing, b"t", b"k"), Ok(Some(b"123456".to_vec())));
+    assert_eq!(db.commit(), Ok(1));
+    // The layout is the tree's across a commit, and goes with it to another name and in a swap.
+    db.begin().expect("no write is open");
+    assert_eq!(db.put(b"t", b"j", b"short"), Err(Error::ValueLacksField));
+    assert_eq!(db.rename(b"none", b"u"), Err(Error::NoSuchTree));
+    assert_eq!(db.rename(b"t", b"t"), Err(Error::TreeThere));
+    assert_eq!(db.rename(b"t", b"u"), Ok(()));
+    assert_eq!(db.trees(At::Writing), Ok(vec![b"u".to_vec()]));
+    assert_eq!(db.put(b"u", b"j", b"short"), Err(Error::ValueLacksField));
+    assert_eq!(db.put(b"t", b"j", b"short"), Ok(false));
+    assert_eq!(db.swap(b"t", b"u"), Ok(()));
+    assert_eq!(db.get(At::Writing, b"u", b"j"), Ok(Some(b"short".to_vec())));
+    assert_eq!(db.put(b"t", b"j", b"short"), Err(Error::ValueLacksField));
+    assert_eq!(db.swap(b"t", b"gone"), Err(Error::NoSuchTree));
+    assert_eq!(db.commit(), Ok(2));
+    assert_eq!(db.trees(At::Newest), Ok(vec![b"t".to_vec(), b"u".to_vec()]));
+    assert_eq!(db.get(At::Newest, b"t", b"k"), Ok(Some(b"123456".to_vec())));
+    // Taken away, it is gone at the next commit and there at the one before; and its name is free.
+    let held = db.hold();
+    db.begin().expect("no write is open");
+    assert_eq!((db.drop_tree(b"t"), db.drop_tree(b"t")), (Ok(true), Ok(false)));
+    assert_eq!(db.get(At::Writing, b"t", b"k"), Ok(None));
+    assert_eq!(db.put(b"t", b"j", b"short"), Ok(false));
+    assert_eq!(db.drop_tree(b"t"), Ok(true));
+    assert_eq!(db.commit(), Ok(3));
+    assert_eq!(db.trees(At::Newest), Ok(vec![b"u".to_vec()]));
+    assert_eq!(db.get(At::Held(held), b"t", b"k"), Ok(Some(b"123456".to_vec())));
+}
+
+/// A tree of three levels cut down to a handful of rows by one delete of a range, and then to none: what is
+/// read is what is left at each, the tree is still there, and what is put into it afterwards is found.
+#[test]
+fn a_tree_cut_down_to_a_few_rows_and_to_none_is_read_as_what_is_left() {
+    let mut db = made(Sim::new());
+    let key = |n: u32| format!("row/{n:08}").into_bytes();
+    db.begin().expect("no write is open");
+    for n in 0..4000 {
+        db.put(b"t", &key(n), &[n as u8; 700]).expect("a write is open");
+    }
+    db.commit().expect("it is committed");
+    assert!(db.store().end() > 800, "{} pages", db.store().end());
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    db.begin().expect("no write is open");
+    let middle = (Bound::Excluded(key(2)), Bound::Excluded(key(3997)));
+    let reads = db.store().file().asked(hardwood_sim::Call::CopyOut).0;
+    assert_eq!(db.delete_range(b"t", &middle), Ok(3994));
+    // Nearly all of it went as whole pages that were not read: the two ends of the range are what was.
+    let read = db.store().file().asked(hardwood_sim::Call::CopyOut).0 - reads;
+    assert!(read < 40, "{read} pages read to delete 3994 rows");
+    let left = [key(0), key(1), key(2), key(3997), key(3998), key(3999)];
+    for at in [At::Writing, At::Newest] {
+        if at == At::Newest {
+            db.commit().expect("it is committed");
+        }
+        let rows = db.scan(at, b"t", &all, false, usize::MAX).expect("it is read");
+        assert!(rows.iter().map(|(key, _)| key.clone()).eq(left.iter().cloned()), "at {at:?}");
+        assert_eq!(db.count(at, b"t", &all), Ok(6));
+    }
+    db.begin().expect("no write is open");
+    assert_eq!(db.delete_range(b"t", &all), Ok(6));
+    assert_eq!(db.put(b"t", b"again", b"1"), Ok(false));
+    db.commit().expect("it is committed");
+    assert_eq!(db.scan(At::Newest, b"t", &all, false, 9), Ok(vec![(b"again".to_vec(), b"1".to_vec())]));
 }
