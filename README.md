@@ -8,8 +8,11 @@ they touched, and values of any size read in place.
 It is built alone, first for [elmdb](https://github.com/spankyed/elmdb), which moves onto it as its v3, and is meant
 to serve projects that are not elmdb.
 
-**Nothing of the kernel is built yet.** Stage 0, measuring and modelling, is in progress. What is here is the design,
-the plan, and the repository that the kernel will be built in.
+**The kernel itself is not built yet.** Stage 0, measuring and modelling, is in progress. What is here: the design
+and the plan; models of its protocols, each checked in every state it can reach (`crates/models`); tests of what it
+assumes of Linux, macOS and Windows, run on each (`crates/probes`); and the programs that read LMDB as elmdb uses it,
+for the kernel to be measured against (`crates/measure`). [docs/claims.md](docs/claims.md) says how much of stage 0
+is held.
 
 | Read | For |
 | --- | --- |
