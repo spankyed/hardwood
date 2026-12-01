@@ -15,7 +15,7 @@ is what to know before changing it. Nothing of the kernel is built: stage 0 of `
 - `xtask/src/layers.rs` is what each crate may see and depend on. A crate under `crates/` that it does not list fails
   the check.
 - `crates/models` is the explorer (`explore`), which visits every state of a small model, and the protocol models,
-  one file each: `journal`, `staging`, `session`, `reclaim`, `stamps`. A model's `Protocol` has a field for each
+  one file each: `journal`, `staging`, `session`, `poison`, `reclaim`, `stamps`. A model's `Protocol` has a field for each
   rule of the design it depends on, and a test that turns the rule off and asserts the break. A rule added to the
   design is added there the same way.
 - `records/` will hold readings, each file named for the claim it is a reading for. It is not there until the first
