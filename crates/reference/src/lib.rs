@@ -20,8 +20,8 @@
 //! - What the newest commit left is read with [`At::Newest`]. An older commit is read only while something holds
 //!   it: [`Op::Hold`] holds the newest and answers a handle, [`At::Held`] reads at one, and [`Op::LetGo`] lets it
 //!   go. The kernel reuses the pages of a commit nothing holds, so nothing else can be asked of one.
-//! - A key and a tree's name have a longest length, which the format sets and this is given. One past it is
-//!   refused by every operation that carries it. A value has none.
+//! - A key, a tree's name and a value are of any length: none is too long. One too long for a page is the
+//!   kernel's to spill, and no refusal of the contract's.
 //! - A mark is a savepoint. Marks nest, and are numbered from one. [`Op::Rollback`] puts everything back as it
 //!   was at a mark and takes that mark and every later one away; [`Op::Release`] takes them away and keeps what
 //!   was done.
@@ -379,10 +379,6 @@ pub enum Refusal {
     NoSuchMark,
     /// The handle it names holds nothing: it was never given, or was let go.
     NoSuchHold,
-    /// A key it carries is longer than a key may be.
-    KeyTooLong,
-    /// A tree's name it carries is longer than a name may be.
-    NameTooLong,
     /// The tree it names is not there.
     NoSuchTree,
     /// A tree of the name it would give is there already.
@@ -462,7 +458,6 @@ struct Write {
 #[derive(Clone, Debug)]
 pub struct Reference {
     lift: fn(&[u8], &[u8]) -> u128,
-    longest: usize,
     /// The number of the newest commit, and what it left.
     number: u64,
     newest: Trees,
@@ -473,9 +468,9 @@ pub struct Reference {
 }
 
 impl Reference {
-    /// A database with nothing committed, in which a key and a tree's name are at most `longest` bytes.
-    pub fn new(lift: fn(&[u8], &[u8]) -> u128, longest: usize) -> Reference {
-        Reference { lift, longest, number: 0, newest: Trees::new(), held: BTreeMap::new(), handles: 0, write: None }
+    /// A database with nothing committed.
+    pub fn new(lift: fn(&[u8], &[u8]) -> u128) -> Reference {
+        Reference { lift, number: 0, newest: Trees::new(), held: BTreeMap::new(), handles: 0, write: None }
     }
 
     /// The number of the newest commit.
@@ -539,38 +534,7 @@ impl Reference {
         Ok(self.read(at)?.get(tree).map(|tree| tree.layout).unwrap_or_default())
     }
 
-    /// The refusal of a key or a name `op` carries that is longer than one may be, if it carries one.
-    fn too_long(&self, op: &Op) -> Option<Refusal> {
-        let (names, keys): (&[&Name], &[&Key]) = match op {
-            Op::Create { tree, .. } | Op::Drop { tree } => (&[tree], &[]),
-            Op::Rename { from, to } => (&[from, to], &[]),
-            Op::Swap { one, other } => (&[one, other], &[]),
-            Op::Put { tree, key, .. }
-            | Op::InsertIfAbsent { tree, key, .. }
-            | Op::CompareAndPut { tree, key, .. }
-            | Op::Delete { tree, key }
-            | Op::Get { tree, key, .. }
-            | Op::Rank { tree, key, .. } => (&[tree], &[key]),
-            // A bound of a range is not a key that is kept, and may be of any length.
-            Op::DeleteRange { tree, .. }
-            | Op::Scan { tree, .. }
-            | Op::Count { tree, .. }
-            | Op::Select { tree, .. }
-            | Op::Sum { tree, .. }
-            | Op::LeastAndGreatest { tree, .. }
-            | Op::ContentHash { tree, .. } => (&[tree], &[]),
-            _ => (&[], &[]),
-        };
-        if names.iter().any(|name| name.len() > self.longest) {
-            return Some(Refusal::NameTooLong);
-        }
-        keys.iter().any(|key| key.len() > self.longest).then_some(Refusal::KeyTooLong)
-    }
-
     fn answer(&mut self, op: &Op) -> Result<Answer, Refusal> {
-        if let Some(refusal) = self.too_long(op) {
-            return Err(refusal);
-        }
         Ok(match op {
             Op::Begin => {
                 if self.write.is_some() {

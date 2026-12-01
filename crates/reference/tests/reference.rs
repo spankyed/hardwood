@@ -13,11 +13,8 @@ fn lift(key: &[u8], value: &[u8]) -> u128 {
     mixed ^ (mixed >> 64)
 }
 
-/// The longest key and name the tests' reference takes.
-const LONGEST: usize = 16;
-
 fn fresh() -> Reference {
-    Reference::new(lift, LONGEST)
+    Reference::new(lift)
 }
 
 const T: &[u8] = b"t";
@@ -145,42 +142,24 @@ fn an_older_commit_is_read_only_while_a_handle_holds_it() {
 }
 
 #[test]
-fn a_key_or_a_name_past_the_longest_is_refused_by_everything_that_carries_it() {
+fn no_key_name_or_value_is_too_long() {
     let mut reference = fresh();
     reference.ask(&Op::Begin);
-    let (longest, too_long) = (vec![b'k'; LONGEST], vec![b'k'; LONGEST + 1]);
-    assert_eq!(reference.ask(&put(&longest, b"v")), Answer::Was(false));
-    let tree = || T.to_vec();
-    let before = seen(&reference);
-    for carries_a_key in [
-        put(&too_long, b"v"),
-        Op::InsertIfAbsent { tree: tree(), key: too_long.clone(), value: Vec::new() },
-        Op::CompareAndPut { tree: tree(), key: too_long.clone(), expected: None, new: None },
-        Op::Delete { tree: tree(), key: too_long.clone() },
-        get(At::Writing, &too_long),
-        Op::Rank { at: At::Writing, tree: tree(), key: too_long.clone() },
-    ] {
-        assert_eq!(reference.ask(&carries_a_key), Answer::Refused(Refusal::KeyTooLong), "{carries_a_key:?}");
-    }
-    let name = || too_long.clone();
-    for carries_a_name in [
-        Op::Create { tree: name(), layout: Layout::default() },
-        Op::Drop { tree: name() },
-        Op::Rename { from: tree(), to: name() },
-        Op::Swap { one: name(), other: tree() },
-        Op::Put { tree: name(), key: Vec::new(), value: Vec::new() },
-        Op::Get { at: At::Writing, tree: name(), key: Vec::new() },
-        Op::DeleteRange { tree: name(), range: all() },
-        Op::Count { at: At::Writing, tree: name(), range: all() },
-        Op::ContentHash { at: At::Writing, tree: name() },
-    ] {
-        assert_eq!(reference.ask(&carries_a_name), Answer::Refused(Refusal::NameTooLong), "{carries_a_name:?}");
-    }
-    assert_eq!(seen(&reference), before);
-    // A bound of a range is not a key that is kept, and a value has no longest.
-    let past = (Bound::Included(too_long.clone()), Bound::Unbounded);
-    assert_eq!(reference.ask(&Op::Count { at: At::Writing, tree: tree(), range: past }), Answer::Number(0));
-    assert_eq!(reference.ask(&put(b"k", &vec![0; 100 * LONGEST])), Answer::Was(false));
+    // Longer than any page: the kernel has to spill these, and the contract does not refuse them.
+    let long = |byte: u8| vec![byte; 100_000];
+    let tree = long(b't');
+    let put = |key: Vec<u8>| Op::Put { tree: tree.clone(), key, value: long(b'v') };
+    assert_eq!(reference.ask(&put(long(b'a'))), Answer::Was(false));
+    assert_eq!(reference.ask(&put(long(b'b'))), Answer::Was(false));
+    assert_eq!(reference.ask(&Op::Trees { at: At::Writing }), Answer::Names(vec![tree.clone()]));
+    let got = reference.ask(&Op::Get { at: At::Writing, tree: tree.clone(), key: long(b'b') });
+    assert_eq!(got, Answer::Value(Some(long(b'v'))));
+    // They are in order by their bytes like any others, one that is the start of another before it.
+    let mut shorter = long(b'b');
+    shorter.pop();
+    assert_eq!(reference.ask(&put(shorter.clone())), Answer::Was(false));
+    assert_eq!(reference.ask(&Op::Rank { at: At::Writing, tree: tree.clone(), key: long(b'b') }), Answer::Number(2));
+    assert_eq!(reference.ask(&Op::Delete { tree, key: shorter }), Answer::Was(true));
 }
 
 #[test]
@@ -445,10 +424,8 @@ impl Drawn {
         (self.0 >> 11) % bound
     }
 
-    /// A name of one byte, or now and then of three, which is past the longest the drawn reference takes.
     fn name(&mut self) -> Vec<u8> {
-        let name = b'a' + self.below(3) as u8;
-        if self.below(12) == 0 { vec![name; 3] } else { vec![name] }
+        vec![b'a' + self.below(3) as u8]
     }
 
     fn key(&mut self) -> Vec<u8> {
@@ -535,8 +512,7 @@ fn a_refused_operation_and_a_read_change_nothing_and_what_is_held_never_changes(
     let mut refused = std::collections::BTreeSet::new();
     for seed in 1..=300_u64 {
         let mut drawn = Drawn(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        // Keys and names of up to two bytes, where three are drawn now and then.
-        let mut reference = Reference::new(lift, 2);
+        let mut reference = fresh();
         let mut held: std::collections::BTreeMap<u64, Vec<Answer>> = std::collections::BTreeMap::new();
         let mut commits = 0;
         for step in 0..160 {
@@ -585,8 +561,6 @@ fn a_refused_operation_and_a_read_change_nothing_and_what_is_held_never_changes(
         Refusal::WriteOpen,
         Refusal::NoSuchMark,
         Refusal::NoSuchHold,
-        Refusal::KeyTooLong,
-        Refusal::NameTooLong,
         Refusal::NoSuchTree,
         Refusal::TreeThere,
         Refusal::FieldUnsound,
