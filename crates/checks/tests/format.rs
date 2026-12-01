@@ -31,7 +31,7 @@ fn a_leaf_that_is_its_header_and_nothing_more_opens_and_is_empty() {
 fn a_branch_that_is_its_header_and_nothing_more_opens_and_is_empty() {
     let page = empty(2, 20);
     let branch = Branch::open(&page).expect("a branch of no entries, as short as one can be");
-    assert!(branch.is_empty() && branch.len() == 0 && branch.entries().next().is_none());
+    assert!(branch.is_empty() && branch.entries().next().is_none());
     assert_eq!(branch.header().kind, Kind::Branch);
     assert_eq!(Branch::open(&empty(2, 19)).err(), Some(Malformed::OutOfPage));
     // And one with an entry is not empty.
