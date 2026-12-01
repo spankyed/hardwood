@@ -69,6 +69,7 @@ What exists today:
 | `crates/kernel` | The kernel, as a machine over what it asks of a system. So far that seam (`system`), as stage 1 needs it, and the two hash functions (`hash`) | `core`, `alloc` | no |
 | `crates/measure` | The readings: the program that takes one and writes its record into `records/`. LMDB will be linked here and nowhere else, for the baselines | `std`, `libc` | yes |
 | `crates/models` | The explorer, and the protocol models as stage 0 writes them | `std` | no |
+| `crates/reference` | The contract as the simplest program that meets it: an ordered map for each tree and a list of commits. Every operation there is and every answer, which the kernel is checked against | `core`, `alloc` | no |
 | `crates/probes` | What the design assumes of each system, as tests that run on it, and the helper process they start | `std`, `libc`, `windows-sys` | yes |
 | `xtask` | The ledger, the layer table, and the one command | `std` | no |
 
@@ -79,7 +80,6 @@ crate:
 | --- | --- | --- | --- | --- |
 | `format` | Every on-disk layout and its golden bytes | `core` | no | 1 |
 | `kernel` | Its seam is there. To come: tree, commit, recovery, free space, tracked reads | `core`, `alloc` | no | 1 |
-| `reference` | The contract as the simplest program that meets it: an ordered map and a list of commits | `core`, `alloc` | no | 1 |
 | `sim` | The simulated system: unsynced writes that survive or tear, processes that die, a schedule and a clock from a seed | `std` | no | 1 |
 | `checks` | The kernel on `sim` against `reference` | `std` | no | 1 |
 | `sys` | The real system: map, locks, sync, wake | `std`, the system's bindings | yes | 1 |
