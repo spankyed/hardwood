@@ -40,6 +40,14 @@ pub struct Layer {
 
 pub const LAYERS: &[Layer] = &[
     Layer {
+        dir: "crates/measure",
+        package: "hardwood-measure",
+        sees: Sees::Std,
+        unsafe_code: true,
+        deps: &["libc"],
+        dev: &[],
+    },
+    Layer {
         dir: "crates/models",
         package: "hardwood-models",
         sees: Sees::Std,
