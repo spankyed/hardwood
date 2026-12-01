@@ -39,7 +39,8 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "baseline.streamed-reply",
-        "LMDB as elmdb v2 uses it is read for a streamed reply: 41 appends to a 19 KiB field.",
+        "LMDB as elmdb v2 uses it is read for a streamed reply of 240 flushes ending at 19 KiB, as the app writes \
+         one today and as a caller would write one with no workaround.",
         &[by(0, Record)],
     ),
     claim(
