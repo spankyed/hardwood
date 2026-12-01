@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 use hardwood_kernel::store;
 use hardwood_kernel::tree::{self, Db, Error};
 use hardwood_reference::{Answer, At, Field, Kind, Layout, Op, Reference, Refusal};
-use hardwood_sim::{Call, Refusing, Sim};
+use hardwood_sim::{Refusing, Sim};
 
 use crate::Subject;
 use crate::walk::{self, Said, Walked};
@@ -265,25 +265,6 @@ impl Kernel {
     }
 }
 
-impl Kernel {
-    /// Whether the call just refused under `op` is the one a commit may put off and still answer.
-    ///
-    /// Once a commit is made, its pages written and what it left queued, it reads some pages of subtrees that
-    /// earlier commits stopped using whole, to queue them. A page of those it cannot read is left for the next
-    /// commit: the subtree stays among those yet to be taken apart, and its pages wait under it. The commit
-    /// answers that it was made, because it was. So this is that case and no other: the operation is a commit,
-    /// the refused call is a read, nothing was written after it, and a subtree is still waiting to be taken
-    /// apart.
-    fn put_off(&self, op: &Op) -> bool {
-        let log = self.db.store().file().log();
-        let refused = log.iter().position(|(_, did)| did.is_err());
-        let a_read_and_nothing_written_after = refused.is_some_and(|at| {
-            log[at].0.call() == Call::CopyOut && log[at..].iter().all(|(asked, _)| asked.call() != Call::Write)
-        });
-        *op == Op::Commit && a_read_and_nothing_written_after && self.db.dropped().next().is_some()
-    }
-}
-
 /// Stop every operation of a list at every one of its calls in turn, and hold the kernel to the reference at
 /// each stop. How many stops were made.
 ///
@@ -330,7 +311,7 @@ pub fn stopped_at_every_call(page_size: u32, ops: &[Op], kinds: &[Kind], cold: b
                 // asked of a database just opened would: each of those reads is one it can be stopped at.
                 kernel.db.forget();
             }
-            kernel.db.store_mut().file_mut().forget_log();
+            let put_off = kernel.db.put_off();
             kernel.db.store_mut().file_mut().refuse_after(Some(through));
             let first = kernel.once(op);
             let reached = !kernel.db.store().file().is_to_refuse();
@@ -354,7 +335,12 @@ pub fn stopped_at_every_call(page_size: u32, ops: &[Op], kinds: &[Kind], cold: b
                     if answer != reference.ask(op) {
                         return Err(said("it got through and is not as the reference"));
                     }
-                    if reached && !kernel.put_off(op) {
+                    // A call refused that the kernel answered past is allowed in one case, which the kernel
+                    // counts: a commit, once made, could not read a page of a subtree an earlier commit dropped
+                    // and left it for the next. The subtree is then still waiting to be taken apart.
+                    let was_put_off =
+                        *op == Op::Commit && kernel.db.put_off() == put_off + 1 && kernel.db.dropped().next().is_some();
+                    if reached && !was_put_off {
                         // The call was refused and the kernel went on as if it had not been.
                         return Err(said("a call was refused under it and it answered all the same"));
                     }
