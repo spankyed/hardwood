@@ -48,6 +48,8 @@ pub struct Walked {
     pub branches: u64,
     /// How many pages hold bytes that lie in pages of their own.
     pub spilled: u64,
+    /// Each run of pages that holds such bytes: its first page and how many.
+    pub runs: Vec<(u64, u64)>,
     /// The fewest entries any branch had, if there was a branch.
     pub narrowest: Option<usize>,
     /// How many branch entries carried a summary that was held to what their rows come to.
@@ -160,6 +162,7 @@ impl<'f> Walk<'f> {
                 ));
             }
             self.found.spilled += pages;
+            self.found.runs.push((spill.page.get(), pages));
             bytes.extend_from_slice(spilled);
         }
         Ok(bytes)
