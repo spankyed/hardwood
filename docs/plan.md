@@ -288,6 +288,12 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   40,000 rows with nine in ten deleted was 170 pages when they were deleted in one write and 242 when a
   hundred at a time, for rows that need 157; which of the two limits the 72 pages are, nothing has read.
   Stage 5.
+- **No bytes of a file reach the tree yet.** `file.any-bytes-safe` is held for the format's readers and the
+  store (`hardwood_checks::bytes`, and the target in `fuzz/`). A `Db` reads a page only if its checksum is what
+  its parent says, up to a root the kernel holds in memory, so nothing a fuzzer writes reaches a load, a
+  spilled value, a scan or a commit's reads: for the tree the claim holds of nothing. Stage 2, where the
+  journal gives a root from the file: the target then has a second arm, a `Db` opened over such bytes and asked
+  every read.
 
 - **The tree as first written is right before it is fast.** A read reads a whole page into memory and
   searches that, and a changed leaf's content hash is summed again from its rows when it is written.
