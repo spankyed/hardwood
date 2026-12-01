@@ -15,11 +15,17 @@
 //!   on LMDB as elmdb v2 uses it.
 //! - `journal-volume`: what a commit puts in the journal against what it makes the data file write, counted from
 //!   the trace.
+//! - `step` (Unix): an apack-state step of three nested units and ten handlers, lowered to what elmdb v2 asks of
+//!   LMDB.
+//! - `streamed-reply` (Unix): a reply streamed into a message, as the app writes one and as an append, lowered
+//!   likewise.
 //! - `all`: every one of those that is a reading of this system, one after another, under one set of conditions.
 
 mod durable_commit;
 mod journal_volume;
 mod reads;
+mod step;
+mod streamed_reply;
 mod sync_cost;
 
 use std::path::{Path, PathBuf};
@@ -35,6 +41,8 @@ const USAGE: &str = "hardwood-measure <reading> [--record] [--loaded]
   range-count      Unix: a count over a range on LMDB
   drop-index       Unix: emptying a large index on LMDB
   journal-volume   a commit's journal record against the pages it writes, counted from the trace
+  step             Unix: an apack-state step of three nested units and ten handlers, as elmdb v2 puts it
+  streamed-reply   Unix: a reply of 240 flushes, as the app writes one and appended to, as elmdb v2 puts it
   all              every reading above that is of this system, one after another";
 
 /// How a reading that is not of this system begins what it says, so that `all` passes over it.
@@ -51,13 +59,15 @@ enum Kind {
 }
 
 /// Every reading by name, in the order `all` takes them.
-const READINGS: [(&str, Kind, Reading); 6] = [
+const READINGS: [(&str, Kind, Reading); 8] = [
     ("sync-cost", Kind::Timed, sync_cost::read),
     ("durable-commit", Kind::Timed, durable_commit::read),
     ("point-read", Kind::Timed, reads::point_read),
     ("range-count", Kind::Timed, reads::range_count),
     ("drop-index", Kind::Timed, reads::drop_index),
     ("journal-volume", Kind::Counted, journal_volume::read),
+    ("step", Kind::Timed, step::read),
+    ("streamed-reply", Kind::Timed, streamed_reply::read),
 ];
 
 fn main() -> ExitCode {

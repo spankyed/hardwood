@@ -18,7 +18,7 @@ pub fn work(_: &std::path::Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-pub use unix::{read, work};
+pub use unix::{Seal, read, work};
 
 #[cfg(unix)]
 mod unix {
@@ -62,20 +62,20 @@ mod unix {
 
     /// What elmdb v2's durability gate does after a commit to make it durable: under a lock that holds other
     /// processes out, flush LMDB, write the next of two alternating slots beside the data, and sync that file.
-    struct Seal {
+    pub struct Seal {
         lock: File,
         slots: File,
         sealed: u64,
     }
 
     impl Seal {
-        fn open(dir: &Path) -> io::Result<Seal> {
+        pub fn open(dir: &Path) -> io::Result<Seal> {
             let open =
                 |name: &str| File::options().read(true).write(true).create(true).truncate(false).open(dir.join(name));
             Ok(Seal { lock: open("synced.lock")?, slots: open("synced")?, sealed: 0 })
         }
 
-        fn seal(&mut self, env: &Env) -> io::Result<()> {
+        pub fn seal(&mut self, env: &Env) -> io::Result<()> {
             // SAFETY: the descriptor is open for as long as `self.lock` is; `flock` takes nothing else.
             if unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
                 return Err(io::Error::last_os_error());
