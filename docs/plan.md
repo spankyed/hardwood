@@ -137,26 +137,26 @@ Three kinds of work, each a set of claims in [claims.md](claims.md):
 
 ### What the readings found
 
-No desk came quiet while stage 0 ran, so the readings were taken where each could mean something. What turns on a
-drive was read on a desk, an Apple M1 Pro, with its load said: the three ways to sync, and the small durable commit.
-The rest were read on a runner GitHub hosts, which did come quiet, and each record says it is a runner's.
+All nine were read on a desk, an Apple M1 Pro, at one commit. No desk came quiet while stage 0 ran, so each was
+recorded with the load it was read under, 15 on ten cores, which its record says.
 
-- **A runner's flush is not a flush.** On the runner `F_FULLFSYNC` took 452 µs, less than `F_BARRIERFSYNC`; on the
-  desk it took 4.13 ms against 560 µs. So no record of a sync is kept from a runner, and the sealed rows of the step
-  and the streamed reply, which were read there, are its host's and not a drive's.
-- **A small durable commit on LMDB as elmdb v2 makes one is 9.95 ms alone, and 90 a second from four processes.**
-  elmdb v2 reads 10.1 ms and 91 of its own. Two full flushes a commit is what that is, and what a journal with one
-  sync a group is to beat.
-- **A reply appended to costs about ten times one written as the app writes it**, 3.83 s against 368 ms for 240
+- **A hosted runner's flush is not a flush.** The readings were first taken on a runner GitHub hosts, which did come
+  quiet. Its `F_FULLFSYNC` took 452 µs, less than its `F_BARRIERFSYNC`; on the desk the same call takes 3.03 ms
+  against 450 µs. So nothing that turns on a sync is kept from a runner, and none of these records is one.
+- **A small durable commit on LMDB as elmdb v2 makes one is 7.99 ms alone, and 129 a second from four processes.**
+  elmdb v2 reads 10.1 ms and 91 of its own. It is two full flushes a commit, and what a journal with one sync a
+  group is to beat.
+- **A reply appended to costs about sixteen times one written as the app writes it**, 2.70 s against 164 ms for 240
   flushes with nothing synced, and nearly all of it is the text index taking every term out and putting every term
-  back. That is a floor: no text is cut into terms under the clock.
+  back. Sealed at every flush it is 12.8 s against 2.71 s. Both are floors: no text is cut into terms under the
+  clock.
 - **The journal is the smaller thing to sync by 16 times at the least**, counted, at every page size.
-- **Where a commit's pages are put matters more than how large they are.** A hundred steps' pages synced in 9.7,
-  12.0 and 17.3 ms at 4, 8 and 16 KiB when each commit's pages lay in a run, and in 127, 112 and 95 ms scattered.
-  The tree is as deep at all three. So the page is 4 KiB and the allocator takes a commit's pages in runs; the
-  second is a rule of the design and a claim of stage 1.
-- A point read is 1.4 µs, a count 11 ns a key, emptying an index of a million entries 143 µs, and a step of ten
-  handlers 1.04 ms with nothing synced: what stage 5 reads the kernel beside.
+- **Where a commit's pages are put matters more than how large they are.** A hundred steps' pages synced in 15.8,
+  21.1 and 29.5 ms at 4, 8 and 16 KiB when each commit's pages lay in a run, and in 68, 60 and 54 ms scattered.
+  The tree is as deep at all three. So the page is 4 KiB and the allocator takes a commit's pages in runs
+  ([design.md](design.md), Free space), which `space.commit-in-runs` holds it to at stage 1.
+- A point read is 1.2 µs, a count 10 ns a key, emptying an index of a million entries 121 µs, and a step of ten
+  handlers 318 µs with nothing synced and 10.8 ms sealed: what stage 5 reads the kernel beside.
 
 Each is read again at stage 5 on one machine, the kernel beside LMDB. A reading here is a baseline, not a bar.
 
