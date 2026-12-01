@@ -155,7 +155,9 @@ fn blake3_gives_the_same_in_pieces_of_any_size() {
     for (len, hash) in cases() {
         let input = input(len);
         for piece in [1, 2, 3, 63, 64, 65, 1023, 1024, 1025, 2048, 4097] {
-            // A byte at a time is every place a piece can end: once at the longest length is all of them.
+            // Pieces of one and of two bytes are run at every length to 8,193 and not at the three longer:
+            // a piece that small ends at every place in a block and in a chunk within the first few chunks, and
+            // what is past them is more chunks of the same.
             if piece < 3 && len > 8193 {
                 continue;
             }
