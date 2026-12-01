@@ -10,8 +10,8 @@
 //! - a page a reader believes whole is one the writer writes: given the cells or entries the reader found, the
 //!   writer refuses none of them as not a cell, and what it writes reads back as the same;
 //! - a header or a catalog entry that is read writes back as the bytes it was read from;
-//! - a store opened over the bytes answers for every page with the page or with an error, and reads no bytes
-//!   past the file.
+//! - a store opened over the bytes answers for every page with the page or with an error; and all it asks of
+//!   the system is bytes that the file has: none past its end, and nothing written.
 //!
 //! "No allocation the file's size does not bound" is the fuzzer's to hold, with a limit on any one allocation
 //! (`-malloc_limit_mb`): nothing here takes memory by a length that a page states.
@@ -27,7 +27,7 @@ use hardwood_format::seq::Seq;
 use hardwood_format::{PageNumber, catalog, file, page};
 use hardwood_kernel::store::{Kept, Store};
 use hardwood_kernel::system::File;
-use hardwood_sim::Sim;
+use hardwood_sim::{Asked, Sim};
 
 /// The size of the pages that are made here. A page given as it is has whatever length it has.
 const PAGE: usize = 4096;
@@ -243,9 +243,23 @@ fn a_store(sealed: bool, edits: &[u8]) {
         {
             let mut into = vec![0; len];
             if store.read_spilled(page, skip, &mut into).is_ok() {
-                let end = (number + (skip + len as u64).div_ceil(PAGE as u64)) * PAGE as u64;
+                let end = number * PAGE as u64 + skip + len as u64;
                 assert!(end <= bytes.len() as u64, "bytes were read from past the end of the file");
             }
+        }
+    }
+    // What was asked of the system since the file was made: bytes the file has, and nothing else. A page past
+    // the end is refused by the store, which knows where the file ends, and not by the system.
+    for (asked, _) in store.file().log().into_iter().skip(2) {
+        match asked {
+            Asked::CopyOut { at, len } => {
+                assert!(
+                    at + len as u64 <= bytes.len() as u64,
+                    "{len} bytes at {at} were asked of a file of {}",
+                    bytes.len()
+                );
+            }
+            other => panic!("reading a file asked the system for {other:?}"),
         }
     }
 }
