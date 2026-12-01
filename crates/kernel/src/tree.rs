@@ -26,7 +26,12 @@
 //! insert if absent, compare and put, delete, and delete of a range, which cuts out whole pages it does not
 //! read; get, scan, count and the names of the trees. A read is of the open write, of the newest commit, or of a
 //! commit that is held: nothing is freed yet, so every commit's pages are there, and the kernel reads one only
-//! while something holds it all the same, since that is the contract a caller has. No marks yet.
+//! while something holds it all the same, since that is the contract a caller has.
+//!
+//! **A mark is the write's trees as they were.** A node in memory is shared, and copied only where it is
+//! changed, so a mark shares every node with the write until the write changes it: setting one costs a count for
+//! each tree touched, and what it then holds is what is changed after it. Going back to a mark is having those
+//! trees again.
 //!
 //! **What a tree sums is kept in every entry over it.** A tree made with a layout keeps the sum of one field and
 //! the least and greatest of another, of everything under each page, in the page's entry in its parent, and of
@@ -34,6 +39,7 @@
 //! pages that lie wholly in it, as a count is, and a key is found by how many come before it the same way.
 
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Bound;
@@ -81,6 +87,8 @@ pub enum Error {
     NoSuchSummary,
     /// The tree it names is not there.
     NoSuchTree,
+    /// The mark it names was never set, or has been taken away.
+    NoSuchMark,
     /// A tree of the name it would give is there already.
     TreeThere,
     /// A field of the layout it would make a tree with is of a width that field may not be.
@@ -218,9 +226,9 @@ enum Node {
     /// A page, and what its parent says of it.
     Page(Under),
     /// Keys in order and what is under each.
-    Leaf(Vec<(Bytes, Bytes)>),
+    Leaf(Rc<Vec<(Bytes, Bytes)>>),
     /// Separators in order and the node each leads to. The first is the branch's fence.
-    Branch(Vec<(Bytes, Node)>),
+    Branch(Rc<Vec<(Bytes, Node)>>),
 }
 
 /// A tree as a write has it.
@@ -254,6 +262,8 @@ struct Write {
     /// The trees it has touched, and those it has taken away, which are `None`. The rest are as the commit it
     /// began from has them.
     trees: BTreeMap<Bytes, Option<Tree>>,
+    /// What the trees were when each mark was set, the first set first.
+    marks: Vec<BTreeMap<Bytes, Option<Tree>>>,
 }
 
 /// A commit: the root of its catalog, if it has any tree, and how many levels the catalog has. Its number is its
@@ -387,7 +397,7 @@ impl<F: File> Db<F> {
         if self.write.is_some() {
             return Err(Error::WriteOpen);
         }
-        self.write = Some(Write { trees: BTreeMap::new() });
+        self.write = Some(Write { trees: BTreeMap::new(), marks: Vec::new() });
         Ok(())
     }
 
@@ -455,7 +465,7 @@ impl<F: File> Db<F> {
                     let cell = cell?;
                     rows.push((self.whole(leaf.prefix(), &cell.key)?, self.whole(&[], &cell.value)?));
                 }
-                Ok(Node::Leaf(rows))
+                Ok(Node::Leaf(Rc::new(rows)))
             }
             (Kind::Branch, 2..) => {
                 let branch = Branch::open(&bytes)?;
@@ -465,7 +475,7 @@ impl<F: File> Db<F> {
                     let under = Under::new(entry.child, entry.summary);
                     entries.push((self.whole(branch.prefix(), &entry.key)?, Node::Page(under)));
                 }
-                Ok(Node::Branch(entries))
+                Ok(Node::Branch(Rc::new(entries)))
             }
             (Kind::Leaf, _) => Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
             (Kind::Branch, _) => Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
@@ -591,8 +601,21 @@ impl<F: File> Db<F> {
         }))
     }
 
-    /// Read the tree a read at `at` sees: `read` is given the tree, or nothing if it is not there. A tree the
-    /// open write has touched is taken out of the write while it is read and put back.
+    /// The tree the open write has under a name, if it has one: its own if it has touched it, and the newest
+    /// commit's if not. It is a copy that shares every node with the write's, so it costs a count, and nothing is
+    /// taken out of the write to have it.
+    fn fetch(&mut self, tree: &[u8]) -> Result<Option<Tree>, Error> {
+        let write = self.write.as_ref().ok_or(Error::NoWrite)?;
+        match write.trees.get(tree) {
+            Some(touched) => Ok(touched.clone()),
+            None => {
+                let newest = self.commits[self.commits.len() - 1];
+                self.committed(newest, tree)
+            }
+        }
+    }
+
+    /// Read the tree a read at `at` sees: `read` is given the tree, or nothing if it is not there.
     fn reading<T>(
         &mut self,
         at: At,
@@ -600,20 +623,8 @@ impl<F: File> Db<F> {
         read: impl FnOnce(&mut Self, Option<&Tree>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let commit = self.commit_at(at)?;
-        let touched = self.write.as_mut().filter(|_| at == At::Writing).and_then(|write| write.trees.remove(tree));
-        match touched {
-            Some(touched) => {
-                let answered = read(self, touched.as_ref());
-                if let Some(write) = &mut self.write {
-                    write.trees.insert(tree.to_vec(), touched);
-                }
-                answered
-            }
-            None => {
-                let committed = self.committed(commit, tree)?;
-                read(self, committed.as_ref())
-            }
-        }
+        let seen = if at == At::Writing { self.fetch(tree)? } else { self.committed(commit, tree)? };
+        read(self, seen.as_ref())
     }
 
     /// The names of the trees there are, in order.
@@ -722,7 +733,7 @@ impl<F: File> Db<F> {
             }
             Node::Leaf(rows) => Ok(usize::try_from(n).ok().and_then(|n| rows.get(n)).cloned()),
             Node::Branch(entries) => {
-                for (_, child) in entries {
+                for (_, child) in entries.iter() {
                     let under = Self::count_of(child);
                     if n < under {
                         return self.select_in(child, level - 1, n);
@@ -842,8 +853,8 @@ impl<F: File> Db<F> {
     /// A node of `level` levels that holds nothing.
     fn nothing(level: u8) -> Node {
         match level {
-            0 | 1 => Node::Leaf(Vec::new()),
-            _ => Node::Branch(vec![(Vec::new(), Self::nothing(level - 1))]),
+            0 | 1 => Node::Leaf(Rc::default()),
+            _ => Node::Branch(Rc::new(vec![(Vec::new(), Self::nothing(level - 1))])),
         }
     }
 
@@ -856,6 +867,8 @@ impl<F: File> Db<F> {
             Node::Page(_) => unreachable!("it was read into memory"),
             Node::Leaf(rows) => {
                 let found = rows.binary_search_by(|(held, _)| held.as_slice().cmp(key));
+                // What is shared with a mark is copied here, the first time it is changed after the mark.
+                let rows = Rc::make_mut(rows);
                 match (found, value) {
                     (Ok(at), Some(value)) => rows[at].1 = value.to_vec(),
                     (Ok(at), None) => drop(rows.remove(at)),
@@ -865,6 +878,7 @@ impl<F: File> Db<F> {
                 Ok(found.is_ok())
             }
             Node::Branch(entries) => {
+                let entries = Rc::make_mut(entries);
                 if entries.is_empty() {
                     // Everything under it was cut out. What is put goes into a way down made for it.
                     entries.push((Vec::new(), Self::nothing(level - 1)));
@@ -893,10 +907,12 @@ impl<F: File> Db<F> {
             Node::Page(_) => unreachable!("it was read into memory"),
             Node::Leaf(rows) => {
                 let before = rows.len();
+                let rows = Rc::make_mut(rows);
                 rows.retain(|(key, _)| !(after_start(range, key) && before_end(range, key)));
                 Ok((before - rows.len()) as u64)
             }
             Node::Branch(entries) => {
+                let entries = Rc::make_mut(entries);
                 let (mut gone, mut at) = (0, 0);
                 // The first entry stays the first while it is there, so what is leftmost is found again each time.
                 let mut is_first = leftmost;
@@ -927,34 +943,49 @@ impl<F: File> Db<F> {
 
     /// Whether the open write has a tree of this name.
     fn there(&mut self, tree: &[u8]) -> Result<bool, Error> {
-        let write = self.write.as_ref().ok_or(Error::NoWrite)?;
-        match write.trees.get(tree) {
-            Some(touched) => Ok(touched.is_some()),
-            None => {
-                let newest = self.commits[self.commits.len() - 1];
-                Ok(self.committed(newest, tree)?.is_some())
-            }
-        }
+        Ok(self.fetch(tree)?.is_some())
     }
 
-    /// The tree as the open write has it, taken out of the write to be changed: it is put back whatever comes of
-    /// the change, since a node read into memory is the node it was.
-    fn taken(&mut self, tree: &[u8]) -> Result<Option<Tree>, Error> {
-        let write = self.write.as_mut().ok_or(Error::NoWrite)?;
-        match write.trees.get(tree) {
-            Some(None) => Ok(None),
-            Some(Some(_)) => Ok(write.trees.remove(tree).flatten()),
-            None => {
-                let newest = self.commits[self.commits.len() - 1];
-                self.committed(newest, tree)
-            }
-        }
-    }
-
-    fn put_back(&mut self, name: &[u8], tree: Option<Tree>) {
+    /// Say what the open write has under a name: a tree, or that it has taken the name's tree away.
+    fn set(&mut self, name: &[u8], tree: Option<Tree>) {
         if let Some(write) = &mut self.write {
             write.trees.insert(name.to_vec(), tree);
         }
+    }
+
+    /// Change a tree of the open write, and say what `change` answered: or `None`, if no tree has the name and
+    /// none is to be made for it.
+    ///
+    /// This is the one way a tree is changed. The tree is the write's while it is changed, so that what only
+    /// the write has is changed where it lies, and it is the write's again whatever `change` answers. A change
+    /// that fails must have changed nothing a read can see: one that reads as it goes changes a copy.
+    fn changing<T>(
+        &mut self,
+        name: &[u8],
+        make: bool,
+        change: impl FnOnce(&mut Self, &mut Tree) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        let write = self.write.as_mut().ok_or(Error::NoWrite)?;
+        let (held, was_the_writes) = match write.trees.remove(name) {
+            Some(Some(touched)) => (Some(touched), true),
+            // Taken away by this write: the name is free, and stays so unless a tree is made.
+            Some(None) => {
+                write.trees.insert(name.to_vec(), None);
+                (None, false)
+            }
+            None => {
+                let newest = self.commits[self.commits.len() - 1];
+                (self.committed(newest, name)?, false)
+            }
+        };
+        let Some(mut held) = held.or_else(|| make.then(|| Tree::new(self.making(), Layout::default()))) else {
+            return Ok(None);
+        };
+        let answered = change(self, &mut held);
+        if was_the_writes || answered.is_ok() {
+            self.set(name, Some(held));
+        }
+        answered.map(Some)
     }
 
     fn making(&self) -> Seq {
@@ -974,7 +1005,7 @@ impl<F: File> Db<F> {
         if !layout.is_sound() {
             return Err(Error::FieldUnsound);
         }
-        self.put_back(tree, Some(Tree::new(self.making(), layout)));
+        self.set(tree, Some(Tree::new(self.making(), layout)));
         Ok(())
     }
 
@@ -986,7 +1017,7 @@ impl<F: File> Db<F> {
     pub fn drop_tree(&mut self, tree: &[u8]) -> Result<bool, Error> {
         let was = self.there(tree)?;
         if was {
-            self.put_back(tree, None);
+            self.set(tree, None);
         }
         Ok(was)
     }
@@ -998,15 +1029,12 @@ impl<F: File> Db<F> {
     /// [`Error::NoWrite`]; [`Error::NoSuchTree`] if no tree has the name it has; [`Error::TreeThere`] if a tree
     /// has the name it is to have.
     pub fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Error> {
-        if !self.there(from)? {
-            return Err(Error::NoSuchTree);
-        }
+        let Some(moved) = self.fetch(from)? else { return Err(Error::NoSuchTree) };
         if self.there(to)? {
             return Err(Error::TreeThere);
         }
-        let moved = self.taken(from)?;
-        self.put_back(from, None);
-        self.put_back(to, moved);
+        self.set(from, None);
+        self.set(to, Some(moved));
         Ok(())
     }
 
@@ -1016,24 +1044,12 @@ impl<F: File> Db<F> {
     ///
     /// [`Error::NoWrite`], and [`Error::NoSuchTree`] if either is not there.
     pub fn swap(&mut self, one: &[u8], other: &[u8]) -> Result<(), Error> {
-        if !self.there(one)? || !self.there(other)? {
+        // Both are had before either is set, so there is no moment at which the write has one and not the other.
+        let (Some(held), Some(others)) = (self.fetch(one)?, self.fetch(other)?) else {
             return Err(Error::NoSuchTree);
-        }
-        if one != other {
-            // Taking the first out of the write changes the write, so if the second cannot be read the first
-            // goes back as it was.
-            let held = self.taken(one)?;
-            match self.taken(other) {
-                Ok(others) => {
-                    self.put_back(one, others);
-                    self.put_back(other, held);
-                }
-                Err(refused) => {
-                    self.put_back(one, held);
-                    return Err(refused);
-                }
-            }
-        }
+        };
+        self.set(one, Some(others));
+        self.set(other, Some(held));
         Ok(())
     }
 
@@ -1045,26 +1061,18 @@ impl<F: File> Db<F> {
     /// summary of; and what reading a page can answer. The write is then as it was.
     pub fn put(&mut self, tree: &[u8], key: &[u8], value: &[u8]) -> Result<bool, Error> {
         // A tree is made by what is put into it, and only once the put is done.
-        let (mut held, made) = match self.taken(tree)? {
-            Some(held) => (held, false),
-            None => (Tree::new(self.making(), Layout::default()), true),
-        };
-        if !held.takes(value) {
-            self.put_back(tree, Some(held));
-            return Err(Error::ValueLacksField);
-        }
-        if held.root.is_none() {
-            (held.root, held.height) = (Some(Node::Leaf(Vec::new())), 1);
-        }
-        let height = held.height;
-        let was = match &mut held.root {
-            Some(root) => self.change(root, height, key, Some(value)),
-            None => Ok(false),
-        };
-        if was.is_ok() || !made {
-            self.put_back(tree, Some(held));
-        }
-        was
+        let was = self.changing(tree, true, |db, held| {
+            if !held.takes(value) {
+                return Err(Error::ValueLacksField);
+            }
+            let height = held.height.max(1);
+            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default()));
+            // Nothing is changed until the leaf is reached, and a page read on the way is the page it was.
+            let was = db.change(&mut root, height, key, Some(value));
+            (held.root, held.height) = (Some(root), height);
+            was
+        })?;
+        Ok(was.unwrap_or(false))
     }
 
     /// If what is under a key is `expected`, make it `new`: for each, `None` is the key not being there. Whether
@@ -1105,14 +1113,14 @@ impl<F: File> Db<F> {
     ///
     /// As [`Db::put`].
     pub fn delete(&mut self, tree: &[u8], key: &[u8]) -> Result<bool, Error> {
-        let Some(mut held) = self.taken(tree)? else { return Ok(false) };
-        let height = held.height;
-        let was = match &mut held.root {
-            Some(root) => self.change(root, height, key, None),
-            None => Ok(false),
-        };
-        self.put_back(tree, Some(held));
-        was
+        let was = self.changing(tree, false, |db, held| {
+            let height = held.height;
+            match &mut held.root {
+                Some(root) => db.change(root, height, key, None),
+                None => Ok(false),
+            }
+        })?;
+        Ok(was.unwrap_or(false))
     }
 
     /// Take every key of a range away, and say how many there were.
@@ -1121,31 +1129,71 @@ impl<F: File> Db<F> {
     ///
     /// As [`Db::put`].
     pub fn delete_range(&mut self, tree: &[u8], range: &Range) -> Result<u64, Error> {
-        let Some(mut held) = self.taken(tree)? else { return Ok(0) };
-        let height = held.height;
-        let everything = matches!(range, (Bound::Unbounded, Bound::Unbounded));
-        let gone = match &mut held.root {
-            // All of a tree goes without a page of it read.
-            Some(Node::Page(child)) if everything => {
-                let gone = child.count;
-                held.root = None;
-                held.height = 0;
-                Ok(gone)
-            }
-            Some(root) => {
-                // A cut takes pages out as it goes and reads others. If one cannot be read, what it has taken
-                // out so far must not stay out: it is made of a copy, which is the tree only once it is done.
-                let mut cut = root.clone();
-                let gone = self.cut(&mut cut, height, range, &[], None, true);
-                if gone.is_ok() {
-                    *root = cut;
+        let gone = self.changing(tree, false, |db, held| {
+            let height = held.height;
+            match &mut held.root {
+                // All of a tree goes without a page of it read.
+                Some(Node::Page(child)) if matches!(range, (Bound::Unbounded, Bound::Unbounded)) => {
+                    let gone = child.count;
+                    (held.root, held.height) = (None, 0);
+                    Ok(gone)
                 }
-                gone
+                Some(root) => {
+                    // A cut takes pages out as it goes and reads others. It is made of a copy, which shares
+                    // every node it does not change and is the tree only once the cut is whole.
+                    let mut cut = root.clone();
+                    let gone = db.cut(&mut cut, height, range, &[], None, true)?;
+                    *root = cut;
+                    Ok(gone)
+                }
+                None => Ok(0),
             }
-            None => Ok(0),
-        };
-        self.put_back(tree, Some(held));
-        gone
+        })?;
+        Ok(gone.unwrap_or(0))
+    }
+
+    /// Set a mark, and say its number: one more than the marks there are.
+    ///
+    /// A mark is what the write's trees are, each of which shares its nodes with the write until the write
+    /// changes them. So setting one costs a count for each tree the write has touched, and what it holds is the
+    /// nodes changed after it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`].
+    pub fn savepoint(&mut self) -> Result<usize, Error> {
+        let write = self.write.as_mut().ok_or(Error::NoWrite)?;
+        write.marks.push(write.trees.clone());
+        Ok(write.marks.len())
+    }
+
+    /// Put everything back as it was when a mark was set, and take that mark and every later one away.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`], and [`Error::NoSuchMark`] if the mark was never set or has been taken away.
+    pub fn rollback(&mut self, mark: usize) -> Result<(), Error> {
+        let write = self.write.as_mut().ok_or(Error::NoWrite)?;
+        if mark == 0 || mark > write.marks.len() {
+            return Err(Error::NoSuchMark);
+        }
+        write.marks.truncate(mark);
+        write.trees = write.marks.pop().unwrap_or_default();
+        Ok(())
+    }
+
+    /// Take a mark and every later one away, and keep what was done since.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::rollback`].
+    pub fn release(&mut self, mark: usize) -> Result<(), Error> {
+        let write = self.write.as_mut().ok_or(Error::NoWrite)?;
+        if mark == 0 || mark > write.marks.len() {
+            return Err(Error::NoSuchMark);
+        }
+        write.marks.truncate(mark - 1);
+        Ok(())
     }
 
     /// Bytes too long for a cell, written to pages of their own.
@@ -1360,7 +1408,7 @@ impl<F: File> Db<F> {
             if entries.len() != 1 {
                 break;
             }
-            let Some((_, Node::Page(child))) = entries.into_iter().next() else { break };
+            let Some((_, Node::Page(child))) = entries.first().cloned() else { break };
             (top, level, gave_way) = (vec![(Vec::new(), child)], level - 1, true);
         }
         while top.len() > 1 {
@@ -1391,7 +1439,7 @@ impl<F: File> Db<F> {
     fn commit_of(&mut self, write: &Write) -> Result<u64, Error> {
         let before = self.commits[self.commits.len() - 1];
         let seq = self.making();
-        let mut catalog = before.catalog.map(Node::Page).unwrap_or(Node::Leaf(Vec::new()));
+        let mut catalog = before.catalog.map(Node::Page).unwrap_or(Node::Leaf(Rc::default()));
         let height = before.height.max(1);
         for (name, tree) in &write.trees {
             let Some(tree) = tree else {
