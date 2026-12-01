@@ -264,7 +264,7 @@ A retained root is a named, durable pin on one snapshot, and it reports how many
 
 **Savepoints**
 
-- A savepoint is a mark in an undo log over one dirty-page table. Its cost is the pages changed inside it. Rolling back also takes the journal's tail back to the mark, when the transaction has written records already.
+- A savepoint is the write's trees as they were when it was set. A changed node in memory is shared, and copied only where it is changed, so a mark shares every node with the write until the write changes it: setting one costs a count for each tree the write has touched, and what it holds after that is the nodes changed inside it. Nothing is logged to be undone, and going back is having those trees again. Rolling back also takes the journal's tail back to the mark, when the transaction has written records already.
 - apack-state nests three deep on every step: the step, each handler, each repository command. v2 gives each level an LMDB nested transaction of about 3 MiB.
 - Dirty pages come from a bounded pool, and a large transaction spills as a whole. A changed page has no place in the file until its commit, since a place is chosen when the count is known and a parent needs its child's checksum: until then it is a node in memory.
 
