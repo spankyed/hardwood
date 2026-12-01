@@ -258,6 +258,12 @@ impl<'m, M: Model> Check<'m, M> {
     ///
     /// This is what a scheduler gives a process that is ready to run. What a model with interchangeable parts
     /// calls a kind must be one that renaming the parts cannot change: any writer's move, not the first writer's.
+    /// So what is asked of one process among several like it, that a writer which waits gets the lock at some
+    /// time, is asked of a model that visits every state for itself, with a kind for each process: any writer's
+    /// move being taken does not keep one writer from waiting for ever.
+    ///
+    /// A move that leaves the state as it was is a move: it counts as taken, and the kind as possible. A process
+    /// that is run and gets nowhere is then a run on which nothing comes, and a round may be of one state.
     ///
     /// # Panics
     ///
@@ -694,7 +700,7 @@ impl Rounds<'_> {
 
     /// A way from `entry` round `part` and back to it that shows the run fair: for each of `kinds`, it takes a
     /// move of that kind, or it is in a state that kind cannot be taken from. Each move as the state it goes to
-    /// and the kinds its action must be of.
+    /// and the kind its action must be of: one at most, so asking for all of them and for any of them is one thing.
     fn way_round(&self, entry: At, part: &[At], kinds: Kinds) -> Vec<(At, Kinds)> {
         let mut round: Vec<(At, Kinds)> = Vec::new();
         let mut now = entry;
