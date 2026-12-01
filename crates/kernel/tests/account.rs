@@ -536,7 +536,7 @@ fn fills(
     number: PageNumber,
     level: u8,
     (is_catalog, may_be_small): (bool, bool),
-    into: &mut Vec<(u64, usize, bool)>,
+    into: &mut Vec<(u64, usize, bool, bool)>,
 ) {
     let at = number.get() as usize * PAGE;
     let bytes = &file[at..at + PAGE];
@@ -553,7 +553,7 @@ fn fills(
                 }
             } else {
                 let used = 18 + leaf.prefix().len() + cells.iter().map(|cell| cell.bytes()).sum::<usize>();
-                into.push((number.get(), used, may_be_small));
+                into.push((number.get(), used, may_be_small, true));
             }
         }
         (Kind::Branch, 2..) => {
@@ -561,7 +561,7 @@ fn fills(
             let entries: Vec<_> = branch.entries().map(|entry| entry.expect("it is an entry")).collect();
             if !is_catalog {
                 let used = 20 + branch.prefix().len() + entries.iter().map(|entry| entry.bytes()).sum::<usize>();
-                into.push((number.get(), used, may_be_small));
+                into.push((number.get(), used, may_be_small, false));
             }
             for (nth, entry) in entries.iter().enumerate() {
                 // The last under the end of the tree is the end of the tree, and one alone is alone.
@@ -580,7 +580,7 @@ fn no_page_is_nearly_empty(db: &Db<Sim>, said: &str) {
     if let Some(root) = db.root(At::Newest).expect("it is there") {
         fills(db.store().file().bytes(), root.child.page, root.height, (true, true), &mut pages);
     }
-    for (page, used, may_be_small) in pages {
+    for (page, used, may_be_small, _) in pages {
         assert!(may_be_small || used * 5 >= PAGE * 2, "{said}: page {page} has {used} bytes used");
     }
 }
@@ -649,8 +649,9 @@ fn rows_put_in_order_fill_their_leaves() {
                 let number = db.commit().expect("it is committed");
                 db.begin().expect("no write is open");
                 // A row put at the end is its leaf written again, what is over that, and the catalog's: no
-                // leaf beside it is read and written again to no purpose.
-                if each == 1 && n % 500 == 499 {
+                // leaf beside it is read and written again to no purpose. It is asked where the last leaf has
+                // two or three rows, so that it is small and would be joined to the one before if any was.
+                if each == 1 && n % 500 == 477 {
                     let stamped = |stamp: &Seq| *stamp == Seq::new(1, number as u32);
                     let wrote = reached(&db, At::Newest, "").into_values().filter(stamped).count();
                     assert!(wrote <= 4, "row {n} put at the end wrote {wrote} pages");
@@ -736,6 +737,9 @@ fn a_branch_emptied_and_put_into_is_joined_under_its_own_separator() {
         let gone = if read_by_a_put { 4000 } else { 3975 };
         let range = (Bound::Included(row(10_000)), Bound::Excluded(row(14_000)));
         assert_eq!(db.delete_range(b"t", &range), Ok(gone), "{said}");
+        // What was emptied is read as holding nothing, a branch with nothing under it among it.
+        assert_eq!(db.get(At::Writing, b"t", &row(12_000)), Ok(None), "{said}");
+        assert_eq!(db.get(At::Writing, b"t", &row(12_300)), Ok(None), "{said}");
         for n in 12_000..12_000 + rows {
             assert_eq!(db.put(b"t", &row(n), &[7; 150]), Ok(false), "{said}");
         }
@@ -759,4 +763,128 @@ fn a_branch_emptied_and_put_into_is_joined_under_its_own_separator() {
         }
         no_page_is_nearly_empty(&db, said);
     }
+}
+
+/// How many leaves the trees of the newest commit have.
+fn leaves(db: &Db<Sim>) -> usize {
+    let mut pages = Vec::new();
+    if let Some(root) = db.root(At::Newest).expect("it is there") {
+        fills(db.store().file().bytes(), root.child.page, root.height, (true, true), &mut pages);
+    }
+    pages.iter().filter(|(_, _, _, is_leaf)| *is_leaf).count()
+}
+
+/// Rows at the limits of what a cell holds are packed by what they take and no more: a value of exactly the
+/// most a cell holds is in the cell, a key whose rest is exactly the most is in the cell, and a leaf holds as
+/// many of either as fit.
+#[test]
+fn rows_at_the_limits_of_a_cell_fill_their_leaves() {
+    // Values of 1,024 bytes, the most a cell of a 4 KiB page holds: three to a leaf, and none in pages of its own.
+    let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+    db.begin().expect("no write is open");
+    for n in 0..300u32 {
+        db.put(b"t", format!("k{n:05}").as_bytes(), &[n as u8; 1024]).expect("a write is open");
+    }
+    db.commit().expect("it is committed");
+    assert_eq!(leaves(&db), 100, "three values of the most a cell holds to a leaf");
+    // The leaves, the branches over them, and the catalog: no page of a value.
+    assert!(reached(&db, At::Newest, "").len() <= 100 + 5, "a value at the limit is in its cell");
+    // Keys of a prefix of 512 bytes and then 512 more, the most a cell holds of a key, each with 60 bytes under
+    // it: six to a leaf, where a key counted as going on elsewhere would leave room for five.
+    let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+    db.begin().expect("no write is open");
+    for n in 0..60u32 {
+        let key = [vec![b'L'; 512], format!("{n:0512}").into_bytes()].concat();
+        db.put(b"t", &key, &[n as u8; 60]).expect("a write is open");
+    }
+    db.commit().expect("it is committed");
+    assert_eq!(leaves(&db), 10, "six keys of the most a cell holds to a leaf");
+    for n in [0u32, 5, 6, 59] {
+        let key = [vec![b'L'; 512], format!("{n:0512}").into_bytes()].concat();
+        assert_eq!(db.get(At::Newest, b"t", &key), Ok(Some(vec![n as u8; 60])));
+    }
+}
+
+/// A branch of two leaves, one of them left small, is written as one: two are enough to join.
+#[test]
+fn the_first_of_two_leaves_left_small_is_joined_to_the_other() {
+    let row = |n: u32| format!("row/{n:08}").into_bytes();
+    let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+    db.begin().expect("no write is open");
+    for n in 0..40 {
+        db.put(b"t", &row(n), &[n as u8; 150]).expect("a write is open");
+    }
+    db.commit().expect("it is committed");
+    assert_eq!(leaves(&db), 2);
+    db.begin().expect("no write is open");
+    // All but two rows of the first leaf go; the second, which is the end of the tree, is as it was.
+    assert_eq!(db.delete_range(b"t", &(Bound::Included(row(2)), Bound::Excluded(row(20)))), Ok(18));
+    db.commit().expect("it is committed");
+    assert_eq!(leaves(&db), 1, "twenty-two rows are one leaf");
+    assert_eq!(db.count(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(22));
+    accounted(&db, &BTreeMap::new(), "two leaves joined");
+}
+
+/// What a parent says of a page is not read for again: a count or a sum of everything, of a range that takes
+/// whole subtrees, a row asked for past the last, and a delete of everything read the catalog and the pages at
+/// a range's ends, and a scan reads the way down to where it begins and no page past where it stops.
+#[test]
+fn a_read_reads_the_pages_it_needs_and_no_others() {
+    use hardwood_kernel::tree::Field;
+    let row = |n: u32| format!("row/{n:08}").into_bytes();
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+    db.begin().expect("no write is open");
+    let summed = Layout { sum: Some(Field { at: 0, width: 8 }), least_and_greatest: Some(Field { at: 8, width: 8 }) };
+    db.create_tree(b"t", summed).expect("it is not there");
+    for n in 0..30_000u32 {
+        db.put(b"t", &row(n), &[n as u8; 150]).expect("a write is open");
+    }
+    db.commit().expect("it is committed");
+    let pages = reached(&db, At::Newest, "").len();
+    assert!(pages > 1000, "{pages} pages");
+    // How many pages an asking reads of a database that keeps none.
+    let reads = |db: &mut Db<Sim>, ask: &mut dyn FnMut(&mut Db<Sim>)| {
+        db.forget();
+        let before = db.store().file().asked(hardwood_sim::Call::CopyOut).0;
+        ask(db);
+        db.store().file().asked(hardwood_sim::Call::CopyOut).0 - before
+    };
+    let within = (Bound::Included(row(1_000)), Bound::Excluded(row(29_000)));
+    let few = (Bound::Included(row(15_000)), Bound::Excluded(row(15_010)));
+    type Asking<'a> = Box<dyn FnMut(&mut Db<Sim>) + 'a>;
+    let mut asked: Vec<(&str, usize, Asking<'_>)> = vec![
+        ("a count of everything", 2, Box::new(|db| assert_eq!(db.count(At::Newest, b"t", &all), Ok(30_000)))),
+        ("a sum of everything", 2, Box::new(|db| assert!(db.sum(At::Newest, b"t", &all).is_ok()))),
+        (
+            "the least and greatest of everything",
+            2,
+            Box::new(|db| assert!(db.least_and_greatest(At::Newest, b"t", &all).is_ok())),
+        ),
+        ("a row past the last", 2, Box::new(|db| assert_eq!(db.select(At::Newest, b"t", 30_000), Ok(None)))),
+        ("a count of most of it", 12, Box::new(|db| assert_eq!(db.count(At::Newest, b"t", &within), Ok(28_000)))),
+        ("a sum of most of it", 12, Box::new(|db| assert!(db.sum(At::Newest, b"t", &within).is_ok()))),
+        (
+            "a scan of ten rows",
+            8,
+            Box::new(|db| assert_eq!(db.scan(At::Newest, b"t", &few, false, 100).map(|rows| rows.len()), Ok(10))),
+        ),
+        (
+            "a scan of ten rows from the end",
+            8,
+            Box::new(|db| assert_eq!(db.scan(At::Newest, b"t", &few, true, 100).map(|rows| rows.len()), Ok(10))),
+        ),
+        (
+            "the first row of all",
+            6,
+            Box::new(|db| assert_eq!(db.scan(At::Newest, b"t", &all, false, 1).map(|rows| rows.len()), Ok(1))),
+        ),
+    ];
+    for (what, most, ask) in &mut asked {
+        let read = reads(&mut db, ask.as_mut());
+        assert!(read <= *most, "{what} read {read} pages of {pages}, and needs no more than {most}");
+    }
+    db.begin().expect("no write is open");
+    let read = reads(&mut db, &mut |db| assert_eq!(db.delete_range(b"t", &all), Ok(30_000)));
+    assert!(read <= 2, "a delete of everything read {read} pages");
 }

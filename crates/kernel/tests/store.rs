@@ -376,3 +376,103 @@ fn bytes_are_held_only_as_far_as_pages_were_given_out() {
     assert_eq!(store.holds(number(4), 1), Err(Error::NoSuchPage(number(4))));
     assert!(!store.is_poisoned());
 }
+
+/// A page number used again is held to its checksum again: a reader that kept and believed the earlier page
+/// finds the later one damaged if it is, and is not given it on the word of its header alone.
+#[test]
+fn a_number_used_again_for_a_page_that_is_not_whole_is_damage_to_one_that_believed_the_earlier() {
+    let file = Shared(Rc::new(RefCell::new(Sim::new())));
+    let mut writer = Store::create(file.clone(), PAGE as u32, WHICH).expect("an empty file takes a database");
+    writer.take(1).expect("there is room");
+    let (earlier, later) = (leaf(1, Seq::new(1, 1)), leaf(1, Seq::new(1, 2)));
+    writer.write(number(1), &earlier).expect("it was given out");
+    let reader = Store::open(file).expect("it is a database");
+    let mut kept = Kept::new(8);
+    assert!(reader.page(&mut kept, number(1), Some(said(&earlier))).is_ok());
+    // The later page reaches the file with a byte of it wrong, its header and the checksum it carries as they
+    // should be.
+    let mut torn = later.clone();
+    torn[PAGE - 3] ^= 1;
+    writer.write(number(1), &torn).expect("it was given out");
+    assert!(matches!(reader.page(&mut kept, number(1), Some(said(&later))), Err(Error::Damaged { .. })));
+    assert!(reader.is_poisoned());
+}
+
+/// Believing one page says nothing of another: a page that is not whole is damage the first time it is read,
+/// whichever pages were read and believed before it.
+#[test]
+fn a_page_believed_does_not_make_another_believed() {
+    for damaged in [2, 63, 64, 65, 66, 127, 128, 129] {
+        let mut store = made();
+        store.take(130).expect("there is room");
+        for page in [1, damaged] {
+            store.write(number(page), &leaf(page, Seq::new(1, 1))).expect("it was given out");
+        }
+        let mut kept = Kept::new(0);
+        // Believed, and read again for nothing kept: twice, so that a bit set for it is used.
+        assert!(store.page(&mut kept, number(1), None).is_ok() && store.page(&mut kept, number(1), None).is_ok());
+        let at = damaged * PAGE as u64 + PAGE as u64 - 3;
+        let mut byte = [0];
+        store.file().copy_out(at, &mut byte).expect("it is in the file");
+        store.file_mut().write(at, &[byte[0] ^ 1]).expect("it is in the file");
+        assert!(matches!(store.page(&mut kept, number(damaged), None), Err(Error::Damaged { .. })), "page {damaged}");
+    }
+}
+
+/// A page is the child only if it carries both the checksum and the stamp: one of the same stamp and other
+/// bytes is not.
+#[test]
+fn a_page_of_the_same_stamp_and_other_bytes_is_not_the_child() {
+    let mut store = made();
+    store.take(2).expect("there is room");
+    let (one, other) = (leaf(1, Seq::new(1, 1)), leaf(2, Seq::new(1, 1)));
+    store.write(number(1), &one).expect("it was given out");
+    let mut kept = Kept::new(8);
+    assert_eq!(
+        store.page(&mut kept, number(1), Some(said(&other))).err(),
+        Some(Error::NotTheChild { page: number(1) })
+    );
+}
+
+/// The file grows when a page is given that it has no room for, and not a page before.
+#[test]
+fn the_file_grows_when_it_has_no_room_and_not_before() {
+    let mut store = made();
+    let len = store.file().len();
+    let room = len / PAGE as u64;
+    // Every page there is room for but the first, which is the file's own.
+    store.take(room - 1).expect("there is room");
+    assert_eq!((store.end(), store.file().len()), (room, len));
+    store.take(1).expect("the file grows");
+    assert!(store.file().len() > len);
+}
+
+#[test]
+fn a_file_is_empty_when_it_has_no_bytes_and_a_fault_says_what_it_is() {
+    let mut file = Sim::new();
+    assert!(file.is_empty() && file.len() == 0);
+    file.grow(1).expect("it grows");
+    assert!(!file.is_empty());
+    let faults =
+        [Fault::PastTheEnd { at: 5, len: 4, file: 8 }, Fault::Shrinks { len: 1, file: 8 }, Fault::Full, Fault::Io(5)];
+    let said: Vec<String> = faults.iter().map(ToString::to_string).collect();
+    assert!(said.iter().all(|said| said.len() > 10), "{said:?}");
+    assert!(
+        said[0].contains('5') && said[0].contains('4') && said[0].contains('8') && said[3].contains('5'),
+        "{said:?}"
+    );
+    assert_eq!(said.iter().collect::<std::collections::BTreeSet<_>>().len(), 4, "{said:?}");
+}
+
+/// A file that is lent is the lender's file in every call, a sync among them.
+#[test]
+fn a_file_lent_is_synced_when_the_borrower_syncs() {
+    let mut file = Sim::new();
+    file.grow(8).expect("it grows");
+    let synced = file.asked(Call::Sync).0;
+    {
+        let mut lent: &mut Sim = &mut file;
+        File::sync(&mut lent).expect("it is synced");
+    }
+    assert_eq!(file.asked(Call::Sync).0, synced + 1);
+}
