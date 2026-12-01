@@ -10,8 +10,12 @@
 //!
 //! The kernel's formats are not fixed yet. Where one is open, [`Format::CAUTIOUS`] takes the side that makes the
 //! journal look worse beside the data file: a record's header at its largest, a put journaled as the whole value,
-//! leaves loaded full, branches at their widest, an append rewriting one page and no more. A reading made with it
-//! says at least how much smaller the journal is, not how much.
+//! branches at their widest, an append rewriting one page and no more. A reading made with it says at least how
+//! much smaller the journal is, not how much.
+//!
+//! One choice is on neither side. The file is loaded with its leaves full, as a bulk load leaves them. That puts
+//! more keys in a leaf, so two operations share one more often and fewer pages are written; and a full leaf splits
+//! at the first insert that grows it, which writes two.
 //!
 //! A text that carries an index brings more than itself. [`TextIndex`] adds what an engine on the kernel would
 //! keep for one, as `docs/design.md` sketches it: a small key for each term of what was added to the text, and one

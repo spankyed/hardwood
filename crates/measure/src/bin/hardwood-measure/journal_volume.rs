@@ -205,8 +205,9 @@ pub fn read(_: &std::path::Path, command: &str, conditions: &Conditions) -> Resu
             &format!(
                 "Each on the side that makes the journal look worse: a record's header {} bytes and {} an operation, \
                  every put journaled as its whole value, a text put whole at a fold included; a page's header {} \
-                 bytes, a leaf entry {}, a branch entry {}, a large value {} in its leaf; leaves loaded full; a \
-                 value inline up to a quarter of a page",
+                 bytes, a leaf entry {}, a branch entry {}, a large value {} in its leaf; a value inline up to a \
+                 quarter of a page. On neither side: leaves are loaded full, which has operations share a leaf \
+                 more often and has a leaf split at the first insert that grows it",
                 format.record_header,
                 format.record_op,
                 format.page_header,
