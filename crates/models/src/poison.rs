@@ -7,16 +7,24 @@
 //! they next do something.
 //!
 //! So recovery does not wait for them. The lock file carries a generation, and a process is attached under one.
-//! The process that recovers raises it first, and from then every process attached under the old one is expired,
-//! whatever it is doing:
+//! Recovery raises it as it ends, in the step that clears the flag, and from then every process attached under
+//! the old one is expired, whatever it is doing:
 //!
-//! - **Recovery raises the generation before it touches anything.**
+//! - **The flag is kept until recovery has ended.** While it is set nothing is given and nothing committed, so it
+//!   covers the recovery itself; and a recovery that dies part-way leaves it set, which is what tells the next
+//!   process that there is still one to finish.
+//! - **A read ends by checking the flag.** Between a sync failing and a recovery, the data file may give a page as
+//!   it was before a commit: the system gave up on the new one and has since evicted it.
 //! - **A read ends by checking the generation**, as it already ends by checking its own slot, and is given only
-//!   if the generation is the one its process attached under. A read that overlapped a recovery is refused.
+//!   if the generation is the one its process attached under. That is what refuses a read that was under way
+//!   when recovery ended and the flag was cleared.
 //! - **A writer checks the generation and the flag once it holds the writer lock**, and commits only if the
 //!   generation is its own and the flag is not set.
 //! - **Recovery takes the writer lock**, so a commit that had passed its check is finished before recovery
 //!   begins.
+//!
+//! When the generation is raised, between the start of recovery and the clearing of the flag, makes no
+//! difference: the flag covers all of it. The model raises it with the clearing.
 //!
 //! An expired process leaves and attaches again, by the ordinary way in. One that is idle stays as it is, harms
 //! nothing, and finds out when it next acts.
@@ -31,10 +39,12 @@ use crate::explore::Model;
 pub struct Protocol {
     /// The process that recovers takes the writer lock before it begins.
     pub recovery_takes_the_writer_lock: bool,
-    /// It raises the generation before it begins, and not when it has ended.
-    pub generation_raised_before_recovery: bool,
+    /// The flag is cleared when recovery has ended, and not when it begins.
+    pub the_flag_is_kept_until_recovery_ends: bool,
     /// A read is given only if, as it ends, the generation is the one its process attached under.
     pub a_read_ends_by_checking_the_generation: bool,
+    /// A read is given only if, as it ends, the flag is not set.
+    pub a_read_ends_by_checking_the_flag: bool,
     /// A writer that has the writer lock commits only if the generation is its own and the flag is not set.
     pub a_writer_checks_under_the_writer_lock: bool,
 }
@@ -43,8 +53,9 @@ impl Protocol {
     /// Every rule.
     pub const DESIGN: Protocol = Protocol {
         recovery_takes_the_writer_lock: true,
-        generation_raised_before_recovery: true,
+        the_flag_is_kept_until_recovery_ends: true,
         a_read_ends_by_checking_the_generation: true,
+        a_read_ends_by_checking_the_flag: true,
         a_writer_checks_under_the_writer_lock: true,
     };
 }
@@ -76,7 +87,8 @@ enum At {
     Away,
     /// It has the database open and is doing nothing.
     Attached,
-    /// It is reading. `touched` is whether a recovery has had its hands on the state since the read began.
+    /// It is reading. `touched` is whether, since the read began, a recovery has had its hands on the state or
+    /// a sync has been found to have failed.
     Reading { touched: bool },
     /// It holds the writer lock and has not yet looked at the generation or the flag.
     HoldsTheWriterLock,
@@ -109,11 +121,10 @@ pub enum Action {
     SetsTheFlag(usize),
     /// It finds the flag set and takes the recovery lock, to recover.
     FindsTheFlag(usize),
-    /// It raises the generation: every process attached is expired from here.
-    RaisesTheGeneration(usize),
     /// It begins recovery: from here until it ends, the state is not to be read or written.
     BeginsRecovery(usize),
-    /// It ends recovery, clears the flag, lets its locks go, and is attached under the new generation.
+    /// It ends recovery, raises the generation, clears the flag, lets its locks go, and is attached under the new
+    /// generation.
     EndsRecovery(usize),
     /// It dies, and the system lets go of what it held.
     Dies(usize),
@@ -125,8 +136,6 @@ pub struct State {
     at: [At; PROCESSES],
     /// Which processes are attached under a generation that has since been raised, a bit each.
     expired: u8,
-    /// The process that is to recover has raised the generation.
-    raised: bool,
     recovery_lock: Option<usize>,
     writer_lock: Option<usize>,
     /// The flag a failed sync sets.
@@ -137,6 +146,8 @@ pub struct State {
     misread: bool,
     /// A commit was made by an expired process, or to a state a recovery was rewriting.
     miscommitted: bool,
+    /// A process attached to a state that a recovery had begun on and not finished.
+    misattached: bool,
     attaches: u8,
     reads: u8,
     commits: u8,
@@ -177,7 +188,8 @@ impl State {
         }
     }
 
-    /// A recovery has its hands on the state: every read under way is touched.
+    /// A recovery has its hands on the state, or a sync has been found to have failed: every read under way is
+    /// touched.
     fn touch_reads(&mut self) {
         for at in &mut self.at {
             if let At::Reading { touched } = at {
@@ -198,7 +210,7 @@ impl Poisoned {
                 if state.recovery_lock.is_none() {
                     if state.flag {
                         actions.push(Action::FindsTheFlag(process));
-                    } else if state.whole && state.attaches < self.attaches {
+                    } else if state.attaches < self.attaches {
                         actions.push(Action::Attaches(process));
                     }
                 }
@@ -224,8 +236,6 @@ impl Poisoned {
                     if writer_lock_free {
                         actions.push(Action::TakesTheWriterLock(process));
                     }
-                } else if rules.generation_raised_before_recovery && !state.raised {
-                    actions.push(Action::RaisesTheGeneration(process));
                 } else {
                     actions.push(Action::BeginsRecovery(process));
                 }
@@ -243,7 +253,6 @@ impl Model for Poisoned {
         vec![State {
             at: [At::Away; PROCESSES],
             expired: 0,
-            raised: false,
             recovery_lock: None,
             writer_lock: None,
             flag: false,
@@ -251,6 +260,7 @@ impl Model for Poisoned {
             whole: true,
             misread: false,
             miscommitted: false,
+            misattached: false,
             attaches: 0,
             reads: 0,
             commits: 0,
@@ -277,6 +287,7 @@ impl Model for Poisoned {
         match *action {
             Action::Attaches(process) => {
                 state.attaches += 1;
+                state.misattached |= !state.whole;
                 state.expired &= !(1 << process);
                 state.at[process] = At::Attached;
             }
@@ -286,12 +297,14 @@ impl Model for Poisoned {
             }
             Action::BeginsToRead(process) => {
                 state.reads += 1;
-                // A read begun while a recovery is part-way, or after one died part-way, is of what it left.
-                state.at[process] = At::Reading { touched: !state.whole };
+                // A read begun while a recovery is part-way, or after one died part-way, is of what it left; and
+                // one begun under the flag is of a file that may give what was there before.
+                state.at[process] = At::Reading { touched: !state.whole || state.flag };
             }
             Action::EndsReading(process) => {
                 let At::Reading { touched } = state.at[process] else { unreachable!("{action:?} in {state:?}") };
-                let refused = rules.a_read_ends_by_checking_the_generation && state.is_expired(process);
+                let refused = (rules.a_read_ends_by_checking_the_generation && state.is_expired(process))
+                    || (rules.a_read_ends_by_checking_the_flag && state.flag);
                 state.misread |= touched && !refused;
                 state.seen.a_read_refused |= touched && refused;
                 state.at[process] = At::Attached;
@@ -325,28 +338,24 @@ impl Model for Poisoned {
                 let _ = process;
                 state.failed_syncs += 1;
                 state.flag = true;
+                state.touch_reads();
             }
             Action::FindsTheFlag(process) => {
                 state.recovery_lock = Some(process);
-                state.raised = false;
                 state.at[process] = At::ToRecover;
-            }
-            Action::RaisesTheGeneration(process) => {
-                state.raised = true;
-                state.expire_all_but(process);
             }
             Action::BeginsRecovery(process) => {
                 state.whole = false;
                 state.touch_reads();
+                if !rules.the_flag_is_kept_until_recovery_ends {
+                    state.flag = false;
+                }
                 state.at[process] = At::Recovering;
             }
             Action::EndsRecovery(process) => {
-                if !rules.generation_raised_before_recovery {
-                    state.expire_all_but(process);
-                }
+                state.expire_all_but(process);
                 state.whole = true;
                 state.flag = false;
-                state.raised = false;
                 state.recovery_lock = None;
                 if state.writer_lock == Some(process) {
                     state.writer_lock = None;
@@ -380,7 +389,8 @@ impl Model for Poisoned {
 pub mod holds {
     use super::{At, State};
 
-    /// A read that is given was of a state no recovery had its hands on while the read ran.
+    /// A read that is given was of a state no recovery had its hands on while the read ran, and under which no
+    /// sync was found to have failed.
     pub fn a_read_given_saw_one_state(state: &State) -> bool {
         !state.misread
     }
@@ -389,6 +399,11 @@ pub mod holds {
     /// through.
     pub fn a_commit_is_made_to_what_its_writer_attached_to(state: &State) -> bool {
         !state.miscommitted
+    }
+
+    /// A process attaches to a state a recovery finished, not to one a recovery began on and left.
+    pub fn what_is_attached_to_was_recovered(state: &State) -> bool {
+        !state.misattached
     }
 
     /// While the state is part-way through a recovery, no process is about to commit to it.
@@ -443,6 +458,7 @@ mod tests {
                 holds::a_commit_is_made_to_what_its_writer_attached_to,
             )
             .always("no commit is under way during recovery", holds::no_commit_is_under_way_during_recovery)
+            .always("what is attached to was recovered", holds::what_is_attached_to_was_recovered)
     }
 
     /// The property a run broke and how it got there, or what else the run found.
@@ -483,18 +499,27 @@ mod tests {
         eprintln!("poison: {} states, depth {}", report.states, report.depth);
     }
 
-    /// A writer has looked and been allowed. The flag is then set, another process finds it and raises the
-    /// generation without waiting for the writer lock, and the writer, now expired, commits.
+    /// A writer has looked and been allowed. The flag is then set, another process finds it and begins recovery
+    /// without waiting for the writer lock, and the writer is about to commit into the middle of it.
     #[test]
-    fn a_recovery_that_does_not_take_the_writer_lock_has_an_expired_writer_commit() {
+    fn a_recovery_that_does_not_take_the_writer_lock_has_a_commit_land_in_it() {
         let model = without(|rules| rules.recovery_takes_the_writer_lock = false);
-        assert_eq!(broken(&model), "a commit is made to what its writer attached to");
+        assert_eq!(broken(&model), "no commit is under way during recovery");
     }
 
-    /// A read runs through a recovery that raises the generation only when it has ended, and ends before it does.
+    /// The flag is cleared as recovery begins. A read that began under the flag ends inside the recovery, with
+    /// the flag gone and the generation not yet raised, and is given.
     #[test]
-    fn a_generation_raised_after_recovery_lets_a_read_through_that_ended_inside_it() {
-        let model = without(|rules| rules.generation_raised_before_recovery = false);
+    fn a_flag_cleared_as_recovery_begins_leaves_the_recovery_itself_uncovered() {
+        let model = without(|rules| rules.the_flag_is_kept_until_recovery_ends = false);
+        assert_eq!(broken(&model), "a read given saw one state");
+    }
+
+    /// A sync fails while nobody has yet come to recover. A read begins and ends in between, and is given a file
+    /// that may hold a page as it was before.
+    #[test]
+    fn a_read_that_does_not_check_the_flag_is_given_between_the_failure_and_the_recovery() {
+        let model = without(|rules| rules.a_read_ends_by_checking_the_flag = false);
         assert_eq!(broken(&model), "a read given saw one state");
     }
 
