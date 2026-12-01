@@ -255,6 +255,7 @@ Not claims yet: each needs a decision before it can be one.
 - How damage to the medium is handled at all. Every record carries the durable sequence number known when it was
   appended, reserved for this: a whole record past the point reading stopped, saying the missing one was durable,
   shows damage where today the session writes over the evidence. Nothing reads the field yet.
+- Whether a file lock that is waited for is given to each that waits, on each system. The design assumes it ([design.md](design.md), Concurrency), the model of opening shows what happens without it (an opener kept from the recovery lock for ever by two that open and close in turn), and no system documents an order among waiters. A probe can show that starving one is hard or easy to do; it cannot show it never happens. So it is a record and not a pass, read at stage 2 with the lock call the kernel uses: two processes take and let go with no gap, a third blocks once, and its wait is read over many trials with the two holding for nothing, for a few microseconds, and for about an open's time. What would walk the design back to a queue of its own in shared memory is written into the record before the reading: a waiter kept out longer than an open may take, at a rate a real program reaches.
 - Tail-merge exactness: that BM25 statistics and vector recall are the same with a tail as without.
 - Whether Electron's Crashpad pre-empts the fault handler on macOS. It can only be answered inside Electron, so its
   check will live with elmdb's Node binding.

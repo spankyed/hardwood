@@ -47,10 +47,11 @@ Stage 1 is in progress.
 
 ## Stage 1 · Tree and page store
 
-17 of 17 held.
+18 of 18 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
+| `open.every-opener-opens` | A process that begins to open is open at some time unless it dies, once deaths and restarts stop, if a lock that is waited for is given to each that waits. | a model | `crates/models/src/session.rs` |
 | `open.recovers-or-joins` | A process has the database open only after a recovery that finished on a machine that has not restarted since, and no recovery runs while another process has it open, whatever the order of opens, deaths and restarts. | a model | `crates/models/src/session.rs` |
 | `poison.recovers-with-processes-attached` | After a sync fails, recovery runs with every process still attached: no read is given that it had its hands on, no commit is made by a process attached before it or to a state it is part-way through, and it waits for no process that is idle. | a model | `crates/models/src/poison.rs` |
 | `sync.failed-is-not-believed` | Nothing is acknowledged durable on the strength of a sync of bytes an earlier sync failed on: after a failed sync, every page since the last checkpoint and the journal's unsynced stretch are written again before a sync of them counts. | a model | `crates/models/src/failed_sync.rs` |
