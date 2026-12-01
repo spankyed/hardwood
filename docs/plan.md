@@ -8,7 +8,8 @@ is what is being built; [claims.md](claims.md) is each gate as the claims it nee
 Stage 0 is in progress and nothing of the kernel is built. What exists is the repository itself (the ledger of
 claims, the rules for what each crate may see, one command that checks all of it: [repository.md](repository.md))
 and the protocol models of stage 0, which every claim that needs a model now has. Its probes pass on Linux, macOS
-and Windows (`crates/probes`). Its readings are not started.
+and Windows (`crates/probes`). Of its nine readings one is recorded, `journal.volume`, which is counted and not
+timed; the timed ones wait for a quiet machine.
 
 Nothing in the design has been benchmarked. Every speed claim is a consequence of the design, and stage 0 exists to
 replace them with numbers.

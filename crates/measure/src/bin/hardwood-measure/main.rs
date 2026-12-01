@@ -3,8 +3,9 @@
 //! `hardwood-measure <reading> [--record] [--loaded]`
 //!
 //! Without `--record` the reading is printed and nothing is kept. With it, the record is written into `records/`
-//! unless the machine is loaded, since a reading taken then is not worth keeping. `--loaded` writes it anyway; the
-//! record says what the load was either way. A record is never written from a debug build, nor from a repository
+//! unless the machine is loaded and the reading is one that is timed, since a time taken then is not worth
+//! keeping. `--loaded` writes it anyway; the record says what the load was either way. A reading that is counted
+//! and not timed is recorded whatever the load. A record is never written from a debug build, nor from a repository
 //! with changes that are not committed: commit the program, take the reading, then commit the record.
 //!
 //! Readings:
@@ -12,9 +13,12 @@
 //! - `durable-commit` (Unix): a small durable commit on LMDB as elmdb v2 makes one, alone and from four processes.
 //! - `point-read`, `range-count`, `drop-index` (Unix): a point read, a count over a range and emptying an index,
 //!   on LMDB as elmdb v2 uses it.
+//! - `journal-volume`: what a commit puts in the journal against what it makes the data file write, counted from
+//!   the trace.
 //! - `all`: every one of those that is a reading of this system, one after another, under one set of conditions.
 
 mod durable_commit;
+mod journal_volume;
 mod reads;
 mod sync_cost;
 
@@ -30,6 +34,7 @@ const USAGE: &str = "hardwood-measure <reading> [--record] [--loaded]
   point-read       Unix: a point read on LMDB among keys that share a long prefix
   range-count      Unix: a count over a range on LMDB
   drop-index       Unix: emptying a large index on LMDB
+  journal-volume   a commit's journal record against the pages it writes, counted from the trace
   all              every reading above that is of this system, one after another";
 
 /// How a reading that is not of this system begins what it says, so that `all` passes over it.
@@ -38,13 +43,21 @@ const NOT_HERE: &str = "not a reading of this system: ";
 /// A reading: what takes it, given the repository, the command that was run and the conditions.
 type Reading = fn(&Path, &str, &Conditions) -> Result<hardwood_measure::record::Record, String>;
 
+/// Whether a reading is of time, which a loaded machine spoils, or of a count, which it does not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Timed,
+    Counted,
+}
+
 /// Every reading by name, in the order `all` takes them.
-const READINGS: [(&str, Reading); 5] = [
-    ("sync-cost", sync_cost::read),
-    ("durable-commit", durable_commit::read),
-    ("point-read", reads::point_read),
-    ("range-count", reads::range_count),
-    ("drop-index", reads::drop_index),
+const READINGS: [(&str, Kind, Reading); 6] = [
+    ("sync-cost", Kind::Timed, sync_cost::read),
+    ("durable-commit", Kind::Timed, durable_commit::read),
+    ("point-read", Kind::Timed, reads::point_read),
+    ("range-count", Kind::Timed, reads::range_count),
+    ("drop-index", Kind::Timed, reads::drop_index),
+    ("journal-volume", Kind::Counted, journal_volume::read),
 ];
 
 fn main() -> ExitCode {
@@ -72,6 +85,16 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    let chosen: Vec<(&str, Kind, Reading)> = match *reading {
+        "all" => READINGS.to_vec(),
+        name => READINGS.iter().copied().filter(|(reading, _, _)| *reading == name).collect(),
+    };
+    if chosen.is_empty() {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    let timed = chosen.iter().any(|(_, kind, _)| *kind == Kind::Timed);
+
     let repository = repository();
     let conditions = Conditions::read(&repository);
     eprintln!(
@@ -93,24 +116,16 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    if record && !loaded && !conditions.quiet() {
-        eprintln!("\nthe machine is loaded: a reading taken now is not worth keeping. Nothing was read.");
+    if record && timed && !loaded && !conditions.quiet() {
+        eprintln!("\nthe machine is loaded: a time taken now is not worth keeping. Nothing was read.");
         return ExitCode::FAILURE;
     }
 
     // What was run, not what should have been: a debug build says so.
     let profile = if cfg!(debug_assertions) { "" } else { "--release " };
     let flags = if flags.is_empty() { String::new() } else { format!(" {}", flags.join(" ")) };
-    let chosen: Vec<(&str, Reading)> = match *reading {
-        "all" => READINGS.to_vec(),
-        name => READINGS.iter().copied().filter(|(reading, _)| *reading == name).collect(),
-    };
-    if chosen.is_empty() {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    }
     let mut failed = Vec::new();
-    for (name, take) in chosen {
+    for (name, _, take) in chosen {
         // Under `all` the command that was run is `all`, whichever reading this is.
         let ran = if *reading == "all" { "all" } else { name };
         let command = format!("cargo run {profile}-p hardwood-measure -- {ran}{flags}");
