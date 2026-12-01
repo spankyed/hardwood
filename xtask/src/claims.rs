@@ -115,8 +115,8 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "journal.old-end-is-deleted",
-        "The journal's oldest segment, once it is not the only one and with no cursor holding it, is deleted at some \
-         time, however fast commits come and the journal rolls, once deaths stop and if the writer lock is given to \
+        "The journal's oldest segment, once it is not the only one and with no cursor holding it short of the retention cap, is \
+         deleted at some time, however fast commits come and the journal rolls, once deaths stop and if the writer lock is given to \
          each that waits.",
         &[by(1, Model)],
     ),
