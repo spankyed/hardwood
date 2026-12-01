@@ -17,8 +17,11 @@
 //! **What every branch entry says of its child** it is given when the child is written: how many keys are under
 //! it, and their content hash, which is the sum of [`lift`] over them.
 //!
-//! What is here so far: put, delete, get, scan, count and the names of the trees, on trees that are there once
-//! something is put into them. No marks, no trees taken away, and nothing freed: every commit is kept.
+//! What is here so far: put, insert if absent, compare and put, delete, get, scan, count and the names of the
+//! trees, on trees that are there once something is put into them. A read is of the open write, of the newest
+//! commit, or of a commit that is held: nothing is freed yet, so every commit's pages are there, and the kernel
+//! reads one only while something holds it all the same, since that is the contract a caller has. No marks and
+//! no trees taken away.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -50,8 +53,8 @@ pub enum At {
     Writing,
     /// What the newest commit left.
     Newest,
-    /// What a commit left. Commit 0 is the database before anything was committed.
-    Commit(u64),
+    /// What the commit a handle holds left.
+    Held(u64),
 }
 
 /// Why something was not done.
@@ -61,8 +64,8 @@ pub enum Error {
     NoWrite,
     /// A write is open, and one is open at a time.
     WriteOpen,
-    /// The commit it would read has not been made.
-    NoSuchCommit,
+    /// The handle it names holds nothing: it was never given, or was let go.
+    NoSuchHold,
     /// The page store refused, or found a page that is not to be believed.
     Store(store::Error),
     /// A page is whole and is not what the tree has there: a leaf where a branch must be, an entry that is not
@@ -131,6 +134,10 @@ pub struct Db<F: File> {
     store: Store<F>,
     kept: Kept,
     commits: Vec<Commit>,
+    /// What each handle holds: the commit's place among the commits.
+    held: BTreeMap<u64, usize>,
+    /// How many handles have been given.
+    handles: u64,
     write: Option<Write>,
 }
 
@@ -194,7 +201,7 @@ impl<F: File> Db<F> {
     pub fn create(file: F, page_size: u32, database: Database) -> Result<Db<F>, Error> {
         let store = Store::create(file, page_size, database)?;
         let none = Commit { catalog: None };
-        Ok(Db { store, kept: Kept::new(KEEPS), commits: vec![none], write: None })
+        Ok(Db { store, kept: Kept::new(KEEPS), commits: vec![none], held: BTreeMap::new(), handles: 0, write: None })
     }
 
     /// The page store, for a check to look at.
@@ -227,6 +234,23 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
+    /// Hold the newest commit, so that what it left can be read after later ones, and say the handle that holds
+    /// it: one more than the last given, the first being 1.
+    pub fn hold(&mut self) -> u64 {
+        self.handles += 1;
+        self.held.insert(self.handles, self.commits.len() - 1);
+        self.handles
+    }
+
+    /// Let go of what a handle holds.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchHold`] if it holds nothing.
+    pub fn let_go(&mut self, handle: u64) -> Result<(), Error> {
+        self.held.remove(&handle).map(|_| ()).ok_or(Error::NoSuchHold)
+    }
+
     /// Give up the write that is open, and everything it did.
     ///
     /// # Errors
@@ -242,9 +266,7 @@ impl<F: File> Db<F> {
             At::Writing if self.write.is_some() => Ok(newest),
             At::Writing => Err(Error::NoWrite),
             At::Newest => Ok(newest),
-            At::Commit(number) => {
-                usize::try_from(number).ok().and_then(|at| self.commits.get(at)).copied().ok_or(Error::NoSuchCommit)
-            }
+            At::Held(handle) => self.held.get(&handle).map(|at| self.commits[*at]).ok_or(Error::NoSuchHold),
         }
     }
 
@@ -426,7 +448,7 @@ impl<F: File> Db<F> {
     ///
     /// # Errors
     ///
-    /// [`Error::NoWrite`], [`Error::NoSuchCommit`], and what reading a page can answer.
+    /// [`Error::NoWrite`], [`Error::NoSuchHold`], and what reading a page can answer.
     pub fn trees(&mut self, at: At) -> Result<Vec<Bytes>, Error> {
         let commit = self.commit_at(at)?;
         let mut names: Vec<Bytes> = Vec::new();
@@ -560,6 +582,38 @@ impl<F: File> Db<F> {
             self.put_back(tree, held);
         }
         was
+    }
+
+    /// If what is under a key is `expected`, make it `new`: for each, `None` is the key not being there. Whether
+    /// anything was done. A key that is not there and is not wanted makes no tree.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::put`].
+    pub fn compare_and_put(
+        &mut self,
+        tree: &[u8],
+        key: &[u8],
+        expected: Option<&[u8]>,
+        new: Option<&[u8]>,
+    ) -> Result<bool, Error> {
+        if self.get(At::Writing, tree, key)?.as_deref() != expected {
+            return Ok(false);
+        }
+        match new {
+            Some(new) => self.put(tree, key, new)?,
+            None => self.delete(tree, key)?,
+        };
+        Ok(true)
+    }
+
+    /// Put a value under a key that is not there, and leave one that is. Whether it was put.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::put`].
+    pub fn insert_if_absent(&mut self, tree: &[u8], key: &[u8], value: &[u8]) -> Result<bool, Error> {
+        self.compare_and_put(tree, key, None, Some(value))
     }
 
     /// Take a key away. Whether it was there.
