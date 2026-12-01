@@ -270,6 +270,10 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 - **What is free is kept in memory.** The free extents, the queue and the subtrees dropped and not yet read
   are the kernel's while it runs (`kernel::space`, and the tree over it), and the file has no place that says
   them. Stage 2, with the checkpoint, which is what a recovery starts from.
+- **How often a read of what was dropped was put off is not reported.** A commit, once made, reads some of what
+  earlier commits dropped whole; a read the system refuses there is put off and not lost, since the subtree
+  stays among those dropped and the next commit reads it. The kernel counts each (`Db::put_off`), and nothing
+  tells a caller. Stage 5, with `stat`.
 - **A value in pages of its own is written again whenever its leaf is.** A leaf read into memory holds its
   values whole, and written again it spills each of them again, changed or not: a put beside a large value
   costs that value's pages. Stage 4, with big values, where a value's pages are named and left where they lie.
