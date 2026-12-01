@@ -24,5 +24,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          # All of history: the check holds that the commit the mutants were last run on is before this one.
+          fetch-depth: 0
       # rustup reads rust-toolchain.toml and installs the pinned toolchain on first use.
       - run: cargo xtask check

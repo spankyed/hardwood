@@ -114,7 +114,24 @@ A protocol has a model before its stage starts: the ledger asks for the model by
 one that builds it. The first design passed an adversarial review and then failed its models in eight places, so no
 review stands in for one.
 
-A check too large for a hosted runner is marked `#[ignore]` with its states and its memory said, and is run by hand at each gate (`cargo test -- --ignored`), its result put on the pull request that passes the gate, until the nightly tier runs it.
+A check too long for every push is marked `#[ignore]` with what it takes said in the mark, and is run every night
+on master by the nightly tier (`.github/workflows/nightly.yml`), which also runs the fuzz target for twenty
+minutes from the corpus the nights before left, Miri over the format, the simulated file and the
+kernel, the crates that hold `unsafe` under AddressSanitizer, and every mutant of the format and the kernel
+against their tests and the harness's. A gate's pull request names the night it stands on.
+
+**What a night without failure is.** Today a mutant that is missed or times out is printed and does not fail the
+night. The goal's seven nights without failure are counted from the night the list of mutants let stand is in
+the repository and a miss outside it fails: nights before that say less than they sound, and are not counted.
+
+**What ever failed is kept.** A fuzz input that fails is kept as the night's artifact and becomes a case in
+`crates/checks/tests/bytes.rs`; a seed of the harness that fails becomes a case, with the operations it shrank
+to, in the test file of the claim it failed (`crates/checks/tests/`). Both are then run on every push, and so
+every night.
+
+**What is not in the tier yet.** The replay of a crash at the level of blocks, on Linux, and the simulator's
+long seeds for the commit protocol: stage 2, with the journal. Miri runs the kernel's own tests and not those
+in `crates/kernel/tests`, which are hours under it.
 
 From stage 1 on, mutation testing over the kernel is part of every gate: a surviving mutant is killed by a check or
 listed with its reason.
