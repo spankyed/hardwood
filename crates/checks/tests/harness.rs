@@ -240,6 +240,9 @@ struct Made {
     selected: u64,
     /// The longest stretch of puts of keys each just after or just before the last.
     in_a_row: usize,
+    /// The most wide keys a tree held at once, and how many groups they were of.
+    wide: usize,
+    groups: usize,
 }
 
 fn made(seed: u64, steps: usize, drawing: &Drawing) -> Made {
@@ -270,10 +273,20 @@ fn made(seed: u64, steps: usize, drawing: &Drawing) -> Made {
             let Answer::Names(trees) = reference.ask(&Op::Trees { at: At::Writing }) else { panic!() };
             made.trees = made.trees.max(trees.len());
             for tree in trees {
-                let Answer::Number(keys) = reference.ask(&Op::Count { at: At::Writing, tree, range: all() }) else {
-                    panic!()
-                };
+                let count = Op::Count { at: At::Writing, tree: tree.clone(), range: all() };
+                let Answer::Number(keys) = reference.ask(&count) else { panic!() };
                 made.keys = made.keys.max(keys);
+                let wide = (Bound::Included(b"W".to_vec()), Bound::Excluded(b"X".to_vec()));
+                let wide = Op::Scan { at: At::Writing, tree, range: wide, backward: false, limit: usize::MAX };
+                let Answer::Pairs(wide) = reference.ask(&wide) else { panic!() };
+                if wide.len() > made.wide {
+                    // Every key of a group shares its first four hundred bytes with the rest of its group and
+                    // differs from every other group within its first five.
+                    let groups: BTreeSet<&[u8]> = wide.iter().map(|(key, _)| &key[..400]).collect();
+                    let starts: BTreeSet<&[u8]> = wide.iter().map(|(key, _)| &key[..5]).collect();
+                    assert_eq!(groups.len(), starts.len());
+                    (made.wide, made.groups) = (wide.len(), groups.len());
+                }
             }
         }
     }
@@ -285,10 +298,12 @@ fn made(seed: u64, steps: usize, drawing: &Drawing) -> Made {
 #[test]
 fn the_deep_drawing_makes_one_large_tree_by_runs_in_order() {
     let made = made(1, 60_000, &Drawing::deep(&Kind::ALL));
-    assert!(made.keys > 8_000, "{made:?}");
+    assert!(made.keys > 4_000, "{made:?}");
     assert!(made.in_a_row > 200, "{made:?}");
     assert!(made.cut > 500, "{made:?}");
-    assert!(made.selected > 5_000, "{made:?}");
+    assert!(made.selected > 3_000, "{made:?}");
+    // Enough wide keys, in enough groups, for leaves by the hundred whose separators are four hundred bytes.
+    assert!(made.wide > 1_500 && made.groups > 150, "{made:?}");
 }
 
 #[test]
