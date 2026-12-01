@@ -12,8 +12,9 @@ rust-version = "1.99.1"
 license = "MIT OR Apache-2.0"
 publish = false
 
-# Every crate inherits these, and `cargo xtask check` refuses one that does not. The crates that hold `unsafe` (see
-# `docs/repository.md`) will carry their own table, and `layers.rs` will name them.
+# Every crate inherits these, and `cargo xtask check` refuses one that does not. The crates that may hold `unsafe`
+# (`xtask/src/layers.rs` names them) carry a table of their own: these but the ban, and in its place the lints that
+# make every `unsafe` block say why it is sound. The check holds each of them to that.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

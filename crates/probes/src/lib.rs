@@ -1,7 +1,8 @@
 //! What the design assumes of each system, as programs that run on it.
 //!
 //! `docs/design.md` leans on things an operating system does: that a file lock belongs to the open that took it and
-//! is released when its process dies, that bytes written through a mapped view are what another process reads.
+//! is released when its process dies, that bytes written through a mapped view are what another process's view
+//! holds.
 //! Each of those is a probe here, a test that does the thing on the system it is about and fails if the system does
 //! not behave as assumed. CI runs them on Linux, macOS and Windows.
 //!
@@ -16,9 +17,27 @@ use std::io;
 /// Take the lock the design uses on this system over the whole of `file`, exclusively and without waiting:
 /// an open-file-description lock on Linux, `flock` on other Unix systems, `LockFileEx` on Windows.
 ///
-/// `Ok(false)` if another open of the file holds it.
+/// `Ok(false)` if another open of the file holds it, exclusively or shared.
 pub fn try_lock(file: &File) -> io::Result<bool> {
-    lock::try_lock(file)
+    lock::try_lock(file, false)
+}
+
+/// Take the same lock shared, without waiting: any number of opens may hold it so, and none exclusively meanwhile.
+///
+/// `Ok(false)` if another open of the file holds it exclusively.
+pub fn try_lock_shared(file: &File) -> io::Result<bool> {
+    lock::try_lock(file, true)
+}
+
+/// Let a process this one starts inherit the file's descriptor, which the design never does: a file is opened
+/// close-on-exec, and this takes that away so a probe can show what it is for.
+#[cfg(unix)]
+pub fn let_children_inherit(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open for as long as `file` is borrowed, and setting its flags to none, which
+    // clears close-on-exec, touches nothing else.
+    let set = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) };
+    if set == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
 #[cfg(target_os = "linux")]
@@ -27,11 +46,11 @@ mod lock {
     use std::io;
     use std::os::fd::AsRawFd;
 
-    pub(crate) fn try_lock(file: &File) -> io::Result<bool> {
+    pub(crate) fn try_lock(file: &File, shared: bool) -> io::Result<bool> {
         // SAFETY: `flock` is a struct of integers, for which all zeroes is a value. Zero is also what an
         // open-file-description lock requires of `l_pid`, and with `l_start` and `l_len` zero the lock covers the file.
         let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-        lock.l_type = libc::F_WRLCK as libc::c_short;
+        lock.l_type = if shared { libc::F_RDLCK } else { libc::F_WRLCK } as libc::c_short;
         lock.l_whence = libc::SEEK_SET as libc::c_short;
         // SAFETY: the descriptor is open for as long as `file` is borrowed, and `lock` is a valid `flock` that the
         // call only reads.
@@ -53,9 +72,10 @@ mod lock {
     use std::io;
     use std::os::fd::AsRawFd;
 
-    pub(crate) fn try_lock(file: &File) -> io::Result<bool> {
+    pub(crate) fn try_lock(file: &File, shared: bool) -> io::Result<bool> {
+        let kind = if shared { libc::LOCK_SH } else { libc::LOCK_EX };
         // SAFETY: the descriptor is open for as long as `file` is borrowed, and `flock` takes nothing else.
-        let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        let taken = unsafe { libc::flock(file.as_raw_fd(), kind | libc::LOCK_NB) };
         if taken == 0 {
             return Ok(true);
         }
@@ -77,7 +97,9 @@ mod lock {
     use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
     use windows_sys::Win32::System::IO::OVERLAPPED;
 
-    pub(crate) fn try_lock(file: &File) -> io::Result<bool> {
+    pub(crate) fn try_lock(file: &File, shared: bool) -> io::Result<bool> {
+        // A lock that is not asked for as exclusive is shared.
+        let kind = if shared { 0 } else { LOCKFILE_EXCLUSIVE_LOCK };
         // SAFETY: `OVERLAPPED` is integers and a null handle, for which all zeroes is a value. Zero is the offset
         // the lock starts at.
         let mut from_the_start: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -86,7 +108,7 @@ mod lock {
         let taken = unsafe {
             LockFileEx(
                 file.as_raw_handle(),
-                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                kind | LOCKFILE_FAIL_IMMEDIATELY,
                 0,
                 u32::MAX,
                 u32::MAX,

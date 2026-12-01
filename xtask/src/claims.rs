@@ -131,7 +131,7 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "os.view-write.windows",
-        "On Windows, a page written through a mapped view is what another process's view and a later `ReadFile` give.",
+        "On Windows, a page written through a mapped view is what another process's view of the file holds.",
         &[by(0, Os)],
     ),
     claim(
@@ -146,19 +146,40 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "os.lock-per-open.linux",
-        "On Linux, an open-file-description lock is refused to a second open of the file in the same process, and is \
-         released when its process is killed.",
+        "On Linux, an open-file-description lock is refused to a second open of the file in the same process, is \
+         kept when another open of the file is closed, and is released when its process is killed, unless a child \
+         inherited the descriptor.",
         &[by(0, Os)],
     ),
     claim(
         "os.lock-per-open.macos",
-        "On macOS, a `flock` lock is refused to a second open of the file in the same process, and is released when \
-         its process is killed.",
+        "On macOS, a `flock` lock is refused to a second open of the file in the same process, is kept when another \
+         open of the file is closed, and is released when its process is killed, unless a child inherited the \
+         descriptor.",
         &[by(0, Os)],
     ),
     claim(
         "os.lock-per-open.windows",
-        "On Windows, a `LockFileEx` lock is refused to a second open of the file in the same process.",
+        "On Windows, a `LockFileEx` lock is refused to a second open of the file in the same process, is kept when \
+         another open of the file is closed, and is not kept by a child of the process that took it.",
+        &[by(0, Os)],
+    ),
+    claim(
+        "os.lock-shared.linux",
+        "On Linux, an open-file-description lock is held shared by any number of opens, is refused exclusively while \
+         one of them holds it, and is given exclusively once the last is closed or its process killed.",
+        &[by(0, Os)],
+    ),
+    claim(
+        "os.lock-shared.macos",
+        "On macOS, a `flock` lock is held shared by any number of opens, is refused exclusively while one of them \
+         holds it, and is given exclusively once the last is closed or its process killed.",
+        &[by(0, Os)],
+    ),
+    claim(
+        "os.lock-shared.windows",
+        "On Windows, a `LockFileEx` lock is held shared by any number of opens, is refused exclusively while one of \
+         them holds it, and is given exclusively once the last is closed or its process killed.",
         &[by(0, Os)],
     ),
     // The tree and the page store.

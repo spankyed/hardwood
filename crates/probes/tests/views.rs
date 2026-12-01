@@ -1,9 +1,14 @@
 //! What the design needs of a mapped file on Windows.
 //!
-//! On Windows the writer writes through a mapped view, because Microsoft documents that `WriteFile` and a mapped
-//! view are not necessarily coherent. So what is written through a view has to be what every other reader gets:
-//! another process's view, and a read of the file. And the design maps a file once into a range reserved ahead and
-//! grows it there, which on Windows means mapping the new part beside the old without moving the old.
+//! Microsoft documents that views of one file are coherent with each other, in one process and between processes,
+//! and that a view and a `ReadFile` or `WriteFile` of the same file need not be. So on Windows the design reads a
+//! file the way it writes it: the data file through views alone, the journal through file calls alone. What is
+//! written through a view has to be what another process's view holds, and that is what is held here. And the
+//! design maps a file once into a range reserved ahead and grows it there, which on Windows means mapping the new
+//! part beside the old without moving the old.
+//!
+//! Whether a read of the file gives what a view wrote, and a view what a write to the file put there, is looked at
+//! too and printed, and nothing fails on it: the design does not lean on it.
 #![cfg(windows)]
 
 use std::fs::File;
@@ -32,19 +37,23 @@ fn read_at(path: &PathBuf, offset: u64, len: usize) -> Vec<u8> {
     bytes
 }
 
+/// Say what was seen of something the design does not lean on, where a run's log shows it.
+fn observed(what: &str, agreed: bool) {
+    use std::io::Write as _;
+    let line = format!("observed os.view-write.windows: {what}: {}", if agreed { "yes" } else { "no" });
+    writeln!(std::io::stderr(), "{line}").expect("what was seen is written");
+}
+
 // holds: os.view-write.windows
 #[test]
-fn what_is_written_through_a_view_is_what_another_view_and_a_read_give() {
+fn what_is_written_through_a_view_is_what_another_process_s_view_holds() {
     let (path, file) = file("view-write", CHUNK as u64);
     let mut view = View::of(&file, CHUNK).expect("the file is mapped");
     let written = b"written through a view";
     let offset = 4096 + 17;
     view.write(offset, written);
 
-    // A read of the file, by another open of it, with no flush in between.
-    assert_eq!(read_at(&path, offset as u64, written.len()), written);
-
-    // Another process's view.
+    // Another process's view, with no flush in between.
     let peeked = Command::new(env!("CARGO_BIN_EXE_hardwood-probe"))
         .args(["peek", path.to_str().expect("the path is text"), &offset.to_string(), &written.len().to_string()])
         .output()
@@ -53,14 +62,16 @@ fn what_is_written_through_a_view_is_what_another_view_and_a_read_give() {
     let hex: String = written.iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(String::from_utf8_lossy(&peeked.stdout).trim(), hex);
 
-    // And the other way: what a write to the file puts there is what the view holds.
+    // What is not promised, and not leaned on: a read of the file by another open of it, and a write to the file
+    // as this view then holds it.
+    observed("a read of the file gave what a view wrote", read_at(&path, offset as u64, written.len()) == written);
     {
         use std::io::Write as _;
         let mut other = File::options().write(true).open(&path).expect("the file opens");
         other.seek(SeekFrom::Start(100)).expect("the file seeks");
         other.write_all(b"written to the file").expect("the file is written");
     }
-    assert_eq!(view.read(100, 19), b"written to the file");
+    observed("a view held what a write to the file put there", view.read(100, 19) == b"written to the file");
 }
 
 // holds: os.reserve-grow.windows
