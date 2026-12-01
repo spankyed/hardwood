@@ -441,10 +441,13 @@ fn the_file_grows_when_it_has_no_room_and_not_before() {
     let len = store.file().len();
     let room = len / PAGE as u64;
     // Every page there is room for but the first, which is the file's own.
+    let grown = store.file().asked(Call::Grow).0;
     store.take(room - 1).expect("there is room");
     assert_eq!((store.end(), store.file().len()), (room, len));
+    assert_eq!(store.file().asked(Call::Grow).0, grown, "the system was asked to grow a file that had room");
     store.take(1).expect("the file grows");
     assert!(store.file().len() > len);
+    assert_eq!(store.file().asked(Call::Grow).0, grown + 1);
 }
 
 #[test]

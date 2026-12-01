@@ -854,14 +854,14 @@ fn a_read_reads_the_pages_it_needs_and_no_others() {
     let few = (Bound::Included(row(15_000)), Bound::Excluded(row(15_010)));
     type Asking<'a> = Box<dyn FnMut(&mut Db<Sim>) + 'a>;
     let mut asked: Vec<(&str, usize, Asking<'_>)> = vec![
-        ("a count of everything", 2, Box::new(|db| assert_eq!(db.count(At::Newest, b"t", &all), Ok(30_000)))),
-        ("a sum of everything", 2, Box::new(|db| assert!(db.sum(At::Newest, b"t", &all).is_ok()))),
+        ("a count of everything", 1, Box::new(|db| assert_eq!(db.count(At::Newest, b"t", &all), Ok(30_000)))),
+        ("a sum of everything", 1, Box::new(|db| assert!(db.sum(At::Newest, b"t", &all).is_ok()))),
         (
             "the least and greatest of everything",
-            2,
+            1,
             Box::new(|db| assert!(db.least_and_greatest(At::Newest, b"t", &all).is_ok())),
         ),
-        ("a row past the last", 2, Box::new(|db| assert_eq!(db.select(At::Newest, b"t", 30_000), Ok(None)))),
+        ("a row past the last", 1, Box::new(|db| assert_eq!(db.select(At::Newest, b"t", 30_000), Ok(None)))),
         ("a count of most of it", 12, Box::new(|db| assert_eq!(db.count(At::Newest, b"t", &within), Ok(28_000)))),
         ("a sum of most of it", 12, Box::new(|db| assert!(db.sum(At::Newest, b"t", &within).is_ok()))),
         (
@@ -886,5 +886,6 @@ fn a_read_reads_the_pages_it_needs_and_no_others() {
     }
     db.begin().expect("no write is open");
     let read = reads(&mut db, &mut |db| assert_eq!(db.delete_range(b"t", &all), Ok(30_000)));
-    assert!(read <= 2, "a delete of everything read {read} pages");
+    // The catalog's page, to find the tree, and no page of the tree.
+    assert!(read <= 1, "a delete of everything read {read} pages");
 }
