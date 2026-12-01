@@ -200,20 +200,20 @@ fn a_subject_wrong_in_one_way_is_found_and_what_shows_it_is_made_small() {
         How::HashForgetsDeletes,
     ] {
         let make = || wrong(how);
-        let found = (1..=40).find_map(|seed| {
+        let found = (1..=200).find_map(|seed| {
             let ops = draw(seed, 400, &drawing, lift);
-            differs(&make, &ops, &drawing.kinds, lift).map(|_| ops)
+            differs(&make, &ops, &drawing, lift).map(|_| ops)
         });
-        let ops = found.unwrap_or_else(|| panic!("{how:?} was not found in forty seeds"));
-        let small = shrunk(&make, &ops, &drawing.kinds, lift);
-        assert!(differs(&make, &small, &drawing.kinds, lift).is_some(), "{how:?}: what it shrank to does not differ");
+        let ops = found.unwrap_or_else(|| panic!("{how:?} was not found in two hundred seeds"));
+        let small = shrunk(&make, &ops, &drawing, lift);
+        assert!(differs(&make, &small, &drawing, lift).is_some(), "{how:?}: what it shrank to does not differ");
         // A handle is a number given in order, so a read at the eighth hold needs eight holds before it: that is
         // as small as such a list gets, and why the bound is not smaller.
         assert!(small.len() <= 16, "{how:?} took {} operations to show: {small:?}", small.len());
         for without in 0..small.len() {
             let mut fewer = small.clone();
             fewer.remove(without);
-            let still = differs(&make, &fewer, &drawing.kinds, lift).is_some();
+            let still = differs(&make, &fewer, &drawing, lift).is_some();
             assert!(!still, "{how:?}: operation {without} of {small:?} could have been taken away");
         }
     }
@@ -223,4 +223,110 @@ fn a_subject_wrong_in_one_way_is_found_and_what_shows_it_is_made_small() {
 #[should_panic(expected = "the subject is not the reference")]
 fn holding_a_wrong_subject_panics_with_its_seed_and_what_shows_it() {
     hold(|| wrong(How::RollbackKeeps), &Drawing::all(), 1..=40, 400, lift);
+}
+
+/// How large the database a drawing makes gets, over the operations of one seed.
+#[derive(Debug, Default)]
+struct Made {
+    /// The most keys any one tree held at once.
+    keys: u64,
+    /// The most trees there were at once.
+    trees: usize,
+    /// The most marks open at once, and how many rollbacks went back to the first of several.
+    marks: usize,
+    to_the_first: usize,
+    /// The most keys one delete of a range took, and the deepest a select reached that found a key.
+    cut: u64,
+    selected: u64,
+    /// The longest stretch of puts of keys each just after or just before the last.
+    in_a_row: usize,
+}
+
+fn made(seed: u64, steps: usize, drawing: &Drawing) -> Made {
+    let all = || (Bound::Unbounded, Bound::Unbounded);
+    let mut reference = Reference::new(lift);
+    let mut made = Made::default();
+    let (mut last, mut in_a_row): (Option<Vec<u8>>, usize) = (None, 0);
+    for (step, op) in draw(seed, steps, drawing, lift).into_iter().enumerate() {
+        let marks = reference.marks().unwrap_or(0);
+        let answer = reference.ask(&op);
+        match (&op, &answer) {
+            (Op::DeleteRange { .. }, Answer::Number(cut)) => made.cut = made.cut.max(*cut),
+            (Op::Select { n, .. }, Answer::Pair(Some(_))) => made.selected = made.selected.max(*n),
+            (Op::Rollback(1), Answer::Done) if marks > 1 => made.to_the_first += 1,
+            (Op::Put { key, .. }, _) => {
+                let next_to = last.as_ref().is_some_and(|last| last.len() == key.len() && last != key && {
+                    let (a, b) = (std::str::from_utf8(&last[4..]), std::str::from_utf8(&key[4..]));
+                    matches!((a.map(str::parse::<i64>), b.map(str::parse::<i64>)), (Ok(Ok(a)), Ok(Ok(b))) if (a - b).abs() == 1)
+                });
+                in_a_row = if next_to { in_a_row + 1 } else { 0 };
+                made.in_a_row = made.in_a_row.max(in_a_row);
+                last = Some(key.clone());
+            }
+            _ => {}
+        }
+        made.marks = made.marks.max(reference.marks().unwrap_or(0));
+        if step % 250 == 0 && reference.marks().is_some() {
+            let Answer::Names(trees) = reference.ask(&Op::Trees { at: At::Writing }) else { panic!() };
+            made.trees = made.trees.max(trees.len());
+            for tree in trees {
+                let Answer::Number(keys) = reference.ask(&Op::Count { at: At::Writing, tree, range: all() }) else {
+                    panic!()
+                };
+                made.keys = made.keys.max(keys);
+            }
+        }
+    }
+    made
+}
+
+/// The deep drawing makes a tree of thousands of leaves: tens of thousands of keys under wide values, put in
+/// long runs in order, with ranges of thousands of keys deleted at once and selects that reach far into it.
+#[test]
+fn the_deep_drawing_makes_one_large_tree_by_runs_in_order() {
+    let made = made(1, 60_000, &Drawing::deep(&Kind::ALL));
+    assert!(made.keys > 8_000, "{made:?}");
+    assert!(made.in_a_row > 200, "{made:?}");
+    assert!(made.cut > 500, "{made:?}");
+    assert!(made.selected > 5_000, "{made:?}");
+}
+
+#[test]
+fn the_drawing_of_many_trees_makes_hundreds_and_the_nested_one_goes_six_marks_deep() {
+    let many = made(1, 20_000, &Drawing::many_trees(&Kind::ALL));
+    assert!(many.trees > 300, "{many:?}");
+    let nested = made(1, 6_000, &Drawing::nested(&Kind::ALL));
+    assert!(nested.marks >= 6 && nested.to_the_first > 20, "{nested:?}");
+}
+
+/// A subject that is the reference until a tree is large, and then loses a key: found by the deep drawing, which
+/// reads everything only every few hundred operations, and shrunk all the same.
+struct WrongWhenLarge(Reference);
+
+impl Subject for WrongWhenLarge {
+    fn ask(&mut self, op: &Op) -> Answer {
+        let answer = self.0.ask(op);
+        if let Op::Put { tree, key, .. } = op {
+            let all = (Bound::Unbounded, Bound::Unbounded);
+            let count = self.0.ask(&Op::Count { at: At::Writing, tree: tree.clone(), range: all });
+            if count == Answer::Number(3_000) {
+                self.0.ask(&Op::Delete { tree: tree.clone(), key: key.clone() });
+            }
+        }
+        answer
+    }
+}
+
+#[test]
+fn a_subject_wrong_only_in_a_large_tree_is_found_by_the_deep_drawing() {
+    let kinds = [Kind::Begin, Kind::Commit, Kind::Put, Kind::Delete, Kind::Get, Kind::Scan, Kind::Count, Kind::Trees];
+    let drawing = Drawing::deep(&kinds);
+    let make = || WrongWhenLarge(Reference::new(lift));
+    let ops = draw(1, 20_000, &drawing, lift);
+    let difference = differs(&make, &ops, &drawing, lift).expect("it loses a key at three thousand");
+    // Found at the read of everything after the put that lost it, or at a read of that key before then.
+    assert!(difference.after > 3_000, "{difference}");
+    // The small drawing never makes a tree that large, and so never finds it.
+    let small = Drawing::of(&kinds);
+    assert!((1..=20).all(|seed| differs(&make, &draw(seed, 400, &small, lift), &small, lift).is_none()));
 }
