@@ -96,7 +96,7 @@ jobs:
   # Every mutant of the format and the kernel, each run against their own tests and the harness's
   # (`crates/checks`). What is missed is listed in the job's output and kept whole as an artifact. Until the
   # list of mutants that are let stand is in the repository, a mutant missed does not fail the night: a mutant
-  # that breaks the build of the tests, or tests that fail unmutated, do.
+  # that breaks the build of the tests, or tests that fail unmutated, do. `survivors` is what refuses a miss.
   mutants:
     strategy:
       fail-fast: false
@@ -124,7 +124,8 @@ jobs:
           cat mutants.out/missed.txt
           echo "--- timed out"
           cat mutants.out/timeout.txt
-          # 2 is mutants missed and 3 is mutants timed out: listed above, and not yet refused.
+          # 2 is mutants missed and 3 is mutants timed out: listed above, and refused or not by `survivors`,
+          # which has every shard's.
           case $code in 0|2|3) exit 0 ;; *) exit $code ;; esac
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -136,3 +137,60 @@ jobs:
             mutants.out/caught.txt
             mutants.out/unviable.txt
             mutants.out/outcomes.json
+
+  # What the sixteen shards missed or timed out on, as one list, held to the list of mutants that are let stand
+  # (`mutants/let-stand.txt`): the night fails if the two are not the same names. A mutant's name is what
+  # cargo-mutants prints for it with the line and the column taken out, so that it does not change when lines
+  # move; a name that comes more than once ends ` (xN)`. The list is kept as an artifact in the form of
+  # `mutants/missed.txt`, to be put in the repository as it is.
+  survivors:
+    needs: mutants
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: mutants-*
+          path: shards
+      - name: survivors
+        env:
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          export LC_ALL=C
+          shards=$(find shards -name caught.txt | wc -l)
+          if [ "$shards" -ne 16 ]; then
+            echo "$shards of 16 shards gave their mutants: the list would not be whole"
+            exit 1
+          fi
+          mkdir -p out
+          { echo "commit: $COMMIT"; echo "run: $RUN"; } > out/missed.txt
+          find shards \( -name missed.txt -o -name timeout.txt \) -exec cat {} + \
+            | sed -E 's/^([^:]+):[0-9]+:[0-9]+: /\1: /' | sort | uniq -c \
+            | sed -E 's/^ *1 //; s/^ *([0-9]+) (.*)$/\2 (x\1)/' | sort -u >> out/missed.txt
+          echo "--- every shard's counts"
+          for kind in caught missed timeout unviable; do
+            echo "$kind $(find shards -name $kind.txt -exec cat {} + | wc -l)"
+          done
+          echo "--- missed or timed out"
+          tail -n +3 out/missed.txt
+          if [ ! -f mutants/let-stand.txt ]; then
+            echo "--- mutants/let-stand.txt is not in the repository yet: nothing is refused"
+            exit 0
+          fi
+          tail -n +3 out/missed.txt > out/names.txt
+          grep -v -e '^ ' -e '^#' -e '^$' mutants/let-stand.txt | sort -u > out/let-stand.txt
+          echo "--- missed and not let stand"
+          comm -23 out/names.txt out/let-stand.txt | tee out/refused.txt
+          echo "--- let stand and not missed"
+          comm -13 out/names.txt out/let-stand.txt | tee out/stale.txt
+          [ ! -s out/refused.txt ] && [ ! -s out/stale.txt ]
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mutants-missed
+          path: out/missed.txt
