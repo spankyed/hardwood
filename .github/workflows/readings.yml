@@ -40,7 +40,7 @@ jobs:
             if awk -v load="$load" -v cores="$cores" 'BEGIN { exit !(load <= cores * 0.25) }'; then exit 0; fi
             sleep 60
           done
-          echo "the runner did not come quiet"
+          echo "the runner did not come quiet: the next step refuses to record unless it was started with loaded"
       - name: Read
         env:
           READING: ${{ inputs.reading }}
@@ -51,5 +51,5 @@ jobs:
         run: |
           git status --short records
           echo "-----BEGIN RECORDS-----"
-          git ls-files --others --modified --exclude-standard records | tar -czf - -T - | base64
+          git ls-files --others --modified --exclude-standard records | tar -czf - -T - | base64 -b 76
           echo "-----END RECORDS-----"
