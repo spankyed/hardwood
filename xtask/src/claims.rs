@@ -107,6 +107,13 @@ const CLAIMS: &[Claim] = &[
         &[by(0, Model), by(2, Sim)],
     ),
     claim(
+        "open.recovers-or-joins",
+        "A process has the database open only after a recovery that finished on a machine that has not restarted \
+         since, and no recovery runs while another process has it open, whatever the order of opens, deaths and \
+         restarts.",
+        &[by(1, Model), by(2, Sim)],
+    ),
+    claim(
         "replay.spares-staged-extents",
         "Replay never gives a commit an extent a staged value was written into, a commit it replays reads what was \
          linked there, a fall back included, and no extent is left held by a writer that is gone.",
@@ -147,14 +154,14 @@ const CLAIMS: &[Claim] = &[
     claim(
         "os.lock-per-open.linux",
         "On Linux, an open-file-description lock is refused to a second open of the file in the same process, is \
-         kept when another open of the file is closed, and is released when its process is killed, unless a child \
-         inherited the descriptor.",
+         kept when another open of the file is closed, and is released soon after its process is killed, unless a \
+         child inherited the descriptor.",
         &[by(0, Os)],
     ),
     claim(
         "os.lock-per-open.macos",
         "On macOS, a `flock` lock is refused to a second open of the file in the same process, is kept when another \
-         open of the file is closed, and is released when its process is killed, unless a child inherited the \
+         open of the file is closed, and is released soon after its process is killed, unless a child inherited the \
          descriptor.",
         &[by(0, Os)],
     ),
@@ -167,19 +174,40 @@ const CLAIMS: &[Claim] = &[
     claim(
         "os.lock-shared.linux",
         "On Linux, an open-file-description lock is held shared by any number of opens, is refused exclusively while \
-         one of them holds it, and is given exclusively once the last is closed or its process killed.",
+         one of them holds it, is given exclusively once the last has unlocked it or soon after the last is killed, and held exclusively \
+         is refused to one that asks for it shared.",
         &[by(0, Os)],
     ),
     claim(
         "os.lock-shared.macos",
         "On macOS, a `flock` lock is held shared by any number of opens, is refused exclusively while one of them \
-         holds it, and is given exclusively once the last is closed or its process killed.",
+         holds it, is given exclusively once the last has unlocked it or soon after the last is killed, and held exclusively \
+         is refused to one that asks for it shared.",
         &[by(0, Os)],
     ),
     claim(
         "os.lock-shared.windows",
         "On Windows, a `LockFileEx` lock is held shared by any number of opens, is refused exclusively while one of \
-         them holds it, and is given exclusively once the last is closed or its process killed.",
+         them holds it, is given exclusively once the last has unlocked it or soon after the last is killed, and held exclusively \
+         is refused to one that asks for it shared.",
+        &[by(0, Os)],
+    ),
+    claim(
+        "os.lock-unlock.linux",
+        "On Linux, an open-file-description lock is free as soon as it is unlocked, whatever children its process is \
+         starting. One that is closed and not unlocked can stay held until a child that was being started has \
+         replaced itself.",
+        &[by(0, Os)],
+    ),
+    claim(
+        "os.lock-unlock.macos",
+        "On macOS, a `flock` lock is free as soon as it is unlocked, whatever children its process is starting. One \
+         that is closed and not unlocked can stay held until a child that was being started has replaced itself.",
+        &[by(0, Os)],
+    ),
+    claim(
+        "os.lock-unlock.windows",
+        "On Windows, a `LockFileEx` lock is free as soon as it is unlocked, whatever children its process is starting.",
         &[by(0, Os)],
     ),
     // The tree and the page store.
