@@ -14,3 +14,4 @@ pub mod conditions;
 pub mod lmdb;
 pub mod record;
 pub mod timing;
+pub mod trace;
