@@ -8,11 +8,27 @@ they touched, and values of any size read in place.
 It is built alone, first for [elmdb](https://github.com/spankyed/elmdb), which moves onto it as its v3, and is meant
 to serve projects that are not elmdb.
 
-**The kernel itself is not built yet.** Stage 0, measuring and modelling, is in progress. What is here: the design
-and the plan; models of its protocols, each checked in every state it can reach (`crates/models`); tests of what it
-assumes of Linux, macOS and Windows, run on each (`crates/probes`); and the programs that read LMDB as elmdb uses it,
-for the kernel to be measured against (`crates/measure`). [docs/claims.md](docs/claims.md) says how much of stage 0
-is held.
+**It is built in stages, and stores nothing yet that outlives the process.** What is built is the tree and its page
+store, on a simulated file, with the root of the database held in memory: the file it writes to is in memory too,
+and nothing reads one back. Nothing can open a database from a file: that is the commit journal, checkpoints and
+recovery, which are stage 2, and the door (`Db::open`) comes with them. [docs/plan.md](docs/plan.md) says which
+stage is in progress and what closes it, and [docs/claims.md](docs/claims.md) says what holds each claim so far.
+
+What is here:
+
+- `crates/format`: every on-disk layout, and the two hash functions, BLAKE3 cut to 128 bits and CRC32C.
+- `crates/kernel`: the tree over a page store, with named trees, counts and summaries, savepoints and free space,
+  as a machine over a narrow seam to the system. It sees no system: no file, clock, thread or randomness.
+- `crates/reference`: the same contract as the simplest program that meets it, an ordered map for each tree.
+- `crates/sim`: a file in memory that records what was asked of it and refuses calls from a seed.
+- `crates/checks`: the kernel held to the reference and to LMDB on operations drawn from a seed, its file walked
+  without it, every layout held to bytes written by hand, and the hashes held to their official vectors. Each was
+  written by someone other than the code's author.
+- `fuzz/`: any bytes given to everything that reads a file.
+- `crates/models`: every protocol of the design as a model, checked in every state it can reach, for what must
+  never happen and for what must come to pass.
+- `crates/probes`: what the design assumes of Linux, macOS and Windows, as tests run on each.
+- `crates/measure`: the readings, LMDB as elmdb uses it among them, that the kernel is to be measured against.
 
 | Read | For |
 | --- | --- |
@@ -29,10 +45,10 @@ cargo xtask check
 runs everything CI runs.
 
 ```bash
-cargo xtask gate 0
+cargo xtask gate <stage>
 ```
 
-says what stage 0's gate still needs.
+says what a stage's gate still needs.
 
 It is not file-compatible with LMDB, and it is not a server or a SQL engine.
 

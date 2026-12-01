@@ -75,14 +75,15 @@ What exists today:
 
 | Crate | Holds | Sees | `unsafe` |
 | --- | --- | --- | --- |
-| `crates/checks` | The kernel held to the reference: operations drawn from a seed, asked of both, everything read from both, and the first difference shrunk to a handful of operations. The kernel is its subject over the kinds of operation it has so far (`kernel::KINDS`), on a simulated file | `std` | no |
-| `crates/format` | Every on-disk layout, each with its bytes written out beside it, and the two hash functions. So far the sequence number, the data file's header, a page's, the leaf, the branch and the catalog entry | `core` | no |
-| `crates/kernel` | The kernel, as a machine over what it asks of a system. So far that seam (`system`), as stage 1 needs it, the page store over it (`store`), and the tree over that (`tree`): named trees made, dropped, renamed and swapped; put, delete, delete of a range, get, scan, count, rank, select, and a tree's sums and its least and greatest so far | `core`, `alloc` | no |
+| `crates/checks` | The checks of the kernel by someone other than its author. The kernel held to the reference (operations drawn from a seed, asked of both, everything read from both, and the first difference shrunk to a handful of operations), and to LMDB on the operations both have; its file walked without it, every page accounted for; where a commit puts its pages; every layout held to bytes written by hand; the hashes held to their official vectors; and the body of the fuzz target | `std` | no |
+| `crates/format` | Every on-disk layout, each with its bytes written out beside it, and the two hash functions. So far the sequence number, the data file's header, a page's, the leaf, the branch and the catalog entry. The journal's records come at stage 2 | `core` | no |
+| `crates/kernel` | The kernel, as a machine over what it asks of a system. So far that seam (`system`), as stage 1 needs it, the page store over it (`store`), free space (`space`), and the tree over them (`tree`): named trees made, dropped, renamed and swapped; put, delete, delete of a range, get, scan, count, rank, select, a tree's sums and its least and greatest, and its content hash; savepoints; and commits held for reading | `core`, `alloc` | no |
 | `crates/measure` | The readings: the program that takes one and writes its record into `records/`. LMDB will be linked here and nowhere else, for the baselines | `std`, `libc` | yes |
-| `crates/models` | The explorer, and the protocol models as stage 0 writes them | `std` | no |
+| `crates/models` | The explorer, and the protocol models: of what must never happen, and of what must come to pass in runs that do not stop | `std` | no |
 | `crates/reference` | The contract as the simplest program that meets it: an ordered map for each tree and a list of commits. Every operation there is and every answer, which the kernel is checked against | `core`, `alloc` | no |
 | `crates/sim` | The simulated system: a file in memory that records what was asked of it and refuses calls from a seed. To come at stage 2: writes that are lost or torn, processes that die, a schedule and a clock | `std` | no |
 | `crates/probes` | What the design assumes of each system, as tests that run on it, and the helper process they start | `std`, `libc`, `windows-sys` | yes |
+| `fuzz/` | Any bytes as a file: the fuzz target, a workspace of its own built by `cargo fuzz` on nightly. What it runs is in `crates/checks`, where it is also run from seeds on every push | `std` | no |
 | `xtask` | The ledger, the layer table, and the one command | `std` | no |
 
 What arrives, and when. This is the intent, and the table in `layers.rs` gains each row in the change that adds the
@@ -90,10 +91,9 @@ crate:
 
 | Crate | Holds | Sees | `unsafe` | Stage |
 | --- | --- | --- | --- | --- |
-| `format` | It is there. To come: the leaf, the branch, the catalog entry, and the journal's records at stage 2 | `core` | no | 1 |
-| `kernel` | Its seam, the page store, the tree and free space are there. To come: commit, recovery, tracked reads | `core`, `alloc` | no | 1 |
-| `sys` | The real system: map, locks, sync, wake | `std`, the system's bindings | yes | 1 |
-| `fuzz/` | Any bytes as a file | `std` | no | 1 |
+| `format` | It is there. To come: the journal's records | `core` | no | 2 |
+| `kernel` | Its seam, the page store, the tree and free space are there. To come: commit and recovery at stage 2, tracked reads at stage 3 | `core`, `alloc` | no | 2 |
+| `sys` | The real system: map, locks, sync, wake | `std`, the system's bindings | yes | 2 |
 | `hardwood` | The door: `Db::open` | `std` | no | 2 |
 | `exemplars` | Each thing elmdb needs, done on the door the way its consumer would | `std`, the door | no | 2 |
 
