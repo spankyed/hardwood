@@ -26,8 +26,12 @@
 //! insert if absent, compare and put, delete, and delete of a range, which cuts out whole pages it does not
 //! read; get, scan, count and the names of the trees. A read is of the open write, of the newest commit, or of a
 //! commit that is held: nothing is freed yet, so every commit's pages are there, and the kernel reads one only
-//! while something holds it all the same, since that is the contract a caller has. No marks yet, and a tree's
-//! summaries are named and not yet kept.
+//! while something holds it all the same, since that is the contract a caller has. No marks yet.
+//!
+//! **What a tree sums is kept in every entry over it.** A tree made with a layout keeps the sum of one field and
+//! the least and greatest of another, of everything under each page, in the page's entry in its parent, and of
+//! the whole tree in the catalog. So a sum, a least and a greatest over a range are had from the entries of the
+//! pages that lie wholly in it, as a count is, and a key is found by how many come before it the same way.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -73,6 +77,8 @@ pub enum Error {
     WriteOpen,
     /// The handle it names holds nothing: it was never given, or was let go.
     NoSuchHold,
+    /// The tree keeps no such summary.
+    NoSuchSummary,
     /// The tree it names is not there.
     NoSuchTree,
     /// A tree of the name it would give is there already.
@@ -114,11 +120,103 @@ pub fn lift(key: &[u8], value: &[u8]) -> u128 {
     u128::from_le_bytes(hash.finish_128())
 }
 
+/// What a parent says of a page under it: the facts every entry has, and the summary of everything under the
+/// page, as the bytes the entry has, whatever the tree's layout makes of them.
+#[derive(Clone, Copy, Debug)]
+struct Under {
+    child: Child,
+    summary: [u8; catalog::SUMMARY],
+}
+
+impl core::ops::Deref for Under {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl Under {
+    fn new(child: Child, summary: &[u8]) -> Under {
+        let mut kept = [0; catalog::SUMMARY];
+        kept[..summary.len().min(catalog::SUMMARY)].copy_from_slice(&summary[..summary.len().min(catalog::SUMMARY)]);
+        Under { child, summary: kept }
+    }
+}
+
+/// The summary of some rows: the sum of the field a tree sums, and the least and the greatest of the field it
+/// orders by. Of no rows it is nothing, the least above every number and the greatest below.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Summary {
+    sum: u128,
+    least: u128,
+    greatest: u128,
+}
+
+impl Summary {
+    const NONE: Summary = Summary { sum: 0, least: u128::MAX, greatest: 0 };
+
+    /// A field of a value that holds it: an unsigned number, its first byte the most significant.
+    fn field(field: Field, value: &[u8]) -> u128 {
+        let bytes = &value[usize::from(field.at)..usize::from(field.at) + usize::from(field.width)];
+        bytes.iter().fold(0, |number, byte| (number << 8) | u128::from(*byte))
+    }
+
+    /// The summary of one row of a tree of this layout.
+    fn of(layout: Layout, value: &[u8]) -> Summary {
+        let ordered = layout.least_and_greatest.map(|field| Summary::field(field, value));
+        Summary {
+            sum: layout.sum.map_or(0, |field| Summary::field(field, value)),
+            least: ordered.unwrap_or(u128::MAX),
+            greatest: ordered.unwrap_or(0),
+        }
+    }
+
+    fn with(self, more: Summary) -> Summary {
+        Summary {
+            sum: self.sum.wrapping_add(more.sum),
+            least: self.least.min(more.least),
+            greatest: self.greatest.max(more.greatest),
+        }
+    }
+
+    /// As an entry has it: sixteen bytes of sum if the tree keeps one, then the least and the greatest.
+    fn bytes(self, layout: Layout) -> [u8; catalog::SUMMARY] {
+        let mut bytes = [0; catalog::SUMMARY];
+        let mut at = 0;
+        if layout.sum.is_some() {
+            bytes[..16].copy_from_slice(&self.sum.to_le_bytes());
+            at = 16;
+        }
+        if layout.least_and_greatest.is_some() {
+            bytes[at..at + 16].copy_from_slice(&self.least.to_le_bytes());
+            bytes[at + 16..at + 32].copy_from_slice(&self.greatest.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// As an entry had it.
+    fn read(layout: Layout, bytes: &[u8; catalog::SUMMARY]) -> Summary {
+        let number = |at: usize| {
+            let mut sixteen = [0; 16];
+            sixteen.copy_from_slice(&bytes[at..at + 16]);
+            u128::from_le_bytes(sixteen)
+        };
+        let at = if layout.sum.is_some() { 16 } else { 0 };
+        let ordered = layout.least_and_greatest.map(|_| (number(at), number(at + 16)));
+        Summary {
+            sum: if layout.sum.is_some() { number(0) } else { 0 },
+            least: ordered.map_or(u128::MAX, |(least, _)| least),
+            greatest: ordered.map_or(0, |(_, greatest)| greatest),
+        }
+    }
+}
+
 /// A node of a tree: a page in the file, or what a write has made of one.
 #[derive(Clone, Debug)]
 enum Node {
     /// A page, and what its parent says of it.
-    Page(Child),
+    Page(Under),
     /// Keys in order and what is under each.
     Leaf(Vec<(Bytes, Bytes)>),
     /// Separators in order and the node each leads to. The first is the branch's fence.
@@ -162,7 +260,7 @@ struct Write {
 /// place among the commits.
 #[derive(Clone, Copy, Debug)]
 struct Commit {
-    catalog: Option<Child>,
+    catalog: Option<Under>,
     height: u8,
 }
 
@@ -343,7 +441,8 @@ impl<F: File> Db<F> {
                 let mut entries = Vec::with_capacity(branch.len());
                 for entry in branch.entries() {
                     let entry = entry?;
-                    entries.push((self.whole(branch.prefix(), &entry.key)?, Node::Page(entry.child)));
+                    let under = Under::new(entry.child, entry.summary);
+                    entries.push((self.whole(branch.prefix(), &entry.key)?, Node::Page(under)));
                 }
                 Ok(Node::Branch(entries))
             }
@@ -459,7 +558,8 @@ impl<F: File> Db<F> {
         let Some(bytes) = self.get_in(&Node::Page(catalog), commit.height, tree)? else { return Ok(None) };
         let entry = catalog::Entry::read(&bytes)?;
         let root = entry.root.map(|(page, checksum, stamp)| {
-            Node::Page(Child { page, checksum, stamp, interval: entry.swapped, count: entry.count, hash: entry.hash })
+            let child = Child { page, checksum, stamp, interval: entry.swapped, count: entry.count, hash: entry.hash };
+            Node::Page(Under::new(child, entry.summary))
         });
         Ok(Some(Tree {
             root,
@@ -569,6 +669,151 @@ impl<F: File> Db<F> {
             match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
                 Some((root, height)) => db.count_in(root, height, range, &[], None, true),
                 None => Ok(0),
+            }
+        })
+    }
+
+    /// How many keys are under a node, by what is in memory and what each page's parent says.
+    fn count_of(node: &Node) -> u64 {
+        match node {
+            Node::Page(under) => under.count,
+            Node::Leaf(rows) => rows.len() as u64,
+            Node::Branch(entries) => entries.iter().map(|(_, child)| Self::count_of(child)).sum(),
+        }
+    }
+
+    /// The content hash of what is under a node, the same way.
+    fn hash_of(node: &Node) -> u128 {
+        match node {
+            Node::Page(under) => u128::from_le_bytes(under.hash),
+            Node::Leaf(rows) => rows.iter().fold(0, |hash, (key, value)| hash.wrapping_add(lift(key, value))),
+            Node::Branch(entries) => entries.iter().fold(0, |hash, (_, child)| hash.wrapping_add(Self::hash_of(child))),
+        }
+    }
+
+    /// The row of `node` with `n` rows before it.
+    fn select_in(&mut self, node: &Node, level: u8, mut n: u64) -> Result<Option<(Bytes, Bytes)>, Error> {
+        match node {
+            Node::Page(under) if n >= under.count => Ok(None),
+            Node::Page(under) => {
+                let node = self.load(under, level)?;
+                self.select_in(&node, level, n)
+            }
+            Node::Leaf(rows) => Ok(usize::try_from(n).ok().and_then(|n| rows.get(n)).cloned()),
+            Node::Branch(entries) => {
+                for (_, child) in entries {
+                    let under = Self::count_of(child);
+                    if n < under {
+                        return self.select_in(child, level - 1, n);
+                    }
+                    n -= under;
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// The summary of the rows of `node` that are in `range`, where the node covers from `low` up to but not
+    /// `high`. A page all of whose keys are in the range is summed by what its parent says of it, and not read.
+    #[allow(clippy::too_many_arguments, reason = "what a node covers is three things, and a range and a layout")]
+    fn summary_in(
+        &mut self,
+        node: &Node,
+        level: u8,
+        layout: Layout,
+        range: &Range,
+        low: &[u8],
+        high: Option<&[u8]>,
+        leftmost: bool,
+    ) -> Result<Summary, Error> {
+        let all = covers(range, low, high) && (!leftmost || matches!(range.0, Bound::Unbounded));
+        match node {
+            Node::Page(under) if all => Ok(Summary::read(layout, &under.summary)),
+            Node::Page(under) => {
+                let node = self.load(under, level)?;
+                self.summary_in(&node, level, layout, range, low, high, leftmost)
+            }
+            Node::Leaf(rows) => {
+                let within = rows.iter().filter(|(key, _)| after_start(range, key) && before_end(range, key));
+                Ok(within.fold(Summary::NONE, |summary, (_, value)| summary.with(Summary::of(layout, value))))
+            }
+            Node::Branch(entries) => {
+                let mut summary = Summary::NONE;
+                for (at, (separator, child)) in entries.iter().enumerate() {
+                    let below = if at == 0 { low } else { separator.as_slice() };
+                    let above = entries.get(at + 1).map(|(separator, _)| separator.as_slice()).or(high);
+                    let first = leftmost && at == 0;
+                    if !first && misses(range, below, above) {
+                        continue;
+                    }
+                    summary = summary.with(self.summary_in(child, level - 1, layout, range, below, above, first)?);
+                }
+                Ok(summary)
+            }
+        }
+    }
+
+    /// The summary of a range of a tree, and how many rows it is of, if the tree keeps what `kept` asks after.
+    fn summary(&mut self, at: At, tree: &[u8], range: &Range, kept: fn(&Layout) -> bool) -> Result<Summary, Error> {
+        self.reading(at, tree, |db, tree| {
+            let layout = tree.map(|tree| tree.layout).unwrap_or_default();
+            if !kept(&layout) {
+                return Err(Error::NoSuchSummary);
+            }
+            match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
+                Some((root, height)) => db.summary_in(root, height, layout, range, &[], None, true),
+                None => Ok(Summary::NONE),
+            }
+        })
+    }
+
+    /// The sum of the tree's summed field over a range. It is exact: a field is at most eight bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchSummary`] if the tree keeps no sum, and as [`Db::trees`].
+    pub fn sum(&mut self, at: At, tree: &[u8], range: &Range) -> Result<u128, Error> {
+        Ok(self.summary(at, tree, range, |layout| layout.sum.is_some())?.sum)
+    }
+
+    /// The least and the greatest of the tree's field over a range, if any key is in the range.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchSummary`] if the tree keeps neither, and as [`Db::trees`].
+    pub fn least_and_greatest(&mut self, at: At, tree: &[u8], range: &Range) -> Result<Option<(u128, u128)>, Error> {
+        let summary = self.summary(at, tree, range, |layout| layout.least_and_greatest.is_some())?;
+        Ok((summary.least <= summary.greatest).then_some((summary.least, summary.greatest)))
+    }
+
+    /// The tree's content hash: the sum of [`lift`] over its rows.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::trees`].
+    pub fn content_hash(&mut self, at: At, tree: &[u8]) -> Result<u128, Error> {
+        self.reading(at, tree, |_, tree| Ok(tree.and_then(|tree| tree.root.as_ref()).map_or(0, Self::hash_of)))
+    }
+
+    /// How many keys come before a key, whether or not the key is there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::trees`].
+    pub fn rank(&mut self, at: At, tree: &[u8], key: &[u8]) -> Result<u64, Error> {
+        self.count(at, tree, &(Bound::Unbounded, Bound::Excluded(key.to_vec())))
+    }
+
+    /// The key with `n` keys before it, and what is under it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::trees`].
+    pub fn select(&mut self, at: At, tree: &[u8], n: u64) -> Result<Option<(Bytes, Bytes)>, Error> {
+        self.reading(at, tree, |db, tree| {
+            match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
+                Some((root, height)) => db.select_in(root, height, n),
+                None => Ok(None),
             }
         })
     }
@@ -890,7 +1135,13 @@ impl<F: File> Db<F> {
 
     /// Write rows as leaves, as many as they need, and say what each is to its parent. `fence` is the separator
     /// the parent has for the first.
-    fn write_leaves(&mut self, rows: &[(Bytes, Bytes)], fence: &[u8], seq: Seq) -> Result<Vec<(Bytes, Child)>, Error> {
+    fn write_leaves(
+        &mut self,
+        rows: &[(Bytes, Bytes)],
+        fence: &[u8],
+        seq: Seq,
+        layout: Layout,
+    ) -> Result<Vec<(Bytes, Under)>, Error> {
         let size = self.store.page_size();
         let limits = Limits::of(size);
         let mut written = Vec::new();
@@ -913,7 +1164,7 @@ impl<F: File> Db<F> {
                 (to, prefix) = (to + 1, shared);
             }
             let mut page = vec![0; size];
-            let (mut count, mut hash) = (0, 0u128);
+            let (mut count, mut hash, mut summary) = (0, 0u128, Summary::NONE);
             {
                 let mut cells = Vec::with_capacity(to - from);
                 for (key, value) in &rows[from..to] {
@@ -926,6 +1177,7 @@ impl<F: File> Db<F> {
                     cells.push(Cell { key: key_part, value: value_part });
                     count += 1;
                     hash = hash.wrapping_add(lift(key, value));
+                    summary = summary.with(Summary::of(layout, value));
                 }
                 let mut writer =
                     leaf::Writer::new(&mut page, seq, &rows[from].0[..prefix]).map_err(|_| Malformed::OverLimit)?;
@@ -938,6 +1190,7 @@ impl<F: File> Db<F> {
             self.store.write(number, &page)?;
             let checksum = page::checksum(&page)?;
             let child = Child { page: number, checksum, stamp: seq, interval: seq, count, hash: hash.to_le_bytes() };
+            let child = Under { child, summary: summary.bytes(layout) };
             // The shortest key that is past every key of the leaf before and not past any of this one.
             let separator = match from {
                 0 => fence.to_vec(),
@@ -950,7 +1203,13 @@ impl<F: File> Db<F> {
     }
 
     /// Write entries as branches, as many as they need, and say what each is to its parent.
-    fn write_branches(&mut self, entries: &[(Bytes, Child)], seq: Seq) -> Result<Vec<(Bytes, Child)>, Error> {
+    fn write_branches(
+        &mut self,
+        entries: &[(Bytes, Under)],
+        seq: Seq,
+        layout: Layout,
+    ) -> Result<Vec<(Bytes, Under)>, Error> {
+        let wide = layout.summary();
         let size = self.store.page_size();
         let limits = Limits::of(size);
         let mut written = Vec::new();
@@ -959,7 +1218,8 @@ impl<F: File> Db<F> {
             let (mut to, mut prefix) = (from + 1, entries[from].0.len().min(limits.prefix));
             loop {
                 let fits = |to: usize, prefix: usize| {
-                    let entry = |(key, _): &(Bytes, Child)| 5 + Child::BYTES + Self::sizes(key, None, prefix, limits);
+                    let entry =
+                        |(key, _): &(Bytes, Under)| 5 + Child::BYTES + wide + Self::sizes(key, None, prefix, limits);
                     20 + prefix + entries[from..to].iter().map(entry).sum::<usize>() <= size
                 };
                 if to == entries.len() {
@@ -972,18 +1232,19 @@ impl<F: File> Db<F> {
                 (to, prefix) = (to + 1, shared);
             }
             let mut page = vec![0; size];
-            let (mut count, mut hash) = (0u64, 0u128);
+            let (mut count, mut hash, mut summary) = (0u64, 0u128, Summary::NONE);
             {
                 let mut parts = Vec::with_capacity(to - from);
                 for (separator, child) in &entries[from..to] {
                     parts.push(self.key_part(separator, prefix, limits)?);
                     count += child.count;
                     hash = hash.wrapping_add(u128::from_le_bytes(child.hash));
+                    summary = summary.with(Summary::read(layout, &child.summary));
                 }
-                let mut writer = branch::Writer::new(&mut page, seq, &entries[from].0[..prefix], 0)
+                let mut writer = branch::Writer::new(&mut page, seq, &entries[from].0[..prefix], wide as u8)
                     .map_err(|_| Malformed::OverLimit)?;
                 for (key, (_, child)) in parts.iter().zip(&entries[from..to]) {
-                    let entry = branch::Entry { key: *key, child: *child, summary: &[] };
+                    let entry = branch::Entry { key: *key, child: child.child, summary: &child.summary[..wide] };
                     writer.push(&entry).map_err(|_| Malformed::OverLimit)?;
                 }
                 writer.finish();
@@ -992,7 +1253,7 @@ impl<F: File> Db<F> {
             self.store.write(number, &page)?;
             let checksum = page::checksum(&page)?;
             let child = Child { page: number, checksum, stamp: seq, interval: seq, count, hash: hash.to_le_bytes() };
-            written.push((entries[from].0.clone(), child));
+            written.push((entries[from].0.clone(), Under { child, summary: summary.bytes(layout) }));
             from = to;
         }
         Ok(written)
@@ -1005,13 +1266,14 @@ impl<F: File> Db<F> {
         level: u8,
         fence: &[u8],
         seq: Seq,
-    ) -> Result<Vec<(Bytes, Child)>, Error> {
+        layout: Layout,
+    ) -> Result<Vec<(Bytes, Under)>, Error> {
         let mut below = Vec::new();
         for (separator, child) in entries {
             // The first thing written is under the fence, whatever separator its entry had: what was first may
             // hold nothing now.
             let fence = if below.is_empty() { fence } else { separator.as_slice() };
-            below.extend(self.write_out(child, level - 1, fence, seq)?);
+            below.extend(self.write_out(child, level - 1, fence, seq, layout)?);
         }
         Ok(below)
     }
@@ -1019,25 +1281,38 @@ impl<F: File> Db<F> {
     /// Write what of a node is in memory, the lowest first, and say what it is to its parent: nothing, if it
     /// holds nothing; more than one thing, if it needed more than one page. What it says is of pages at the
     /// node's own level: a branch left with one child is written as a branch of one.
-    fn write_out(&mut self, node: &Node, level: u8, fence: &[u8], seq: Seq) -> Result<Vec<(Bytes, Child)>, Error> {
+    fn write_out(
+        &mut self,
+        node: &Node,
+        level: u8,
+        fence: &[u8],
+        seq: Seq,
+        layout: Layout,
+    ) -> Result<Vec<(Bytes, Under)>, Error> {
         match node {
             Node::Page(child) => Ok(vec![(fence.to_vec(), *child)]),
-            Node::Leaf(rows) => self.write_leaves(rows, fence, seq),
+            Node::Leaf(rows) => self.write_leaves(rows, fence, seq, layout),
             Node::Branch(entries) => {
-                let below = self.write_below(entries, level, fence, seq)?;
-                if below.is_empty() { Ok(below) } else { self.write_branches(&below, seq) }
+                let below = self.write_below(entries, level, fence, seq, layout)?;
+                if below.is_empty() { Ok(below) } else { self.write_branches(&below, seq, layout) }
             }
         }
     }
 
     /// Write a tree, and say what its root is, how many levels it has, and whether its root is a page this
     /// commit did not write: nothing and none if it holds nothing.
-    fn write_tree(&mut self, root: &Node, height: u8, seq: Seq) -> Result<(Option<Child>, u8, bool), Error> {
+    fn write_tree(
+        &mut self,
+        root: &Node,
+        height: u8,
+        seq: Seq,
+        layout: Layout,
+    ) -> Result<(Option<Under>, u8, bool), Error> {
         // A root that is a branch is written as what is under it, so that one left with a single child gives way
         // to the child, and that one to its own, down to a root with more than one or to a leaf.
         let (mut top, mut level) = match root {
-            Node::Branch(entries) => (self.write_below(entries, height, &[], seq)?, height - 1),
-            root => (self.write_out(root, height, &[], seq)?, height),
+            Node::Branch(entries) => (self.write_below(entries, height, &[], seq, layout)?, height - 1),
+            root => (self.write_out(root, height, &[], seq, layout)?, height),
         };
         let mut gave_way = false;
         while top.len() == 1 && level > 1 && matches!(root, Node::Branch(_)) {
@@ -1049,7 +1324,7 @@ impl<F: File> Db<F> {
             (top, level, gave_way) = (vec![(Vec::new(), child)], level - 1, true);
         }
         while top.len() > 1 {
-            top = self.write_branches(&top, seq)?;
+            top = self.write_branches(&top, seq, layout)?;
             level = level.checked_add(1).ok_or(Error::TooDeep)?;
         }
         Ok(match top.pop() {
@@ -1084,10 +1359,10 @@ impl<F: File> Db<F> {
                 continue;
             };
             let (root, levels, gave_way) = match &tree.root {
-                Some(root) => self.write_tree(root, tree.height, seq)?,
+                Some(root) => self.write_tree(root, tree.height, seq, tree.layout)?,
                 None => (None, 0, false),
             };
-            let summary = [0; catalog::SUMMARY];
+            let summary = root.map_or([0; catalog::SUMMARY], |root| root.summary);
             let entry = catalog::Entry {
                 root: root.map(|child| (child.page, child.checksum, child.stamp)),
                 swapped: if gave_way { seq } else { tree.swapped },
@@ -1102,7 +1377,7 @@ impl<F: File> Db<F> {
             let len = entry.write(&mut bytes)?;
             self.change(&mut catalog, height, name, Some(&bytes[..len]))?;
         }
-        let (catalog, height, _) = self.write_tree(&catalog, height, seq)?;
+        let (catalog, height, _) = self.write_tree(&catalog, height, seq, Layout::default())?;
         self.commits.push(Commit { catalog, height });
         Ok(self.newest())
     }
