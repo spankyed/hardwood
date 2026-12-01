@@ -206,3 +206,19 @@ fn the_check_of_the_contract_finds_a_system_that_breaks_it() {
         assert!(found, "a system that breaks the contract passed the check of it");
     }
 }
+
+#[test]
+fn one_call_is_refused_by_how_many_come_before_it_whatever_kind_it_is() {
+    let mut sim = sixteen();
+    sim.refuse_after(Some(2));
+    assert_eq!(sim.copy_out(0, &mut [0; 2]), Ok(()));
+    assert_eq!(sim.write(0, &[1]), Ok(()));
+    assert!(sim.is_to_refuse());
+    assert_eq!(sim.sync(), Err(Fault::Io(EIO)));
+    assert!(!sim.is_to_refuse());
+    assert_eq!(sim.sync(), Ok(()));
+    // Taken back before it comes, nothing is refused.
+    sim.refuse_after(Some(0));
+    sim.refuse_after(None);
+    assert_eq!(sim.grow(32), Ok(()));
+}
