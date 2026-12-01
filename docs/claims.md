@@ -47,11 +47,15 @@ Stage 0 is in progress.
 
 ## Stage 1 · Tree and page store
 
-1 of 7 held.
+5 of 11 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `open.recovers-or-joins` | A process has the database open only after a recovery that finished on a machine that has not restarted since, and no recovery runs while another process has it open, whatever the order of opens, deaths and restarts. | a model | `crates/models/src/session.rs` |
+| `os.lock-file-removed.linux` | On Linux, a file is removed while other processes have it open, mapped and locked; they go on using it, and its name is gone at once. | a run on the system | `crates/probes/tests/locks.rs` |
+| `os.lock-file-removed.macos` | On macOS, a file is removed while other processes have it open, mapped and locked; they go on using it, and its name is gone at once. | a run on the system | `crates/probes/tests/locks.rs` |
+| `os.lock-file-removed.windows` | On Windows, a file every open of which shares deletion is removed while another process has it open and locked, and that process goes on using it. Whether it is removed while mapped is read here, and the design does not lean on it. | a run on the system | `crates/probes/tests/locks.rs` |
+| `os.lock-range.windows` | On Windows, a `LockFileEx` lock refuses `ReadFile` and `WriteFile` of the bytes it covers to every other handle and leaves a mapped view alone; taken on a byte past the data, it refuses nothing but another lock. | a run on the system | `crates/probes/tests/views.rs` |
 | `tree.matches-reference` | The tree answers as an ordered map does on any sequence of operations, savepoints and rollbacks included. | a simulation | nothing yet |
 | `tree.matches-lmdb` | The tree answers as LMDB does on any sequence of operations both have. | a simulation | nothing yet |
 | `summary.exact` | Counts and registered summaries equal a plain scan after any sequence of operations. | a simulation | nothing yet |

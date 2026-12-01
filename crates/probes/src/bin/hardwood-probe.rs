@@ -7,6 +7,8 @@
 //! be killed. With `--inherited` the child is let inherit the file's descriptor (Unix).
 //! `hardwood-probe linger` says `lingering`, answers each line it is sent with `here`, and ends when no more can
 //! come.
+//! `hardwood-probe map <file>` maps the file, says `mapped`, and answers each line it is sent with the file's first
+//! byte as the map has it, until no more can come.
 //! `hardwood-probe nothing` does nothing and ends: a child for a probe that only needs one to be started.
 //! `hardwood-probe peek <file> <offset> <len>` prints, as hex, what a view of the file holds there (Windows).
 
@@ -23,12 +25,13 @@ fn main() -> ExitCode {
         ["hold-with-child", path] => hold(path, Lock::Exclusive, Child::Apart),
         ["hold-with-child", path, "--inherited"] => hold(path, Lock::Exclusive, Child::Inheriting),
         ["linger"] => linger(),
+        ["map", path] => map(path),
         ["nothing"] => Ok(()),
         ["peek", path, offset, len] => match (offset.parse(), len.parse()) {
             (Ok(offset), Ok(len)) => peek(path, offset, len),
             _ => Err("the offset and the length are numbers".into()),
         },
-        _ => Err("hardwood-probe hold <file> | share <file> | hold-with-child <file> [--inherited] | linger | nothing | peek <file> <offset> <len>".into()),
+        _ => Err("hardwood-probe hold <file> | share <file> | hold-with-child <file> [--inherited] | linger | map <file> | nothing | peek <file> <offset> <len>".into()),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -105,6 +108,29 @@ fn inherited(file: &File) -> Result<(), String> {
 #[cfg(not(unix))]
 fn inherited(_: &File) -> Result<(), String> {
     Err("a child that inherits the descriptor is a probe of Unix".into())
+}
+
+/// The first byte of the file at `path`, read through a map of it each time a line comes.
+fn map(path: &str) -> Result<(), String> {
+    let file = open(path)?;
+    #[cfg(unix)]
+    let first = {
+        let map = hardwood_probes::maps::Map::of(&file, 1).map_err(|error| format!("{path}: {error}"))?;
+        move || map.byte(0)
+    };
+    #[cfg(windows)]
+    let first = {
+        let view = hardwood_probes::views::View::of(&file, 1).map_err(|error| format!("{path}: {error}"))?;
+        move || view.read(0, 1)[0]
+    };
+    // The file is closed, and the map is what is left of it in this process.
+    drop(file);
+    say("mapped")?;
+    for line in std::io::stdin().lock().lines() {
+        line.map_err(|error| error.to_string())?;
+        say(&first().to_string())?;
+    }
+    Ok(())
 }
 
 fn linger() -> Result<(), String> {

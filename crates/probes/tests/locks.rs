@@ -53,6 +53,11 @@ struct Holder {
 impl Holder {
     /// Start the helper as `command` on the file at `path`, and wait until it says it holds the lock.
     fn start(command: &[&str], path: &Path) -> Holder {
+        Holder::start_until(command, path, "held")
+    }
+
+    /// Start the helper as `command` on the file at `path`, and wait until it says `ready`.
+    fn start_until(command: &[&str], path: &Path, ready: &str) -> Holder {
         let mut process = Command::new(env!("CARGO_BIN_EXE_hardwood-probe"))
             .arg(command[0])
             .arg(path)
@@ -64,7 +69,7 @@ impl Holder {
         let says = BufReader::new(process.stdout.take().expect("its output is piped"));
         let hears = process.stdin.take().expect("its input is piped");
         let mut holder = Holder { process, says, hears };
-        assert_eq!(holder.said(), "held");
+        assert_eq!(holder.said(), ready);
         holder
     }
 
@@ -86,8 +91,18 @@ impl Holder {
 
     /// Whether the child it started is alive: a line sent to it is answered.
     fn child_answers(&mut self) -> bool {
-        writeln!(self.hears, "are you there").and_then(|()| self.hears.flush()).expect("the child is sent a line");
-        self.said() == "here"
+        self.answers() == "here"
+    }
+
+    /// What it, or a child with its input and output, says to a line.
+    fn answers(&mut self) -> String {
+        writeln!(self.hears, "are you there").and_then(|()| self.hears.flush()).expect("it is sent a line");
+        self.said()
+    }
+
+    /// Whether it is still running.
+    fn lives(&mut self) -> bool {
+        self.process.try_wait().expect("it is asked after").is_none()
     }
 }
 
@@ -258,6 +273,80 @@ fn observed_of_closing(claim: &str, held: usize) {
         "observed {claim}: of 400 locks closed and not unlocked while children were started, {held} were still held straight after"
     );
     writeln!(std::io::stderr(), "{line}").expect("what was seen is written");
+}
+
+/// What a process's own lock file has to survive: being removed, by an opener that found its owner gone, while
+/// other processes still have it open, mapped or locked. What was seen that the system does not promise.
+///
+/// One process holds the file locked and another has it mapped and closed. The file is removed. On Unix that
+/// always works and the name is gone at once; Windows is asked and what it does is given back, since the design
+/// treats removing as tidying and is safe whether or not it happens.
+struct Removal {
+    /// Removing was refused while a process had the file mapped.
+    refused_while_mapped: Option<String>,
+    /// Once removed, the name could not be opened.
+    name_gone_at_once: bool,
+}
+
+fn a_lock_file_is_removed_under_processes_that_have_it_open(name: &str) -> Removal {
+    let path = file(name);
+    std::fs::write(&path, [7]).expect("the file is written");
+    let mut mapper = Holder::start_until(&["map"], &path, "mapped");
+    let mut holder = Holder::start(&["hold"], &path);
+
+    let mut refused_while_mapped = None;
+    if let Err(error) = std::fs::remove_file(&path) {
+        if cfg!(unix) {
+            panic!("a file was not removed while another process had it open: {error}");
+        }
+        refused_while_mapped = Some(error.to_string());
+        // The map still gives the file, and so does the name.
+        assert_eq!(mapper.answers(), "7");
+        assert!(open(&path).metadata().is_ok());
+        // With the map gone, and the file still open and locked by the other process, it is removed.
+        let Holder { mut process, hears, .. } = mapper;
+        drop(hears);
+        process.wait().expect("the mapping process ends");
+        std::fs::remove_file(&path).expect("the file is removed while another process has it open and locked");
+        mapper = Holder::start_until(&["linger"], &path, "lingering");
+    } else {
+        // The process that mapped it goes on reading it.
+        assert_eq!(mapper.answers(), "7");
+    }
+    let name_gone_at_once = std::fs::File::open(&path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    // The process that holds it locked is none the worse.
+    assert!(holder.lives() && mapper.lives());
+    holder.kill();
+    Removal { refused_while_mapped, name_gone_at_once }
+}
+
+// holds: os.lock-file-removed.linux
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_is_removed_under_processes_that_have_it_open_mapped_and_locked() {
+    let removal = a_lock_file_is_removed_under_processes_that_have_it_open("lock-file-removed");
+    assert!(removal.refused_while_mapped.is_none() && removal.name_gone_at_once);
+}
+
+// holds: os.lock-file-removed.macos
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_is_removed_under_processes_that_have_it_open_mapped_and_locked() {
+    let removal = a_lock_file_is_removed_under_processes_that_have_it_open("lock-file-removed");
+    assert!(removal.refused_while_mapped.is_none() && removal.name_gone_at_once);
+}
+
+// holds: os.lock-file-removed.windows
+#[cfg(windows)]
+#[test]
+fn a_file_is_removed_under_a_process_that_has_it_open_and_locked() {
+    let removal = a_lock_file_is_removed_under_processes_that_have_it_open("lock-file-removed");
+    let seen = format!(
+        "observed os.lock-file-removed.windows: removed while another process had it mapped: {}; its name gone at once: {}",
+        removal.refused_while_mapped.map_or("yes".to_string(), |error| format!("no ({error})")),
+        if removal.name_gone_at_once { "yes" } else { "no" },
+    );
+    writeln!(std::io::stderr(), "{seen}").expect("what was seen is written");
 }
 
 // holds: os.lock-per-open.linux

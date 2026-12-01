@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use hardwood_probes::views::{Reserved, View};
+use hardwood_probes::{PAST_THE_DATA, try_lock, try_lock_range, try_lock_shared, unlock, unlock_range};
 
 /// The system's allocation granularity, which a view's address and a chunk's size are multiples of.
 const CHUNK: usize = 64 * 1024;
@@ -101,4 +102,43 @@ fn a_reserved_range_takes_a_file_that_grows_without_moving_what_is_mapped() {
     }
     assert_eq!(reserved.mapped(), 4 * CHUNK);
     assert_eq!(read_at(&path, 10, 18), b"in the first chunk");
+}
+
+/// A `LockFileEx` lock is more than a lock: it refuses `ReadFile` and `WriteFile` of the bytes it covers to every
+/// other handle. A process's own lock file is where its reader slots are, which the writer reads, so the design
+/// takes its locks on a byte past anything a file holds, and reads and writes its files through views besides.
+// holds: os.lock-range.windows
+#[test]
+fn a_lock_refuses_reads_and_writes_of_the_bytes_it_covers_and_leaves_a_view_alone() {
+    use std::io::Write as _;
+    let (path, holder) = file("lock-range", CHUNK as u64);
+    let mut other = File::options().read(true).write(true).open(&path).expect("the file opens");
+    let read = |other: &mut File| {
+        other.seek(SeekFrom::Start(0)).expect("the file seeks");
+        other.read_exact(&mut [0; 16])
+    };
+    let write = |other: &mut File| {
+        other.seek(SeekFrom::Start(32)).expect("the file seeks");
+        other.write_all(b"written under a lock")
+    };
+
+    // Over the bytes the file has: another handle can neither read nor write them, in this process or any.
+    assert!(try_lock_range(&holder, 0, CHUNK as u64, false).expect("the lock is asked for"));
+    assert!(read(&mut other).is_err(), "a read of locked bytes through another handle was let through");
+    assert!(write(&mut other).is_err(), "a write of locked bytes through another handle was let through");
+    // A view is not a read of the file, and is let through.
+    let mut view = View::of(&other, CHUNK).expect("a file with locked bytes is mapped");
+    view.write(64, b"through a view");
+    assert_eq!(view.read(64, 14), b"through a view");
+    unlock_range(&holder, 0, CHUNK as u64).expect("the lock is let go");
+
+    // Past the data, where the design takes it: nothing is refused but another lock.
+    assert!(try_lock(&holder).expect("the lock is asked for"));
+    read(&mut other).expect("a read is let through beside a lock past the data");
+    write(&mut other).expect("a write is let through beside a lock past the data");
+    assert!(!try_lock_shared(&other).expect("the lock is asked for"), "a lock past the data was shared");
+    assert!(!try_lock_range(&other, PAST_THE_DATA, 1, false).expect("the lock is asked for"));
+    assert_eq!(other.metadata().expect("the file is asked after").len(), CHUNK as u64, "the lock grew the file");
+    unlock(&holder).expect("the lock is let go");
+    assert!(try_lock_shared(&other).expect("the lock is asked for"));
 }

@@ -14,8 +14,9 @@
 use std::fs::File;
 use std::io;
 
-/// Take the lock the design uses on this system over the whole of `file`, exclusively and without waiting:
-/// an open-file-description lock on Linux, `flock` on other Unix systems, `LockFileEx` on Windows.
+/// Take the lock the design uses on this system on `file`, exclusively and without waiting: an
+/// open-file-description lock on Linux and `flock` on other Unix systems, over the whole file, and `LockFileEx` on
+/// Windows, over one byte past the data (`PAST_THE_DATA`).
 ///
 /// `Ok(false)` if another open of the file holds it, exclusively or shared.
 pub fn try_lock(file: &File) -> io::Result<bool> {
@@ -36,6 +37,27 @@ pub fn try_lock_shared(file: &File) -> io::Result<bool> {
 /// and not unlocked can stay held for that long.
 pub fn unlock(file: &File) -> io::Result<()> {
     lock::unlock(file)
+}
+
+/// Where the design's locks are taken on Windows: one byte, far past anything a file holds.
+///
+/// A `LockFileEx` lock is not only a lock. It refuses `ReadFile` and `WriteFile` of the range it covers to every
+/// other handle, and a process's own lock file is also where its reader slots are. A lock may cover bytes a file
+/// does not have, so it is taken where there is nothing to read.
+#[cfg(windows)]
+pub const PAST_THE_DATA: u64 = 1 << 62;
+
+/// Take a `LockFileEx` lock over `len` bytes of `file` from `from`, without waiting. `Ok(false)` if another open
+/// holds a lock there that this one cannot be held beside.
+#[cfg(windows)]
+pub fn try_lock_range(file: &File, from: u64, len: u64, shared: bool) -> io::Result<bool> {
+    lock::try_lock_range(file, from, len, shared)
+}
+
+/// Let go of the lock this open of `file` holds over exactly that range.
+#[cfg(windows)]
+pub fn unlock_range(file: &File, from: u64, len: u64) -> io::Result<()> {
+    lock::unlock_range(file, from, len)
 }
 
 /// Let a process this one starts inherit the file's descriptor, which the design never does: a file is opened
@@ -125,22 +147,39 @@ mod lock {
     };
     use windows_sys::Win32::System::IO::OVERLAPPED;
 
+    use super::PAST_THE_DATA;
+
+    /// Where a range starts, as the two calls are told it.
+    fn starting(from: u64) -> OVERLAPPED {
+        // SAFETY: `OVERLAPPED` is integers and a null handle, for which all zeroes is a value.
+        let mut at: OVERLAPPED = unsafe { std::mem::zeroed() };
+        at.Anonymous.Anonymous.Offset = from as u32;
+        at.Anonymous.Anonymous.OffsetHigh = (from >> 32) as u32;
+        at
+    }
+
     pub(crate) fn try_lock(file: &File, shared: bool) -> io::Result<bool> {
+        try_lock_range(file, PAST_THE_DATA, 1, shared)
+    }
+
+    pub(crate) fn unlock(file: &File) -> io::Result<()> {
+        unlock_range(file, PAST_THE_DATA, 1)
+    }
+
+    pub(crate) fn try_lock_range(file: &File, from: u64, len: u64, shared: bool) -> io::Result<bool> {
         // A lock that is not asked for as exclusive is shared.
         let kind = if shared { 0 } else { LOCKFILE_EXCLUSIVE_LOCK };
-        // SAFETY: `OVERLAPPED` is integers and a null handle, for which all zeroes is a value. Zero is the offset
-        // the lock starts at.
-        let mut from_the_start: OVERLAPPED = unsafe { std::mem::zeroed() };
-        // SAFETY: the handle is open for as long as `file` is borrowed, and `from_the_start` outlives the call,
-        // which completes before it returns because the handle was not opened for overlapped use.
+        let mut at = starting(from);
+        // SAFETY: the handle is open for as long as `file` is borrowed, and `at` outlives the call, which
+        // completes before it returns because the handle was not opened for overlapped use.
         let taken = unsafe {
             LockFileEx(
                 file.as_raw_handle(),
                 kind | LOCKFILE_FAIL_IMMEDIATELY,
                 0,
-                u32::MAX,
-                u32::MAX,
-                &raw mut from_the_start,
+                len as u32,
+                (len >> 32) as u32,
+                &raw mut at,
             )
         };
         if taken != 0 {
@@ -153,12 +192,55 @@ mod lock {
         }
     }
 
-    pub(crate) fn unlock(file: &File) -> io::Result<()> {
-        // SAFETY: as in `try_lock`: all zeroes is an `OVERLAPPED`, and zero the offset the lock starts at.
-        let mut from_the_start: OVERLAPPED = unsafe { std::mem::zeroed() };
-        // SAFETY: the handle is open for as long as `file` is borrowed, and `from_the_start` outlives the call.
-        let done = unsafe { UnlockFileEx(file.as_raw_handle(), 0, u32::MAX, u32::MAX, &raw mut from_the_start) };
+    pub(crate) fn unlock_range(file: &File, from: u64, len: u64) -> io::Result<()> {
+        let mut at = starting(from);
+        // SAFETY: the handle is open for as long as `file` is borrowed, and `at` outlives the call.
+        let done = unsafe { UnlockFileEx(file.as_raw_handle(), 0, len as u32, (len >> 32) as u32, &raw mut at) };
         if done != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+}
+
+/// A file mapped into this process on a Unix system, for the probes that need one to be.
+#[cfg(unix)]
+pub mod maps {
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+
+    /// The first `len` bytes of a file, mapped shared and for reading.
+    pub struct Map {
+        at: *mut libc::c_void,
+        len: usize,
+    }
+
+    impl Map {
+        /// Map the first `len` bytes of `file`, which it has.
+        pub fn of(file: &File, len: usize) -> io::Result<Map> {
+            // SAFETY: the system chooses the address, the descriptor is open for as long as `file` is borrowed,
+            // and a mapping that fails is reported and not used.
+            let at = unsafe {
+                libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0)
+            };
+            if at == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(Map { at, len }) }
+        }
+
+        /// The byte at `offset`.
+        ///
+        /// # Panics
+        ///
+        /// If it is not in the map.
+        pub fn byte(&self, offset: usize) -> u8 {
+            assert!(offset < self.len);
+            // SAFETY: the offset was checked to lie inside the mapping, which is readable until `self` drops.
+            unsafe { self.at.cast::<u8>().add(offset).read_volatile() }
+        }
+    }
+
+    impl Drop for Map {
+        fn drop(&mut self) {
+            // SAFETY: the range is the one `mmap` gave, and nothing reads it after this.
+            unsafe { libc::munmap(self.at, self.len) };
+        }
     }
 }
 

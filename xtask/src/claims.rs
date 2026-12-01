@@ -210,6 +210,31 @@ const CLAIMS: &[Claim] = &[
         "On Windows, a `LockFileEx` lock is free as soon as it is unlocked, whatever children its process is starting.",
         &[by(0, Os)],
     ),
+    claim(
+        "os.lock-file-removed.linux",
+        "On Linux, a file is removed while other processes have it open, mapped and locked; they go on using it, and \
+         its name is gone at once.",
+        &[by(1, Os)],
+    ),
+    claim(
+        "os.lock-file-removed.macos",
+        "On macOS, a file is removed while other processes have it open, mapped and locked; they go on using it, and \
+         its name is gone at once.",
+        &[by(1, Os)],
+    ),
+    claim(
+        "os.lock-file-removed.windows",
+        "On Windows, a file every open of which shares deletion is removed while another process has it open and \
+         locked, and that process goes on using it. Whether it is removed while mapped is read here, and the design \
+         does not lean on it.",
+        &[by(1, Os)],
+    ),
+    claim(
+        "os.lock-range.windows",
+        "On Windows, a `LockFileEx` lock refuses `ReadFile` and `WriteFile` of the bytes it covers to every other \
+         handle and leaves a mapped view alone; taken on a byte past the data, it refuses nothing but another lock.",
+        &[by(1, Os)],
+    ),
     // The tree and the page store.
     claim(
         "tree.matches-reference",
