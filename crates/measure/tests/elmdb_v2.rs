@@ -54,14 +54,15 @@ fn the_small_trace_loads_with_its_indexes_and_a_step_adds_the_rows_it_makes() {
     let mut trace = Trace::new(shape);
     let mut elmdb = loaded(&env, &mut trace);
     assert_eq!(elmdb.entities().expect("the rows are counted"), u64::from(shape.entities));
-    // An entry a row in the index on status; and the messages' texts are in both of their indexes.
+    // The index on status holds a key a status while no more than 256 rows have each; and the messages' texts are
+    // in both of their indexes.
     let [by_status, by_term, by_trigram] = elmdb.indexes().expect("the indexes are counted");
-    assert_eq!(by_status, u64::from(shape.entities));
+    assert_eq!(by_status, u64::from(shape.index_values));
     assert!(by_term > 1000 && by_trigram > 1000, "{by_term} and {by_trigram}");
 
     let before = elmdb.entities().expect("counted");
     let mut made = 0;
-    for _ in 0..50 {
+    for _ in 0..250 {
         let plan = elmdb.plan(&trace.step()).expect("a step is planned");
         // The step's own transaction, and under it a handler's child, a command's, a batch's and a flush's.
         assert_eq!(deepest(&plan), 4);
@@ -74,9 +75,14 @@ fn the_small_trace_loads_with_its_indexes_and_a_step_adds_the_rows_it_makes() {
         assert_eq!(rows.gets, 2 * (rows.puts - of(&plan.acts, Db::ExtId).puts));
         elmdb.run(&plan).expect("a step is put");
     }
-    assert!(made > 0, "fifty steps made no row");
+    assert!(made > 1000, "the steps made {made} rows");
     assert_eq!(elmdb.entities().expect("counted"), before + made as u64);
-    assert_eq!(elmdb.indexes().expect("counted")[0], before + made as u64);
+    // By now each status has more than 256 rows: its holders are in buckets, one a range of 256 entity keys,
+    // under a key of its own that holds only how many.
+    let ranges = (before + made as u64).div_ceil(256);
+    let by_status = elmdb.indexes().expect("counted")[0];
+    let statuses = u64::from(shape.index_values);
+    assert!((statuses + ranges..=statuses * (1 + ranges)).contains(&by_status), "{by_status} keys, {ranges} ranges");
 }
 
 #[test]

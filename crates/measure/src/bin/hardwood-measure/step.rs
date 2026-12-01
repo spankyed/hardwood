@@ -95,7 +95,8 @@ mod unix {
                  one it begins and commits to flush its indexes, so {} children in all under the step's own \
                  transaction. A row made is a get and a put of the sequence, the external id put if absent, the \
                  row and its place in the list of its type; a row changed is read twice and put again; an index \
-                 entry moved is a get and a put or a delete. The step ends with the commit sequence, the commit \
+                 entry made or moved is, for each value, a get and a put of the value's count and of the bucket \
+                 of 256 entity keys the row is in. The step ends with the commit sequence, the commit \
                  log's entry and its trim. The step is made by the trace, and what it asks of LMDB planned, before \
                  the clock starts",
                 handlers * 4
@@ -103,9 +104,8 @@ mod unix {
             command,
             conditions,
             "This is what elmdb v2 asks of LMDB for a step, with elmdb's sizes and none of elmdb's own work above \
-             it, so it is a floor. Three things are assumed. A value index entry is a get and a put of one small \
-             key: elmdb's value index is posting buckets of 256 keys, which were not read, and a step moves an \
-             entry in one handler of eight and makes one in half. The fourth child transaction, the one for \
+             it, so it is a floor. Three things are assumed. The index on status is one value index over the rows of every \
+             type; whether the app's schema compiles to exactly that was not determined. The fourth child transaction, the one for \
              flushing indexes, is included though it was not confirmed that elmdb opens it when no index has \
              anything pending. And what a handler writes is the trace's: one row of 60 to 310 bytes, half of them \
              changes to a row that is there. apack-state's own checks run on an older elmdb, where a level is an \

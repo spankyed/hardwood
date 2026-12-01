@@ -17,8 +17,8 @@
 //! out. A baseline taken through it is a floor for what elmdb pays.
 //!
 //! What is assumed, and a reading through it has to say:
-//! - A value index is lowered as a get and a put of one small key an entry. elmdb's is posting buckets of 256 keys
-//!   with rules for promoting and demoting, which was not read.
+//! - The index on status is one value index over the rows of every type, in one pooled database. Whether the
+//!   app's `"indexes": ["status"]` compiles to exactly that was not determined.
 //! - The sizes of a text index's shared values are formulas over what this has put in the same bucket, not
 //!   elmdb's encodings: a block 18 bytes and 3 a document, positions 1 byte and 8 a document and 1.5 an
 //!   occurrence. The cursor walks that recompute a term's bounds are left out.
@@ -45,6 +45,8 @@ const COMPRESS_DOCUMENT: usize = 128;
 const ROW_HEADER: usize = 40;
 /// The commit log keeps this many commits (`COMMIT_LOG_WINDOW`).
 const LOG_WINDOW: u64 = 4096;
+/// A value index keeps a value's holders under the value itself while there are no more than this many.
+const INLINE_HOLDERS: usize = 256;
 /// The one kind of link a trace makes.
 const LINK_KIND: [u8; 2] = [0, 1];
 
@@ -242,6 +244,8 @@ pub struct ElmdbV2<'env> {
     buckets: HashMap<u64, Bucket>,
     /// The trigram index: how many entities of a block hold each trigram.
     trigram_holders: HashMap<([u8; 3], u64), usize>,
+    /// The value index: for each status, how many entities of each range of 256 keys hold it.
+    status_holders: HashMap<Vec<u8>, BTreeMap<u64, usize>>,
 }
 
 fn be(number: u64) -> [u8; 8] {
@@ -335,6 +339,7 @@ impl<'env> ElmdbV2<'env> {
             term_documents: Vec::new(),
             buckets: HashMap::new(),
             trigram_holders: HashMap::new(),
+            status_holders: HashMap::new(),
         })
     }
 
@@ -743,16 +748,9 @@ impl<'env> ElmdbV2<'env> {
             acts.push(Act::Get(Db::Meta, Self::index_state(0)));
         }
         for entry in entries {
-            // Assumed: a get and a put of the entry. elmdb's value index is posting buckets, which were not read.
             match entry {
-                Op::Put { key, .. } => {
-                    acts.push(Act::Get(Db::ValueIndex, key.clone()));
-                    acts.push(Act::Put(Db::ValueIndex, key.clone(), vec![0; 8]));
-                }
-                Op::Delete { key, .. } => {
-                    acts.push(Act::Get(Db::ValueIndex, key.clone()));
-                    acts.push(Act::Delete(Db::ValueIndex, key.clone()));
-                }
+                Op::Put { key, .. } => self.value_index(acts, entity, key, true)?,
+                Op::Delete { key, .. } => self.value_index(acts, entity, key, false)?,
                 other => return Err(io::Error::other(format!("not an index entry: {other:?}"))),
             }
         }
@@ -762,6 +760,56 @@ impl<'env> ElmdbV2<'env> {
             self.trigram_index(acts, entity, &old, &new);
         }
         Self::done(acts, nested);
+        Ok(())
+    }
+
+    /// An entity put into the value index under a value, or taken out (`elmdb-projections/src/value.rs`,
+    /// `insert_posting` 458-500, `apply_delta` 659-675).
+    ///
+    /// Under the value alone is either every entity that holds it, 3 bytes and 8 a holder, while no more than 256
+    /// do; or, past that, 9 bytes of how many. Past that the holders are in buckets, one for each range of 256
+    /// entity keys, a byte a holder. So an entry is a get and a put of the value's own key and, for a value many
+    /// hold, of one bucket. A value's 257th holder moves them all into buckets, and its fall back to 256 moves
+    /// them back.
+    fn value_index(&mut self, acts: &mut Vec<Act>, entity: u64, key: &[u8], holds: bool) -> io::Result<()> {
+        const DB: Db = Db::ValueIndex;
+        // The value is what the trace's key has between its last two strokes, before the row's number.
+        let before = key.len().checked_sub(9).map(|at| &key[..at]).ok_or_else(|| unknown("an index entry", key))?;
+        let value = before.rsplit(|byte| *byte == b'/').next().unwrap_or_default();
+        // A string in a key: a tag, its bytes, and two bytes that end it.
+        let encoded = [&[0x05][..], value, &[0, 0]].concat();
+        let main = [&[0x01][..], &encoded].concat();
+        let bucket_of = |range: u64| [&[0x05][..], &encoded, &be(range)].concat();
+        let ranges = self.status_holders.entry(value.to_vec()).or_default();
+        let before: usize = ranges.values().sum();
+        let here = ranges.entry(entity >> 8).or_default();
+        *here =
+            if holds { *here + 1 } else { here.checked_sub(1).ok_or_else(|| unknown("an entry to take out", key))? };
+        let here = *here;
+        if here == 0 {
+            ranges.remove(&(entity >> 8));
+        }
+        let after = if holds { before + 1 } else { before - 1 };
+        acts.push(Act::Get(DB, main.clone()));
+        if before > INLINE_HOLDERS || after > INLINE_HOLDERS {
+            acts.push(Act::Get(DB, bucket_of(entity >> 8)));
+        }
+        if after > INLINE_HOLDERS && before <= INLINE_HOLDERS {
+            // The 257th holder: every holder goes into the bucket of its range.
+            for (range, holders) in ranges.iter() {
+                acts.push(Act::Put(DB, bucket_of(*range), vec![0; *holders]));
+            }
+        } else if after <= INLINE_HOLDERS && before > INLINE_HOLDERS {
+            // Back to 256: the buckets go, and the holders are under the value again.
+            acts.push(Act::Walk(DB, [&[0x05][..], &encoded].concat()));
+            for range in ranges.keys().copied().chain((here == 0).then_some(entity >> 8)) {
+                acts.push(Act::Delete(DB, bucket_of(range)));
+            }
+        } else if after > INLINE_HOLDERS {
+            acts.push(put_or_delete(DB, bucket_of(entity >> 8), (here > 0).then_some(here)));
+        }
+        let under = if after > INLINE_HOLDERS { 9 } else { 3 + 8 * after };
+        acts.push(put_or_delete(DB, main, (after > 0).then_some(under)));
         Ok(())
     }
 
