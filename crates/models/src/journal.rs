@@ -118,6 +118,8 @@ pub struct Protocol {
     /// Reading starts at the run of consecutive segments that ends at the highest-numbered one, not at the
     /// lowest-numbered segment there is.
     pub read_from_the_newest_run: bool,
+    /// A segment is made only once the creation of every segment before it is synced.
+    pub segments_made_one_at_a_time: bool,
 }
 
 impl Protocol {
@@ -134,6 +136,7 @@ impl Protocol {
         segment_durable_before_use: true,
         segment_sealed_before_roll: true,
         read_from_the_newest_run: true,
+        segments_made_one_at_a_time: true,
     };
 }
 
@@ -306,6 +309,8 @@ pub enum Action {
         pages: u8,
         /// The deleted segments that are back, a bit each.
         back: u8,
+        /// The segments whose creation was not synced that are there all the same, a bit each.
+        made: u8,
     },
     /// Recovery's next step.
     Recover(RecoveryStep),
@@ -323,8 +328,9 @@ pub struct State {
     refused: bool,
     /// The newest commit a writer has reused pages up to: no tree before it is whole.
     reused: Id,
-    /// A deleted segment has come back after a power loss.
+    /// A deleted segment has come back after a power loss, and one whose creation was not synced has stayed.
     came_back: bool,
+    stayed: bool,
     /// A writer has replayed a dead writer's record.
     mended: bool,
     spent: Spent,
@@ -729,13 +735,25 @@ impl Database {
         }
     }
 
-    fn power_loss(&self, state: &mut State, journal: u16, pages: u8, back: u8) {
+    fn power_loss(&self, state: &mut State, journal: u16, pages: u8, back: u8, made: u8) {
         for (bit, at) in state.unsynced().into_iter().enumerate() {
             if journal & (1 << bit) != 0 {
                 state.sync_position(at);
             }
         }
-        state.segments.retain(|segment| segment.on_disk);
+        // A creation that was not synced is there or not, as a deletion is.
+        let mut unmade = 0;
+        let mut stayed = false;
+        state.segments.retain_mut(|segment| {
+            if segment.on_disk {
+                return true;
+            }
+            segment.on_disk = made & (1 << unmade) != 0;
+            unmade += 1;
+            stayed |= segment.on_disk;
+            segment.on_disk
+        });
+        state.stayed |= stayed;
         for (bit, segment) in std::mem::take(&mut state.deleted).into_iter().enumerate() {
             if back & (1 << bit) != 0 {
                 state.came_back = true;
@@ -804,6 +822,7 @@ impl Model for Database {
             refused: false,
             reused: 0,
             came_back: false,
+            stayed: false,
             mended: false,
             spent: Spent::default(),
             serials: 1,
@@ -835,12 +854,16 @@ impl Model for Database {
             let unmade = state.segments.iter().any(|segment| !segment.on_disk);
             // A power loss with nothing unsynced, straight after one, changes nothing.
             if !fresh || journal > 0 || pages != 0 || unmade || !state.deleted.is_empty() {
-                for back in 0..(1u8 << state.deleted.len()) {
+                // Every subset of what is not synced: the segments deleted, the segments made, the journal
+                // positions, and the commits' pages.
+                let unmade = state.segments.iter().filter(|segment| !segment.on_disk).count();
+                for (back, made) in (0..(1u8 << state.deleted.len()))
+                    .flat_map(|back| (0..(1u8 << unmade)).map(move |made| (back, made)))
+                {
                     for journal in 0..(1u16 << journal) {
-                        // Every subset of the commits whose pages are not yet on disk.
                         let mut kept = pages;
                         loop {
-                            actions.push(Action::PowerLoss { journal, pages: kept, back });
+                            actions.push(Action::PowerLoss { journal, pages: kept, back, made });
                             if kept == 0 {
                                 break;
                             }
@@ -900,7 +923,8 @@ impl Model for Database {
                 }
             }
         }
-        if spent.segments < bounds.segments {
+        let all_made = state.segments.iter().all(|segment| segment.on_disk);
+        if spent.segments < bounds.segments && (all_made || !self.protocol.segments_made_one_at_a_time) {
             actions.push(Action::MakeSegment);
         }
         if state.segments.iter().any(|segment| !segment.on_disk) || !state.deleted.is_empty() {
@@ -1021,9 +1045,9 @@ impl Model for Database {
                 state.spent.die_alls += 1;
                 self.close(&mut state);
             }
-            Action::PowerLoss { journal, pages, back } => {
+            Action::PowerLoss { journal, pages, back, made } => {
                 state.spent.power_losses += 1;
-                self.power_loss(&mut state, journal, pages, back);
+                self.power_loss(&mut state, journal, pages, back, made);
             }
             Action::Recover(step) => {
                 let at = state.recovery.expect("recovery is running");
@@ -1162,6 +1186,11 @@ pub mod holds {
     /// A deleted segment came back after a power loss, and the database opened.
     pub fn a_deleted_segment_comes_back(state: &State) -> bool {
         state.came_back && state.recovery.is_none()
+    }
+
+    /// A segment whose creation was not synced was still there after a power loss, and the database opened.
+    pub fn an_unsynced_segment_stays(state: &State) -> bool {
+        state.stayed && state.recovery.is_none()
     }
 
     /// Two checkpoints are under way at once.
@@ -1374,6 +1403,7 @@ mod tests {
         let report = check(&design(bounds))
             .sometimes("a segment is deleted", holds::a_segment_is_deleted)
             .sometimes("a deleted segment comes back", holds::a_deleted_segment_comes_back)
+            .sometimes("an unsynced segment stays", holds::an_unsynced_segment_stays)
             .sometimes("recovery starts mid-chain", holds::recovery_starts_mid_chain)
             .sometimes("recovery reads across segments", holds::recovery_reads_across_segments)
             .run();
@@ -1432,6 +1462,15 @@ mod tests {
         let report = check(&database).run();
         assert!(matches!(report.finding, Finding::Broken { .. }), "{report}");
         broken(report);
+    }
+
+    /// A creation that is not synced is there or not after a power loss. Two made at once can leave the second
+    /// without the first, and the newest run is then an empty segment with the whole database behind a gap.
+    #[test]
+    fn two_segments_made_at_once_can_leave_a_gap_that_hides_the_database() {
+        let bounds = Bounds { power_losses: 1, segments: 2, ..NONE };
+        let database = without(|rules| rules.segments_made_one_at_a_time = false, bounds);
+        assert_eq!(always(&database, "every crash opens", holds::every_crash_opens), "every crash opens");
     }
 
     #[test]
