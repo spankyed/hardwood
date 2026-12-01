@@ -5,19 +5,26 @@
 //! this holds a commit to that from outside: from the pages that were free when it began, and the writes the
 //! simulated file saw it make.
 //!
-//! **The rule, as the kernel states it.** A commit's pages are counted, the pages of values that lie in pages of
-//! their own among them. If one free extent holds them all, they are all in the smallest such extent, one after
-//! another, but for the gap a page that gave way can leave. If none does, the commit is given the largest free
-//! extents first and then the end of the file; a value that no one of those runs holds takes a run of its own.
+//! **The rule, as the design states it.** A commit's pages are counted. If one free extent holds them all, they
+//! are all in the smallest such extent, one after another, but for the gap a page that gave way can leave. If
+//! none does, its values and its other pages are placed apart. Each key or value that lies in several pages of
+//! its own is a run, and is given the smallest free extent that holds it, the longest first, or the end of the
+//! file where none does. The other pages, which go one at a time, are then given the largest extents left,
+//! largest first, and the end of the file for the rest.
 //!
 //! **What is held here**, each a thing that can be seen from outside:
 //!
 //! - a page is written only where one was free, or past the end the file had: never over a page in use;
 //! - if a free extent could hold everything the commit wrote with room for the gap, everything is in one extent,
 //!   within a span no longer than what was written and the gap, and no smaller extent could have held it;
-//! - if none could hold what was written, the file grows only when the free extents were used up, unless a value
-//!   of several pages had nowhere among them to go; and the tree's own pages lie in no more runs than the free
-//!   extents force, which is how many of the largest of them it takes to hold those pages.
+//! - if none could hold what was written, each run of several is whole in one free extent or whole past the end,
+//!   and what is left free once they are placed is, extent for extent, as long as the rule leaves it: so none
+//!   went past the end with an extent that held it, and none broke a longer extent than it had to;
+//! - and the pages that go one at a time are past the end only when no free extent is left, and lie in no more
+//!   runs than the extents left force, which is how many of the largest of them it takes to hold those pages.
+//!
+//! Which pages are a run of several is not guessed from the writes: it is what a walk of the commit finds
+//! lying in pages of its own (`Walked::runs`).
 
 use std::collections::BTreeSet;
 
@@ -33,6 +40,9 @@ pub struct Taken {
     pub end: u64,
     /// Each write it made: its first page and how many pages.
     pub writes: Vec<(u64, u64)>,
+    /// Each run of pages the commit it made reaches that holds a key's or a value's bytes: its first page and
+    /// how many. The runs of several that it wrote are its values.
+    pub values: Vec<(u64, u64)>,
 }
 
 /// Pages as extents: runs of pages one after another.
@@ -88,44 +98,56 @@ pub fn in_runs(taken: &Taken) -> Result<(), String> {
         // An extent that holds what was written and may not hold what was counted: either way is the rule's.
         return Ok(());
     }
-    // No extent held them. The tree's own pages are written one at a time. A write of several pages is a value's,
-    // and so is the one page written straight after it where it ends: the value's last, which is not full.
-    let mut of_values: BTreeSet<u64> = BTreeSet::new();
-    let mut value_ends = None;
-    for (first, pages) in &taken.writes {
-        if *pages > 1 || (*pages == 1 && value_ends == Some(*first)) {
-            of_values.extend(*first..first + pages);
-            value_ends = Some(first + pages);
-        } else {
-            value_ends = None;
+    // No extent held them: the values and the other pages are placed apart.
+    let mut values: Vec<(u64, u64)> =
+        taken.values.iter().copied().filter(|(first, pages)| *pages > 1 && written.contains(first)).collect();
+    // The longest first; and of values as long as each other, those in a free extent before those past the end,
+    // since which of them the rule put where cannot be seen and does not matter.
+    values.sort_unstable_by_key(|(first, pages)| (core::cmp::Reverse(*pages), *first >= taken.end));
+    let of_values: BTreeSet<u64> = values.iter().flat_map(|(first, pages)| *first..first + pages).collect();
+    if let Some(page) = of_values.iter().find(|page| !written.contains(page)) {
+        return Err(format!("page {page} is of a value the commit wrote, and the commit did not write it"));
+    }
+    // What the rule leaves free once the values are placed, as the lengths of the extents: the longest value
+    // first, each from the smallest extent that holds it, which is left shorter by it, or from the end.
+    let mut ruled: Vec<u64> = taken.free.iter().map(|(_, pages)| *pages).collect();
+    for (first, pages) in &values {
+        let past = *first >= taken.end;
+        if !past && within(*first) != within(first + pages - 1) {
+            return Err(format!("a value of {pages} pages at page {first} is not whole in one free extent"));
+        }
+        match ruled.iter_mut().filter(|held| **held >= *pages).min() {
+            Some(held) if past => {
+                return Err(format!(
+                    "a value of {pages} pages went past the end of the file with {held} pages free one after another"
+                ));
+            }
+            Some(held) => *held -= pages,
+            None if past => {}
+            None => return Err(format!("a value of {pages} pages is at page {first}, and the rule has it at the end")),
         }
     }
+    ruled.retain(|pages| *pages > 0);
+    ruled.sort_unstable_by(|one, other| other.cmp(one));
+    let free: BTreeSet<u64> = taken.free.iter().flat_map(|(first, pages)| *first..first + pages).collect();
+    let after: BTreeSet<u64> = free.difference(&of_values).copied().collect();
+    let mut left: Vec<u64> = extents(&after).iter().map(|(_, pages)| *pages).collect();
+    left.sort_unstable_by(|one, other| other.cmp(one));
+    if left != ruled {
+        return Err(format!(
+            "the values were placed so that the free extents left are of {left:?} pages, and the rule leaves {ruled:?}"
+        ));
+    }
+    // The pages that go one at a time.
     let of_the_tree: BTreeSet<u64> = written.difference(&of_values).copied().collect();
-    let left: Vec<(u64, u64)> = taken
-        .free
-        .iter()
-        .copied()
-        .filter(|(first, pages)| (*first..first + pages).any(|page| !written.contains(&page)))
-        .collect();
-    let a_value_past_the_end = of_values.iter().any(|page| *page >= taken.end);
-    if of_the_tree.iter().any(|page| *page >= taken.end) && !left.is_empty() {
-        return Err(format!(
-            "a page of the tree went past the end of the file with {} free extents not used up",
-            left.len()
-        ));
+    let unused = after.difference(&written).count();
+    if of_the_tree.iter().any(|page| *page >= taken.end) && unused > 0 {
+        return Err(format!("a page of the tree went past the end of the file with {unused} free pages not used"));
     }
-    if grew && !left.is_empty() && !a_value_past_the_end {
-        return Err(format!(
-            "the file grew with {} free extents not used up, and no value of several pages to force it",
-            left.len()
-        ));
-    }
-    // In no more runs than the free space forces: the tree's pages, in the largest free extents first, would lie
-    // in so many runs, and they lie in no more than that and the gap.
-    let mut sizes: Vec<u64> = taken.free.iter().map(|(_, pages)| *pages).collect();
-    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    // In no more runs than the free space forces: in the largest extents left first, they would lie in so many
+    // runs, and they lie in no more than that and the gap.
     let (mut to_place, mut forced) = (of_the_tree.len() as u64, 0);
-    for size in sizes {
+    for size in left {
         if to_place == 0 {
             break;
         }
@@ -137,7 +159,7 @@ pub fn in_runs(taken: &Taken) -> Result<(), String> {
     // A page that gave way is counted and not written, and can cut one run in two.
     if lie_in > forced + 1 {
         return Err(format!(
-            "the tree's {} pages lie in {lie_in} runs, and the free extents force no more than {forced}",
+            "the tree's {} pages lie in {lie_in} runs, and the free extents left force no more than {forced}",
             of_the_tree.len()
         ));
     }
@@ -149,7 +171,11 @@ mod tests {
     use super::{Taken, in_runs};
 
     fn taken(free: &[(u64, u64)], end: u64, writes: &[(u64, u64)]) -> Taken {
-        Taken { free: free.to_vec(), end, writes: writes.to_vec() }
+        valued(free, end, writes, &[])
+    }
+
+    fn valued(free: &[(u64, u64)], end: u64, writes: &[(u64, u64)], values: &[(u64, u64)]) -> Taken {
+        Taken { free: free.to_vec(), end, writes: writes.to_vec(), values: values.to_vec() }
     }
 
     #[test]
@@ -180,27 +206,52 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_no_extent_holds_uses_the_largest_first_and_then_the_end() {
+    fn a_commit_no_extent_holds_puts_its_single_pages_in_the_largest_first_and_then_the_end() {
         let free = [(1, 1), (74, 7)];
         // Ninety-six pages: the seven, the one, and the rest at the end.
         let mut writes: Vec<(u64, u64)> = (74..81).chain([1]).chain(106..194).map(|page| (page, 1)).collect();
         assert_eq!(in_runs(&taken(&free, 106, &writes)), Ok(()));
         // The end used with the extent of one left free.
         writes.retain(|(first, _)| *first != 1);
-        assert!(in_runs(&taken(&free, 106, &writes)).unwrap_err().contains("not used up"));
-        // Unless what went to the end was a value of several pages, which the one page could not hold.
-        let value = [(74, 1), (75, 1), (76, 1), (77, 1), (78, 1), (79, 1), (80, 1), (106, 5)];
-        assert_eq!(in_runs(&taken(&free, 106, &value)), Ok(()));
-        // A page of the tree at the end with an extent left free.
-        let free = [(10, 2), (20, 6)];
-        let past: Vec<(u64, u64)> = (10..12).chain(100..110).map(|page| (page, 1)).collect();
-        assert!(in_runs(&taken(&free, 100, &past)).is_err());
-        // Six pages of the tree, and a value of four at the end. Three extents of two would hold the six: put in
-        // five places they are in more runs than the free extents force, and in those three they are not.
+        assert!(in_runs(&taken(&free, 106, &writes)).unwrap_err().contains("not used"));
+        // Six pages in five places, with three extents of two that held them.
         let free = [(7, 1), (52, 1), (96, 2), (105, 1), (107, 2), (110, 2), (114, 1), (117, 1)];
         let scattered = [(7, 1), (118, 3), (121, 1), (52, 1), (105, 1), (114, 1), (96, 1), (97, 1)];
-        assert!(in_runs(&taken(&free, 118, &scattered)).unwrap_err().contains("lie in 5 runs"));
+        assert!(in_runs(&valued(&free, 118, &scattered, &[(118, 4)])).unwrap_err().contains("lie in 5 runs"));
         let together = [(118, 3), (121, 1), (96, 1), (97, 1), (107, 1), (108, 1), (110, 1), (111, 1)];
-        assert_eq!(in_runs(&taken(&free, 118, &together)), Ok(()));
+        assert_eq!(in_runs(&valued(&free, 118, &together, &[(118, 4)])), Ok(()));
+    }
+
+    #[test]
+    fn a_commit_no_extent_holds_keeps_each_value_the_smallest_extent_that_holds_it() {
+        let free = [(10, 2), (20, 3), (30, 6)];
+        // Eight single pages and a value of two, which is written as a page and a page. The value takes the
+        // extent of two, and the single pages the six and then the three.
+        let singles: Vec<(u64, u64)> = (30..36).chain(20..22).map(|page| (page, 1)).collect();
+        let with = |value: &[(u64, u64)]| [value, &singles[..]].concat();
+        assert_eq!(in_runs(&valued(&free, 100, &with(&[(10, 1), (11, 1)]), &[(10, 2)])), Ok(()));
+        // A run the walk found that this commit did not write is none of its values.
+        assert_eq!(in_runs(&valued(&free, 100, &with(&[(10, 1), (11, 1)]), &[(10, 2), (50, 9)])), Ok(()));
+        // The value in the extent of six, which the single pages wanted.
+        let broken: Vec<(u64, u64)> =
+            [(30, 1), (31, 1)].into_iter().chain((32..36).chain(20..23).chain([10]).map(|page| (page, 1))).collect();
+        assert!(in_runs(&valued(&free, 100, &broken, &[(30, 2)])).unwrap_err().contains("the rule leaves"));
+        // The value at the end, with an extent that held it.
+        let past: Vec<(u64, u64)> =
+            [(100, 2)].into_iter().chain((30..36).chain(20..22).map(|page| (page, 1))).collect();
+        assert!(in_runs(&valued(&free, 100, &past, &[(100, 2)])).unwrap_err().contains("went past the end"));
+        // Two values as long as each other, one extent that holds one: either is in it and the other at the end.
+        let pair = [(100, 1), (101, 1), (10, 1), (11, 1)];
+        assert_eq!(in_runs(&valued(&[(10, 2)], 100, &pair, &[(100, 2), (10, 2)])), Ok(()));
+        // A value of seven has no extent, and is at the end.
+        let long: Vec<(u64, u64)> = [(100, 7)].into_iter().chain((30..36).map(|page| (page, 1))).collect();
+        assert_eq!(in_runs(&valued(&[(10, 2), (30, 6)], 100, &long, &[(100, 7)])), Ok(()));
+        // A value across two free extents that touch nothing is in neither whole.
+        let across = [(11, 1), (12, 1), (30, 1), (31, 1), (32, 1), (33, 1), (34, 1), (35, 1), (20, 1), (21, 1)];
+        assert!(in_runs(&valued(&[(10, 2), (12, 1), (20, 3), (30, 6)], 100, &across, &[(11, 2)])).is_err());
+        // The longest is placed first: values of five and three with extents of five and six take the five and
+        // the six, where the three first would have taken the five and sent the five to the six.
+        let two = [(40, 5), (50, 3), (53, 1), (54, 1), (55, 1), (100, 1)];
+        assert_eq!(in_runs(&valued(&[(40, 5), (50, 6)], 100, &two, &[(40, 5), (50, 3)])), Ok(()));
     }
 }

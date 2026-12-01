@@ -408,9 +408,10 @@ fn every_commit_takes_its_pages_in_runs() {
     use hardwood_checks::{Subject, draw};
     use hardwood_reference::{Answer, Op};
 
-    let (mut commits, mut in_one_extent, mut over_several, mut grew) = (0, 0, 0, 0);
+    let (mut commits, mut in_one_extent, mut over_several, mut grew, mut apart) = (0, 0, 0, 0, 0);
     for (drawing, seeds, steps) in [
         (Drawing::of(&KINDS), 1..=20_u64, 500),
+        (Drawing::of(&KINDS), 21..=24, 4_000),
         (Drawing::many_trees(&KINDS), 1..=2, 4_000),
         (Drawing::deep(&KINDS), 1..=3, 8_000),
     ] {
@@ -423,20 +424,27 @@ fn every_commit_takes_its_pages_in_runs() {
                 if *op != Op::Commit || !matches!(answer, Answer::Committed(_)) {
                     continue;
                 }
-                let taken = Taken { writes: kernel.written(), ..free };
+                let walked = kernel.account().unwrap_or_else(|what| panic!("seed {seed}, step {step}: {what}"));
+                let taken = Taken { writes: kernel.written(), values: walked.runs, ..free };
+                let written: Vec<u64> = taken.writes.iter().map(|(first, _)| *first).collect();
+                let valued = taken.values.iter().any(|(first, pages)| *pages > 1 && written.contains(first));
                 in_runs(&taken).unwrap_or_else(|what| panic!("seed {seed}, step {step}: {what}\n{taken:?}"));
                 let wrote: u64 = taken.writes.iter().map(|(_, pages)| pages).sum();
                 let held_them = taken.free.iter().any(|(_, pages)| *pages >= wrote + 2);
                 commits += 1;
                 in_one_extent += u64::from(wrote > 1 && held_them);
-                over_several += u64::from(wrote > 1 && !held_them && !taken.free.is_empty());
+                let several = wrote > 1 && !taken.free.iter().any(|(_, pages)| *pages >= wrote);
+                over_several += u64::from(several && !taken.free.is_empty());
+                apart += u64::from(several && taken.free.len() > 1 && valued);
                 grew += u64::from(taken.writes.iter().any(|(first, pages)| first + pages > taken.end));
             }
         }
     }
-    // Commits of both kinds were held: those a free extent held whole, and those that took several and the end.
+    // Commits of each kind were held: those a free extent held whole, those none held, and of those the ones
+    // with a value of several pages to place apart from the rest and more than one free extent to choose from.
     assert!(
-        commits > 300 && in_one_extent > 50 && over_several > 20 && grew > 50,
-        "{commits} commits: {in_one_extent} in one extent, {over_several} over several, {grew} grew the file"
+        commits > 300 && in_one_extent > 50 && over_several > 20 && grew > 50 && apart > 20,
+        "{commits} commits: {in_one_extent} in one extent, {over_several} over several, {apart} of them with values \
+         to place apart, {grew} grew the file"
     );
 }

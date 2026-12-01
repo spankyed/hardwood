@@ -165,7 +165,7 @@ impl Kernel {
         let waiting = space.queued().filter(|(commit, _)| *commit <= oldest).map(|(_, extent)| extent);
         let pages: BTreeSet<u64> =
             space.free().chain(waiting).flat_map(|(first, pages)| first..first + pages).collect();
-        Taken { free: runs::extents(&pages), end: self.db.store().end(), writes: Vec::new() }
+        Taken { free: runs::extents(&pages), end: self.db.store().end(), ..Taken::default() }
     }
 
     /// The pages the file was asked to write since its log was last forgotten, as each write's first page and
