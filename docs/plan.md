@@ -190,13 +190,14 @@ What the second round's models found, each now a rule in [design.md](design.md) 
 | Staged values | What the second checkpoint of a freed extent's wait is for. After one, every recovery replays the delete, and a value no commit reads again is safe. A fall back replays the commits before the delete too, and one that reads the value finds another's bytes | `staging`: an extent given out after one checkpoint; one checkpoint is enough where no commit reads a value |
 | Checkpoints | A checkpoint must count toward that wait from its commit, not from its record. A value deleted while the checkpoint was being taken is still linked in its tree | `staging`: a checkpoint counted for what was freed while it was taken |
 | Recovery | "Pages stay unreusable from the checkpoint before the one recovery started from" gave out less after a fall back than the run before had. An extent that run gave out, to a value whose link is in the tail, was still waiting when replay linked it. Recovery counts every checkpoint the journal records | `staging`: a fall back that forgets the newest checkpoint |
+| The explorer | The staging model visits one state for those that differ only in which extent or writer is which. That every state there is has its stand-in among the states visited, and nothing else is visited, is a test, and each part of the state left out of the renaming fails it. Checked independently in review first | `staging`: the states visited stand for every state there is |
 
 And what they show holds that the first design could not: two checkpointers with no protocol between them; an open
 that syncs nothing and, after a clean close, writes nothing; every commit a reader saw surviving every process
 dying; no extent left held by a writer that is gone.
 
-What the models do not cover: a failed write, a sync of the journal or of a staged value's bytes that lies, damage
-to the medium, a record that spans segments, merges of half-empty leaves, extents of more than one unit, a fall back
+What the models do not cover: a failed write, a sync of the journal that lies, a sync of a staged value's bytes that
+lies (which nothing recovers from: [design.md](design.md), the failure table), damage to the medium, a record that spans segments, merges of half-empty leaves, extents of more than one unit, a fall back
 past two checkpoints that do not verify, and more than two or three of anything. The
 content hash is a check made at run time, not an ordering, so no model has it.
 

@@ -835,9 +835,11 @@ pub mod holds {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::holds;
     use super::{Protocol, Staging, Wait};
-    use crate::explore::{Check, Finding};
+    use crate::explore::{Check, Finding, Model as _, reached};
 
     fn check(model: &Staging) -> Check<'_, Staging> {
         Check::new(model)
@@ -955,6 +957,27 @@ mod tests {
             .run();
         report.assert_holds();
         eprintln!("staging: fall back twice: {} states, depth {}", report.states, report.depth);
+    }
+
+    /// The states visited are exactly the states there are, each made the one that stands for it. A part of the
+    /// state that names an extent or a writer and is left out of the renaming fails this.
+    ///
+    /// Two sets of bounds, small enough to visit unreduced, that between them fill every such part: two writers,
+    /// a death and a lease lost with the power in one; a read, a delete and a checkpoint whose sync lies in the
+    /// other. And a protocol that breaks, whose broken states have to be stood for too.
+    #[test]
+    fn the_states_visited_stand_for_every_state_there_is_and_for_no_other() {
+        let writers = Staging { commits: 1, values: 2, deaths: 1, power_losses: 1, ..NONE };
+        let checkpoints = Staging { commits: 1, values: 1, reads: 1, deletes: 1, ..NONE };
+        let checkpoints = Staging { checkpoints: 2, lying_syncs: 1, power_losses: 1, ..checkpoints };
+        let broken = without(|rules| rules.allocator_honours_leases = false, writers);
+        for model in [writers, checkpoints, broken] {
+            let (each, one) = (reached(&model, false), reached(&model, true));
+            eprintln!("staging: {} states, {} visited for them", each.len(), one.len());
+            assert!(one.len() * 4 < each.len(), "{} for {}", one.len(), each.len());
+            let stood: HashSet<_> = each.into_iter().map(|state| model.canonical(state)).collect();
+            assert!(stood == one, "the states visited are not the ones that stand for the states there are");
+        }
     }
 
     #[test]
