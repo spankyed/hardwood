@@ -10,5 +10,8 @@ publish.workspace = true
 [dependencies]
 hardwood-format = { path = "../format" }
 
+[dev-dependencies]
+hardwood-sim = { path = "../sim" }
+
 [lints]
 workspace = true
