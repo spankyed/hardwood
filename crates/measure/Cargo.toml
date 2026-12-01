@@ -22,6 +22,9 @@ undocumented_unsafe_blocks = "deny"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
+# zstd at the version elmdb v2 uses, for the baselines: elmdb compresses a row and a large field at level 1, and a
+# baseline that put them uncompressed would put the wrong sizes and leave the compressing out.
+zstd = "0.14.3"
 
 # LMDB, at the version and with the build feature elmdb v2 links it with, for the baselines. It is linked here and
 # nowhere else in this repository.

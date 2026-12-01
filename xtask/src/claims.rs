@@ -115,6 +115,20 @@ const CLAIMS: &[Claim] = &[
         &[by(1, Model), by(2, Sim)],
     ),
     claim(
+        "poison.recovers-with-processes-attached",
+        "After a sync fails, recovery runs with every process still attached: no read is given that it had its \
+         hands on, no commit is made by a process attached before it or to a state it is part-way through, and it \
+         waits for no process that is idle.",
+        &[by(1, Model), by(2, Sim)],
+    ),
+    claim(
+        "sync.failed-is-not-believed",
+        "Nothing is acknowledged durable on the strength of a sync of bytes an earlier sync failed on: after a \
+         failed sync, every page since the last checkpoint and the journal's unsynced stretch are written again \
+         before a sync of them counts.",
+        &[by(1, Model), by(2, Sim)],
+    ),
+    claim(
         "replay.spares-staged-extents",
         "Replay never gives a commit an extent a staged value was written into, a commit it replays reads what was \
          linked there, a fall back included, and no extent is left held by a writer that is gone.",
