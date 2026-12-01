@@ -272,7 +272,7 @@ Indexes split into two classes by what they cost a commit. Cheap ones are update
 | Synchronous | Unique, value, collation order | Every entry. Unique has to be | Nothing |
 | Materialized | Text, trigram, vector, rank | A few small keys in the index's delta tree, plus the entity's forward record | Folding the delta into immutable segments; merging segments |
 
-**One function.** Every index change is `apply(entity, old forward record, new row)`. A commit calls it for the rows it writes. Catch-up calls it for the entities on primary leaves stamped since the index's watermark, and a rebuild is catch-up from a watermark of zero. There is no second path, and none of them reads the journal, so trimming the journal can't strand an index.
+**One function.** Every index change is `apply(entity, old forward record, new row)`. A commit calls it for the rows it writes, and what it writes to the index is journaled with them. Building an index over data that is already there calls it for every entity, into a tree built aside in leased extents; the entities on primary leaves stamped since the build began are then caught up, and the tree is linked. A rebuild is that same build. There is no second path.
 
 **The delta tree.** Ordinary small keys, such as term then entity, or a pending vector. A watch's dependence on it is a tracked key range like any other, exact to the term.
 
