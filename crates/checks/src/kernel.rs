@@ -19,7 +19,7 @@
 
 use hardwood_kernel::store;
 use hardwood_kernel::tree::{self, Db, Error};
-use hardwood_reference::{Answer, At, Field, Kind, Layout, Op, Refusal};
+use hardwood_reference::{Answer, At, Field, Kind, Layout, Op, Reference, Refusal};
 use hardwood_sim::{Refusing, Sim};
 
 use crate::Subject;
@@ -201,4 +201,77 @@ impl Kernel {
             }
         }
     }
+}
+
+/// Stop every operation of a list at every one of its calls in turn, and hold the kernel to the reference at
+/// each stop. How many stops were made.
+///
+/// A rate refuses some call of some operation. The call that matters is one particular call of one operation,
+/// and a rate may never fall on it. This asks the question of each: for each operation, and for each number of
+/// calls the system could let through before refusing one, the list is asked afresh up to that operation, the
+/// system is told to refuse the call with so many before it, and the operation is asked. If it was stopped,
+/// everything a read can see is held to what the reference has, which has not been asked the operation; the
+/// operation is asked again and answers as the reference does; and everything is read once more. When an
+/// operation gets through without reaching the call to be refused, it has no more calls to stop it at.
+///
+/// # Errors
+///
+/// Where the kernel was not the reference: the operation, how many calls were let through, and what differed.
+pub fn stopped_at_every_call(page_size: u32, ops: &[Op], kinds: &[Kind]) -> Result<u64, String> {
+    let mut stops = 0;
+    for (nth, op) in ops.iter().enumerate() {
+        for through in 0.. {
+            let said = |what: &str| format!("operation {nth}, {op:?}, stopped after {through} calls: {what}");
+            let (mut reference, mut kernel) = (Reference::new(lift), Kernel::new(page_size));
+            for before in &ops[..nth] {
+                let answers = (reference.ask(before), kernel.once(before).ok());
+                if answers.1.as_ref() != Some(&answers.0) {
+                    return Err(said(&format!("with nothing refused, {before:?} is not as the reference")));
+                }
+            }
+            let same = |reference: &mut Reference, kernel: &mut Kernel, when: &str| {
+                for read in crate::sweep(reference, kinds) {
+                    let answers = (reference.ask(&read), kernel.once(&read).ok());
+                    if answers.1.as_ref() != Some(&answers.0) {
+                        let (expected, got) = answers;
+                        return Err(format!(
+                            "{when}, {read:?} answers {got:?} where the reference answers {expected:?}"
+                        ));
+                    }
+                }
+                Ok(())
+            };
+            kernel.db.store_mut().file_mut().refuse_after(Some(through));
+            let first = kernel.once(op);
+            let reached = !kernel.db.store().file().is_to_refuse();
+            kernel.db.store_mut().file_mut().refuse_after(None);
+            match first {
+                Err(Failed::Otherwise(failed)) => return Err(said(&failed)),
+                Err(Failed::Refused) => {
+                    stops += 1;
+                    same(&mut reference, &mut kernel, "stopped, and before it is asked again")
+                        .map_err(|what| said(&what))?;
+                    let answers = (reference.ask(op), kernel.once(op).ok());
+                    if answers.1.as_ref() != Some(&answers.0) {
+                        let (expected, got) = answers;
+                        return Err(said(&format!(
+                            "asked again it answers {got:?} where the reference answers {expected:?}"
+                        )));
+                    }
+                    same(&mut reference, &mut kernel, "asked again and through").map_err(|what| said(&what))?;
+                }
+                Ok(answer) => {
+                    if answer != reference.ask(op) {
+                        return Err(said("it got through and is not as the reference"));
+                    }
+                    if reached {
+                        // The call was refused and the kernel went on as if it had not been.
+                        return Err(said("a call was refused under it and it answered all the same"));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(stops)
 }

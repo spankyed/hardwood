@@ -115,6 +115,8 @@ struct Kept {
     drawn: u64,
     /// Kinds of call to refuse the next of, whatever the seed says.
     next: Vec<Call>,
+    /// How many calls of any kind are let through before one is refused, if one is to be.
+    after: Option<u64>,
 }
 
 /// A file in memory.
@@ -142,7 +144,7 @@ impl Sim {
 
     /// An empty file that refuses as `refusing` says.
     pub fn refusing(refusing: Refusing) -> Sim {
-        let kept = Kept { log: Vec::new(), drawn: refusing.seed, next: Vec::new() };
+        let kept = Kept { log: Vec::new(), drawn: refusing.seed, next: Vec::new(), after: None };
         Sim { bytes: Vec::new(), synced: Vec::new(), refusing, held_off: false, kept: RefCell::new(kept) }
     }
 
@@ -165,10 +167,22 @@ impl Sim {
         self.kept.get_mut().next.push(call);
     }
 
+    /// Refuse one call, of whatever kind it is: the one with `after` calls before it, counted from now. `None`
+    /// takes that back, if it has not come yet. It is how an operation is stopped at each of its calls in turn.
+    pub fn refuse_after(&mut self, after: Option<u64>) {
+        self.kept.get_mut().after = after;
+    }
+
+    /// Whether a call asked for by [`Sim::refuse_after`] is still to come.
+    pub fn is_to_refuse(&self) -> bool {
+        self.kept.borrow().after.is_some()
+    }
+
     /// Stop refusing: from here only a call that is at fault is refused.
     pub fn refuse_no_more(&mut self) {
         self.refusing = Refusing::default();
         self.kept.get_mut().next.clear();
+        self.kept.get_mut().after = None;
     }
 
     /// The file's bytes as they are, written or not yet synced alike.
@@ -212,6 +226,20 @@ impl Sim {
             mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             (mixed ^ (mixed >> 31)).is_multiple_of(u64::from(one_in))
         };
+        let counted = match kept.after {
+            Some(0) => {
+                kept.after = None;
+                true
+            }
+            Some(after) => {
+                kept.after = Some(after - 1);
+                false
+            }
+            None => false,
+        };
+        if counted {
+            return true;
+        }
         match kept.next.iter().position(|next| *next == call) {
             Some(at) => {
                 kept.next.remove(at);

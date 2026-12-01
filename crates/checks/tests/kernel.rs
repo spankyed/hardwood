@@ -140,3 +140,28 @@ fn the_kernel_answers_as_the_reference_when_an_operation_is_stopped_more_than_on
         hold(|| Kernel::refusing_each(4096, refusing, stops), &Drawing::deep(&KINDS), 1..=1, 8_000, lift);
     }
 }
+
+/// Every operation stopped at every one of its calls in turn: at each read, each write, each grow and the sync
+/// of each. Not by a rate, which may never fall on the one call that matters, but each call of each operation,
+/// over lists short enough to ask afresh for every stop.
+#[test]
+fn the_kernel_answers_as_the_reference_stopped_at_every_call_of_every_operation() {
+    use hardwood_checks::draw;
+    use hardwood_checks::kernel::stopped_at_every_call;
+
+    let mut stops = 0;
+    for seed in 1..=30 {
+        let ops = draw(seed, 200, &Drawing::of(&KINDS), lift);
+        stops += stopped_at_every_call(4096, &ops, &KINDS).unwrap_or_else(|what| panic!("seed {seed}: {what}"));
+    }
+    // Hundreds of trees, so that finding one reads the catalog; and runs in order, so that a commit is of many
+    // pages and is stopped at each.
+    for seed in 1..=3 {
+        let ops = draw(seed, 400, &Drawing::many_trees(&KINDS), lift);
+        stops +=
+            stopped_at_every_call(4096, &ops, &KINDS).unwrap_or_else(|what| panic!("many trees, seed {seed}: {what}"));
+        let ops = draw(seed, 700, &Drawing::deep(&KINDS), lift);
+        stops += stopped_at_every_call(4096, &ops, &KINDS).unwrap_or_else(|what| panic!("deep, seed {seed}: {what}"));
+    }
+    assert!(stops > 1_000, "{stops} stops");
+}
