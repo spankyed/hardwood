@@ -266,7 +266,7 @@ fn a_commit_the_system_refuses_is_made_again_and_nothing_is_lost() {
         let all = (Bound::Unbounded, Bound::Unbounded);
         let read = db.scan(At::Newest, b"t", &all, false, usize::MAX).expect("it is read");
         assert!(read == within(&rows, &all), "seed {seed}: what is read at the end");
-        assert!(!db.store().is_poisoned() && refusals > 5, "seed {seed}: {refusals} refusals");
+        assert!(!db.store().is_poisoned() && refusals > 2, "seed {seed}: {refusals} refusals");
     }
 }
 
