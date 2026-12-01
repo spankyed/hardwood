@@ -23,6 +23,7 @@ pub mod explore;
 pub mod failed_sync;
 pub mod journal;
 pub mod poison;
+pub mod progress;
 pub mod reclaim;
 pub mod session;
 pub mod staging;

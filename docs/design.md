@@ -148,7 +148,7 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 
 1. Note the committed sequence number C and its roots.
 2. Sync the data file.
-3. Once C is published durable, and under the writer lock, append a checkpoint record for C, unless a checkpoint as new is already published.
+3. Once C is published durable, and under the writer lock, append a checkpoint record for C, unless a checkpoint as new is already published. The wait is for the durable number to reach C, which only rises, so it ends however fast commits come; waiting instead for a moment when nothing committed is undurable would be waiting for something that comes and goes, and a writer that commits after every sync could keep a checkpoint from ever being taken and the journal from ever being trimmed.
 4. Sync the journal through that record, and publish the checkpoint.
 5. Pages become reusable up to the commit of the *previous* checkpoint, and segments wholly before that commit's record become deletable. The trim point is the commit's record, not the checkpoint's: commits made while the data file was syncing lie between the two, and replay needs them.
 
