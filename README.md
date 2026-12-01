@@ -1,4 +1,4 @@
-# lmdb-rust
+# hardwood
 
 A storage kernel in Rust, in LMDB's lineage: a copy-on-write B+tree read in place through a map, one writer at a
 time, many processes on one set of files. It adds what LMDB's interface cannot give: a commit journal as the point

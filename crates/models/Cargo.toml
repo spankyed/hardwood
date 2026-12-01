@@ -1,5 +1,5 @@
 [package]
-name = "lmdb-rust-models"
+name = "hardwood-models"
 description = "The kernel's protocols as models small enough to visit every state of, and what visits them"
 version.workspace = true
 edition.workspace = true

@@ -41,7 +41,7 @@ pub struct Layer {
 pub const LAYERS: &[Layer] = &[
     Layer {
         dir: "crates/models",
-        package: "lmdb-rust-models",
+        package: "hardwood-models",
         sees: Sees::Std,
         unsafe_code: false,
         deps: &[],
@@ -214,14 +214,14 @@ mod tests {
         let manifest = Manifest::read(
             r#"
             [package]
-            name = "lmdb-rust-sys" # the real system
+            name = "hardwood-sys" # the real system
             version.workspace = true
 
             [lints]
             workspace = true
 
             [dependencies]
-            lmdb-rust-format.workspace = true
+            hardwood-format.workspace = true
             # commented = "1"
 
             [build-dependencies]
@@ -244,9 +244,9 @@ mod tests {
             dependencies = []
             "#,
         );
-        assert_eq!(manifest.package.as_deref(), Some("lmdb-rust-sys"));
+        assert_eq!(manifest.package.as_deref(), Some("hardwood-sys"));
         assert!(manifest.inherits_lints);
-        assert_eq!(manifest.deps, set(&["lmdb-rust-format", "cc", "libc", "windows-sys"]));
+        assert_eq!(manifest.deps, set(&["hardwood-format", "cc", "libc", "windows-sys"]));
         assert_eq!(manifest.dev, set(&["tempfile", "loom"]));
         assert!(manifest.members.is_empty());
     }
@@ -293,14 +293,14 @@ mod tests {
 
     const KERNEL: Layer = Layer {
         dir: "crates/kernel",
-        package: "lmdb-rust-kernel",
+        package: "hardwood-kernel",
         sees: Sees::Alloc,
         unsafe_code: false,
-        deps: &["lmdb-rust-format"],
+        deps: &["hardwood-format"],
         dev: &[],
     };
 
-    const SOUND: &str = "[package]\nname = \"lmdb-rust-kernel\"\n[lints]\nworkspace = true\n[dependencies]\nlmdb-rust-format.workspace = true\n";
+    const SOUND: &str = "[package]\nname = \"hardwood-kernel\"\n[lints]\nworkspace = true\n[dependencies]\nhardwood-format.workspace = true\n";
 
     #[test]
     fn a_crate_as_listed_passes() {
@@ -315,9 +315,9 @@ mod tests {
         let root = repository("unsound", manifest, "//! The kernel.\n");
         let problems = check(&root, &[KERNEL]).expect_err("nothing is as listed");
         let expected = [
-            "crates/kernel is package Some(\"kernel\"), listed as `lmdb-rust-kernel`",
+            "crates/kernel is package Some(\"kernel\"), listed as `hardwood-kernel`",
             "crates/kernel depends on `libc`",
-            "crates/kernel is given `lmdb-rust-format`",
+            "crates/kernel is given `hardwood-format`",
             "crates/kernel tests with `tempfile`",
             "crates/kernel does not inherit the workspace's lints",
             "crates/kernel/src/lib.rs is not `#![no_std]`",
@@ -344,7 +344,7 @@ mod tests {
         assert!(problems[0].starts_with("crates/kernel is not listed"));
         assert!(problems[1].starts_with("the workspace's members are"));
 
-        let missing = Layer { dir: "crates/format", package: "lmdb-rust-format", ..KERNEL };
+        let missing = Layer { dir: "crates/format", package: "hardwood-format", ..KERNEL };
         let problems = check(&root, &[KERNEL, missing]).expect_err("a listed crate is not there");
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].starts_with("the workspace's members are"));

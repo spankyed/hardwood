@@ -1,6 +1,6 @@
 //! What the explorer finds in models whose answers are known without it.
 
-use lmdb_rust_models::explore::{Check, Finding, Model};
+use hardwood_models::explore::{Check, Finding, Model};
 
 /// Two counters, each stepped up to its own top: a grid whose size and depth are known by arithmetic.
 struct Grid {
