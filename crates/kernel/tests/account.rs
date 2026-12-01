@@ -451,3 +451,52 @@ fn a_tree_dropped_whole_is_freed_a_few_pages_a_commit() {
     assert!(db.store().end() <= end + 64, "the file was {end} pages and is {}", db.store().end());
     accounted(&db, &BTreeMap::new(), "written again");
 }
+
+/// A tree cut down until its root has one child gives way to the child, and that to its own. A page that gave
+/// way is used by nothing: one the commit before wrote waits as any page it stopped using does, and one this
+/// commit wrote is free at once.
+#[test]
+fn a_page_that_gives_way_is_accounted_for_whoever_wrote_it() {
+    let row = |n: u32| format!("row/{n:08}").into_bytes();
+    for touched in [false, true] {
+        let said = if touched { "the last branch written again" } else { "the last branch as it was" };
+        let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+        db.begin().expect("no write is open");
+        for n in 0..30_000 {
+            db.put(b"t", &row(n), &[n as u8; 200]).expect("a write is open");
+        }
+        db.commit().expect("it is committed");
+        assert_eq!(db.root(At::Newest).expect("it is there").map(|root| root.height), Some(1));
+        // The last branch is left one leaf, of one row: a branch of one, under a root that has others.
+        db.begin().expect("no write is open");
+        let range = (Bound::Excluded(row(15_000)), Bound::Excluded(row(29_999)));
+        assert_eq!(db.delete_range(b"t", &range), Ok(14_998));
+        db.commit().expect("it is committed");
+        accounted(&db, &BTreeMap::new(), said);
+        let handle = db.hold();
+        // And then the root is left that branch alone, as a page or as what a put has made of it.
+        db.begin().expect("no write is open");
+        if touched {
+            assert_eq!(db.put(b"t", &row(29_999), b"another"), Ok(true));
+        }
+        assert_eq!(db.delete_range(b"t", &(Bound::Unbounded, Bound::Included(row(15_000)))), Ok(15_001));
+        db.commit().expect("it is committed");
+        let holds = BTreeMap::from([(handle, 2)]);
+        accounted(&db, &holds, said);
+        let last = if touched { b"another".to_vec() } else { vec![29_999u32 as u8; 200] };
+        assert_eq!(
+            db.scan(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded), false, 9),
+            Ok(vec![(row(29_999), last)])
+        );
+        // What is left is a leaf and the catalog's: every other page waits or is free.
+        assert_eq!(reached(&db, At::Newest, said).len(), 2, "{said}");
+        assert_eq!(db.count(At::Held(handle), b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(15_002), "{said}");
+        db.let_go(handle).expect("it is held");
+        while db.dropped().count() > 0 {
+            db.begin().expect("no write is open");
+            db.commit().expect("it is committed");
+        }
+        accounted(&db, &BTreeMap::new(), said);
+        assert_eq!(db.space().queued().count(), 0, "{said}");
+    }
+}
