@@ -119,7 +119,12 @@ review stands in for one.
 A check too large for a hosted runner is marked `#[ignore]` with its states and its memory said, and is run by hand at each gate (`cargo test -- --ignored`), its result put on the pull request that passes the gate, until the nightly tier runs it.
 
 From stage 1 on, mutation testing over the kernel is part of every gate: a surviving mutant is killed by a check or
-listed with its reason.
+listed with its reason. The nightly tier runs every mutant of the format and the kernel. What its last whole run
+missed or timed out on is `mutants/missed.txt`, written from that run with the commit it mutated; what may stand is
+`mutants/let-stand.txt`, written by hand, each mutant with why. `cargo xtask gate` fails from stage 1 on unless
+every mutant missed is let stand, every one let stand was missed, each says why, and the commit that was mutated
+is one the gate's commit comes after. A mutant is named as the tool names it with its line and column taken out,
+so an entry does not go stale when lines move.
 
 ## Stage 0
 

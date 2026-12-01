@@ -8,6 +8,7 @@ mod check;
 mod claims;
 mod layers;
 mod ledger;
+mod mutants;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
