@@ -1,0 +1,11 @@
+[package]
+name = "hardwood-format"
+description = "Every on-disk layout, defined once, and the two functions bytes are told apart by"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

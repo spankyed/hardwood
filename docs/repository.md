@@ -66,7 +66,8 @@ What exists today:
 
 | Crate | Holds | Sees | `unsafe` |
 | --- | --- | --- | --- |
-| `crates/kernel` | The kernel, as a machine over what it asks of a system. So far that seam (`system`), as stage 1 needs it, and the two hash functions (`hash`) | `core`, `alloc` | no |
+| `crates/format` | Every on-disk layout, each with its bytes written out beside it, and the two hash functions. So far the sequence number, the data file's header and a page's | `core` | no |
+| `crates/kernel` | The kernel, as a machine over what it asks of a system. So far that seam alone (`system`), as stage 1 needs it | `core`, `alloc` | no |
 | `crates/measure` | The readings: the program that takes one and writes its record into `records/`. LMDB will be linked here and nowhere else, for the baselines | `std`, `libc` | yes |
 | `crates/models` | The explorer, and the protocol models as stage 0 writes them | `std` | no |
 | `crates/reference` | The contract as the simplest program that meets it: an ordered map for each tree and a list of commits. Every operation there is and every answer, which the kernel is checked against | `core`, `alloc` | no |
@@ -78,7 +79,7 @@ crate:
 
 | Crate | Holds | Sees | `unsafe` | Stage |
 | --- | --- | --- | --- | --- |
-| `format` | Every on-disk layout and its golden bytes | `core` | no | 1 |
+| `format` | It is there. To come: the leaf, the branch, the catalog entry, and the journal's records at stage 2 | `core` | no | 1 |
 | `kernel` | Its seam is there. To come: tree, commit, recovery, free space, tracked reads | `core`, `alloc` | no | 1 |
 | `sim` | The simulated system: unsynced writes that survive or tear, processes that die, a schedule and a clock from a seed | `std` | no | 1 |
 | `checks` | The kernel on `sim` against `reference` | `std` | no | 1 |
