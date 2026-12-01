@@ -83,7 +83,7 @@ crate:
 | `checks` | The kernel on `sim` against `reference` | `std` | no | 1 |
 | `sys` | The real system: map, locks, sync, wake | `std`, the system's bindings | yes | 1 |
 | `fuzz/` | Any bytes as a file | `std` | no | 1 |
-| `lmdb-rust` | The door: `Db::open` | `std` | no | 2 |
+| `hardwood` | The door: `Db::open` | `std` | no | 2 |
 | `exemplars` | Each thing elmdb needs, done on the door the way its consumer would | `std`, the door | no | 2 |
 
 Nothing at run time depends on a crate outside this workspace except `sys` on the system's own bindings.

@@ -214,8 +214,6 @@ Not claims yet: each needs a decision before it can be one.
 - How long a reader lease should be. That expiry is on by default is decided.
 - Whether Electron's Crashpad pre-empts the fault handler on macOS. It can only be answered inside Electron, so its
   check will live with elmdb's Node binding.
-- The name. `lmdb-rust` signals the lineage, and the file format and the commit model are not LMDB's. A rename is
-  cheapest before anything depends on it.
 
 ## Decisions made in this repository
 

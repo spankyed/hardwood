@@ -361,4 +361,4 @@ db.changes(cursor)?;                           // the journal, from a cursor
 
 **Licence.** MIT or Apache-2.0, with no C dependency and no third-party notice to ship.
 
-**The name.** `lmdb-rust` signals the lineage. Two things argue for a name of its own before others depend on it: the file format isn't LMDB's, and the journal makes the commit model different from LMDB's in the one way LMDB users rely on most.
+**The name.** Hardwood. It was planned as `lmdb-rust`; the file format and the commit model are not LMDB's, so it has a name of its own. LMDB is the lineage, not the interface.
