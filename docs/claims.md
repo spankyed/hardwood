@@ -13,7 +13,7 @@ Stage 0 is in progress.
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `baseline.durable-commit` | LMDB as elmdb v2 uses it is read for a small durable commit, alone and from four processes at once. | a record | nothing yet |
-| `baseline.streamed-reply` | LMDB as elmdb v2 uses it is read for a streamed reply: 41 appends to a 19 KiB field. | a record | nothing yet |
+| `baseline.streamed-reply` | LMDB as elmdb v2 uses it is read for a streamed reply of 240 flushes ending at 19 KiB, as the app writes one today and as a caller would write one with no workaround. | a record | nothing yet |
 | `baseline.step` | LMDB as elmdb v2 uses it is read for an apack-state step with three nested units and ten handlers. | a record | nothing yet |
 | `baseline.drop-index` | LMDB as elmdb v2 uses it is read for dropping a large index. | a record | nothing yet |
 | `baseline.range-count` | LMDB as elmdb v2 uses it is read for a count over a range. | a record | nothing yet |
