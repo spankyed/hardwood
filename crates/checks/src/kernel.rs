@@ -16,12 +16,15 @@
 //! changed, a commit half written or a node taken apart, then the second asking answers differently or a later
 //! read does, and the harness reports it like any other difference.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use hardwood_kernel::store;
 use hardwood_kernel::tree::{self, Db, Error};
 use hardwood_reference::{Answer, At, Field, Kind, Layout, Op, Reference, Refusal};
 use hardwood_sim::{Refusing, Sim};
 
 use crate::Subject;
+use crate::walk::{self, Said, Walked};
 
 /// The kinds of operation the kernel has: every one there is.
 pub const KINDS: [Kind; 26] = [
@@ -65,6 +68,8 @@ pub struct Kernel {
     again: u64,
     /// How many times one operation may be stopped before refusing is held off for it.
     stops: u32,
+    /// The handles that hold a commit and the number of the commit each holds, for the walk to read each of.
+    held: BTreeMap<u64, u64>,
 }
 
 impl Kernel {
@@ -75,7 +80,7 @@ impl Kernel {
     /// If the kernel will not make one: nothing here refuses it.
     pub fn new(page_size: u32) -> Kernel {
         let db = Db::create(Sim::new(), page_size, *b"held to the ref.").expect("an empty file takes a database");
-        Kernel { db, again: 0, stops: 1 }
+        Kernel { db, again: 0, stops: 1, held: BTreeMap::new() }
     }
 
     /// The same, over a file that refuses calls as `refusing` says from here on. The database is made first, so
@@ -100,6 +105,60 @@ impl Kernel {
     /// The database, for a check to look at its file.
     pub fn db(&self) -> &Db<Sim> {
         &self.db
+    }
+
+    /// Walk the file without the kernel, from the newest commit and from each commit held, and hold every page
+    /// to `space.every-page-accounted` by what the kernel says is free and what it says waits.
+    ///
+    /// # Errors
+    ///
+    /// What the walk found that is not as a tree is, or the first page that is not accounted for once.
+    pub fn account(&self) -> Result<Walked, String> {
+        let file = self.db.store().file().bytes();
+        let root = |at| match self.db.root(at) {
+            Ok(root) => Ok(root.map(|root| (root.child, root.height))),
+            Err(failed) => Err(format!("the kernel would not say a root: {failed:?}")),
+        };
+        let newest = walk::walk(file, root(tree::At::Newest)?).map_err(|what| format!("the newest commit: {what}"))?;
+        let mut held = Vec::new();
+        for handle in self.held.keys() {
+            let walked = walk::walk(file, root(tree::At::Held(*handle))?);
+            held.push(walked.map_err(|what| format!("the commit handle {handle} holds: {what}"))?);
+        }
+        let space = self.db.space();
+        let mut said = Said { end: self.db.store().end(), free: space.free().collect(), waiting: BTreeSet::new() };
+        let mut wait = |page: u64, why: &str| match said.waiting.insert(page) {
+            true => Ok(()),
+            false => Err(format!("page {page} waits twice: the second time {why}")),
+        };
+        // Nothing waits that nothing holds. What a commit stopped using is wanted by the commits before it, so
+        // it waits only while one of those is held: its commit's number is past the oldest commit held, or the
+        // newest if none is.
+        let oldest = self.held.values().copied().min().unwrap_or(self.db.newest());
+        for (commit, (first, pages)) in space.queued() {
+            if commit <= oldest {
+                return Err(format!(
+                    "pages {first} to {} wait for commit {commit}, and the oldest commit held is {oldest}",
+                    first + pages
+                ));
+            }
+            for page in first..first + pages {
+                wait(page, "in the queue")?;
+            }
+        }
+        for (commit, child, levels) in self.db.dropped() {
+            let under = walk::pages_under(file, &child, levels);
+            for page in under.map_err(|what| format!("a subtree commit {commit} stopped using: {what}"))? {
+                wait(page, "under a subtree yet to be taken apart")?;
+            }
+        }
+        walk::accounted(&newest, &held, &said)?;
+        Ok(newest)
+    }
+
+    /// The database, for a check to say what its file refuses next.
+    pub fn db_mut(&mut self) -> &mut Db<Sim> {
+        &mut self.db
     }
 }
 
@@ -173,8 +232,18 @@ impl Kernel {
             Op::Begin => answered(db.begin(), |()| Answer::Done),
             Op::Commit => answered(db.commit(), Answer::Committed),
             Op::Abort => answered(db.abort(), |()| Answer::Done),
-            Op::Hold => Ok(Answer::Held(db.hold())),
-            Op::LetGo(handle) => answered(db.let_go(*handle), |()| Answer::Done),
+            Op::Hold => {
+                let handle = db.hold();
+                self.held.insert(handle, db.newest());
+                Ok(Answer::Held(handle))
+            }
+            Op::LetGo(handle) => {
+                let let_go = db.let_go(*handle);
+                if let_go.is_ok() {
+                    self.held.remove(handle);
+                }
+                answered(let_go, |()| Answer::Done)
+            }
             Op::Savepoint => answered(db.savepoint(), Answer::Mark),
             Op::Rollback(mark) => answered(db.rollback(*mark), |()| Answer::Done),
             Op::Release(mark) => answered(db.release(*mark), |()| Answer::Done),
@@ -217,10 +286,13 @@ impl Kernel {
 /// operation is asked again and answers as the reference does; and everything is read once more. When an
 /// operation gets through without reaching the call to be refused, it has no more calls to stop it at.
 ///
+/// With `cold`, the kernel forgets every page it keeps before each operation that is to be stopped, so that the
+/// operation reads from the file and is stopped at each of those reads too.
+///
 /// # Errors
 ///
 /// Where the kernel was not the reference: the operation, how many calls were let through, and what differed.
-pub fn stopped_at_every_call(page_size: u32, ops: &[Op], kinds: &[Kind]) -> Result<u64, String> {
+pub fn stopped_at_every_call(page_size: u32, ops: &[Op], kinds: &[Kind], cold: bool) -> Result<u64, String> {
     let mut stops = 0;
     for (nth, op) in ops.iter().enumerate() {
         for through in 0.. {
@@ -244,6 +316,12 @@ pub fn stopped_at_every_call(page_size: u32, ops: &[Op], kinds: &[Kind]) -> Resu
                 }
                 Ok(())
             };
+            if cold {
+                // Everything the kernel kept is forgotten, so the operation reads its pages from the file, as one
+                // asked of a database just opened would: each of those reads is one it can be stopped at.
+                kernel.db.forget();
+            }
+            let put_off = kernel.db.put_off();
             kernel.db.store_mut().file_mut().refuse_after(Some(through));
             let first = kernel.once(op);
             let reached = !kernel.db.store().file().is_to_refuse();
@@ -267,11 +345,21 @@ pub fn stopped_at_every_call(page_size: u32, ops: &[Op], kinds: &[Kind]) -> Resu
                     if answer != reference.ask(op) {
                         return Err(said("it got through and is not as the reference"));
                     }
-                    if reached {
+                    // A call refused that the kernel answered past is allowed in one case, which the kernel
+                    // counts: a commit, once made, could not read a page of a subtree an earlier commit dropped
+                    // and left it for the next. The subtree is then still waiting to be taken apart.
+                    let was_put_off =
+                        *op == Op::Commit && kernel.db.put_off() == put_off + 1 && kernel.db.dropped().next().is_some();
+                    if reached && !was_put_off {
                         // The call was refused and the kernel went on as if it had not been.
                         return Err(said("a call was refused under it and it answered all the same"));
                     }
-                    break;
+                    if !reached {
+                        break;
+                    }
+                    // The one read a commit may put off was refused: the commit is made, and has more calls to
+                    // be stopped at.
+                    stops += 1;
                 }
             }
         }

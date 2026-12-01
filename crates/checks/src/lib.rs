@@ -16,6 +16,7 @@
 //! A failure names its seed. A seed that ever failed is kept, with the list it shrank to, and run for ever.
 
 pub mod kernel;
+pub mod walk;
 
 use std::fmt;
 use std::ops::Bound;
