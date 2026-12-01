@@ -61,6 +61,8 @@ pub struct Kernel {
     db: Db<Sim>,
     /// How many times an operation was asked again because the system refused a call under it.
     again: u64,
+    /// How many times one operation may be stopped before refusing is held off for it.
+    stops: u32,
 }
 
 impl Kernel {
@@ -71,7 +73,7 @@ impl Kernel {
     /// If the kernel will not make one: nothing here refuses it.
     pub fn new(page_size: u32) -> Kernel {
         let db = Db::create(Sim::new(), page_size, *b"held to the ref.").expect("an empty file takes a database");
-        Kernel { db, again: 0 }
+        Kernel { db, again: 0, stops: 1 }
     }
 
     /// The same, over a file that refuses calls as `refusing` says from here on. The database is made first, so
@@ -80,6 +82,12 @@ impl Kernel {
         let mut kernel = Kernel::new(page_size);
         kernel.db.store_mut().file_mut().refuse(refusing);
         kernel
+    }
+
+    /// The same, with an operation stopped up to `stops` times before it is let through: what the first try of a
+    /// commit left in the file, pages taken and some written, is there when the second is stopped too.
+    pub fn refusing_each(page_size: u32, refusing: Refusing, stops: u32) -> Kernel {
+        Kernel { stops, ..Kernel::refusing(page_size, refusing) }
     }
 
     /// How many times an operation was asked again because the system refused a call under it.
@@ -136,20 +144,20 @@ enum Failed {
 
 impl Subject for Kernel {
     fn ask(&mut self, op: &Op) -> Result<Answer, String> {
-        match self.once(op) {
-            Ok(answer) => Ok(answer),
-            Err(Failed::Otherwise(failed)) => Err(failed),
-            Err(Failed::Refused) => {
-                self.again += 1;
-                self.db.store_mut().file_mut().hold_off(true);
-                let again = self.once(op);
-                self.db.store_mut().file_mut().hold_off(false);
-                match again {
-                    Ok(answer) => Ok(answer),
-                    Err(Failed::Refused) => Err("the system refused it again, with refusing held off".to_string()),
-                    Err(Failed::Otherwise(failed)) => Err(format!("asked again after a refusal: {failed}")),
-                }
+        for _ in 0..self.stops {
+            match self.once(op) {
+                Ok(answer) => return Ok(answer),
+                Err(Failed::Otherwise(failed)) => return Err(failed),
+                Err(Failed::Refused) => self.again += 1,
             }
+        }
+        self.db.store_mut().file_mut().hold_off(true);
+        let through = self.once(op);
+        self.db.store_mut().file_mut().hold_off(false);
+        match through {
+            Ok(answer) => Ok(answer),
+            Err(Failed::Refused) => Err("the system refused it again, with refusing held off".to_string()),
+            Err(Failed::Otherwise(failed)) => Err(format!("asked again after a refusal: {failed}")),
         }
     }
 }

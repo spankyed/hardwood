@@ -128,3 +128,15 @@ fn what_was_refused_was_asked_again_by_the_hundred() {
     let grows = kernel.db().store().file().asked(Call::Grow);
     assert!(grows.1 > 4, "grows {grows:?}");
 }
+
+/// An operation stopped twice and three times before it gets through. The first try of a commit takes pages and
+/// writes some; the second takes more, further on; and what a read can see is as it was after each.
+#[test]
+fn the_kernel_answers_as_the_reference_when_an_operation_is_stopped_more_than_once() {
+    use hardwood_sim::Refusing;
+    for (one_in, stops) in [(2, 2), (2, 3), (10, 2), (60, 3)] {
+        let refusing = Refusing::every_call(u64::from(one_in), one_in);
+        hold(|| Kernel::refusing_each(4096, refusing, stops), &Drawing::of(&KINDS), 1..=20, 400, lift);
+        hold(|| Kernel::refusing_each(4096, refusing, stops), &Drawing::deep(&KINDS), 1..=1, 8_000, lift);
+    }
+}
