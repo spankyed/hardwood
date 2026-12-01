@@ -8,7 +8,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+hardwood-kernel = { path = "../kernel" }
 hardwood-reference = { path = "../reference" }
+hardwood-sim = { path = "../sim" }
 
 [lints]
 workspace = true
