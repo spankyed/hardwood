@@ -7,6 +7,7 @@
 //! - [`journal`]: commit, durability, checkpoint and recovery, with a process dying or the power going at any step.
 //! - [`staging`]: a staged value's extents under replay and under a fall back.
 //! - [`session`]: which process recovers at open and which joins, under two locks.
+//! - [`poison`]: recovery after a failed sync, with processes still attached.
 //! - [`reclaim`]: when a page may be reused, under readers, leases, the checkpoint and retained roots.
 //! - [`stamps`]: what `changed_since` may conclude from a stamp.
 //!
@@ -16,6 +17,7 @@
 
 pub mod explore;
 pub mod journal;
+pub mod poison;
 pub mod reclaim;
 pub mod session;
 pub mod staging;

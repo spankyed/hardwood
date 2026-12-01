@@ -29,7 +29,7 @@ A database is one data file of fixed-size pages, a journal beside it, and a lock
 
 - **Data file.** A header written once, with a magic value, the format version and the page size, then pages. An unknown version is refused. It holds nothing that says where the database is; that is the journal's. Page size is chosen at creation and doesn't follow the OS.
 - **Journal.** Segment files, each a run of chained records. It is the only root: commits, checkpoints and the start of each session are records in it. [Commit, durability and recovery](#commit-durability-and-recovery) covers it.
-- **Lock file.** Shared memory holding the current commit's roots, an in-progress word, reader slots, the committed, durable and checkpoint sequence numbers, the session's epoch, the extents leased to writers, a poison flag and a wake word. Reached only through atomics.
+- **Lock file.** Shared memory holding the current commit's roots, an in-progress word, reader slots, the committed, durable and checkpoint sequence numbers, the session's epoch, a generation, the extents leased to writers, a poison flag and a wake word. Reached only through atomics.
 
 **Pages**
 
@@ -96,6 +96,14 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 - Sync is `F_FULLFSYNC` on macOS, `fdatasync` on Linux, `FlushFileBuffers` on Windows. `F_BARRIERFSYNC` can be offered as a named weaker level once measured. It orders writes but doesn't promise they are on disk.
 - No commit's durability rests on the data file. Its sync matters to checkpoints alone.
 
+<a id="a-sync-that-fails"></a>**A sync that fails ends the session.** After a sync has failed, a second sync of the same bytes can succeed without writing them: a system may mark the pages clean when it gives up on them, and Linux reports the failure once and then forgets it. So nothing is ever acknowledged on the strength of a later sync of what an earlier one failed on.
+
+- The process whose sync failed sets the poison flag, and no commit is made while it is set.
+- Recovery replays from the last checkpoint the journal records, through the normal write path, which writes every page of every commit since again.
+- It writes again, as it is, the stretch of the journal after the durable sequence number its last record carries. That is every record no successful sync is known to have covered.
+- Both are written through files opened afresh, and the first sync of the session after recovery is of bytes the system has been given again. If that sync fails too, the device is failing and the database stays closed.
+- This does nothing for a sync that returns success and has not written: that is a device that lies, and no check here finds it but a checkpoint that does not verify.
+
 **Sessions and epochs.** A session is the processes that have the database open, from the first that found no other alive until the last is gone. A session's first record is an epoch record, one more than any the journal holds, and it is synced before the session's first commit begins. Sequence numbers carry the epoch, so no sequence number or stamp is ever issued twice, even when unsynced commits were lost. A session that only reads appends nothing.
 
 **Anything big is staged**, so its bytes never enter the journal and never hold the writer lock:
@@ -112,7 +120,7 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 - The same three moves stage a subtree: a bulk load, a restore, a reset or an index segment is built aside in leased extents and linked by a root swap.
 - **What is staged is only as durable as its own sync.** The journal can replay every other commit from its record. A link's record names extents, and what is in them was written once and synced once. The checkpoint before the newest covers a checkpoint's sync that lied; nothing covers a fill's.
 
-**The journal's files.** The journal is a chain of records in numbered segment files. Every record, whatever its kind, carries the chain hash of the one before it, the epoch of the session that appended it, and the durable sequence number known when it was appended. The last is reserved: nothing reads it yet. It is there so that damage past the point reading stops can one day be told from a crash, which a field added later could not do for files that already exist.
+**The journal's files.** The journal is a chain of records in numbered segment files. Every record, whatever its kind, carries the chain hash of the one before it, the epoch of the session that appended it, and the durable sequence number known when it was appended. Recovery reads the last: what a record says was durable when it was appended was covered by a sync that succeeded, and everything after it is the stretch not known durable ([a sync that fails](#a-sync-that-fails)). It is also there so that damage past the point reading stops can one day be told from a crash, which a field added later could not do for files that already exist.
 
 - **It is written only at its tail.** The tail is where the next record goes. It starts again where reading stopped after a crash, and at the head of each segment the journal moves into. A transaction that has no commit record, because its writer died or it gave up part-way, is gone over: the tail goes back to where it began, and what it wrote is written over, never stepped past. Everything from the tail on is dead: it stays where it was until it is written over, and the chain hash keeps any of it from being read as part of the history.
 - **The chain leaves a segment by a seal record** and is read into the next segment only through one. Without it, dead records in what is left of an old segment would hide the segment after it.
@@ -144,6 +152,7 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 4. Open. Only what the checkpoint holds is published as durable; the session's first sync finds the rest. Pages are reusable up to where they were before the crash: the checkpoint before the newest one the journal records, which after a fall back is the one recovery started from.
 
 - **A fall back gives out what the run before could.** The checkpoint that did not verify was that run's newest, and it may have given out an extent on the strength of it, to a value whose link is in the tail. A recovery that counted only the checkpoint it took would have that extent still waiting when it replayed the link. The checkpoint it took is kept whole all the same: nothing freed after its commit is given out.
+- **Recovery because of the flag does not wait for anyone.** When a sync has failed, every process is still there with the database open, and some are doing nothing and will not look at a flag until they next act. So the lock file carries a generation, and a process is attached under one. The process that finds the flag takes the recovery lock and the writer lock, raises the generation, and only then recovers. From the raise on, every process attached under the old generation is expired, whatever it is doing: a read ends by checking the generation, as it ends by checking its own slot, and is refused if it has moved; a writer checks the generation and the flag once it holds the writer lock, and does not commit if either is against it. An expired process lets the database go and attaches again by the ordinary way in. An idle one harms nothing and finds out when it next acts.
 - **A checkpoint that did not verify is tried again by the next recovery.** Whether it verifies is a matter of what the pages hold when they are read, and what its sync lied about may have reached the disk since.
 - **An open after a clean close does nothing.** A clean close ends in a checkpoint, so the next open finds nothing to replay, writes nothing and syncs nothing.
 - **Recovery can read the page cache.** On the boot the processes died in, what it reads may not be on disk yet. That is safe because nothing it writes, and nothing the session after it writes, can undo what the disk holds.
@@ -155,7 +164,8 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 | A writer dies mid-commit, others alive | The in-progress word is set. The next writer writes over a record at the tail that is not whole, or replays and publishes a whole one, then clears the word | Readers never saw it. A whole record is a commit |
 | Every process dies, the power stays on | Recovery, as above, from the page cache | Every commit a reader could have seen is there |
 | The power goes | Recovery, as above | Every commit acknowledged durable is there, plus any later ones whose records reached disk in order |
-| A sync of the journal fails | Poison flag for every process; no further commits; recovery at next open | An error on that commit. Nothing later is acknowledged |
+| A sync of the journal fails | The poison flag is set and no commit is made past it. The next process to act recovers, with the others still attached: it replays from the last checkpoint and writes the journal's unsynced stretch again before any sync of it is believed | An error on that commit. Every other process finds itself expired at its next operation and attaches again. Nothing is acknowledged that the failed sync was to cover |
+| A checkpoint's sync of the data file fails | The checkpoint is not recorded and the flag is set. Recovery replays from the checkpoint before, which writes every page since again | The same |
 | A page write fails | Nothing: the record was not appended | An error on that transaction |
 | An append to the journal fails | Poison, as above | "Committed or unknown", never "aborted" |
 | A checkpoint's sync of the data file returns without writing | The checkpoint does not verify, and recovery starts from the one before | Nothing: a longer open after the next crash |
@@ -195,7 +205,7 @@ Every cross-process wait is on a lock the kernel releases at death, or on a word
 
 - **Slots.** Each process claims a block of reader slots once, held by that process's own lock file. Starting a read is one atomic store and a re-check; ending it stores zero. Blocks are added on demand, so there is no reader limit to hit.
 - **Idle readers hold nothing.** A pooled read transaction pins no snapshot between uses. v1 recorded an idle cached reader growing a 1.6 MB file to 52 MB; that can't happen here.
-- **Reader leases, on by default.** A snapshot older than its lease is marked expired by the writer, which may then reuse its pages. Every read operation ends with one atomic check of its own slot, so an expired reader gets `SNAPSHOT_EXPIRED`, never stale bytes. File growth is bounded even when a caller forgets a snapshot. Every error path and the fault handler check the slot first, so an expired reader that lands on a reused or punched page reports expiry and poisons nothing. Backups don't use leases; they take a retained root.
+- **Reader leases, on by default.** A snapshot older than its lease is marked expired by the writer, which may then reuse its pages. Every read operation ends with one atomic check of its own slot and of the generation, so an expired reader gets `SNAPSHOT_EXPIRED`, never stale bytes. File growth is bounded even when a caller forgets a snapshot. Every error path and the fault handler check the slot first, so an expired reader that lands on a reused or punched page reports expiry and poisons nothing. Backups don't use leases; they take a retained root.
 - **Oldest reader.** Computed once per write transaction, not once per page allocation.
 
 **Writers**
@@ -314,7 +324,7 @@ Precedent: Lucene and Tantivy segments for text; FreshDiskANN and LanceDB for ve
 
 ## Verification
 
-Every guarantee has a check that fails if the guarantee breaks, and the protocol models are written before the code they model. The models of the journal (commit, checkpoint and recovery), of staged values, of opening, of reclamation and of stamps are in `crates/models`, and each rule above that a model was run without is a test there.
+Every guarantee has a check that fails if the guarantee breaks, and the protocol models are written before the code they model. The models of the journal (commit, checkpoint and recovery), of staged values, of opening, of recovery after a failed sync, of reclamation and of stamps are in `crates/models`, and each rule above that a model was run without is a test there.
 
 | Guarantee | Held by |
 | --- | --- |
