@@ -33,10 +33,10 @@ A database is one data file of fixed-size pages, a journal beside it, and a lock
 
 **Pages**
 
-- **Header:** kind, entry count, a checksum, and the *stamp*: the sequence number of the commit that wrote the page. Sixteen bytes. The checksum is CRC32C of the page as it lies.
+- **Header:** kind, entry count, a checksum, and the *stamp*: the sequence number of the commit that wrote the page. Sixteen bytes. The checksum is CRC32C of the page as it lies. Whether a page is to be believed is the page store's to decide, once for a page, and for recovery and `verify`: a read that goes down through a page holds what it reads to the page and does not checksum it again.
 - **A page number is 48 bits**, which is a zebibyte of data file at 4 KiB: nothing a caller can reach, so there is still nothing to size and no error for a file that is full of pages.
 - **Branch entry:** separator key, child page, and six facts: the child's checksum, its stamp, an interval stamp that moves whenever the key interval this entry covers changes, its entry count, its content hash, and its summary if the tree has one. Copy-on-write already rewrites the parent whenever a child changes, so these cost no extra page writes. They do cost about 48 bytes per branch entry, which lowers fanout; prefix compression is what pays for that.
-- **Leaf:** the prefix all its keys share is stored once. Branch separators are truncated to the shortest key that still separates. elmdb's keys are composites that share long prefixes (tag, type, field), so this raises fanout directly.
+- **Leaf:** the prefix all its keys share is stored once. A slot for each cell says where the cell is, and a cell is what of a key follows the prefix, and its value. A prefix is at most an eighth of a page, and a cell keeps at most an eighth of a page of a key and a quarter of a page of a value, so two always fit, and a key goes on elsewhere only from a cell that is full of it, so a leaf has one way to be written; what is longer lies in pages of its own, with its length and its hash in the cell. That is how a key of any length is a key. Branch separators are truncated to the shortest key that still separates. elmdb's keys are composites that share long prefixes (tag, type, field), so this raises fanout directly.
 - **Keys** are compared as bytes, with no 511-byte limit. Order-preserving codecs for numbers, strings and tuples ship with the kernel, so no caller registers a comparator.
 
 **Trees**
@@ -48,7 +48,7 @@ A database is one data file of fixed-size pages, a journal beside it, and a lock
 
 **Values**
 
-- **Inline** up to about a quarter of a page.
+- **Inline** up to a quarter of a page.
 - **Big values** above that: a header listing extents, each with its own checksum. They are written through a streaming writer straight to their extents, stored contiguously when asked, read in place, and appended to by rewriting only the last chunk. The app's `Message.blocks` is 141 MB across 7.5k rows and is rewritten whole about 41 times per streamed reply today.
 
 **Operations**
