@@ -244,7 +244,9 @@ One rule decides when a page may be reused, and everything that needs old pages 
 - **The rule.** An entry is reusable once it is older than every holder: the oldest unexpired reader, the checkpoint before the newest durable one, and every retained root.
 - **Free-extent tree.** Keyed by page number, merging neighbours on insert, with a size index so a contiguous run for a big value is an O(log n) lookup.
 - **A commit's pages are taken in runs.** A commit is given its pages one after another from the smallest free extent that holds them all, and where none does, from the largest first. It is never given the lowest free page each time. The smallest extent that holds them all needs their count, which is known only when the commit is made, so a page is given its place at commit and not when it is first dirtied: until then it is in the dirty pool with no place. A checkpoint syncs every page written since the one before, and what that sync costs turns on where those pages lie far more than on how large they are (`page.size`). The size index is what finds the extent, and taking the smallest that fits leaves the long ones for big values.
-- **Drops and range deletes** queue a subtree's root and return. Later commits walk and free it in bounded batches.
+- **Within its runs, a page goes into the smallest that has room for it.** Where a commit was given several runs, the long ones are kept for what needs them: a value too big for a cell lies in pages one after another, and one page fits anywhere. A value that no run of the commit's holds takes a run of its own, from the smallest free extent that holds it or from the end of the file, and the pages counted for it go back.
+- **What a commit stops using is found when the commit is made**, and not as the write goes. A page the write read into memory is written again somewhere else, so it and what it spilled are no longer used; a page the write still has as a page is used, with all under it; and a page it neither has nor read went whole. So a write that is given up, or goes back to a mark, has nothing to undo, and a commit that fails has freed nothing.
+- **Drops and range deletes** queue a subtree's root and return. Later commits walk and free it in bounded batches. Until a subtree has been walked its pages wait under it, as the queue's do, with the commit that dropped it.
 
 **Retained roots**
 
@@ -264,7 +266,7 @@ A retained root is a named, durable pin on one snapshot, and it reports how many
 
 **Savepoints**
 
-- A savepoint is a mark in an undo log over one dirty-page table. Its cost is the pages changed inside it. Rolling back also takes the journal's tail back to the mark, when the transaction has written records already.
+- A savepoint is the write's trees as they were when it was set. A changed node in memory is shared, and copied only where it is changed, so a mark shares every node with the write until the write changes it: setting one costs a count for each tree the write has touched, and what it holds after that is the nodes changed inside it. Nothing is logged to be undone, and going back is having those trees again. Rolling back also takes the journal's tail back to the mark, when the transaction has written records already.
 - apack-state nests three deep on every step: the step, each handler, each repository command. v2 gives each level an LMDB nested transaction of about 3 MiB.
 - Dirty pages come from a bounded pool, and a large transaction spills as a whole. A changed page has no place in the file until its commit, since a place is chosen when the count is known and a parent needs its child's checksum: until then it is a node in memory.
 

@@ -101,6 +101,11 @@ impl Kernel {
     pub fn db(&self) -> &Db<Sim> {
         &self.db
     }
+
+    /// The database, for a check to say what its file refuses next.
+    pub fn db_mut(&mut self) -> &mut Db<Sim> {
+        &mut self.db
+    }
 }
 
 /// Where the kernel reads for a read of the contract's.

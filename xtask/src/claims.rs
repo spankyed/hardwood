@@ -265,7 +265,8 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "space.every-page-accounted",
-        "Every page is exactly one of meta, reachable from a held root, queued, or free.",
+        "Every page is exactly one of the file's own, reached from the newest commit, waiting, or free, and no page \
+         a held commit reaches is free.",
         &[by(1, Sim)],
     ),
     claim(
