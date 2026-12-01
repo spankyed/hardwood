@@ -203,6 +203,11 @@ fn a_tree_is_there_once_something_is_put_into_it_and_reads_of_one_that_is_not_ar
     assert_eq!(db.count(At::Held(first), b"t", &all), Ok(1));
     // Let go, a commit is not read, though its pages are still there.
     assert_eq!((db.let_go(first), db.count(At::Held(first), b"t", &all)), (Ok(()), Err(Error::NoSuchHold)));
+    // A commit says where it begins, for something that reads the file without the kernel.
+    assert_eq!(db.root(At::Held(empty)), Ok(None));
+    let root = db.root(At::Newest).expect("it is read").expect("it has a tree");
+    assert_eq!((root.height, root.child.count), (1, 1));
+    assert!(root.child.page.get() > 0 && root.child.page.get() < db.store().end());
     // A write given up leaves nothing.
     db.begin().expect("no write is open");
     db.put(b"u", b"k", b"v").expect("a write is open");
