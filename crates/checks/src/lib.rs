@@ -15,6 +15,8 @@
 //!
 //! A failure names its seed. A seed that ever failed is kept, with the list it shrank to, and run for ever.
 
+pub mod kernel;
+
 use std::fmt;
 use std::ops::Bound;
 
@@ -23,12 +25,17 @@ use hardwood_reference::{Answer, At, Field, Kind, Layout, Op, Range, Reference};
 /// Something that answers operations: the kernel behind what makes it one, or the reference itself.
 pub trait Subject {
     /// Do `op`, and say what it answers.
-    fn ask(&mut self, op: &Op) -> Answer;
+    ///
+    /// # Errors
+    ///
+    /// What went wrong, if the subject failed in a way that is no answer of the contract's: a page it could not
+    /// read, a file it found damaged. The reference never does, so this is always a difference.
+    fn ask(&mut self, op: &Op) -> Result<Answer, String>;
 }
 
 impl Subject for Reference {
-    fn ask(&mut self, op: &Op) -> Answer {
-        Reference::ask(self, op)
+    fn ask(&mut self, op: &Op) -> Result<Answer, String> {
+        Ok(Reference::ask(self, op))
     }
 }
 
@@ -457,8 +464,8 @@ pub struct Difference {
     pub op: Op,
     /// What the reference answered.
     pub reference: Answer,
-    /// What the subject answered.
-    pub subject: Answer,
+    /// What the subject answered, or how it failed.
+    pub subject: Result<Answer, String>,
 }
 
 /// An answer cut to a length a person reads: a value of thousands of bytes says how long it is.
@@ -470,13 +477,16 @@ impl fmt::Display for Difference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "after {} operations, {}", self.after, brief(&format!("{:?}", self.op)))?;
         writeln!(f, "  the reference answers  {}", brief(&format!("{:?}", self.reference)))?;
-        write!(f, "  the subject answers    {}", brief(&format!("{:?}", self.subject)))
+        match &self.subject {
+            Ok(answer) => write!(f, "  the subject answers    {}", brief(&format!("{answer:?}"))),
+            Err(failed) => write!(f, "  the subject failed     {}", brief(failed)),
+        }
     }
 }
 
 /// Every read of everything a read can see, as the reference stands: the trees and, of each, its rows, its count
 /// and its content hash, of the newest commit, of each commit held, and of the write if one is open.
-fn sweep(reference: &mut Reference, kinds: &[Kind]) -> Vec<Op> {
+pub(crate) fn sweep(reference: &mut Reference, kinds: &[Kind]) -> Vec<Op> {
     let has = |kind| kinds.contains(&kind);
     let all = || (Bound::Unbounded, Bound::Unbounded);
     let held = reference.holds().into_iter().map(At::Held);
@@ -515,7 +525,7 @@ pub fn differs<S: Subject>(
     let mut subject = make();
     for (after, op) in ops.iter().enumerate() {
         let answers = (reference.ask(op), subject.ask(op));
-        if answers.0 != answers.1 {
+        if answers.1.as_ref() != Ok(&answers.0) {
             return Some(Difference { after, op: op.clone(), reference: answers.0, subject: answers.1 });
         }
         if (after + 1) % drawing.sweep_every.max(1) != 0 && after + 1 != ops.len() {
@@ -523,7 +533,7 @@ pub fn differs<S: Subject>(
         }
         for read in sweep(&mut reference, &drawing.kinds) {
             let answers = (reference.ask(&read), subject.ask(&read));
-            if answers.0 != answers.1 {
+            if answers.1.as_ref() != Ok(&answers.0) {
                 return Some(Difference { after: after + 1, op: read, reference: answers.0, subject: answers.1 });
             }
         }

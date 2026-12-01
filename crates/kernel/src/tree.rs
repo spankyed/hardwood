@@ -319,6 +319,8 @@ pub struct Db<F: File> {
     dropped: Vec<(u64, Child, u8)>,
     /// Where the commit being made is putting its pages.
     plan: Plan,
+    /// How many times a read of what was dropped was put off.
+    put_off: u64,
 }
 
 /// Where a commit's pages go. They are counted first, since the smallest free extent that holds them all is
@@ -451,6 +453,7 @@ impl<F: File> Db<F> {
             space: Space::new(),
             dropped: Vec::new(),
             plan: Plan::default(),
+            put_off: 0,
         })
     }
 
@@ -487,6 +490,13 @@ impl<F: File> Db<F> {
     /// pages do.
     pub fn dropped(&self) -> impl Iterator<Item = (u64, Child, u8)> + '_ {
         self.dropped.iter().copied()
+    }
+
+    /// How many times a commit, once made, could not read a page of what was dropped and left it for the next:
+    /// the one refusal a commit does not answer. Each time, the subtree is still among [`Db::dropped`].
+    #[must_use]
+    pub fn put_off(&self) -> u64 {
+        self.put_off
     }
 
     /// The number of the newest commit.
@@ -1481,6 +1491,7 @@ impl<F: File> Db<F> {
             let Some((commit, child, level)) = self.dropped.pop() else { break };
             let Ok((spills, children)) = self.parts(&child, level) else {
                 self.dropped.push((commit, child, level));
+                self.put_off += 1;
                 break;
             };
             self.space.queue(commit, (child.page.get(), 1));
@@ -1840,6 +1851,13 @@ impl<F: File> Db<F> {
     ///
     /// [`Error::NoWrite`]; [`Error::TooDeep`]; and what the page store can answer, with the write then as it
     /// was, to be committed again or given up.
+    ///
+    /// # What a commit may put off
+    ///
+    /// Once the commit is made it reads some of what earlier commits dropped whole, to put those pages in the
+    /// queue. That is the one read whose refusal is not answered: the commit is made and says so, the subtree
+    /// stays in [`Db::dropped`] with its pages waiting under it, the next commit reads it, and [`Db::put_off`]
+    /// is one more. No other call the system refuses is passed over.
     pub fn commit(&mut self) -> Result<u64, Error> {
         let mut write = self.write.take().ok_or(Error::NoWrite)?;
         // Joining changes where rows lie in memory and nothing a read can see: stopped part-way, the write is
