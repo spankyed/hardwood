@@ -85,6 +85,13 @@ The journal is the only root. A commit, a checkpoint and the start of a session 
 
 **Every record carries a content hash**: a hash of the keys and values of every tree as of its commit. It is kept incrementally, added to on insert and subtracted from on delete, and it is a built-in summary (`lift` is a hash of the key and value, `combine` is a wrapping add), so a range delete or a drop subtracts a whole subtree in O(log n). Replay recomputes it and compares at every record, which makes "replay gives the live state" something every recovery checks. A mismatch is a kernel bug, and recovery refuses to open past it.
 
+**Two functions, each for what it is good at.** The chain hash, the content hash's `lift` and a link's checksum of its extents are BLAKE3 with its output cut to 128 bits. A record's own checksum and a page's are CRC32C. Both are written in this tree from their published specifications, scalar and without `unsafe`, and held to the official test vectors, which someone other than their author fetches.
+
+- One 128-bit function for all three means one set of vectors and one place to be wrong. It needs no key, and it is collision resistant, so the content hash is never weak in its `lift`.
+- The content hash is for finding damage and a replay that went wrong. It is not for keeping out someone who chooses the keys: a sum of lifts is not that, whatever the lift.
+- CRC32C is what tells a torn or rotted record or page from a whole one, at a few bytes of it and a fraction of the time. What it cannot tell, a page left at its earlier valid content, the parent's copy of it does.
+- Scalar BLAKE3 is of the order of a gigabyte a second, and about a tenth of a microsecond for a small row. A commit does not notice. A bulk load and a large staged value might, a 64 MiB value being tens of milliseconds of hashing, and a reading of either at stage 5 that shows it is what would bring vector code in.
+
 Replay is logical, not bit for bit: it is free to lay pages out and allocate differently from the first time. Page layout is therefore no part of the journal's format, and a new build can replay a tail an older one wrote.
 
 **Durability**, outside the lock:
