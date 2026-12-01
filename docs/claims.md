@@ -47,7 +47,7 @@ Stage 1 is in progress.
 
 ## Stage 1 · Tree and page store
 
-12 of 15 held.
+14 of 15 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
