@@ -273,8 +273,10 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 - **The tree as first written is right before it is fast.** A read reads a whole page into memory and
   searches that; a changed leaf's content hash is summed again from its rows when it is written; rows are
   packed into leaves in order with no thought for how full the neighbours are, and a leaf that has become
-  small is not joined to one beside it. Stage 5, where reads are held to LMDB's and the format is fixed; the
-  joining of small leaves with the code that frees pages.
+  small is not joined to one beside it. So a tree that shrinks keeps the pages of its largest size until
+  something writes them again: `space.every-page-accounted` says where every page is and nothing of how many
+  a tree should need. Stage 5, where reads are held to LMDB's and the format is fixed; how many pages a tree
+  needs, with the code that frees them.
 - **The interval stamp and the commit a root was last swapped at.** A page written by a commit says so of every
   entry in it, which is more than changed and never less, and the catalog's `swapped` is not kept yet. Stage 3,
   with `changed_since`, which is what reads them.

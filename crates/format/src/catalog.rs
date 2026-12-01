@@ -12,7 +12,7 @@
 //! | 58 | bit 0: the tree keeps a sum. Bit 1: it keeps a least and a greatest. The rest zero |
 //! | 59..61, 61 | where in a value the summed field begins, and how many bytes it is: one to eight |
 //! | 62..64, 64 | the same of the field a least and a greatest are kept of: one to sixteen |
-//! | 65 | zero |
+//! | 65 | how many levels the tree has: none if it holds nothing, one if its root is a leaf |
 //! | 66.. | the summary of the whole tree: sixteen bytes of sum if it keeps one, then sixteen of the least and sixteen of the greatest if it keeps those |
 //!
 //! It is what a branch's entry is for a child, said of a root, with what only a tree has: when it was made, when
@@ -20,8 +20,12 @@
 //! which field, and so how wide the summary is in this entry and in every entry of the tree's branches.
 //!
 //! **A tree that holds nothing has no root.** Its page is zero, which is the file's header and never a tree's,
-//! and everything said of a root is zero with it. A tree with a root holds at least one key. So there is one way
-//! to write an empty tree.
+//! and everything said of a root is zero with it, its height too. A tree with a root holds at least one key. So
+//! there is one way to write an empty tree.
+//!
+//! **The height is what every way down is held to.** A page so many levels below the root is a branch, and the
+//! last is a leaf: one compare a level, which catches a page of the wrong kind on the path it is on, where a
+//! descent that followed whatever kind it found would go down the wrong number of levels.
 
 use crate::hash::Hash128;
 use crate::seq::Seq;
@@ -72,6 +76,8 @@ pub struct Entry<'s> {
     /// The commit that last made the root a page that commit did not write: a tree swapped in, or a root with
     /// one child left giving way to that child.
     pub swapped: Seq,
+    /// How many levels the tree has: none if it has no root, one if its root is a leaf.
+    pub height: u8,
     /// How many keys the tree holds.
     pub count: u64,
     /// The tree's content hash.
@@ -103,8 +109,11 @@ impl<'s> Entry<'s> {
     /// Whether it is one a catalog may hold, and written the one way it can be.
     fn is_one(&self) -> bool {
         let rooted = match self.root {
-            Some((page, ..)) => page.get() > 0 && self.count > 0,
-            None => self.count == 0 && self.hash == [0; 16] && self.summary.iter().all(|byte| *byte == 0),
+            Some((page, ..)) => page.get() > 0 && self.count > 0 && self.height > 0,
+            None => {
+                let nothing = self.count == 0 && self.height == 0 && self.hash == [0; 16];
+                nothing && self.summary.iter().all(|byte| *byte == 0)
+            }
         };
         rooted && self.layout.is_sound() && self.summary.len() == self.layout.summary()
     }
@@ -139,6 +148,7 @@ impl<'s> Entry<'s> {
                 into[at + 2] = field.width;
             }
         }
+        into[65] = self.height;
         into[Entry::FIXED..].copy_from_slice(self.summary);
         Ok(needs)
     }
@@ -148,14 +158,14 @@ impl<'s> Entry<'s> {
     /// # Errors
     ///
     /// [`Malformed::TooShort`] for fewer bytes than an entry has before its summary; [`Malformed::Reserved`] for
-    /// what no entry says: a flag there is not, a byte kept zero that is not, a field of a width it may not be
-    /// or said of a summary the tree does not keep, a summary not of the width the layout gives, a root with no
-    /// keys or keys with no root.
+    /// what no entry says: a flag there is not, a field of a width it may not be or said of a summary the tree
+    /// does not keep, a summary not of the width the layout gives, a root with no keys or no height, or keys or
+    /// a height with no root.
     pub fn read(from: &'s [u8]) -> Result<Entry<'s>, Malformed> {
         let (needs, has) = (Entry::FIXED, from.len());
         let fixed = from.get(..needs).ok_or(Malformed::TooShort { needs, has })?;
         let flags = fixed[58];
-        if flags & !(SUMS | LEAST_AND_GREATEST) != 0 || fixed[65] != 0 {
+        if flags & !(SUMS | LEAST_AND_GREATEST) != 0 {
             return Err(Malformed::Reserved);
         }
         let field = |bit: u8, at: usize| -> Result<Option<Field>, Malformed> {
@@ -179,6 +189,7 @@ impl<'s> Entry<'s> {
         let entry = Entry {
             root: (page.get() > 0).then_some(rooted),
             swapped: Seq::from_bytes(u64_at(fixed, 18).to_le_bytes()),
+            height: fixed[65],
             count: u64_at(fixed, 26),
             hash,
             created: Seq::from_bytes(u64_at(fixed, 50).to_le_bytes()),
@@ -209,6 +220,7 @@ mod tests {
         Entry {
             root: Some((PageNumber::new(0x0A0B_0C0D_0E0F).expect("it is within 48 bits"), 0x1122_3344, Seq::new(2, 9))),
             swapped: Seq::new(2, 3),
+            height: 3,
             count: 0x0102_0304_0506_0708,
             hash: [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF],
             created: Seq::new(1, 1),
@@ -234,7 +246,7 @@ mod tests {
         3,                                              // it keeps a sum, and a least and a greatest
         0x02, 0x01, 8,                                  // the sum is of eight bytes at 0x0102
         0x04, 0x03, 16,                                 // the other of sixteen at 0x0304
-        0,
+        3,                                              // three levels
     ];
 
     #[test]
@@ -253,6 +265,7 @@ mod tests {
         let empty = Entry {
             root: None,
             swapped: Seq::NONE,
+            height: 0,
             count: 0,
             hash: [0; 16],
             created: Seq::new(1, 7),
@@ -276,11 +289,13 @@ mod tests {
     #[test]
     fn what_is_no_entry_is_not_written() {
         let entry = rooted();
-        let empty = Entry { root: None, count: 0, hash: [0; 16], summary: &[0; 48], ..entry };
+        let empty = Entry { root: None, height: 0, count: 0, hash: [0; 16], summary: &[0; 48], ..entry };
         let wide = Layout { sum: Some(Field { at: 0, width: 9 }), ..entry.layout };
         let none = Layout { least_and_greatest: Some(Field { at: 0, width: 0 }), ..entry.layout };
         let no_entries = [
             ("a root with no keys", Entry { count: 0, ..entry }),
+            ("a root with no height", Entry { height: 0, ..entry }),
+            ("a height with no root", Entry { height: 1, ..empty }),
             ("keys with no root", Entry { count: 1, ..empty }),
             ("a hash of something with no root", Entry { hash: [1; 16], ..empty }),
             ("a summary of something with no root", Entry { summary: &SUMMARY, ..empty }),
@@ -307,7 +322,7 @@ mod tests {
         };
         let refused = [
             ("a flag there is not", 58, 7),
-            ("a byte kept zero that is not", 65, 1),
+            ("a root with no height", 65, 0),
             ("a summed field of nine bytes", 61, 9),
             ("a field of no bytes", 64, 0),
             ("a field said of a summary the tree does not keep", 58, 1),
