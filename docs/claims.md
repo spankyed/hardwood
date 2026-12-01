@@ -47,7 +47,7 @@ Stage 1 is in progress.
 
 ## Stage 1 · Tree and page store
 
-14 of 15 held.
+15 of 15 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -63,7 +63,7 @@ Stage 1 is in progress.
 | `summary.exact` | Counts and registered summaries equal a plain scan after any sequence of operations. | a simulation | `crates/checks/tests/kernel.rs` |
 | `space.every-page-accounted` | Every page is exactly one of the file's own, reached from the newest commit, waiting, or free, and no page a held commit reaches is free. | a simulation | `crates/checks/tests/kernel.rs` |
 | `space.commit-in-runs` | A commit's pages are taken from free space in runs: all in one where a free extent holds them, and in no more than the free space forces where none does. | a simulation | `crates/checks/tests/kernel.rs` |
-| `hash.official-vectors` | BLAKE3 and CRC32C as the kernel has them give what their official test vectors give, at every length the vectors have. | a simulation | nothing yet |
+| `hash.official-vectors` | BLAKE3 and CRC32C as the kernel has them give what their official test vectors give, at every length the vectors have. | a simulation | `crates/checks/tests/hashes.rs` |
 | `file.any-bytes-safe` | No file contents cause a panic, undefined behaviour or an allocation the file's size does not bound. | a fuzz target | `fuzz/fuzz_targets/any_bytes.rs` |
 | `format.golden` | Every on-disk encoding has golden bytes, and a changed byte without a version change fails. | a simulation | `crates/checks/tests/golden.rs` |
 
