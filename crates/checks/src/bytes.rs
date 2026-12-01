@@ -223,45 +223,60 @@ fn a_store(sealed: bool, edits: &[u8]) {
         let keep = usize::from(*cut) * bytes.len() / 256;
         bytes.truncate(keep);
     }
-    let mut file = Sim::new();
-    file.grow(bytes.len() as u64).expect("the simulated file grows");
-    file.write(0, &bytes).expect("the simulated file is written");
-    let Ok(store) = Store::open(file) else { return };
+    let open = || {
+        let mut file = Sim::new();
+        file.grow(bytes.len() as u64).expect("the simulated file grows");
+        file.write(0, &bytes).expect("the simulated file is written");
+        Store::open(file).ok()
+    };
+    // What a store asked of the system since its file was made: bytes the file has, and nothing else. A page
+    // past the end is refused by the store, which knows where the file ends, and not by the system.
+    let asked = |store: &Store<Sim>| {
+        for (asked, _) in store.file().log().into_iter().skip(2) {
+            match asked {
+                Asked::CopyOut { at, len } => {
+                    let has = bytes.len();
+                    assert!(at + len as u64 <= has as u64, "{len} bytes at {at} were asked of a file of {has}");
+                }
+                other => panic!("reading a file asked the system for {other:?}"),
+            }
+        }
+    };
+    let Some(mut store) = open() else { return };
     assert!(store.end() <= (bytes.len() / store.page_size()) as u64, "a store that ends past its file");
     let mut kept = Kept::new(2);
     for number in 1..8 {
         let page = page_number(number);
-        for expected in [None, Some((0xAABB_CC00, Seq::new(2, 5))), None] {
+        // What a parent would say of the page as it is, if it has a header; and what no parent says of it.
+        let as_it_is = bytes.get(number as usize * PAGE..(number as usize + 1) * PAGE).and_then(|page| {
+            let header = page::Header::read(page).ok()?;
+            Some((u32::from_le_bytes([page[4], page[5], page[6], page[7]]), header.stamp))
+        });
+        for expected in [None, as_it_is, Some((0xAABB_CC00, Seq::new(2, 5))), None] {
             if let Ok(found) = store.page(&mut kept, page, expected) {
                 assert!(number < store.end() && found.len() == store.page_size());
                 read(&found);
             }
+            // A store that found a page it does not believe answers nothing more: the rest is asked of another.
+            if store.is_poisoned() {
+                asked(&store);
+                store = open().expect("it opened before");
+                kept = Kept::new(2);
+            }
         }
         // Bytes that lie in pages of their own, from every page, at lengths that end within the file and past it.
+        let page_len = PAGE as u64;
         for (skip, len) in
-            [(0, 1), (0, PAGE), (PAGE as u64 - 1, 2), (0, 4 * PAGE), (u64::MAX, 1), (3 * PAGE as u64, PAGE + 1)]
+            [(0, 1), (0, PAGE), (page_len - 1, 2), (0, 4 * PAGE), (u64::MAX, 1), (3 * page_len, PAGE + 1)]
         {
             let mut into = vec![0; len];
             if store.read_spilled(page, skip, &mut into).is_ok() {
-                let end = number * PAGE as u64 + skip + len as u64;
+                let end = (number * page_len).saturating_add(skip).saturating_add(len as u64);
                 assert!(end <= bytes.len() as u64, "bytes were read from past the end of the file");
             }
         }
     }
-    // What was asked of the system since the file was made: bytes the file has, and nothing else. A page past
-    // the end is refused by the store, which knows where the file ends, and not by the system.
-    for (asked, _) in store.file().log().into_iter().skip(2) {
-        match asked {
-            Asked::CopyOut { at, len } => {
-                assert!(
-                    at + len as u64 <= bytes.len() as u64,
-                    "{len} bytes at {at} were asked of a file of {}",
-                    bytes.len()
-                );
-            }
-            other => panic!("reading a file asked the system for {other:?}"),
-        }
-    }
+    asked(&store);
 }
 
 /// Give `data` to everything that reads a file. The first byte says what is made of the rest.
