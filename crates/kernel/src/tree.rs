@@ -754,9 +754,19 @@ impl<F: File> Db<F> {
             return Err(Error::NoSuchTree);
         }
         if one != other {
-            let (held, others) = (self.taken(one)?, self.taken(other)?);
-            self.put_back(one, others);
-            self.put_back(other, held);
+            // Taking the first out of the write changes the write, so if the second cannot be read the first
+            // goes back as it was.
+            let held = self.taken(one)?;
+            match self.taken(other) {
+                Ok(others) => {
+                    self.put_back(one, others);
+                    self.put_back(other, held);
+                }
+                Err(refused) => {
+                    self.put_back(one, held);
+                    return Err(refused);
+                }
+            }
         }
         Ok(())
     }
@@ -856,7 +866,16 @@ impl<F: File> Db<F> {
                 held.height = 0;
                 Ok(gone)
             }
-            Some(root) => self.cut(root, height, range, &[], None, true),
+            Some(root) => {
+                // A cut takes pages out as it goes and reads others. If one cannot be read, what it has taken
+                // out so far must not stay out: it is made of a copy, which is the tree only once it is done.
+                let mut cut = root.clone();
+                let gone = self.cut(&mut cut, height, range, &[], None, true);
+                if gone.is_ok() {
+                    *root = cut;
+                }
+                gone
+            }
             None => Ok(0),
         };
         self.put_back(tree, Some(held));

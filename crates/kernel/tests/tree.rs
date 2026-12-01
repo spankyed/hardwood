@@ -344,3 +344,123 @@ fn a_tree_cut_down_to_a_few_rows_and_to_none_is_read_as_what_is_left() {
     db.commit().expect("it is committed");
     assert_eq!(db.scan(At::Newest, b"t", &all, false, 9), Ok(vec![(b"again".to_vec(), b"1".to_vec())]));
 }
+
+/// A file that refuses the read with so many reads before it, once, and nothing else: so that an operation can
+/// be stopped at each read it makes in turn.
+struct StopsAt {
+    file: Sim,
+    reads: std::cell::Cell<u64>,
+    stop: std::cell::Cell<Option<u64>>,
+}
+
+impl hardwood_kernel::system::File for StopsAt {
+    fn len(&self) -> u64 {
+        self.file.len()
+    }
+
+    fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+        let read = self.reads.get();
+        self.reads.set(read + 1);
+        if self.stop.get() == Some(read) {
+            self.stop.set(None);
+            return Err(Fault::Io(5));
+        }
+        self.file.copy_out(at, into)
+    }
+
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+        self.file.write(at, bytes)
+    }
+
+    fn grow(&mut self, len: u64) -> Result<(), Fault> {
+        self.file.grow(len)
+    }
+
+    fn sync(&mut self) -> Result<(), Fault> {
+        self.file.sync()
+    }
+}
+
+/// Everything a read of the open write can see: the trees, and of each its rows.
+fn seen(db: &mut Db<StopsAt>) -> Vec<(Vec<u8>, Rows)> {
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    let names = db.trees(At::Writing).expect("it is read");
+    let each = |name: Vec<u8>| {
+        let rows = db.scan(At::Writing, &name, &all, false, usize::MAX).expect("it is read");
+        (name, rows.into_iter().collect())
+    };
+    names.into_iter().map(each).collect()
+}
+
+/// Each operation that changes a write, stopped at each read it makes, one at a time: when it is refused,
+/// everything a read of the write can see is as it was, and asked again it answers as it does when nothing
+/// stops it. One tree is in the newest commit under a name too long for a page to hold, so that finding it reads
+/// the file every time; the other is the write's own.
+#[test]
+fn an_operation_stopped_at_any_read_it_makes_has_changed_nothing_and_answers_the_same_asked_again() {
+    type Asked = fn(&mut Db<StopsAt>) -> Result<String, Error>;
+    let long = vec![b'n'; 1200];
+    let asked: [(&str, Asked); 9] = [
+        ("swap", |db| db.swap(b"mine", &[b'n'; 1200]).map(|()| String::new())),
+        ("swap the other way", |db| db.swap(&[b'n'; 1200], b"mine").map(|()| String::new())),
+        ("rename", |db| db.rename(&[b'n'; 1200], b"other").map(|()| String::new())),
+        ("drop", |db| db.drop_tree(&[b'n'; 1200]).map(|was| format!("{was}"))),
+        ("delete a range", |db| {
+            let range = (Bound::Included(b"row/00000100".to_vec()), Bound::Excluded(b"row/00000900".to_vec()));
+            db.delete_range(&[b'n'; 1200], &range).map(|gone| format!("{gone}"))
+        }),
+        ("delete", |db| db.delete(&[b'n'; 1200], b"row/00000500").map(|was| format!("{was}"))),
+        ("put", |db| db.put(&[b'n'; 1200], b"row/00000500", b"another").map(|was| format!("{was}"))),
+        ("compare and put", |db| {
+            db.compare_and_put(&[b'n'; 1200], b"row/00000500", Some(&[7; 300]), None).map(|did| format!("{did}"))
+        }),
+        ("create", |db| db.create_tree(&[b'n'; 1200], Layout::default()).map(|()| String::new())),
+    ];
+    // A database with one tree in its newest commit and another in the write that is open. Made the same each
+    // time, so that what a read can see of one is what it can of another, and the one an operation is asked of
+    // has read nothing yet: every page the operation needs, it reads from the file.
+    let made = |long: &[u8]| {
+        let file = StopsAt { file: Sim::new(), reads: 0.into(), stop: None.into() };
+        let mut db = Db::create(file, 4096, WHICH).expect("an empty file takes a database");
+        db.begin().expect("no write is open");
+        for n in 0..1000 {
+            db.put(long, format!("row/{n:08}").as_bytes(), &[7; 300]).expect("a write is open");
+        }
+        db.commit().expect("it is committed");
+        db.begin().expect("no write is open");
+        db.create_tree(b"mine", Layout::default()).expect("it is not there");
+        db.put(b"mine", b"k", b"the write's own").expect("a write is open");
+        db
+    };
+    let before = seen(&mut made(&long));
+    for (what, ask) in asked {
+        let unstopped = ask(&mut made(&long));
+        let mut stopped = 0;
+        for stop in 0..400 {
+            let mut db = made(&long);
+            let reads = db.store().file().reads.get();
+            db.store().file().stop.set(Some(reads + stop));
+            match ask(&mut db) {
+                Err(Error::Store(store::Error::System(_))) => {
+                    stopped += 1;
+                    assert!(seen(&mut db) == before, "{what}, stopped at its read {stop}: the write is not as it was");
+                }
+                // It made fewer reads than that: it has been stopped at every one.
+                answered => {
+                    assert_eq!(answered, unstopped, "{what}");
+                    break;
+                }
+            }
+        }
+        // And stopped at each read, then asked again, it answers as it does when nothing stops it.
+        for stop in 0..stopped {
+            let mut db = made(&long);
+            let reads = db.store().file().reads.get();
+            db.store().file().stop.set(Some(reads + stop));
+            assert!(ask(&mut db).is_err(), "{what}");
+            assert_eq!(ask(&mut db), unstopped, "{what}, asked again after being stopped at its read {stop}");
+        }
+        assert!(stopped > 0 || what == "create", "{what} was never stopped");
+        eprintln!("tree: {what} was stopped at each of {stopped} reads");
+    }
+}
