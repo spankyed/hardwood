@@ -114,7 +114,13 @@ fn begins_at(range: &hardwood_reference::Range) -> hardwood_reference::Range {
 }
 
 impl Subject for Wrong {
-    fn ask(&mut self, op: &Op) -> Answer {
+    fn ask(&mut self, op: &Op) -> Result<Answer, String> {
+        Ok(self.answer(op))
+    }
+}
+
+impl Wrong {
+    fn answer(&mut self, op: &Op) -> Answer {
         let reference = &mut self.reference;
         match (self.how, op) {
             (How::RankCountsTheKey, Op::Rank { at, tree, key }) => {
@@ -319,7 +325,7 @@ fn the_drawing_of_many_trees_makes_hundreds_and_the_nested_one_goes_six_marks_de
 struct WrongWhenLarge(Reference);
 
 impl Subject for WrongWhenLarge {
-    fn ask(&mut self, op: &Op) -> Answer {
+    fn ask(&mut self, op: &Op) -> Result<Answer, String> {
         let answer = self.0.ask(op);
         if let Op::Put { tree, key, .. } = op {
             let all = (Bound::Unbounded, Bound::Unbounded);
@@ -328,7 +334,7 @@ impl Subject for WrongWhenLarge {
                 self.0.ask(&Op::Delete { tree: tree.clone(), key: key.clone() });
             }
         }
-        answer
+        Ok(answer)
     }
 }
 
