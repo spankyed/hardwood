@@ -1,0 +1,242 @@
+//! The tree over the simulated file, against an ordered map: what is read is what was put, at every commit and
+//! in the write that is open, through leaves and branches that split.
+
+use std::collections::BTreeMap;
+use std::ops::Bound;
+
+use hardwood_kernel::store;
+use hardwood_kernel::system::Fault;
+use hardwood_kernel::tree::{At, Db, Error, Range, lift};
+use hardwood_sim::{Refusing, Sim};
+
+const WHICH: [u8; 16] = *b"a database's own";
+
+type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+
+fn made(file: Sim) -> Db<Sim> {
+    Db::create(file, 4096, WHICH).expect("an empty file takes a database")
+}
+
+struct Drawn(u64);
+
+impl Drawn {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % bound
+    }
+
+    /// A key from a space of `keys`, under one of a few starts; one in forty is long, some past a page.
+    fn key(&mut self, keys: u64) -> Vec<u8> {
+        let number = format!("{:06}", self.below(keys));
+        if self.below(40) == 0 {
+            let shared = [300, 700, 5000][self.below(3) as usize];
+            return [vec![b'L'; shared], number.into_bytes()].concat();
+        }
+        let start: &[u8] = [&b""[..], b"k", b"key/", b"key/long/prefix/"][self.below(4) as usize];
+        [start, number.as_bytes()].concat()
+    }
+
+    /// A value of up to `most` bytes; one in fifty is too big for a cell.
+    fn value(&mut self, most: u64) -> Vec<u8> {
+        let len = if self.below(50) == 0 { 1100 + self.below(9000) } else { self.below(most + 1) };
+        (0..len).map(|_| self.below(256) as u8).collect()
+    }
+
+    fn range(&mut self, keys: u64) -> Range {
+        let bound = |drawn: &mut Drawn| match drawn.below(4) {
+            0 => Bound::Unbounded,
+            1 | 2 => Bound::Included(drawn.key(keys)),
+            _ => Bound::Excluded(drawn.key(keys)),
+        };
+        (bound(self), bound(self))
+    }
+}
+
+fn within(rows: &Rows, range: &Range) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let after = |key: &Vec<u8>| match &range.0 {
+        Bound::Included(start) => key >= start,
+        Bound::Excluded(start) => key > start,
+        Bound::Unbounded => true,
+    };
+    let before = |key: &Vec<u8>| match &range.1 {
+        Bound::Included(end) => key <= end,
+        Bound::Excluded(end) => key < end,
+        Bound::Unbounded => true,
+    };
+    rows.iter().filter(|(key, _)| after(key) && before(key)).map(|(key, value)| (key.clone(), value.clone())).collect()
+}
+
+/// Everything a read can see of one tree, held to what the map has.
+fn same(db: &mut Db<Sim>, at: At, tree: &[u8], rows: &Rows, drawn: &mut Drawn, keys: u64, said: &str) {
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    let read = db.scan(at, tree, &all, false, usize::MAX).expect("it is read");
+    assert!(read == within(rows, &all), "{said}: every row of {tree:?} at {at:?}");
+    assert_eq!(db.count(at, tree, &all), Ok(rows.len() as u64), "{said}: the count of {tree:?}");
+    for _ in 0..12 {
+        let range = drawn.range(keys);
+        let expected = within(rows, &range);
+        assert_eq!(db.count(at, tree, &range), Ok(expected.len() as u64), "{said}: a count over {range:?}");
+        let limit = drawn.below(6) as usize;
+        let forward = db.scan(at, tree, &range, false, limit).expect("it is read");
+        assert!(forward == expected.iter().take(limit).cloned().collect::<Vec<_>>(), "{said}: a scan of {range:?}");
+        let backward = db.scan(at, tree, &range, true, limit).expect("it is read");
+        assert!(backward == expected.iter().rev().take(limit).cloned().collect::<Vec<_>>(), "{said}: backward");
+        let key = drawn.key(keys);
+        assert_eq!(db.get(at, tree, &key).expect("it is read"), rows.get(&key).cloned(), "{said}: a get");
+    }
+}
+
+/// Puts and deletes drawn from a seed into two trees, committed every so often, with every commit's trees read
+/// back at the end: small rows and many of them, so the leaves split and then the branches.
+#[test]
+fn what_is_read_is_what_was_put_at_every_commit_and_in_the_open_write() {
+    for (seed, keys, most, steps) in [(1u64, 300, 40, 2_000), (2, 20_000, 900, 6_000), (3, 50_000, 60, 12_000)] {
+        let mut drawn = Drawn(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut db = made(Sim::new());
+        let trees: [&[u8]; 2] = [b"a", b"b"];
+        let mut now: [Rows; 2] = [Rows::new(), Rows::new()];
+        let mut commits: Vec<[Rows; 2]> = vec![now.clone()];
+        let mut handles = vec![db.hold()];
+        db.begin().expect("no write is open");
+        for step in 0..steps {
+            let said = format!("seed {seed}, step {step}");
+            let which = drawn.below(2) as usize;
+            let key = drawn.key(keys);
+            if drawn.below(4) == 0 {
+                let was = db.delete(trees[which], &key).expect("a write is open");
+                assert_eq!(was, now[which].remove(&key).is_some(), "{said}: whether what was deleted was there");
+            } else {
+                let value = drawn.value(most);
+                let was = db.put(trees[which], &key, &value).expect("a write is open");
+                assert_eq!(was, now[which].insert(key, value).is_some(), "{said}: whether what was put was there");
+            }
+            if drawn.below(steps / 12) == 0 {
+                same(&mut db, At::Writing, trees[which], &now[which], &mut drawn, keys, &said);
+                assert_eq!(db.commit(), Ok(commits.len() as u64), "{said}");
+                commits.push(now.clone());
+                handles.push(db.hold());
+                same(&mut db, At::Newest, trees[which], &now[which], &mut drawn, keys, &said);
+                db.begin().expect("no write is open");
+            }
+        }
+        db.abort().expect("a write is open");
+        assert!(commits.len() > 6, "seed {seed}: {} commits", commits.len());
+        for (number, rows) in commits.iter().enumerate() {
+            for which in 0..2 {
+                let said = format!("seed {seed}, commit {number}");
+                same(&mut db, At::Held(handles[number]), trees[which], &rows[which], &mut drawn, keys, &said);
+            }
+        }
+        let newest = commits.last().expect("there is one");
+        let named: Vec<Vec<u8>> = (0..2)
+            .filter(|which| commits.iter().any(|rows| !rows[*which].is_empty()))
+            .map(|which| trees[which].to_vec())
+            .collect();
+        assert!(db.trees(At::Newest).expect("it is read").len() <= 2 && !named.is_empty());
+        eprintln!("tree: seed {seed}: {} and {} rows in {} pages", newest[0].len(), newest[1].len(), db.store().end());
+    }
+}
+
+#[test]
+fn a_tree_is_there_once_something_is_put_into_it_and_reads_of_one_that_is_not_are_of_nothing() {
+    let mut db = made(Sim::new());
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    assert_eq!(db.trees(At::Newest), Ok(vec![]));
+    assert_eq!(db.get(At::Newest, b"t", b"k"), Ok(None));
+    assert_eq!(db.count(At::Newest, b"t", &all), Ok(0));
+    assert_eq!(db.put(b"t", b"k", b"v"), Err(Error::NoWrite));
+    assert_eq!(db.get(At::Writing, b"t", b"k"), Err(Error::NoWrite));
+    assert_eq!(db.commit(), Err(Error::NoWrite));
+    assert_eq!(db.get(At::Held(1), b"t", b"k"), Err(Error::NoSuchHold));
+    let empty = db.hold();
+    assert_eq!((empty, db.let_go(7)), (1, Err(Error::NoSuchHold)));
+    db.begin().expect("no write is open");
+    assert_eq!(db.begin(), Err(Error::WriteOpen));
+    // A delete of nothing makes no tree, and a put does. An empty key is a key.
+    assert_eq!(db.delete(b"gone", b"k"), Ok(false));
+    assert_eq!(db.put(b"t", b"", b"under no bytes"), Ok(false));
+    assert_eq!(db.put(b"t", b"", b"again"), Ok(true));
+    assert_eq!(db.trees(At::Writing), Ok(vec![b"t".to_vec()]));
+    assert_eq!(db.trees(At::Newest), Ok(vec![]));
+    // What is not there is put, what is there is left, and what is there is changed only from what it is.
+    assert_eq!(db.insert_if_absent(b"t", b"new", b"1"), Ok(true));
+    assert_eq!(db.insert_if_absent(b"t", b"new", b"2"), Ok(false));
+    assert_eq!(db.compare_and_put(b"t", b"new", Some(b"2"), Some(b"3")), Ok(false));
+    assert_eq!(db.compare_and_put(b"t", b"new", Some(b"1"), None), Ok(true));
+    assert_eq!(db.compare_and_put(b"none", b"k", None, None), Ok(true));
+    assert_eq!(db.trees(At::Writing), Ok(vec![b"t".to_vec()]));
+    assert_eq!(db.commit(), Ok(1));
+    let first = db.hold();
+    assert_eq!(db.get(At::Newest, b"t", b""), Ok(Some(b"again".to_vec())));
+    assert_eq!(db.get(At::Held(empty), b"t", b""), Ok(None));
+    // Emptied, the tree stays.
+    db.begin().expect("no write is open");
+    assert_eq!(db.delete(b"t", b""), Ok(true));
+    assert_eq!(db.commit(), Ok(2));
+    assert_eq!((db.trees(At::Newest), db.count(At::Newest, b"t", &all)), (Ok(vec![b"t".to_vec()]), Ok(0)));
+    assert_eq!(db.count(At::Held(first), b"t", &all), Ok(1));
+    // Let go, a commit is not read, though its pages are still there.
+    assert_eq!((db.let_go(first), db.count(At::Held(first), b"t", &all)), (Ok(()), Err(Error::NoSuchHold)));
+    // A write given up leaves nothing.
+    db.begin().expect("no write is open");
+    db.put(b"u", b"k", b"v").expect("a write is open");
+    db.abort().expect("a write is open");
+    assert_eq!(db.trees(At::Newest), Ok(vec![b"t".to_vec()]));
+}
+
+#[test]
+fn the_same_key_and_value_cut_at_another_place_is_another_row() {
+    assert_ne!(lift(b"ab", b"c"), lift(b"a", b"bc"));
+    assert_ne!(lift(b"", b"a"), lift(b"a", b""));
+    assert_eq!(lift(b"a", b"b"), lift(b"a", b"b"));
+}
+
+/// Every kind of call the system gets refused one time in two hundred: often enough that most commits are
+/// refused somewhere, and seldom enough that a commit made again gets through. A put or a commit that is refused
+/// has changed nothing and is made again; what is read at the end is what a database over a system that refuses nothing has.
+#[test]
+fn a_commit_the_system_refuses_is_made_again_and_nothing_is_lost() {
+    for seed in 1..=12u64 {
+        let mut tries = 0;
+        let mut db = loop {
+            match Db::create(Sim::refusing(Refusing::every_call(seed + 1000 * tries, 200)), 4096, WHICH) {
+                Ok(db) => break db,
+                Err(Error::Store(store::Error::System(_))) => tries += 1,
+                Err(other) => panic!("seed {seed}: {other:?}"),
+            }
+        };
+        let mut drawn = Drawn(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut rows = Rows::new();
+        let mut refusals = 0;
+        let refused = |error: &Error| matches!(error, Error::Store(store::Error::System(Fault::Io(_) | Fault::Full)));
+        db.begin().expect("no write is open");
+        for step in 0..1500 {
+            let (key, value) = (drawn.key(2000), drawn.value(300));
+            loop {
+                match db.put(b"t", &key, &value) {
+                    Ok(was) => break assert_eq!(was, rows.contains_key(&key), "seed {seed}, step {step}"),
+                    Err(error) if refused(&error) => refusals += 1,
+                    Err(other) => panic!("seed {seed}, step {step}: {other:?}"),
+                }
+            }
+            rows.insert(key, value);
+            if step % 100 == 99 {
+                loop {
+                    match db.commit() {
+                        Ok(_) => break,
+                        Err(error) if refused(&error) => refusals += 1,
+                        Err(other) => panic!("seed {seed}, step {step}: {other:?}"),
+                    }
+                }
+                db.begin().expect("no write is open");
+            }
+        }
+        db.store_mut().file_mut().refuse_no_more();
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        let read = db.scan(At::Newest, b"t", &all, false, usize::MAX).expect("it is read");
+        assert!(read == within(&rows, &all), "seed {seed}: what is read at the end");
+        assert!(!db.store().is_poisoned() && refusals > 5, "seed {seed}: {refusals} refusals");
+    }
+}

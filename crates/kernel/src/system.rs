@@ -113,6 +113,33 @@ pub trait File {
     fn sync(&mut self) -> Result<(), Fault>;
 }
 
+/// A file that is lent is a file: whoever lends it has it again when the borrower is done, or has failed.
+impl<F: File + ?Sized> File for &mut F {
+    fn len(&self) -> u64 {
+        (**self).len()
+    }
+
+    fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+        (**self).copy_out(at, into)
+    }
+
+    fn compare(&self, at: u64, len: usize, with: &[u8]) -> Result<Ordering, Fault> {
+        (**self).compare(at, len, with)
+    }
+
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+        (**self).write(at, bytes)
+    }
+
+    fn grow(&mut self, len: u64) -> Result<(), Fault> {
+        (**self).grow(len)
+    }
+
+    fn sync(&mut self) -> Result<(), Fault> {
+        (**self).sync()
+    }
+}
+
 /// How many bytes an answer copies out at a time.
 pub const PIECE: usize = 64;
 

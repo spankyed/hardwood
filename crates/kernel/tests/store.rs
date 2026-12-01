@@ -75,6 +75,18 @@ fn a_making_that_was_refused_is_made_again_and_comes_out_the_same() {
     assert_eq!((made.file().len(), made.end()), (100 * PAGE as u64, 1));
 }
 
+/// A store over a file that is lent leaves the file with its owner, whether the store was made or not.
+#[test]
+fn a_file_lent_to_a_store_is_still_its_owner_s_after_a_refusal() {
+    let mut file = Sim::new();
+    file.refuse_next(Call::Write);
+    assert!(matches!(Store::create(&mut file, PAGE as u32, WHICH).err(), Some(Error::System(_))));
+    assert_eq!(file.asked(Call::Write), (1, 1));
+    let end = Store::create(&mut file, PAGE as u32, WHICH).expect("it is made again").end();
+    assert_eq!((end, file.asked(Call::Write)), (1, (2, 1)));
+    assert_eq!(Store::open(&mut file).map(|store| store.end()), Ok(GROWS_BY));
+}
+
 #[test]
 fn what_is_not_a_database_is_refused_for_what_it_is() {
     assert_eq!(Store::open(Sim::new()).err(), Some(Error::NotYetMade));
