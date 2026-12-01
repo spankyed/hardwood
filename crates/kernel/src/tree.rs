@@ -264,6 +264,16 @@ struct Commit {
     height: u8,
 }
 
+/// Where a commit begins in the file: the root of its catalog as a parent would say it, and how many levels the
+/// catalog has. It is for something that reads the file without the kernel, to know where to begin.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Root {
+    /// The catalog's root: its page, its checksum, its stamp, how many trees it names and their entries' hash.
+    pub child: Child,
+    /// How many levels the catalog has: one if its root is a leaf.
+    pub height: u8,
+}
+
 /// A database: its commits and the write that is open, over a page store.
 #[derive(Debug)]
 pub struct Db<F: File> {
@@ -349,6 +359,17 @@ impl<F: File> Db<F> {
     /// The page store, for a check to say what the system refuses next.
     pub fn store_mut(&mut self) -> &mut Store<F> {
         &mut self.store
+    }
+
+    /// Where the commit a read at `at` is of begins, or nothing if the commit has no tree. The open write has no
+    /// root until it is committed: asked of it, this is the commit it began from.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`] and [`Error::NoSuchHold`].
+    pub fn root(&self, at: At) -> Result<Option<Root>, Error> {
+        let commit = self.commit_at(at)?;
+        Ok(commit.catalog.map(|under| Root { child: under.child, height: commit.height }))
     }
 
     /// The number of the newest commit.
@@ -999,9 +1020,19 @@ impl<F: File> Db<F> {
             return Err(Error::NoSuchTree);
         }
         if one != other {
-            let (held, others) = (self.taken(one)?, self.taken(other)?);
-            self.put_back(one, others);
-            self.put_back(other, held);
+            // Taking the first out of the write changes the write, so if the second cannot be read the first
+            // goes back as it was.
+            let held = self.taken(one)?;
+            match self.taken(other) {
+                Ok(others) => {
+                    self.put_back(one, others);
+                    self.put_back(other, held);
+                }
+                Err(refused) => {
+                    self.put_back(one, held);
+                    return Err(refused);
+                }
+            }
         }
         Ok(())
     }
@@ -1101,7 +1132,16 @@ impl<F: File> Db<F> {
                 held.height = 0;
                 Ok(gone)
             }
-            Some(root) => self.cut(root, height, range, &[], None, true),
+            Some(root) => {
+                // A cut takes pages out as it goes and reads others. If one cannot be read, what it has taken
+                // out so far must not stay out: it is made of a copy, which is the tree only once it is done.
+                let mut cut = root.clone();
+                let gone = self.cut(&mut cut, height, range, &[], None, true);
+                if gone.is_ok() {
+                    *root = cut;
+                }
+                gone
+            }
             None => Ok(0),
         };
         self.put_back(tree, Some(held));
