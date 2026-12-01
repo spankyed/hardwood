@@ -1,0 +1,154 @@
+//! The data file's header.
+//!
+//! It is written once, when the file is made, and is the file's first bytes. It says that this is a data file,
+//! which version its layouts are of, and how large a page is, and it holds nothing that says where the database
+//! is: that is the journal's. The rest of the first page is zero, and pages are numbered from that one, so page 0
+//! is never a tree's.
+//!
+//! | bytes | holds |
+//! | --- | --- |
+//! | 0..8 | `hardwood` |
+//! | 8..12 | the format version |
+//! | 12..16 | the page size |
+//! | 16..20 | CRC32C of bytes 0..16 |
+
+use crate::hash::crc32c;
+use crate::{Malformed, VERSION, first, u32_at};
+
+/// What a data file begins with.
+pub const MAGIC: [u8; 8] = *b"hardwood";
+
+/// The data file's header.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Header {
+    page_size: u32,
+}
+
+impl Header {
+    /// How many bytes it is.
+    pub const BYTES: usize = 20;
+
+    /// The page size a database has unless it is made with another.
+    pub const PAGE: u32 = 4096;
+
+    /// The header of a file whose pages are `page_size` bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Malformed::PageSize`] unless it is a power of two from 4 KiB to 64 KiB.
+    pub fn new(page_size: u32) -> Result<Header, Malformed> {
+        if page_size.is_power_of_two() && (4096..=65536).contains(&page_size) {
+            Ok(Header { page_size })
+        } else {
+            Err(Malformed::PageSize(page_size))
+        }
+    }
+
+    /// How many bytes a page is.
+    #[must_use]
+    pub fn page_size(self) -> u32 {
+        self.page_size
+    }
+
+    /// As it is stored.
+    #[must_use]
+    pub fn to_bytes(self) -> [u8; Header::BYTES] {
+        let mut bytes = [0; Header::BYTES];
+        bytes[..8].copy_from_slice(&MAGIC);
+        bytes[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.page_size.to_le_bytes());
+        let checksum = crc32c(0, &bytes[..16]);
+        bytes[16..].copy_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+
+    /// The header a file's first bytes are.
+    ///
+    /// # Errors
+    ///
+    /// In this order: too few bytes, not a data file, a checksum that is not the bytes', a version this build
+    /// does not have, a page size that is not one. A file of another version is told from one that is damaged,
+    /// since its header is whole.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Header, Malformed> {
+        let bytes = first::<{ Header::BYTES }>(bytes)?;
+        if bytes[..8] != MAGIC {
+            return Err(Malformed::NotADataFile);
+        }
+        let (carried, computed) = (u32_at(bytes, 16), crc32c(0, &bytes[..16]));
+        if carried != computed {
+            return Err(Malformed::Checksum { carried, computed });
+        }
+        match u32_at(bytes, 8) {
+            VERSION => Header::new(u32_at(bytes, 12)),
+            other => Err(Malformed::UnknownVersion(other)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Header;
+    use crate::Malformed;
+    use crate::hash::crc32c;
+
+    /// The header of a file of 4 KiB pages, byte for byte.
+    const GOLDEN: [u8; 20] = [
+        b'h', b'a', b'r', b'd', b'w', b'o', b'o', b'd', // what a data file begins with
+        1, 0, 0, 0, // version 1
+        0, 0x10, 0, 0, // pages of 4096 bytes
+        0x54, 0x36, 0xC2, 0xC9, // CRC32C of the sixteen bytes before
+    ];
+
+    #[test]
+    fn the_bytes_of_a_header() {
+        let header = Header::new(Header::PAGE).expect("4 KiB is a page size");
+        assert_eq!(header.to_bytes(), GOLDEN);
+        assert_eq!(Header::from_bytes(&GOLDEN), Ok(header));
+        // More bytes after it are the rest of the page, and not its concern.
+        let mut page = [0; 64];
+        page[..20].copy_from_slice(&GOLDEN);
+        assert_eq!(Header::from_bytes(&page), Ok(header));
+    }
+
+    #[test]
+    fn a_page_size_is_a_power_of_two_from_four_to_sixty_four_kib() {
+        for size in [4096, 8192, 16384, 32768, 65536] {
+            assert_eq!(Header::new(size).map(Header::page_size), Ok(size));
+        }
+        for size in [0, 1, 2048, 4095, 4097, 6144, 131_072, u32::MAX] {
+            assert_eq!(Header::new(size), Err(Malformed::PageSize(size)));
+        }
+    }
+
+    /// With its checksum made right again, so that each is refused for what it is.
+    fn sealed(mut bytes: [u8; 20]) -> [u8; 20] {
+        let checksum = crc32c(0, &bytes[..16]);
+        bytes[16..].copy_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn what_is_not_a_header_is_refused_for_what_it_is() {
+        assert_eq!(Header::from_bytes(&GOLDEN[..19]), Err(Malformed::TooShort { needs: 20, has: 19 }));
+        assert_eq!(Header::from_bytes(&[]), Err(Malformed::TooShort { needs: 20, has: 0 }));
+        let mut other = GOLDEN;
+        other[0] = b'H';
+        assert_eq!(Header::from_bytes(&other), Err(Malformed::NotADataFile));
+        let mut newer = GOLDEN;
+        newer[8] = 2;
+        assert_eq!(Header::from_bytes(&sealed(newer)), Err(Malformed::UnknownVersion(2)));
+        let mut odd = GOLDEN;
+        odd[13] = 0x18;
+        assert_eq!(Header::from_bytes(&sealed(odd)), Err(Malformed::PageSize(6144)));
+    }
+
+    /// Any one bit of the sixteen bytes it covers or of the checksum itself.
+    #[test]
+    fn a_header_with_a_bit_changed_is_refused() {
+        for bit in 0..GOLDEN.len() * 8 {
+            let mut bytes = GOLDEN;
+            bytes[bit / 8] ^= 1 << (bit % 8);
+            assert!(Header::from_bytes(&bytes).is_err(), "bit {bit}");
+        }
+    }
+}
