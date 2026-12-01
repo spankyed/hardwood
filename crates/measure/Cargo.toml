@@ -22,3 +22,11 @@ undocumented_unsafe_blocks = "deny"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
+
+# LMDB, at the version and with the build feature elmdb v2 links it with, for the baselines. It is linked here and
+# nowhere else in this repository.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+lmdb-master-sys = "0.2.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+lmdb-master-sys = { version = "0.2.6", features = ["posix-sem"] }

@@ -10,5 +10,7 @@
 //! machine is [quiet](conditions::Conditions::quiet), and every record carries the load it was read under.
 
 pub mod conditions;
+#[cfg(unix)]
+pub mod lmdb;
 pub mod record;
 pub mod timing;

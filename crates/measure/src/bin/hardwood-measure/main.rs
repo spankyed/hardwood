@@ -1,0 +1,106 @@
+//! Take a reading and, when asked and the machine is quiet, write its record.
+//!
+//! `hardwood-measure <reading> [--record] [--loaded]`
+//!
+//! Without `--record` the reading is printed and nothing is kept. With it, the record is written into `records/`
+//! unless the machine is loaded, since a reading taken then is not worth keeping. `--loaded` writes it anyway; the
+//! record says what the load was either way. A record is never written from a debug build, nor from a repository
+//! with changes that are not committed: commit the program, take the reading, then commit the record.
+//!
+//! Readings:
+//! - `sync-cost` (macOS): what each of the three ways to sync a file costs after a small write.
+//! - `durable-commit` (Unix): a small durable commit on LMDB as elmdb v2 makes one, alone and from four processes.
+
+mod durable_commit;
+mod sync_cost;
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use hardwood_measure::conditions::Conditions;
+
+const USAGE: &str = "hardwood-measure <reading> [--record] [--loaded]\n\n  sync-cost        macOS: fsync, F_BARRIERFSYNC and F_FULLFSYNC after a 4 KiB write\n  durable-commit   Unix: a small durable commit on LMDB as elmdb v2 makes one, alone and from four processes";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [worker, dir] = args.iter().map(String::as_str).collect::<Vec<_>>().as_slice()
+        && *worker == durable_commit::WORKER
+    {
+        return match durable_commit::work(Path::new(dir)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(problem) => {
+                eprintln!("{problem}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let (flags, readings): (Vec<&str>, Vec<&str>) =
+        args.iter().map(String::as_str).partition(|arg| arg.starts_with("--"));
+    let (record, loaded) = (flags.contains(&"--record"), flags.contains(&"--loaded"));
+    let [reading] = readings.as_slice() else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    if flags.iter().any(|flag| !["--record", "--loaded"].contains(flag)) {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+
+    let repository = repository();
+    let conditions = Conditions::read(&repository);
+    eprintln!(
+        "machine  {}\nsystem   {}\nload     {}\ncommit   {}",
+        conditions.machine,
+        conditions.system,
+        conditions.load_said(),
+        conditions.commit
+    );
+    if record && cfg!(debug_assertions) {
+        eprintln!(
+            "\nthis is a debug build: a reading from it is not what the program costs. Run it with `--release`. Nothing was read."
+        );
+        return ExitCode::FAILURE;
+    }
+    if record && conditions.changed {
+        eprintln!(
+            "\nthe repository has changes that are not committed: the reading would be of a program no commit holds. Nothing was read."
+        );
+        return ExitCode::FAILURE;
+    }
+    if record && !loaded && !conditions.quiet() {
+        eprintln!("\nthe machine is loaded: a reading taken now is not worth keeping. Nothing was read.");
+        return ExitCode::FAILURE;
+    }
+
+    // What was run, not what should have been: a debug build says so.
+    let profile = if cfg!(debug_assertions) { "" } else { "--release " };
+    let command = format!("cargo run {profile}-p hardwood-measure -- {}", args.join(" "));
+    let taken = match *reading {
+        "sync-cost" => sync_cost::read(&repository, &command, &conditions),
+        "durable-commit" => durable_commit::read(&repository, &command, &conditions),
+        _ => Err(USAGE.to_string()),
+    };
+    let taken = match taken {
+        Ok(taken) => taken,
+        Err(problem) => {
+            eprintln!("\n{problem}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("\n{}", taken.markdown());
+    if record {
+        match taken.write(&repository) {
+            Ok(path) => eprintln!("written to {}", path.display()),
+            Err(error) => {
+                eprintln!("the record was not written: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// The repository: two directories above this crate.
+fn repository() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("the crate sits in the repository")
+}
