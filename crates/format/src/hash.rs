@@ -53,7 +53,10 @@ fn round(state: &mut [u32; 16], words: &[u32; 16]) {
 }
 
 /// The compression function: seven rounds over a chaining value, a block, where the block is and how it is used.
-fn compress(chaining: &[u32; 8], block: &[u32; 16], counter: u64, len: u32, flags: u32) -> [u32; 16] {
+///
+/// It gives the eight words that are a chaining value and the first 32 bytes of output. BLAKE3 defines eight
+/// more, which only its extended output reads; the kernel has no extended output, so they are not made.
+fn compress(chaining: &[u32; 8], block: &[u32; 16], counter: u64, len: u32, flags: u32) -> [u32; 8] {
     let mut state = [0; 16];
     state[..8].copy_from_slice(chaining);
     state[8..12].copy_from_slice(&IV[..4]);
@@ -69,17 +72,7 @@ fn compress(chaining: &[u32; 8], block: &[u32; 16], counter: u64, len: u32, flag
             words = permuted;
         }
     }
-    for word in 0..8 {
-        state[word] ^= state[word + 8];
-        state[word + 8] ^= chaining[word];
-    }
-    state
-}
-
-fn first_eight(state: [u32; 16]) -> [u32; 8] {
-    let mut eight = [0; 8];
-    eight.copy_from_slice(&state[..8]);
-    eight
+    core::array::from_fn(|word| state[word] ^ state[word + 8])
 }
 
 fn words(block: &[u8; BLOCK]) -> [u32; 16] {
@@ -103,13 +96,13 @@ struct Node {
 
 impl Node {
     fn chaining_value(&self) -> [u32; 8] {
-        first_eight(compress(&self.chaining, &self.block, self.counter, self.len, self.flags))
+        compress(&self.chaining, &self.block, self.counter, self.len, self.flags)
     }
 
     fn root(&self) -> [u8; OUT] {
         let state = compress(&self.chaining, &self.block, 0, self.len, self.flags | ROOT);
         let mut out = [0; OUT];
-        for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(&state[..8]) {
+        for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(&state) {
             *bytes = word.to_le_bytes();
         }
         out
@@ -150,8 +143,7 @@ impl Chunk {
         while !input.is_empty() {
             // A full block is compressed only when more follows: the last block of a chunk is the node's.
             if self.held == BLOCK {
-                let state = compress(&self.chaining, &words(&self.block), self.counter, BLOCK as u32, self.start());
-                self.chaining = first_eight(state);
+                self.chaining = compress(&self.chaining, &words(&self.block), self.counter, BLOCK as u32, self.start());
                 self.blocks_done += 1;
                 (self.block, self.held) = ([0; BLOCK], 0);
             }
