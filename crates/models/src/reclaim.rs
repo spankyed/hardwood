@@ -2,9 +2,9 @@
 //!
 //! A commit frees the pages it replaced, and they wait in a queue keyed by that commit. The rule: an entry is
 //! reusable once it is older than every holder, and the holders are the oldest unexpired reader, the oldest
-//! checkpoint recovery may have to start from, and every retained root. The model keeps one number for all of it: reusing the entries of commits
-//! up to `n` destroys every snapshot before `n`, and a holder of snapshot `s` can still read while `s` is not
-//! before it.
+//! checkpoint recovery may have to start from, and every retained root. The model keeps one number for all of it:
+//! reusing the entries of commits up to `n` destroys every snapshot before `n`, and a holder of snapshot `s` can
+//! still read while `s` is not before it.
 //!
 //! What it models step by step, because the order is the protocol:
 //!
@@ -15,8 +15,11 @@
 //!
 //! What it leaves out: which pages a commit frees (it frees, at worst, a page every older snapshot needs), the
 //! free-extent tree, and how a lease is timed (any reader behind the newest commit may be expired at any time).
+//!
+//! Whether the bytes a reader has read were still its snapshot's is what the checks know and the reader does not:
+//! it is kept with the checks, and the reader has only that it has read.
 
-use crate::explore::Model;
+use crate::explore::{Parted, Whole};
 
 /// The rule and the two protocols around it, one field each. [`Protocol::DESIGN`] is all of them.
 #[derive(Clone, Copy, Debug)]
@@ -79,11 +82,9 @@ enum Reader {
     Stored(u8),
     /// Has a snapshot, and no read under way.
     Open(u8),
-    /// Has read bytes of its snapshot: whether they were still that snapshot's.
-    HasRead {
-        snapshot: u8,
-        intact: bool,
-    },
+    /// Has read bytes of its snapshot, and has not yet checked its slot. Whether they were still that snapshot's
+    /// it cannot know.
+    HasRead(u8),
     /// Has checked its slot before reading, which the design does not do.
     Checked(u8),
 }
@@ -145,9 +146,9 @@ pub enum Action {
     Checkpoint,
 }
 
-/// Everything that tells one moment from another.
+/// What the system holds: the lock file, the pages, and where each reader and the writer is.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct State {
+pub struct System {
     committed: u8,
     /// The newest durable checkpoint, as published.
     checkpoint: u8,
@@ -157,16 +158,33 @@ pub struct State {
     slots: [Slot; 2],
     readers: [Reader; 2],
     writer: Writer,
-    expired: u8,
+}
+
+/// What the checks keep.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Ghost {
+    /// The readers whose last read, not yet checked, was of bytes that were no longer their snapshot's: a bit
+    /// each.
+    read_reused: u8,
     /// A read returned bytes that were not its snapshot's.
     returned_reused: bool,
     /// A reader was told its snapshot had expired.
     refused_expired: bool,
 }
 
+/// How much of what [`Reclaiming`] allows has happened.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Spent {
+    commits: u8,
+    expiries: u8,
+}
+
+/// Everything that tells one moment from another.
+pub type State = Whole<System, Ghost, Spent>;
+
 impl Reclaiming {
     /// The oldest snapshot any holder the writer can see may still read.
-    fn oldest_holder(&self, state: &State, doomed: u8) -> u8 {
+    fn oldest_holder(&self, state: &System, doomed: u8) -> u8 {
         let protocol = &self.protocol;
         let mut oldest = state.committed;
         if protocol.checkpoint_holds {
@@ -184,12 +202,14 @@ impl Reclaiming {
     }
 }
 
-impl Model for Reclaiming {
-    type State = State;
+impl Parted for Reclaiming {
+    type System = System;
+    type Ghost = Ghost;
+    type Spent = Spent;
     type Action = Action;
 
     fn initial(&self) -> Vec<State> {
-        vec![State {
+        let system = System {
             committed: 0,
             checkpoint: 0,
             retained: None,
@@ -197,16 +217,14 @@ impl Model for Reclaiming {
             slots: [Slot::Empty; 2],
             readers: [Reader::Idle; 2],
             writer: Writer::Idle,
-            expired: 0,
-            returned_reused: false,
-            refused_expired: false,
-        }]
+        };
+        vec![Whole { system, ghost: Ghost::default(), spent: Spent::default() }]
     }
 
-    fn actions(&self, state: &State) -> Vec<Action> {
+    fn actions(&self, system: &System, spent: &Spent) -> Vec<Action> {
         let mut actions = Vec::new();
         for reader in 0..self.readers {
-            match state.readers[reader] {
+            match system.readers[reader] {
                 Reader::Idle => actions.push(Action::Load(reader)),
                 Reader::Loaded(_) => actions.push(Action::Store(reader)),
                 Reader::Stored(_) => actions.push(Action::Recheck(reader)),
@@ -214,17 +232,17 @@ impl Model for Reclaiming {
                     actions.extend([Action::Read(reader), Action::End(reader)]);
                 }
                 Reader::Open(_) => actions.extend([Action::Check(reader), Action::End(reader)]),
-                Reader::HasRead { .. } => actions.push(Action::Check(reader)),
+                Reader::HasRead(_) => actions.push(Action::Check(reader)),
                 Reader::Checked(_) => actions.push(Action::Read(reader)),
             }
         }
-        match state.writer {
-            Writer::Idle if state.committed < self.commits => actions.push(Action::Begin),
+        match system.writer {
+            Writer::Idle if spent.commits < self.commits => actions.push(Action::Begin),
             Writer::Idle => {}
             Writer::Marking { doomed } => {
                 for reader in 0..self.readers {
-                    let behind = matches!(state.slots[reader], Slot::Holding(snapshot) if snapshot < state.committed);
-                    if behind && doomed & (1 << reader) == 0 && state.expired < self.expiries {
+                    let behind = matches!(system.slots[reader], Slot::Holding(snapshot) if snapshot < system.committed);
+                    if behind && doomed & (1 << reader) == 0 && spent.expiries < self.expiries {
                         actions.push(Action::Expire(reader));
                     }
                 }
@@ -233,99 +251,132 @@ impl Model for Reclaiming {
             Writer::Looked { .. } => actions.push(Action::Reuse),
             Writer::Reused { .. } => {
                 actions.push(Action::Commit(Retain::Leave));
-                actions.push(Action::Commit(if state.retained.is_some() { Retain::Release } else { Retain::Take }));
+                actions.push(Action::Commit(if system.retained.is_some() { Retain::Release } else { Retain::Take }));
             }
         }
-        if state.checkpoint < state.committed {
+        if system.checkpoint < system.committed {
             actions.push(Action::Checkpoint);
         }
         actions
     }
 
-    fn apply(&self, state: &State, action: &Action) -> State {
-        let mut state = state.clone();
-        let wrong = |state: &State| -> ! { unreachable!("{action:?} in {state:?}") };
+    fn step(&self, system: &System, action: &Action) -> System {
+        let mut system = system.clone();
+        let wrong = |system: &System| -> ! { unreachable!("{action:?} in {system:?}") };
         match *action {
-            Action::Load(reader) => state.readers[reader] = Reader::Loaded(state.committed),
+            Action::Load(reader) => system.readers[reader] = Reader::Loaded(system.committed),
             Action::Store(reader) => {
-                let Reader::Loaded(snapshot) = state.readers[reader] else { wrong(&state) };
-                state.slots[reader] = Slot::Holding(snapshot);
-                state.readers[reader] = Reader::Stored(snapshot);
+                let Reader::Loaded(snapshot) = system.readers[reader] else { wrong(&system) };
+                system.slots[reader] = Slot::Holding(snapshot);
+                system.readers[reader] = Reader::Stored(snapshot);
             }
             Action::Recheck(reader) => {
-                let Reader::Stored(snapshot) = state.readers[reader] else { wrong(&state) };
-                let moved = self.protocol.reader_rechecks && state.committed != snapshot;
-                state.readers[reader] = if moved { Reader::Loaded(state.committed) } else { Reader::Open(snapshot) };
+                let Reader::Stored(snapshot) = system.readers[reader] else { wrong(&system) };
+                let moved = self.protocol.reader_rechecks && system.committed != snapshot;
+                system.readers[reader] = if moved { Reader::Loaded(system.committed) } else { Reader::Open(snapshot) };
             }
-            Action::Read(reader) => match state.readers[reader] {
-                Reader::Open(snapshot) => {
-                    state.readers[reader] = Reader::HasRead { snapshot, intact: snapshot >= state.reused_before };
-                }
-                // The slot was checked first, so nothing stands between these bytes and the caller.
-                Reader::Checked(snapshot) => {
-                    state.returned_reused |= snapshot < state.reused_before;
-                    state.readers[reader] = Reader::Open(snapshot);
-                }
-                _ => wrong(&state),
-            },
+            Action::Read(reader) => {
+                system.readers[reader] = match system.readers[reader] {
+                    Reader::Open(snapshot) => Reader::HasRead(snapshot),
+                    // The slot was checked first, so nothing stands between these bytes and the caller.
+                    Reader::Checked(snapshot) => Reader::Open(snapshot),
+                    _ => wrong(&system),
+                };
+            }
             Action::Check(reader) => {
-                let expired = state.slots[reader] == Slot::Expired;
-                state.refused_expired |= expired;
-                state.readers[reader] = match state.readers[reader] {
-                    _ if expired => {
-                        state.slots[reader] = Slot::Empty;
+                system.readers[reader] = match system.readers[reader] {
+                    _ if system.slots[reader] == Slot::Expired => {
+                        system.slots[reader] = Slot::Empty;
                         Reader::Idle
                     }
-                    Reader::HasRead { snapshot, intact } => {
-                        state.returned_reused |= !intact;
-                        Reader::Open(snapshot)
-                    }
+                    Reader::HasRead(snapshot) => Reader::Open(snapshot),
                     Reader::Open(snapshot) => Reader::Checked(snapshot),
-                    _ => wrong(&state),
+                    _ => wrong(&system),
                 };
             }
             Action::End(reader) => {
-                state.slots[reader] = Slot::Empty;
-                state.readers[reader] = Reader::Idle;
+                system.slots[reader] = Slot::Empty;
+                system.readers[reader] = Reader::Idle;
             }
-            Action::Begin => state.writer = Writer::Marking { doomed: 0 },
+            Action::Begin => system.writer = Writer::Marking { doomed: 0 },
             Action::Expire(reader) => {
-                let Writer::Marking { doomed } = state.writer else { wrong(&state) };
-                state.expired += 1;
+                let Writer::Marking { doomed } = system.writer else { wrong(&system) };
                 if self.protocol.expired_before_reuse {
-                    state.slots[reader] = Slot::Expired;
+                    system.slots[reader] = Slot::Expired;
                 } else {
-                    state.writer = Writer::Marking { doomed: doomed | 1 << reader };
+                    system.writer = Writer::Marking { doomed: doomed | 1 << reader };
                 }
             }
             Action::Look => {
-                let Writer::Marking { doomed } = state.writer else { wrong(&state) };
-                state.writer = Writer::Looked { oldest: self.oldest_holder(&state, doomed), doomed };
+                let Writer::Marking { doomed } = system.writer else { wrong(&system) };
+                system.writer = Writer::Looked { oldest: self.oldest_holder(&system, doomed), doomed };
             }
             Action::Reuse => {
-                let Writer::Looked { oldest, doomed } = state.writer else { wrong(&state) };
-                state.reused_before = state.reused_before.max(oldest);
-                state.writer = Writer::Reused { doomed };
+                let Writer::Looked { oldest, doomed } = system.writer else { wrong(&system) };
+                system.reused_before = system.reused_before.max(oldest);
+                system.writer = Writer::Reused { doomed };
             }
             Action::Commit(retain) => {
-                let Writer::Reused { doomed } = state.writer else { wrong(&state) };
-                state.committed += 1;
+                let Writer::Reused { doomed } = system.writer else { wrong(&system) };
+                system.committed += 1;
                 match retain {
                     Retain::Leave => {}
-                    Retain::Take => state.retained = Some(state.committed),
-                    Retain::Release => state.retained = None,
+                    Retain::Take => system.retained = Some(system.committed),
+                    Retain::Release => system.retained = None,
                 }
                 for reader in (0..self.readers).filter(|reader| doomed & (1 << reader) != 0) {
                     // Without the rule, the mark comes after the reuse it was meant to announce.
-                    if matches!(state.slots[reader], Slot::Holding(_)) {
-                        state.slots[reader] = Slot::Expired;
+                    if matches!(system.slots[reader], Slot::Holding(_)) {
+                        system.slots[reader] = Slot::Expired;
                     }
                 }
-                state.writer = Writer::Idle;
+                system.writer = Writer::Idle;
             }
-            Action::Checkpoint => state.checkpoint = state.committed,
+            Action::Checkpoint => system.checkpoint = system.committed,
         }
-        state
+        system
+    }
+
+    fn note(&self, ghost: &Ghost, before: &System, action: &Action, _: &System) -> Ghost {
+        let mut ghost = *ghost;
+        match *action {
+            Action::Read(reader) => match before.readers[reader] {
+                Reader::Open(snapshot) => {
+                    ghost.read_reused |= u8::from(snapshot < before.reused_before) << reader;
+                }
+                Reader::Checked(snapshot) => ghost.returned_reused |= snapshot < before.reused_before,
+                _ => unreachable!("{action:?} in {before:?}"),
+            },
+            Action::Check(reader) => {
+                let expired = before.slots[reader] == Slot::Expired;
+                ghost.refused_expired |= expired;
+                // What it read and was not refused, its caller has.
+                let returned = !expired && matches!(before.readers[reader], Reader::HasRead(_));
+                ghost.returned_reused |= returned && ghost.read_reused & (1 << reader) != 0;
+                ghost.read_reused &= !(1 << reader);
+            }
+            Action::Load(_)
+            | Action::Store(_)
+            | Action::Recheck(_)
+            | Action::End(_)
+            | Action::Begin
+            | Action::Expire(_)
+            | Action::Look
+            | Action::Reuse
+            | Action::Commit(_)
+            | Action::Checkpoint => {}
+        }
+        ghost
+    }
+
+    fn spend(&self, spent: &Spent, action: &Action) -> Spent {
+        let mut spent = *spent;
+        match action {
+            Action::Commit(_) => spent.commits += 1,
+            Action::Expire(_) => spent.expiries += 1,
+            _ => {}
+        }
+        spent
     }
 }
 
@@ -335,88 +386,89 @@ pub mod holds {
 
     /// No read returns bytes of a page reused since its snapshot.
     pub fn no_read_returns_reused_bytes(state: &State) -> bool {
-        !state.returned_reused
+        !state.ghost.returned_reused
     }
 
     /// A reader with a snapshot and a slot that is not expired can read all of it.
     pub fn a_reader_holds_its_snapshot(state: &State) -> bool {
-        state.readers.iter().zip(&state.slots).all(|(reader, slot)| match (reader, slot) {
-            (Reader::Open(snapshot) | Reader::Checked(snapshot), Slot::Holding(_)) => *snapshot >= state.reused_before,
-            (Reader::HasRead { snapshot, .. }, Slot::Holding(_)) => *snapshot >= state.reused_before,
+        state.system.readers.iter().zip(&state.system.slots).all(|(reader, slot)| match (reader, slot) {
+            (Reader::Open(snapshot) | Reader::Checked(snapshot) | Reader::HasRead(snapshot), Slot::Holding(_)) => {
+                *snapshot >= state.system.reused_before
+            }
             _ => true,
         })
     }
 
     /// The newest durable checkpoint can be read, which is what recovery starts from.
     pub fn the_checkpoint_is_held(state: &State) -> bool {
-        state.checkpoint >= state.reused_before
+        state.system.checkpoint >= state.system.reused_before
     }
 
     /// A retained root can be read.
     pub fn a_retained_root_is_held(state: &State) -> bool {
-        state.retained.is_none_or(|root| root >= state.reused_before)
+        state.system.retained.is_none_or(|root| root >= state.system.reused_before)
     }
 
     /// The committed snapshot can be read: nothing a reader about to start could want is gone.
     pub fn the_committed_snapshot_is_held(state: &State) -> bool {
-        state.committed >= state.reused_before
+        state.system.committed >= state.system.reused_before
     }
 
     /// The writer is between commits: the only states that need nothing more to happen.
     pub fn at_rest(state: &State) -> bool {
-        state.writer == Writer::Idle
+        state.system.writer == Writer::Idle
     }
 
     /// Pages are reused while a reader holds a snapshot older than the committed one.
     pub fn pages_are_reused_under_a_reader(state: &State) -> bool {
-        state.reused_before > 0
-            && state.readers.iter().zip(&state.slots).any(|(reader, slot)| {
-                matches!((reader, slot), (Reader::Open(snapshot), Slot::Holding(_)) if *snapshot < state.committed)
+        state.system.reused_before > 0
+            && state.system.readers.iter().zip(&state.system.slots).any(|(reader, slot)| {
+                matches!((reader, slot), (Reader::Open(snapshot), Slot::Holding(_)) if *snapshot < state.system.committed)
             })
     }
 
     /// A reader held pages back: something committed since its snapshot could not be reused.
     pub fn a_reader_holds_pages_back(state: &State) -> bool {
-        state.readers.iter().zip(&state.slots).any(|(reader, slot)| {
+        state.system.readers.iter().zip(&state.system.slots).any(|(reader, slot)| {
             let held =
-                matches!((reader, slot), (Reader::Open(snapshot), Slot::Holding(_)) if *snapshot < state.checkpoint);
-            held && state.reused_before < state.checkpoint && state.retained.is_none()
+                matches!((reader, slot), (Reader::Open(snapshot), Slot::Holding(_)) if *snapshot < state.system.checkpoint);
+            held && state.system.reused_before < state.system.checkpoint && state.system.retained.is_none()
         })
     }
 
     /// A reader found the committed number moved under it and started over.
     pub fn a_reader_starts_over(state: &State) -> bool {
-        state.readers.iter().zip(&state.slots).any(|(reader, slot)| {
+        state.system.readers.iter().zip(&state.system.slots).any(|(reader, slot)| {
             matches!((reader, slot), (Reader::Loaded(loaded), Slot::Holding(stored)) if loaded != stored)
         })
     }
 
     /// A reader read bytes of a page reused under it and was told its snapshot had expired.
     pub fn an_expired_reader_reads_reused_bytes(state: &State) -> bool {
-        state
-            .readers
-            .iter()
-            .zip(&state.slots)
-            .any(|(reader, slot)| matches!((reader, slot), (Reader::HasRead { intact: false, .. }, Slot::Expired)))
+        (0..state.system.readers.len()).any(|reader| {
+            matches!(state.system.readers[reader], Reader::HasRead(_))
+                && state.system.slots[reader] == Slot::Expired
+                && state.ghost.read_reused & (1 << reader) != 0
+        })
     }
 
     /// A reader was told its snapshot had expired.
     pub fn a_reader_is_refused(state: &State) -> bool {
-        state.refused_expired
+        state.ghost.refused_expired
     }
 
     /// A retained root is the oldest holder: it alone held pages back.
     pub fn a_retained_root_holds_pages_back(state: &State) -> bool {
-        state.retained.is_some_and(|root| {
-            root < state.checkpoint
-                && state.reused_before == root
-                && state.slots.iter().all(|slot| *slot == Slot::Empty)
+        state.system.retained.is_some_and(|root| {
+            root < state.system.checkpoint
+                && state.system.reused_before == root
+                && state.system.slots.iter().all(|slot| *slot == Slot::Empty)
         })
     }
 
     /// Everything before the committed snapshot has been reused.
     pub fn everything_older_is_reused(state: &State) -> bool {
-        state.committed > 1 && state.reused_before == state.committed
+        state.system.committed > 1 && state.system.reused_before == state.system.committed
     }
 }
 
