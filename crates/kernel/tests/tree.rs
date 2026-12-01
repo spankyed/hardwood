@@ -480,7 +480,7 @@ impl hardwood_kernel::system::File for StopsAt {
 }
 
 /// Everything a read of the open write can see: the trees, and of each its rows.
-fn seen(db: &mut Db<StopsAt>) -> Vec<(Vec<u8>, Rows)> {
+fn seen<F: hardwood_kernel::system::File>(db: &mut Db<F>) -> Vec<(Vec<u8>, Rows)> {
     let all = (Bound::Unbounded, Bound::Unbounded);
     let names = db.trees(At::Writing).expect("it is read");
     let each = |name: Vec<u8>| {
@@ -561,4 +561,191 @@ fn an_operation_stopped_at_any_read_it_makes_has_changed_nothing_and_answers_the
         assert!(stopped > 0 || what == "create", "{what} was never stopped");
         eprintln!("tree: {what} was stopped at each of {stopped} reads");
     }
+}
+
+/// Marks set, gone back to and taken away among every other operation, in three trees, held to a map that keeps
+/// what it was at each mark: after going back, everything a read of the write can see is what it was when the
+/// mark was set, and a mark that is not there is refused with nothing changed. Commits are made on the way, so
+/// that what a mark shares with the write is as often pages of the file as nodes in memory.
+#[test]
+fn going_back_to_a_mark_is_having_what_there_was_when_it_was_set() {
+    type Trees = BTreeMap<Vec<u8>, Rows>;
+    for (seed, keys, most, steps) in [(1u64, 400, 40, 5_000), (2, 6_000, 300, 9_000), (3, 30_000, 60, 14_000)] {
+        let mut drawn = Drawn(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut db = made(Sim::new());
+        let names: [&[u8]; 3] = [b"a", b"b", b"c"];
+        let mut now = Trees::new();
+        let mut marks: Vec<Trees> = Vec::new();
+        let (mut set, mut back, mut back_over, mut released, mut refused, mut deepest) = (0, 0, 0, 0, 0, 0);
+        assert_eq!(db.savepoint(), Err(Error::NoWrite));
+        assert_eq!(db.rollback(1), Err(Error::NoWrite));
+        assert_eq!(db.release(1), Err(Error::NoWrite));
+        db.begin().expect("no write is open");
+        for step in 0..steps {
+            let said = format!("seed {seed}, step {step}");
+            let name = names[drawn.below(3) as usize];
+            let other = names[drawn.below(3) as usize];
+            let key = drawn.key(keys);
+            let mut look = step % 97 == 0;
+            match drawn.below(90) {
+                0..=2 => {
+                    assert_eq!(db.savepoint(), Ok(marks.len() + 1), "{said}: a mark set");
+                    marks.push(now.clone());
+                    (set, deepest) = (set + 1, deepest.max(marks.len()));
+                }
+                3 | 4 => {
+                    // One in four names a mark that is not there: none, or one past the last.
+                    let mark = if drawn.below(4) == 0 {
+                        [0, marks.len() + 1][drawn.below(2) as usize]
+                    } else {
+                        1 + drawn.below(marks.len() as u64 + 1) as usize
+                    };
+                    if mark == 0 || mark > marks.len() {
+                        assert_eq!(db.rollback(mark), Err(Error::NoSuchMark), "{said}: back to mark {mark}");
+                        refused += 1;
+                    } else {
+                        assert_eq!(db.rollback(mark), Ok(()), "{said}: back to mark {mark} of {}", marks.len());
+                        back_over += usize::from(mark < marks.len());
+                        marks.truncate(mark);
+                        now = marks.pop().expect("it is there");
+                        back += 1;
+                    }
+                    look = true;
+                }
+                5 => {
+                    let mark = if drawn.below(4) == 0 {
+                        [0, marks.len() + 1][drawn.below(2) as usize]
+                    } else {
+                        1 + drawn.below(marks.len() as u64 + 1) as usize
+                    };
+                    if mark == 0 || mark > marks.len() {
+                        assert_eq!(db.release(mark), Err(Error::NoSuchMark), "{said}: mark {mark} taken away");
+                        refused += 1;
+                    } else {
+                        assert_eq!(db.release(mark), Ok(()), "{said}: mark {mark} taken away");
+                        marks.truncate(mark - 1);
+                        released += 1;
+                    }
+                    look = true;
+                }
+                6 => {
+                    let range = drawn.range(keys);
+                    let gone = now.get(name).map(|rows| within(rows, &range)).unwrap_or_default();
+                    assert_eq!(db.delete_range(name, &range), Ok(gone.len() as u64), "{said}: a range deleted");
+                    gone.iter().for_each(|(key, _)| drop(now.get_mut(name).expect("it is there").remove(key)));
+                }
+                7 => {
+                    let swapped = db.swap(name, other);
+                    let both = now.contains_key(name) && now.contains_key(other);
+                    assert_eq!(swapped, if both { Ok(()) } else { Err(Error::NoSuchTree) }, "{said}: a swap");
+                    if both && name != other {
+                        let (one, two) = (now.remove(name).expect("it is there"), now.remove(other).expect("it is"));
+                        now.insert(name.to_vec(), two);
+                        now.insert(other.to_vec(), one);
+                    }
+                }
+                8 => {
+                    let expected = match (now.contains_key(name), now.contains_key(other)) {
+                        (false, _) => Err(Error::NoSuchTree),
+                        (true, true) => Err(Error::TreeThere),
+                        (true, false) => Ok(()),
+                    };
+                    assert_eq!(db.rename(name, other), expected, "{said}: a tree named again");
+                    if expected.is_ok() {
+                        let moved = now.remove(name).expect("it is there");
+                        now.insert(other.to_vec(), moved);
+                    }
+                }
+                9 => assert_eq!(db.drop_tree(name), Ok(now.remove(name).is_some()), "{said}: a tree dropped"),
+                10 => {
+                    let expected = if now.contains_key(name) { Err(Error::TreeThere) } else { Ok(()) };
+                    assert_eq!(db.create_tree(name, Layout::default()), expected, "{said}: a tree made");
+                    now.entry(name.to_vec()).or_default();
+                }
+                11 if drawn.below(8) == 0 => {
+                    // A commit ends the write, and its marks with it: the next write's are numbered from one.
+                    assert!(db.commit().is_ok(), "{said}");
+                    assert_eq!(db.rollback(1), Err(Error::NoWrite), "{said}");
+                    db.begin().expect("no write is open");
+                    assert_eq!(db.rollback(1), Err(Error::NoSuchMark), "{said}: a mark of the write before");
+                    marks.clear();
+                    look = true;
+                }
+                rest if rest % 4 == 0 => {
+                    let was = db.delete(name, &key).expect("a write is open");
+                    let had = now.get_mut(name).is_some_and(|rows| rows.remove(&key).is_some());
+                    assert_eq!(was, had, "{said}: whether what was deleted was there");
+                }
+                _ => {
+                    let value = drawn.value(most);
+                    let was = db.put(name, &key, &value).expect("a write is open");
+                    let had = now.entry(name.to_vec()).or_default().insert(key, value).is_some();
+                    assert_eq!(was, had, "{said}: whether what was put was there");
+                }
+            }
+            if look {
+                let expected: Vec<(Vec<u8>, Rows)> =
+                    now.iter().map(|(name, rows)| (name.clone(), rows.clone())).collect();
+                assert!(seen(&mut db) == expected, "{said}: what the write has, with {} marks set", marks.len());
+            }
+        }
+        // And each mark still set is what it was, the last first.
+        while let Some(was) = marks.pop() {
+            assert_eq!(db.rollback(marks.len() + 1), Ok(()));
+            let expected: Vec<(Vec<u8>, Rows)> = was.into_iter().collect();
+            assert!(seen(&mut db) == expected, "seed {seed}: mark {} at the end", marks.len() + 1);
+        }
+        assert!(
+            set > 60 && back > 30 && back_over > 5 && released > 10 && refused > 10 && deepest > 3,
+            "seed {seed}: {set} set, {back} gone back to, {back_over} over later ones, {released} taken away, {refused} refused, {deepest} deep"
+        );
+        eprintln!(
+            "tree: seed {seed}: {set} marks set, {back} gone back to, {released} taken away, {deepest} at once, in {} pages",
+            db.store().end()
+        );
+    }
+}
+
+/// A change stopped at a read, after a mark, has not touched the mark: going back to it is having what there
+/// was. And one that is not stopped has not either, though it changes nodes the mark shares.
+#[test]
+fn a_mark_is_what_it_was_whatever_is_done_or_stopped_after_it() {
+    let long = vec![b'n'; 1200];
+    let made = || {
+        let file = StopsAt { file: Sim::new(), reads: 0.into(), stop: None.into() };
+        let mut db = Db::create(file, 4096, WHICH).expect("an empty file takes a database");
+        db.begin().expect("no write is open");
+        for n in 0..1000 {
+            db.put(&long, format!("row/{n:08}").as_bytes(), &[7; 300]).expect("a write is open");
+        }
+        db.commit().expect("it is committed");
+        db.begin().expect("no write is open");
+        // Some of the tree is the write's own by the time the mark is set, and some still pages.
+        for n in (0..1000).step_by(90) {
+            db.put(&long, format!("row/{n:08}").as_bytes(), b"the write's own").expect("a write is open");
+        }
+        db
+    };
+    let before = seen(&mut made());
+    let range = (Bound::Included(b"row/00000100".to_vec()), Bound::Excluded(b"row/00000900".to_vec()));
+    let mut stopped = 0;
+    for stop in 0..400 {
+        let mut db = made();
+        assert_eq!(db.savepoint(), Ok(1));
+        db.put(&long, b"row/00000500", b"after the mark").expect("a write is open");
+        let reads = db.store().file().reads.get();
+        db.store().file().stop.set(Some(reads + stop));
+        let answered = db.delete_range(&long, &range);
+        // It made fewer reads than that: it has been stopped at every one.
+        db.store().file().stop.set(None);
+        stopped += u32::from(answered.is_err());
+        assert!(seen(&mut db) != before, "the write has what was done after the mark");
+        assert_eq!(db.rollback(1), Ok(()));
+        assert!(seen(&mut db) == before, "stopped at read {stop}: back at the mark, the write is not as it was");
+        assert_eq!(db.rollback(1), Err(Error::NoSuchMark));
+        if answered.is_ok() {
+            break;
+        }
+    }
+    assert!(stopped > 0, "the range was never stopped");
 }

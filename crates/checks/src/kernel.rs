@@ -2,8 +2,7 @@
 //! into the contract's answers.
 //!
 //! This is all that stands between the kernel and the reference, and it is kept thin on purpose: it decides
-//! nothing the kernel should. Where the kernel has no call for an operation yet, the operation is not among
-//! [`KINDS`] and is not drawn.
+//! nothing the kernel should. The kernel has a call for every operation there is.
 //!
 //! **A failure is not an answer.** A page the kernel found damaged, or anything else it could not do that the
 //! contract has no refusal for, is reported as a failure of the subject, which is always a difference.
@@ -24,13 +23,16 @@ use hardwood_sim::{Refusing, Sim};
 
 use crate::Subject;
 
-/// The kinds of operation the kernel has so far.
-pub const KINDS: [Kind; 23] = [
+/// The kinds of operation the kernel has: every one there is.
+pub const KINDS: [Kind; 26] = [
     Kind::Begin,
     Kind::Commit,
     Kind::Abort,
     Kind::Hold,
     Kind::LetGo,
+    Kind::Savepoint,
+    Kind::Rollback,
+    Kind::Release,
     Kind::Create,
     Kind::Drop,
     Kind::Rename,
@@ -124,6 +126,7 @@ fn answered<T>(returned: Result<T, Error>, answer: impl FnOnce(T) -> Answer) -> 
         Err(Error::NoWrite) => Ok(Answer::Refused(Refusal::NoWrite)),
         Err(Error::WriteOpen) => Ok(Answer::Refused(Refusal::WriteOpen)),
         Err(Error::NoSuchHold) => Ok(Answer::Refused(Refusal::NoSuchHold)),
+        Err(Error::NoSuchMark) => Ok(Answer::Refused(Refusal::NoSuchMark)),
         Err(Error::NoSuchTree) => Ok(Answer::Refused(Refusal::NoSuchTree)),
         Err(Error::TreeThere) => Ok(Answer::Refused(Refusal::TreeThere)),
         Err(Error::FieldUnsound) => Ok(Answer::Refused(Refusal::FieldUnsound)),
@@ -172,6 +175,9 @@ impl Kernel {
             Op::Abort => answered(db.abort(), |()| Answer::Done),
             Op::Hold => Ok(Answer::Held(db.hold())),
             Op::LetGo(handle) => answered(db.let_go(*handle), |()| Answer::Done),
+            Op::Savepoint => answered(db.savepoint(), Answer::Mark),
+            Op::Rollback(mark) => answered(db.rollback(*mark), |()| Answer::Done),
+            Op::Release(mark) => answered(db.release(*mark), |()| Answer::Done),
             Op::Put { tree, key, value } => answered(db.put(tree, key, value), Answer::Was),
             Op::InsertIfAbsent { tree, key, value } => answered(db.insert_if_absent(tree, key, value), Answer::Did),
             Op::CompareAndPut { tree, key, expected, new } => {
@@ -196,9 +202,6 @@ impl Kernel {
                 answered(db.least_and_greatest(at(*read), tree, range), Answer::LeastAndGreatest)
             }
             Op::ContentHash { at: read, tree } => answered(db.content_hash(at(*read), tree), Answer::Hash),
-            other => {
-                Err(Failed::Otherwise(format!("the kernel has no {:?} yet, and it was asked for one", other.kind())))
-            }
         }
     }
 }

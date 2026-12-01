@@ -1,17 +1,37 @@
-//! The kernel held to the reference, over the kinds of operation it has so far.
+//! The kernel held to the reference, over every kind of operation there is.
 //!
-//! `tree.matches-reference` is not marked as held here yet: the claim is of every operation, savepoints and
-//! rollbacks included, and the kernel has twenty-three kinds of twenty-six: all but the three of marks. The mark goes above these the day it has
-//! them all.
+//! `summary.exact` is held by the same runs as `tree.matches-reference`: the reference's count, rank, select,
+//! sum, least and greatest and content hash are each a plain pass over an ordered map, and the kernel's are
+//! answered from what its branches keep. They are asked at ranges drawn from a seed, and of every tree whole
+//! each time everything is read.
 
 use hardwood_checks::kernel::{KINDS, Kernel, lift};
 use hardwood_checks::{Drawing, hold};
 
+// holds: tree.matches-reference
+// holds: summary.exact
 #[test]
 fn the_kernel_answers_as_the_reference_on_small_trees_that_meet() {
     hold(|| Kernel::new(4096), &Drawing::of(&KINDS), 1..=60, 400, lift);
 }
 
+/// A write taken six marks deep and rolled back to its first as often as to any other: apack-state nests three
+/// on every step.
+// holds: tree.matches-reference
+#[test]
+fn the_kernel_answers_as_the_reference_under_marks_six_deep() {
+    hold(|| Kernel::new(4096), &Drawing::nested(&KINDS), 1..=40, 600, lift);
+}
+
+/// Hundreds of trees, so that the catalog is a tree that splits.
+// holds: tree.matches-reference
+#[test]
+fn the_kernel_answers_as_the_reference_on_hundreds_of_trees() {
+    hold(|| Kernel::new(4096), &Drawing::many_trees(&KINDS), 1..=3, 6_000, lift);
+}
+
+// holds: tree.matches-reference
+// holds: summary.exact
 #[test]
 fn the_kernel_answers_as_the_reference_on_a_deep_tree() {
     hold(|| Kernel::new(4096), &Drawing::deep(&KINDS), 1..=2, 20_000, lift);
@@ -163,5 +183,7 @@ fn the_kernel_answers_as_the_reference_stopped_at_every_call_of_every_operation(
         let ops = draw(seed, 700, &Drawing::deep(&KINDS), lift);
         stops += stopped_at_every_call(4096, &ops, &KINDS).unwrap_or_else(|what| panic!("deep, seed {seed}: {what}"));
     }
-    assert!(stops > 1_000, "{stops} stops");
+    // Fewer than when the kernel had twenty-three kinds, where this asked for a thousand: the three of marks are
+    // drawn now and ask the system for nothing, and a rollback takes away what a commit would have written.
+    assert!(stops > 500, "{stops} stops");
 }
