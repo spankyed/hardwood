@@ -107,6 +107,13 @@ const CLAIMS: &[Claim] = &[
         &[by(0, Model), by(2, Sim)],
     ),
     claim(
+        "open.recovers-or-joins",
+        "A process has the database open only after a recovery that finished on a machine that has not restarted \
+         since, and no recovery runs while another process has it open, whatever the order of opens, deaths and \
+         restarts.",
+        &[by(1, Model), by(2, Sim)],
+    ),
+    claim(
         "replay.spares-staged-extents",
         "Replay never gives a commit an extent a staged value was written into, a commit it replays reads what was \
          linked there, a fall back included, and no extent is left held by a writer that is gone.",

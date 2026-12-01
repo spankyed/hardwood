@@ -44,10 +44,11 @@ Stage 0 is in progress.
 
 ## Stage 1 · Tree and page store
 
-0 of 6 held.
+1 of 7 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
+| `open.recovers-or-joins` | A process has the database open only after a recovery that finished on a machine that has not restarted since, and no recovery runs while another process has it open, whatever the order of opens, deaths and restarts. | a model | `crates/models/src/session.rs` |
 | `tree.matches-reference` | The tree answers as an ordered map does on any sequence of operations, savepoints and rollbacks included. | a simulation | nothing yet |
 | `tree.matches-lmdb` | The tree answers as LMDB does on any sequence of operations both have. | a simulation | nothing yet |
 | `summary.exact` | Counts and registered summaries equal a plain scan after any sequence of operations. | a simulation | nothing yet |
@@ -57,7 +58,7 @@ Stage 0 is in progress.
 
 ## Stage 2 · Commit protocol
 
-0 of 15 held.
+0 of 16 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -68,6 +69,7 @@ Stage 0 is in progress.
 | `open.syncs-nothing` | An open syncs nothing, and where it has nothing to replay it writes nothing. | a simulation | nothing yet |
 | `commit.unfinished-never-replayed` | A transaction whose commit record is missing is never replayed, in whole or in part, and what it wrote to the journal is written over. | a simulation | nothing yet |
 | `sequence.never-reissued` | A sequence number is never issued twice, across any recovery. | a simulation | nothing yet |
+| `open.recovers-or-joins` | A process has the database open only after a recovery that finished on a machine that has not restarted since, and no recovery runs while another process has it open, whatever the order of opens, deaths and restarts. | a simulation | nothing yet |
 | `replay.equals-live` | Recovering from any checkpoint and the journal after it gives the keys and values of the live state. | a simulation | nothing yet |
 | `reader.expired-reads-nothing-reused` | A reader whose lease has expired never returns bytes of a page that was reused. | a simulation | nothing yet |
 | `death.leaves-nothing` | A process killed at any step of commit, checkpoint or recovery, with others waiting, leaves nothing a person must clear, on Linux, macOS and Windows. | a run on the system | nothing yet |

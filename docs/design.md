@@ -180,7 +180,8 @@ Every cross-process wait is on a lock the kernel releases at death, or on a word
 
 - **Writer lock.** `flock` on macOS, an open-file-description lock on Linux, `LockFileEx` on Windows. macOS only made open-file-description locks public in macOS 14, so `flock` is the portable choice there.
 - **Close-on-exec, always.** These locks belong to the open file description, so a spawned child that inherited the descriptor would keep the lock alive after its parent died. apack's agents are children of the process that has the database open.
-- **One lock per file.** Each lock is its own small file, because flock has no byte ranges and POSIX range locks drop when any descriptor in the process closes. The set is: writer, recovery, a liveness lock every process holds shared for its lifetime, and one per process for its reader slots. Whether anyone is alive is asked by trying to take the liveness lock exclusively, by a process that holds the recovery lock, and one that finds nobody goes from exclusive to shared before it lets the recovery lock go. `flock` changes a lock's kind by dropping it first, and the recovery lock is what keeps anyone from asking in that gap. Nothing is leased to prevent duplicate work: two checkpoints at once, or two folds, are safe, and the second finds nothing to add.
+- **One lock per file.** Each lock is its own small file, because flock has no byte ranges and POSIX range locks drop when any descriptor in the process closes. The set is: writer, recovery, a liveness lock every process holds shared for its lifetime, and one per process for its reader slots. Whether anyone is alive is asked by trying to take the liveness lock exclusively.
+- **An opener asks under the recovery lock, and keeps it until it holds the liveness lock shared.** One that finds nobody recovers and then goes from exclusive to shared; one that is refused takes the lock shared; each lets the recovery lock go only then. An opener that asked without it could be refused by a process in recovery, take that for a process that is open, and join when the recovering one died. One that let it go early could be passed in the same way: another opener finds nobody, begins recovery and dies in it. `flock` changes a lock's kind by dropping it first, so one that recovered is in such a gap however it is written, and the recovery lock is what covers it. Every open takes the recovery lock, briefly. Nothing is leased to prevent duplicate work: two checkpoints at once, or two folds, are safe, and the second finds nothing to add.
 - **One environment per file per process.** A process-wide registry keyed by device and inode hands every opener the same environment. A second open in the same process, or from a worker thread, just works. The app's planned code index wants exactly that.
 
 **Readers**
@@ -306,7 +307,7 @@ Precedent: Lucene and Tantivy segments for text; FreshDiskANN and LanceDB for ve
 
 ## Verification
 
-Every guarantee has a check that fails if the guarantee breaks, and the protocol models are written before the code they model. The models of the journal (commit, checkpoint and recovery), of staged values, of reclamation and of stamps are in `crates/models`, and each rule above that a model was run without is a test there.
+Every guarantee has a check that fails if the guarantee breaks, and the protocol models are written before the code they model. The models of the journal (commit, checkpoint and recovery), of staged values, of opening, of reclamation and of stamps are in `crates/models`, and each rule above that a model was run without is a test there.
 
 | Guarantee | Held by |
 | --- | --- |
