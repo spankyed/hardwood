@@ -15,6 +15,7 @@
 //!
 //! A failure names its seed. A seed that ever failed is kept, with the list it shrank to, and run for ever.
 
+pub mod bytes;
 pub mod kernel;
 pub mod walk;
 

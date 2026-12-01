@@ -1,0 +1,24 @@
+# The fuzz targets, built by `cargo fuzz` on a nightly toolchain: a workspace of its own, so that the repository
+# builds on stable without it. What a target runs is in `hardwood-checks`, where it is also run from seeds on
+# every push.
+[package]
+name = "hardwood-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hardwood-checks = { path = "../crates/checks" }
+
+[[bin]]
+name = "any_bytes"
+path = "fuzz_targets/any_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

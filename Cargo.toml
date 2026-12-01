@@ -14,6 +14,8 @@ members = [
     "crates/sim",
     "xtask",
 ]
+# The fuzz targets are a workspace of their own, built on nightly by `cargo fuzz`.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.0.0"
