@@ -47,7 +47,7 @@ Stage 1 is in progress.
 
 ## Stage 1 · Tree and page store
 
-10 of 15 held.
+11 of 15 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -59,7 +59,7 @@ Stage 1 is in progress.
 | `os.lock-file-removed.windows` | On Windows, a file every open of which shares deletion is removed while another process has it open and locked, and that process goes on using it. Whether it is removed while mapped is read here, and the design does not lean on it. | a run on the system | `crates/probes/tests/locks.rs` |
 | `os.lock-range.windows` | On Windows, a `LockFileEx` lock refuses `ReadFile` and `WriteFile` of the bytes it covers to every other handle and leaves a mapped view alone; taken on a byte past the data, it refuses nothing but another lock. | a run on the system | `crates/probes/tests/views.rs` |
 | `tree.matches-reference` | The tree answers as an ordered map does on any sequence of operations, savepoints and rollbacks included. | a simulation | `crates/checks/tests/kernel.rs` |
-| `tree.matches-lmdb` | The tree answers as LMDB does on any sequence of operations both have. | a simulation | nothing yet |
+| `tree.matches-lmdb` | The tree answers as LMDB does on any sequence of operations both have. | a simulation | `crates/checks/tests/lmdb.rs` |
 | `summary.exact` | Counts and registered summaries equal a plain scan after any sequence of operations. | a simulation | `crates/checks/tests/kernel.rs` |
 | `space.every-page-accounted` | Every page is exactly one of the file's own, reached from the newest commit, waiting, or free, and no page a held commit reaches is free. | a simulation | `crates/checks/tests/kernel.rs` |
 | `space.commit-in-runs` | A commit's pages are taken from free space in runs: all in one where a free extent holds them, and in no more than the free space forces where none does. | a simulation | nothing yet |
