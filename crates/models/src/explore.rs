@@ -93,6 +93,10 @@ pub trait Parted {
     fn spend(&self, spent: &Self::Spent, action: &Self::Action) -> Self::Spent;
 
     /// As [`Model::canonical`]: the state visited for `state` and every state like it.
+    ///
+    /// Where it is the least of a state's renamings, the order is the one [`Whole`] derives, which goes by the
+    /// system first. The system visited is then the least of its own renamings whatever the checks have kept, and
+    /// what they keep chooses only among renamings the system cannot tell apart.
     fn canonical(
         &self,
         state: Whole<Self::System, Self::Ghost, Self::Spent>,

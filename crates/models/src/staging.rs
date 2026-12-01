@@ -2,7 +2,7 @@
 //! else, and what a commit reads there is what was linked.
 //!
 //! `docs/design.md` stages anything big so that its bytes never enter the journal: lease its extents, fill and
-//! sync them outside the writer lock, link them to their key in one small journaled commit. Four things make that
+//! sync them outside the writer lock, link them to their key in one small journaled commit. Five things make that
 //! safe, and they are what this models:
 //!
 //! - **A lease is in the lock file and nowhere else.** It is no part of the tree, the journal or a checkpoint. A
@@ -19,6 +19,12 @@
 //!   checkpoint holds what was freed at or before its commit, and nothing freed while it was being taken. And a
 //!   recovery that falls back counts the checkpoint it could not take with the rest, because the run before the
 //!   crash did, and may have given an extent out on the strength of it.
+//! - **A recovery with processes attached leaves their leases.** After a sync has failed, recovery runs with
+//!   every process still there (`poison.rs`), and a writer part-way through a value goes on filling its extent:
+//!   nothing fences what it writes, and it does not look at the flag until it next wants the writer lock. So this
+//!   recovery reads the leases in the lock file, as a recovery after a crash does not, and replay allocates
+//!   around them. The writer is expired with every other process: its link is refused, and its lease goes when
+//!   it lets the database go, or dies.
 //!
 //! An open takes no checkpoint, so the same tail can be replayed by one recovery after another, each choosing
 //! afresh, with commits made in between. The model has two power losses for that.
@@ -28,12 +34,15 @@
 //! the newest is kept for, and `journal.rs` has the rest of what a checkpoint is.
 //!
 //! What it leaves out: what a page holds beyond which commit wrote it, extents of more than one unit, a page that
-//! is freed, a sync of a value's bytes or of the journal that lies, and the journal's own protocol.
+//! is freed, a sync of a value's bytes or of the journal that lies, a crash during a recovery, and the journal's
+//! own protocol. Of a sync that fails it has what matters to an extent: the processes are still there, and some
+//! of the journal's unsynced stretch may be gone. Which pages the system gave up on is `failed_sync.rs`, and who
+//! recovers and how each process finds out is `poison.rs`.
 //!
 //! Which extent is which makes no difference, nor which writer, so one state is visited for all that differ only
-//! in that ([`Model::canonical`]).
+//! in that ([`Parted::canonical`]).
 
-use crate::explore::Model;
+use crate::explore::{Parted, Whole};
 
 /// How long an extent a commit freed waits before it is given out again.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,6 +83,12 @@ pub struct Protocol {
     /// Recovery counts every checkpoint the journal records, the one it could not take with the rest: what could
     /// be given out before the crash can be given out after it.
     pub recovery_counts_every_checkpoint_recorded: bool,
+    /// A recovery with processes attached leaves each lease whose process still holds its own lock, and replay
+    /// allocates around it.
+    pub a_recovery_keeps_the_leases_of_the_attached: bool,
+    /// A recovery with processes attached starts from the checkpoint the session's tree came from, which the lock
+    /// file says, and does not choose between the two again.
+    pub a_recovery_with_the_attached_takes_the_session_s_checkpoint: bool,
 }
 
 impl Protocol {
@@ -85,6 +100,8 @@ impl Protocol {
         freed_extents_wait: Wait::ForTheCheckpointBeforeTheNewest,
         counted_from_the_checkpoint_s_commit: true,
         recovery_counts_every_checkpoint_recorded: true,
+        a_recovery_keeps_the_leases_of_the_attached: true,
+        a_recovery_with_the_attached_takes_the_session_s_checkpoint: true,
     };
 }
 
@@ -107,6 +124,8 @@ pub struct Staging {
     pub checkpoints: u8,
     /// Checkpoints whose sync of the data file lies.
     pub lying_syncs: u8,
+    /// Syncs that fail, each followed by a recovery with every process still attached.
+    pub failed_syncs: u8,
     /// Power losses.
     pub power_losses: u8,
 }
@@ -164,7 +183,15 @@ struct Checkpoint {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 enum Writer {
     Idle,
-    Staging { extent: u8, value: u8, filled: bool, synced: bool, linked: bool },
+    Staging {
+        extent: u8,
+        value: u8,
+        filled: bool,
+        synced: bool,
+        linked: bool,
+        /// A recovery has begun since it began the value: the flag is set, or the generation has moved.
+        expired: bool,
+    },
 }
 
 /// A recovery under way.
@@ -172,8 +199,6 @@ enum Writer {
 struct Replaying {
     /// Records replayed or passed over, from the head of the journal.
     done: u8,
-    /// It started from the checkpoint before the newest.
-    fell_back: bool,
 }
 
 /// One thing that can happen.
@@ -193,6 +218,8 @@ pub enum Action {
     Done(usize),
     /// It dies, and its lease goes with it.
     Dies(usize),
+    /// Expired by a recovery, it lets the database go, and its lease goes with its own lock.
+    LetsGo(usize),
     /// A commit reads the bytes of the value linked in this extent.
     Read(u8),
     /// The value linked in this extent is deleted, in a journaled commit.
@@ -214,22 +241,27 @@ pub enum Action {
         /// Which of the extents that were written and not synced are on disk all the same, a bit each.
         extents: u8,
     },
+    /// A sync fails, the flag is set, and the next process to act begins recovery with every process still there.
+    FailedSync {
+        /// How many records of the journal can still be read: the rest the system gave up on and has dropped.
+        journal: u8,
+    },
     /// Recovery replays the next record; for an ordinary commit, giving it this extent.
     Replay(Option<u8>),
     /// Recovery opens. It takes no checkpoint: the journal is as it was.
     Open,
 }
 
-/// Everything that tells one moment from another.
+/// What the system holds: the tree's allocation, the two files, the lock file, and where each writer is.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct State {
+pub struct System {
     held: [Held; EXTENTS],
     /// The two checkpoints the journal records: the one before the newest, and the newest.
     checkpoints: [Checkpoint; 2],
     /// A checkpoint begun and not yet recorded.
     noted: Option<Checkpoint>,
-    /// The lock file: which extents are leased.
-    leased: [bool; EXTENTS],
+    /// The lock file: which extents are leased, and to which writer.
+    leased: [Option<u8>; EXTENTS],
     bytes: [Bytes; EXTENTS],
     bytes_disk: [Bytes; EXTENTS],
     /// The records since the commit of the checkpoint before the newest, and how many of them are synced.
@@ -237,21 +269,45 @@ pub struct State {
     synced: u8,
     writers: [Writer; 2],
     recovery: Option<Replaying>,
+    /// The lock file: this session's tree came from the checkpoint before the newest. The recovery that opened
+    /// the session could not take the newest, and none has been recorded since.
+    fell_back: bool,
+    /// No checkpoint recovery could take verified.
+    refused: bool,
+    /// How many commits have been made, which is the next one's number. No recovery sets it back.
+    commits: u8,
+    /// And how many values begun.
+    values: u8,
+}
+
+/// What the checks keep.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct Ghost {
+    /// An extent was given to a second owner.
     clobbered: bool,
     /// A commit read an extent that did not hold the value linked there.
     misread: bool,
-    /// Neither checkpoint verified.
-    refused: bool,
+    /// A writer filled an extent that was not leased to it.
+    filled_unleased: bool,
+    seen: Seen,
+}
+
+/// How much of what [`Staging`] allows has happened.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct Spent {
     commits: u8,
     values: u8,
     reads: u8,
     deletes: u8,
     deaths: u8,
-    checkpoints_taken: u8,
+    checkpoints: u8,
     lying_syncs: u8,
+    failed_syncs: u8,
     power_losses: u8,
-    seen: Seen,
 }
+
+/// Everything that tells one moment from another.
+pub type State = Whole<System, Ghost, Spent>;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 struct Seen {
@@ -287,6 +343,22 @@ struct Seen {
     replay_read: bool,
     /// A value was deleted while a checkpoint was being taken.
     freed_while_noted: bool,
+    /// A recovery began with a writer part-way through a value and still there.
+    recovered_under_a_writer: bool,
+    /// A writer filled its extent while a recovery was under way.
+    filled_during_recovery: bool,
+    /// Replay gave a commit an extent while another was leased to a writer.
+    replayed_around_a_lease: bool,
+    /// A link's record was in the stretch of the journal a failed sync left unwritten, and was lost.
+    link_lost: bool,
+    /// A commit took an extent that a writer expired by a recovery had let go of.
+    reused_after_letting_go: bool,
+    let_go: u8,
+    /// The power went after a recovery with processes attached.
+    power_lost_after_a_failed_sync: bool,
+    /// A recovery began under a writer in a session whose tree came from the checkpoint before the newest, and
+    /// the newest verified.
+    passed_over_one_that_verifies: bool,
 }
 
 impl Checkpoint {
@@ -294,41 +366,43 @@ impl Checkpoint {
     const EMPTY: Checkpoint = Checkpoint { held: [Held::Free; EXTENTS], at: 0, recorded: 0 };
 }
 
-impl State {
-    fn stopped(&self) -> bool {
-        self.clobbered || self.misread || self.refused
+/// `of`, an entry for each extent, with its extents renamed: `to[extent]` is an extent's new name.
+fn placed<T: Copy>(of: [T; EXTENTS], to: [u8; EXTENTS]) -> [T; EXTENTS] {
+    let mut placed = of;
+    for (extent, each) in of.into_iter().enumerate() {
+        placed[usize::from(to[extent])] = each;
     }
+    placed
+}
 
+impl System {
     /// The extents written and not synced, a bit each.
     fn unsynced(&self) -> u8 {
         (0..EXTENTS).fold(0, |all, at| all | (u8::from(self.bytes[at] != self.bytes_disk[at]) << at))
     }
 
-    /// This state with its extents renamed, `to[extent]` being an extent's new name, and its two writers the other
-    /// way round if `swapped`.
-    fn renamed(&self, to: [u8; EXTENTS], swapped: bool) -> State {
-        fn placed<T: Copy>(of: [T; EXTENTS], to: [u8; EXTENTS]) -> [T; EXTENTS] {
-            let mut placed = of;
-            for (extent, each) in of.into_iter().enumerate() {
-                placed[usize::from(to[extent])] = each;
-            }
-            placed
-        }
-        let bits = |of: u8| (0..EXTENTS).fold(0, |all, extent| all | (((of >> extent) & 1) << to[extent]));
+    /// The extents that are leased, a bit each.
+    fn leases(&self) -> u8 {
+        (0..EXTENTS).fold(0, |all, at| all | (u8::from(self.leased[at].is_some()) << at))
+    }
+
+    /// This system with its extents renamed, and its two writers the other way round if `swapped`.
+    fn renamed(&self, to: [u8; EXTENTS], swapped: bool) -> System {
         let name = |extent: u8| to[usize::from(extent)];
         let checkpoint = |of: Checkpoint| Checkpoint { held: placed(of.held, to), ..of };
         let writer = |of: Writer| match of {
             Writer::Idle => Writer::Idle,
-            Writer::Staging { extent, value, filled, synced, linked } => {
-                Writer::Staging { extent: name(extent), value, filled, synced, linked }
+            Writer::Staging { extent, value, filled, synced, linked, expired } => {
+                Writer::Staging { extent: name(extent), value, filled, synced, linked, expired }
             }
         };
         let [first, second] = self.writers.map(writer);
-        State {
+        let owner = |who: Option<u8>| who.map(|who| if swapped { 1 - who } else { who });
+        System {
             held: placed(self.held, to),
             checkpoints: self.checkpoints.map(checkpoint),
             noted: self.noted.map(checkpoint),
-            leased: placed(self.leased, to),
+            leased: placed(self.leased.map(owner), to),
             bytes: placed(self.bytes, to),
             bytes_disk: placed(self.bytes_disk, to),
             journal: self
@@ -342,31 +416,68 @@ impl State {
                 })
                 .collect(),
             writers: if swapped { [second, first] } else { [first, second] },
+            ..*self
+        }
+    }
+
+    /// Every page the checkpoint's tree holds is there to be read.
+    fn verifies(&self, checkpoint: &Checkpoint) -> bool {
+        checkpoint.held.iter().zip(&self.bytes).all(|(held, there)| match held {
+            Held::Page(commit) => *there == Bytes::Page(*commit),
+            _ => true,
+        })
+    }
+
+    /// A commit's page goes where the allocator said, over whatever bytes are there.
+    fn place(&mut self, commit: u8, extent: u8) {
+        self.held[usize::from(extent)] = Held::Page(commit);
+        self.bytes[usize::from(extent)] = Bytes::Page(commit);
+    }
+
+    /// A writer's own lock is let go, by the writer or by its death, and what it leased with it.
+    fn release(&mut self, who: usize) {
+        for lease in &mut self.leased {
+            if *lease == Some(who as u8) {
+                *lease = None;
+            }
+        }
+    }
+}
+
+impl Ghost {
+    /// What the checks keep, with the extents renamed as [`System::renamed`] renames them. Nothing here says
+    /// which writer.
+    fn renamed(&self, to: [u8; EXTENTS]) -> Ghost {
+        let bits = |of: u8| (0..EXTENTS).fold(0, |all, extent| all | (((of >> extent) & 1) << to[extent]));
+        Ghost {
             seen: Seen {
                 abandoned: bits(self.seen.abandoned),
                 orphaned: bits(self.seen.orphaned),
                 freed: bits(self.seen.freed),
+                let_go: bits(self.seen.let_go),
                 ..self.seen
             },
             ..*self
         }
     }
 
-    /// Every page the checkpoint's tree holds is on disk.
-    fn verifies(&self, checkpoint: &Checkpoint) -> bool {
-        checkpoint.held.iter().zip(&self.bytes_disk).all(|(held, on_disk)| match held {
-            Held::Page(commit) => *on_disk == Bytes::Page(*commit),
-            _ => true,
-        })
+    /// A commit, made or replayed, was given this extent.
+    fn given(&mut self, before: &System, extent: u8) {
+        let at = usize::from(extent);
+        self.clobbered |= before.held[at] != Held::Free || before.leased[at].is_some();
+        self.seen.reused_after_death |= self.seen.orphaned & (1 << extent) != 0;
+        self.seen.reused_after_power_loss |= self.seen.abandoned & (1 << extent) != 0;
+        self.seen.freed_extent_reused |= self.seen.freed & (1 << extent) != 0;
+        self.seen.reused_after_letting_go |= self.seen.let_go & (1 << extent) != 0;
     }
 }
 
 impl Staging {
     /// The extents replay keeps an ordinary commit off, a bit each: those a link still ahead names.
-    fn withheld(&self, state: &State) -> u8 {
-        match state.recovery {
+    fn withheld(&self, system: &System) -> u8 {
+        match system.recovery {
             Some(Replaying { done, .. }) if self.protocol.named_ahead_withheld => {
-                state.journal[usize::from(done)..].iter().fold(0, |all, record| {
+                system.journal[usize::from(done)..].iter().fold(0, |all, record| {
                     all | match record {
                         Record::Link { extent, .. } => 1 << extent,
                         Record::Commit(_) | Record::Read { .. } | Record::Delete { .. } => 0,
@@ -378,24 +489,13 @@ impl Staging {
     }
 
     /// The extents a commit or a lease may be given.
-    fn free(&self, state: &State) -> impl Iterator<Item = u8> {
-        let (held, leased, withheld) = (state.held, state.leased, self.withheld(state));
+    fn free(&self, system: &System) -> impl Iterator<Item = u8> {
+        let (held, leased, withheld) = (system.held, system.leased, self.withheld(system));
         let honoured = self.protocol.allocator_honours_leases;
         (0..EXTENTS as u8).filter(move |&extent| {
             let at = usize::from(extent);
-            held[at] == Held::Free && !(honoured && leased[at]) && withheld & (1 << extent) == 0
+            held[at] == Held::Free && !(honoured && leased[at].is_some()) && withheld & (1 << extent) == 0
         })
-    }
-
-    fn commit(state: &mut State, commit: u8, extent: u8) {
-        let at = usize::from(extent);
-        state.clobbered |= state.held[at] != Held::Free || state.leased[at];
-        state.held[at] = Held::Page(commit);
-        // The page goes where the allocator said, over whatever bytes are there.
-        state.bytes[at] = Bytes::Page(commit);
-        state.seen.reused_after_death |= state.seen.orphaned & (1 << extent) != 0;
-        state.seen.reused_after_power_loss |= state.seen.abandoned & (1 << extent) != 0;
-        state.seen.freed_extent_reused |= state.seen.freed & (1 << extent) != 0;
     }
 
     /// What an extent is held as once this many checkpoints hold the commit that freed it.
@@ -408,74 +508,122 @@ impl Staging {
     }
 
     /// How many of the checkpoints recovery counts hold the commit of the record at `index`.
-    fn holding(&self, state: &State, index: u8, fell_back: bool) -> u8 {
-        let [before, newest] = &state.checkpoints;
+    fn holding(&self, system: &System, index: u8) -> u8 {
+        let [before, newest] = &system.checkpoints;
         let holds = |checkpoint: &Checkpoint| {
             index < if self.protocol.counted_from_the_checkpoint_s_commit { checkpoint.at } else { checkpoint.recorded }
         };
-        let newest_counts = !fell_back || self.protocol.recovery_counts_every_checkpoint_recorded;
+        let newest_counts = !system.fell_back || self.protocol.recovery_counts_every_checkpoint_recorded;
         u8::from(holds(before)) + u8::from(newest_counts && holds(newest))
+    }
+
+    /// Recovery begins. With nobody there it takes the newest checkpoint if its pages verify, and the one before
+    /// it if they do not. With processes attached it takes the one their session's tree came from.
+    fn recover(&self, system: &mut System, attached: bool) {
+        system.noted = None;
+        let [before, newest] = system.checkpoints;
+        let the_session_s = system.fell_back;
+        let only_the_session_s = attached && self.protocol.a_recovery_with_the_attached_takes_the_session_s_checkpoint;
+        let may_take = |fell_back: bool| !only_the_session_s || fell_back == the_session_s;
+        let (from, fell_back) = if may_take(false) && system.verifies(&newest) {
+            (newest, false)
+        } else if may_take(true) && system.verifies(&before) {
+            (before, true)
+        } else {
+            system.refused = true;
+            return;
+        };
+        system.fell_back = fell_back;
+        // The allocation is that checkpoint's until the tail is replayed. What its tree has as freed, it holds
+        // itself, and so does the newest if recovery fell back and counts it.
+        let more = 1 + u8::from(fell_back && self.protocol.recovery_counts_every_checkpoint_recorded);
+        system.held = from.held.map(|held| match held {
+            Held::Freed(checkpoints) => self.freed(checkpoints + more),
+            held => held,
+        });
+        system.recovery = Some(Replaying { done: from.at });
+    }
+
+    /// What a writer part-way through a value may do that needs no lock but its own, whatever else is going on.
+    fn outside_the_writer_lock(&self, system: &System, spent: &Spent, who: usize, actions: &mut Vec<Action>) {
+        let Writer::Staging { filled, synced, linked, expired, .. } = system.writers[who] else { return };
+        if !filled {
+            actions.push(Action::Fill(who));
+        } else if !synced {
+            actions.push(Action::SyncFill(who));
+        }
+        if !linked && spent.deaths < self.deaths {
+            actions.push(Action::Dies(who));
+        }
+        if expired {
+            actions.push(Action::LetsGo(who));
+        }
     }
 }
 
-impl Model for Staging {
-    type State = State;
+impl Parted for Staging {
+    type System = System;
+    type Ghost = Ghost;
+    type Spent = Spent;
     type Action = Action;
 
     fn initial(&self) -> Vec<State> {
-        vec![State {
+        let system = System {
             held: [Held::Free; EXTENTS],
             checkpoints: [Checkpoint::EMPTY; 2],
             noted: None,
-            leased: [false; EXTENTS],
+            leased: [None; EXTENTS],
             bytes: [Bytes::Nothing; EXTENTS],
             bytes_disk: [Bytes::Nothing; EXTENTS],
             journal: Vec::new(),
             synced: 0,
             writers: [Writer::Idle; 2],
             recovery: None,
-            clobbered: false,
-            misread: false,
+            fell_back: false,
             refused: false,
             commits: 0,
             values: 0,
-            reads: 0,
-            deletes: 0,
-            deaths: 0,
-            checkpoints_taken: 0,
-            lying_syncs: 0,
-            power_losses: 0,
-            seen: Seen::default(),
-        }]
+        };
+        vec![Whole { system, ghost: Ghost::default(), spent: Spent::default() }]
     }
 
     /// Which extent is which and which writer is which make no difference to what can happen, so of the states
     /// that differ only in that, the least is visited for all.
     fn canonical(&self, state: State) -> State {
         const NAMES: [[u8; EXTENTS]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
-        let renamed = NAMES.iter().flat_map(|to| [false, true].map(|swapped| state.renamed(*to, swapped)));
+        let renamed = NAMES.iter().flat_map(|to| {
+            [false, true].map(|swapped| Whole {
+                system: state.system.renamed(*to, swapped),
+                ghost: state.ghost.renamed(*to),
+                spent: state.spent,
+            })
+        });
         renamed.min().expect("a state is one of its own renamings")
     }
 
-    fn actions(&self, state: &State) -> Vec<Action> {
+    fn actions(&self, system: &System, spent: &Spent) -> Vec<Action> {
         let mut actions = Vec::new();
-        if state.stopped() {
+        if system.refused {
             return actions;
         }
-        if let Some(Replaying { done, .. }) = state.recovery {
-            match state.journal.get(usize::from(done)) {
+        if let Some(Replaying { done, .. }) = system.recovery {
+            match system.journal.get(usize::from(done)) {
                 Some(Record::Commit(_)) => {
-                    actions.extend(self.free(state).map(|extent| Action::Replay(Some(extent))));
+                    actions.extend(self.free(system).map(|extent| Action::Replay(Some(extent))));
                 }
                 Some(_) => actions.push(Action::Replay(None)),
                 None => actions.push(Action::Open),
             }
+            // After a power loss there is no writer. After a failed sync they are all still there.
+            for who in 0..system.writers.len() {
+                self.outside_the_writer_lock(system, spent, who, &mut actions);
+            }
             return actions;
         }
-        if state.power_losses < self.power_losses {
+        if spent.power_losses < self.power_losses {
             // Any of what was written and not synced may have reached the disk, and any may not.
-            let unsynced = state.unsynced();
-            for journal in state.synced..=state.journal.len() as u8 {
+            let unsynced = system.unsynced();
+            for journal in system.synced..=system.journal.len() as u8 {
                 let mut extents = unsynced;
                 loop {
                     actions.push(Action::PowerLoss { journal, extents });
@@ -486,56 +634,57 @@ impl Model for Staging {
                 }
             }
         }
-        if state.commits < self.commits {
-            actions.extend(self.free(state).map(Action::Commit));
+        if spent.failed_syncs < self.failed_syncs {
+            // Any of the records that were not synced may be ones the system has given up on and dropped.
+            for journal in system.synced..=system.journal.len() as u8 {
+                actions.push(Action::FailedSync { journal });
+            }
         }
-        for (who, writer) in state.writers.iter().enumerate() {
+        if spent.commits < self.commits {
+            actions.extend(self.free(system).map(Action::Commit));
+        }
+        for (who, writer) in system.writers.iter().enumerate() {
             match *writer {
-                Writer::Idle if state.values < self.values => {
-                    actions.extend(self.free(state).map(|extent| Action::Lease(who, extent)));
+                Writer::Idle if spent.values < self.values => {
+                    actions.extend(self.free(system).map(|extent| Action::Lease(who, extent)));
                 }
                 Writer::Idle => {}
-                Writer::Staging { filled, synced, linked, .. } => {
-                    if !filled {
-                        actions.push(Action::Fill(who));
-                    } else if !synced {
-                        actions.push(Action::SyncFill(who));
-                    }
+                Writer::Staging { filled, synced, linked, expired, .. } => {
+                    self.outside_the_writer_lock(system, spent, who, &mut actions);
+                    // What it does under the writer lock is refused once a recovery has expired it.
                     let ready = if self.protocol.fill_synced_before_link { synced } else { filled };
-                    if ready && !linked {
+                    if ready && !linked && !expired {
                         actions.push(Action::Link(who));
                     }
-                    if synced && linked {
+                    if synced && linked && !expired {
                         actions.push(Action::Done(who));
-                    }
-                    if !linked && state.deaths < self.deaths {
-                        actions.push(Action::Dies(who));
                     }
                 }
             }
         }
-        let linked = || (0..EXTENTS as u8).filter(|&extent| matches!(state.held[usize::from(extent)], Held::Linked(_)));
-        if state.reads < self.reads {
+        let linked =
+            || (0..EXTENTS as u8).filter(|&extent| matches!(system.held[usize::from(extent)], Held::Linked(_)));
+        if spent.reads < self.reads {
             actions.extend(linked().map(Action::Read));
         }
-        if state.deletes < self.deletes {
+        if spent.deletes < self.deletes {
             actions.extend(linked().map(Action::Delete));
         }
-        if usize::from(state.synced) < state.journal.len() {
+        if usize::from(system.synced) < system.journal.len() {
             actions.push(Action::SyncJournal);
         }
-        match state.noted {
+        match system.noted {
             // A checkpoint with no commit after the newest one's would be the newest one again.
             None => {
-                let news = state.journal.len() > usize::from(state.checkpoints[1].at);
-                if state.checkpoints_taken < self.checkpoints && news {
+                let news = system.journal.len() > usize::from(system.checkpoints[1].at);
+                if spent.checkpoints < self.checkpoints && news {
                     actions.push(Action::Note);
                 }
             }
             Some(_) => {
                 actions.push(Action::Record { synced: true });
                 // With nothing to sync, a sync that lies is one that does not.
-                if state.lying_syncs < self.lying_syncs && state.unsynced() != 0 {
+                if spent.lying_syncs < self.lying_syncs && system.unsynced() != 0 {
                     actions.push(Action::Record { synced: false });
                 }
             }
@@ -543,86 +692,71 @@ impl Model for Staging {
         actions
     }
 
-    fn apply(&self, state: &State, action: &Action) -> State {
-        let mut state = state.clone();
-        let wrong = |state: &State| -> ! { unreachable!("{action:?} in {state:?}") };
+    fn step(&self, system: &System, action: &Action) -> System {
+        let mut system = system.clone();
+        let wrong = |system: &System| -> ! { unreachable!("{action:?} in {system:?}") };
         match *action {
             Action::Commit(extent) => {
-                let commit = state.commits;
-                state.commits += 1;
-                Self::commit(&mut state, commit, extent);
-                state.journal.push(Record::Commit(commit));
+                let commit = system.commits;
+                system.commits += 1;
+                system.place(commit, extent);
+                system.journal.push(Record::Commit(commit));
             }
             Action::Lease(who, extent) => {
-                let value = state.values;
-                state.values += 1;
-                state.clobbered |= state.leased[usize::from(extent)];
-                state.leased[usize::from(extent)] = true;
-                state.seen.freed_extent_reused |= state.seen.freed & (1 << extent) != 0;
-                state.writers[who] = Writer::Staging { extent, value, filled: false, synced: false, linked: false };
+                let value = system.values;
+                system.values += 1;
+                system.leased[usize::from(extent)] = Some(who as u8);
+                system.writers[who] =
+                    Writer::Staging { extent, value, filled: false, synced: false, linked: false, expired: false };
             }
             Action::Fill(who) => {
-                let Writer::Staging { extent, value, synced, linked, .. } = state.writers[who] else { wrong(&state) };
-                state.bytes[usize::from(extent)] = Bytes::Value(value);
-                state.writers[who] = Writer::Staging { extent, value, filled: true, synced, linked };
+                let Writer::Staging { extent, value, synced, linked, expired, .. } = system.writers[who] else {
+                    wrong(&system)
+                };
+                system.bytes[usize::from(extent)] = Bytes::Value(value);
+                system.writers[who] = Writer::Staging { extent, value, filled: true, synced, linked, expired };
             }
             Action::SyncFill(who) => {
-                let Writer::Staging { extent, value, linked, .. } = state.writers[who] else { wrong(&state) };
-                state.bytes_disk[usize::from(extent)] = state.bytes[usize::from(extent)];
-                state.writers[who] = Writer::Staging { extent, value, filled: true, synced: true, linked };
+                let Writer::Staging { extent, value, linked, expired, .. } = system.writers[who] else {
+                    wrong(&system)
+                };
+                system.bytes_disk[usize::from(extent)] = system.bytes[usize::from(extent)];
+                system.writers[who] = Writer::Staging { extent, value, filled: true, synced: true, linked, expired };
             }
             Action::Link(who) => {
-                let Writer::Staging { extent, value, synced, .. } = state.writers[who] else { wrong(&state) };
-                state.clobbered |= state.held[usize::from(extent)] != Held::Free;
-                state.held[usize::from(extent)] = Held::Linked(value);
-                state.leased[usize::from(extent)] = false;
-                state.journal.push(Record::Link { extent, value });
-                state.writers[who] = Writer::Staging { extent, value, filled: true, synced, linked: true };
+                let Writer::Staging { extent, value, synced, expired, .. } = system.writers[who] else {
+                    wrong(&system)
+                };
+                system.held[usize::from(extent)] = Held::Linked(value);
+                system.release(who);
+                system.journal.push(Record::Link { extent, value });
+                system.writers[who] = Writer::Staging { extent, value, filled: true, synced, linked: true, expired };
             }
-            Action::Done(who) => state.writers[who] = Writer::Idle,
-            Action::Dies(who) => {
-                let Writer::Staging { extent, .. } = state.writers[who] else { wrong(&state) };
-                state.deaths += 1;
-                // Its own lock is released, and its leases with it: no commit, no record.
-                state.leased[usize::from(extent)] = false;
-                state.seen.orphaned |= 1 << extent;
-                state.writers[who] = Writer::Idle;
+            Action::Done(who) => system.writers[who] = Writer::Idle,
+            // Its own lock is released, and its leases with it: no commit, no record.
+            Action::Dies(who) | Action::LetsGo(who) => {
+                system.release(who);
+                system.writers[who] = Writer::Idle;
             }
-            Action::Read(extent) => {
-                let Held::Linked(value) = state.held[usize::from(extent)] else { wrong(&state) };
-                state.reads += 1;
-                state.misread |= state.bytes[usize::from(extent)] != Bytes::Value(value);
-                state.journal.push(Record::Read { extent });
-            }
+            Action::Read(extent) => system.journal.push(Record::Read { extent }),
             Action::Delete(extent) => {
-                state.deletes += 1;
-                state.held[usize::from(extent)] = self.freed(0);
-                state.seen.freed |= 1 << extent;
-                state.seen.freed_while_noted |= state.noted.is_some();
-                state.journal.push(Record::Delete { extent });
+                system.held[usize::from(extent)] = self.freed(0);
+                system.journal.push(Record::Delete { extent });
             }
-            Action::SyncJournal => state.synced = state.journal.len() as u8,
+            Action::SyncJournal => system.synced = system.journal.len() as u8,
             Action::Note => {
-                state.checkpoints_taken += 1;
-                for writer in &state.writers {
-                    if let Writer::Staging { value, linked: false, .. } = *writer {
-                        state.seen.spanning |= 1 << value;
-                    }
-                }
-                state.noted = Some(Checkpoint { held: state.held, at: state.journal.len() as u8, recorded: 0 });
+                system.noted = Some(Checkpoint { held: system.held, at: system.journal.len() as u8, recorded: 0 });
             }
             Action::Record { synced } => {
-                let Some(noted) = state.noted.take() else { wrong(&state) };
+                let Some(noted) = system.noted.take() else { wrong(&system) };
                 if synced {
-                    state.bytes_disk = state.bytes;
-                } else {
-                    state.lying_syncs += 1;
+                    system.bytes_disk = system.bytes;
                 }
                 // The checkpoint's record is appended, and the journal synced with it.
-                let recorded = state.journal.len() as u8;
-                state.synced = recorded;
+                let recorded = system.journal.len() as u8;
+                system.synced = recorded;
                 // One more checkpoint holds what was freed at or before its commit: what its tree has as freed.
-                for (held, then) in state.held.iter_mut().zip(&noted.held) {
+                for (held, then) in system.held.iter_mut().zip(&noted.held) {
                     if let Held::Freed(checkpoints) = *held {
                         let counts =
                             matches!(then, Held::Freed(_)) || !self.protocol.counted_from_the_checkpoint_s_commit;
@@ -631,99 +765,190 @@ impl Model for Staging {
                         }
                     }
                 }
-                state.checkpoints = [state.checkpoints[1], Checkpoint { recorded, ..noted }];
-                state.seen.passed_over = false;
+                system.checkpoints = [system.checkpoints[1], Checkpoint { recorded, ..noted }];
+                system.fell_back = false;
                 // The journal is trimmed to the commit of the checkpoint that is now the one before the newest.
-                let trimmed = state.checkpoints[0].at;
-                state.journal.drain(..usize::from(trimmed));
-                for checkpoint in &mut state.checkpoints {
+                let trimmed = system.checkpoints[0].at;
+                system.journal.drain(..usize::from(trimmed));
+                for checkpoint in &mut system.checkpoints {
                     checkpoint.at -= trimmed;
                     checkpoint.recorded -= trimmed;
                 }
-                state.synced -= trimmed;
-                state.seen.opened_at = state.seen.opened_at.saturating_sub(trimmed);
+                system.synced -= trimmed;
             }
             Action::PowerLoss { journal, extents } => {
-                state.power_losses += 1;
-                state.journal.truncate(usize::from(journal));
-                state.synced = journal;
-                for (extent, leased) in state.leased.iter().enumerate() {
-                    state.seen.abandoned |= u8::from(*leased) << extent;
-                }
-                // The page cache and the lock file are gone: nothing is leased, and no checkpoint is under way.
+                system.journal.truncate(usize::from(journal));
+                system.synced = journal;
+                // The page cache and the lock file are gone: nothing is leased, and nobody is there.
                 for at in 0..EXTENTS {
                     if extents & (1 << at) != 0 {
-                        state.bytes_disk[at] = state.bytes[at];
+                        system.bytes_disk[at] = system.bytes[at];
                     }
                 }
-                state.bytes = state.bytes_disk;
-                state.leased = [false; EXTENTS];
-                state.writers = [Writer::Idle; 2];
-                state.noted = None;
-                // Recovery takes the newest checkpoint if its pages verify, and the one before it if they do not.
-                let [before, newest] = state.checkpoints;
-                let (from, fell_back) = if state.verifies(&newest) {
-                    (newest, false)
-                } else if state.verifies(&before) {
-                    (before, true)
-                } else {
-                    state.refused = true;
-                    return state;
-                };
-                state.seen.taken_after_all |= !fell_back && state.seen.passed_over;
-                state.seen.passed_over |= fell_back;
-                state.seen.fell_back |= fell_back;
-                state.seen.fell_back_after_a_reuse |= fell_back && state.seen.freed_extent_reused;
-                // The allocation is that checkpoint's until the tail is replayed. What its tree has as freed, it
-                // holds itself, and so does the newest if recovery fell back and counts it.
-                let more = 1 + u8::from(fell_back && self.protocol.recovery_counts_every_checkpoint_recorded);
-                state.held = from.held.map(|held| match held {
-                    Held::Freed(checkpoints) => self.freed(checkpoints + more),
-                    held => held,
-                });
-                state.recovery = Some(Replaying { done: from.at, fell_back });
+                system.bytes = system.bytes_disk;
+                system.leased = [None; EXTENTS];
+                system.writers = [Writer::Idle; 2];
+                self.recover(&mut system, false);
+            }
+            Action::FailedSync { journal } => {
+                // Every process is still there, and the page cache with them. What the system has dropped of the
+                // journal's unsynced stretch is gone, and the rest of it is appended again.
+                system.journal.truncate(usize::from(journal));
+                // The flag is set from here until recovery ends, and then the generation has moved: either way a
+                // writer that began a value before this links nothing.
+                for writer in &mut system.writers {
+                    if let Writer::Staging { expired, .. } = writer {
+                        *expired = true;
+                    }
+                }
+                if !self.protocol.a_recovery_keeps_the_leases_of_the_attached {
+                    system.leased = [None; EXTENTS];
+                }
+                self.recover(&mut system, true);
             }
             Action::Replay(given) => {
-                let Some(Replaying { done, fell_back }) = state.recovery else { wrong(&state) };
-                match state.journal[usize::from(done)] {
-                    Record::Commit(commit) => {
+                let Some(Replaying { done }) = system.recovery else { wrong(&system) };
+                match system.journal[usize::from(done)] {
+                    Record::Commit(commit) => system.place(commit, given.expect("a commit is given an extent")),
+                    Record::Link { extent, value } => system.held[usize::from(extent)] = Held::Linked(value),
+                    Record::Read { .. } => {}
+                    Record::Delete { extent } => {
+                        system.held[usize::from(extent)] = self.freed(self.holding(&system, done));
+                    }
+                }
+                system.recovery = Some(Replaying { done: done + 1 });
+            }
+            // It takes no checkpoint: the journal is as it was.
+            Action::Open => system.recovery = None,
+        }
+        system
+    }
+
+    fn note(&self, ghost: &Ghost, before: &System, action: &Action, after: &System) -> Ghost {
+        let mut ghost = *ghost;
+        let wrong = || -> ! { unreachable!("{action:?} in {before:?}") };
+        let staging = |who: usize| match before.writers[who] {
+            Writer::Staging { extent, .. } => extent,
+            Writer::Idle => wrong(),
+        };
+        match *action {
+            Action::Commit(extent) => ghost.given(before, extent),
+            Action::Lease(_, extent) => {
+                ghost.clobbered |= before.leased[usize::from(extent)].is_some();
+                ghost.seen.freed_extent_reused |= ghost.seen.freed & (1 << extent) != 0;
+            }
+            Action::Fill(who) => {
+                ghost.filled_unleased |= before.leased[usize::from(staging(who))] != Some(who as u8);
+                ghost.seen.filled_during_recovery |= before.recovery.is_some();
+            }
+            Action::Link(who) => ghost.clobbered |= before.held[usize::from(staging(who))] != Held::Free,
+            Action::Dies(who) => ghost.seen.orphaned |= 1 << staging(who),
+            Action::LetsGo(who) => {
+                let extent = staging(who);
+                ghost.seen.let_go |= u8::from(before.leased[usize::from(extent)] == Some(who as u8)) << extent;
+            }
+            Action::Read(extent) => {
+                let Held::Linked(value) = before.held[usize::from(extent)] else { wrong() };
+                ghost.misread |= before.bytes[usize::from(extent)] != Bytes::Value(value);
+            }
+            Action::Delete(extent) => {
+                ghost.seen.freed |= 1 << extent;
+                ghost.seen.freed_while_noted |= before.noted.is_some();
+            }
+            Action::Note => {
+                for writer in &before.writers {
+                    if let Writer::Staging { value, linked: false, .. } = *writer {
+                        ghost.seen.spanning |= 1 << value;
+                    }
+                }
+            }
+            Action::Record { .. } => {
+                ghost.seen.passed_over = false;
+                let trimmed = (before.journal.len() - after.journal.len()) as u8;
+                ghost.seen.opened_at = ghost.seen.opened_at.saturating_sub(trimmed);
+            }
+            Action::PowerLoss { .. } => {
+                ghost.seen.abandoned |= before.leases();
+                ghost.seen.power_lost_after_a_failed_sync |= ghost.seen.recovered_under_a_writer;
+                if after.recovery.is_some() {
+                    let fell_back = after.fell_back;
+                    ghost.seen.taken_after_all |= !fell_back && ghost.seen.passed_over;
+                    ghost.seen.passed_over |= fell_back;
+                    ghost.seen.fell_back |= fell_back;
+                    ghost.seen.fell_back_after_a_reuse |= fell_back && ghost.seen.freed_extent_reused;
+                }
+            }
+            Action::FailedSync { journal } => {
+                let mid_value = |writer: &Writer| matches!(writer, Writer::Staging { linked: false, .. });
+                let under_a_writer = before.writers.iter().any(mid_value);
+                ghost.seen.recovered_under_a_writer |= under_a_writer;
+                ghost.seen.passed_over_one_that_verifies |=
+                    under_a_writer && before.fell_back && before.verifies(&before.checkpoints[1]);
+                let lost = &before.journal[usize::from(journal)..];
+                ghost.seen.link_lost |= lost.iter().any(|record| matches!(record, Record::Link { .. }));
+            }
+            Action::Replay(given) => {
+                let Some(Replaying { done }) = before.recovery else { wrong() };
+                match before.journal[usize::from(done)] {
+                    Record::Commit(_) => {
                         let free_and_kept = (0..EXTENTS as u8).any(|extent| {
-                            state.held[usize::from(extent)] == Held::Free && self.withheld(&state) & (1 << extent) != 0
+                            before.held[usize::from(extent)] == Held::Free && self.withheld(before) & (1 << extent) != 0
                         });
-                        state.seen.replayed_around |= free_and_kept;
-                        let from = state.checkpoints[usize::from(!fell_back)].at;
-                        state.seen.replayed_again |= from < state.seen.opened_at && done >= state.seen.opened_at;
-                        Self::commit(&mut state, commit, given.expect("a commit is given an extent"));
+                        ghost.seen.replayed_around |= free_and_kept;
+                        ghost.seen.replayed_around_a_lease |= before.leases() != 0;
+                        let from = before.checkpoints[usize::from(!before.fell_back)].at;
+                        ghost.seen.replayed_again |= from < ghost.seen.opened_at && done >= ghost.seen.opened_at;
+                        ghost.given(before, given.expect("a commit is given an extent"));
                     }
                     Record::Link { extent, value } => {
-                        state.clobbered |= state.held[usize::from(extent)] != Held::Free;
-                        state.seen.replay_linked = true;
-                        state.seen.spanned_checkpoint |= state.seen.spanning & (1 << value) != 0;
-                        state.held[usize::from(extent)] = Held::Linked(value);
+                        ghost.clobbered |= before.held[usize::from(extent)] != Held::Free;
+                        ghost.seen.replay_linked = true;
+                        ghost.seen.spanned_checkpoint |= ghost.seen.spanning & (1 << value) != 0;
                     }
                     Record::Read { extent } => {
-                        state.seen.replay_read = true;
-                        match state.held[usize::from(extent)] {
+                        ghost.seen.replay_read = true;
+                        match before.held[usize::from(extent)] {
                             Held::Linked(value) => {
-                                state.misread |= state.bytes[usize::from(extent)] != Bytes::Value(value);
+                                ghost.misread |= before.bytes[usize::from(extent)] != Bytes::Value(value);
                             }
-                            _ => state.clobbered = true,
+                            _ => ghost.clobbered = true,
                         }
                     }
                     Record::Delete { extent } => {
-                        state.clobbered |= !matches!(state.held[usize::from(extent)], Held::Linked(_));
-                        state.held[usize::from(extent)] = self.freed(self.holding(&state, done, fell_back));
-                        state.seen.freed |= 1 << extent;
+                        ghost.clobbered |= !matches!(before.held[usize::from(extent)], Held::Linked(_));
+                        ghost.seen.freed |= 1 << extent;
                     }
                 }
-                state.recovery = Some(Replaying { done: done + 1, fell_back });
             }
-            Action::Open => {
-                state.seen.opened_at = state.journal.len() as u8;
-                state.recovery = None;
-            }
+            Action::Open => ghost.seen.opened_at = before.journal.len() as u8,
+            Action::SyncFill(_) | Action::Done(_) | Action::SyncJournal => {}
         }
-        state
+        ghost
+    }
+
+    fn spend(&self, spent: &Spent, action: &Action) -> Spent {
+        let mut spent = *spent;
+        match action {
+            Action::Commit(_) => spent.commits += 1,
+            Action::Lease(..) => spent.values += 1,
+            Action::Read(_) => spent.reads += 1,
+            Action::Delete(_) => spent.deletes += 1,
+            Action::Dies(_) => spent.deaths += 1,
+            Action::Note => spent.checkpoints += 1,
+            Action::Record { synced: false } => spent.lying_syncs += 1,
+            Action::FailedSync { .. } => spent.failed_syncs += 1,
+            Action::PowerLoss { .. } => spent.power_losses += 1,
+            Action::Fill(_)
+            | Action::SyncFill(_)
+            | Action::Link(_)
+            | Action::Done(_)
+            | Action::LetsGo(_)
+            | Action::SyncJournal
+            | Action::Record { synced: true }
+            | Action::Replay(_)
+            | Action::Open => {}
+        }
+        spent
     }
 }
 
@@ -733,13 +958,26 @@ pub mod holds {
 
     /// No extent is given to two owners: a commit to a leased or held one, a link to one the tree already holds.
     pub fn no_extent_is_given_twice(state: &State) -> bool {
-        !state.clobbered
+        !state.ghost.clobbered
+    }
+
+    /// A writer fills only an extent that is leased to it.
+    pub fn no_writer_fills_an_extent_it_holds_no_lease_on(state: &State) -> bool {
+        !state.ghost.filled_unleased
+    }
+
+    /// An extent the tree holds as a commit's page holds that page.
+    pub fn a_page_is_where_its_commit_put_it(state: &State) -> bool {
+        state.system.held.iter().zip(&state.system.bytes).all(|(held, bytes)| match held {
+            Held::Page(commit) => *bytes == Bytes::Page(*commit),
+            _ => true,
+        })
     }
 
     /// Once the database is open, a linked value's extent holds that value's bytes.
     pub fn a_linked_value_has_its_bytes(state: &State) -> bool {
-        state.recovery.is_some()
-            || state.held.iter().zip(&state.bytes).all(|(held, bytes)| match held {
+        state.system.recovery.is_some()
+            || state.system.held.iter().zip(&state.system.bytes).all(|(held, bytes)| match held {
                 Held::Linked(value) => *bytes == Bytes::Value(*value),
                 _ => true,
             })
@@ -747,89 +985,132 @@ pub mod holds {
 
     /// A commit that reads a linked value's bytes, the first time or when it is replayed, reads that value's.
     pub fn a_commit_reads_what_was_linked(state: &State) -> bool {
-        !state.misread
+        !state.ghost.misread
     }
 
     /// Recovery never refuses the files a crash left.
     pub fn recovery_never_refuses(state: &State) -> bool {
-        !state.refused
+        !state.system.refused
     }
 
-    /// With no writer mid-value, nothing is leased: no lease outlives its writer.
+    /// Every lease is held by a writer that is there and part-way through a value in that extent: none outlives
+    /// its writer.
     pub fn no_lease_outlives_its_writer(state: &State) -> bool {
-        state.writers.iter().any(|writer| matches!(writer, Writer::Staging { linked: false, .. }))
-            || state.leased.iter().all(|leased| !leased)
+        state.system.leased.iter().enumerate().all(|(at, lease)| match lease {
+            Some(who) => match state.system.writers[usize::from(*who)] {
+                Writer::Staging { extent, linked, .. } => usize::from(extent) == at && !linked,
+                Writer::Idle => false,
+            },
+            None => true,
+        })
     }
 
     /// The database is open and no value is part-written by a live writer.
     pub fn at_rest(state: &State) -> bool {
-        state.recovery.is_none() && state.writers.iter().all(|writer| !matches!(writer, Writer::Staging { .. }))
+        state.system.recovery.is_none()
+            && state.system.writers.iter().all(|writer| !matches!(writer, Writer::Staging { .. }))
     }
 
-    /// Something broke, and the run goes no further from there.
-    pub fn stopped(state: &State) -> bool {
-        state.stopped()
+    /// Recovery refused the files, and the run goes no further from there.
+    pub fn refused(state: &State) -> bool {
+        state.system.refused
     }
 
     /// Replay gave a commit an extent while it was kept off a free one.
     pub fn replay_allocates_around_a_named_extent(state: &State) -> bool {
-        state.seen.replayed_around
+        state.ghost.seen.replayed_around
     }
 
     /// Replay linked a value.
     pub fn replay_links_a_value(state: &State) -> bool {
-        state.seen.replay_linked
+        state.ghost.seen.replay_linked
     }
 
     /// Replay linked a value whose lease was taken before the checkpoint.
     pub fn a_value_spans_a_checkpoint(state: &State) -> bool {
-        state.seen.spanned_checkpoint
+        state.ghost.seen.spanned_checkpoint
     }
 
     /// A commit took an extent a dead writer had leased, with no commit in between to free it.
     pub fn a_dead_writers_extent_is_used_again(state: &State) -> bool {
-        state.seen.reused_after_death
+        state.ghost.seen.reused_after_death
     }
 
     /// A commit took an extent that was leased when the power went.
     pub fn an_extent_leased_at_a_power_loss_is_used_again(state: &State) -> bool {
-        state.seen.reused_after_power_loss
+        state.ghost.seen.reused_after_power_loss
     }
 
     /// A second recovery replayed, with records the first replayed, a commit made after the first opened.
     pub fn one_tail_is_replayed_twice(state: &State) -> bool {
-        state.seen.replayed_again
+        state.ghost.seen.replayed_again
     }
 
     /// An extent a delete freed was given out again.
     pub fn a_freed_extent_is_used_again(state: &State) -> bool {
-        state.seen.freed_extent_reused
+        state.ghost.seen.freed_extent_reused
     }
 
     /// Recovery started from the checkpoint before the newest, because the newest did not verify.
     pub fn recovery_falls_back(state: &State) -> bool {
-        state.seen.fell_back
+        state.ghost.seen.fell_back
     }
 
     /// Recovery fell back after an extent a delete freed had been given out again.
     pub fn recovery_falls_back_after_a_freed_extent_is_used_again(state: &State) -> bool {
-        state.seen.fell_back_after_a_reuse
+        state.ghost.seen.fell_back_after_a_reuse
     }
 
     /// A recovery took the newest checkpoint after an earlier one had fallen back from it: what the sync lied
     /// about had reached the disk since.
     pub fn a_checkpoint_fallen_back_from_is_taken_after_all(state: &State) -> bool {
-        state.seen.taken_after_all
+        state.ghost.seen.taken_after_all
     }
 
     /// Replay replayed a commit that reads a value's bytes.
     pub fn replay_reads_a_value(state: &State) -> bool {
-        state.seen.replay_read
+        state.ghost.seen.replay_read
     }
 
     /// A value was deleted between a checkpoint's commit being noted and its record being appended.
     pub fn a_value_is_deleted_while_a_checkpoint_is_taken(state: &State) -> bool {
-        state.seen.freed_while_noted
+        state.ghost.seen.freed_while_noted
+    }
+
+    /// A recovery began with a writer part-way through a value and still there.
+    pub fn a_recovery_begins_under_a_writer(state: &State) -> bool {
+        state.ghost.seen.recovered_under_a_writer
+    }
+
+    /// A writer filled its extent while a recovery was under way.
+    pub fn a_writer_fills_during_a_recovery(state: &State) -> bool {
+        state.ghost.seen.filled_during_recovery
+    }
+
+    /// Replay gave a commit an extent while another was leased to a writer.
+    pub fn replay_allocates_around_a_lease(state: &State) -> bool {
+        state.ghost.seen.replayed_around_a_lease
+    }
+
+    /// A link's record was in the stretch of the journal a failed sync left unwritten, and was lost.
+    pub fn a_link_is_lost_with_a_failed_sync(state: &State) -> bool {
+        state.ghost.seen.link_lost
+    }
+
+    /// A commit took an extent that a writer expired by a recovery had let go of.
+    pub fn an_expired_writers_extent_is_used_again(state: &State) -> bool {
+        state.ghost.seen.reused_after_letting_go
+    }
+
+    /// The power went after a recovery with processes attached.
+    pub fn the_power_goes_after_a_failed_sync(state: &State) -> bool {
+        state.ghost.seen.power_lost_after_a_failed_sync
+    }
+
+    /// A recovery began under a writer and did not take the newest checkpoint, though its pages verified: the
+    /// session had fallen back from it.
+    pub fn a_recovery_under_a_writer_passes_over_a_checkpoint_that_verifies(state: &State) -> bool {
+        state.ghost.seen.passed_over_one_that_verifies
     }
 }
 
@@ -843,13 +1124,18 @@ mod tests {
 
     fn check(model: &Staging) -> Check<'_, Staging> {
         Check::new(model)
-            .may_end(|state| holds::at_rest(state) || holds::stopped(state))
+            .may_end(|state| holds::at_rest(state) || holds::refused(state))
             .limit(40_000_000)
             .always("no extent is given twice", holds::no_extent_is_given_twice)
             .always("a linked value has its bytes", holds::a_linked_value_has_its_bytes)
             .always("a commit reads what was linked", holds::a_commit_reads_what_was_linked)
             .always("recovery never refuses", holds::recovery_never_refuses)
             .always("no lease outlives its writer", holds::no_lease_outlives_its_writer)
+            .always(
+                "no writer fills an extent it holds no lease on",
+                holds::no_writer_fills_an_extent_it_holds_no_lease_on,
+            )
+            .always("a page is where its commit put it", holds::a_page_is_where_its_commit_put_it)
     }
 
     /// The property a run broke and how it got there, or what else the run found.
@@ -876,6 +1162,7 @@ mod tests {
         deaths: 0,
         checkpoints: 0,
         lying_syncs: 0,
+        failed_syncs: 0,
         power_losses: 0,
     };
 
@@ -897,6 +1184,23 @@ mod tests {
 
     /// A fall back and a recovery after it.
     const FALL_BACK_TWICE: Staging = Staging { checkpoints: 2, power_losses: 2, ..FALL_BACK };
+
+    /// A sync that fails, with two writers there, and a power loss.
+    const ATTACHED: Staging = Staging {
+        commits: 2,
+        values: 2,
+        deletes: 1,
+        deaths: 1,
+        checkpoints: 1,
+        failed_syncs: 1,
+        power_losses: 1,
+        ..NONE
+    };
+
+    /// A fall back and a sync that fails, in either order, with one writer there. Two commits: replay puts the
+    /// second somewhere else, and the checkpoint it fell back from has a page where the session's tree has none.
+    const ATTACHED_AND_A_FALL_BACK: Staging =
+        Staging { commits: 2, values: 1, checkpoints: 2, failed_syncs: 1, ..FALL_BACK };
 
     fn without(rule: impl FnOnce(&mut Protocol), bounds: Staging) -> Staging {
         let mut protocol = Protocol::DESIGN;
@@ -959,19 +1263,74 @@ mod tests {
         eprintln!("staging: fall back twice: {} states, depth {}", report.states, report.depth);
     }
 
+    // holds: replay.spares-staged-extents
+    #[test]
+    fn a_recovery_with_writers_attached_gives_out_nothing_they_are_filling() {
+        let report = check(&ATTACHED)
+            .sometimes("a recovery begins under a writer", holds::a_recovery_begins_under_a_writer)
+            .sometimes("a writer fills during a recovery", holds::a_writer_fills_during_a_recovery)
+            .sometimes("replay allocates around a lease", holds::replay_allocates_around_a_lease)
+            .sometimes("a link is lost with a failed sync", holds::a_link_is_lost_with_a_failed_sync)
+            .sometimes("an expired writer's extent is used again", holds::an_expired_writers_extent_is_used_again)
+            .sometimes("the power goes after a failed sync", holds::the_power_goes_after_a_failed_sync)
+            .sometimes("replay links a value", holds::replay_links_a_value)
+            .run();
+        report.assert_holds();
+        eprintln!("staging: attached: {} states, depth {}", report.states, report.depth);
+    }
+
+    // holds: replay.spares-staged-extents
+    #[test]
+    fn a_recovery_with_a_writer_attached_after_a_fall_back_stands_where_the_session_does() {
+        let report = check(&ATTACHED_AND_A_FALL_BACK)
+            .sometimes("recovery falls back", holds::recovery_falls_back)
+            .sometimes(
+                "a recovery under a writer passes over a checkpoint that verifies",
+                holds::a_recovery_under_a_writer_passes_over_a_checkpoint_that_verifies,
+            )
+            .sometimes("a writer fills during a recovery", holds::a_writer_fills_during_a_recovery)
+            .sometimes("the power goes after a failed sync", holds::the_power_goes_after_a_failed_sync)
+            .sometimes(
+                "recovery falls back after a freed extent is used again",
+                holds::recovery_falls_back_after_a_freed_extent_is_used_again,
+            )
+            .sometimes("replay reads a value", holds::replay_reads_a_value)
+            .run();
+        report.assert_holds();
+        eprintln!("staging: attached, and a fall back: {} states, depth {}", report.states, report.depth);
+    }
+
+    /// The same with two writers and one commit. It holds, at 26,777,469 states and 5.7 GB, which is more than a
+    /// runner has: `cargo test -p hardwood-models -- --ignored` runs it.
+    #[test]
+    #[ignore = "5.7 GB and some minutes"]
+    fn a_recovery_with_two_writers_attached_and_a_fall_back_gives_out_nothing_they_are_filling() {
+        let model = Staging { commits: 1, values: 2, ..ATTACHED_AND_A_FALL_BACK };
+        let report = check(&model)
+            .sometimes("recovery falls back", holds::recovery_falls_back)
+            .sometimes("a recovery begins under a writer", holds::a_recovery_begins_under_a_writer)
+            .sometimes("the power goes after a failed sync", holds::the_power_goes_after_a_failed_sync)
+            .sometimes("replay reads a value", holds::replay_reads_a_value)
+            .run();
+        report.assert_holds();
+        eprintln!("staging: two attached, and a fall back: {} states, depth {}", report.states, report.depth);
+    }
+
     /// The states visited are exactly the states there are, each made the one that stands for it. A part of the
     /// state that names an extent or a writer and is left out of the renaming fails this.
     ///
-    /// Two sets of bounds, small enough to visit unreduced, that between them fill every such part: two writers,
-    /// a death and a lease lost with the power in one; a read, a delete and a checkpoint whose sync lies in the
-    /// other. And a protocol that breaks, whose broken states have to be stood for too.
+    /// Three sets of bounds, small enough to visit unreduced, that between them fill every such part: two
+    /// writers, a death and a lease lost with the power in one; a read, a delete and a checkpoint whose sync lies
+    /// in another; a recovery with both writers there, and an extent one of them lets go of, in the third. And a
+    /// protocol that breaks, whose broken states have to be stood for too.
     #[test]
     fn the_states_visited_stand_for_every_state_there_is_and_for_no_other() {
         let writers = Staging { commits: 1, values: 2, deaths: 1, power_losses: 1, ..NONE };
         let checkpoints = Staging { commits: 1, values: 1, reads: 1, deletes: 1, ..NONE };
         let checkpoints = Staging { checkpoints: 2, lying_syncs: 1, power_losses: 1, ..checkpoints };
+        let attached = Staging { commits: 1, values: 2, failed_syncs: 1, ..NONE };
         let broken = without(|rules| rules.allocator_honours_leases = false, writers);
-        for model in [writers, checkpoints, broken] {
+        for model in [writers, checkpoints, attached, broken] {
             let (each, one) = (reached(&model, false), reached(&model, true));
             eprintln!("staging: {} states, {} visited for them", each.len(), one.len());
             assert!(one.len() * 4 < each.len(), "{} for {}", one.len(), each.len());
@@ -1044,6 +1403,38 @@ mod tests {
     fn a_fall_back_that_forgets_the_newest_checkpoint_links_a_value_into_an_extent_still_waiting() {
         let model = without(|rules| rules.recovery_counts_every_checkpoint_recorded = false, FALL_BACK);
         assert_eq!(broken(&model), "no extent is given twice");
+    }
+
+    /// The writer was part-way through its value when the sync failed, and is told nothing until it next wants
+    /// the writer lock. A recovery that reads no leases, as one after a crash reads none, gives its extent to a
+    /// commit, and the writer fills it.
+    #[test]
+    fn a_recovery_that_drops_the_leases_of_the_attached_has_a_writer_fill_a_commit_s_page() {
+        let model = without(|rules| rules.a_recovery_keeps_the_leases_of_the_attached = false, ATTACHED);
+        let model = Staging { deletes: 0, deaths: 0, checkpoints: 0, power_losses: 0, ..model };
+        assert_eq!(broken(&model), "no writer fills an extent it holds no lease on");
+        let harm = Check::new(&model)
+            .may_end(|state| holds::at_rest(state) || holds::refused(state))
+            .always("a page is where its commit put it", holds::a_page_is_where_its_commit_put_it)
+            .run();
+        assert!(
+            matches!(harm.finding, Finding::Broken { property: "a page is where its commit put it", .. }),
+            "{harm}"
+        );
+    }
+
+    /// Recovery fell back, and replay put the second commit's page somewhere else. The checkpoint it fell back
+    /// from is still the newest the journal records, the extent that checkpoint has the page in is free, and a
+    /// writer leases it. Then a sync fails. The first page was written again by replay, the second is still where
+    /// the checkpoint has it, so the checkpoint verifies now; a recovery that chooses again takes it, and holds
+    /// as a page the extent the writer is about to fill.
+    #[test]
+    fn a_recovery_with_a_writer_attached_that_chooses_its_checkpoint_again_takes_back_a_leased_extent() {
+        let model = without(
+            |rules| rules.a_recovery_with_the_attached_takes_the_session_s_checkpoint = false,
+            ATTACHED_AND_A_FALL_BACK,
+        );
+        assert_eq!(broken(&model), "a page is where its commit put it");
     }
 
     /// The checkpoint before the newest covers one checkpoint that does not verify, and not two in a row.
