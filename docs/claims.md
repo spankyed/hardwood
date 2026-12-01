@@ -47,7 +47,7 @@ Stage 1 is in progress.
 
 ## Stage 1 · Tree and page store
 
-15 of 15 held.
+17 of 17 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -66,6 +66,8 @@ Stage 1 is in progress.
 | `hash.official-vectors` | BLAKE3 and CRC32C as the kernel has them give what their official test vectors give, at every length the vectors have. | a simulation | `crates/checks/tests/hashes.rs` |
 | `file.any-bytes-safe` | No file contents cause a panic, undefined behaviour or an allocation the file's size does not bound. | a fuzz target | `fuzz/fuzz_targets/any_bytes.rs` |
 | `format.golden` | Every on-disk encoding has golden bytes, and a changed byte without a version change fails. | a simulation | `crates/checks/tests/golden.rs` |
+| `reader.starts` | A reader that starts and is not stopped for a lease's time has its snapshot at some time, however long commits and expiries go on, if it and the writer are each run while they have a step to take. | a model | `crates/models/src/reclaim.rs` |
+| `reader.lease-bounds-what-is-held` | No reader holds a snapshot back past its lease: a slot behind the newest commit whose lease has run out may be marked expired, one given to a reader that was starting and has not seen it among them. | a model | `crates/models/src/reclaim.rs` |
 
 ## Stage 2 · Commit protocol
 
