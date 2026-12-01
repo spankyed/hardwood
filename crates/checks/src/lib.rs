@@ -94,6 +94,15 @@ pub struct Drawing {
     pub run_one_in: u64,
     /// The most operations a run has.
     pub run: u64,
+    /// One run in this many is of wide keys: keys in small groups, each group's keys sharing a start of hundreds
+    /// of bytes that no other group has. A group is a few leaves. A leaf within a group stores the start once and
+    /// holds its keys, but the separator between two leaves of one group is the whole start, and a branch is
+    /// over leaves of several groups and can store none of it once. So its entries are wide and few, and a few
+    /// thousand such keys are a tree three levels of branch deep. Never, if zero.
+    pub wide_one_in: u64,
+    /// How many groups of wide keys there are, and how many keys a group has. A run goes on from one group into
+    /// the next.
+    pub wide: (u64, u64),
     /// How many marks a write is taken to: while it has fewer, a mark is set more often than it is drawn.
     pub marks: usize,
     /// Kinds of operation drawn seldom: one time in [`Drawing::seldom_one_in`] of the times they come up. A tree
@@ -124,6 +133,8 @@ impl Drawing {
             longest: 20_000,
             run_one_in: 0,
             run: 0,
+            wide_one_in: 0,
+            wide: (0, 0),
             marks: 3,
             seldom: Vec::new(),
             seldom_one_in: 1,
@@ -134,8 +145,9 @@ impl Drawing {
 
     /// These kinds, on one tree made deep: keys from a hundred thousand, values that fill a quarter of a page or
     /// less, and runs of puts and deletes in order. Over a hundred thousand operations it comes to some thousands
-    /// of leaves of 4 KiB, which is three levels of branch. What takes a whole tree away, or much of one, is
-    /// drawn seldom. Everything is read every few hundred operations, since it is
+    /// of leaves of 4 KiB. One run in two is of wide keys, whose separators are hundreds of bytes, so that the
+    /// tree is three levels of branch deep within tens of thousands of operations and not hundreds of thousands.
+    /// What takes a whole tree away, or much of one, is drawn seldom. Everything is read every few hundred operations, since it is
     /// the whole database each time.
     pub fn deep(kinds: &[Kind]) -> Drawing {
         Drawing {
@@ -145,6 +157,8 @@ impl Drawing {
             value: (200, 1000),
             run_one_in: 12,
             run: 400,
+            wide_one_in: 2,
+            wide: (300, 16),
             seldom: vec![Kind::Drop, Kind::Swap, Kind::Rename, Kind::Abort, Kind::Rollback, Kind::DeleteRange],
             seldom_one_in: 25,
             unbounded_one_in: 40,
@@ -175,6 +189,8 @@ impl Drawing {
 #[derive(Clone, Debug)]
 struct Run {
     tree: Vec<u8>,
+    /// Whether it is of wide keys: `next` is then a key's place among all of them, group after group.
+    wide: bool,
     next: u64,
     rising: bool,
     puts: bool,
@@ -208,6 +224,19 @@ impl Drawer {
             return vec![b'n'; 1 + drawn.below(drawing.longest as u64 / 4) as usize];
         }
         format!("t{:0width$}", drawn.below(drawing.names), width = digits(drawing.names)).into_bytes()
+    }
+
+    /// How many bytes the keys of a group of wide keys share: most of what a cell of a 4 KiB page may hold of a key.
+    const WIDE: usize = 400;
+
+    /// The wide key at a place in a group. A group's start begins with the group's number, so that groups differ
+    /// from their first bytes, and goes on with bytes of its own.
+    fn wide(group: u64, place: u64) -> Vec<u8> {
+        let mut key = format!("W{group:04}/").into_bytes();
+        let mut mixed = Drawn::new(group);
+        key.extend((key.len()..Self::WIDE).map(|_| b'a' + mixed.below(26) as u8));
+        key.extend(format!("/{place:04}").into_bytes());
+        key
     }
 
     /// The ordinary key of a number.
@@ -270,15 +299,17 @@ impl Drawer {
     /// The next operation of a run under way, if one is and a write is open for it.
     fn of_run(&mut self, writing: bool) -> Option<Op> {
         let run = self.run.as_mut().filter(|_| writing)?;
-        let (tree, number, puts) = (run.tree.clone(), run.next, run.puts);
+        let (tree, number, puts, wide) = (run.tree.clone(), run.next, run.puts, run.wide);
         run.left -= 1;
-        let ended = run.left == 0 || if run.rising { number + 1 >= self.drawing.keys } else { number == 0 };
+        let (groups, places) = self.drawing.wide;
+        let keys = if wide { groups * places } else { self.drawing.keys };
+        let ended = run.left == 0 || if run.rising { number + 1 >= keys } else { number == 0 };
         if ended {
             self.run = None;
         } else if let Some(run) = self.run.as_mut() {
             run.next = if run.rising { number + 1 } else { number - 1 };
         }
-        let key = self.numbered(number);
+        let key = if wide { Self::wide(number / places, number % places) } else { self.numbered(number) };
         Some(if puts { Op::Put { tree, key, value: self.value() } } else { Op::Delete { tree, key } })
     }
 
@@ -295,9 +326,13 @@ impl Drawer {
         }
         let run_kinds = has(&self.drawing, Kind::Put) && has(&self.drawing, Kind::Delete);
         if writing && run_kinds && self.drawing.run_one_in != 0 && self.drawn.once_in(self.drawing.run_one_in) {
+            let (groups, places) = self.drawing.wide;
+            let wide =
+                self.drawing.wide_one_in != 0 && groups * places != 0 && self.drawn.once_in(self.drawing.wide_one_in);
             let run = Run {
                 tree: self.name(),
-                next: self.drawn.below(self.drawing.keys),
+                wide,
+                next: self.drawn.below(if wide { groups * places } else { self.drawing.keys }),
                 rising: self.drawn.once_in(2),
                 // Two runs of puts to one of deletes, so that a tree grows.
                 puts: !self.drawn.once_in(3),
