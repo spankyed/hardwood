@@ -356,7 +356,7 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "use.streamed-reply",
-        "A streamed reply is 41 appends to one value, each a commit that writes its new bytes.",
+        "A streamed reply is 240 appends to one value that ends at 19 KiB, each a commit that writes its new bytes.",
         &[by(4, Exemplar)],
     ),
     claim(
