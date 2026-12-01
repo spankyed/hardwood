@@ -32,7 +32,7 @@
 //! What it leaves out: how a process attaches and which locks say it is there, which is `session.rs`, and here
 //! one step; a lock that outlives its holder, likewise; and what recovery does, which is `journal.rs`.
 
-use crate::explore::Model;
+use crate::explore::{Parted, Whole};
 
 /// The rules. [`Protocol::DESIGN`] is all of them.
 #[derive(Clone, Copy, Debug)]
@@ -87,9 +87,8 @@ enum At {
     Away,
     /// It has the database open and is doing nothing.
     Attached,
-    /// It is reading. `touched` is whether, since the read began, a recovery has had its hands on the state or
-    /// a sync has been found to have failed.
-    Reading { touched: bool },
+    /// It is reading.
+    Reading,
     /// It holds the writer lock and has not yet looked at the generation or the flag.
     HoldsTheWriterLock,
     /// It looked, was allowed, and is about to commit.
@@ -111,7 +110,7 @@ pub enum Action {
     BeginsToRead(usize),
     /// It ends the read, and the read is given or refused.
     EndsReading(usize),
-    /// It takes the writer lock: to commit, or, having found the flag, to recover under.
+    /// It takes the writer lock, to commit.
     TakesTheWriterLock(usize),
     /// Holding the writer lock, it looks at the generation and the flag, and goes on or gives the lock back.
     Looks(usize),
@@ -121,6 +120,8 @@ pub enum Action {
     SetsTheFlag(usize),
     /// It finds the flag set and takes the recovery lock, to recover.
     FindsTheFlag(usize),
+    /// Having found the flag, it takes the writer lock, to recover under.
+    TakesTheWriterLockToRecover(usize),
     /// It begins recovery: from here until it ends, the state is not to be read or written.
     BeginsRecovery(usize),
     /// It ends recovery, raises the generation, clears the flag, lets its locks go, and is attached under the new
@@ -130,31 +131,48 @@ pub enum Action {
     Dies(usize),
 }
 
-/// Everything that tells one moment from another.
+/// What the processes and the lock file hold: everything a step can read.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct State {
+pub struct System {
     at: [At; PROCESSES],
-    /// Which processes are attached under a generation that has since been raised, a bit each.
+    /// Which processes are attached under a generation that has since been raised, a bit each. A process knows
+    /// this of itself: it compares the generation it attached under with the lock file's.
     expired: u8,
     recovery_lock: Option<usize>,
     writer_lock: Option<usize>,
     /// The flag a failed sync sets.
     flag: bool,
+}
+
+/// What the checks keep. No process can know any of it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Ghost {
     /// The state is what the last recovery left: no recovery is part-way.
     whole: bool,
-    /// A read was given that a recovery had touched the state under.
+    /// The reads under way that a recovery has had its hands on, or a failed sync been found under, since they
+    /// began, a bit a process.
+    touched: u8,
+    /// A read was given that was touched.
     misread: bool,
     /// A commit was made by an expired process, or to a state a recovery was rewriting.
     miscommitted: bool,
     /// A process attached to a state that a recovery had begun on and not finished.
     misattached: bool,
+    seen: Seen,
+}
+
+/// How much of what a run may do has been done.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Spent {
     attaches: u8,
     reads: u8,
     commits: u8,
     failed_syncs: u8,
     deaths: u8,
-    seen: Seen,
 }
+
+/// The three together, which a check is given.
+pub type State = Whole<System, Ghost, Spent>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 struct Seen {
@@ -172,69 +190,63 @@ struct Seen {
     recovered: bool,
 }
 
-impl State {
+impl System {
     fn is_expired(&self, process: usize) -> bool {
         self.expired & (1 << process) != 0
     }
 
-    /// Every process that is attached, whatever it is doing there, is expired; the one given is left out.
-    fn expire_all_but(&mut self, process: usize) {
-        for other in 0..PROCESSES {
-            let attached =
-                matches!(self.at[other], At::Attached | At::Reading { .. } | At::HoldsTheWriterLock | At::Allowed);
-            if other != process && attached {
-                self.expired |= 1 << other;
-            }
-        }
-    }
-
-    /// A recovery has its hands on the state, or a sync has been found to have failed: every read under way is
-    /// touched.
-    fn touch_reads(&mut self) {
-        for at in &mut self.at {
-            if let At::Reading { touched } = at {
-                *touched = true;
-            }
-        }
+    /// The processes that are reading, a bit each.
+    fn reading(&self) -> u8 {
+        (0..PROCESSES).fold(0, |all, process| all | (u8::from(self.at[process] == At::Reading) << process))
     }
 }
 
 impl Poisoned {
+    /// What a read's end comes to: refused, by the generation or by the flag.
+    fn refuses_the_read(&self, system: &System, process: usize) -> bool {
+        (self.protocol.a_read_ends_by_checking_the_generation && system.is_expired(process))
+            || (self.protocol.a_read_ends_by_checking_the_flag && system.flag)
+    }
+
+    /// What a writer's look comes to: sent away, by the generation or by the flag.
+    fn sends_the_writer_away(&self, system: &System, process: usize) -> bool {
+        self.protocol.a_writer_checks_under_the_writer_lock && (system.is_expired(process) || system.flag)
+    }
+
     /// What a process may do next.
-    fn next(&self, state: &State, process: usize, actions: &mut Vec<Action>) {
-        let rules = self.protocol;
-        let writer_lock_free = state.writer_lock.is_none();
-        match state.at[process] {
+    fn next(&self, system: &System, spent: &Spent, process: usize, actions: &mut Vec<Action>) {
+        let writer_lock_free = system.writer_lock.is_none();
+        match system.at[process] {
             At::Away => {
                 // The way in is serialized by the recovery lock, and one step here.
-                if state.recovery_lock.is_none() {
-                    if state.flag {
+                if system.recovery_lock.is_none() {
+                    if system.flag {
                         actions.push(Action::FindsTheFlag(process));
-                    } else if state.attaches < self.attaches {
+                    } else if spent.attaches < self.attaches {
                         actions.push(Action::Attaches(process));
                     }
                 }
             }
             At::Attached => {
                 actions.push(Action::Leaves(process));
-                if state.reads < self.reads {
+                if spent.reads < self.reads {
                     actions.push(Action::BeginsToRead(process));
                 }
-                if state.commits < self.commits && writer_lock_free {
+                if spent.commits < self.commits && writer_lock_free {
                     actions.push(Action::TakesTheWriterLock(process));
                 }
-                if state.failed_syncs < self.failed_syncs && !state.flag && !state.is_expired(process) {
+                if spent.failed_syncs < self.failed_syncs && !system.flag && !system.is_expired(process) {
                     actions.push(Action::SetsTheFlag(process));
                 }
             }
-            At::Reading { .. } => actions.push(Action::EndsReading(process)),
+            At::Reading => actions.push(Action::EndsReading(process)),
             At::HoldsTheWriterLock => actions.push(Action::Looks(process)),
             At::Allowed => actions.push(Action::Commits(process)),
             At::ToRecover => {
-                let holds = state.writer_lock == Some(process);
-                if rules.recovery_takes_the_writer_lock && !holds {
+                let holds = system.writer_lock == Some(process);
+                if self.protocol.recovery_takes_the_writer_lock && !holds {
                     if writer_lock_free {
-                        actions.push(Action::TakesTheWriterLock(process));
+                        actions.push(Action::TakesTheWriterLockToRecover(process));
                     }
                 } else {
                     actions.push(Action::BeginsRecovery(process));
@@ -245,143 +257,174 @@ impl Poisoned {
     }
 }
 
-impl Model for Poisoned {
-    type State = State;
+impl Parted for Poisoned {
+    type System = System;
+    type Ghost = Ghost;
+    type Spent = Spent;
     type Action = Action;
 
     fn initial(&self) -> Vec<State> {
-        vec![State {
-            at: [At::Away; PROCESSES],
-            expired: 0,
-            recovery_lock: None,
-            writer_lock: None,
-            flag: false,
-            // A database that an earlier session recovered and nobody has open.
+        let system =
+            System { at: [At::Away; PROCESSES], expired: 0, recovery_lock: None, writer_lock: None, flag: false };
+        // A database that an earlier session recovered and nobody has open.
+        let ghost = Ghost {
             whole: true,
+            touched: 0,
             misread: false,
             miscommitted: false,
             misattached: false,
-            attaches: 0,
-            reads: 0,
-            commits: 0,
-            failed_syncs: 0,
-            deaths: 0,
             seen: Seen::default(),
-        }]
+        };
+        vec![Whole { system, ghost, spent: Spent::default() }]
     }
 
-    fn actions(&self, state: &State) -> Vec<Action> {
+    fn actions(&self, system: &System, spent: &Spent) -> Vec<Action> {
         let mut actions = Vec::new();
         for process in 0..PROCESSES {
-            self.next(state, process, &mut actions);
-            if state.at[process] != At::Away && state.deaths < self.deaths {
+            self.next(system, spent, process, &mut actions);
+            if system.at[process] != At::Away && spent.deaths < self.deaths {
                 actions.push(Action::Dies(process));
             }
         }
         actions
     }
 
-    fn apply(&self, state: &State, action: &Action) -> State {
-        let mut state = state.clone();
-        let rules = self.protocol;
+    fn step(&self, system: &System, action: &Action) -> System {
+        let mut system = system.clone();
         match *action {
             Action::Attaches(process) => {
-                state.attaches += 1;
-                state.misattached |= !state.whole;
-                state.expired &= !(1 << process);
-                state.at[process] = At::Attached;
+                system.expired &= !(1 << process);
+                system.at[process] = At::Attached;
             }
             Action::Leaves(process) => {
-                state.expired &= !(1 << process);
-                state.at[process] = At::Away;
+                system.expired &= !(1 << process);
+                system.at[process] = At::Away;
             }
-            Action::BeginsToRead(process) => {
-                state.reads += 1;
-                // A read begun while a recovery is part-way, or after one died part-way, is of what it left; and
-                // one begun under the flag is of a file that may give what was there before.
-                state.at[process] = At::Reading { touched: !state.whole || state.flag };
-            }
-            Action::EndsReading(process) => {
-                let At::Reading { touched } = state.at[process] else { unreachable!("{action:?} in {state:?}") };
-                let refused = (rules.a_read_ends_by_checking_the_generation && state.is_expired(process))
-                    || (rules.a_read_ends_by_checking_the_flag && state.flag);
-                state.misread |= touched && !refused;
-                state.seen.a_read_refused |= touched && refused;
-                state.at[process] = At::Attached;
-            }
+            Action::BeginsToRead(process) => system.at[process] = At::Reading,
+            Action::EndsReading(process) => system.at[process] = At::Attached,
             Action::TakesTheWriterLock(process) => {
-                assert!(state.writer_lock.is_none(), "the writer lock is held by one at a time");
-                state.writer_lock = Some(process);
-                if state.at[process] == At::Attached {
-                    state.commits += 1;
-                    state.at[process] = At::HoldsTheWriterLock;
-                }
+                assert!(system.writer_lock.is_none(), "the writer lock is held by one at a time");
+                system.writer_lock = Some(process);
+                system.at[process] = At::HoldsTheWriterLock;
+            }
+            Action::TakesTheWriterLockToRecover(process) => {
+                assert!(system.writer_lock.is_none(), "the writer lock is held by one at a time");
+                system.writer_lock = Some(process);
             }
             Action::Looks(process) => {
-                let sent_away =
-                    rules.a_writer_checks_under_the_writer_lock && (state.is_expired(process) || state.flag);
-                if sent_away {
-                    state.seen.a_writer_sent_away |= state.is_expired(process);
-                    state.writer_lock = None;
-                    state.at[process] = At::Attached;
+                if self.sends_the_writer_away(&system, process) {
+                    system.writer_lock = None;
+                    system.at[process] = At::Attached;
                 } else {
-                    state.at[process] = At::Allowed;
+                    system.at[process] = At::Allowed;
                 }
             }
             Action::Commits(process) => {
-                state.miscommitted |= state.is_expired(process) || !state.whole;
-                state.seen.committed_after_recovery |= state.seen.recovered;
-                state.writer_lock = None;
-                state.at[process] = At::Attached;
+                system.writer_lock = None;
+                system.at[process] = At::Attached;
             }
-            Action::SetsTheFlag(process) => {
-                let _ = process;
-                state.failed_syncs += 1;
-                state.flag = true;
-                state.touch_reads();
-            }
+            Action::SetsTheFlag(_) => system.flag = true,
             Action::FindsTheFlag(process) => {
-                state.recovery_lock = Some(process);
-                state.at[process] = At::ToRecover;
+                system.recovery_lock = Some(process);
+                system.at[process] = At::ToRecover;
             }
             Action::BeginsRecovery(process) => {
-                state.whole = false;
-                state.touch_reads();
-                if !rules.the_flag_is_kept_until_recovery_ends {
-                    state.flag = false;
+                if !self.protocol.the_flag_is_kept_until_recovery_ends {
+                    system.flag = false;
                 }
-                state.at[process] = At::Recovering;
+                system.at[process] = At::Recovering;
             }
             Action::EndsRecovery(process) => {
-                state.expire_all_but(process);
-                state.whole = true;
-                state.flag = false;
-                state.recovery_lock = None;
-                if state.writer_lock == Some(process) {
-                    state.writer_lock = None;
+                // The generation is raised: every process attached, whatever it is doing there, is expired.
+                for other in (0..PROCESSES).filter(|other| *other != process) {
+                    let attached =
+                        matches!(system.at[other], At::Attached | At::Reading | At::HoldsTheWriterLock | At::Allowed);
+                    system.expired |= u8::from(attached) << other;
                 }
-                let idle = |other: usize| other != process && state.at[other] == At::Attached;
-                state.seen.recovered_past_the_idle |= (0..PROCESSES).any(idle);
-                state.seen.recovered_after_a_death |= state.seen.died_recovering;
-                state.seen.died_recovering = false;
-                state.seen.recovered = true;
-                state.expired &= !(1 << process);
-                state.at[process] = At::Attached;
+                system.flag = false;
+                system.recovery_lock = None;
+                if system.writer_lock == Some(process) {
+                    system.writer_lock = None;
+                }
+                system.expired &= !(1 << process);
+                system.at[process] = At::Attached;
             }
             Action::Dies(process) => {
-                state.deaths += 1;
-                state.seen.died_recovering |= state.at[process] == At::Recovering;
-                if state.recovery_lock == Some(process) {
-                    state.recovery_lock = None;
+                if system.recovery_lock == Some(process) {
+                    system.recovery_lock = None;
                 }
-                if state.writer_lock == Some(process) {
-                    state.writer_lock = None;
+                if system.writer_lock == Some(process) {
+                    system.writer_lock = None;
                 }
-                state.expired &= !(1 << process);
-                state.at[process] = At::Away;
+                system.expired &= !(1 << process);
+                system.at[process] = At::Away;
             }
         }
-        state
+        system
+    }
+
+    fn note(&self, ghost: &Ghost, before: &System, action: &Action, _: &System) -> Ghost {
+        let mut ghost = *ghost;
+        match *action {
+            Action::Attaches(_) => ghost.misattached |= !ghost.whole,
+            Action::BeginsToRead(process) => {
+                // A read begun while a recovery is part-way, or after one died part-way, is of what it left; and
+                // one begun under the flag is of a file that may give what was there before.
+                ghost.touched &= !(1 << process);
+                ghost.touched |= u8::from(!ghost.whole || before.flag) << process;
+            }
+            Action::EndsReading(process) => {
+                let touched = ghost.touched & (1 << process) != 0;
+                let refused = self.refuses_the_read(before, process);
+                ghost.misread |= touched && !refused;
+                ghost.seen.a_read_refused |= touched && refused;
+                ghost.touched &= !(1 << process);
+            }
+            Action::Looks(process) => {
+                let sent_away = self.sends_the_writer_away(before, process);
+                ghost.seen.a_writer_sent_away |= sent_away && before.is_expired(process);
+            }
+            Action::Commits(process) => {
+                ghost.miscommitted |= before.is_expired(process) || !ghost.whole;
+                ghost.seen.committed_after_recovery |= ghost.seen.recovered;
+            }
+            // A sync has been found to have failed: every read under way is touched.
+            Action::SetsTheFlag(_) => ghost.touched |= before.reading(),
+            Action::BeginsRecovery(_) => {
+                ghost.whole = false;
+                ghost.touched |= before.reading();
+            }
+            Action::EndsRecovery(process) => {
+                ghost.whole = true;
+                let idle = |other: usize| other != process && before.at[other] == At::Attached;
+                ghost.seen.recovered_past_the_idle |= (0..PROCESSES).any(idle);
+                ghost.seen.recovered_after_a_death |= ghost.seen.died_recovering;
+                ghost.seen.died_recovering = false;
+                ghost.seen.recovered = true;
+            }
+            Action::Dies(process) => {
+                ghost.seen.died_recovering |= before.at[process] == At::Recovering;
+                ghost.touched &= !(1 << process);
+            }
+            Action::Leaves(_)
+            | Action::TakesTheWriterLock(_)
+            | Action::TakesTheWriterLockToRecover(_)
+            | Action::FindsTheFlag(_) => {}
+        }
+        ghost
+    }
+
+    fn spend(&self, spent: &Spent, action: &Action) -> Spent {
+        let mut spent = *spent;
+        match action {
+            Action::Attaches(_) => spent.attaches += 1,
+            Action::BeginsToRead(_) => spent.reads += 1,
+            Action::TakesTheWriterLock(_) => spent.commits += 1,
+            Action::SetsTheFlag(_) => spent.failed_syncs += 1,
+            Action::Dies(_) => spent.deaths += 1,
+            _ => {}
+        }
+        spent
     }
 }
 
@@ -392,53 +435,58 @@ pub mod holds {
     /// A read that is given was of a state no recovery had its hands on while the read ran, and under which no
     /// sync was found to have failed.
     pub fn a_read_given_saw_one_state(state: &State) -> bool {
-        !state.misread
+        !state.ghost.misread
     }
 
     /// A commit is made by a process attached under the generation in force, to a state no recovery is part-way
     /// through.
     pub fn a_commit_is_made_to_what_its_writer_attached_to(state: &State) -> bool {
-        !state.miscommitted
+        !state.ghost.miscommitted
     }
 
     /// A process attaches to a state a recovery finished, not to one a recovery began on and left.
     pub fn what_is_attached_to_was_recovered(state: &State) -> bool {
-        !state.misattached
+        !state.ghost.misattached
     }
 
     /// While the state is part-way through a recovery, no process is about to commit to it.
     pub fn no_commit_is_under_way_during_recovery(state: &State) -> bool {
-        state.whole || !state.at.contains(&At::Allowed)
+        state.ghost.whole || !state.system.at.contains(&At::Allowed)
     }
 
     /// Nothing is under way: no process reads, commits or recovers.
     pub fn at_rest(state: &State) -> bool {
-        state.at.iter().all(|at| matches!(at, At::Away | At::Attached))
+        state.system.at.iter().all(|at| matches!(at, At::Away | At::Attached))
+    }
+
+    /// The flag is clear and the state is whole: no failed sync is unanswered, and no recovery was left part-way.
+    pub fn nothing_is_left_to_recover(state: &State) -> bool {
+        !state.system.flag && state.ghost.whole
     }
 
     /// A read that a recovery had touched was refused.
     pub fn a_read_is_refused(state: &State) -> bool {
-        state.seen.a_read_refused
+        state.ghost.seen.a_read_refused
     }
 
     /// A writer that waited for the lock while a recovery ran was sent away when it looked.
     pub fn a_writer_is_sent_away(state: &State) -> bool {
-        state.seen.a_writer_sent_away
+        state.ghost.seen.a_writer_sent_away
     }
 
     /// A recovery ended with a process still attached and idle that was attached before it.
     pub fn recovery_does_not_wait_for_the_idle(state: &State) -> bool {
-        state.seen.recovered_past_the_idle
+        state.ghost.seen.recovered_past_the_idle
     }
 
     /// A recovery ended after another process had died in one.
     pub fn a_recovery_follows_a_death_in_recovery(state: &State) -> bool {
-        state.seen.recovered_after_a_death
+        state.ghost.seen.recovered_after_a_death
     }
 
     /// A commit was made after a recovery.
     pub fn a_commit_follows_a_recovery(state: &State) -> bool {
-        state.seen.committed_after_recovery
+        state.ghost.seen.committed_after_recovery
     }
 }
 
@@ -459,6 +507,7 @@ mod tests {
             )
             .always("no commit is under way during recovery", holds::no_commit_is_under_way_during_recovery)
             .always("what is attached to was recovered", holds::what_is_attached_to_was_recovered)
+            .ends("nothing is left to recover", holds::nothing_is_left_to_recover)
     }
 
     /// The property a run broke and how it got there, or what else the run found.

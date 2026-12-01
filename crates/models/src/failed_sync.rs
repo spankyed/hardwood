@@ -26,7 +26,7 @@
 //! checkpoint before the newest's business (`journal.rs`); a write that fails; the processes that are attached
 //! while this happens, which is `poison.rs`; and everything else a commit, a checkpoint and a recovery are.
 
-use crate::explore::Model;
+use crate::explore::{Parted, Whole};
 
 /// The rules. [`Protocol::DESIGN`] is all of them.
 #[derive(Clone, Copy, Debug)]
@@ -122,43 +122,54 @@ pub enum Action {
     PowerLoss,
 }
 
-/// Everything that tells one moment from another.
+/// What the kernel, the lock file and the system under them hold: everything a step can read.
+///
+/// Where a record or a page is, in the cache or on disk and still to be written or not, is the operating system's
+/// to know. The kernel learns of it only what a read gives back.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct State {
+pub struct System {
     records: [Kept; COMMITS],
     pages: [Kept; COMMITS],
     /// How many commits have been made and are held to be part of the database.
     committed: u8,
     /// How many of them the lock file has as durable: where recovery takes the unsynced stretch to begin.
     durable: u8,
-    /// How many a caller has been told are durable. It is never taken back.
-    acknowledged: u8,
     /// How many the newest recorded checkpoint holds.
     checkpoint: u8,
     flag: bool,
-    commits: u8,
-    failed_syncs: u8,
-    evictions: u8,
-    power_losses: u8,
-    seen: Seen,
 }
 
+/// What the checks keep.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-struct Seen {
+pub struct Ghost {
+    /// How many commits a caller has been told are durable. It is never taken back.
+    acknowledged: u8,
+    /// Records the system has forgotten and not yet written, a bit each; and pages.
+    forgotten_records: u8,
+    forgotten_pages: u8,
     /// The system forgot a record, and a later sync put it on disk all the same.
     a_forgotten_record_reached_the_disk: bool,
     /// The same of a page, by way of a checkpoint.
     a_forgotten_page_was_written_again: bool,
-    /// Records the system has forgotten and not yet written, a bit each; and pages.
-    forgotten_records: u8,
-    forgotten_pages: u8,
     /// A recovery could not read a record that had been appended, and the commits from there were lost.
     commits_were_lost: bool,
     /// The power went after a sync had failed and before recovery ran.
     power_went_under_the_flag: bool,
 }
 
-impl State {
+/// How much of what a run may do has been done.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Spent {
+    commits: u8,
+    failed_syncs: u8,
+    evictions: u8,
+    power_losses: u8,
+}
+
+/// The three together, which a check is given.
+pub type State = Whole<System, Ghost, Spent>;
+
+impl System {
     fn of(&self, file: File) -> &[Kept; COMMITS] {
         match file {
             File::Journal => &self.records,
@@ -183,25 +194,15 @@ impl State {
         self.records.iter().take_while(|record| record.disk).count() as u8
     }
 
+    /// What is still to be written in a file, a bit each.
+    fn dirty(&self, file: File) -> u8 {
+        (0..COMMITS).fold(0, |all, at| all | (u8::from(self.of(file)[at].dirty) << at))
+    }
+
     /// Everything still to be written in a file is written, and the system has nothing left to write there.
     fn sync(&mut self, file: File) {
-        let mut written = 0_u8;
-        for (at, kept) in self.of_mut(file).iter_mut().enumerate() {
-            if kept.dirty {
-                *kept = Kept { cache: kept.cache, disk: true, dirty: false };
-                written |= 1 << at;
-            }
-        }
-        // What the system had once forgotten and has now written after all.
-        match file {
-            File::Journal => {
-                self.seen.a_forgotten_record_reached_the_disk |= self.seen.forgotten_records & written != 0;
-                self.seen.forgotten_records &= !written;
-            }
-            File::Data => {
-                self.seen.a_forgotten_page_was_written_again |= self.seen.forgotten_pages & written != 0;
-                self.seen.forgotten_pages &= !written;
-            }
+        for kept in self.of_mut(file).iter_mut().filter(|kept| kept.dirty) {
+            *kept = Kept { cache: kept.cache, disk: true, dirty: false };
         }
     }
 
@@ -210,53 +211,49 @@ impl State {
         for at in usize::from(kept)..COMMITS {
             self.records[at] = Kept::default();
             self.pages[at] = Kept::default();
-            self.seen.forgotten_records &= !(1 << at);
-            self.seen.forgotten_pages &= !(1 << at);
         }
         self.committed = kept;
     }
 }
 
-impl Model for Forgetting {
-    type State = State;
+impl Parted for Forgetting {
+    type System = System;
+    type Ghost = Ghost;
+    type Spent = Spent;
     type Action = Action;
 
     fn initial(&self) -> Vec<State> {
-        vec![State {
+        let system = System {
             records: [Kept::default(); COMMITS],
             pages: [Kept::default(); COMMITS],
             committed: 0,
             durable: 0,
-            acknowledged: 0,
             checkpoint: 0,
             flag: false,
-            commits: 0,
-            failed_syncs: 0,
-            evictions: 0,
-            power_losses: 0,
-            seen: Seen::default(),
-        }]
+        };
+        vec![Whole { system, ghost: Ghost::default(), spent: Spent::default() }]
     }
 
-    fn actions(&self, state: &State) -> Vec<Action> {
+    fn actions(&self, system: &System, spent: &Spent) -> Vec<Action> {
         let mut actions = Vec::new();
-        let open = !(state.flag && self.protocol.a_failed_sync_ends_the_session);
+        let open = !(system.flag && self.protocol.a_failed_sync_ends_the_session);
         if open {
-            if state.commits < self.commits && usize::from(state.committed) < COMMITS {
+            if spent.commits < self.commits && usize::from(system.committed) < COMMITS {
                 actions.push(Action::Commits);
             }
-            if state.acknowledged < state.committed {
+            // A sync has something to do while a commit is not yet durable, by the lock file, or a record is
+            // still to be written.
+            if system.durable < system.committed || system.dirty(File::Journal) != 0 {
                 actions.push(Action::SyncsTheJournal);
             }
-            if state.checkpoint < state.committed {
+            if system.checkpoint < system.committed {
                 actions.push(Action::Checkpoints);
             }
         }
         for file in [File::Journal, File::Data] {
-            let kept = state.of(file);
-            if open && state.failed_syncs < self.failed_syncs {
+            if open && spent.failed_syncs < self.failed_syncs {
                 // The system forgets any of what was to be written, or none of it.
-                let dirty = (0..COMMITS).fold(0_u8, |all, at| all | (u8::from(kept[at].dirty) << at));
+                let dirty = system.dirty(file);
                 if dirty != 0 {
                     let mut forgets = dirty;
                     loop {
@@ -268,105 +265,134 @@ impl Model for Forgetting {
                     }
                 }
             }
-            if state.evictions < self.evictions {
-                let forgotten = (0..COMMITS).filter(|at| kept[*at].forgotten());
+            if spent.evictions < self.evictions {
+                let forgotten = (0..COMMITS).filter(|at| system.of(file)[*at].forgotten());
                 actions.extend(forgotten.map(|at| Action::Evicts(file, at)));
             }
         }
-        if state.flag {
+        if system.flag {
             actions.push(Action::Recovers);
         }
-        if state.power_losses < self.power_losses && state.committed > 0 {
+        if spent.power_losses < self.power_losses && system.committed > 0 {
             actions.push(Action::PowerLoss);
         }
         actions
     }
 
-    fn apply(&self, state: &State, action: &Action) -> State {
-        let mut state = state.clone();
+    fn step(&self, system: &System, action: &Action) -> System {
+        let mut system = system.clone();
         let rules = self.protocol;
         match *action {
             Action::Commits => {
-                state.commits += 1;
-                let at = usize::from(state.committed);
-                state.pages[at] = Kept::WRITTEN;
-                state.records[at] = Kept::WRITTEN;
-                state.committed += 1;
+                let at = usize::from(system.committed);
+                system.pages[at] = Kept::WRITTEN;
+                system.records[at] = Kept::WRITTEN;
+                system.committed += 1;
             }
             Action::SyncsTheJournal => {
-                state.sync(File::Journal);
-                state.durable = state.committed;
-                state.acknowledged = state.acknowledged.max(state.committed);
+                system.sync(File::Journal);
+                system.durable = system.committed;
             }
             Action::Checkpoints => {
                 // The data file is synced, then the checkpoint's record is appended and the journal synced: a
                 // checkpoint is a record, and it is recorded once that record is durable.
-                state.sync(File::Data);
-                state.sync(File::Journal);
-                state.durable = state.committed;
-                state.acknowledged = state.acknowledged.max(state.committed);
-                state.checkpoint = state.committed;
+                system.sync(File::Data);
+                system.sync(File::Journal);
+                system.durable = system.committed;
+                system.checkpoint = system.committed;
             }
             Action::ASyncFails(file, forgets) => {
-                state.failed_syncs += 1;
                 for at in (0..COMMITS).filter(|at| forgets & (1 << at) != 0) {
-                    state.of_mut(file)[at].dirty = false;
-                    match file {
-                        File::Journal => state.seen.forgotten_records |= 1 << at,
-                        File::Data => state.seen.forgotten_pages |= 1 << at,
-                    }
+                    system.of_mut(file)[at].dirty = false;
                 }
-                state.flag = true;
+                system.flag = true;
             }
-            Action::Evicts(file, at) => {
-                state.evictions += 1;
-                state.of_mut(file)[at].cache = false;
-            }
+            Action::Evicts(file, at) => system.of_mut(file)[at].cache = false,
             Action::Recovers => {
-                let readable = state.readable();
-                state.seen.commits_were_lost |= readable < state.committed;
                 if rules.what_cannot_be_read_is_gone {
-                    state.cut_to(readable);
+                    let readable = system.readable();
+                    system.cut_to(readable);
                 }
                 if rules.the_unsynced_stretch_is_appended_again {
-                    for at in usize::from(state.durable)..usize::from(state.committed) {
+                    for at in usize::from(system.durable)..usize::from(system.committed) {
                         // Appended again as it was read. One that could not be read cannot be.
-                        if state.records[at].readable() {
-                            state.records[at] = Kept { cache: true, disk: state.records[at].disk, dirty: true };
+                        if system.records[at].readable() {
+                            system.records[at] = Kept { cache: true, disk: system.records[at].disk, dirty: true };
                         }
                     }
                 }
                 if rules.replay_writes_every_page_again {
-                    for at in usize::from(state.checkpoint)..usize::from(state.committed) {
+                    for at in usize::from(system.checkpoint)..usize::from(system.committed) {
                         // A new page: the tree has it, and the one that was written before is nobody's.
-                        state.pages[at] = Kept::WRITTEN;
+                        system.pages[at] = Kept::WRITTEN;
                     }
                 }
-                state.flag = false;
+                system.flag = false;
             }
             Action::PowerLoss => {
-                state.power_losses += 1;
-                state.seen.power_went_under_the_flag |= state.flag;
-                for kept in state.records.iter_mut().chain(&mut state.pages) {
+                for kept in system.records.iter_mut().chain(&mut system.pages) {
                     *kept = Kept { cache: kept.disk, disk: kept.disk, dirty: false };
                 }
-                state.seen.forgotten_records = 0;
-                state.seen.forgotten_pages = 0;
                 // Recovery from the disk: what it can read is what the disk holds in order, and every page since
                 // the checkpoint is written by replay, since none of them need be there.
-                let on_disk = state.on_disk().min(state.committed);
-                state.seen.commits_were_lost |= on_disk < state.committed;
-                state.cut_to(on_disk);
+                let on_disk = system.on_disk().min(system.committed);
+                system.cut_to(on_disk);
                 // Only what the checkpoint holds is taken as durable; the session's first sync finds the rest.
-                state.checkpoint = state.checkpoint.min(on_disk);
-                state.durable = state.checkpoint;
-                for at in usize::from(state.checkpoint)..usize::from(state.committed) {
-                    state.pages[at] = Kept::WRITTEN;
+                system.checkpoint = system.checkpoint.min(on_disk);
+                system.durable = system.checkpoint;
+                for at in usize::from(system.checkpoint)..usize::from(system.committed) {
+                    system.pages[at] = Kept::WRITTEN;
                 }
-                state.flag = false;
+                system.flag = false;
             }
         }
-        state
+        system
+    }
+
+    fn note(&self, ghost: &Ghost, before: &System, action: &Action, after: &System) -> Ghost {
+        let mut ghost = *ghost;
+        // What a sync wrote: it was to be written before and is not after.
+        let wrote = |file: File| before.dirty(file) & !after.dirty(file);
+        match *action {
+            Action::Commits | Action::Evicts(..) => {}
+            Action::SyncsTheJournal | Action::Checkpoints => {
+                ghost.acknowledged = ghost.acknowledged.max(after.committed);
+                let records = wrote(File::Journal);
+                ghost.a_forgotten_record_reached_the_disk |= ghost.forgotten_records & records != 0;
+                ghost.forgotten_records &= !records;
+                if *action == Action::Checkpoints {
+                    let pages = wrote(File::Data);
+                    ghost.a_forgotten_page_was_written_again |= ghost.forgotten_pages & pages != 0;
+                    ghost.forgotten_pages &= !pages;
+                }
+            }
+            Action::ASyncFails(File::Journal, forgets) => ghost.forgotten_records |= forgets,
+            Action::ASyncFails(File::Data, forgets) => ghost.forgotten_pages |= forgets,
+            Action::Recovers => ghost.commits_were_lost |= before.readable() < before.committed,
+            Action::PowerLoss => {
+                ghost.power_went_under_the_flag |= before.flag;
+                ghost.commits_were_lost |= before.on_disk() < before.committed;
+                ghost.forgotten_records = 0;
+                ghost.forgotten_pages = 0;
+            }
+        }
+        // What is no longer part of the database is no longer something forgotten.
+        let kept = (1_u8 << after.committed) - 1;
+        ghost.forgotten_records &= kept;
+        ghost.forgotten_pages &= kept;
+        ghost
+    }
+
+    fn spend(&self, spent: &Spent, action: &Action) -> Spent {
+        let mut spent = *spent;
+        match action {
+            Action::Commits => spent.commits += 1,
+            Action::ASyncFails(..) => spent.failed_syncs += 1,
+            Action::Evicts(..) => spent.evictions += 1,
+            Action::PowerLoss => spent.power_losses += 1,
+            Action::SyncsTheJournal | Action::Checkpoints | Action::Recovers => {}
+        }
+        spent
     }
 }
 
@@ -376,42 +402,48 @@ pub mod holds {
 
     /// Every commit a caller was told is durable has its record on disk, and so has every commit before it.
     pub fn what_was_acknowledged_is_on_disk(state: &State) -> bool {
-        state.acknowledged <= state.on_disk()
+        state.ghost.acknowledged <= state.system.on_disk()
     }
 
     /// Every page of a recorded checkpoint is on disk.
     pub fn a_recorded_checkpoint_is_on_disk(state: &State) -> bool {
-        state.pages.iter().take(usize::from(state.checkpoint)).all(|page| page.disk)
+        state.system.pages.iter().take(usize::from(state.system.checkpoint)).all(|page| page.disk)
     }
 
     /// What a caller was told is durable is still part of the database.
     pub fn what_was_acknowledged_is_kept(state: &State) -> bool {
-        state.acknowledged <= state.committed
+        state.ghost.acknowledged <= state.system.committed
     }
 
     /// Nothing waits to be recovered.
     pub fn at_rest(state: &State) -> bool {
-        !state.flag
+        !state.system.flag
+    }
+
+    /// Every commit that is part of the database when a run ends can be read, and none is waiting on a sync that
+    /// would write nothing: what the system gave up on has all been written again or is gone.
+    pub fn nothing_forgotten_is_left(state: &State) -> bool {
+        state.ghost.forgotten_records == 0 && state.ghost.forgotten_pages == 0
     }
 
     /// A record the system had forgotten was put on disk by a later sync.
     pub fn a_forgotten_record_reaches_the_disk(state: &State) -> bool {
-        state.seen.a_forgotten_record_reached_the_disk
+        state.ghost.a_forgotten_record_reached_the_disk
     }
 
     /// A page the system had forgotten was written again and put on disk by a checkpoint.
     pub fn a_forgotten_page_is_written_again(state: &State) -> bool {
-        state.seen.a_forgotten_page_was_written_again
+        state.ghost.a_forgotten_page_was_written_again
     }
 
     /// A recovery could not read a record, and the commits from there on were lost.
     pub fn commits_are_lost_that_nobody_was_told_were_durable(state: &State) -> bool {
-        state.seen.commits_were_lost
+        state.ghost.commits_were_lost
     }
 
     /// The power went between a failed sync and the recovery after it.
     pub fn the_power_goes_under_the_flag(state: &State) -> bool {
-        state.seen.power_went_under_the_flag
+        state.ghost.power_went_under_the_flag
     }
 }
 
@@ -428,6 +460,7 @@ mod tests {
             .always("what was acknowledged is on disk", holds::what_was_acknowledged_is_on_disk)
             .always("a recorded checkpoint is on disk", holds::a_recorded_checkpoint_is_on_disk)
             .always("what was acknowledged is kept", holds::what_was_acknowledged_is_kept)
+            .ends("nothing forgotten is left", holds::nothing_forgotten_is_left)
     }
 
     /// The property a run broke and how it got there, or what else the run found.
