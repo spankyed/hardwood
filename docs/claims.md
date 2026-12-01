@@ -112,7 +112,7 @@ Stage 1 is in progress.
 | `os.punch-hole-under-map.macos` | On macOS, punching a hole in a file leaves a live shared mapping of it valid and every other page as it was. | a run on the system | nothing yet |
 | `os.punch-hole-under-map.windows` | On Windows, zeroing a range of a sparse file leaves a live mapped view of it valid and every other page as it was. | a run on the system | nothing yet |
 | `value.append-writes-its-tail` | An append to a big value writes its new bytes and its last chunk, however large the value is. | a simulation | nothing yet |
-| `use.streamed-reply` | A streamed reply is 41 appends to one value, each a commit that writes its new bytes. | an exemplar | nothing yet |
+| `use.streamed-reply` | A streamed reply is 240 appends to one value that ends at 19 KiB, each a commit that writes its new bytes. | an exemplar | nothing yet |
 | `use.text-index` | A text-indexed write adds small keys to a delta tree, a fold moves them into a segment, and every answer is the same bits before the fold and after. | an exemplar | nothing yet |
 | `use.restore-while-open` | Backup, restore, reset and bulk load each run while other processes have the database open. | an exemplar | nothing yet |
 

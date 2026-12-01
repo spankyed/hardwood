@@ -305,3 +305,209 @@ fn a_model_with_no_initial_state_is_refused() {
     }
     let _ = Check::new(&Nothing).run();
 }
+
+/// A graph given outright: from each state, where each of its actions leads and which kinds the action is of, a
+/// bit each of two. An action may be of both or of neither.
+struct Given {
+    out: Vec<Vec<(usize, u8)>>,
+}
+
+impl Model for Given {
+    type State = usize;
+    type Action = (usize, u8);
+
+    fn initial(&self) -> Vec<usize> {
+        vec![0]
+    }
+
+    fn actions(&self, state: &usize) -> Vec<(usize, u8)> {
+        self.out[*state].clone()
+    }
+
+    fn apply(&self, _: &usize, action: &(usize, u8)) -> usize {
+        action.0
+    }
+}
+
+/// How a kind of action is held to being taken.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Held {
+    Not,
+    WhileItStaysPossible,
+    WhileItIsPossibleAgainAndAgain,
+}
+
+impl Given {
+    fn can(&self, state: usize, kind: u8) -> bool {
+        self.out[state].iter().any(|(_, of)| of & kind != 0)
+    }
+
+    /// Whether a run that goes round all of `among` for ever, and takes every move among them, is fair.
+    fn fair(&self, among: &[usize], held: [Held; 2]) -> bool {
+        (1..=2u8).all(|kind| {
+            let taken =
+                among.iter().any(|at| self.out[*at].iter().any(|(to, of)| of & kind != 0 && among.contains(to)));
+            match held[usize::from(kind) - 1] {
+                Held::Not => true,
+                Held::WhileItStaysPossible => taken || among.iter().any(|at| !self.can(*at, kind)),
+                Held::WhileItIsPossibleAgainAndAgain => taken || among.iter().all(|at| !self.can(*at, kind)),
+            }
+        })
+    }
+
+    /// Whether a run can go round all of `among` for ever without leaving: each of them reaches each, itself
+    /// included, by moves among them.
+    fn goes_round(&self, among: &[usize]) -> bool {
+        among.iter().all(|from| {
+            let mut reached: Vec<usize> = Vec::new();
+            let mut ahead = vec![*from];
+            while let Some(at) = ahead.pop() {
+                for (to, _) in &self.out[at] {
+                    if among.contains(to) && !reached.contains(to) {
+                        reached.push(*to);
+                        ahead.push(*to);
+                    }
+                }
+            }
+            among.iter().all(|to| reached.contains(to))
+        })
+    }
+
+    /// The states that can be reached from the start.
+    fn reached(&self) -> Vec<usize> {
+        let mut reached = vec![0];
+        let mut next = 0;
+        while next < reached.len() {
+            for (to, _) in &self.out[reached[next]] {
+                if !reached.contains(to) {
+                    reached.push(*to);
+                }
+            }
+            next += 1;
+        }
+        reached
+    }
+
+    /// Whether some fair run that goes on from a reachable state of `asked` is never in a state of `come`, that
+    /// state included, by trying every set of states a run could go round: the question as it is asked, with
+    /// nothing of how the explorer answers it.
+    fn some_run_never_comes(&self, asked: u8, come: u8, held: [Held; 2]) -> bool {
+        let comes = |state: usize| come & (1 << state) != 0;
+        let mut before: Vec<usize> = Vec::new();
+        let mut ahead: Vec<usize> = self.reached().into_iter().filter(|at| asked & (1 << at) != 0).collect();
+        while let Some(at) = ahead.pop() {
+            if comes(at) || before.contains(&at) {
+                continue;
+            }
+            before.push(at);
+            ahead.extend(self.out[at].iter().map(|(to, _)| *to));
+        }
+        if before.iter().any(|at| self.out[*at].is_empty()) {
+            return true;
+        }
+        (1..(1u32 << before.len())).any(|chosen| {
+            let among: Vec<usize> =
+                before.iter().enumerate().filter(|(bit, _)| chosen & (1 << bit) != 0).map(|(_, at)| *at).collect();
+            self.goes_round(&among) && self.fair(&among, held)
+        })
+    }
+}
+
+/// A small generator, so that a failure names the seed it came from.
+struct Drawn(u64);
+
+impl Drawn {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % bound
+    }
+}
+
+/// Graphs of up to six states, drawn at random with their moves, the kinds of their actions, what is to come,
+/// where it is asked from (the start, or a set of states drawn too) and how each kind is held. Whether what is to come does on every fair run is known by trying every set of states
+/// a run could go round, and the explorer says the same; and the run it gives, where it gives one, is a way the
+/// graph can go, never comes, and is fair.
+#[test]
+fn what_never_comes_on_a_fair_run_is_what_trying_every_round_says() {
+    let (mut never, mut always) = (0, 0);
+    for seed in 1..=30_000u64 {
+        let mut drawn = Drawn(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let states = 1 + drawn.below(6) as usize;
+        let out = (0..states)
+            .map(|_| (0..drawn.below(4)).map(|_| (drawn.below(states as u64) as usize, drawn.below(4) as u8)).collect())
+            .collect();
+        let given = Given { out };
+        let come = drawn.below(1 << states) as u8;
+        // From the start, or from every state of a set.
+        let asked = if drawn.below(2) == 0 { None } else { Some(drawn.below(1 << states) as u8) };
+        let held = [0, 0].map(|_| match drawn.below(3) {
+            0 => Held::Not,
+            1 => Held::WhileItStaysPossible,
+            _ => Held::WhileItIsPossibleAgainAndAgain,
+        });
+        let mut check = Check::new(&given).may_end(|_| true);
+        for (kind, held) in (1..=2u8).zip(held) {
+            check = match held {
+                Held::Not => check,
+                Held::WhileItStaysPossible => check.fair(move |action: &(usize, u8)| action.1 & kind != 0),
+                Held::WhileItIsPossibleAgainAndAgain => {
+                    check.strongly_fair(move |action: &(usize, u8)| action.1 & kind != 0)
+                }
+            };
+        }
+        let comes = |state: &usize| come & (1 << state) != 0;
+        let report = match asked {
+            None => check.eventually("it comes", comes).run(),
+            Some(asked) => check.leads_to("it comes", move |state| asked & (1 << state) != 0, comes).run(),
+        };
+        let expected = given.some_run_never_comes(asked.unwrap_or(1), come, held);
+        match &report.finding {
+            Finding::Holds => assert!(!expected, "seed {seed}: a run never comes, and the explorer says all do"),
+            Finding::Never { trace, round, .. } => {
+                assert!(expected, "seed {seed}: every run comes, and the explorer gives one that does not\n{report}");
+                // The way there and the round are the graph's own moves, and from some state it is asked about
+                // from, nothing on them has come.
+                let mut now = trace.start;
+                assert!(now == 0, "seed {seed}");
+                let mut on_the_way = vec![now];
+                for (action, left) in trace.steps.iter().chain(round) {
+                    assert!(given.out[now].contains(action) && action.0 == *left, "seed {seed}\n{report}");
+                    now = *left;
+                    on_the_way.push(now);
+                }
+                let from = (0..=trace.steps.len()).find(|at| {
+                    asked.unwrap_or(1) & (1 << on_the_way[*at]) != 0
+                        && on_the_way[*at..].iter().all(|state| come & (1 << state) == 0)
+                });
+                assert!(from.is_some(), "seed {seed}: it came, or the run was never asked about\n{report}");
+                if round.is_empty() {
+                    assert!(given.out[now].is_empty(), "seed {seed}\n{report}");
+                } else {
+                    // It comes back to where it began, and going round it for ever is fair: the states it is in
+                    // again and again are the round's, and the moves it takes again and again are the round's.
+                    assert!(now == *trace.last(), "seed {seed}\n{report}");
+                    for (kind, held) in (1..=2u8).zip(held) {
+                        let taken = round.iter().any(|(action, _)| action.1 & kind != 0);
+                        let mut can = round.iter().map(|(_, left)| given.can(*left, kind));
+                        let fair = match held {
+                            Held::Not => true,
+                            Held::WhileItStaysPossible => taken || can.any(|can| !can),
+                            Held::WhileItIsPossibleAgainAndAgain => taken || can.all(|can| !can),
+                        };
+                        assert!(fair, "seed {seed}: the round is not fair to kind {kind}\n{report}");
+                    }
+                }
+            }
+            _ => panic!("seed {seed}: {report}"),
+        }
+        if expected {
+            never += 1;
+        } else {
+            always += 1;
+        }
+    }
+    // Both answers are common among what was drawn, so neither is agreed with for want of a case.
+    assert!(never > 3_000 && always > 3_000, "{never} never, {always} always");
+}
