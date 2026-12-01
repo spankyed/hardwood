@@ -27,14 +27,6 @@ crates/format/src/hash.rs: replace >> with << in compress
     why: The counter's high word is zero below 2^32 chunks, 4 TiB of input, and `counter << 32` cut to 32 bits is zero
     always. They part only past 4 TiB, which nothing here hashes and no check can.
 
-crates/format/src/hash.rs: replace ^= with &= in compress
-    why: Words 8 to 15 of the output are read only by BLAKE3's extended output, which the kernel does not have:
-    `finish` takes the first eight words. If the line is taken out, this entry goes with it.
-
-crates/format/src/hash.rs: replace ^= with |= in compress
-    why: Words 8 to 15 of the output are read only by BLAKE3's extended output, which the kernel does not have:
-    `finish` takes the first eight words. If the line is taken out, this entry goes with it.
-
 crates/format/src/hash.rs: replace | with ^ in Chunk::node
     why: `start()` is CHUNK_START or nothing, which shares no bit with CHUNK_END.
 
