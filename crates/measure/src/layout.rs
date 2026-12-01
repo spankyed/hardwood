@@ -13,12 +13,17 @@
 //! leaves loaded full, branches at their widest, an append rewriting one page and no more. A reading made with it
 //! says at least how much smaller the journal is, not how much.
 //!
+//! A text that carries an index brings more than itself. [`TextIndex`] adds what an engine on the kernel would
+//! keep for one, as `docs/design.md` sketches it: a small key for each term of what was added to the text, and one
+//! for each trigram the text has come to hold. That engine is elmdb's and is not designed yet, so this is the
+//! sketch counted, on the same cautious side: a key a term for every flush, with nothing folded away.
+//!
 //! What it leaves out: leaves that merge when they empty, the pages of free-space bookkeeping, and the catalog
 //! beyond one page a commit.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::trace::{Commit, Op, Tree};
+use crate::trace::{Commit, Op, Part, Tree, Value, terms, trigrams};
 
 /// The sizes a count is made with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,14 +53,16 @@ impl Format {
         Format { record_header: 96, record_op: 8, page_header: 32, leaf_entry: 8, branch_entry: 64, large_value: 32 };
 
     /// The bytes of the journal record that holds `commit`: every key whole, every put with its whole value,
-    /// every append with the bytes it adds. Units are not in it: a unit that is undone never reaches the journal.
+    /// every append with the bytes it adds. A read is not in it, nor are units: a unit that is undone never
+    /// reaches the journal.
     pub fn record(&self, commit: &Commit) -> usize {
-        let ops = commit.ops().into_iter().map(|op| {
+        let ops = commit.ops().into_iter().filter(|op| !op.reads()).map(|op| {
             self.record_op
                 + match op {
                     Op::Put { key, value, .. } => key.len() + value.len as usize,
                     Op::Delete { key, .. } => key.len(),
                     Op::Append { key, more, .. } => key.len() + *more as usize,
+                    Op::Get { .. } | Op::Scan { .. } => 0,
                 }
         });
         self.record_header + ops.sum::<usize>()
@@ -88,7 +95,7 @@ pub struct Written {
     pub leaves: usize,
     /// Branches above them, roots included.
     pub branches: usize,
-    /// Pages of large values: the last one of each value appended to.
+    /// Pages of large values: the last one of each value appended to, and every one of a value put whole.
     pub values: usize,
     /// The catalog's page, written when any tree's root is.
     pub catalog: usize,
@@ -134,15 +141,22 @@ impl Layout {
             .saturating_sub(1)
     }
 
-    /// Do one operation, and say which leaves it wrote and whether it rewrote the last page of a large value.
-    fn apply(&mut self, op: &Op, wrote: &mut BTreeSet<(Tree, u64)>) -> bool {
+    /// Do one operation, and say which leaves it wrote and how many pages of a large value: the last, for an
+    /// append; all of them, for one put whole.
+    fn apply(&mut self, op: &Op, wrote: &mut BTreeSet<(Tree, u64)>) -> usize {
         let (tree, key) = match op {
             Op::Put { tree, key, .. } | Op::Delete { tree, key } | Op::Append { tree, key, .. } => (*tree, key),
+            Op::Get { .. } | Op::Scan { .. } => return 0,
         };
         let in_leaf = match op {
             Op::Put { value, .. } => Some(self.in_leaf(tree, value.len as usize)),
             Op::Append { then, .. } => Some(self.in_leaf(tree, then.len as usize)),
-            Op::Delete { .. } => None,
+            _ => None,
+        };
+        let of_the_value = match op {
+            Op::Append { .. } => 1,
+            Op::Put { value, .. } if tree == Tree::Large => (value.len as usize).div_ceil(self.page),
+            _ => 0,
         };
         let (page, format) = (self.page, self.format);
         let leaves = self.trees.entry(tree).or_default();
@@ -172,7 +186,7 @@ impl Layout {
         } else if leaf.entries.is_empty() && leaves.len() > 1 {
             leaves.remove(at);
         }
-        matches!(op, Op::Append { .. })
+        of_the_value
     }
 
     /// Load commits whose pages are not counted: the file as it stands before what is read. Leaves are left as
@@ -206,7 +220,7 @@ impl Layout {
         let mut wrote = BTreeSet::new();
         let mut written = Written::default();
         for op in commit.ops() {
-            written.values += usize::from(self.apply(op, &mut wrote));
+            written.values += self.apply(op, &mut wrote);
         }
         let fan_out = self.fan_out();
         for (tree, leaves) in &self.trees {
@@ -249,10 +263,77 @@ impl Layout {
     }
 }
 
+/// What an engine on the kernel keeps for the indexes on texts, as far as each text has been indexed.
+#[derive(Debug, Clone, Default)]
+pub struct TextIndex {
+    /// For each text, by its key: how many of its bytes are indexed, and the trigrams it holds.
+    texts: BTreeMap<Vec<u8>, (usize, BTreeSet<[u8; 3]>)>,
+}
+
+impl TextIndex {
+    /// No text indexed.
+    pub fn new() -> TextIndex {
+        TextIndex::default()
+    }
+
+    /// The keys the index takes for what `text`, under `key`, has gained since it was last indexed.
+    fn gained(&mut self, key: &[u8], text: Value) -> Vec<Op> {
+        let (indexed, held) = self.texts.entry(key.to_vec()).or_default();
+        let bytes = text.fill();
+        if bytes.len() <= *indexed {
+            return Vec::new();
+        }
+        // From the start of the word the last indexing stopped in: that word may have been cut short.
+        let from = bytes[..*indexed].iter().rposition(|byte| !byte.is_ascii_alphabetic()).map_or(0, |at| at + 1);
+        let added = &bytes[from..];
+        let entity = &key[key.len().saturating_sub(8)..];
+        let mut ops = Vec::new();
+        for term in terms(added) {
+            // Under the term, the text and where in it: two bytes for each place the term is.
+            let places = added.split(|byte| !byte.is_ascii_alphabetic()).filter(|word| *word == term).count();
+            let key = [b"terms/", term, b"/", entity, &(from as u32).to_be_bytes()[..]].concat();
+            ops.push(Op::Put { tree: Tree::Terms, key, value: Value::new(2 * places, 0) });
+        }
+        for trigram in trigrams(added) {
+            if held.insert(trigram) {
+                let key = [b"trigrams/", &trigram[..], b"/", entity].concat();
+                ops.push(Op::Put { tree: Tree::Trigrams, key, value: Value::new(0, 0) });
+            }
+        }
+        *indexed = bytes.len();
+        ops
+    }
+
+    /// `commit` with what the index takes added after each put of, or append to, a large text.
+    pub fn with(&mut self, commit: &Commit) -> Commit {
+        fn each(index: &mut TextIndex, parts: &[Part]) -> Vec<Part> {
+            let mut with = Vec::new();
+            for part in parts {
+                match part {
+                    Part::Unit(parts) => with.push(Part::Unit(each(index, parts))),
+                    Part::Op(op) => {
+                        with.push(Part::Op(op.clone()));
+                        let text = match op {
+                            Op::Put { tree: Tree::Large, key, value } => Some((key, *value)),
+                            Op::Append { tree: Tree::Large, key, then, .. } => Some((key, *then)),
+                            _ => None,
+                        };
+                        if let Some((key, text)) = text {
+                            with.extend(index.gained(key, text).into_iter().map(Part::Op));
+                        }
+                    }
+                }
+            }
+            with
+        }
+        Commit { parts: each(self, &commit.parts) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trace::{Part, Shape, Trace, Value, row_key};
+    use crate::trace::{Part, Shape, Trace, Value, large_key, row_key};
 
     fn put(number: u64, len: usize) -> Op {
         Op::Put { tree: Tree::Rows, key: row_key("Note", number), value: Value::new(len, number) }
@@ -329,6 +410,43 @@ mod tests {
         layout.commit(&commit(vec![Op::Put { tree: Tree::Large, key: key.clone(), value }]));
         let append = Op::Append { tree: Tree::Large, key, more: 400, then: value.grown(400) };
         assert_eq!(layout.commit(&commit(vec![append])), Written { leaves: 1, branches: 0, values: 1, catalog: 1 });
+        // Put whole, it is written whole: five pages of 4 KiB for 19,400 bytes. And a read writes nothing.
+        let whole = Op::Put { tree: Tree::Large, key: row_key("Message", 1), value: value.grown(400) };
+        assert_eq!(layout.commit(&commit(vec![whole])).values, 5);
+        let reads = vec![
+            Op::Get { tree: Tree::Rows, key: row_key("Note", 1) },
+            Op::Scan { tree: Tree::Rows, prefix: b"row/".to_vec() },
+        ];
+        assert_eq!(layout.commit(&commit(reads.clone())), Written::default());
+        assert_eq!(Format::CAUTIOUS.record(&commit(reads)), 96);
+    }
+
+    #[test]
+    fn an_indexed_text_brings_a_key_for_each_term_added_and_each_trigram_it_had_not() {
+        let mut index = TextIndex::new();
+        let key = large_key("Message", "text", 9);
+        let text = Value::new(400, 5);
+        let put = commit(vec![put(1, 100), Op::Put { tree: Tree::Large, key: key.clone(), value: text }]);
+        let with = index.with(&put);
+        let (added_terms, added_trigrams) = (terms(&text.fill()).len(), trigrams(&text.fill()).len());
+        let count = |commit: &Commit, tree| {
+            commit.ops().into_iter().filter(|op| matches!(op, Op::Put { tree: of, .. } if *of == tree)).count()
+        };
+        assert_eq!((count(&with, Tree::Terms), count(&with, Tree::Trigrams)), (added_terms, added_trigrams));
+        // What was there is as it was, in its place, and the index's keys follow the text they are for.
+        assert_eq!(with.ops()[..2], put.ops()[..]);
+        // The same text again brings nothing; more of it brings the terms of what was added, and only the
+        // trigrams the text did not hold.
+        assert_eq!(index.with(&put).ops().len(), 2);
+        let grown = text.grown(80);
+        let append = commit(vec![Op::Append { tree: Tree::Large, key, more: 80, then: grown }]);
+        let more = index.with(&append);
+        assert!((5..=20).contains(&count(&more, Tree::Terms)), "{}", count(&more, Tree::Terms));
+        let new_trigrams = trigrams(&grown.fill()).len() - added_trigrams;
+        assert_eq!(count(&more, Tree::Trigrams), new_trigrams);
+        // A unit's operations stay in their unit.
+        let unit = Commit { parts: vec![Part::Unit(append.parts.clone())] };
+        assert_eq!(TextIndex::new().with(&unit).depth(), 2);
     }
 
     #[test]
