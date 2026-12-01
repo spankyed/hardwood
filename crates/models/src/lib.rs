@@ -8,6 +8,7 @@
 //! - [`staging`]: a staged value's extents under replay and under a fall back.
 //! - [`session`]: which process recovers at open and which joins, under two locks.
 //! - [`poison`]: recovery after a failed sync, with processes still attached.
+//! - [`failed_sync`]: what a sync that fails leaves unwritten, and how nothing is acknowledged on it.
 //! - [`reclaim`]: when a page may be reused, under readers, leases, the checkpoint and retained roots.
 //! - [`stamps`]: what `changed_since` may conclude from a stamp.
 //!
@@ -16,6 +17,7 @@
 //! it, which is how the claim comes to have a model (`docs/repository.md`).
 
 pub mod explore;
+pub mod failed_sync;
 pub mod journal;
 pub mod poison;
 pub mod reclaim;
