@@ -66,6 +66,7 @@ What exists today:
 
 | Crate | Holds | Sees | `unsafe` |
 | --- | --- | --- | --- |
+| `crates/measure` | The readings: the program that takes one and writes its record into `records/`. LMDB will be linked here and nowhere else, for the baselines | `std`, `libc` | yes |
 | `crates/models` | The explorer, and the protocol models as stage 0 writes them | `std` | no |
 | `crates/probes` | What the design assumes of each system, as tests that run on it, and the helper process they start | `std`, `libc`, `windows-sys` | yes |
 | `xtask` | The ledger, the layer table, and the one command | `std` | no |
@@ -75,7 +76,6 @@ crate:
 
 | Crate | Holds | Sees | `unsafe` | Stage |
 | --- | --- | --- | --- | --- |
-| `measure` | The readings, and what writes `records/`. The only place LMDB is linked | `std`, LMDB | no | 0 |
 | `format` | Every on-disk layout and its golden bytes | `core` | no | 1 |
 | `kernel` | Tree, commit, recovery, free space, tracked reads, as a deterministic machine over the system seam | `core`, `alloc` | no | 1 |
 | `reference` | The contract as the simplest program that meets it: an ordered map and a list of commits | `core`, `alloc` | no | 1 |
