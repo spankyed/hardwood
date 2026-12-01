@@ -10,6 +10,13 @@
 //! - [`Check::may_end`]: the states with nothing left to do. Any other state with no action is stuck.
 //! - [`Check::ends`]: true of every state a run ends in. A model bounded by counters has no loop to find, so what
 //!   can be asked of its runs is where they stop: with nothing left half done.
+//! - [`Check::eventually`] and [`Check::leads_to`]: true at some time of every run, or of every run that goes on
+//!   from a state of some kind. A run is a way the model can go that is not cut short: it goes on for ever, or it
+//!   ends in a state with no action. This is what is asked of a model with loops, where something may be put off
+//!   for ever.
+//! - [`Check::fair`] and [`Check::strongly_fair`]: which runs are not asked about. A run in which one process
+//!   could always move and never does is a run of the model and of no scheduler, and without these every loop
+//!   that leaves a process out is a run that never gets anywhere.
 //!
 //! States are visited in order of distance from the start, so the trace to a broken state is a shortest one.
 //!
@@ -140,6 +147,29 @@ impl<P: Parted> Model for P {
 }
 
 type OfState<'m, M> = Box<dyn Fn(&<M as Model>::State) -> bool + 'm>;
+type OfAction<'m, M> = Box<dyn Fn(&<M as Model>::Action) -> bool + 'm>;
+
+/// Something that is to come, and the states it is to come after: `None` is the states the model starts in.
+struct Lead<'m, M: Model> {
+    property: &'static str,
+    from: Option<OfState<'m, M>>,
+    to: OfState<'m, M>,
+}
+
+/// A kind of action that a run is not asked about if it puts it off for ever.
+struct Fair<'m, M: Model> {
+    is: OfAction<'m, M>,
+    /// Whether it must be taken even where it is only possible again and again, and not all the time.
+    strongly: bool,
+}
+
+/// The kinds of action a [`Check`] was told of, a bit each.
+type Kinds = u32;
+
+/// A state by where it is among those visited.
+type At = u32;
+
+const NOWHERE: At = At::MAX;
 type OfStep<'m, M> = Box<dyn Fn(&<M as Model>::State, &<M as Model>::Action, &<M as Model>::State) -> bool + 'm>;
 
 /// A model and what must hold of it.
@@ -149,6 +179,8 @@ pub struct Check<'m, M: Model> {
     steps: Vec<(&'static str, OfStep<'m, M>)>,
     sometimes: Vec<(&'static str, OfState<'m, M>)>,
     ends: Vec<(&'static str, OfState<'m, M>)>,
+    leads: Vec<Lead<'m, M>>,
+    fair: Vec<Fair<'m, M>>,
     may_end: Option<OfState<'m, M>>,
     limit: usize,
 }
@@ -165,6 +197,8 @@ impl<'m, M: Model> Check<'m, M> {
             steps: Vec::new(),
             sometimes: Vec::new(),
             ends: Vec::new(),
+            leads: Vec::new(),
+            fair: Vec::new(),
             may_end: None,
             limit: Self::LIMIT,
         }
@@ -198,6 +232,65 @@ impl<'m, M: Model> Check<'m, M> {
         self
     }
 
+    /// `holds` is true at some time of every run from where the model starts.
+    ///
+    /// A run goes on for ever or ends in a state with no action, and one that ends before `holds` is true breaks
+    /// this as one that goes round for ever does. Only runs that are fair to every kind of action given to
+    /// [`Check::fair`] and [`Check::strongly_fair`] are asked about.
+    pub fn eventually(mut self, property: &'static str, holds: impl Fn(&M::State) -> bool + 'm) -> Self {
+        self.leads.push(Lead { property, from: None, to: Box::new(holds) });
+        self
+    }
+
+    /// `to` is true at some time of every run that goes on from a state `from` is true of, that state included.
+    pub fn leads_to(
+        mut self,
+        property: &'static str,
+        from: impl Fn(&M::State) -> bool + 'm,
+        to: impl Fn(&M::State) -> bool + 'm,
+    ) -> Self {
+        self.leads.push(Lead { property, from: Some(Box::new(from)), to: Box::new(to) });
+        self
+    }
+
+    /// A kind of action that is not put off for ever while it stays possible: a run in which, from some time on,
+    /// an action `is` is true of can be taken in every state and none ever is, is not asked about.
+    ///
+    /// This is what a scheduler gives a process that is ready to run. What a model with interchangeable parts
+    /// calls a kind must be one that renaming the parts cannot change: any writer's move, not the first writer's.
+    ///
+    /// # Panics
+    ///
+    /// If more than 32 kinds are given in all.
+    pub fn fair(self, is: impl Fn(&M::Action) -> bool + 'm) -> Self {
+        self.fair_to(Box::new(is), false)
+    }
+
+    /// A kind of action that is not put off for ever while it is possible again and again: a run in which an
+    /// action `is` is true of can be taken in state after state without end, and from some time on none is, is
+    /// not asked about.
+    ///
+    /// It asks more of a scheduler than [`Check::fair`] does: that a process which tries for a lock that is free
+    /// now and then gets it at some time, and not only one that finds it free every time.
+    ///
+    /// # Panics
+    ///
+    /// If more than 32 kinds are given in all.
+    pub fn strongly_fair(self, is: impl Fn(&M::Action) -> bool + 'm) -> Self {
+        self.fair_to(Box::new(is), true)
+    }
+
+    fn fair_to(mut self, is: OfAction<'m, M>, strongly: bool) -> Self {
+        assert!(self.fair.len() < Kinds::BITS as usize, "a check has room for {} kinds of action", Kinds::BITS);
+        self.fair.push(Fair { is, strongly });
+        self
+    }
+
+    /// The kinds `action` is of.
+    fn kinds(&self, action: &M::Action) -> Kinds {
+        self.fair.iter().enumerate().fold(0, |kinds, (bit, fair)| kinds | (Kinds::from((fair.is)(action)) << bit))
+    }
+
     /// The states that may have no action. Without this, none may.
     pub fn may_end(mut self, ends: impl Fn(&M::State) -> bool + 'm) -> Self {
         self.may_end = Some(Box::new(ends));
@@ -225,6 +318,8 @@ impl<'m, M: Model> Check<'m, M> {
             starts: Vec::new(),
         };
         let mut reached = vec![false; self.sometimes.len()];
+        // Every move between the states visited, kept only where something is asked of the runs that go on.
+        let mut moves: Option<Vec<Vec<(At, Kinds)>>> = (!self.leads.is_empty()).then(Vec::new);
 
         let starts = self.model.initial();
         assert!(!starts.is_empty(), "a model with no initial state has nothing to check");
@@ -270,15 +365,23 @@ impl<'m, M: Model> Check<'m, M> {
                     return seen.report(Finding::Broken { property, trace });
                 }
                 let to = self.model.canonical(to);
-                if seen.index.contains_key(&to) {
-                    continue;
-                }
-                if seen.states.len() == self.limit {
-                    return seen.report(Finding::Unfinished { limit: self.limit });
-                }
-                let at = seen.add(to, Some((from, action)));
-                if let Some(broken) = self.arrive(&seen, at, &mut reached) {
-                    return seen.report(broken);
+                let kinds = self.kinds(&action);
+                let at = match seen.index.get(&to) {
+                    Some(at) => *at,
+                    None => {
+                        if seen.states.len() == self.limit {
+                            return seen.report(Finding::Unfinished { limit: self.limit });
+                        }
+                        let at = seen.add(to, Some((from, action)));
+                        if let Some(broken) = self.arrive(&seen, at, &mut reached) {
+                            return seen.report(broken);
+                        }
+                        at
+                    }
+                };
+                if let Some(moves) = &mut moves {
+                    moves.resize_with(moves.len().max(from + 1), Vec::new);
+                    moves[from].push((at as At, kinds));
                 }
             }
         }
@@ -288,7 +391,73 @@ impl<'m, M: Model> Check<'m, M> {
         if !unreached.is_empty() {
             return seen.report(Finding::Unreached { properties: unreached });
         }
+        if let Some(mut moves) = moves {
+            moves.resize_with(seen.states.len(), Vec::new);
+            if let Some(never) = self.leads.iter().find_map(|lead| self.never(&seen, &moves, lead)) {
+                return seen.report(never);
+            }
+        }
         seen.report(Finding::Holds)
+    }
+
+    /// A fair run on which what `lead` says is to come never does, if there is one.
+    fn never(&self, seen: &Seen<'_, M>, moves: &[Vec<(At, Kinds)>], lead: &Lead<'m, M>) -> Option<Finding<M>> {
+        let states = seen.states.len();
+        let come = |at: At| (lead.to)(&seen.states[at as usize]);
+        // Every state a run can be in after one it is asked about from, and before what is to come has: each with
+        // the state it was first reached from, and the ones asked about from with themselves.
+        let mut from = vec![NOWHERE; states];
+        let mut region: Vec<At> = Vec::new();
+        let asked: Vec<At> = match &lead.from {
+            None => seen.starts.iter().map(|(at, _)| *at as At).collect(),
+            Some(asked) => (0..states as At).filter(|at| asked(&seen.states[*at as usize])).collect(),
+        };
+        for at in asked {
+            if from[at as usize] == NOWHERE && !come(at) {
+                from[at as usize] = at;
+                region.push(at);
+            }
+        }
+        let mut next = 0;
+        while next < region.len() {
+            let at = region[next];
+            next += 1;
+            if moves[at as usize].is_empty() {
+                // The run ends here, and it has not come.
+                let trace = seen.walk(&from, at);
+                return Some(Finding::Never { property: lead.property, trace, round: Vec::new() });
+            }
+            for &(to, _) in &moves[at as usize] {
+                if from[to as usize] == NOWHERE && !come(to) {
+                    from[to as usize] = at;
+                    region.push(to);
+                }
+            }
+        }
+        // A run that goes on for ever within those states goes round some of them for ever. It is one to ask
+        // about only if it is fair.
+        let mut rounds =
+            Rounds { moves, within: vec![false; states], order: vec![NOWHERE; states], low: vec![0; states] };
+        let (weakly, strongly) = self.fair.iter().enumerate().fold((0, 0), |(weakly, strongly), (bit, fair)| {
+            if fair.strongly { (weakly, strongly | 1 << bit) } else { (weakly | 1 << bit, strongly) }
+        });
+        for part in rounds.parts(&region) {
+            let Some(part) = rounds.fair(part, weakly, strongly) else { continue };
+            // The first of them a run comes to, and a way round from it that takes or loses each kind of action.
+            let entry = *region.iter().find(|at| rounds.within[**at as usize]).expect("a part of the region");
+            let way = rounds.way_round(entry, &part, weakly | strongly);
+            let trace = seen.walk(&from, entry);
+            let mut round = Vec::new();
+            let mut now = trace.last().clone();
+            for (to, kinds) in way {
+                let of_kinds = |action: &M::Action| self.kinds(action) & kinds == kinds;
+                let step = seen.go(&now, &seen.states[to as usize], of_kinds);
+                now = step.1.clone();
+                round.push(step);
+            }
+            return Some(Finding::Never { property: lead.property, trace, round });
+        }
+        None
     }
 
     /// What a state reached for the first time is held to.
@@ -357,8 +526,211 @@ impl<M: Model> Seen<'_, M> {
         same.expect("what can happen from a state can happen from every state it is visited for")
     }
 
+    /// The move from `now` to a state `to` is visited for, by an action `of_kind` is true of.
+    fn go(&self, now: &M::State, to: &M::State, of_kind: impl Fn(&M::Action) -> bool) -> (M::Action, M::State) {
+        let found = self.model.actions(now).into_iter().filter(of_kind).find_map(|action| {
+            let left = self.model.apply(now, &action);
+            (self.model.canonical(left.clone()) == *to).then_some((action, left))
+        });
+        found.expect("what can happen from a state can happen from every state it is visited for")
+    }
+
+    /// A way to the state at `at`: to the state that `from` leads it back to, which is the one that leads back to
+    /// itself, and then on by each state that led to the next.
+    fn walk(&self, from: &[At], at: At) -> Trace<M> {
+        let mut back = vec![at];
+        let mut first = at;
+        while from[first as usize] != first {
+            first = from[first as usize];
+            back.push(first);
+        }
+        back.pop();
+        let mut trace = self.trace(first as usize);
+        for to in back.into_iter().rev() {
+            let step = self.go(trace.last(), &self.states[to as usize], |_| true);
+            trace.steps.push(step);
+        }
+        trace
+    }
+
     fn report(self, finding: Finding<M>) -> Report<M> {
         Report { states: self.states.len(), depth: self.depth.iter().copied().max().unwrap_or(0), finding }
+    }
+}
+
+/// The states a run can go round for ever among some set of the states visited.
+struct Rounds<'g> {
+    moves: &'g [Vec<(At, Kinds)>],
+    /// The states being looked among.
+    within: Vec<bool>,
+    order: Vec<At>,
+    low: Vec<At>,
+}
+
+impl Rounds<'_> {
+    /// `among`, in parts: the sets of its states that a run can go round for ever without leaving, each as large
+    /// as it can be. A state no run comes back to is in none. Afterward nothing is marked as looked among.
+    fn parts(&mut self, among: &[At]) -> Vec<Vec<At>> {
+        for &at in among {
+            self.within[at as usize] = true;
+            self.order[at as usize] = NOWHERE;
+        }
+        let mut parts = Vec::new();
+        let mut counted: At = 0;
+        // The states of the part being found, and the way down to the state being looked at: each with how many
+        // of its moves have been followed.
+        let mut held: Vec<At> = Vec::new();
+        let mut down: Vec<(At, usize)> = Vec::new();
+        for &root in among {
+            if self.order[root as usize] != NOWHERE {
+                continue;
+            }
+            down.push((root, 0));
+            while let Some(&(at, followed)) = down.last() {
+                if followed == 0 {
+                    (self.order[at as usize], self.low[at as usize]) = (counted, counted);
+                    counted += 1;
+                    held.push(at);
+                }
+                let ahead = self.moves[at as usize][followed..].iter().position(|(to, _)| self.within[*to as usize]);
+                if let Some(ahead) = ahead {
+                    let to = self.moves[at as usize][followed + ahead].0;
+                    down.last_mut().expect("it was there").1 = followed + ahead + 1;
+                    if self.order[to as usize] == NOWHERE {
+                        down.push((to, 0));
+                    } else {
+                        // Counted and still marked: it is held, and this state can come back to it.
+                        self.low[at as usize] = self.low[at as usize].min(self.order[to as usize]);
+                    }
+                    continue;
+                }
+                down.pop();
+                if let Some(&(above, _)) = down.last() {
+                    self.low[above as usize] = self.low[above as usize].min(self.low[at as usize]);
+                }
+                if self.low[at as usize] == self.order[at as usize] {
+                    let first = held.iter().rposition(|held| *held == at).expect("it is held");
+                    let part = held.split_off(first);
+                    // A part is done with: no state found later can come back to it.
+                    for &done in &part {
+                        self.within[done as usize] = false;
+                    }
+                    let comes_back = part.len() > 1 || self.moves[at as usize].iter().any(|(to, _)| *to == at);
+                    if comes_back {
+                        parts.push(part);
+                    }
+                }
+            }
+        }
+        parts
+    }
+
+    /// The kinds of action that can be taken from `at`, wherever they lead.
+    fn can(&self, at: At) -> Kinds {
+        self.moves[at as usize].iter().fold(0, |kinds, (_, of)| kinds | of)
+    }
+
+    /// States of `part` that a fair run can go round for ever: `part` itself, or a part of it. They are left
+    /// marked as looked among.
+    ///
+    /// A run that goes round all of a part takes every move in it and is in every state of it, again and again.
+    /// It is unfair to a kind it can take in every one of those states and takes in no move among them, and no
+    /// run in a part of the part is any fairer. It is unfair to a kind held to more if it can take it in any of
+    /// them: then a fair run stays out of the states it can take it from, and what is left is looked at again.
+    fn fair(&mut self, part: Vec<At>, weakly: Kinds, strongly: Kinds) -> Option<Vec<At>> {
+        for &at in &part {
+            self.within[at as usize] = true;
+        }
+        let (mut everywhere, mut somewhere, mut taken) = (Kinds::MAX, 0, 0);
+        for &at in &part {
+            let can = self.can(at);
+            everywhere &= can;
+            somewhere |= can;
+            for &(to, kinds) in &self.moves[at as usize] {
+                if self.within[to as usize] {
+                    taken |= kinds;
+                }
+            }
+        }
+        let put_off = somewhere & !taken & strongly;
+        if everywhere & !taken & weakly == 0 && put_off == 0 {
+            return Some(part);
+        }
+        for &at in &part {
+            self.within[at as usize] = false;
+        }
+        if everywhere & !taken & weakly != 0 {
+            return None;
+        }
+        let left: Vec<At> = part.into_iter().filter(|at| self.can(*at) & put_off == 0).collect();
+        self.parts(&left).into_iter().find_map(|part| self.fair(part, weakly, strongly))
+    }
+
+    /// The shortest way from `at` to a state `there` is true of, among the states looked among, as the states
+    /// passed through. Empty if `at` is one.
+    fn way(&self, at: At, there: impl Fn(At) -> bool) -> Vec<At> {
+        let mut from = std::collections::HashMap::from([(at, at)]);
+        let mut ahead = std::collections::VecDeque::from([at]);
+        while let Some(now) = ahead.pop_front() {
+            if there(now) {
+                let mut way = Vec::new();
+                let mut back = now;
+                while back != at {
+                    way.push(back);
+                    back = from[&back];
+                }
+                way.reverse();
+                return way;
+            }
+            for &(to, _) in &self.moves[now as usize] {
+                if self.within[to as usize] && !from.contains_key(&to) {
+                    from.insert(to, now);
+                    ahead.push_back(to);
+                }
+            }
+        }
+        unreachable!("every state of a part can be reached from every other")
+    }
+
+    /// A way from `entry` round `part` and back to it that shows the run fair: for each of `kinds`, it takes a
+    /// move of that kind, or it is in a state that kind cannot be taken from. Each move as the state it goes to
+    /// and the kinds its action must be of.
+    fn way_round(&self, entry: At, part: &[At], kinds: Kinds) -> Vec<(At, Kinds)> {
+        let mut round: Vec<(At, Kinds)> = Vec::new();
+        let mut now = entry;
+        let go = |round: &mut Vec<(At, Kinds)>, now: &mut At, there: &dyn Fn(At) -> bool| {
+            for to in self.way(*now, there) {
+                round.push((to, 0));
+                *now = to;
+            }
+        };
+        for kind in (0..Kinds::BITS).map(|bit| 1 << bit).filter(|kind| kinds & kind != 0) {
+            let takes =
+                |at: At| self.moves[at as usize].iter().any(|(to, of)| self.within[*to as usize] && of & kind != 0);
+            if part.iter().any(|at| takes(*at)) {
+                go(&mut round, &mut now, &takes);
+                let (to, _) = *self.moves[now as usize]
+                    .iter()
+                    .find(|(to, of)| self.within[*to as usize] && of & kind != 0)
+                    .expect("it takes one");
+                round.push((to, kind));
+                now = to;
+            } else if part.iter().any(|at| self.can(*at) & kind != 0) {
+                // It can be taken in some state here and is taken in none: the run is fair for being, again and
+                // again, where it cannot be.
+                go(&mut round, &mut now, &|at| self.can(at) & kind == 0);
+            }
+        }
+        if round.is_empty() {
+            let (to, _) = *self.moves[now as usize]
+                .iter()
+                .find(|(to, _)| self.within[*to as usize])
+                .expect("a state of a part has a move within it");
+            round.push((to, 0));
+            now = to;
+        }
+        go(&mut round, &mut now, &|at| at == entry);
+        round
     }
 }
 
@@ -403,8 +775,8 @@ impl<M: Model> fmt::Debug for Report<M> {
 
 /// What a run found.
 pub enum Finding<M: Model> {
-    /// Every reachable state was visited, every `always` and `step` held, every `sometimes` was reached, and no
-    /// state was stuck.
+    /// Every reachable state was visited, every `always` and `step` held, every `sometimes` was reached, no state
+    /// was stuck, and what was to come on every fair run did.
     Holds,
     /// An `always` is false of the last state of `trace`, or a `step` of its last move, or an `ends` of the state
     /// a run ended in.
@@ -418,6 +790,18 @@ pub enum Finding<M: Model> {
     Stuck {
         /// A shortest way there.
         trace: Trace<M>,
+    },
+    /// An `eventually` or a `leads_to` is false of a run: one that goes by `trace` and then round `round` for ever,
+    /// fair to every kind of action the check was told of, or one that ends where `trace` does if `round` is
+    /// empty. What was to come is true of no state after the one it was asked about from.
+    Never {
+        /// The property as it was named to the check.
+        property: &'static str,
+        /// A way to where the run goes round from, or to where it ends.
+        trace: Trace<M>,
+        /// Each action of one time round and the state it left. The last is the state `trace` ends in, or one
+        /// that is visited for the same state as it.
+        round: Vec<(M::Action, M::State)>,
     },
     /// Every state was visited and these `sometimes` were true of none.
     Unreached {
@@ -437,6 +821,16 @@ impl<M: Model> fmt::Display for Finding<M> {
             Finding::Holds => write!(f, "holds"),
             Finding::Broken { property, trace } => write!(f, "broken: {property}\n{trace}"),
             Finding::Stuck { trace } => write!(f, "stuck: no action from a state that may not end\n{trace}"),
+            Finding::Never { property, trace, round } if round.is_empty() => {
+                write!(f, "never comes: {property}\n{trace}  and there the run ends")
+            }
+            Finding::Never { property, trace, round } => {
+                writeln!(f, "never comes: {property}\n{trace}  and from there, round and round:")?;
+                for (action, state) in round {
+                    writeln!(f, "         {action:?}  ->  {state:?}")?;
+                }
+                Ok(())
+            }
             Finding::Unreached { properties } => write!(f, "never reached: {}", properties.join(", ")),
             Finding::Unfinished { limit } => write!(f, "unfinished: more than {limit} states"),
         }
@@ -646,6 +1040,195 @@ mod tests {
         // A state with no action that may not end is stuck, whatever is asked of an end.
         let stuck = Check::new(&light).ends("anything", |_| true).run();
         assert!(matches!(stuck.finding, Finding::Stuck { .. }), "{stuck}");
+    }
+
+    /// A dial that one hand turns for ever, among as many places as it has, and a door another hand opens once
+    /// and only while the dial is at a place past `latched`. The dial goes from its first place to any other and
+    /// from any other back to the first.
+    struct Room {
+        places: u8,
+        latched: u8,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    struct Within {
+        dial: u8,
+        open: bool,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Hand {
+        Turn(u8),
+        Open,
+    }
+
+    impl Model for Room {
+        type State = Within;
+        type Action = Hand;
+
+        fn initial(&self) -> Vec<Within> {
+            vec![Within { dial: 0, open: false }]
+        }
+
+        fn actions(&self, room: &Within) -> Vec<Hand> {
+            let mut actions: Vec<Hand> = match room.dial {
+                0 => (1..self.places).map(Hand::Turn).collect(),
+                _ => vec![Hand::Turn(0)],
+            };
+            if !room.open && room.dial >= self.latched {
+                actions.push(Hand::Open);
+            }
+            actions
+        }
+
+        fn apply(&self, room: &Within, hand: &Hand) -> Within {
+            match *hand {
+                Hand::Turn(dial) => Within { dial, ..*room },
+                Hand::Open => Within { open: true, ..*room },
+            }
+        }
+    }
+
+    /// The run a check found that never gets anywhere: that it is a way the model can go, and comes back to
+    /// where its round began. The states of the round, that one first, and the actions taken in it.
+    fn round<M: Model>(model: &M, report: &super::Report<M>) -> (Vec<M::State>, Vec<M::Action>)
+    where
+        M::Action: PartialEq,
+    {
+        let Finding::Never { trace, round, .. } = &report.finding else { panic!("{report}") };
+        assert!(model.initial().contains(&trace.start));
+        let mut now = trace.start.clone();
+        for (action, left) in trace.steps.iter().chain(round) {
+            assert!(model.actions(&now).contains(action), "{action:?} is no action from {now:?}");
+            assert!(model.apply(&now, action) == *left);
+            now = left.clone();
+        }
+        assert!(model.canonical(now) == model.canonical(trace.last().clone()));
+        let states = std::iter::once(trace.last().clone()).chain(round.iter().map(|(_, left)| left.clone()));
+        (states.collect(), round.iter().map(|(action, _)| action.clone()).collect())
+    }
+
+    const OPEN: fn(&Within) -> bool = |room| room.open;
+    const OPENS: fn(&Hand) -> bool = |hand| *hand == Hand::Open;
+
+    #[test]
+    fn what_is_to_come_does_on_every_run_or_a_run_on_which_it_never_does_is_given() {
+        // The door can be opened anywhere, and nothing says it is: the dial is turned for ever.
+        let room = Room { places: 2, latched: 0 };
+        let report = Check::new(&room).eventually("the door is opened", OPEN).run();
+        let (states, actions) = round(&room, &report);
+        assert!(states.iter().all(|room| !room.open) && actions.iter().all(|hand| *hand != Hand::Open));
+        assert!(format!("{report}").starts_with("never comes: the door is opened"));
+        // Whatever goes on does not have to be waited for: the dial leaves its first place on every run.
+        Check::new(&room).eventually("the dial is turned", |room| room.dial != 0).run().assert_holds();
+    }
+
+    #[test]
+    fn a_run_that_puts_off_for_ever_what_it_could_always_do_is_not_asked_about() {
+        let room = Room { places: 2, latched: 0 };
+        let report = Check::new(&room).fair(OPENS).eventually("the door is opened", OPEN).run();
+        report.assert_holds();
+        assert_eq!(report.states, 4);
+    }
+
+    /// The door can be opened only while the dial is off its first place, which it is again and again and not
+    /// all the time. A hand that must act when it always could is let off; one that must act when it could
+    /// again and again is not.
+    #[test]
+    fn what_can_be_done_only_now_and_then_is_done_only_by_a_run_held_to_more() {
+        let room = Room { places: 2, latched: 1 };
+        let report = Check::new(&room).fair(OPENS).eventually("the door is opened", OPEN).run();
+        let (states, actions) = round(&room, &report);
+        // The round shows why it is let off: it is, each time round, where the door cannot be opened.
+        assert!(states.iter().any(|at| !room.actions(at).contains(&Hand::Open)));
+        assert!(actions.iter().all(|hand| *hand != Hand::Open));
+        Check::new(&room).strongly_fair(OPENS).eventually("the door is opened", OPEN).run().assert_holds();
+    }
+
+    /// Held to more, a run still need not open the door if it can stay where the door cannot be opened: with a
+    /// third place the dial goes between two of them for ever. The round is among those two alone.
+    #[test]
+    fn a_run_held_to_more_may_stay_where_what_it_must_do_cannot_be_done() {
+        let room = Room { places: 3, latched: 2 };
+        let report = Check::new(&room).strongly_fair(OPENS).eventually("the door is opened", OPEN).run();
+        let (states, _) = round(&room, &report);
+        assert!(states.iter().all(|at| at.dial < 2 && !at.open), "{states:?}");
+        // Unless the turn to that place is one it must make too.
+        let to_the_door = |hand: &Hand| *hand == Hand::Turn(2);
+        let check = Check::new(&room).strongly_fair(OPENS).strongly_fair(to_the_door);
+        check.eventually("the door is opened", OPEN).run().assert_holds();
+    }
+
+    #[test]
+    fn what_is_to_come_after_something_is_asked_of_every_run_from_every_state_it_is_true_of() {
+        let room = Room { places: 2, latched: 0 };
+        let off = |room: &Within| room.dial != 0;
+        let back = |room: &Within| room.dial == 0;
+        // The door can be opened on the way, once, and then there is only the dial to turn.
+        Check::new(&room).leads_to("a dial turned is turned back", off, back).run().assert_holds();
+        // Asked from the start it holds for nothing; asked from every state the door is open in, it does not.
+        let check = || Check::new(&room).fair(OPENS);
+        check()
+            .eventually("the door is opened or the dial is turned", |room| room.open || off(room))
+            .run()
+            .assert_holds();
+        let report = check().leads_to("an open door is shut", OPEN, |room| !room.open).run();
+        let (states, _) = round(&room, &report);
+        assert!(states.iter().all(|room| room.open));
+    }
+
+    #[test]
+    fn a_run_that_ends_before_what_was_to_come_is_one_on_which_it_never_does() {
+        let light = Light { throws: 3 };
+        let check = || Check::new(&light).may_end(|state| state.spent == 3);
+        check().eventually("it is on", |state| state.system).run().assert_holds();
+        check().eventually("it has been thrown three times", |state| state.spent == 3).run().assert_holds();
+        let report = check().eventually("it has been thrown four times", |state| state.spent == 4).run();
+        let Finding::Never { trace, round, .. } = &report.finding else { panic!("{report}") };
+        assert!(round.is_empty() && trace.steps.len() == 3 && Model::actions(&light, trace.last()).is_empty());
+        assert!(format!("{report}").contains("and there the run ends"));
+    }
+
+    /// Two counters that go round, each stepped by its own hand. One state is visited for both ways round, so a
+    /// round comes back to where it began with the two the other way round or the same, and every move of it is
+    /// still the model's own.
+    struct Wheels;
+
+    impl Model for Wheels {
+        type State = [u8; 2];
+        type Action = Step;
+
+        fn initial(&self) -> Vec<[u8; 2]> {
+            vec![[1, 0]]
+        }
+
+        fn actions(&self, _: &[u8; 2]) -> Vec<Step> {
+            vec![Step::First, Step::Second]
+        }
+
+        fn apply(&self, state: &[u8; 2], action: &Step) -> [u8; 2] {
+            match action {
+                Step::First => [(state[0] + 1) % 3, state[1]],
+                Step::Second => [state[0], (state[1] + 1) % 3],
+            }
+        }
+
+        fn canonical(&self, state: [u8; 2]) -> [u8; 2] {
+            [state[0].min(state[1]), state[0].max(state[1])]
+        }
+    }
+
+    #[test]
+    fn a_round_among_states_visited_for_others_is_a_way_the_model_itself_can_go() {
+        let both = |state: &[u8; 2]| *state == [2, 2];
+        let report = Check::new(&Wheels).eventually("both are at two", both).run();
+        assert_eq!(report.states, 6);
+        let (states, _) = round(&Wheels, &report);
+        assert!(states.len() > 1 && states.iter().all(|state| !both(state)));
+        // A kind of action must be one that which is which cannot change: here, any step at all, which every run
+        // takes. So it changes nothing.
+        let fair = Check::new(&Wheels).fair(|_| true).eventually("both are at two", both).run();
+        assert!(matches!(fair.finding, Finding::Never { .. }), "{fair}");
     }
 
     #[test]
