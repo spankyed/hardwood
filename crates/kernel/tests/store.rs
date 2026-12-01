@@ -360,3 +360,19 @@ fn bytes_that_fill_less_than_a_page_are_one_write_and_no_write_is_of_nothing() {
         assert_eq!(writes.len(), usize::from(len >= PAGE) + usize::from(len % PAGE > 0), "{len} bytes");
     }
 }
+
+#[test]
+fn bytes_are_held_only_as_far_as_pages_were_given_out() {
+    let mut store = made();
+    let first = store.take(3).expect("there is room");
+    let page = PAGE as u64;
+    for held in [0, 1, page, 2 * page + 1, 3 * page] {
+        assert_eq!(store.holds(first, held), Ok(()), "{held} bytes");
+    }
+    // A page past them, a length no file has, and a length that would wrap: each is no page of the file.
+    for not in [3 * page + 1, 1 << 40, u64::MAX] {
+        assert_eq!(store.holds(first, not), Err(Error::NoSuchPage(first)), "{not} bytes");
+    }
+    assert_eq!(store.holds(number(4), 1), Err(Error::NoSuchPage(number(4))));
+    assert!(!store.is_poisoned());
+}
