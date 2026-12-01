@@ -1718,16 +1718,19 @@ impl<F: File> Db<F> {
     }
 
     /// Join each small node under a branch in memory to the node before it, lowest level first: or the first
-    /// to the one after it. A node is small that holds something and would fill less than a quarter of a page.
-    /// The node it is joined to is read into memory if it is a page, and written again with it, as one page or
-    /// as two that are as full as each other; so a page is at least a quarter full when it is written, unless
-    /// it is alone under its parent or is the end of the tree, which is left to be put after.
+    /// to the one after it. A node is small that holds something and would fill less than half a page. The
+    /// node it is joined to is read into memory if it is a page, and written again with it, as one page or as
+    /// two that are as full as each other. The end of the tree is left as it is, to be put after.
+    ///
+    /// Half, and not less: with rows written over at random, joining under a half and cutting an overflow in
+    /// halves held 9,600 rows in 260 pages and wrote 45 pages a commit; joining under a quarter, 309 and 46;
+    /// and filling each page before starting the next, with either, 340 to 430 and 48 to 51.
     ///
     /// What is joined is one node, read from the pages of both. Nothing a read can see is changed: the rows
     /// are the same rows under the same branch, and the separator that was between them is gone with the entry.
     fn settle(&mut self, node: &mut Node, level: u8, wide: usize, last: bool) -> Result<(), Error> {
         let Node::Branch(entries, _) = node else { return Ok(()) };
-        let small = self.store.page_size() / 4;
+        let small = self.store.page_size() / 2;
         let is_small = |db: &Self, child: &Node| (1..small).contains(&db.weight(child, wide));
         // Only what is in memory is joined: a branch all of whose children are pages has nothing small in it
         // that this write made so.

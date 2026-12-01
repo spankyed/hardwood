@@ -509,11 +509,11 @@ fn a_tree_written_over_and_over_stays_the_size_it_was() {
     let mut drawn = Drawn(0x9e37_79b9_7f4a_7c15);
     let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
     let (mut early, mut early_end, mut most) = (0, 0, 0);
-    for commit in 0..3000 {
+    for commit in 0..4000 {
         db.begin().expect("no write is open");
         for _ in 0..40 {
-            // Two thousand keys, all of them there before long: what changes after that is the values.
-            let key = format!("key/{:06}", drawn.below(2000)).into_bytes();
+            // Twelve thousand keys, all of them there before long: what changes after that is the values.
+            let key = format!("key/{:06}", drawn.below(12_000)).into_bytes();
             if drawn.below(5) == 0 {
                 db.delete(b"t", &key).expect("a write is open");
             } else {
@@ -523,21 +523,21 @@ fn a_tree_written_over_and_over_stays_the_size_it_was() {
             }
         }
         db.commit().expect("it is committed");
-        if commit == 300 {
+        if commit == 1000 {
             (early, early_end) = (reached(&db, At::Newest, "").len(), db.store().end());
         }
-        if commit > 300 && commit % 50 == 0 {
+        if commit > 1000 && commit % 50 == 0 {
             most = most.max(reached(&db, At::Newest, "").len());
         }
     }
     let end = db.store().end();
     accounted(&db, &BTreeMap::new(), "at the end");
-    assert!(most <= early + early / 8, "the tree was {early} pages after 300 commits and {most} at most after");
+    assert!(most <= early + early / 8, "the tree was {early} pages after 1000 commits and {most} at most after");
     assert!(
         end <= early_end + early_end / 8,
-        "the file was {early_end} pages after 300 commits and is {end} after 3000"
+        "the file was {early_end} pages after 1000 commits and is {end} after 4000"
     );
-    eprintln!("account: {early} pages reached of {early_end} after 300 commits, {most} at most after, of {end}");
+    eprintln!("account: {early} pages reached of {early_end} after 1000 commits, {most} at most after, of {end}");
 }
 
 /// Rows put in order fill their leaves: the tree is no more pages than its rows need, and a tenth.
@@ -560,5 +560,47 @@ fn rows_put_in_order_fill_their_leaves() {
         let pages = reached(&db, At::Newest, "").len();
         let needed = bytes.div_ceil(PAGE - 30);
         assert!(pages <= needed + needed / 10, "{each} rows a commit: {pages} pages for rows that need {needed}");
+    }
+}
+
+/// A tree of three levels with nine rows in ten deleted, here and there through all of it, is written as the
+/// pages its rows need and not as the pages it had: its leaves are joined, and then the branches over them,
+/// which are small for having fewer leaves. What is read of it is what is left, and every page it had and has
+/// not is free.
+#[test]
+fn a_tree_thinned_all_through_is_written_as_what_is_left_needs() {
+    let row = |n: u32| format!("row/{n:08}").into_bytes();
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    for in_one_write in [true, false] {
+        let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+        db.begin().expect("no write is open");
+        for n in 0..40_000 {
+            db.put(b"t", &row(n), &[n as u8; 150]).expect("a write is open");
+        }
+        db.commit().expect("it is committed");
+        let full = reached(&db, At::Newest, "").len();
+        db.begin().expect("no write is open");
+        for n in (0..40_000).filter(|n| n % 10 != 0) {
+            assert_eq!(db.delete(b"t", &row(n)), Ok(true));
+            // In one write every leaf is in memory when they are joined; a few at a time, most are pages.
+            if !in_one_write && n % 97 == 0 {
+                db.commit().expect("it is committed");
+                db.begin().expect("no write is open");
+            }
+        }
+        db.commit().expect("it is committed");
+        accounted(&db, &BTreeMap::new(), "thinned");
+        let left: Vec<(Vec<u8>, Vec<u8>)> = (0..40_000).step_by(10).map(|n| (row(n), vec![n as u8; 150])).collect();
+        assert!(db.scan(At::Newest, b"t", &all, false, usize::MAX).expect("it is read") == left);
+        let pages = reached(&db, At::Newest, "").len();
+        let needed = (left.len() * (7 + 2 + 150)).div_ceil(PAGE - 30);
+        assert!(
+            pages <= needed * 2 + 4,
+            "in one write {in_one_write}: {pages} pages for rows that need {needed}, of {full}"
+        );
+        assert_eq!(db.space().free_pages() + pages as u64 + 1, db.store().end(), "in one write {in_one_write}");
+        eprintln!(
+            "account: thinned, in one write {in_one_write}: {pages} pages of {full}, for rows that need {needed}"
+        );
     }
 }
