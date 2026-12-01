@@ -87,6 +87,14 @@ pub const LAYERS: &[Layer] = &[
         deps: &[],
         dev: &[],
     },
+    Layer {
+        dir: "crates/sim",
+        package: "hardwood-sim",
+        sees: Sees::Std,
+        unsafe_code: false,
+        deps: &["hardwood-kernel"],
+        dev: &[],
+    },
     Layer { dir: "xtask", package: "xtask", sees: Sees::Std, unsafe_code: false, deps: &[], dev: &[] },
 ];
 

@@ -10,6 +10,7 @@ members = [
     "crates/models",
     "crates/probes",
     "crates/reference",
+    "crates/sim",
     "xtask",
 ]
 
