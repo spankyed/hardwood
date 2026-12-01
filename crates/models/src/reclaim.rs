@@ -13,7 +13,14 @@
 //!   swap is then refused, and it reads at what it was given. It never begins again. ([`Start`] has the other
 //!   ways, each of which fails or loops.)
 //! - **A writer**: mark the readers whose lease has run out, look at the holders once, a slot at a time, reuse,
-//!   commit.
+//!   commit. A slot it gave a snapshot has a lease from when it was given, and is marked only if its reader has
+//!   been stopped that long without seeing it ([`Action::Stall`]): time is not modelled, so a stall is.
+//!
+//! **Two kinds of run.** One counts: so many commits and expiries, every number as it is, and it is asked what
+//! may never be, that a page is reused under a holder. The other does not ([`Reclaiming::for_ever`]): commits go
+//! on, a number is kept as how far behind the newest commit it is and no further than a bound, and it is asked
+//! what comes at some time, that a reader which starts has its snapshot. The second is asked nothing about
+//! reuse, since two snapshots past the bound are one to it.
 //! - **A read**: read the bytes, then check its own slot. A reader marked expired returns nothing.
 //!
 //! What it leaves out: which pages a commit frees (it frees, at worst, a page every older snapshot needs), the
@@ -41,6 +48,13 @@ pub struct Protocol {
     pub retained_root_holds: bool,
     /// The readers are holders: the writer looks at the slots at all.
     pub readers_hold: bool,
+    /// A slot a writer gave a snapshot has a lease of its own, counted from when it was given: it is marked
+    /// expired only if its reader has stalled for that long without seeing it. A reader that reaches its swap
+    /// within a lease of being given is started.
+    pub given_has_a_lease: bool,
+    /// The store by which a reader takes the snapshot it was given is a swap of the whole word, from given that
+    /// snapshot to holding it, and is refused if the slot is anything else by then.
+    pub given_is_taken_by_a_swap: bool,
 }
 
 impl Protocol {
@@ -53,6 +67,8 @@ impl Protocol {
         checkpoint_holds: true,
         retained_root_holds: true,
         readers_hold: true,
+        given_has_a_lease: true,
+        given_is_taken_by_a_swap: true,
     };
 }
 
@@ -91,6 +107,12 @@ pub struct Reclaiming {
     pub commits: u8,
     /// Readers the writer may expire in the run.
     pub expiries: u8,
+    /// If set, the run does not count: commits and expiries go on for ever, and a snapshot this many commits
+    /// behind the newest or more is not told from one further behind ([`Parted::canonical`]). Such a run is
+    /// asked what comes at some time, which a run that stops cannot be asked. It is asked nothing about what
+    /// may be reused: two snapshots that far behind are one to it, and which of them is older is what that
+    /// turns on.
+    pub for_ever: Option<u8>,
 }
 
 /// A reader's slot in the lock file.
@@ -101,6 +123,8 @@ enum Slot {
     Pending,
     /// The snapshot being read.
     Holding(u8),
+    /// The snapshot a writer gave a reader that was starting, which the reader has not seen yet.
+    Given(u8),
     /// Marked by the writer: its pages may be reused.
     Expired,
 }
@@ -112,6 +136,8 @@ enum Reader {
     Pended,
     /// Has loaded the committed number, with its slot still as it left it or as a writer has.
     Chose(u8),
+    /// Its swap was refused and it has seen the snapshot a writer gave it, which it has not yet taken.
+    Saw(u8),
     /// Has loaded the committed sequence number.
     Loaded(u8),
     /// Has stored it in its slot.
@@ -166,8 +192,13 @@ pub enum Action {
     Load(usize),
     /// The reader marks its slot as pending.
     Pend(usize),
-    /// It swaps the mark for the number it loaded, or finds the mark gone and takes what is there.
+    /// The reader is stopped, while its slot holds a snapshot it was given and has not seen, for as long as a
+    /// lease: a process paused, a thread parked. It is no step of the reader's, and what it does next is.
+    Stall(usize),
+    /// It swaps the mark for the number it loaded, or finds the mark gone and sees what is there.
     Swap(usize),
+    /// It takes the snapshot it saw it was given: it swaps given for holding.
+    Take(usize),
     /// It stores it in its slot.
     Store(usize),
     /// It checks the committed sequence number again.
@@ -209,6 +240,8 @@ pub struct System {
     reused_before: u8,
     slots: [Slot; 2],
     readers: [Reader; 2],
+    /// The readers that have been stopped for a lease's time since their slot was given: a bit each.
+    stalled: u8,
     writer: Writer,
 }
 
@@ -253,8 +286,8 @@ impl Reclaiming {
         let slot = system.slots[reader];
         let counted = self.protocol.readers_hold && doomed & (1 << reader) == 0;
         match (slot, self.protocol.start) {
-            (Slot::Holding(snapshot), _) if counted => (slot, oldest.min(snapshot)),
-            (Slot::Pending, Start::Pending(Found::Given)) => (Slot::Holding(system.committed), oldest),
+            (Slot::Holding(snapshot) | Slot::Given(snapshot), _) if counted => (slot, oldest.min(snapshot)),
+            (Slot::Pending, Start::Pending(Found::Given)) => (Slot::Given(system.committed), oldest),
             (Slot::Pending, Start::Pending(Found::AtTheLookBefore)) if counted => (slot, oldest.min(system.before)),
             _ => (slot, oldest),
         }
@@ -275,6 +308,7 @@ impl Parted for Reclaiming {
             reused_before: 0,
             slots: [Slot::Empty; 2],
             readers: [Reader::Idle; 2],
+            stalled: 0,
             writer: Writer::Idle,
             before: 0,
             begun: 0,
@@ -290,6 +324,7 @@ impl Parted for Reclaiming {
                 Reader::Idle => actions.push(Action::Pend(reader)),
                 Reader::Pended => actions.push(Action::Load(reader)),
                 Reader::Chose(_) => actions.push(Action::Swap(reader)),
+                Reader::Saw(_) => actions.push(Action::Take(reader)),
                 Reader::Loaded(_) => actions.push(Action::Store(reader)),
                 Reader::Stored(_) => actions.push(Action::Recheck(reader)),
                 Reader::Open(_) if self.protocol.slot_checked_after_reading => {
@@ -299,14 +334,27 @@ impl Parted for Reclaiming {
                 Reader::HasRead(_) => actions.push(Action::Check(reader)),
                 Reader::Checked(_) => actions.push(Action::Read(reader)),
             }
+            let given = matches!(system.slots[reader], Slot::Given(_));
+            if given && self.protocol.given_has_a_lease && system.stalled & (1 << reader) == 0 {
+                actions.push(Action::Stall(reader));
+            }
         }
         match system.writer {
-            Writer::Idle if spent.commits < self.commits => actions.push(Action::Begin),
+            Writer::Idle if spent.commits < self.commits || self.for_ever.is_some() => actions.push(Action::Begin),
             Writer::Idle => {}
             Writer::Marking { doomed } => {
                 for reader in 0..self.readers {
-                    let behind = matches!(system.slots[reader], Slot::Holding(snapshot) if snapshot < system.committed);
-                    if behind && doomed & (1 << reader) == 0 && spent.expiries < self.expiries {
+                    let behind = match system.slots[reader] {
+                        Slot::Holding(snapshot) => snapshot < system.committed,
+                        // A given slot's lease has run out only if its reader has been stopped that long.
+                        Slot::Given(snapshot) => {
+                            let lease_ran_out = system.stalled & (1 << reader) != 0 || !self.protocol.given_has_a_lease;
+                            snapshot < system.committed && lease_ran_out
+                        }
+                        Slot::Empty | Slot::Pending | Slot::Expired => false,
+                    };
+                    let may = spent.expiries < self.expiries || self.for_ever.is_some();
+                    if behind && doomed & (1 << reader) == 0 && may {
                         actions.push(Action::Expire(reader));
                     }
                 }
@@ -328,6 +376,10 @@ impl Parted for Reclaiming {
     fn step(&self, system: &System, action: &Action) -> System {
         let mut system = system.clone();
         let wrong = |system: &System| -> ! { unreachable!("{action:?} in {system:?}") };
+        // A reader that takes a step is not stopped.
+        if let Some(reader) = action.reader() {
+            system.stalled &= !(1 << reader);
+        }
         match *action {
             Action::Load(reader) => {
                 system.readers[reader] = match system.readers[reader] {
@@ -339,6 +391,7 @@ impl Parted for Reclaiming {
                 system.slots[reader] = Slot::Pending;
                 system.readers[reader] = Reader::Pended;
             }
+            Action::Stall(reader) => system.stalled |= 1 << reader,
             Action::Swap(reader) => {
                 let Reader::Chose(chosen) = system.readers[reader] else { wrong(&system) };
                 system.readers[reader] = match system.slots[reader] {
@@ -346,12 +399,31 @@ impl Parted for Reclaiming {
                         system.slots[reader] = Slot::Holding(chosen);
                         Reader::Open(chosen)
                     }
-                    // A writer got there first and said which.
-                    Slot::Holding(given) => Reader::Open(given),
+                    // A writer got there first and said which. The reader has seen it, and has still to take it:
+                    // the slot is the writer's word until the reader's own is in it.
+                    Slot::Given(given) => Reader::Saw(given),
+                    Slot::Holding(held) => Reader::Open(held),
                     Slot::Expired | Slot::Empty => {
                         system.slots[reader] = Slot::Empty;
                         Reader::Idle
                     }
+                };
+            }
+            Action::Take(reader) => {
+                let Reader::Saw(given) = system.readers[reader] else { wrong(&system) };
+                // The swap is of the whole word: from given this snapshot, and from nothing else. A writer may
+                // have marked the slot expired since the reader saw it, and a store that did not look would put
+                // the reader's word over the mark and have it read at a snapshot whose pages may be gone. Nothing
+                // sets a slot back to given the same snapshot between the seeing and the taking: only the
+                // reader's own mark makes a slot pending again. The day a writer may give again without one,
+                // comparing the kind and not the number is the bug.
+                let still_given = system.slots[reader] == Slot::Given(given);
+                system.readers[reader] = if still_given || !self.protocol.given_is_taken_by_a_swap {
+                    system.slots[reader] = Slot::Holding(given);
+                    Reader::Open(given)
+                } else {
+                    system.slots[reader] = Slot::Empty;
+                    Reader::Idle
                 };
             }
             Action::Store(reader) => {
@@ -432,7 +504,7 @@ impl Parted for Reclaiming {
                 }
                 for reader in (0..self.readers).filter(|reader| doomed & (1 << reader) != 0) {
                     // Without the rule, the mark comes after the reuse it was meant to announce.
-                    if matches!(system.slots[reader], Slot::Holding(_)) {
+                    if matches!(system.slots[reader], Slot::Holding(_) | Slot::Given(_)) {
                         system.slots[reader] = Slot::Expired;
                     }
                 }
@@ -463,7 +535,9 @@ impl Parted for Reclaiming {
             }
             Action::Load(_)
             | Action::Pend(_)
+            | Action::Stall(_)
             | Action::Swap(_)
+            | Action::Take(_)
             | Action::See(_)
             | Action::Store(_)
             | Action::Recheck(_)
@@ -480,6 +554,9 @@ impl Parted for Reclaiming {
 
     fn spend(&self, spent: &Spent, action: &Action) -> Spent {
         let mut spent = *spent;
+        if self.for_ever.is_some() {
+            return spent;
+        }
         match action {
             Action::Commit(_) => spent.commits += 1,
             Action::Expire(_) => spent.expiries += 1,
@@ -487,11 +564,127 @@ impl Parted for Reclaiming {
         }
         spent
     }
+
+    /// A run that does not count has every number as how far behind the newest commit it is, and no further
+    /// than `far`: the newest commit is always `far`, and what is `far` behind or more is 0.
+    ///
+    /// This hides no run in which a reader is never started. A start is refused in one way: the swap finds the
+    /// slot expired or empty. A slot gets there only by [`Action::Expire`], whose one comparison of numbers is
+    /// whether the slot's snapshot is behind the newest commit, and any `far` of 1 or more keeps that apart from
+    /// being equal to it. What the cut does merge, which of two snapshots both `far` behind is the older, feeds
+    /// the oldest holder, what has been reused and what the checks keep, and none of those makes a step of a
+    /// reader or of the writer possible or not. So no two states with different steps are merged, and a round
+    /// here is a run of the model that counts. The bounds the test runs are witnesses to that, not the argument.
+    fn canonical(&self, mut state: State) -> State {
+        let Some(far) = self.for_ever else { return state };
+        let system = &mut state.system;
+        let newest = system.committed;
+        let near = |number: &mut u8| *number = far - (newest - *number).min(far);
+        let numbers = [&mut system.committed, &mut system.before, &mut system.begun, &mut system.checkpoint];
+        numbers.into_iter().chain([&mut system.reused_before]).chain(&mut system.retained).for_each(near);
+        for slot in &mut system.slots {
+            if let Slot::Holding(snapshot) | Slot::Given(snapshot) = slot {
+                near(snapshot);
+            }
+        }
+        for reader in &mut system.readers {
+            match reader {
+                Reader::Chose(snapshot)
+                | Reader::Saw(snapshot)
+                | Reader::Loaded(snapshot)
+                | Reader::Stored(snapshot)
+                | Reader::Open(snapshot)
+                | Reader::HasRead(snapshot)
+                | Reader::Checked(snapshot) => near(snapshot),
+                Reader::Idle | Reader::Pended => {}
+            }
+        }
+        if let Writer::Looking { oldest, .. } | Writer::Looked { oldest, .. } = &mut system.writer {
+            near(oldest);
+        }
+        state
+    }
+}
+
+impl Action {
+    /// The reader whose step it is, if it is a reader's.
+    #[must_use]
+    pub fn reader(&self) -> Option<usize> {
+        match *self {
+            Action::Load(reader)
+            | Action::Pend(reader)
+            | Action::Swap(reader)
+            | Action::Take(reader)
+            | Action::Store(reader)
+            | Action::Recheck(reader)
+            | Action::Read(reader)
+            | Action::Check(reader)
+            | Action::End(reader) => Some(reader),
+            // Being stopped is not a step.
+            Action::Stall(_)
+            | Action::Begin
+            | Action::Expire(_)
+            | Action::Look
+            | Action::See(_)
+            | Action::Reuse
+            | Action::Commit(_)
+            | Action::Checkpoint => None,
+        }
+    }
+
+    /// Whether it is the writer's step.
+    #[must_use]
+    pub fn is_the_writers(&self) -> bool {
+        matches!(
+            self,
+            Action::Begin | Action::Expire(_) | Action::Look | Action::See(_) | Action::Reuse | Action::Commit(_)
+        )
+    }
 }
 
 /// What must hold, and what must be reached for the rest to mean anything.
 pub mod holds {
     use super::{Reader, Slot, State, Writer};
+
+    /// The first reader has begun to start and has no snapshot yet.
+    pub fn the_first_reader_is_starting(state: &State) -> bool {
+        matches!(
+            state.system.readers[0],
+            Reader::Pended | Reader::Chose(_) | Reader::Saw(_) | Reader::Loaded(_) | Reader::Stored(_)
+        )
+    }
+
+    /// The first reader has a snapshot.
+    pub fn the_first_reader_has_started(state: &State) -> bool {
+        matches!(state.system.readers[0], Reader::Open(_) | Reader::HasRead(_) | Reader::Checked(_))
+    }
+
+    /// The first reader has been stopped for a lease's time with a snapshot it was given and has not seen.
+    pub fn the_first_reader_has_stalled(state: &State) -> bool {
+        state.system.stalled & 1 != 0
+    }
+
+    /// A reader saw the snapshot it was given, and the writer marked the slot expired before the reader took it.
+    pub fn a_given_slot_is_expired_between_the_seeing_and_the_taking(state: &State) -> bool {
+        let seen = |reader: &Reader| matches!(reader, Reader::Saw(_));
+        state
+            .system
+            .readers
+            .iter()
+            .zip(&state.system.slots)
+            .any(|(reader, slot)| seen(reader) && *slot == Slot::Expired)
+    }
+
+    /// A slot was marked expired while its reader was still starting: the reader will find it so and begin again.
+    pub fn a_starting_reader_is_expired(state: &State) -> bool {
+        let starting = |reader: &Reader| matches!(reader, Reader::Pended | Reader::Chose(_) | Reader::Saw(_));
+        state
+            .system
+            .readers
+            .iter()
+            .zip(&state.system.slots)
+            .any(|(reader, slot)| starting(reader) && *slot == Slot::Expired)
+    }
 
     /// No read returns bytes of a page reused since its snapshot.
     pub fn no_read_returns_reused_bytes(state: &State) -> bool {
@@ -582,7 +775,7 @@ pub mod holds {
             .readers
             .iter()
             .zip(&state.system.slots)
-            .any(|(reader, slot)| matches!((reader, slot), (Reader::Chose(_) | Reader::Pended, Slot::Holding(_))))
+            .any(|(reader, slot)| matches!((reader, slot), (Reader::Chose(_) | Reader::Pended, Slot::Given(_))))
     }
 
     /// A reader has loaded the number it means to read at while the writer is part-way through its look.
@@ -625,7 +818,8 @@ mod tests {
         }
     }
 
-    const RUN: Reclaiming = Reclaiming { protocol: Protocol::DESIGN, readers: 2, commits: 3, expiries: 2 };
+    const RUN: Reclaiming =
+        Reclaiming { protocol: Protocol::DESIGN, readers: 2, commits: 3, expiries: 2, for_ever: None };
 
     fn without(rule: fn(&mut Protocol)) -> Reclaiming {
         let mut protocol = Protocol::DESIGN;
@@ -640,6 +834,11 @@ mod tests {
             .sometimes("pages are reused under a reader", holds::pages_are_reused_under_a_reader)
             .sometimes("a reader holds pages back", holds::a_reader_holds_pages_back)
             .sometimes("a writer gives a reader its snapshot", holds::a_writer_gives_a_reader_its_snapshot)
+            .sometimes("a starting reader is expired", holds::a_starting_reader_is_expired)
+            .sometimes(
+                "a given slot is expired between the seeing and the taking",
+                holds::a_given_slot_is_expired_between_the_seeing_and_the_taking,
+            )
             .sometimes("a reader chooses while a writer looks", holds::a_reader_chooses_while_a_writer_looks)
             .sometimes("an expired reader reads reused bytes", holds::an_expired_reader_reads_reused_bytes)
             .sometimes("a reader is refused", holds::a_reader_is_refused)
@@ -735,5 +934,151 @@ mod tests {
     fn a_writer_that_ignores_the_slots_reuses_a_readers_pages() {
         let model = without(|rules| rules.readers_hold = false);
         assert!(breaks(&model, "no read returns reused bytes", holds::no_read_returns_reused_bytes));
+    }
+
+    /// A run that does not count: two readers, the writer committing and expiring for ever, and a snapshot two
+    /// commits behind the newest not told from one further behind.
+    const FOR_EVER: Reclaiming = Reclaiming { for_ever: Some(2), ..RUN };
+
+    /// Whether a reader that starts and is not stopped for a lease's time is started, in every run that is fair
+    /// to each reader and to the writer: each goes on being run while it has a step to take. A reader that is
+    /// stopped that long may find itself expired and begin again, which is what a lease is for; so what is asked
+    /// to come is that it has a snapshot or has been stopped. Fair to both readers, so that the other going round is not
+    /// what keeps the first from its snapshot; and to the writer, so that commits do go on.
+    fn a_reader_that_starts_is_started(model: &Reclaiming) -> Check<'_, Reclaiming> {
+        Check::new(model)
+            .fair(|action| action.reader() == Some(0))
+            .fair(|action| action.reader() == Some(1))
+            .fair(super::Action::is_the_writers)
+            .leads_to("a reader that starts is started", holds::the_first_reader_is_starting, |state| {
+                holds::the_first_reader_has_started(state) || holds::the_first_reader_has_stalled(state)
+            })
+            .limit(6_000_000)
+    }
+
+    /// The round a reader goes without ever having a snapshot, if there is one.
+    fn never_started(name: &str, model: &Reclaiming) -> Vec<super::Action> {
+        let report = a_reader_that_starts_is_started(model).run();
+        match &report.finding {
+            Finding::Never { property, round, trace } => {
+                assert_eq!(*property, "a reader that starts is started");
+                eprintln!(
+                    "reclaim: {name}: never started, after {} steps and then round {} for ever",
+                    trace.steps.len(),
+                    round.len()
+                );
+                round.iter().map(|step| step.0).collect()
+            }
+            _ => panic!("{name}: {report}"),
+        }
+    }
+
+    // holds: reader.starts
+    #[test]
+    fn a_reader_that_starts_has_its_snapshot_however_long_commits_go_on() {
+        // Whatever the bound past which snapshots are not told apart: the answer is not one bound's.
+        for far in [2, 3, 4] {
+            // And the run is one in which a writer does give a reader its snapshot, readers are expired and
+            // refused, and everything older than the holders is reused, again and again.
+            let model = Reclaiming { for_ever: Some(far), ..RUN };
+            let report = a_reader_that_starts_is_started(&model)
+                .sometimes("a writer gives a reader its snapshot", holds::a_writer_gives_a_reader_its_snapshot)
+                .sometimes("a reader is refused", holds::a_reader_is_refused)
+                .sometimes("everything older is reused", holds::everything_older_is_reused)
+                .sometimes("a starting reader is expired", holds::a_starting_reader_is_expired)
+                .sometimes(
+                    "a given slot is expired between the seeing and the taking",
+                    holds::a_given_slot_is_expired_between_the_seeing_and_the_taking,
+                )
+                .run();
+            report.assert_holds();
+            eprintln!(
+                "reclaim: for ever, told apart to {far} behind: {} states, depth {}",
+                report.states, report.depth
+            );
+        }
+    }
+
+    /// With no lease of its own, a slot a writer gave is expired as soon as a commit has put it behind: the writer
+    /// gives a starting reader a snapshot, commits, and marks the slot before the reader has looked. The reader
+    /// finds itself expired and begins again, and that can be every time, though it was never stopped.
+    #[test]
+    fn a_given_slot_with_no_lease_of_its_own_keeps_a_reader_that_never_stops_starting_for_ever() {
+        let model = Reclaiming { protocol: Protocol { given_has_a_lease: false, ..Protocol::DESIGN }, ..FOR_EVER };
+        let round = never_started("no lease on a given slot", &model);
+        assert!(!round.iter().any(|action| matches!(action, super::Action::Stall(_))), "{round:?}");
+        assert!(round.iter().any(|action| matches!(action, super::Action::Expire(0))), "{round:?}");
+        assert!(round.iter().any(|action| matches!(action, super::Action::Pend(0))), "{round:?}");
+    }
+
+    /// A reader that loads, stores and checks again is sound, and a commit inside each try keeps it trying.
+    #[test]
+    fn a_reader_that_loads_stores_and_checks_again_can_go_on_starting_for_ever() {
+        let round = never_started("load, store, check", &starting(Start::LoadStoreRecheck, FOR_EVER));
+        assert!(round.iter().any(|action| matches!(action, super::Action::Commit(_))), "{round:?}");
+        assert!(round.iter().any(|action| matches!(action, super::Action::Recheck(0))), "{round:?}");
+    }
+
+    /// A reader that takes what it was given with a store that does not look puts its word over the writer's
+    /// mark: it reads at a snapshot the writer has told it is gone, and whose pages the writer then reuses.
+    #[test]
+    fn a_given_snapshot_taken_without_looking_is_read_after_it_was_expired() {
+        let model = without(|protocol| protocol.given_is_taken_by_a_swap = false);
+        assert!(breaks(
+            &Reclaiming { commits: 4, ..model },
+            "a reader holds its snapshot",
+            holds::a_reader_holds_its_snapshot
+        ));
+    }
+
+    /// The stall is what is asked past, and only that: asked whether a reader that starts is started with no
+    /// allowance for one that was stopped, the answer is never, by a round in which it is stopped every time.
+    #[test]
+    fn a_reader_stopped_for_a_lease_every_time_it_is_given_a_snapshot_is_never_started() {
+        let report = Check::new(&FOR_EVER)
+            .fair(|action| action.reader() == Some(0))
+            .fair(|action| action.reader() == Some(1))
+            .fair(super::Action::is_the_writers)
+            .leads_to(
+                "a reader that starts is started, stopped or not",
+                holds::the_first_reader_is_starting,
+                holds::the_first_reader_has_started,
+            )
+            .run();
+        let Finding::Never { round, .. } = &report.finding else { panic!("{report}") };
+        assert!(round.iter().any(|(action, _)| matches!(action, super::Action::Stall(0))), "{round:?}");
+        assert!(round.iter().any(|(action, _)| matches!(action, super::Action::Expire(0))), "{round:?}");
+    }
+
+    /// No reader holds a snapshot back past its lease, a starting one among them: whenever the writer is
+    /// choosing whom to expire and may expire one more, it may expire every reader whose slot is behind the
+    /// newest commit and whose lease has run out. For a slot the reader holds that is any slot behind; for one
+    /// it was given and has not seen, one whose reader has been stopped a lease's time.
+    // holds: reader.lease-bounds-what-is-held
+    #[test]
+    fn a_slot_behind_whose_lease_has_run_out_can_always_be_expired() {
+        use crate::explore::Parted;
+        let model = Reclaiming { commits: 4, ..RUN };
+        let expirable = |state: &State| {
+            let system = &state.system;
+            let super::Writer::Marking { doomed } = system.writer else { return true };
+            let actions = model.actions(system, &state.spent);
+            (0..model.readers).filter(|reader| doomed & (1 << reader) == 0).all(|reader| {
+                let ran_out = match system.slots[reader] {
+                    super::Slot::Holding(snapshot) => snapshot < system.committed,
+                    super::Slot::Given(snapshot) => snapshot < system.committed && system.stalled & (1 << reader) != 0,
+                    _ => false,
+                };
+                let may = state.spent.expiries < model.expiries;
+                !(ran_out && may)
+                    || actions.iter().any(|action| matches!(action, super::Action::Expire(at) if *at == reader))
+            })
+        };
+        let report = check(&model)
+            .limit(6_000_000)
+            .always("a slot behind whose lease has run out can be expired", expirable)
+            .sometimes("a starting reader is expired", holds::a_starting_reader_is_expired)
+            .run();
+        report.assert_holds();
     }
 }
