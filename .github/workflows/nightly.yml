@@ -1,0 +1,129 @@
+name: nightly
+
+# What is too long for every push, run every night on master: the checks marked `#[ignore]`, the fuzz target for
+# a fixed time with its corpus kept from night to night, Miri over the crates the file's bytes pass through, the
+# crates that hold `unsafe` under AddressSanitizer, and every mutant of the format and the kernel.
+#
+# A change to this file runs it on the pull request that makes the change, so that it is never merged unrun.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/nightly.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The nightly toolchain the tools below need, by date, so that a night's failure is the repository's and not
+  # the toolchain's. Moved by hand.
+  NIGHTLY: nightly-2026-11-12
+
+jobs:
+  # Every check marked `#[ignore]`: each says in its mark what it takes.
+  long:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: cargo test --workspace -- --ignored
+
+  # `file.any-bytes-safe`, by the fuzzer: twenty minutes a night from the corpus the nights before left, with no
+  # one allocation over 16 MB. An input that fails is kept as an artifact, and is then a seed in
+  # `crates/checks/tests/bytes.rs` for ever.
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - run: cargo "+$NIGHTLY" fuzz run any_bytes -- -malloc_limit_mb=16 -max_len=65600 -max_total_time=1200
+      - if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+
+  # Undefined behaviour, by Miri, in the crates a file's bytes pass through. None of them holds `unsafe`: this
+  # is for what they are built on, and so that it stays so.
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri
+      - run: cargo "+$NIGHTLY" miri test -p hardwood-format -p hardwood-reference -p hardwood-sim
+      - run: cargo "+$NIGHTLY" miri test -p hardwood-kernel --lib
+
+  # The crates that may hold `unsafe` (`xtask/src/layers.rs`), their tests run under AddressSanitizer.
+  sanitizers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
+      - run: >
+          cargo "+$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu
+          -p hardwood-probes -p hardwood-measure
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          RUSTDOCFLAGS: -Zsanitizer=address
+
+  # Every mutant of the format and the kernel, each run against their own tests and the harness's
+  # (`crates/checks`). What is missed is listed in the job's output and kept whole as an artifact. Until the
+  # list of mutants that are let stand is in the repository, a mutant missed does not fail the night: a mutant
+  # that breaks the build of the tests, or tests that fail unmutated, do.
+  mutants:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: cargo install cargo-mutants --version 27.1.0 --locked
+      - name: mutants
+        run: |
+          set +e
+          cargo mutants --package hardwood-format --package hardwood-kernel \
+            --test-package hardwood-format --test-package hardwood-kernel --test-package hardwood-checks \
+            --shard ${{ matrix.shard }}/16 --timeout-multiplier 3 --no-shuffle
+          code=$?
+          echo "--- missed"
+          cat mutants.out/missed.txt
+          echo "--- timed out"
+          cat mutants.out/timeout.txt
+          # 2 is mutants missed and 3 is mutants timed out: listed above, and not yet refused.
+          case $code in 0|2|3) exit 0 ;; *) exit $code ;; esac
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mutants-${{ matrix.shard }}
+          path: |
+            mutants.out/missed.txt
+            mutants.out/timeout.txt
+            mutants.out/caught.txt
+            mutants.out/unviable.txt
+            mutants.out/outcomes.json
