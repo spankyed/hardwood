@@ -9,7 +9,7 @@ pub fn read(
     _: &str,
     _: &hardwood_measure::conditions::Conditions,
 ) -> Result<hardwood_measure::record::Record, String> {
-    Err("durable-commit is a reading of a Unix system: the LMDB baselines are taken on macOS and Linux".to_string())
+    Err(format!("{}the LMDB baselines are taken on macOS and Linux", crate::NOT_HERE))
 }
 
 #[cfg(not(unix))]

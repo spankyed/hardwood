@@ -6,7 +6,7 @@ pub fn read(
     _: &str,
     _: &hardwood_measure::conditions::Conditions,
 ) -> Result<hardwood_measure::record::Record, String> {
-    Err("sync-cost is a reading of macOS: `F_BARRIERFSYNC` is its call".to_string())
+    Err(format!("{}`F_BARRIERFSYNC` is a call of macOS", crate::NOT_HERE))
 }
 
 #[cfg(target_os = "macos")]
