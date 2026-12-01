@@ -749,3 +749,41 @@ fn a_mark_is_what_it_was_whatever_is_done_or_stopped_after_it() {
     }
     assert!(stopped > 0, "the range was never stopped");
 }
+
+/// A database told to forget reads its pages from the file again, holds each to its checksum again, and
+/// answers as it did: the newest commit, a held one, and a write that is open with what it has changed.
+#[test]
+fn a_database_that_forgets_reads_the_file_again_and_answers_the_same() {
+    let mut db = made(Sim::new());
+    db.begin().expect("no write is open");
+    for n in 0..3000 {
+        db.put(b"t", format!("row/{n:08}").as_bytes(), &[n as u8; 100]).expect("a write is open");
+    }
+    db.commit().expect("it is committed");
+    let handle = db.hold();
+    db.begin().expect("no write is open");
+    db.put(b"t", b"row/00001500", b"the write's own").expect("a write is open");
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    let asked = |db: &mut Db<Sim>| {
+        let held = db.scan(At::Held(handle), b"t", &all, false, usize::MAX).expect("it is read");
+        (held, db.get(At::Writing, b"t", b"row/00001500"), db.get(At::Writing, b"t", b"row/00000007"))
+    };
+    let before = asked(&mut db);
+    let reads = |db: &Db<Sim>| db.store().file().asked(hardwood_sim::Call::CopyOut).0;
+    // Everything it needs it keeps: asked again, it reads nothing.
+    let kept = reads(&db);
+    assert!(asked(&mut db) == before && reads(&db) == kept, "asked again, it read the file");
+    db.forget();
+    assert!(asked(&mut db) == before, "it answers otherwise after forgetting");
+    let read = reads(&db) - kept;
+    assert!(read > 80, "it read the file {read} times after forgetting");
+    // And it believes none: a page changed in the file while it was forgotten is found out.
+    db.forget();
+    let size = db.store().page_size() as u64;
+    let root = db.root(At::Newest).expect("it is there").expect("it has a tree").child.page.get();
+    let mut byte = [0];
+    hardwood_kernel::system::File::copy_out(db.store().file(), root * size + 100, &mut byte).expect("it is there");
+    hardwood_kernel::system::File::write(db.store_mut().file_mut(), root * size + 100, &[byte[0] ^ 1])
+        .expect("written");
+    assert!(matches!(db.get(At::Newest, b"t", b"row/00000007"), Err(Error::Store(store::Error::Damaged { .. }))));
+}
