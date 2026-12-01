@@ -24,7 +24,9 @@
 //!   begins.
 //!
 //! When the generation is raised, between the start of recovery and the clearing of the flag, makes no
-//! difference: the flag covers all of it. The model raises it with the clearing.
+//! difference: the flag covers all of it. The model raises it with the clearing, and so does the design, where
+//! the flag is a bit of the generation's word: recovery ends in one store, and a read ends with one load of that
+//! word and one compare. They are two rules here, and two checks, so that each can be left out alone.
 //!
 //! An expired process leaves and attaches again, by the ordinary way in. One that is idle stays as it is, harms
 //! nothing, and finds out when it next acts.

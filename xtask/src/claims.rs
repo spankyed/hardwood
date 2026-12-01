@@ -130,8 +130,9 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "replay.spares-staged-extents",
-        "Replay never gives a commit an extent a staged value was written into, a commit it replays reads what was \
-         linked there, a fall back included, and no extent is left held by a writer that is gone.",
+        "Replay never gives a commit an extent a staged value was written into, or one a writer still there is \
+         filling, a commit it replays reads what was linked there, a fall back included, and no extent is left held \
+         by a writer that is gone.",
         &[by(0, Model), by(4, Sim)],
     ),
     // What the design assumes of each system: a probe that runs on it, not a sentence about it.
