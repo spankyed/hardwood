@@ -183,5 +183,7 @@ fn the_kernel_answers_as_the_reference_stopped_at_every_call_of_every_operation(
         let ops = draw(seed, 700, &Drawing::deep(&KINDS), lift);
         stops += stopped_at_every_call(4096, &ops, &KINDS).unwrap_or_else(|what| panic!("deep, seed {seed}: {what}"));
     }
+    // Fewer than when the kernel had twenty-three kinds, where this asked for a thousand: the three of marks are
+    // drawn now and ask the system for nothing, and a rollback takes away what a commit would have written.
     assert!(stops > 500, "{stops} stops");
 }
