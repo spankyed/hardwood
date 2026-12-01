@@ -14,10 +14,10 @@ On a trace shaped like apack's production file, the journal's bytes per commit a
 | Sizes assumed | Each on the side that makes the journal look worse: a record's header 96 bytes and 8 an operation, every put journaled as its whole value, a text put whole at a fold included; a page's header 32 bytes, a leaf entry 8, a branch entry 64, a large value 32 in its leaf; leaves loaded full; a value inline up to a quarter of a page |
 | Program | `hardwood-measure`, in `crates/measure` |
 | Command | `cargo run --release -p hardwood-measure -- journal-volume --record` |
-| Commit | `25eccc0` |
+| Commit | `248524c` |
 | Machine | Apple M1 Pro, MacBookPro18,1 |
 | System | macOS 26.3.1 (25D771280a) |
-| Load | 19.14, 18.75, 21.69 over the last 1, 5 and 15 minutes, on 10 cores |
+| Load | 49.68, 30.40, 24.40 over the last 1, 5 and 15 minutes, on 10 cores |
 | Read | 2026-12-01 |
 
 This is arithmetic on a trace, not a reading of the kernel, which is not built. It says the journal is the smaller thing to sync by a wide margin on commits of these shapes, and that the margin does not depend on the sizes still open. It does not say what either costs in time. The page counts leave out free-space bookkeeping and leaves that merge, both of which would add to the pages. What is assumed, besides the sizes: the size of an ordinary row, one indexed field a row, half of a step's handlers changing a row that is there, and what an index on a text keeps, which is elmdb's to design: here a key for each term of what a flush added and one for each trigram the text had not held, with nothing folded away.
