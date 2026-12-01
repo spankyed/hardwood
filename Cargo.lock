@@ -76,6 +76,13 @@ name = "hardwood-reference"
 version = "0.0.0"
 
 [[package]]
+name = "hardwood-sim"
+version = "0.0.0"
+dependencies = [
+ "hardwood-kernel",
+]
+
+[[package]]
 name = "jobserver"
 version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
