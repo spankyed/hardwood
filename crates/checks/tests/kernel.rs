@@ -1,9 +1,15 @@
 //! The kernel held to the reference, over every kind of operation there is.
+//!
+//! `summary.exact` is held by the same runs as `tree.matches-reference`: the reference's count, rank, select,
+//! sum, least and greatest and content hash are each a plain pass over an ordered map, and the kernel's are
+//! answered from what its branches keep. They are asked at ranges drawn from a seed, and of every tree whole
+//! each time everything is read.
 
 use hardwood_checks::kernel::{KINDS, Kernel, lift};
 use hardwood_checks::{Drawing, hold};
 
 // holds: tree.matches-reference
+// holds: summary.exact
 #[test]
 fn the_kernel_answers_as_the_reference_on_small_trees_that_meet() {
     hold(|| Kernel::new(4096), &Drawing::of(&KINDS), 1..=60, 400, lift);
@@ -25,6 +31,7 @@ fn the_kernel_answers_as_the_reference_on_hundreds_of_trees() {
 }
 
 // holds: tree.matches-reference
+// holds: summary.exact
 #[test]
 fn the_kernel_answers_as_the_reference_on_a_deep_tree() {
     hold(|| Kernel::new(4096), &Drawing::deep(&KINDS), 1..=2, 20_000, lift);
