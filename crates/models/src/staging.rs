@@ -16,7 +16,8 @@
 //! afresh, with commits made in between. The model has two power losses for that.
 //!
 //! What it leaves out: what a page holds, extents of more than one unit, and the journal's own protocol, which is
-//! `journal.rs`. A freed extent waits for one checkpoint here, where the design holds it for two.
+//! `journal.rs`. The model has one checkpoint and no fall back to the one before, so a freed extent waits for one
+//! checkpoint here, where the design holds it until the checkpoint before the newest.
 
 use crate::explore::Model;
 

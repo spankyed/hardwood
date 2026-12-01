@@ -146,7 +146,7 @@ not touch. The second round removed the first cause and shrank the second:
 | --- | --- |
 | The journal is the only root: a checkpoint is a record in it | The metas, their alternation, the install protocol between checkpointers, a meta ahead of its journal, recovery overwriting the only durable meta |
 | No commit is too large: content is in a record of any size, or in staged extents a record names | Barriers, their rule for acknowledgement, the window in which a large commit could be lost, the record nobody could finish |
-| Pages are written before the record | A whole record without its pages; "committed or unknown" after a failed page write |
+| Pages are written before the record | "Committed or unknown" after a failed page write, which now fails before the commit point |
 | A staged value's extents are leased in the lock file, not reserved by a record | The reservation left by a dead writer, the commit that frees it, and both ways replay went wrong around it |
 | An epoch record starts each session, synced before its first commit | The checkpoint recovery had to write and sync before it could open |
 | Every record carries a content hash, and replay compares it | Replay that is only believed to give the live state |
@@ -160,6 +160,8 @@ What the second round's models found, each now a rule in [design.md](design.md) 
 | Journal segments | A segment used before its creation is synced takes acknowledged commits with it | `journal`: a segment used before its creation is synced |
 | Sessions | The epoch record must be synced before the session's first commit, or the same epoch starts twice | `journal`: an epoch record not synced before the first commit |
 | Checkpoints | Keeping the previous checkpoint covers one checkpoint that does not verify. It does not cover a kernel that records every checkpoint before its sync | `journal`: a sync of the data file that lies; a checkpoint recorded before its sync every time |
+| Journal segments | A deleted segment can be back after a power loss, and a reader that starts at the lowest segment there is stops at it and loses everything after. Found in review: the model had been handing the reader its starting point | `journal`: a reader that starts at the lowest segment |
+| Commit | The writer that finds a dead writer's whole record has no roots to publish, since the dead writer published none and a record names no pages. It replays the record. Found in review: in the model a commit was only a number | `journal`: a process dying at any step, where a dead writer's record is replayed |
 | Staged values | An extent given out as soon as it is freed is overwritten under a link the journal still holds | `staging`: an extent given out as soon as it is freed |
 | Staged values | Replay must keep an extent for the link still ahead that names it, across any number of recoveries of one tail | `staging`: replay that keeps nothing back |
 
@@ -180,6 +182,12 @@ Not claims yet: each needs a decision before it can be one.
   what Windows promises needs finding out, since no probe can show durability.
 - How wide the content hash is, and the checksum a link record holds for its extents.
 - A sync of the journal that fails or lies. It is where databases have lost data, and no model has it yet.
+- How a record larger than a segment crosses segments, given that the chain leaves a segment only by a seal.
+- Whether each record should carry the durable sequence number known when it was appended. A whole record past
+  the point reading stopped, saying the missing one was durable, would then show damage where today the session
+  writes over the evidence.
+- The staging model has one checkpoint and no fall back. The rule that a freed extent waits until the checkpoint
+  before the newest is in the design and in `reclaim`, and not yet in a model with staged values.
 - Tail-merge exactness: that BM25 statistics and vector recall are the same with a tail as without.
 - How long a reader lease should be, and whether expiry should be opt-in at first.
 - One commit across two databases. The journal makes a prepare phase possible; whether apack wants it or would

@@ -77,12 +77,13 @@ The journal is the only root. A commit, a checkpoint and the start of a session 
 4. Publish the new roots and the committed sequence number, clear the in-progress word, bump the wake word, release the lock.
 
 - The writer lock is never held across a sync, so write throughput across processes is bounded by CPU, not by the disk.
-- The record is the commit point, and a whole record always has its pages, because they were written first. A writer that finds the in-progress word set discards a torn record at the tail, publishes a whole one, and clears the word. It never has to make a dead writer's pages.
+- The record is the commit point. A writer that finds the in-progress word set writes over a record at the tail that is not whole. A whole one it replays through the normal write path, as recovery would, then publishes, and clears the word. The dead writer published no roots, so nothing says where its pages are: they are free space that nothing refers to.
+- Writing the pages first is what makes a failed page write an ordinary error. It happens before the commit point, where a failure after the record would leave the outcome unknown.
 - A failure while the record is being appended poisons the environment, and the caller is told the outcome is unknown: the record may be whole on disk, and then it is a commit.
 
 **No commit is too large.** Content is in a record, of any size, streamed into the journal as the transaction runs, or it is in staged extents that a record names. There is no third kind of commit, and none whose record lacks what replay needs. A transaction that edits a great deal in place pays for it in journal bytes, once. Anything built whole (a bulk load, a restore, a reset, an index segment) is staged.
 
-**Every record carries a content hash**: a hash of the keys and values of every tree as of its commit. It is kept incrementally, added to on insert and subtracted from on delete, and it is a built-in summary (`lift` is a hash of the key and value, `combine` is a wrapping add), so a range delete or a drop subtracts a whole subtree in O(log n). Replay recomputes it and compares at every record, which makes "replay gives the live state" something every recovery checks. A mismatch is a kernel bug, and recovery refuses to open past it.
+**Every record carries a content hash**: a hash of the keys and values of every journaled tree as of its commit. Trees that aren't journaled are left out, since replay does not rebuild them. It is kept incrementally, added to on insert and subtracted from on delete, and it is a built-in summary (`lift` is a hash of the key and value, `combine` is a wrapping add), so a range delete or a drop subtracts a whole subtree in O(log n). Replay recomputes it and compares at every record, which makes "replay gives the live state" something every recovery checks. A mismatch is a kernel bug, and recovery refuses to open past it.
 
 Replay is logical, not bit for bit: it is free to lay pages out and allocate differently from the first time. Page layout is therefore no part of the journal's format, and a new build can replay a tail an older one wrote.
 
@@ -106,16 +107,18 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 - **A lease is in the lock file and nowhere else.** It is no part of the tree, the journal or a checkpoint. A writer that dies gives it up with its liveness lock. After a crash the lock file isn't read, so an extent that was leased and never linked is simply free. No record reserves an extent, and none has to free one.
 - **A lease is never taken from a live process.** Nothing fences its writes, so an extent taken back could still be written into. A stalled writer holds what it leased, and `stat` reports it.
 - **Replay keeps an extent for the link that names it.** An ordinary record names no pages, so replay allocates again and may choose differently. An extent that a link record still to be replayed names is given to nothing else.
-- **A freed extent waits for a checkpoint.** It is not given out again until a checkpoint holds the commit that freed it. Otherwise a new value's bytes are written under a link the journal still holds.
+- **A freed extent waits as any freed page does.** It is not given out again until the commit that freed it is at or before the checkpoint before the newest. Given out sooner, a new value's bytes are written under a link the journal still holds.
 - The same three moves stage a subtree: a bulk load, a restore, a reset or an index segment is built aside in leased extents and linked by a root swap.
 
-**The journal's files.** The journal is a chain of records in fixed-size segment files.
+**The journal's files.** The journal is a chain of records in numbered segment files. Every record, whatever its kind, carries the chain hash of the one before it and the epoch of the session that appended it.
 
-- **The chain leaves a segment by a seal record** and is read into the next segment only through one. Without it, bytes that failed to verify in what is left of an old segment would hide the segment after it.
+- **It is written only at its tail.** The tail is where the next record goes. It starts again where reading stopped after a crash, and at the head of each segment the journal moves into. A record that is not whole, from a writer that died or a transaction that gave up part-way, is written over, never stepped past. Everything from the tail on is dead: it stays where it was until it is written over, and the chain hash keeps any of it from being read as part of the history.
+- **The chain leaves a segment by a seal record** and is read into the next segment only through one. Without it, dead records in what is left of an old segment would hide the segment after it.
 - **A segment is used only once its creation is synced into its directory.** Segments are made ahead of need, so that sync is never on a commit's path. One used before then can be gone after a power loss, with every commit acknowledged in it.
-- **After a crash the next record is written where reading stopped**, over whatever did not verify. That is the one place the journal is written over, and only what recovery had already rejected. The chain hash keeps an old record further on from being read as part of the new history.
-- A record larger than a segment runs on through as many as it needs.
-- Whole segments before the point the journal is trimmed to are deleted.
+- **Reading starts at the run of consecutive segments that ends at the highest-numbered one.** Deleting a segment, like making one, reaches the disk only with a sync of the directory, so after a power loss a deleted segment can be back. One that is back the other side of a gap is no part of the journal, and a reader that started at the lowest segment it found would stop there and lose everything after it.
+- **Reading may begin in the middle of the chain.** The first record read is taken on its own checksum, and every one after it must follow the one before. That is sound because a segment is written only from its head or from where reading stopped, so every record before a live record in its segment is live too.
+- **Nothing is known that is not read.** A checkpoint record carries its commit's sequence number and roots. Where to start, which checkpoint to take and the newest epoch all come from the segments that are there. No pointer to any of them is kept anywhere.
+- Segments wholly before the record of the commit that pages are reusable up to are deleted.
 
 **Checkpoint**, in the background:
 
@@ -123,21 +126,21 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 2. Sync the data file.
 3. Under the writer lock, append a checkpoint record for C, unless a checkpoint as new is already published.
 4. Sync the journal through that record, and publish the checkpoint.
-5. The journal before the *previous* checkpoint becomes deletable, and pages become reusable up to it.
+5. Pages become reusable up to the commit of the *previous* checkpoint, and segments wholly before that commit's record become deletable. The trim point is the commit's record, not the checkpoint's: commits made while the data file was syncing lie between the two, and replay needs them.
 
 - **A checkpoint can't be ahead of its journal.** Its record follows C's own, so the sync that makes it durable has made C durable.
 - **Two checkpointers need no protocol between them.** Appends are serialized by the writer lock, the checkpoint of the newest commit wins, and a late record for an older commit says nothing new. A checkpointer that stalls or dies at any step blocks no other.
-- **The previous checkpoint is kept.** The journal is trimmed, and pages reused, up to the checkpoint before the newest. If the newest does not verify, because a sync of the data file returned without writing, recovery starts from the one before and replays further, and nothing acknowledged is lost. The price is one more interval of journal and of freed pages. It covers one such checkpoint. It does not cover a kernel that records every checkpoint before its sync: the next checkpoint would trim to one that was never synced.
+- **The previous checkpoint is kept.** The journal is trimmed, and pages reused, up to the commit of the checkpoint before the newest. If the newest does not verify, because a sync of the data file returned without writing, recovery starts from the one before and replays further, and nothing acknowledged is lost. The price is one more interval of journal and of freed pages. It covers one such checkpoint. It does not cover a kernel that records every checkpoint before its sync: the next checkpoint would trim to one that was never synced.
 - **Backpressure.** A checkpoint is forced when retained pages or journal size pass a bound. This is v1's `max(16 MiB, file/4)` rule, built in.
 - **Leases are advisory.** A checkpoint lease only prevents duplicate work.
 
 **Recovery** runs under the recovery lock when an opener finds no live process, or finds the poison flag. It syncs nothing:
 
-1. Read the journal from its first record, through each seal, to the first record that does not verify.
-2. Take the newest checkpoint it records whose pages verify: walk every page stamped since the checkpoint before it, against the checksum and stamp its parent holds. That is one interval of writes, not the whole file. If it does not verify, take the checkpoint before it. If neither does, the database is refused.
+1. Read the journal from the head of its newest run of segments, through each seal, to the first record that is not whole or does not follow the one before it.
+2. Take the newest checkpoint it records whose commit's record was read and whose pages verify: walk every page stamped since the checkpoint before it, against the checksum and stamp its parent holds. That is one interval of writes, not the whole file. If it does not verify, take the checkpoint before it. If neither does, the database is refused.
 3. Replay every record after that checkpoint, in order, through the normal write path, keeping each extent a link still ahead names, and comparing the content hash at each record.
 4. Bring index trees forward from their watermarks, as [Derived indexes](#derived-indexes) describes.
-5. Open. Only what the checkpoint holds is published as durable; the session's first sync finds the rest.
+5. Open. Only what the checkpoint holds is published as durable; the session's first sync finds the rest. Pages stay unreusable from the checkpoint before the one recovery started from.
 
 - **An open after a clean close does nothing.** A clean close ends in a checkpoint, so the next open finds nothing to replay, writes nothing and syncs nothing.
 - **Recovery can read the page cache.** On the boot the processes died in, what it reads may not be on disk yet. That is safe because nothing it writes, and nothing the session after it writes, can undo what the disk holds.
@@ -146,7 +149,7 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 
 | Failure | What the kernel does | What callers see |
 | --- | --- | --- |
-| A writer dies mid-commit, others alive | The in-progress word is set. The next writer discards a torn record at the tail, or publishes a whole one, then clears the word | Readers never saw it. A whole record is a commit |
+| A writer dies mid-commit, others alive | The in-progress word is set. The next writer writes over a record at the tail that is not whole, or replays and publishes a whole one, then clears the word | Readers never saw it. A whole record is a commit |
 | Every process dies, the power stays on | Recovery, as above, from the page cache | Every commit a reader could have seen is there |
 | The power goes | Recovery, as above | Every commit acknowledged durable is there, plus any later ones whose records reached disk in order |
 | A sync of the journal fails | Poison flag for every process; no further commits; recovery at next open | An error on that commit. Nothing later is acknowledged |
