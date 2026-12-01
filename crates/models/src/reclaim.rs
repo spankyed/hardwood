@@ -1,8 +1,8 @@
 //! When a page may be reused: the one rule of `docs/design.md`, Free space, with every holder it names.
 //!
 //! A commit frees the pages it replaced, and they wait in a queue keyed by that commit. The rule: an entry is
-//! reusable once it is older than every holder, and the holders are the oldest unexpired reader, the newest durable
-//! checkpoint, and every retained root. The model keeps one number for all of it: reusing the entries of commits
+//! reusable once it is older than every holder, and the holders are the oldest unexpired reader, the oldest
+//! checkpoint recovery may have to start from, and every retained root. The model keeps one number for all of it: reusing the entries of commits
 //! up to `n` destroys every snapshot before `n`, and a holder of snapshot `s` can still read while `s` is not
 //! before it.
 //!
@@ -473,6 +473,7 @@ mod tests {
     }
 
     // holds: reclaim.no-reuse-under-holder
+    // holds: reader.expired-reads-nothing-reused
     #[test]
     fn no_page_is_reused_while_a_holder_can_read_it() {
         held("two readers", &Reclaiming { commits: 4, ..RUN });

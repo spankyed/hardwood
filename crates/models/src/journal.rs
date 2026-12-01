@@ -1,0 +1,1536 @@
+//! Commit, durability, checkpoint and recovery, with a process dying or the power going at every step.
+//!
+//! The model follows `docs/design.md`, Commit, durability and recovery, step for step. The journal is the only
+//! root: a commit, a checkpoint and the start of a session are all records in it, and the data file holds pages and
+//! nothing that says where the database is. What the model keeps of the system:
+//!
+//! - **The journal**, segment by segment and position by position, as it is in the page cache and as it is on
+//!   disk. Every record is chained to the one before it, whatever its kind, and a reader is given nothing but the
+//!   segments it finds: where to start, which checkpoint to take and which epoch is newest are read, not known.
+//!   The journal is written only at its tail, and what lies past the tail stays where it was until it is written
+//!   over.
+//! - **The directory.** A segment's creation and its deletion each reach the disk only with a sync of the
+//!   directory. After a power loss a segment made since the last one may be gone, and one deleted since may be
+//!   back, each on its own.
+//! - **The data file**: for each commit, whether all its pages are there, in the cache and on disk. A power loss
+//!   keeps any subset of the commits whose pages were not yet synced, and any subset of the journal positions.
+//! - **The lock file**: the in-progress word, the tail and the head of the chain, the committed, durable and
+//!   checkpoint sequence numbers, the session's epoch. It survives a death and not a power loss, and recovery never
+//!   reads it.
+//! - **The processes**: one writer at a time (the writer lock), a syncer, one or two checkpointers, readers that
+//!   release output, and recovery.
+//!
+//! What it leaves out: what a commit holds (a commit is its place in a history), page reuse (`reclaim.rs`), staged
+//! values (`staging.rs`), a record that spans segments, a failed write, a sync of the journal that lies, and damage
+//! to the medium. A sync of the data file that lies is in: it is the fault the previous checkpoint is kept for.
+//!
+//! [`Protocol`] is the design, one field per rule; a rule set to `false` is the design without it, which is how a
+//! test shows the rule is needed.
+
+use crate::explore::Model;
+
+/// A commit, numbered as it was appended: 0 is the empty database. An id is never used twice, so it names one
+/// commit across every crash, which a sequence number is only claimed to.
+pub type Id = u8;
+
+/// What stands for a record's chain hash: its own number, never used twice, and the number of the record it
+/// follows.
+type Serial = u8;
+
+/// A sequence number: the session it was issued in, and the commit's place in its history.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Seq {
+    /// The session, counted from the first: each starts with a record of its own.
+    pub epoch: u8,
+    /// One more than the commit before it.
+    pub number: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Born {
+    seq: Seq,
+    prev: Id,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Kind {
+    Commit(Id),
+    /// The data file, synced, holds the tree as of this commit. It carries that commit's sequence number and roots.
+    Checkpoint(Id),
+    /// A session starts.
+    Epoch,
+    /// The journal goes on in the next segment. Whatever this segment holds after it is not read.
+    Seal,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Record {
+    serial: Serial,
+    follows: Serial,
+    /// The epoch of the session that appended it.
+    epoch: u8,
+    kind: Kind,
+}
+
+/// One position of the journal.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Slot {
+    Whole(Record),
+    /// Part of a record, or nothing that verifies.
+    Torn,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Segment {
+    /// Its place in the journal: one more than the segment before it.
+    number: u8,
+    /// Whether its creation is on disk. One that is not is gone after a power loss, whatever was synced into it.
+    on_disk: bool,
+    cache: Vec<Slot>,
+    disk: Vec<Slot>,
+}
+
+/// The design, one field per rule. [`Protocol::DESIGN`] is all of them.
+#[derive(Clone, Copy, Debug)]
+pub struct Protocol {
+    /// The writer sets the in-progress word, and the next writer mends what a dead one left.
+    pub in_progress_word: bool,
+    /// The tail does not move past a record that is not whole: the next record is written over it.
+    pub torn_record_written_over: bool,
+    /// A sync publishes as durable the committed sequence number it noted before it began, not the one it finds
+    /// when it returns.
+    pub sync_publishes_what_it_noted: bool,
+    /// A reader releases what it read only once the commit it read is acknowledged durable.
+    pub output_gate: bool,
+    /// A checkpoint syncs the data file before it appends its record.
+    pub data_synced_before_checkpoint_record: bool,
+    /// The journal is trimmed, and pages are reused, up to the commit of the checkpoint before the newest, not up
+    /// to the newest's.
+    pub trimmed_to_previous_checkpoint: bool,
+    /// A session's first record is an epoch record, one more than any epoch the journal holds.
+    pub epoch_per_session: bool,
+    /// That record is synced before the session's first commit begins.
+    pub epoch_synced_before_first_commit: bool,
+    /// The journal moves into a new segment only once the segment's creation is synced.
+    pub segment_durable_before_use: bool,
+    /// The journal leaves a segment by a seal record, and is read into the next segment only through one.
+    pub segment_sealed_before_roll: bool,
+    /// Reading starts at the run of consecutive segments that ends at the highest-numbered one, not at the
+    /// lowest-numbered segment there is.
+    pub read_from_the_newest_run: bool,
+    /// A segment is made only once the creation of every segment before it is synced.
+    pub segments_made_one_at_a_time: bool,
+}
+
+impl Protocol {
+    /// Every rule.
+    pub const DESIGN: Protocol = Protocol {
+        in_progress_word: true,
+        torn_record_written_over: true,
+        sync_publishes_what_it_noted: true,
+        output_gate: true,
+        data_synced_before_checkpoint_record: true,
+        trimmed_to_previous_checkpoint: true,
+        epoch_per_session: true,
+        epoch_synced_before_first_commit: true,
+        segment_durable_before_use: true,
+        segment_sealed_before_roll: true,
+        read_from_the_newest_run: true,
+        segments_made_one_at_a_time: true,
+    };
+}
+
+/// How much may happen in one run: what keeps the model small enough to visit all of.
+#[derive(Clone, Copy, Debug)]
+pub struct Bounds {
+    /// Commits begun.
+    pub commits: u8,
+    /// Checkpoints begun.
+    pub checkpoints: u8,
+    /// Deaths of the writer or a checkpointer while other processes live.
+    pub deaths: u8,
+    /// Times every process dies with the machine still up.
+    pub die_alls: u8,
+    /// Power losses.
+    pub power_losses: u8,
+    /// Syncs of the data file that return without having put anything on disk.
+    pub lying_syncs: u8,
+    /// Journal segments made beyond the first.
+    pub segments: u8,
+}
+
+/// The database under one protocol and one set of bounds.
+#[derive(Clone, Copy, Debug)]
+pub struct Database {
+    /// The rules in force.
+    pub protocol: Protocol,
+    /// How much may happen.
+    pub bounds: Bounds,
+    /// How many processes may checkpoint at once: one or two.
+    pub checkpointers: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+struct Spent {
+    commits: u8,
+    checkpoints: u8,
+    deaths: u8,
+    die_alls: u8,
+    power_losses: u8,
+    lying_syncs: u8,
+    segments: u8,
+}
+
+/// The lock file's shared memory.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Lock {
+    in_progress: bool,
+    /// Where the next record goes, as a segment and a position in it, and the record it will follow.
+    tail: (usize, usize),
+    head: Serial,
+    /// The commit whose roots are published.
+    committed: Id,
+    /// The commit the journal is published as synced through.
+    journal_durable: Id,
+    /// The commits of the newest checkpoint published as durable and of the one before it.
+    checkpoint: Id,
+    previous: Id,
+    /// The commit pages may be reused up to.
+    pin: Id,
+    /// The session's epoch, once its record is appended, and whether that record is known synced.
+    epoch: Option<u8>,
+    ready: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Writer {
+    Idle,
+    /// Holds the writer lock; the word is set.
+    Begun,
+    /// Its pages are in the data file and it has no record yet.
+    Paged,
+    /// Part of its record is in the journal.
+    Appending,
+    /// Its record is whole, or it is a dead writer's whole record that this writer has replayed.
+    Recorded(Id),
+    Published,
+}
+
+/// A step of a checkpoint, in the order [`Database::checkpoint_steps`] gives.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CheckpointStep {
+    /// Sync the data file.
+    SyncData,
+    /// Under the writer lock, append the checkpoint's record, unless a checkpoint as new is already published.
+    Append,
+    /// Sync the journal through that record.
+    SyncJournal,
+    /// Publish the checkpoint.
+    Publish,
+    /// Let pages be reused up to the commit the rules allow, and delete the segments wholly before its record.
+    Trim,
+}
+
+/// A step of recovery. There are two, and neither syncs.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum RecoveryStep {
+    /// Read the journal, take the newest checkpoint whose pages verify, and replay what follows its commit.
+    Read,
+    /// Publish the recovered state and let processes in.
+    Open,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Recovering {
+    read: bool,
+    /// The checkpoint started from, the one before it, and the commit reached.
+    from: Id,
+    older: Id,
+    reached: Id,
+    /// Where reading stopped, the last record read, and the newest epoch any record carried.
+    end: (usize, usize),
+    head: Serial,
+    epoch: u8,
+    /// What happened on the way, for the checks that it did.
+    fell_back: bool,
+    replayed: bool,
+    crossed_segments: bool,
+    mid_chain: bool,
+}
+
+/// One thing that can happen.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Action {
+    /// A process does the next thing toward starting the session: append its epoch record, then sync it.
+    Start,
+    /// A writer takes the writer lock and sets the in-progress word (commit step 1).
+    Begin,
+    /// The dirty pages are written into the data file (commit step 2).
+    WritePages,
+    /// Part of the commit's record reaches the journal.
+    AppendStart,
+    /// The rest of it does (commit step 3).
+    AppendFinish,
+    /// The roots and the committed sequence number are published (commit step 4).
+    Publish,
+    /// The in-progress word is cleared and the lock released (commit step 4).
+    ClearWord,
+    /// The next writer does one thing toward mending what a dead writer left.
+    Mend,
+    /// A process notes the committed sequence number and starts a sync of the journal.
+    SyncBegin,
+    /// The sync returns, and the durable sequence number is published.
+    SyncEnd,
+    /// This checkpointer notes the committed sequence number.
+    Note(usize),
+    /// Its next step.
+    Checkpoint(usize, CheckpointStep),
+    /// This checkpointer's sync of the data file returns, and nothing it should have written is on disk.
+    DataSyncLies(usize),
+    /// A segment is made for the journal to move into.
+    MakeSegment,
+    /// The directory is synced: every segment made is there to stay, and every segment deleted is gone.
+    SyncDirectory,
+    /// The journal moves into the next segment.
+    Roll,
+    /// A reader releases what it read at the committed snapshot.
+    Release,
+    /// The writer dies; other processes live.
+    WriterDies,
+    /// This checkpointer dies; other processes live.
+    CheckpointerDies(usize),
+    /// Every process dies and the machine stays up.
+    AllDie,
+    /// The power goes.
+    PowerLoss {
+        /// The unsynced journal positions that reach the disk, a bit each.
+        journal: u16,
+        /// The commits whose unsynced pages all reach the disk, a bit each.
+        pages: u8,
+        /// The deleted segments that are back, a bit each.
+        back: u8,
+        /// The segments whose creation was not synced that are there all the same, a bit each.
+        made: u8,
+    },
+    /// Recovery's next step.
+    Recover(RecoveryStep),
+}
+
+/// Everything that tells one moment from another.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct State {
+    // What is known of the run and is no part of the system.
+    commits: Vec<Born>,
+    acknowledged: Id,
+    released: Id,
+    /// The newest commit published since the power last went.
+    seen: Id,
+    refused: bool,
+    /// The newest commit a writer has reused pages up to: no tree before it is whole.
+    reused: Id,
+    /// A deleted segment has come back after a power loss, and one whose creation was not synced has stayed.
+    came_back: bool,
+    stayed: bool,
+    /// A writer has replayed a dead writer's record.
+    mended: bool,
+    spent: Spent,
+    /// The last serial given out.
+    serials: Serial,
+    // The journal: its segments in order, and those deleted whose deletion is not yet on disk.
+    segments: Vec<Segment>,
+    deleted: Vec<Segment>,
+    /// The two rules reading the journal depends on, here because a property reads it too.
+    seals: bool,
+    newest_run: bool,
+    // The data file: the commits whose pages are all there, a bit each, in the cache and on disk.
+    pages: u8,
+    pages_disk: u8,
+    lock: Lock,
+    writer: Writer,
+    /// The commit a running sync noted.
+    syncer: Option<Id>,
+    /// For each checkpointer: the commit it noted, and how many steps it has done.
+    checkpointers: [Option<(Id, u8)>; 2],
+    /// `None` while the database is open.
+    recovery: Option<Recovering>,
+}
+
+/// What the journal says, read by someone who is given only its segments.
+struct History {
+    /// The commits whose records were read, in order.
+    commits: Vec<Id>,
+    /// The commits of the checkpoints it records, in order.
+    checkpoints: Vec<Id>,
+    /// The newest epoch of any record read.
+    epoch: u8,
+    /// Where reading stopped, which is where the next record goes, and the last record read.
+    end: (usize, usize),
+    head: Serial,
+    /// Whether commits were read from more than one segment.
+    crossed_segments: bool,
+    /// Whether reading started at a record that follows one not there to read.
+    mid_chain: bool,
+}
+
+fn bit(id: Id) -> u8 {
+    1 << (id - 1)
+}
+
+impl State {
+    fn born(&self, id: Id) -> Born {
+        match id {
+            0 => Born { seq: Seq { epoch: 0, number: 0 }, prev: 0 },
+            id => self.commits[usize::from(id) - 1],
+        }
+    }
+
+    /// Whether `a` is `b` or is in `b`'s history.
+    fn within(&self, a: Id, mut b: Id) -> bool {
+        loop {
+            if a == b {
+                return true;
+            }
+            if b == 0 {
+                return false;
+            }
+            b = self.born(b).prev;
+        }
+    }
+
+    /// Where the record of `kind` is in the live journal, before the tail.
+    fn find(&self, kind: Kind) -> Option<(usize, usize)> {
+        let (tail, end) = self.lock.tail;
+        self.segments.iter().enumerate().take(tail + 1).rev().find_map(|(segment, held)| {
+            let live = if segment == tail { end.min(held.cache.len()) } else { held.cache.len() };
+            held.cache[..live]
+                .iter()
+                .rposition(|slot| matches!(slot, Slot::Whole(record) if record.kind == kind))
+                .map(|position| (segment, position))
+        })
+    }
+
+    /// Read the journal as the cache has it, or as the disk does.
+    fn history(&self, on_disk: bool) -> History {
+        let mut history = History {
+            commits: Vec::new(),
+            checkpoints: Vec::new(),
+            epoch: 0,
+            end: (0, 0),
+            head: 0,
+            crossed_segments: false,
+            mid_chain: false,
+        };
+        let there: Vec<(usize, &Segment)> =
+            self.segments.iter().enumerate().filter(|(_, segment)| !on_disk || segment.on_disk).collect();
+        // The run of consecutive segments that ends at the highest-numbered one: a lower segment the other side of
+        // a gap is one whose deletion did not reach the disk.
+        let mut first = 0;
+        if self.newest_run {
+            for at in (1..there.len()).rev() {
+                if there[at].1.number != there[at - 1].1.number + 1 {
+                    first = at;
+                    break;
+                }
+            }
+        }
+        let mut last: Option<Serial> = None;
+        let mut read_from = None;
+        // A seal read, until the segment it leads into is entered: where it is, and what it follows.
+        let mut sealed: Option<((usize, usize), Serial)> = None;
+        for (at, &(index, segment)) in there.iter().enumerate().skip(first) {
+            if at > first && segment.number != there[at - 1].1.number + 1 {
+                break;
+            }
+            if at > first {
+                sealed = None;
+            } else {
+                history.end = (index, 0);
+            }
+            let mut goes_on = !self.seals;
+            for (position, slot) in (if on_disk { &segment.disk } else { &segment.cache }).iter().enumerate() {
+                // The first record read is taken on its own checksum. Every one after it must follow the one before.
+                let Slot::Whole(record) = *slot else {
+                    goes_on = false;
+                    break;
+                };
+                if last.is_some_and(|last| record.follows != last) {
+                    goes_on = false;
+                    break;
+                }
+                history.mid_chain |= last.is_none() && record.follows != 0;
+                last = Some(record.serial);
+                history.epoch = history.epoch.max(record.epoch);
+                history.end = (index, position + 1);
+                history.head = record.serial;
+                match record.kind {
+                    Kind::Commit(id) => {
+                        history.crossed_segments |= read_from.is_some_and(|from| from != index);
+                        read_from = Some(index);
+                        history.commits.push(id);
+                    }
+                    Kind::Checkpoint(at) => history.checkpoints.push(at),
+                    Kind::Epoch => {}
+                    Kind::Seal => {
+                        goes_on = true;
+                        sealed = Some(((index, position), record.follows));
+                        history.end = (index + 1, 0);
+                        break;
+                    }
+                }
+            }
+            if !goes_on {
+                break;
+            }
+        }
+        // Sealed into a segment that is not there: the next record goes over the seal.
+        if let Some((at, follows)) = sealed {
+            (history.end, history.head) = (at, follows);
+        }
+        history
+    }
+
+    /// The journal positions whose content in the cache is not what the disk has.
+    fn unsynced(&self) -> Vec<(usize, usize)> {
+        let mut unsynced = Vec::new();
+        for (segment, held) in self.segments.iter().enumerate() {
+            unsynced.extend(
+                (0..held.cache.len()).filter(|&at| held.disk.get(at) != Some(&held.cache[at])).map(|at| (segment, at)),
+            );
+        }
+        unsynced
+    }
+
+    fn sync_position(&mut self, (segment, at): (usize, usize)) {
+        let held = &mut self.segments[segment];
+        if held.disk.len() <= at {
+            held.disk.resize(at + 1, Slot::Torn);
+        }
+        held.disk[at] = held.cache[at];
+    }
+
+    /// Put the journal on disk through a position: every earlier segment whole, and that one up to it.
+    fn sync_through(&mut self, (segment, position): (usize, usize)) {
+        for earlier in 0..segment {
+            for at in 0..self.segments[earlier].cache.len() {
+                self.sync_position((earlier, at));
+            }
+        }
+        for at in 0..=position {
+            self.sync_position((segment, at));
+        }
+    }
+
+    /// Write a slot at the tail, over whatever is there.
+    fn write(&mut self, slot: Slot) {
+        let (segment, position) = self.lock.tail;
+        let cache = &mut self.segments[segment].cache;
+        match cache.get_mut(position) {
+            Some(over) => *over = slot,
+            None => cache.push(slot),
+        }
+    }
+
+    /// Append a record at the tail, chained to the head, and move both past it.
+    fn append(&mut self, kind: Kind) {
+        self.serials += 1;
+        let epoch = self.lock.epoch.expect("the session has started");
+        self.write(Slot::Whole(Record { serial: self.serials, follows: self.lock.head, epoch, kind }));
+        self.lock.tail.1 += 1;
+        self.lock.head = self.serials;
+    }
+
+    /// Let pages be reused up to `commit`, and delete the segments wholly before its record.
+    fn trim(&mut self, commit: Id) {
+        if self.within(self.lock.pin, commit) {
+            self.lock.pin = commit;
+        }
+        if let Some((segment, _)) = self.find(Kind::Commit(commit)) {
+            self.deleted.extend(self.segments.drain(..segment));
+            self.lock.tail.0 -= segment;
+        }
+    }
+
+    /// Raise what is acknowledged durable to what the journal is published as synced through.
+    fn acknowledge(&mut self) {
+        if self.within(self.acknowledged, self.lock.journal_durable) {
+            self.acknowledged = self.lock.journal_durable;
+        }
+    }
+
+    fn at_tail(&self) -> Option<Slot> {
+        let (segment, position) = self.lock.tail;
+        self.segments[segment].cache.get(position).copied()
+    }
+
+    /// The record a dead writer appended and did not publish, if the chain ends in one.
+    fn orphan(&self) -> Option<Id> {
+        let (segment, position) = self.lock.tail;
+        match self.segments[segment].cache.get(position.checked_sub(1)?) {
+            Some(Slot::Whole(Record { kind: Kind::Commit(id), .. })) if *id != self.lock.committed => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// What the disk holds: each segment whose creation is on disk, each whose deletion is not, and the pages.
+    fn on_disk(&self) -> impl PartialEq + '_ {
+        let segment = |segment: &Segment| (segment.number, segment.on_disk, segment.disk.clone());
+        let live: Vec<_> = self.segments.iter().map(segment).collect();
+        let deleted: Vec<_> = self.deleted.iter().map(segment).collect();
+        (live, deleted, self.pages_disk)
+    }
+}
+
+impl Database {
+    /// The steps of a checkpoint after it has noted its commit, in order.
+    pub fn checkpoint_steps(&self) -> Vec<CheckpointStep> {
+        use CheckpointStep::{Append, Publish, SyncData, SyncJournal, Trim};
+        if self.protocol.data_synced_before_checkpoint_record {
+            vec![SyncData, Append, SyncJournal, Publish, Trim]
+        } else {
+            vec![Append, SyncJournal, Publish, Trim, SyncData]
+        }
+    }
+
+    /// Do `step` of a checkpoint of `noted`. Whether the checkpoint goes on.
+    fn checkpoint(&self, state: &mut State, noted: Id, step: CheckpointStep) -> bool {
+        match step {
+            CheckpointStep::SyncData => state.pages_disk |= state.pages,
+            CheckpointStep::Append => {
+                // A checkpoint of this commit or a later one is already published: there is nothing to add.
+                if state.within(noted, state.lock.checkpoint) {
+                    return false;
+                }
+                state.append(Kind::Checkpoint(noted));
+            }
+            CheckpointStep::SyncJournal => {
+                if let Some(at) = state.find(Kind::Checkpoint(noted)) {
+                    state.sync_through(at);
+                }
+                // Its record follows the commit's, so the sync covers both.
+                if state.within(state.lock.journal_durable, noted) {
+                    state.lock.journal_durable = noted;
+                }
+                state.acknowledge();
+            }
+            CheckpointStep::Publish => {
+                if state.within(state.lock.checkpoint, noted) && state.lock.checkpoint != noted {
+                    state.lock.previous = state.lock.checkpoint;
+                    state.lock.checkpoint = noted;
+                }
+            }
+            CheckpointStep::Trim => {
+                let lock = state.lock;
+                state.trim(if self.protocol.trimmed_to_previous_checkpoint { lock.previous } else { lock.checkpoint });
+            }
+        }
+        true
+    }
+
+    fn recover(&self, state: &mut State, at: Recovering, step: RecoveryStep) {
+        match step {
+            RecoveryStep::Read => {
+                let history = state.history(false);
+                // A checkpoint can be started from if the record of its commit was read, so that what follows it
+                // is known, and its tree verifies: no writer has reused its pages, and every commit in its history
+                // has its pages in the file. The empty database has no record, and its checkpoint is the journal's
+                // first.
+                let usable = |state: &State, checkpoint: Id| {
+                    let mut whole = state.within(state.reused, checkpoint);
+                    let mut commit = checkpoint;
+                    while commit != 0 {
+                        whole &= state.pages & bit(commit) != 0;
+                        commit = state.born(commit).prev;
+                    }
+                    whole && (checkpoint == 0 || history.commits.contains(&checkpoint))
+                };
+                let mut checkpoints = history.checkpoints.clone();
+                checkpoints.sort_by_key(|checkpoint| std::cmp::Reverse(state.born(*checkpoint).seq.number));
+                checkpoints.dedup();
+                let Some(chosen) = checkpoints.iter().position(|checkpoint| usable(state, *checkpoint)) else {
+                    state.refused = true;
+                    return;
+                };
+                let from = checkpoints[chosen];
+                let after = history.commits.iter().position(|commit| *commit == from).map_or(0, |at| at + 1);
+                // Every record that verifies is replayed: none is skipped and none is stopped at.
+                let replay = &history.commits[after..];
+                for &id in replay {
+                    state.pages |= bit(id);
+                }
+                state.recovery = Some(Recovering {
+                    read: true,
+                    from,
+                    older: checkpoints.get(chosen + 1).copied().unwrap_or(from),
+                    reached: replay.last().copied().unwrap_or(from),
+                    end: history.end,
+                    head: history.head,
+                    epoch: history.epoch,
+                    fell_back: chosen > 0,
+                    replayed: !replay.is_empty(),
+                    crossed_segments: history.crossed_segments,
+                    mid_chain: history.mid_chain,
+                });
+            }
+            RecoveryStep::Open => {
+                // Only what the checkpoint holds is known to be on disk; the session's first sync finds the rest.
+                // Pages stay unreusable from the checkpoint before the one started from, which may be needed yet.
+                state.lock = Lock {
+                    in_progress: false,
+                    tail: at.end,
+                    head: at.head,
+                    committed: at.reached,
+                    journal_durable: at.from,
+                    checkpoint: at.from,
+                    previous: at.older,
+                    pin: at.older,
+                    epoch: None,
+                    ready: false,
+                };
+                state.seen = at.reached;
+                state.recovery = None;
+            }
+        }
+    }
+
+    /// The next thing toward starting the session, by whichever process gets there.
+    fn start(&self, state: &mut State) {
+        match state.lock.epoch {
+            None => {
+                // The newest epoch any record carries, read again by whoever starts the session.
+                let newest = state.history(false).epoch;
+                if self.protocol.epoch_per_session {
+                    state.lock.epoch = Some(newest + 1);
+                    state.append(Kind::Epoch);
+                    state.lock.ready = !self.protocol.epoch_synced_before_first_commit;
+                } else {
+                    state.lock.epoch = Some(newest);
+                    state.lock.ready = true;
+                }
+            }
+            Some(_) => {
+                let at = state.find(Kind::Epoch).expect("the session's record was appended");
+                state.sync_through(at);
+                // Everything recovery replayed is before that record, so the sync covers it.
+                if state.within(state.lock.journal_durable, state.lock.committed) {
+                    state.lock.journal_durable = state.lock.committed;
+                }
+                state.acknowledge();
+                state.lock.ready = true;
+            }
+        }
+    }
+
+    fn mend(&self, state: &mut State) {
+        if state.at_tail() == Some(Slot::Torn) && !self.protocol.torn_record_written_over {
+            // Without the rule, the tail steps over what is not whole and the next record lands after it.
+            state.lock.tail.1 += 1;
+        } else if let Some(orphan) = state.orphan() {
+            // A whole record is a commit. Its writer published no roots, so the record is replayed through the
+            // normal write path, and the pages that writer wrote are free space nothing refers to.
+            state.pages |= bit(orphan);
+            state.mended = true;
+            state.writer = Writer::Recorded(orphan);
+        } else {
+            state.lock.in_progress = false;
+        }
+    }
+
+    fn power_loss(&self, state: &mut State, journal: u16, pages: u8, back: u8, made: u8) {
+        for (bit, at) in state.unsynced().into_iter().enumerate() {
+            if journal & (1 << bit) != 0 {
+                state.sync_position(at);
+            }
+        }
+        // A creation that was not synced is there or not, as a deletion is.
+        let mut unmade = 0;
+        let mut stayed = false;
+        state.segments.retain_mut(|segment| {
+            if segment.on_disk {
+                return true;
+            }
+            segment.on_disk = made & (1 << unmade) != 0;
+            unmade += 1;
+            stayed |= segment.on_disk;
+            segment.on_disk
+        });
+        state.stayed |= stayed;
+        for (bit, segment) in std::mem::take(&mut state.deleted).into_iter().enumerate() {
+            if back & (1 << bit) != 0 {
+                state.came_back = true;
+                state.segments.push(segment);
+            }
+        }
+        state.segments.sort_by_key(|segment| segment.number);
+        state.pages_disk |= pages;
+        // The page cache is gone: what is read from now on is what is on disk.
+        for segment in &mut state.segments {
+            segment.cache = segment.disk.clone();
+        }
+        state.pages = state.pages_disk;
+        state.seen = 0;
+        self.close(state);
+    }
+
+    /// No process is left: the lock file is not read again until recovery has rewritten it.
+    fn close(&self, state: &mut State) {
+        state.lock = CLOSED;
+        state.writer = Writer::Idle;
+        state.syncer = None;
+        state.checkpointers = [None; 2];
+        state.recovery = Some(Recovering {
+            read: false,
+            from: 0,
+            older: 0,
+            reached: 0,
+            end: (0, 0),
+            head: 0,
+            epoch: 0,
+            fell_back: false,
+            replayed: false,
+            crossed_segments: false,
+            mid_chain: false,
+        });
+    }
+}
+
+const CLOSED: Lock = Lock {
+    in_progress: false,
+    tail: (0, 0),
+    head: 0,
+    committed: 0,
+    journal_durable: 0,
+    checkpoint: 0,
+    previous: 0,
+    pin: 0,
+    epoch: None,
+    ready: false,
+};
+
+impl Model for Database {
+    type State = State;
+    type Action = Action;
+
+    fn initial(&self) -> Vec<State> {
+        // The session that made the database: its epoch is the first, and the journal's first record is the
+        // checkpoint of the empty database.
+        let genesis = Slot::Whole(Record { serial: 1, follows: 0, epoch: 0, kind: Kind::Checkpoint(0) });
+        vec![State {
+            commits: Vec::new(),
+            acknowledged: 0,
+            released: 0,
+            seen: 0,
+            refused: false,
+            reused: 0,
+            came_back: false,
+            stayed: false,
+            mended: false,
+            spent: Spent::default(),
+            serials: 1,
+            segments: vec![Segment { number: 0, on_disk: true, cache: vec![genesis], disk: vec![genesis] }],
+            deleted: Vec::new(),
+            seals: self.protocol.segment_sealed_before_roll,
+            newest_run: self.protocol.read_from_the_newest_run,
+            pages: 0,
+            pages_disk: 0,
+            lock: Lock { tail: (0, 1), head: 1, epoch: Some(0), ready: true, ..CLOSED },
+            writer: Writer::Idle,
+            syncer: None,
+            checkpointers: [None; 2],
+            recovery: None,
+        }]
+    }
+
+    fn actions(&self, state: &State) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if state.refused {
+            return actions;
+        }
+        let (bounds, spent, lock) = (&self.bounds, &state.spent, &state.lock);
+
+        if spent.power_losses < bounds.power_losses {
+            let journal = state.unsynced().len();
+            let pages = state.pages & !state.pages_disk;
+            let fresh = state.recovery.is_some_and(|at| !at.read);
+            let unmade = state.segments.iter().any(|segment| !segment.on_disk);
+            // A power loss with nothing unsynced, straight after one, changes nothing.
+            if !fresh || journal > 0 || pages != 0 || unmade || !state.deleted.is_empty() {
+                // Every subset of what is not synced: the segments deleted, the segments made, the journal
+                // positions, and the commits' pages.
+                let unmade = state.segments.iter().filter(|segment| !segment.on_disk).count();
+                for (back, made) in (0..(1u8 << state.deleted.len()))
+                    .flat_map(|back| (0..(1u8 << unmade)).map(move |made| (back, made)))
+                {
+                    for journal in 0..(1u16 << journal) {
+                        let mut kept = pages;
+                        loop {
+                            actions.push(Action::PowerLoss { journal, pages: kept, back, made });
+                            if kept == 0 {
+                                break;
+                            }
+                            kept = (kept - 1) & pages;
+                        }
+                    }
+                }
+            }
+        }
+        if spent.die_alls < bounds.die_alls && state.recovery.is_none_or(|at| at.read) {
+            actions.push(Action::AllDie);
+        }
+
+        if let Some(at) = state.recovery {
+            // Recovery holds the recovery lock: nothing else runs until it opens.
+            actions.push(Action::Recover(if at.read { RecoveryStep::Open } else { RecoveryStep::Read }));
+            return actions;
+        }
+
+        let writer_lock_free = state.writer == Writer::Idle && !lock.in_progress;
+        if !lock.ready && writer_lock_free {
+            actions.push(Action::Start);
+        }
+        match state.writer {
+            Writer::Idle if lock.in_progress => actions.push(Action::Mend),
+            Writer::Idle if lock.ready && spent.commits < bounds.commits => actions.push(Action::Begin),
+            Writer::Idle => {}
+            Writer::Begun => actions.push(Action::WritePages),
+            Writer::Paged => actions.push(Action::AppendStart),
+            Writer::Appending => actions.push(Action::AppendFinish),
+            Writer::Recorded(_) => actions.push(Action::Publish),
+            Writer::Published => actions.push(Action::ClearWord),
+        }
+        match state.syncer {
+            None if lock.committed != lock.journal_durable => actions.push(Action::SyncBegin),
+            None => {}
+            Some(_) => actions.push(Action::SyncEnd),
+        }
+        for (who, checkpointer) in state.checkpointers.iter().enumerate().take(self.checkpointers) {
+            match *checkpointer {
+                None if lock.committed != lock.checkpoint && spent.checkpoints < bounds.checkpoints => {
+                    actions.push(Action::Note(who));
+                }
+                None => {}
+                Some((_, done)) => {
+                    let step = self.checkpoint_steps()[usize::from(done)];
+                    // Its record is appended under the writer lock, in a session that has started.
+                    if step != CheckpointStep::Append || (writer_lock_free && lock.ready) {
+                        actions.push(Action::Checkpoint(who, step));
+                    }
+                    if step == CheckpointStep::SyncData && spent.lying_syncs < bounds.lying_syncs {
+                        actions.push(Action::DataSyncLies(who));
+                    }
+                    if spent.deaths < bounds.deaths {
+                        actions.push(Action::CheckpointerDies(who));
+                    }
+                }
+            }
+        }
+        let all_made = state.segments.iter().all(|segment| segment.on_disk);
+        if spent.segments < bounds.segments && (all_made || !self.protocol.segments_made_one_at_a_time) {
+            actions.push(Action::MakeSegment);
+        }
+        if state.segments.iter().any(|segment| !segment.on_disk) || !state.deleted.is_empty() {
+            actions.push(Action::SyncDirectory);
+        }
+        if let Some(next) = state.segments.get(lock.tail.0 + 1) {
+            let made = next.on_disk || !self.protocol.segment_durable_before_use;
+            if made && writer_lock_free && lock.ready {
+                actions.push(Action::Roll);
+            }
+        }
+        let gate = !self.protocol.output_gate || state.within(lock.committed, state.acknowledged);
+        if lock.committed != state.released && state.within(state.released, lock.committed) && gate {
+            actions.push(Action::Release);
+        }
+        if spent.deaths < bounds.deaths && state.writer != Writer::Idle {
+            actions.push(Action::WriterDies);
+        }
+        actions
+    }
+
+    fn apply(&self, state: &State, action: &Action) -> State {
+        let mut state = state.clone();
+        let wrong = |state: &State| -> ! { unreachable!("{action:?} in {state:?}") };
+        match *action {
+            Action::Start => self.start(&mut state),
+            Action::Begin => {
+                state.spent.commits += 1;
+                state.lock.in_progress = self.protocol.in_progress_word;
+                state.writer = Writer::Begun;
+            }
+            Action::WritePages => {
+                // The allocator gives out what is free as of the pin, and nothing newer.
+                if state.within(state.reused, state.lock.pin) {
+                    state.reused = state.lock.pin;
+                }
+                state.writer = Writer::Paged;
+            }
+            Action::AppendStart => {
+                state.write(Slot::Torn);
+                state.writer = Writer::Appending;
+            }
+            Action::AppendFinish => {
+                let prev = state.lock.committed;
+                let epoch = state.lock.epoch.expect("the session has started");
+                state.commits.push(Born { seq: Seq { epoch, number: state.born(prev).seq.number + 1 }, prev });
+                let id = state.commits.len() as Id;
+                state.append(Kind::Commit(id));
+                // Its pages were written before it had a record.
+                state.pages |= bit(id);
+                state.writer = Writer::Recorded(id);
+            }
+            Action::Publish => {
+                let Writer::Recorded(id) = state.writer else { wrong(&state) };
+                state.lock.committed = id;
+                state.seen = id;
+                state.writer = Writer::Published;
+            }
+            Action::ClearWord => {
+                state.lock.in_progress = false;
+                state.writer = Writer::Idle;
+            }
+            Action::Mend => self.mend(&mut state),
+            Action::SyncBegin => state.syncer = Some(state.lock.committed),
+            Action::SyncEnd => {
+                let noted = state.syncer.take().expect("a sync is running");
+                // Everything written before the sync began is on disk. What was appended since may be or not.
+                if let Some(at) = state.find(Kind::Commit(noted)) {
+                    state.sync_through(at);
+                }
+                let publish = if self.protocol.sync_publishes_what_it_noted { noted } else { state.lock.committed };
+                if state.within(state.lock.journal_durable, publish) {
+                    state.lock.journal_durable = publish;
+                }
+                state.acknowledge();
+            }
+            Action::Note(who) => {
+                state.spent.checkpoints += 1;
+                state.checkpointers[who] = Some((state.lock.committed, 0));
+            }
+            Action::Checkpoint(who, step) => {
+                let (noted, done) = state.checkpointers[who].expect("a checkpoint is running");
+                let goes_on = self.checkpoint(&mut state, noted, step);
+                let last = usize::from(done) + 1 == self.checkpoint_steps().len();
+                state.checkpointers[who] = if last || !goes_on { None } else { Some((noted, done + 1)) };
+            }
+            Action::DataSyncLies(who) => {
+                let (noted, done) = state.checkpointers[who].expect("a checkpoint is running");
+                state.spent.lying_syncs += 1;
+                state.checkpointers[who] = Some((noted, done + 1));
+            }
+            Action::MakeSegment => {
+                state.spent.segments += 1;
+                let number = state.segments.last().expect("the journal has a segment").number + 1;
+                state.segments.push(Segment { number, on_disk: false, cache: Vec::new(), disk: Vec::new() });
+            }
+            Action::SyncDirectory => {
+                state.segments.iter_mut().for_each(|segment| segment.on_disk = true);
+                state.deleted.clear();
+            }
+            Action::Roll => {
+                if self.protocol.segment_sealed_before_roll {
+                    state.append(Kind::Seal);
+                }
+                // The tail starts again at the head of the next segment, over whatever that segment holds.
+                state.lock.tail = (state.lock.tail.0 + 1, 0);
+            }
+            Action::Release => state.released = state.lock.committed,
+            Action::WriterDies => {
+                state.spent.deaths += 1;
+                state.writer = Writer::Idle;
+            }
+            Action::CheckpointerDies(who) => {
+                state.spent.deaths += 1;
+                state.checkpointers[who] = None;
+            }
+            Action::AllDie => {
+                state.spent.die_alls += 1;
+                self.close(&mut state);
+            }
+            Action::PowerLoss { journal, pages, back, made } => {
+                state.spent.power_losses += 1;
+                self.power_loss(&mut state, journal, pages, back, made);
+            }
+            Action::Recover(step) => {
+                let at = state.recovery.expect("recovery is running");
+                self.recover(&mut state, at, step);
+            }
+        }
+        state
+    }
+}
+
+/// What must hold, and what must be reached for the rest to mean anything.
+pub mod holds {
+    use super::{Action, Kind, Record, RecoveryStep, Slot, State, Writer};
+
+    /// The database is open, with no process mid-step: the only states that may have nothing left to do.
+    pub fn at_rest(state: &State) -> bool {
+        state.recovery.is_none()
+            && state.writer == Writer::Idle
+            && !state.lock.in_progress
+            && state.lock.ready
+            && state.syncer.is_none()
+            && state.checkpointers.iter().all(Option::is_none)
+    }
+
+    /// Recovery never refuses the files a crash left.
+    pub fn every_crash_opens(state: &State) -> bool {
+        !state.refused
+    }
+
+    /// No two commits were ever given the same sequence number.
+    pub fn no_sequence_number_is_issued_twice(state: &State) -> bool {
+        let seqs = &state.commits;
+        seqs.iter().enumerate().all(|(at, born)| seqs[..at].iter().all(|earlier| earlier.seq != born.seq))
+    }
+
+    /// Every commit acknowledged durable is in the journal as the disk has it, or in a checkpoint the disk has.
+    pub fn what_is_acknowledged_is_on_disk(state: &State) -> bool {
+        if state.recovery.is_some() {
+            return true;
+        }
+        let disk = state.history(true);
+        disk.commits.contains(&state.acknowledged)
+            || disk.checkpoints.iter().any(|checkpoint| state.within(state.acknowledged, *checkpoint))
+    }
+
+    fn opens_holding(action: &Action, after: &State, commit: u8) -> bool {
+        *action != Action::Recover(RecoveryStep::Open) || after.within(commit, after.lock.committed)
+    }
+
+    /// What recovery opens holds every commit acknowledged durable.
+    pub fn no_acknowledged_commit_is_lost(before: &State, action: &Action, after: &State) -> bool {
+        opens_holding(action, after, before.acknowledged)
+    }
+
+    /// What recovery opens holds everything a reader released.
+    pub fn nothing_released_is_lost(before: &State, action: &Action, after: &State) -> bool {
+        opens_holding(action, after, before.released)
+    }
+
+    /// With the power still on, what recovery opens holds every commit a reader could have seen.
+    pub fn only_a_power_loss_loses_a_commit(before: &State, action: &Action, after: &State) -> bool {
+        opens_holding(action, after, before.seen)
+    }
+
+    /// While a process lives, the published commit only moves forward.
+    pub fn a_published_commit_is_not_taken_back(before: &State, _: &Action, after: &State) -> bool {
+        before.recovery.is_some()
+            || after.recovery.is_some()
+            || after.within(before.lock.committed, after.lock.committed)
+    }
+
+    /// An open puts nothing on disk and changes nothing in the journal, and where it has nothing to replay it
+    /// writes no page either.
+    pub fn an_open_syncs_nothing(before: &State, action: &Action, after: &State) -> bool {
+        let Action::Recover(_) = action else { return true };
+        let replayed = after.recovery.or(before.recovery).is_some_and(|at| at.replayed);
+        before.on_disk() == after.on_disk()
+            && before.segments == after.segments
+            && (replayed || before.pages == after.pages)
+    }
+
+    /// A writer died at each step of a commit, each left for the next writer to find.
+    pub mod a_writer_died {
+        use super::super::{Slot, State, Writer};
+
+        fn left(state: &State) -> bool {
+            state.recovery.is_none() && state.writer == Writer::Idle && state.lock.in_progress
+        }
+
+        /// Before any of its record: with or without its pages written, which leave no trace.
+        pub fn before_its_record(state: &State) -> bool {
+            left(state) && state.orphan().is_none() && state.at_tail() != Some(Slot::Torn)
+        }
+
+        /// With part of its record written.
+        pub fn mid_record(state: &State) -> bool {
+            left(state) && state.at_tail() == Some(Slot::Torn)
+        }
+
+        /// With its record whole and nothing published.
+        pub fn before_publishing(state: &State) -> bool {
+            left(state) && state.orphan().is_some()
+        }
+    }
+
+    /// A writer replayed a dead writer's record and published it.
+    pub fn a_dead_writers_record_is_replayed(state: &State) -> bool {
+        state.mended && state.recovery.is_none() && !state.lock.in_progress
+    }
+
+    /// Recovery started from the checkpoint before the newest, because the newest did not verify.
+    pub fn recovery_falls_back(state: &State) -> bool {
+        state.recovery.is_some_and(|at| at.fell_back)
+    }
+
+    /// Recovery started from a checkpoint that was not the empty database and replayed past it.
+    pub fn recovery_replays_after_a_checkpoint(state: &State) -> bool {
+        state.recovery.is_some_and(|at| at.read && at.from != 0 && at.replayed)
+    }
+
+    /// Recovery found a checkpoint of the newest commit and had nothing to replay: what a clean close leaves.
+    pub fn recovery_finds_nothing_to_do(state: &State) -> bool {
+        state.recovery.is_some_and(|at| at.read && at.from != 0 && !at.replayed)
+    }
+
+    /// Recovery read commits from more than one segment.
+    pub fn recovery_reads_across_segments(state: &State) -> bool {
+        state.recovery.is_some_and(|at| at.crossed_segments)
+    }
+
+    /// Recovery started reading at a record whose predecessor was in a segment since deleted.
+    pub fn recovery_starts_mid_chain(state: &State) -> bool {
+        state.recovery.is_some_and(|at| at.mid_chain)
+    }
+
+    /// A deleted segment came back after a power loss, and the database opened.
+    pub fn a_deleted_segment_comes_back(state: &State) -> bool {
+        state.came_back && state.recovery.is_none()
+    }
+
+    /// A segment whose creation was not synced was still there after a power loss, and the database opened.
+    pub fn an_unsynced_segment_stays(state: &State) -> bool {
+        state.stayed && state.recovery.is_none()
+    }
+
+    /// Two checkpoints are under way at once.
+    pub fn two_checkpoints_overlap(state: &State) -> bool {
+        state.checkpointers.iter().all(Option::is_some)
+    }
+
+    /// A commit that was published is gone after a power loss, and the database is open again.
+    pub fn a_power_loss_loses_a_commit(state: &State) -> bool {
+        state.recovery.is_none()
+            && state.spent.power_losses > 0
+            && (1..=state.commits.len() as u8).any(|id| !state.within(id, state.lock.committed))
+    }
+
+    /// A whole commit record lies at or past the tail: one the chain no longer reaches, not yet written over.
+    pub fn a_dead_record_lies_past_the_tail(state: &State) -> bool {
+        let (tail, end) = state.lock.tail;
+        state.recovery.is_none()
+            && state.lock.ready
+            && state.segments.iter().enumerate().skip(tail).any(|(segment, held)| {
+                let from = if segment == tail { end } else { 0 };
+                held.cache
+                    .iter()
+                    .skip(from)
+                    .any(|slot| matches!(slot, Slot::Whole(Record { kind: Kind::Commit(_), .. })))
+            })
+    }
+
+    /// Recovery was itself cut short and ran again.
+    pub fn recovery_is_cut_short(state: &State) -> bool {
+        state.recovery.is_some_and(|at| !at.read) && state.spent.power_losses + state.spent.die_alls >= 2
+    }
+
+    /// A commit made in a later session than the first.
+    pub fn a_commit_follows_a_recovery(state: &State) -> bool {
+        state.commits.iter().any(|born| born.seq.epoch > 0)
+    }
+
+    /// A session was opened and read from before anything was written to start it.
+    pub fn a_session_is_open_and_not_started(state: &State) -> bool {
+        state.recovery.is_none() && state.lock.epoch.is_none()
+    }
+
+    /// A segment has been deleted.
+    pub fn a_segment_is_deleted(state: &State) -> bool {
+        state.recovery.is_none() && state.segments[0].number > 0
+    }
+
+    /// Pages have become reusable past the empty database.
+    pub fn pages_become_reusable(state: &State) -> bool {
+        state.reused != 0
+    }
+
+    /// A reader released a commit.
+    pub fn a_reader_releases(state: &State) -> bool {
+        state.released != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::holds::{self, a_writer_died};
+    use super::{Bounds, Database, Protocol, State};
+    use crate::explore::{Check, Finding, Report};
+
+    const NONE: Bounds =
+        Bounds { commits: 0, checkpoints: 0, deaths: 0, die_alls: 0, power_losses: 0, lying_syncs: 0, segments: 0 };
+
+    /// Everything the claims say, of one database.
+    fn check(database: &Database) -> Check<'_, Database> {
+        Check::new(database)
+            .may_end(holds::at_rest)
+            .always("every crash opens", holds::every_crash_opens)
+            .always("no sequence number is issued twice", holds::no_sequence_number_is_issued_twice)
+            .always("what is acknowledged durable is on disk", holds::what_is_acknowledged_is_on_disk)
+            .step("no acknowledged commit is lost", holds::no_acknowledged_commit_is_lost)
+            .step("nothing released is lost", holds::nothing_released_is_lost)
+            .step("only a power loss loses a commit", holds::only_a_power_loss_loses_a_commit)
+            .step("a published commit is not taken back", holds::a_published_commit_is_not_taken_back)
+            .step("an open syncs nothing", holds::an_open_syncs_nothing)
+            .limit(16_000_000)
+    }
+
+    fn design(bounds: Bounds) -> Database {
+        Database { protocol: Protocol::DESIGN, bounds, checkpointers: 1 }
+    }
+
+    /// The run held, and how much it visited is said where `--nocapture` shows it.
+    fn held(name: &str, report: Report<Database>) {
+        report.assert_holds();
+        eprintln!("journal: {name}: {} states, depth {}", report.states, report.depth);
+    }
+
+    fn rests_or_refuses(state: &State) -> bool {
+        holds::at_rest(state) || !holds::every_crash_opens(state)
+    }
+
+    /// One property alone, so that a run without a rule says which claim that rule holds up.
+    fn always(database: &Database, property: &'static str, holds: fn(&State) -> bool) -> String {
+        broken(Check::new(database).may_end(rests_or_refuses).always(property, holds).limit(16_000_000).run())
+    }
+
+    fn step(database: &Database, property: &'static str, holds: fn(&State, &super::Action, &State) -> bool) -> String {
+        broken(Check::new(database).may_end(rests_or_refuses).step(property, holds).limit(16_000_000).run())
+    }
+
+    /// The property a run broke and how it got there, or what else the run found.
+    fn broken(report: Report<Database>) -> String {
+        match &report.finding {
+            Finding::Broken { property, trace } => {
+                eprintln!("journal: broken: {property}, in {} steps", trace.steps.len());
+                for (action, _) in &trace.steps {
+                    eprintln!("journal:   {action:?}");
+                }
+                (*property).to_string()
+            }
+            _ => report.to_string(),
+        }
+    }
+
+    fn without(rule: fn(&mut Protocol), bounds: Bounds) -> Database {
+        let mut protocol = Protocol::DESIGN;
+        rule(&mut protocol);
+        Database { protocol, bounds, checkpointers: 1 }
+    }
+
+    // holds: commit.durable-prefix
+    // holds: commit.durable-after-sync
+    // holds: sequence.never-reissued
+    #[test]
+    fn a_process_dying_at_any_step_loses_nothing() {
+        let database = design(Bounds { commits: 3, checkpoints: 2, deaths: 2, die_alls: 1, ..NONE });
+        let report = check(&database)
+            .sometimes("a writer died before its record", a_writer_died::before_its_record)
+            .sometimes("a writer died mid-record", a_writer_died::mid_record)
+            .sometimes("a writer died before publishing", a_writer_died::before_publishing)
+            .sometimes("a dead writer's record is replayed", holds::a_dead_writers_record_is_replayed)
+            .sometimes("recovery replays after a checkpoint", holds::recovery_replays_after_a_checkpoint)
+            .sometimes("recovery finds nothing to do", holds::recovery_finds_nothing_to_do)
+            .sometimes("a session is open and not started", holds::a_session_is_open_and_not_started)
+            .sometimes("pages become reusable", holds::pages_become_reusable)
+            .sometimes("a reader releases", holds::a_reader_releases)
+            .run();
+        held("deaths", report);
+    }
+
+    // holds: commit.durable-prefix
+    // holds: commit.durable-after-sync
+    // holds: sequence.never-reissued
+    #[test]
+    fn a_power_loss_at_any_step_opens_to_a_durable_prefix() {
+        let database = design(Bounds { commits: 3, checkpoints: 2, deaths: 1, power_losses: 1, ..NONE });
+        let report = check(&database)
+            .sometimes("recovery replays after a checkpoint", holds::recovery_replays_after_a_checkpoint)
+            .sometimes("a power loss loses a commit", holds::a_power_loss_loses_a_commit)
+            .sometimes("a commit follows a recovery", holds::a_commit_follows_a_recovery)
+            .sometimes("a writer died mid-record", a_writer_died::mid_record)
+            .sometimes("pages become reusable", holds::pages_become_reusable)
+            .sometimes("a dead record lies past the tail", holds::a_dead_record_lies_past_the_tail)
+            .sometimes("a reader releases", holds::a_reader_releases)
+            .run();
+        held("one power loss", report);
+    }
+
+    // holds: commit.durable-prefix
+    // holds: sequence.never-reissued
+    #[test]
+    fn a_second_crash_during_or_after_recovery_opens_to_a_durable_prefix() {
+        let database = design(Bounds { commits: 3, checkpoints: 1, die_alls: 1, power_losses: 2, ..NONE });
+        let report = check(&database)
+            .sometimes("recovery is cut short", holds::recovery_is_cut_short)
+            .sometimes("a commit follows a recovery", holds::a_commit_follows_a_recovery)
+            .sometimes("a power loss loses a commit", holds::a_power_loss_loses_a_commit)
+            .sometimes("a dead record lies past the tail", holds::a_dead_record_lies_past_the_tail)
+            .run();
+        held("two power losses", report);
+    }
+
+    // holds: commit.durable-prefix
+    // holds: checkpoint.stalled-blocks-none
+    #[test]
+    fn two_checkpointers_need_no_protocol_between_them() {
+        let bounds = Bounds { commits: 3, checkpoints: 2, deaths: 1, power_losses: 1, ..NONE };
+        let database = Database { checkpointers: 2, ..design(bounds) };
+        let report = check(&database)
+            .sometimes("two checkpoints overlap", holds::two_checkpoints_overlap)
+            .sometimes("pages become reusable", holds::pages_become_reusable)
+            .run();
+        held("two checkpointers", report);
+    }
+
+    // holds: commit.durable-prefix
+    #[test]
+    fn a_journal_in_two_segments_opens_to_a_durable_prefix() {
+        let bounds = Bounds { commits: 3, checkpoints: 1, power_losses: 1, segments: 1, ..NONE };
+        let report = check(&design(bounds))
+            .sometimes("recovery reads across segments", holds::recovery_reads_across_segments)
+            .sometimes("a power loss loses a commit", holds::a_power_loss_loses_a_commit)
+            .sometimes("a dead record lies past the tail", holds::a_dead_record_lies_past_the_tail)
+            .run();
+        held("two segments", report);
+    }
+
+    /// Segments are deleted, and a deletion that did not reach the disk leaves one behind. Whichever come back, the
+    /// database opens to a durable prefix, reading from the middle of the chain.
+    // holds: commit.durable-prefix
+    #[test]
+    fn a_deleted_segment_that_comes_back_changes_nothing() {
+        let bounds = Bounds { commits: 2, checkpoints: 2, power_losses: 1, segments: 2, ..NONE };
+        let report = check(&design(bounds))
+            .sometimes("a segment is deleted", holds::a_segment_is_deleted)
+            .sometimes("a deleted segment comes back", holds::a_deleted_segment_comes_back)
+            .sometimes("an unsynced segment stays", holds::an_unsynced_segment_stays)
+            .sometimes("recovery starts mid-chain", holds::recovery_starts_mid_chain)
+            .sometimes("recovery reads across segments", holds::recovery_reads_across_segments)
+            .run();
+        held("deleted segments", report);
+    }
+
+    // holds: open.syncs-nothing
+    #[test]
+    fn an_open_after_every_process_died_reads_the_page_cache_and_loses_nothing() {
+        let bounds = Bounds { commits: 2, checkpoints: 2, die_alls: 1, power_losses: 1, ..NONE };
+        let report = check(&design(bounds))
+            .sometimes("recovery finds nothing to do", holds::recovery_finds_nothing_to_do)
+            .sometimes("a session is open and not started", holds::a_session_is_open_and_not_started)
+            .run();
+        held("every process dying, then the power", report);
+    }
+
+    /// A sync of the data file that lies, once: the checkpoint recorded after it does not verify, and recovery
+    /// starts from the one before. Nothing acknowledged is lost, because no commit's durability rests on the data
+    /// file.
+    // holds: commit.durable-prefix
+    #[test]
+    fn a_sync_of_the_data_file_that_lies_costs_a_longer_replay() {
+        let bounds = Bounds { commits: 3, checkpoints: 3, deaths: 1, power_losses: 1, lying_syncs: 1, ..NONE };
+        let report = check(&design(bounds)).sometimes("recovery falls back", holds::recovery_falls_back).run();
+        held("a lying sync of the data file", report);
+    }
+
+    #[test]
+    fn a_lying_sync_loses_the_database_if_pages_were_reusable_up_to_the_newest_checkpoint() {
+        let bounds = Bounds { commits: 3, checkpoints: 2, power_losses: 1, lying_syncs: 1, ..NONE };
+        let database = without(|rules| rules.trimmed_to_previous_checkpoint = false, bounds);
+        assert_eq!(always(&database, "every crash opens", holds::every_crash_opens), "every crash opens");
+    }
+
+    #[test]
+    fn trimming_to_the_newest_checkpoint_is_safe_while_every_sync_is_honest() {
+        let bounds = Bounds { commits: 3, checkpoints: 2, deaths: 1, power_losses: 1, ..NONE };
+        let database = without(|rules| rules.trimmed_to_previous_checkpoint = false, bounds);
+        held("trimmed to the newest", check(&database).run());
+    }
+
+    /// The previous checkpoint covers one that does not verify. It does not cover a protocol that records every
+    /// checkpoint before its sync: the next checkpoint lets pages go that the one before still needed.
+    #[test]
+    fn a_checkpoint_recorded_before_its_sync_every_time_is_refused() {
+        let bounds = Bounds { commits: 3, checkpoints: 3, deaths: 1, power_losses: 1, ..NONE };
+        let database = without(|rules| rules.data_synced_before_checkpoint_record = false, bounds);
+        assert_eq!(always(&database, "every crash opens", holds::every_crash_opens), "every crash opens");
+    }
+
+    #[test]
+    fn a_reader_that_starts_at_the_lowest_segment_is_led_astray_by_one_that_came_back() {
+        let bounds = Bounds { commits: 2, checkpoints: 2, power_losses: 1, segments: 2, ..NONE };
+        let database = without(|rules| rules.read_from_the_newest_run = false, bounds);
+        let report = check(&database).run();
+        assert!(matches!(report.finding, Finding::Broken { .. }), "{report}");
+        broken(report);
+    }
+
+    /// A creation that is not synced is there or not after a power loss. Two made at once can leave the second
+    /// without the first, and the newest run is then an empty segment with the whole database behind a gap.
+    #[test]
+    fn two_segments_made_at_once_can_leave_a_gap_that_hides_the_database() {
+        let bounds = Bounds { power_losses: 1, segments: 2, ..NONE };
+        let database = without(|rules| rules.segments_made_one_at_a_time = false, bounds);
+        assert_eq!(always(&database, "every crash opens", holds::every_crash_opens), "every crash opens");
+    }
+
+    #[test]
+    fn without_an_epoch_record_a_sequence_number_lost_to_a_power_loss_is_issued_again() {
+        let database = without(|rules| rules.epoch_per_session = false, Bounds { commits: 2, power_losses: 1, ..NONE });
+        let property = "no sequence number is issued twice";
+        assert_eq!(always(&database, property, holds::no_sequence_number_is_issued_twice), property);
+    }
+
+    #[test]
+    fn an_epoch_record_not_synced_before_the_first_commit_is_started_twice() {
+        let bounds = Bounds { commits: 2, power_losses: 2, ..NONE };
+        let database = without(|rules| rules.epoch_synced_before_first_commit = false, bounds);
+        let property = "no sequence number is issued twice";
+        assert_eq!(always(&database, property, holds::no_sequence_number_is_issued_twice), property);
+    }
+
+    #[test]
+    fn a_segment_used_before_its_creation_is_synced_takes_acknowledged_commits_with_it() {
+        let bounds = Bounds { commits: 2, power_losses: 1, segments: 1, ..NONE };
+        let database = without(|rules| rules.segment_durable_before_use = false, bounds);
+        let property = "what is acknowledged durable is on disk";
+        assert_eq!(always(&database, property, holds::what_is_acknowledged_is_on_disk), property);
+    }
+
+    #[test]
+    fn a_segment_left_without_a_seal_hides_the_next_one_behind_what_did_not_verify() {
+        let bounds = Bounds { commits: 3, power_losses: 1, segments: 1, ..NONE };
+        let database = without(|rules| rules.segment_sealed_before_roll = false, bounds);
+        let property = "what is acknowledged durable is on disk";
+        assert_eq!(always(&database, property, holds::what_is_acknowledged_is_on_disk), property);
+    }
+
+    #[test]
+    fn a_sync_that_publishes_what_it_finds_acknowledges_a_record_not_on_disk() {
+        let database = without(|rules| rules.sync_publishes_what_it_noted = false, Bounds { commits: 2, ..NONE });
+        let property = "what is acknowledged durable is on disk";
+        assert_eq!(always(&database, property, holds::what_is_acknowledged_is_on_disk), property);
+    }
+
+    #[test]
+    fn without_the_in_progress_word_a_dead_writers_record_is_left_unpublished_in_the_chain() {
+        let database = without(|rules| rules.in_progress_word = false, Bounds { commits: 2, deaths: 1, ..NONE });
+        let report = check(&database).run();
+        assert!(matches!(report.finding, Finding::Broken { .. }), "{report}");
+        broken(report);
+    }
+
+    #[test]
+    fn a_tail_that_steps_over_a_torn_record_loses_a_commit_with_the_power_on() {
+        let bounds = Bounds { commits: 2, deaths: 1, die_alls: 1, ..NONE };
+        let database = without(|rules| rules.torn_record_written_over = false, bounds);
+        let property = "only a power loss loses a commit";
+        assert_eq!(step(&database, property, holds::only_a_power_loss_loses_a_commit), property);
+    }
+
+    #[test]
+    fn without_the_output_gate_what_a_reader_released_is_lost() {
+        let database = without(|rules| rules.output_gate = false, Bounds { commits: 1, power_losses: 1, ..NONE });
+        let property = "nothing released is lost";
+        assert_eq!(step(&database, property, holds::nothing_released_is_lost), property);
+    }
+}

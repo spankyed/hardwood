@@ -92,13 +92,19 @@ const CLAIMS: &[Claim] = &[
         &[by(0, Model), by(2, Sim)],
     ),
     claim(
+        "open.syncs-nothing",
+        "An open syncs nothing, and where it has nothing to replay it writes nothing.",
+        &[by(0, Model), by(2, Sim)],
+    ),
+    claim(
         "sequence.never-reissued",
         "A sequence number is never issued twice, across any recovery.",
         &[by(0, Model), by(2, Sim)],
     ),
     claim(
         "replay.spares-staged-extents",
-        "Replay never allocates over an extent a staged big value has reserved.",
+        "Replay never gives a commit an extent a staged value was written into, and no extent is left held by a \
+         writer that is gone.",
         &[by(0, Model), by(4, Sim)],
     ),
     // What the design assumes of each system: a probe that runs on it, not a sentence about it.
@@ -186,7 +192,7 @@ const CLAIMS: &[Claim] = &[
     claim(
         "reader.expired-reads-nothing-reused",
         "A reader whose lease has expired never returns bytes of a page that was reused.",
-        &[by(2, Sim)],
+        &[by(0, Model), by(2, Sim)],
     ),
     claim(
         "death.leaves-nothing",
@@ -199,14 +205,14 @@ const CLAIMS: &[Claim] = &[
         "tracked.misses-nothing",
         "If running a tracked read again after a commit gives a different result, its ranges meet that commit's \
          dirty ranges.",
-        &[by(3, Sim)],
+        &[by(2, Model), by(3, Sim)],
     ),
     // Big values and derived trees.
     claim(
         "derived.equals-rebuild",
         "A tree that is not journaled, brought forward by stamp after any crash, equals its rebuild from the trees \
          it is derived from.",
-        &[by(4, Sim)],
+        &[by(3, Model), by(4, Sim)],
     ),
     claim(
         "value.append-writes-its-tail",

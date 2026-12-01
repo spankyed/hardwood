@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
+use std::rc::Rc;
 
 /// A system small enough to visit every state of.
 pub trait Model {
@@ -119,15 +120,16 @@ impl<'m, M: Model> Check<'m, M> {
         while next < seen.states.len() {
             let from = next;
             next += 1;
-            let state = seen.states[from].clone();
-            let actions = self.model.actions(&state);
-            if actions.is_empty() && !self.may_end.as_ref().is_some_and(|ends| ends(&state)) {
+            let state = Rc::clone(&seen.states[from]);
+            let state = &*state;
+            let actions = self.model.actions(state);
+            if actions.is_empty() && !self.may_end.as_ref().is_some_and(|ends| ends(state)) {
                 let trace = seen.trace(from);
                 return seen.report(Finding::Stuck { trace });
             }
             for action in actions {
-                let to = self.model.apply(&state, &action);
-                if let Some((property, _)) = self.steps.iter().find(|(_, holds)| !holds(&state, &action, &to)) {
+                let to = self.model.apply(state, &action);
+                if let Some((property, _)) = self.steps.iter().find(|(_, holds)| !holds(state, &action, &to)) {
                     let mut trace = seen.trace(from);
                     trace.steps.push((action, to));
                     return seen.report(Finding::Broken { property, trace });
@@ -155,7 +157,7 @@ impl<'m, M: Model> Check<'m, M> {
 
     /// What a state reached for the first time is held to.
     fn arrive(&self, seen: &Seen<M>, at: usize, reached: &mut [bool]) -> Option<Finding<M>> {
-        let state = &seen.states[at];
+        let state = &*seen.states[at];
         for (hit, (_, holds)) in reached.iter_mut().zip(&self.sometimes) {
             *hit = *hit || holds(state);
         }
@@ -166,17 +168,19 @@ impl<'m, M: Model> Check<'m, M> {
 
 /// Every state reached so far, and how each was first reached.
 struct Seen<M: Model> {
-    states: Vec<M::State>,
+    /// Each state is held once, and shared with the index that finds it again.
+    states: Vec<Rc<M::State>>,
     came_from: Vec<Option<(usize, M::Action)>>,
     depth: Vec<usize>,
-    index: HashMap<M::State, usize>,
+    index: HashMap<Rc<M::State>, usize>,
 }
 
 impl<M: Model> Seen<M> {
     fn add(&mut self, state: M::State, came_from: Option<(usize, M::Action)>) -> usize {
         let at = self.states.len();
         let depth = came_from.as_ref().map_or(0, |(from, _)| self.depth[*from] + 1);
-        self.index.insert(state.clone(), at);
+        let state = Rc::new(state);
+        self.index.insert(Rc::clone(&state), at);
         self.states.push(state);
         self.came_from.push(came_from);
         self.depth.push(depth);
@@ -186,11 +190,11 @@ impl<M: Model> Seen<M> {
     fn trace(&self, mut at: usize) -> Trace<M> {
         let mut steps = Vec::new();
         while let Some((from, action)) = &self.came_from[at] {
-            steps.push((action.clone(), self.states[at].clone()));
+            steps.push((action.clone(), (*self.states[at]).clone()));
             at = *from;
         }
         steps.reverse();
-        Trace { start: self.states[at].clone(), steps }
+        Trace { start: (*self.states[at]).clone(), steps }
     }
 
     fn report(self, finding: Finding<M>) -> Report<M> {

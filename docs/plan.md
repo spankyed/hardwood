@@ -15,11 +15,13 @@ replace them with numbers.
 
 The design has had one independent adversarial review and no implementation. That review found the first draft
 unsound in six places: large commits, big values under replay, stamps under structural change, reissued sequence
-numbers, index trees across a recovery, and the text tail as a read set. Each is fixed in the design. The models have since
-checked four of those fixes, each by running the design without it: large commits, big values under replay, stamps
-under structural change, and reissued sequence numbers. The other two, index trees across a recovery and the text
-tail as a read set, have no model: they are claims of stage 4 and of elmdb's v3. The models also found the design
-wrong or silent in eight more places, listed under [What the models found](#what-the-models-found).
+numbers, index trees across a recovery, and the text tail as a read set. Each was fixed in the design.
+
+The models then found the design wrong or silent in eight more places, and those eight had two causes. The commit
+protocol was redesigned to remove both, modelled again, and is what [design.md](design.md) now describes: the
+journal is the only root, nothing is too large for it, and replay is checked by a content hash.
+[What the models found](#what-the-models-found) has both rounds. Two of the review's six points, index trees across
+a recovery and the text tail as a read set, still have no model: they are claims of stage 4 and of elmdb's v3.
 
 ## Two tracks, and the rule between them
 
@@ -85,6 +87,10 @@ Every gate is this repository's to hold, since nothing outside it runs on the ke
 part a check here cannot compute is stage 5's "settled against v3's design": that is passed by v3's design saying, in
 elmdb's repository, that the door and the format serve it as they are.
 
+A protocol has a model before its stage starts: the ledger asks for the model by the gate of the stage before the
+one that builds it. The first design passed an adversarial review and then failed its models in eight places, so no
+review stands in for one.
+
 From stage 1 on, mutation testing over the kernel is part of every gate: a surviving mutant is killed by a check or
 listed with its reason.
 
@@ -112,35 +118,77 @@ LMDB.
 
 The models are in `crates/models`, one file a protocol, each visiting every state within bounds its tests give.
 Every rule of the design a model depends on is a field that can be turned off, and a test turns each off and asserts
-the explorer finds the break. These are the places where the design as first written did not survive that, and what
-it says now. Each is in [design.md](design.md).
+the explorer finds the break.
 
-| Where | What was wrong or unsaid | What the design says now | The test that shows it |
-| --- | --- | --- | --- |
-| Checkpoint | A checkpoint noted the committed commit and synced only the data file, so its meta could name a journal position the disk did not have. After a power loss the data file was ahead of its own journal, which recovery refuses | The journal is made durable through the checkpoint's commit before its meta is installed | `commit`: a checkpoint ahead of the durable journal is refused after a power loss |
-| Checkpoint | "The meta is installed by compare-and-put of the checkpoint sequence number" loses the database under two checkpointers, in each of the three ways it can be read | An install is marked pending under the writer lock, and any process finishes a pending one before its own | `checkpoint`: three tests, one a reading |
-| Durability | Which number a sync publishes as durable was not said. Publishing the one it finds when it returns acknowledges a record that is not on disk | It publishes the committed number it noted before it began | `commit`: a sync that publishes what it finds |
-| Recovery | On the boot the processes died in, recovery read a meta from the page cache that had never reached the disk, then overwrote the only durable one | Recovery syncs both files before it reads them | `commit`: recovery that trusts the page cache |
-| Recovery | What happens when the newest meta's pages do not verify was not said | The database is refused: the other meta's journal is gone, so it is no fallback | Stated; a crash cannot cause it once the data file is synced before the meta |
-| Staged values | "An unlinked reservation is reclaimed at the next checkpoint" frees one that is still being filled | It is freed only when its writer is dead: by a commit while others live, and by recovery | `extents`: a checkpoint that frees every unlinked reservation |
-| Staged values | Reserving the tail's extents once before replay is undone as soon as a freed reservation is in the tail. Withholding every extent the tail names leaves replay with nowhere to put a commit | An extent is kept for the record that names it while that record is still ahead | `extents`: reserving once is undone; keeping replay off every extent |
-| Stamps | A root with one child left gives way to that child, whose page is older than the delete that caused it. Nothing said that counts as a root swap | The catalog's swap stamp moves whenever the root becomes a page the commit did not write | `stamps`: without the root swap stamp a collapsed root hides what was beside it |
+**The first round** modelled the design as it stood after the review: two checkpoint metas in the data file, a
+journal beside them, large commits as barriers, and reserved extents. It did not survive in eight places:
 
-One more thing the models show is a cost, not a fault. A large commit is published before any checkpoint holds it,
-and replay cannot make it again. If every process dies in that window, it and every commit after it are lost with
-the power on throughout. None of them was acknowledged durable, so no claim is broken; `commit` has a test that
-records it, and what to do about the window is an open question below.
+| Where | What was wrong or unsaid |
+| --- | --- |
+| Checkpoint | Its meta could name a journal position the disk did not have, and recovery then refused the database |
+| Checkpoint | "Installed by compare-and-put of the checkpoint sequence number" lost the database under two checkpointers, in each of the three ways it can be read |
+| Durability | Which number a sync publishes was not said, and publishing the one it finds when it returns acknowledges a record that is not on disk |
+| Recovery | On the boot the processes died in, it trusted a meta that had never reached the disk and overwrote the only durable one |
+| Recovery | What happens when the newest meta's pages do not verify was not said |
+| Staged values | "An unlinked reservation is reclaimed at the next checkpoint" freed one that was still being filled |
+| Staged values | Reserving the tail's extents once before replay was undone by a freed reservation, and withholding all of them left replay with nowhere to put a commit |
+| Stamps | A root that gives way to its one remaining child was not counted as a root swap |
 
-What the models do not cover: a failed sync or write, damage to the medium, merges of half-empty leaves, extents of
-more than one unit, and more than two of anything.
+It also showed a cost. A large commit was published before any checkpoint held it and could not be replayed, so if
+every process died in that window it was lost, with every commit after it, power on or off. And it had a flaw of
+its own: it let the next writer finish a dead writer's large commit, whose record had nothing to finish it from.
+
+**Two causes ran through those.** There were two durable roots, the metas and the journal, kept in step by an order
+of syncs. And replay decided again where a commit's pages went, so rules were needed to keep it off what it must
+not touch. The second round removed the first cause and shrank the second:
+
+| Change | What it removes |
+| --- | --- |
+| The journal is the only root: a checkpoint is a record in it | The metas, their alternation, the install protocol between checkpointers, a meta ahead of its journal, recovery overwriting the only durable meta |
+| No commit is too large: content is in a record of any size, or in staged extents a record names | Barriers, their rule for acknowledgement, the window in which a large commit could be lost, the record nobody could finish |
+| Pages are written before the record | "Committed or unknown" after a failed page write, which now fails before the commit point |
+| A staged value's extents are leased in the lock file, not reserved by a record | The reservation left by a dead writer, the commit that frees it, and both ways replay went wrong around it |
+| An epoch record starts each session, synced before its first commit | The checkpoint recovery had to write and sync before it could open |
+| Every record carries a content hash, and replay compares it | Replay that is only believed to give the live state |
+| The catalog entry is stamped like any branch entry | The root swap and the root collapse as cases of their own |
+
+What the second round's models found, each now a rule in [design.md](design.md) with a test that removes it:
+
+| Where | What the model showed | The test |
+| --- | --- | --- |
+| Journal segments | The chain must leave a segment by a seal record. Otherwise what did not verify in the rest of an old segment hides the next one, and commits acknowledged there are unreachable | `journal`: a segment left without a seal |
+| Journal segments | A segment used before its creation is synced takes acknowledged commits with it | `journal`: a segment used before its creation is synced |
+| Sessions | The epoch record must be synced before the session's first commit, or the same epoch starts twice | `journal`: an epoch record not synced before the first commit |
+| Checkpoints | Keeping the previous checkpoint covers one checkpoint that does not verify. It does not cover a kernel that records every checkpoint before its sync | `journal`: a sync of the data file that lies; a checkpoint recorded before its sync every time |
+| Journal segments | A segment whose creation was not synced can be there after a power loss, as a deleted one can be back. Two made at once then leave a gap, and the newest run is an empty segment with the database behind it. Found in review | `journal`: two segments made at once |
+| Journal segments | A deleted segment can be back after a power loss, and a reader that starts at the lowest segment there is stops at it and loses everything after. Found in review: the model had been handing the reader its starting point | `journal`: a reader that starts at the lowest segment |
+| Commit | The writer that finds a dead writer's whole record has no roots to publish, since the dead writer published none and a record names no pages. It replays the record. Found in review: in the model a commit was only a number | `journal`: a process dying at any step, where a dead writer's record is replayed |
+| Staged values | An extent given out as soon as it is freed is overwritten under a link the journal still holds | `staging`: an extent given out as soon as it is freed |
+| Staged values | Replay must keep an extent for the link still ahead that names it, across any number of recoveries of one tail | `staging`: replay that keeps nothing back |
+
+And what they show holds that the first design could not: two checkpointers with no protocol between them; an open
+that syncs nothing and, after a clean close, writes nothing; every commit a reader saw surviving every process
+dying; no extent left held by a writer that is gone.
+
+What the models do not cover: a failed write, a sync of the journal that lies, damage to the medium, a record that
+spans segments, merges of half-empty leaves, extents of more than one unit, and more than two of anything. The
+content hash is a check made at run time, not an ordering, so no model has it.
 
 ## Open questions
 
 Not claims yet: each needs a decision before it can be one.
 
-- A large commit is visible and not recoverable until a checkpoint holds it. Whether it forces that checkpoint at
-  once, or is not published until the checkpoint is durable, which would hold the writer lock across a sync for
-  that one commit.
+- What keeping the previous checkpoint costs in journal and in freed pages held back, on an apack-shaped trace.
+- How a new segment's creation is made durable on each system. A sync of the directory does it on Linux and macOS;
+  what Windows promises needs finding out, since no probe can show durability.
+- How wide the content hash is, and the checksum a link record holds for its extents.
+- A sync of the journal that fails or lies. It is where databases have lost data, and no model has it yet.
+- How a record larger than a segment crosses segments, given that the chain leaves a segment only by a seal.
+- Whether each record should carry the durable sequence number known when it was appended. A whole record past
+  the point reading stopped, saying the missing one was durable, would then show damage where today the session
+  writes over the evidence.
+- The staging model has one checkpoint and no fall back. The rule that a freed extent waits until the checkpoint
+  before the newest is in the design and in `reclaim`, and not yet in a model with staged values.
 - Tail-merge exactness: that BM25 statistics and vector recall are the same with a tail as without.
 - How long a reader lease should be, and whether expiry should be opt-in at first.
 - One commit across two databases. The journal makes a prepare phase possible; whether apack wants it or would
@@ -160,6 +208,11 @@ Not claims yet: each needs a decision before it can be one.
 | --- | --- | --- |
 | The kernel never runs under elmdb v2. elmdb meets it once, as v3, after v2 has landed (2026-11-30; the first plan put it behind v2's `KvStore` at a stage of its own) | That stage needed an adapter that copied values and transcoded keys, a replacement for v2's durability gate, and reader leases switched off: glue that ships, is deleted one stage later, and bends the door toward an interface made for LMDB. It also tied v2's landing to the kernel's schedule. Alone, the kernel is shaped by what a consumer needs and not by what v2 happens to call | v2 on LMDB proving unshippable for a reason only the kernel removes. Then the question is reopened with that reason named |
 | Exemplars stand in for the consumer until v3's design exists | Without v2 running on it, nothing else would use the door before it is finished | None foreseen; v3's design adds to them and does not replace them |
+| The journal is the only root. A checkpoint is a record in it, and the data file has no meta (2026-11-30; the first design had two metas) | Five of the first round's eight findings were the order of syncs between two roots going wrong. With one root there is no such order, and nothing recovery depends on is written in place | The previous checkpoint's journal and pages proving too much to hold; then the choice is between that and refusing a database whose newest checkpoint does not verify |
+| No large commits. Content is journaled at any size, or staged and linked | A record without operations cannot be replayed, and everything else about it was a rule for living with that | A transaction that edits so much in place that its journal bytes cannot be paid; then it is built aside and swapped in |
+| Replay is logical and checked by a content hash, not bit for bit | Bit-exact replay would make page layout part of the format, every fix to the tree a format change, and a crash followed by an update unopenable | None foreseen |
+| A staged value's extents are leased in the lock file | A reservation that is durable outlives its writer and has to be found and freed. One that is not durable cannot | A writer that must survive its own process, which nothing needs |
+| An open syncs nothing | Every cold open paid several flushes, including the ones that found nothing wrong | None foreseen |
 | Protocol models are Rust, visited by an explorer in this repository (`crates/models`), not TLA+ or P | A counterexample is a list of actions in the language the simulator is written in, so it can be replayed against the kernel as a test. Models run in `cargo test` with no second toolchain, and the explorer has no dependency | A property that needs fairness or liveness, which the explorer cannot state. Then that one model is written in TLA+ beside its Rust twin |
 | The ledger is Rust (`xtask/src/claims.rs`), not a data file | The compiler checks its shape, and the tooling stays free of a parser and so of every dependency | Another tool needing to read it. `docs/claims.md` is the rendering for readers |
 | What holds a claim is found in the tree, never declared | A declared status drifts; a found one cannot say more than is there | None foreseen |
