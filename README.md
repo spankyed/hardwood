@@ -8,12 +8,11 @@ they touched, and values of any size read in place.
 It is built alone, first for [elmdb](https://github.com/spankyed/elmdb), which moves onto it as its v3, and is meant
 to serve projects that are not elmdb.
 
-**It is built in stages, and stores nothing yet that outlives the process.** What is built is the tree and its page store, on a
-simulated file, with the root of the database held in memory: the file it writes to is in memory too, and nothing reads one
-back. Nothing can open a database from a file: that is the
-commit journal, checkpoints and recovery, which are stage 2, and the door (`Db::open`) comes with them.
-[docs/plan.md](docs/plan.md) says which stage is in progress and what closes it, and
-[docs/claims.md](docs/claims.md) says what holds each claim so far.
+**It is built in stages, and stores nothing yet that outlives the process.** What is built is the tree and its page
+store, on a simulated file, with the root of the database held in memory: the file it writes to is in memory too,
+and nothing reads one back. Nothing can open a database from a file: that is the commit journal, checkpoints and
+recovery, which are stage 2, and the door (`Db::open`) comes with them. [docs/plan.md](docs/plan.md) says which
+stage is in progress and what closes it, and [docs/claims.md](docs/claims.md) says what holds each claim so far.
 
 What is here:
 
