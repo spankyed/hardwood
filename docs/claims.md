@@ -21,7 +21,7 @@ Stage 1 is in progress.
 | `journal.volume` | On a trace shaped like apack's production file, the journal's bytes per commit are below what the data file would have written for the same commits. | a record | `records/journal.volume.md` |
 | `page.size` | The page size is chosen from readings at 4, 8 and 16 KiB on Apple Silicon. | a record | `records/page.size.md` |
 | `commit.durable-prefix` | Any crash opens to a committed prefix no older than the last durable acknowledgement, with a writer dying at any step of commit, checkpoint or recovery. | a model | `crates/models/src/journal.rs` |
-| `commit.durable-after-sync` | No commit is acknowledged durable before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a model | `crates/models/src/journal.rs` |
+| `commit.durable-after-sync` | No commit is acknowledged durable, or published as durable by a recovery, before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a model | `crates/models/src/journal.rs` |
 | `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a model | `crates/models/src/reclaim.rs` |
 | `stamp.covers-change` | Where `changed_since(range, S)` says no, the range holds what it held at snapshot S, across leaf removal, range delete and root swap. | a model | `crates/models/src/stamps.rs` |
 | `checkpoint.stalled-blocks-none` | A checkpointer stalled or dead at any step keeps no other process from checkpointing. | a model | `crates/models/src/journal.rs` |
@@ -47,7 +47,7 @@ Stage 1 is in progress.
 
 ## Stage 1 · Tree and page store
 
-7 of 13 held.
+7 of 14 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -62,6 +62,7 @@ Stage 1 is in progress.
 | `tree.matches-lmdb` | The tree answers as LMDB does on any sequence of operations both have. | a simulation | nothing yet |
 | `summary.exact` | Counts and registered summaries equal a plain scan after any sequence of operations. | a simulation | nothing yet |
 | `space.every-page-accounted` | Every page is exactly one of meta, reachable from a held root, queued, or free. | a simulation | nothing yet |
+| `space.commit-in-runs` | A commit's pages are taken from free space in runs: all in one where a free extent holds them, and in no more than the free space forces where none does. | a simulation | nothing yet |
 | `file.any-bytes-safe` | No file contents cause a panic, undefined behaviour or an allocation the file's size does not bound. | a fuzz target | nothing yet |
 | `format.golden` | Every on-disk encoding has golden bytes, and a changed byte without a version change fails. | a simulation | nothing yet |
 
@@ -72,7 +73,7 @@ Stage 1 is in progress.
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `commit.durable-prefix` | Any crash opens to a committed prefix no older than the last durable acknowledgement, with a writer dying at any step of commit, checkpoint or recovery. | a simulation | nothing yet |
-| `commit.durable-after-sync` | No commit is acknowledged durable before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a simulation | nothing yet |
+| `commit.durable-after-sync` | No commit is acknowledged durable, or published as durable by a recovery, before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a simulation | nothing yet |
 | `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a simulation | nothing yet |
 | `checkpoint.stalled-blocks-none` | A checkpointer stalled or dead at any step keeps no other process from checkpointing. | a simulation | nothing yet |
 | `open.syncs-nothing` | An open syncs nothing, and where it has nothing to replay it writes nothing. | a simulation | nothing yet |

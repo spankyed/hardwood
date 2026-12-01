@@ -71,8 +71,8 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "commit.durable-after-sync",
-        "No commit is acknowledged durable before its journal record is synced, and a snapshot gives its sequence \
-         number, so output can be held until what it read is durable.",
+        "No commit is acknowledged durable, or published as durable by a recovery, before its journal record is \
+         synced, and a snapshot gives its sequence number, so output can be held until what it read is durable.",
         &[by(0, Model), by(2, Sim)],
     ),
     claim(
@@ -266,6 +266,12 @@ const CLAIMS: &[Claim] = &[
     claim(
         "space.every-page-accounted",
         "Every page is exactly one of meta, reachable from a held root, queued, or free.",
+        &[by(1, Sim)],
+    ),
+    claim(
+        "space.commit-in-runs",
+        "A commit's pages are taken from free space in runs: all in one where a free extent holds them, and in no \
+         more than the free space forces where none does.",
         &[by(1, Sim)],
     ),
     claim(

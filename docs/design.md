@@ -27,7 +27,7 @@ A database is one data file of fixed-size pages, a journal beside it, and a lock
 
 **Files**
 
-- **Data file.** A header written once, with a magic value, the format version and the page size, then pages. An unknown version is refused. It holds nothing that says where the database is; that is the journal's. Page size is chosen at creation and doesn't follow the OS.
+- **Data file.** A header written once, with a magic value, the format version and the page size, then pages. An unknown version is refused. It holds nothing that says where the database is; that is the journal's. Page size is chosen at creation and doesn't follow the OS. It is 4 KiB unless a database is made with another: a small page writes least for a commit, and with a commit's pages in runs it is also the one a checkpoint syncs fastest (`page.size`).
 - **Journal.** Segment files, each a run of chained records. It is the only root: commits, checkpoints and the start of each session are records in it. [Commit, durability and recovery](#commit-durability-and-recovery) covers it.
 - **Lock file.** Shared memory holding the current commit's roots, an in-progress word, reader slots, the committed, durable and checkpoint sequence numbers, the session's epoch, a generation with the poison flag as one of its bits, the extents leased to writers and by which, and a wake word. Reached only through atomics.
 
@@ -92,6 +92,7 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 - A process that needs durability notes the committed sequence number, syncs the journal, and publishes the number it noted as durable. It never publishes the number it finds when the sync returns: a commit published while the sync ran may not be on disk. One sync covers every commit published before it began. That is group commit across processes, which LMDB cannot do.
 - A commit is acknowledged by a sync its own process issued, or by one from a process that had the journal open before the record was appended. Linux reports a writeback error once per open descriptor, so a later opener's sync could miss it.
 - `commit` returns `{ seq, durable }`. Waiting on `durable` before returning is strict mode. Not waiting is all that grouped mode ever was.
+- **What is read is let out once it is durable.** A snapshot gives its sequence number and the lock file gives the durable one. A reader that passes on what it read before the durable number has reached its snapshot's has passed on what a power loss can take back. The durable number in the lock file is all it has to go by, so nothing publishes that number ahead of a sync, a recovery included.
 - Syncs run back to back while unsynced commits exist. The durability lag is about two sync times (4 ms each on an M1 Pro), not v1's one second.
 - Sync is `F_FULLFSYNC` on macOS, `fdatasync` on Linux, `FlushFileBuffers` on Windows. `F_BARRIERFSYNC` can be offered as a named weaker level once measured. It orders writes but doesn't promise they are on disk.
 - No commit's durability rests on the data file. Its sync matters to checkpoints alone.
@@ -138,11 +139,12 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 
 1. Note the committed sequence number C and its roots.
 2. Sync the data file.
-3. Under the writer lock, append a checkpoint record for C, unless a checkpoint as new is already published.
+3. Once C is published durable, and under the writer lock, append a checkpoint record for C, unless a checkpoint as new is already published.
 4. Sync the journal through that record, and publish the checkpoint.
 5. Pages become reusable up to the commit of the *previous* checkpoint, and segments wholly before that commit's record become deletable. The trim point is the commit's record, not the checkpoint's: commits made while the data file was syncing lie between the two, and replay needs them.
 
 - **A checkpoint can't be ahead of its journal.** Its record follows C's own, so the sync that makes it durable has made C durable.
+- **A checkpoint record is of a durable commit.** It is not appended until C is published durable, by a sync like any other, which the checkpointer issues if nobody has. This is for the open after every process has died with the machine still up. Recovery then reads the journal from the page cache, where a checkpoint record may be one that no sync ever covered, and it publishes the checkpoint's commit as durable without syncing anything. Appended only after C's own record is on disk, a checkpoint record tells the truth about C whether it has reached the disk itself or not. In strict mode C is durable before its caller returns, and the rule costs nothing.
 - **Two checkpointers need no protocol between them.** Appends are serialized by the writer lock, the checkpoint of the newest commit wins, and a late record for an older commit says nothing new. A checkpointer that stalls or dies at any step blocks no other.
 - **The previous checkpoint is kept.** The journal is trimmed, and pages reused, up to the commit of the checkpoint before the newest. If the newest does not verify, because a sync of the data file returned without writing, recovery starts from the one before and replays further, and nothing acknowledged is lost. The price is one more interval of journal and of freed pages. It covers one such checkpoint. It does not cover a kernel that records every checkpoint before its sync: the next checkpoint would trim to one that was never synced.
 - **Backpressure.** A checkpoint is forced when retained pages or journal size pass a bound. This is v1's `max(16 MiB, file/4)` rule, built in.
@@ -152,7 +154,7 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 1. Read the journal from the head of its newest run of segments, through each seal, to the first record that is not whole or does not follow the one before it.
 2. Take the newest checkpoint it records whose commit's record was read and whose pages verify: walk every page stamped since the checkpoint before it, against the checksum and stamp its parent holds. That is one interval of writes, not the whole file. If it does not verify, take the checkpoint before it. If neither does, the database is refused.
 3. Replay every record after that checkpoint, in order, through the normal write path, keeping each extent a link still ahead names, and comparing the content hash at each record.
-4. Open. Only what the checkpoint holds is published as durable; the session's first sync finds the rest. Pages are reusable up to where they were before the crash: the checkpoint before the newest one the journal records, which after a fall back is the one recovery started from.
+4. Open. Only what the checkpoint holds is published as durable, which is so even of a checkpoint record read from the page cache; the session's first sync finds the rest. Pages are reusable up to where they were before the crash: the checkpoint before the newest one the journal records, which after a fall back is the one recovery started from.
 
 - **A fall back gives out what the run before could.** The checkpoint that did not verify was that run's newest, and it may have given out an extent on the strength of it, to a value whose link is in the tail. A recovery that counted only the checkpoint it took would have that extent still waiting when it replayed the link. The checkpoint it took is kept whole all the same: nothing freed after its commit is given out.
 - **Recovery because of the flag does not wait for anyone.** When a sync has failed, every process is still there with the database open, and some are doing nothing and will not look at a flag until they next act. So the lock file carries a generation, and a process is attached under one. Every recovery raises it, the one that found nobody included, and it is never set back. The process that finds the flag takes the recovery lock and the writer lock and recovers; as recovery ends it raises the generation and clears the flag, in one store: the flag is a bit of the generation's word.
@@ -233,6 +235,7 @@ One rule decides when a page may be reused, and everything that needs old pages 
 - **Garbage queue.** Freed extents wait in a queue keyed by the commit that freed them.
 - **The rule.** An entry is reusable once it is older than every holder: the oldest unexpired reader, the checkpoint before the newest durable one, and every retained root.
 - **Free-extent tree.** Keyed by page number, merging neighbours on insert, with a size index so a contiguous run for a big value is an O(log n) lookup.
+- **A commit's pages are taken in runs.** A commit is given its pages one after another from the smallest free extent that holds them all, and where none does, from the largest first. It is never given the lowest free page each time. A checkpoint syncs every page written since the one before, and what that sync costs turns on where those pages lie far more than on how large they are (`page.size`). The size index is what finds the extent, and taking the smallest that fits leaves the long ones for big values.
 - **Drops and range deletes** queue a subtree's root and return. Later commits walk and free it in bounded batches.
 
 **Retained roots**
