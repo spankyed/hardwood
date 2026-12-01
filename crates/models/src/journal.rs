@@ -721,7 +721,11 @@ impl Database {
             }
             RecoveryStep::Open => {
                 // Only what the checkpoint holds is known to be on disk; the session's first sync finds the rest.
-                // Pages stay unreusable from the checkpoint before the one started from, which may be needed yet.
+                // Pages are reusable up to where they were before the crash. That is the checkpoint before the one
+                // started from, which may be needed yet; or, after a fall back, the one started from, since the
+                // run before had the checkpoint that did not verify as its newest (`staging.rs` is where giving
+                // out less than before breaks).
+                let reusable = if at.fell_back { at.from } else { at.older };
                 state.lock = Lock {
                     in_progress: false,
                     tail: at.end,
@@ -730,8 +734,8 @@ impl Database {
                     committed: at.reached,
                     journal_durable: at.from,
                     checkpoint: at.from,
-                    previous: at.older,
-                    pin: at.older,
+                    previous: reusable,
+                    pin: reusable,
                     epoch: None,
                     ready: false,
                 };

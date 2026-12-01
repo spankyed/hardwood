@@ -11,6 +11,10 @@
 //!
 //! States are visited in order of distance from the start, so the trace to a broken state is a shortest one.
 //!
+//! A model with interchangeable parts (which of two writers, which of three extents) has many states that differ
+//! only in which part is which, and [`Model::canonical`] lets one of them be visited for all. A trace is still a
+//! way the model itself can go: each of its moves is made from the state the move before it left.
+//!
 //! A run answers only when it has seen everything. One stopped by its limit is [`Finding::Unfinished`], which
 //! [`Report::assert_holds`] refuses as it refuses a broken property.
 
@@ -32,6 +36,17 @@ pub trait Model {
     fn actions(&self, state: &Self::State) -> Vec<Self::Action>;
     /// The state `action` leaves, for an action [`Model::actions`] gave for `state`.
     fn apply(&self, state: &Self::State, action: &Self::Action) -> Self::State;
+
+    /// The state that is visited for `state` and for every state that differs from it only in which of several
+    /// interchangeable parts is which.
+    ///
+    /// It must be one of those states, and the same one whichever of them is asked about. Whatever can happen from
+    /// one of them can then happen from another with the parts renamed, so visiting one visits them all, and a
+    /// property has to be one that renaming the parts cannot change. A model with nothing interchangeable leaves
+    /// this as it is, and every state is visited for itself.
+    fn canonical(&self, state: Self::State) -> Self::State {
+        state
+    }
 }
 
 type OfState<'m, M> = Box<dyn Fn(&<M as Model>::State) -> bool + 'm>;
@@ -96,20 +111,28 @@ impl<'m, M: Model> Check<'m, M> {
     ///
     /// If the model has no initial state.
     pub fn run(self) -> Report<M> {
-        let mut seen =
-            Seen::<M> { states: Vec::new(), came_from: Vec::new(), depth: Vec::new(), index: HashMap::new() };
+        let mut seen = Seen::<M> {
+            model: self.model,
+            states: Vec::new(),
+            came_from: Vec::new(),
+            depth: Vec::new(),
+            index: HashMap::new(),
+            starts: Vec::new(),
+        };
         let mut reached = vec![false; self.sometimes.len()];
 
         let starts = self.model.initial();
         assert!(!starts.is_empty(), "a model with no initial state has nothing to check");
         for start in starts {
-            if seen.index.contains_key(&start) {
+            let visited = self.model.canonical(start.clone());
+            if seen.index.contains_key(&visited) {
                 continue;
             }
             if seen.states.len() == self.limit {
                 return seen.report(Finding::Unfinished { limit: self.limit });
             }
-            let at = seen.add(start, None);
+            let at = seen.add(visited, None);
+            seen.starts.push((at, start));
             if let Some(broken) = self.arrive(&seen, at, &mut reached) {
                 return seen.report(broken);
             }
@@ -131,9 +154,11 @@ impl<'m, M: Model> Check<'m, M> {
                 let to = self.model.apply(state, &action);
                 if let Some((property, _)) = self.steps.iter().find(|(_, holds)| !holds(state, &action, &to)) {
                     let mut trace = seen.trace(from);
-                    trace.steps.push((action, to));
+                    let step = seen.step(trace.last(), state, &action, &self.model.canonical(to));
+                    trace.steps.push(step);
                     return seen.report(Finding::Broken { property, trace });
                 }
+                let to = self.model.canonical(to);
                 if seen.index.contains_key(&to) {
                     continue;
                 }
@@ -156,7 +181,7 @@ impl<'m, M: Model> Check<'m, M> {
     }
 
     /// What a state reached for the first time is held to.
-    fn arrive(&self, seen: &Seen<M>, at: usize, reached: &mut [bool]) -> Option<Finding<M>> {
+    fn arrive(&self, seen: &Seen<'_, M>, at: usize, reached: &mut [bool]) -> Option<Finding<M>> {
         let state = &*seen.states[at];
         for (hit, (_, holds)) in reached.iter_mut().zip(&self.sometimes) {
             *hit = *hit || holds(state);
@@ -167,15 +192,19 @@ impl<'m, M: Model> Check<'m, M> {
 }
 
 /// Every state reached so far, and how each was first reached.
-struct Seen<M: Model> {
+struct Seen<'m, M: Model> {
+    model: &'m M,
     /// Each state is held once, and shared with the index that finds it again.
     states: Vec<Rc<M::State>>,
+    /// The state a state was first reached from, and the action that was taken from that state.
     came_from: Vec<Option<(usize, M::Action)>>,
     depth: Vec<usize>,
     index: HashMap<Rc<M::State>, usize>,
+    /// Each initial state as the model gave it, with the state visited for it.
+    starts: Vec<(usize, M::State)>,
 }
 
-impl<M: Model> Seen<M> {
+impl<M: Model> Seen<'_, M> {
     fn add(&mut self, state: M::State, came_from: Option<(usize, M::Action)>) -> usize {
         let at = self.states.len();
         let depth = came_from.as_ref().map_or(0, |(from, _)| self.depth[*from] + 1);
@@ -187,14 +216,34 @@ impl<M: Model> Seen<M> {
         at
     }
 
+    /// A shortest way to the state at `at`, or, where that state is visited for others, to one of those.
     fn trace(&self, mut at: usize) -> Trace<M> {
-        let mut steps = Vec::new();
+        let mut moves = Vec::new();
         while let Some((from, action)) = &self.came_from[at] {
-            steps.push((action.clone(), (*self.states[at]).clone()));
+            moves.push((*from, action, at));
             at = *from;
         }
-        steps.reverse();
-        Trace { start: (*self.states[at]).clone(), steps }
+        let start = self.starts.iter().find(|(visited, _)| *visited == at).map(|(_, start)| start.clone());
+        let mut trace =
+            Trace { start: start.expect("a state that was reached from nothing is a start"), steps: Vec::new() };
+        for (from, action, to) in moves.into_iter().rev() {
+            let step = self.step(trace.last(), &self.states[from], action, &self.states[to]);
+            trace.steps.push(step);
+        }
+        trace
+    }
+
+    /// The move from `now` that is `action` from `visited`, the state visited for `now`: the same action where
+    /// the two are one state, and otherwise an action that leaves a state `to` is visited for.
+    fn step(&self, now: &M::State, visited: &M::State, action: &M::Action, to: &M::State) -> (M::Action, M::State) {
+        if now == visited {
+            return (action.clone(), self.model.apply(now, action));
+        }
+        let same = self.model.actions(now).into_iter().find_map(|action| {
+            let left = self.model.apply(now, &action);
+            (self.model.canonical(left.clone()) == *to).then_some((action, left))
+        });
+        same.expect("what can happen from a state can happen from every state it is visited for")
     }
 
     fn report(self, finding: Finding<M>) -> Report<M> {
@@ -304,5 +353,106 @@ impl<M: Model> fmt::Display for Trace<M> {
             writeln!(f, "  {:>5}  {action:?}  ->  {state:?}", number + 1)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Check, Finding, Model};
+
+    /// Two counters, either of which may be stepped up to a bound. Which is which makes no difference, and with
+    /// `one_for_both` the pair is visited smaller one first, for both ways round.
+    struct Pair {
+        bound: u8,
+        one_for_both: bool,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Step {
+        First,
+        Second,
+    }
+
+    impl Model for Pair {
+        type State = [u8; 2];
+        type Action = Step;
+
+        fn initial(&self) -> Vec<[u8; 2]> {
+            vec![[1, 0]]
+        }
+
+        fn actions(&self, state: &[u8; 2]) -> Vec<Step> {
+            let mut actions = Vec::new();
+            if state[0] < self.bound {
+                actions.push(Step::First);
+            }
+            if state[1] < self.bound {
+                actions.push(Step::Second);
+            }
+            actions
+        }
+
+        fn apply(&self, state: &[u8; 2], action: &Step) -> [u8; 2] {
+            match action {
+                Step::First => [state[0] + 1, state[1]],
+                Step::Second => [state[0], state[1] + 1],
+            }
+        }
+
+        fn canonical(&self, state: [u8; 2]) -> [u8; 2] {
+            if self.one_for_both { [state[0].min(state[1]), state[0].max(state[1])] } else { state }
+        }
+    }
+
+    fn check(pair: &Pair) -> Check<'_, Pair> {
+        Check::new(pair).may_end(|state| *state == [pair.bound; 2])
+    }
+
+    /// Each move of the trace is one the model makes from the state the move before it left. Where it ends.
+    fn walked(pair: &Pair, report: &super::Report<Pair>) -> [u8; 2] {
+        let Finding::Broken { trace, .. } = &report.finding else { panic!("{report}") };
+        assert_eq!(trace.start, [1, 0]);
+        let mut now = trace.start;
+        for (action, left) in &trace.steps {
+            assert!(pair.actions(&now).contains(action), "{action:?} is no action from {now:?}");
+            assert_eq!(pair.apply(&now, action), *left);
+            now = *left;
+        }
+        now
+    }
+
+    #[test]
+    fn one_state_visited_for_those_that_differ_in_which_is_which_is_fewer_states_and_the_same_answer() {
+        let (each, one) = (Pair { bound: 4, one_for_both: false }, Pair { bound: 4, one_for_both: true });
+        let full = |state: &[u8; 2]| *state == [4, 4];
+        let each = check(&each).sometimes("both full", full).run();
+        let one = check(&one).sometimes("both full", full).run();
+        each.assert_holds();
+        one.assert_holds();
+        // Every pair but [0, 0..=4], which are behind the start; and of all pairs, those with the smaller first.
+        assert_eq!((each.states, one.states), (20, 14));
+        assert_eq!(each.depth, one.depth);
+    }
+
+    /// The trace starts where the model starts, and goes the way the model goes: its moves are not the ones made
+    /// from the states that were visited for others.
+    #[test]
+    fn a_trace_is_a_way_the_model_itself_can_go() {
+        for one_for_both in [false, true] {
+            let pair = Pair { bound: 4, one_for_both };
+            let apart = |[first, second]: &[u8; 2]| first.abs_diff(*second) < 3;
+            let report = check(&pair).always("the counters are less than three apart", apart).run();
+            assert_eq!(walked(&pair, &report), [3, 0]);
+        }
+    }
+
+    #[test]
+    fn a_move_that_breaks_a_step_is_reported_from_where_the_trace_stands() {
+        let pair = Pair { bound: 4, one_for_both: true };
+        let close = |_: &[u8; 2], _: &Step, to: &[u8; 2]| to[0].abs_diff(to[1]) < 2;
+        let report = check(&pair).step("no move leaves the counters two apart", close).run();
+        // The start is [1, 0], and [0, 1] is visited for it. The move found from there is the second counter's,
+        // to [0, 2]; from the start it is the first counter's.
+        assert_eq!(walked(&pair, &report), [2, 0]);
     }
 }
