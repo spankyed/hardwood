@@ -391,6 +391,17 @@ impl<F: File> Store<F> {
         Ok(())
     }
 
+    /// Whether `bytes` bytes from the start of a page lie in pages that have been given out: asked before
+    /// anything is made to hold them, so that what a page says is elsewhere is never believed further than the
+    /// file goes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchPage`] if they do not.
+    pub fn holds(&self, first: PageNumber, bytes: u64) -> Result<(), Error> {
+        self.within(first, bytes.div_ceil(self.page_size() as u64)).map(|_| ())
+    }
+
     /// Copy out bytes that lie in pages of their own from `first` on: `into.len()` of them, beginning `skip` bytes
     /// in. Whether they are what their hash says is for whoever has the hash.
     ///
