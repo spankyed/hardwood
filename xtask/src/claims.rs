@@ -109,8 +109,8 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "open.every-opener-opens",
-        "A process that begins to open is open at some time unless it dies, whatever dies and restarts around it, \
-         if a lock that is waited for is given to each that waits.",
+        "A process that begins to open is open at some time unless it dies, once deaths and restarts stop, if a \
+         lock that is waited for is given to each that waits.",
         &[by(1, Model)],
     ),
     claim(

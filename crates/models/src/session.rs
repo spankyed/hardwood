@@ -267,6 +267,10 @@ struct Seen {
     waited_for_a_try_of_the_dead: bool,
     /// Processes whose own lock a dead asker holds shared while they want it, a bit each.
     waiting: u8,
+    /// The first process, since it began to open, has wanted the recovery lock while another held it, alive or
+    /// dead; and it has been open after that.
+    first_waited: bool,
+    first_opened_after_waiting: bool,
 }
 
 impl System {
@@ -526,6 +530,17 @@ impl Parted for Opening {
                 ghost.seen.waiting |= 1 << process;
             }
         }
+        // Whether the first process is kept from the recovery lock, and whether it gets in after being kept.
+        let wants = after.at[0] == At::Opening && !after.holds_the_recovery_lock(0);
+        ghost.seen.first_waited |= wants && after.recovery_lock != Held::ByNobody;
+        match *action {
+            Action::Opens(0) => {
+                ghost.seen.first_opened_after_waiting |= ghost.seen.first_waited;
+                ghost.seen.first_waited = false;
+            }
+            Action::Dies(0) | Action::Restarts => ghost.seen.first_waited = false,
+            _ => {}
+        }
         ghost
     }
 
@@ -749,7 +764,12 @@ mod tests {
                 Locks::GivenToEachThatWaits => check.strongly_fair(move |action| action.gives_a_lock_to(process)),
             };
         }
-        check.leads_to("a process that begins to open is open, or is gone", opening, open_or_gone).limit(6_000_000)
+        check.leads_to("a process that begins to open is open, or is gone", opening, open_or_gone).limit(12_000_000)
+    }
+
+    /// The first process wants the recovery lock.
+    fn the_first_wants_the_recovery_lock(state: &super::State) -> bool {
+        state.system.at[0] == super::At::Opening && !state.system.holds_the_recovery_lock(0)
     }
 
     /// What a lock promises one that waits for it.
@@ -765,7 +785,27 @@ mod tests {
     // holds: open.every-opener-opens
     #[test]
     fn a_process_that_begins_to_open_is_open_if_a_lock_is_given_to_each_that_waits() {
-        let report = opens(&FOR_EVER, Locks::GivenToEachThatWaits).run();
+        // The run is one in which an opener does wait, for each thing it can wait for, and gets in after.
+        let held_by = |state: &super::State, by: fn(&super::Held) -> bool| {
+            the_first_wants_the_recovery_lock(state) && by(&state.system.recovery_lock)
+        };
+        let report = opens(&FOR_EVER, Locks::GivenToEachThatWaits)
+            .sometimes("an opener waits for the recovery lock while another holds it", move |state| {
+                held_by(state, |held| matches!(held, super::Held::By(_)))
+            })
+            .sometimes("an opener waits while another recovers", |state| {
+                the_first_wants_the_recovery_lock(state) && state.system.at.contains(&super::At::Recovering)
+            })
+            .sometimes("an opener waits for the recovery lock while the dead hold it", move |state| {
+                held_by(state, |held| *held == super::Held::ByTheDead)
+            })
+            .sometimes("an opener that waited for the recovery lock is open", |state| {
+                state.ghost.seen.first_opened_after_waiting
+            })
+            .sometimes("an opener waits for a dead asker's lock on its own, and takes it", |state| {
+                state.ghost.seen.waited_for_a_try_of_the_dead
+            })
+            .run();
         report.assert_holds();
         eprintln!("session: opening for ever: {} states, depth {}", report.states, report.depth);
     }
