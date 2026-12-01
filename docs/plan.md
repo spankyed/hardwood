@@ -254,7 +254,7 @@ content hash is a check made at run time, not an ordering, so no model has it.
 ## Stage 1
 
 The gate: the tree matches an ordered-map reference and LMDB on random operations; the load-level fuzzer and the
-mutation gate are clean. Its fifteen claims are in [claims.md](claims.md), each with what holds it.
+mutation gate are clean. Its seventeen claims are in [claims.md](claims.md), each with what holds it.
 
 ### What was built
 
@@ -301,6 +301,14 @@ In the kernel and the format, each fixed with the check that would have caught i
   held them. Found by review, ahead of the fuzzer: at this stage no bytes in a file can reach the tree, since a
   page is read only if its checksum is what its parent says, up to a root held in memory. It is Owed to stage 2.
 
+In the design, by a model, before any code of it:
+
+- **A reader that starts could be kept starting for ever.** The reclaim model was run with commits that do not
+  stop and asked whether a reader that starts has its snapshot. A writer could give a starting reader a snapshot,
+  commit, and mark the slot expired before the reader had looked, every time. The first cure, never expiring a
+  given slot unseen, let a reader stopped mid-start hold a snapshot back for ever, which review found. A given
+  slot has a lease of its own, and the reader takes what it was given by a second swap.
+
 In the checks, each of which would have hidden something:
 
 - The first drawings made only shallow trees: where kinds that take things away are drawn as often as the rest,
@@ -337,7 +345,8 @@ and is in [design.md](design.md).
   is what lets a range be deleted and a tree dropped without reading it. A tree's height is in its catalog entry.
 - A page is believed once by the store, and what is kept is the page, not the file.
 - A reader starts by marking its slot, loading and swapping, and is given the newest commit by the writer if it
-  is still marked: it no longer loops.
+  is still marked: it no longer loops. A slot the writer gave has a lease from when it was given, and the reader
+  takes it by a second swap of the whole word, refused if the writer has expired it in between.
 - A savepoint is the write's trees as they were, their nodes shared with the write. There is no undo log.
 - What a commit stops using is found when the commit is made, and a subtree that goes whole is read a few pages
   a commit by the commits after. The one read a commit may put off is that one.
