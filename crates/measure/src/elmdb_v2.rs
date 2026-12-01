@@ -685,10 +685,10 @@ impl<'env> ElmdbV2<'env> {
         let had = self.rows.get(&number).map(|row| row.text);
         if had.is_none() {
             if kind == SEGMENT.as_bytes() {
-                // The app does not name a segment: elmdb generates its id, from a sequence, and looks it up.
+                // The app does not name a segment: elmdb generates its id from a sequence (commit.rs:2552-2575).
+                // The get of `ext_id` below is of that candidate.
                 acts.push(Act::Get(Db::Sequences, b"\x01id".to_vec()));
                 acts.push(Act::Put(Db::Sequences, b"\x01id".to_vec(), be(self.next_key).to_vec()));
-                acts.push(Act::Get(Db::ExtId, key.to_vec()));
             }
             acts.push(Act::Get(Db::ExtId, key.to_vec()));
             acts.push(Act::Get(Db::Sequences, b"\x01entity".to_vec()));
