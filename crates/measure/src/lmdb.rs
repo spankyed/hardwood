@@ -103,6 +103,73 @@ impl Env {
         checked(unsafe { ffi::mdb_txn_commit(txn) })
     }
 
+    /// Another named database of this environment, made if it is not there. elmdb keeps each index in one.
+    pub fn database(&self, name: &std::ffi::CStr) -> io::Result<Database> {
+        let mut txn = ptr::null_mut();
+        let mut dbi = 0;
+        // SAFETY: the environment is open; the database is opened by a terminated name in a write transaction
+        // that is then committed, after which the handle stays valid for as long as the environment is open.
+        unsafe {
+            checked(ffi::mdb_txn_begin(self.env, ptr::null_mut(), 0, &raw mut txn))?;
+            if let Err(error) = checked(ffi::mdb_dbi_open(txn, name.as_ptr(), ffi::MDB_CREATE, &raw mut dbi)) {
+                ffi::mdb_txn_abort(txn);
+                return Err(error);
+            }
+            checked(ffi::mdb_txn_commit(txn))?;
+        }
+        Ok(Database(dbi))
+    }
+
+    /// The database `rows`, which [`Env::commit`] writes.
+    pub fn rows(&self) -> Database {
+        Database(self.dbi)
+    }
+
+    /// Put every key and value into `database` in one transaction and commit it.
+    pub fn commit_into(&self, database: Database, puts: &[(&[u8], &[u8])]) -> io::Result<()> {
+        let mut txn = ptr::null_mut();
+        // SAFETY: the environment is open, and only this thread writes through it.
+        checked(unsafe { ffi::mdb_txn_begin(self.env, ptr::null_mut(), 0, &raw mut txn) })?;
+        for (key, value) in puts {
+            let mut key = ffi::MDB_val { mv_size: key.len(), mv_data: key.as_ptr().cast_mut().cast() };
+            let mut value = ffi::MDB_val { mv_size: value.len(), mv_data: value.as_ptr().cast_mut().cast() };
+            // SAFETY: as in `commit`: a live transaction, this environment's handle, and two slices LMDB copies
+            // out of before the call returns.
+            let put = checked(unsafe { ffi::mdb_put(txn, database.0, &raw mut key, &raw mut value, 0) });
+            if let Err(error) = put {
+                // SAFETY: the transaction is live and is not used again.
+                unsafe { ffi::mdb_txn_abort(txn) };
+                return Err(error);
+            }
+        }
+        // SAFETY: the transaction is live; committing ends it whether it succeeds or fails.
+        checked(unsafe { ffi::mdb_txn_commit(txn) })
+    }
+
+    /// Empty `database` in a transaction of its own and commit it: `mdb_drop` with the database kept, which is how
+    /// elmdb empties an index.
+    pub fn empty(&self, database: Database) -> io::Result<()> {
+        let mut txn = ptr::null_mut();
+        // SAFETY: the environment is open, and only this thread writes through it.
+        checked(unsafe { ffi::mdb_txn_begin(self.env, ptr::null_mut(), 0, &raw mut txn) })?;
+        // SAFETY: the transaction is live and the handle is this environment's; zero keeps the database open.
+        if let Err(error) = checked(unsafe { ffi::mdb_drop(txn, database.0, 0) }) {
+            // SAFETY: the transaction is live and is not used again.
+            unsafe { ffi::mdb_txn_abort(txn) };
+            return Err(error);
+        }
+        // SAFETY: the transaction is live; committing ends it whether it succeeds or fails.
+        checked(unsafe { ffi::mdb_txn_commit(txn) })
+    }
+
+    /// Begin a read transaction: a snapshot, as an elmdb query reads under.
+    pub fn read(&self) -> io::Result<Reading<'_>> {
+        let mut txn = ptr::null_mut();
+        // SAFETY: the environment is open, and with `MDB_NOTLS` a read transaction belongs to no thread.
+        checked(unsafe { ffi::mdb_txn_begin(self.env, ptr::null_mut(), ffi::MDB_RDONLY, &raw mut txn) })?;
+        Ok(Reading { txn, env: self })
+    }
+
     /// Flush the environment to disk, as elmdb v2 does to make a commit durable: `mdb_env_sync` with force, which
     /// on macOS is `F_FULLFSYNC` of the data file.
     pub fn sync(&self) -> io::Result<()> {
@@ -116,5 +183,79 @@ impl Drop for Env {
         // SAFETY: the environment was made by `mdb_env_create`, no transaction of it is live, and it is not used
         // again.
         unsafe { ffi::mdb_env_close(self.env) };
+    }
+}
+
+/// A named database of an environment.
+#[derive(Clone, Copy, Debug)]
+pub struct Database(ffi::MDB_dbi);
+
+/// A read transaction, ended when it is dropped.
+pub struct Reading<'env> {
+    txn: *mut ffi::MDB_txn,
+    env: &'env Env,
+}
+
+impl Reading<'_> {
+    /// The length of the value under `key` and the sum of its bytes, so that every page of it is read; `None` if
+    /// there is no such key.
+    pub fn get(&self, database: Database, key: &[u8]) -> io::Result<Option<(usize, u64)>> {
+        let mut key = ffi::MDB_val { mv_size: key.len(), mv_data: key.as_ptr().cast_mut().cast() };
+        let mut value = ffi::MDB_val { mv_size: 0, mv_data: ptr::null_mut() };
+        // SAFETY: the transaction is live, the handle is its environment's, and LMDB only reads the key.
+        let got = unsafe { ffi::mdb_get(self.txn, database.0, &raw mut key, &raw mut value) };
+        if got == ffi::MDB_NOTFOUND {
+            return Ok(None);
+        }
+        checked(got)?;
+        // SAFETY: LMDB gave a pointer into its map and a length, valid until the transaction ends, which is
+        // after this borrow of it; nothing writes the map through this environment while it is read here.
+        let bytes = unsafe { std::slice::from_raw_parts(value.mv_data.cast::<u8>(), value.mv_size) };
+        Ok(Some((bytes.len(), bytes.iter().map(|byte| u64::from(*byte)).sum())))
+    }
+
+    /// How many keys of `database` are at or after `from` and before `to`: a cursor set at the first and stepped
+    /// over each, which is how elmdb counts where it has no shorter way.
+    pub fn count(&self, database: Database, from: &[u8], to: &[u8]) -> io::Result<u64> {
+        let mut cursor = ptr::null_mut();
+        // SAFETY: the transaction is live and the handle is its environment's.
+        checked(unsafe { ffi::mdb_cursor_open(self.txn, database.0, &raw mut cursor) })?;
+        let mut key = ffi::MDB_val { mv_size: from.len(), mv_data: from.as_ptr().cast_mut().cast() };
+        let mut value = ffi::MDB_val { mv_size: 0, mv_data: ptr::null_mut() };
+        let mut count = 0;
+        let mut step = ffi::MDB_SET_RANGE;
+        let counted = loop {
+            // SAFETY: the cursor is open in a live transaction. LMDB reads the key it is given on the first step
+            // and writes back a pointer into its map and a length on every step.
+            let got = unsafe { ffi::mdb_cursor_get(cursor, &raw mut key, &raw mut value, step) };
+            if got == ffi::MDB_NOTFOUND {
+                break Ok(count);
+            }
+            if let Err(error) = checked(got) {
+                break Err(error);
+            }
+            // SAFETY: LMDB gave a pointer into its map and a length, valid until the cursor moves.
+            let at = unsafe { std::slice::from_raw_parts(key.mv_data.cast::<u8>(), key.mv_size) };
+            if at >= to {
+                break Ok(count);
+            }
+            count += 1;
+            step = ffi::MDB_NEXT;
+        };
+        // SAFETY: the cursor was opened above and is not used again.
+        unsafe { ffi::mdb_cursor_close(cursor) };
+        counted
+    }
+
+    /// The environment this reads.
+    pub fn env(&self) -> &Env {
+        self.env
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the transaction was begun by `Env::read`, is live, and is not used again.
+        unsafe { ffi::mdb_txn_abort(self.txn) };
     }
 }

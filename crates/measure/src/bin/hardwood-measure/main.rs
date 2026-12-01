@@ -10,8 +10,12 @@
 //! Readings:
 //! - `sync-cost` (macOS): what each of the three ways to sync a file costs after a small write.
 //! - `durable-commit` (Unix): a small durable commit on LMDB as elmdb v2 makes one, alone and from four processes.
+//! - `point-read`, `range-count`, `drop-index` (Unix): a point read, a count over a range and emptying an index,
+//!   on LMDB as elmdb v2 uses it.
+//! - `all`: every one of those that is a reading of this system, one after another, under one set of conditions.
 
 mod durable_commit;
+mod reads;
 mod sync_cost;
 
 use std::path::{Path, PathBuf};
@@ -19,7 +23,29 @@ use std::process::ExitCode;
 
 use hardwood_measure::conditions::Conditions;
 
-const USAGE: &str = "hardwood-measure <reading> [--record] [--loaded]\n\n  sync-cost        macOS: fsync, F_BARRIERFSYNC and F_FULLFSYNC after a 4 KiB write\n  durable-commit   Unix: a small durable commit on LMDB as elmdb v2 makes one, alone and from four processes";
+const USAGE: &str = "hardwood-measure <reading> [--record] [--loaded]
+
+  sync-cost        macOS: fsync, F_BARRIERFSYNC and F_FULLFSYNC after a 4 KiB write
+  durable-commit   Unix: a small durable commit on LMDB as elmdb v2 makes one, alone and from four processes
+  point-read       Unix: a point read on LMDB among keys that share a long prefix
+  range-count      Unix: a count over a range on LMDB
+  drop-index       Unix: emptying a large index on LMDB
+  all              every reading above that is of this system, one after another";
+
+/// How a reading that is not of this system begins what it says, so that `all` passes over it.
+const NOT_HERE: &str = "not a reading of this system: ";
+
+/// A reading: what takes it, given the repository, the command that was run and the conditions.
+type Reading = fn(&Path, &str, &Conditions) -> Result<hardwood_measure::record::Record, String>;
+
+/// Every reading by name, in the order `all` takes them.
+const READINGS: [(&str, Reading); 5] = [
+    ("sync-cost", sync_cost::read),
+    ("durable-commit", durable_commit::read),
+    ("point-read", reads::point_read),
+    ("range-count", reads::range_count),
+    ("drop-index", reads::drop_index),
+];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -74,30 +100,44 @@ fn main() -> ExitCode {
 
     // What was run, not what should have been: a debug build says so.
     let profile = if cfg!(debug_assertions) { "" } else { "--release " };
-    let command = format!("cargo run {profile}-p hardwood-measure -- {}", args.join(" "));
-    let taken = match *reading {
-        "sync-cost" => sync_cost::read(&repository, &command, &conditions),
-        "durable-commit" => durable_commit::read(&repository, &command, &conditions),
-        _ => Err(USAGE.to_string()),
+    let flags = if flags.is_empty() { String::new() } else { format!(" {}", flags.join(" ")) };
+    let chosen: Vec<(&str, Reading)> = match *reading {
+        "all" => READINGS.to_vec(),
+        name => READINGS.iter().copied().filter(|(reading, _)| *reading == name).collect(),
     };
-    let taken = match taken {
-        Ok(taken) => taken,
-        Err(problem) => {
-            eprintln!("\n{problem}");
-            return ExitCode::FAILURE;
-        }
-    };
-    println!("\n{}", taken.markdown());
-    if record {
-        match taken.write(&repository) {
-            Ok(path) => eprintln!("written to {}", path.display()),
-            Err(error) => {
-                eprintln!("the record was not written: {error}");
-                return ExitCode::FAILURE;
+    if chosen.is_empty() {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    let mut failed = Vec::new();
+    for (name, take) in chosen {
+        let command = format!("cargo run {profile}-p hardwood-measure -- {name}{flags}");
+        match take(&repository, &command, &conditions) {
+            Ok(taken) => {
+                println!("\n{}", taken.markdown());
+                if record {
+                    match taken.write(&repository) {
+                        Ok(path) => eprintln!("written to {}", path.display()),
+                        Err(error) => {
+                            eprintln!("the record of {name} was not written: {error}");
+                            failed.push(name);
+                        }
+                    }
+                }
+            }
+            Err(problem) if *reading == "all" && problem.starts_with(NOT_HERE) => eprintln!("\n{name}: {problem}"),
+            Err(problem) => {
+                eprintln!("\n{name}: {problem}");
+                failed.push(name);
             }
         }
     }
-    ExitCode::SUCCESS
+    if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("\nfailed: {}", failed.join(", "));
+        ExitCode::FAILURE
+    }
 }
 
 /// The repository: two directories above this crate.
