@@ -12,6 +12,9 @@
 //! - [`reclaim`]: when a page may be reused, under readers, leases, the checkpoint and retained roots.
 //! - [`stamps`]: what `changed_since` may conclude from a stamp.
 //!
+//! A model is in three parts ([`explore::Parted`]): what the system holds, what the checks keep to judge it by,
+//! and how much of a run's bounds is spent. A step of the protocol is given the first alone.
+//!
 //! Each rule a model depends on is a field of its `Protocol`, and a test runs the model without it to show the
 //! rule is needed. A test that holds a claim of `xtask/src/claims.rs` says so with a `// holds: <claim>` line above
 //! it, which is how the claim comes to have a model (`docs/repository.md`).

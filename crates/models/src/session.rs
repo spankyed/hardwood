@@ -38,7 +38,7 @@
 //! What it leaves out: recovery because of the poison flag, which runs with processes open and is told to them by
 //! the flag, and everything recovery does, which is `journal.rs`.
 
-use crate::explore::Model;
+use crate::explore::{Parted, Whole};
 
 /// The rules. [`Protocol::DESIGN`] is all of them.
 #[derive(Clone, Copy, Debug)]
@@ -162,9 +162,9 @@ pub enum Action {
     Restarts,
 }
 
-/// Everything that tells one moment from another.
+/// What the processes and the locks hold: everything a step can read.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct State {
+pub struct System {
     at: [At; PROCESSES],
     recovery_lock: Held,
     /// Which processes hold their own locks, a bit each, and which of those locks a dead process still holds, as
@@ -175,14 +175,28 @@ pub struct State {
     tries_of_the_dead: [u8; PROCESSES],
     /// The lock an opener holds from finding nobody until it has its own, where asking takes one.
     askers: Held,
+}
+
+/// What the checks keep. No process can know any of it: whether the machine has restarted is what the locks are
+/// asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Ghost {
     /// The shared state is what the last recovery left and the processes since have kept: the machine has not
     /// restarted since a recovery ended, and no recovery is part-way.
     whole: bool,
+    seen: Seen,
+}
+
+/// How much of what a run may do has been done.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Spent {
     opens: u8,
     deaths: u8,
     restarts: u8,
-    seen: Seen,
 }
+
+/// The three together, which a check is given.
+pub type State = Whole<System, Ghost, Spent>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 struct Seen {
@@ -205,7 +219,7 @@ struct Seen {
     waiting: u8,
 }
 
-impl State {
+impl System {
     fn holds_the_recovery_lock(&self, process: usize) -> bool {
         self.recovery_lock == Held::By(process)
     }
@@ -238,7 +252,7 @@ impl State {
 
 impl Opening {
     /// A process that has begun to open has taken what it takes before it asks, and asks next.
-    fn asks_now(&self, state: &State, process: usize) -> bool {
+    fn asks_now(&self, state: &System, process: usize) -> bool {
         let rules = self.protocol;
         let its_own = rules.its_own_lock_taken_last || state.holds_its_own_lock(process);
         let the_recovery_lock = !rules.asked_under_the_recovery_lock || state.holds_the_recovery_lock(process);
@@ -246,7 +260,7 @@ impl Opening {
     }
 
     /// What a process does next, if it can do it now.
-    fn next(&self, state: &State, process: usize) -> Option<Action> {
+    fn next(&self, state: &System, spent: &Spent, process: usize) -> Option<Action> {
         let rules = self.protocol;
         let holds = state.holds_the_recovery_lock(process);
         let the_recovery_lock =
@@ -258,7 +272,7 @@ impl Opening {
         let free = !state.asked_with_by_another(process) && !state.exclusively(process) && !state.shared(process);
         let its_own = || free.then_some(Action::TakesItsOwnLock(process));
         match state.at[process] {
-            At::Away => (state.opens < self.opens).then_some(Action::Begins(process)),
+            At::Away => (spent.opens < self.opens).then_some(Action::Begins(process)),
             At::Opening if !rules.its_own_lock_taken_last && !state.holds_its_own_lock(process) => its_own(),
             At::Opening if rules.asked_under_the_recovery_lock && !holds => the_recovery_lock(),
             // Which lock it holds at the moment is a choice, and `actions` gives each.
@@ -283,38 +297,36 @@ impl Opening {
     }
 }
 
-impl Model for Opening {
-    type State = State;
+impl Parted for Opening {
+    type System = System;
+    type Ghost = Ghost;
+    type Spent = Spent;
     type Action = Action;
 
     fn initial(&self) -> Vec<State> {
-        vec![State {
+        let system = System {
             at: [At::Away; PROCESSES],
             recovery_lock: Held::ByNobody,
             own: 0,
             own_of_the_dead: 0,
             tries_of_the_dead: [0; PROCESSES],
             askers: Held::ByNobody,
-            // A database that has never been opened is to be made, which is the first recovery.
-            whole: false,
-            opens: 0,
-            deaths: 0,
-            restarts: 0,
-            seen: Seen::default(),
-        }]
+        };
+        // A database that has never been opened is to be made, which is the first recovery: it is not whole.
+        vec![Whole { system, ghost: Ghost::default(), spent: Spent::default() }]
     }
 
-    fn actions(&self, state: &State) -> Vec<Action> {
+    fn actions(&self, state: &System, spent: &Spent) -> Vec<Action> {
         let mut actions = Vec::new();
         for process in 0..PROCESSES {
-            actions.extend(self.next(state, process));
+            actions.extend(self.next(state, spent, process));
             if state.at[process] == At::Opening && self.asks_now(state, process) {
                 // It is given, shared, any lock that nobody holds exclusively, its own among them.
                 let given = (0..PROCESSES).filter(|other| !state.exclusively(*other));
                 actions.push(Action::Tries(process, None));
                 actions.extend(given.map(|other| Action::Tries(process, Some(other))));
             }
-            if state.at[process] != At::Away && state.deaths < self.deaths {
+            if state.at[process] != At::Away && spent.deaths < self.deaths {
                 actions.push(Action::Dies(process));
             }
         }
@@ -332,26 +344,18 @@ impl Model for Opening {
         if state.askers == Held::ByTheDead {
             actions.push(Action::TheAskersLockOfTheDeadGoes);
         }
-        // A restart with nothing open, nothing held and nothing recovered is the state it starts from.
-        let anything = state.whole
-            || state.at.iter().any(|at| *at != At::Away)
-            || state.recovery_lock != Held::ByNobody
-            || state.own_of_the_dead != 0
-            || state.tries_of_the_dead != [0; PROCESSES]
-            || state.askers != Held::ByNobody;
-        if anything && state.restarts < self.restarts {
+        // The machine may restart whenever a restart is left to it: whether one would change anything is not for
+        // what makes it happen to know.
+        if spent.restarts < self.restarts {
             actions.push(Action::Restarts);
         }
         actions
     }
 
-    fn apply(&self, state: &State, action: &Action) -> State {
+    fn step(&self, state: &System, action: &Action) -> System {
         let mut state = state.clone();
         match *action {
-            Action::Begins(process) => {
-                state.opens += 1;
-                state.at[process] = At::Opening;
-            }
+            Action::Begins(process) => state.at[process] = At::Opening,
             Action::TakesTheRecoveryLock(process) => {
                 assert_eq!(state.recovery_lock, Held::ByNobody, "the recovery lock is held by one at a time");
                 state.recovery_lock = Held::By(process);
@@ -359,7 +363,6 @@ impl Model for Opening {
             Action::Tries(process, given) => state.at[process] = At::Asking(given),
             Action::Asks(process) => {
                 if state.somebody_but(process) {
-                    state.seen.refused_by_the_dead |= state.own & !(1 << process) == 0 && state.own_of_the_dead != 0;
                     state.at[process] = At::Refused;
                 } else {
                     if !self.protocol.asking_takes_nothing {
@@ -368,26 +371,14 @@ impl Model for Opening {
                     state.at[process] = At::Alone;
                 }
             }
-            Action::BeginsRecovery(process) => {
-                state.whole = false;
-                state.at[process] = At::Recovering;
-            }
-            Action::EndsRecovery(process) => {
-                state.whole = true;
-                state.seen.recovered_after_a_death_in_recovery |= state.seen.died_recovering;
-                state.seen.recovered_after_a_restart |= state.seen.restarted;
-                state.seen.died_recovering = false;
-                state.seen.restarted = false;
-                state.at[process] = At::Recovered;
-            }
+            Action::BeginsRecovery(process) => state.at[process] = At::Recovering,
+            Action::EndsRecovery(process) => state.at[process] = At::Recovered,
             Action::LetsTheRecoveryLockGo(process) => {
                 assert!(state.holds_the_recovery_lock(process));
                 state.recovery_lock = Held::ByNobody;
             }
             Action::TakesItsOwnLock(process) => {
                 state.own |= 1 << process;
-                state.seen.waited_for_a_try_of_the_dead |= state.seen.waiting & (1 << process) != 0;
-                state.seen.waiting &= !(1 << process);
                 // The lock it asked with is let go for its own: exclusive for shared, as the design first had it.
                 if state.askers == Held::By(process) {
                     state.askers = Held::ByNobody;
@@ -411,8 +402,6 @@ impl Model for Opening {
                 state.at[process] = At::Away;
             }
             Action::Dies(process) => {
-                state.deaths += 1;
-                state.seen.died_recovering |= state.at[process] == At::Recovering;
                 let linger = self.locks_linger;
                 if state.holds_the_recovery_lock(process) {
                     state.recovery_lock = if linger { Held::ByTheDead } else { Held::ByNobody };
@@ -427,40 +416,78 @@ impl Model for Opening {
                 if let At::Asking(Some(given)) = state.at[process] {
                     state.tries_of_the_dead[given] += u8::from(linger);
                 }
-                state.seen.waiting &= !(1 << process);
                 state.at[process] = At::Away;
             }
-            Action::TheRecoveryLockOfTheDeadGoes => {
-                state.seen.recovery_lock_went_first |= state.own_of_the_dead != 0;
-                state.recovery_lock = Held::ByNobody;
-            }
-            Action::AnOwnLockOfTheDeadGoes(process) => {
-                state.seen.own_lock_went_first |= state.recovery_lock == Held::ByTheDead;
-                state.own_of_the_dead &= !(1 << process);
-            }
+            Action::TheRecoveryLockOfTheDeadGoes => state.recovery_lock = Held::ByNobody,
+            Action::AnOwnLockOfTheDeadGoes(process) => state.own_of_the_dead &= !(1 << process),
             Action::ATryOfTheDeadGoes(process) => state.tries_of_the_dead[process] -= 1,
             Action::TheAskersLockOfTheDeadGoes => state.askers = Held::ByNobody,
             Action::Restarts => {
-                state.restarts += 1;
-                state.seen.died_recovering |= state.at.contains(&At::Recovering);
-                state.seen.restarted = true;
                 state.at = [At::Away; PROCESSES];
                 state.recovery_lock = Held::ByNobody;
                 state.own = 0;
                 state.own_of_the_dead = 0;
                 state.tries_of_the_dead = [0; PROCESSES];
-                state.seen.waiting = 0;
                 state.askers = Held::ByNobody;
-                state.whole = false;
-            }
-        }
-        for process in 0..PROCESSES {
-            let wants = matches!(state.at[process], At::Recovered | At::Refused) && !state.holds_its_own_lock(process);
-            if wants && state.tries_of_the_dead[process] > 0 {
-                state.seen.waiting |= 1 << process;
             }
         }
         state
+    }
+
+    fn note(&self, ghost: &Ghost, before: &System, action: &Action, after: &System) -> Ghost {
+        let mut ghost = *ghost;
+        let seen = &mut ghost.seen;
+        match *action {
+            Action::Asks(process) => {
+                let refused = after.at[process] == At::Refused;
+                seen.refused_by_the_dead |= refused && before.own & !(1 << process) == 0 && before.own_of_the_dead != 0;
+            }
+            Action::BeginsRecovery(_) => ghost.whole = false,
+            Action::EndsRecovery(_) => {
+                ghost.whole = true;
+                seen.recovered_after_a_death_in_recovery |= seen.died_recovering;
+                seen.recovered_after_a_restart |= seen.restarted;
+                seen.died_recovering = false;
+                seen.restarted = false;
+            }
+            Action::TakesItsOwnLock(process) => {
+                seen.waited_for_a_try_of_the_dead |= seen.waiting & (1 << process) != 0;
+                seen.waiting &= !(1 << process);
+            }
+            Action::Dies(process) => {
+                seen.died_recovering |= before.at[process] == At::Recovering;
+                seen.waiting &= !(1 << process);
+            }
+            Action::TheRecoveryLockOfTheDeadGoes => seen.recovery_lock_went_first |= before.own_of_the_dead != 0,
+            Action::AnOwnLockOfTheDeadGoes(_) => {
+                seen.own_lock_went_first |= before.recovery_lock == Held::ByTheDead;
+            }
+            Action::Restarts => {
+                seen.died_recovering |= before.at.contains(&At::Recovering);
+                seen.restarted = true;
+                seen.waiting = 0;
+                ghost.whole = false;
+            }
+            _ => {}
+        }
+        for process in 0..PROCESSES {
+            let wants = matches!(after.at[process], At::Recovered | At::Refused) && !after.holds_its_own_lock(process);
+            if wants && after.tries_of_the_dead[process] > 0 {
+                ghost.seen.waiting |= 1 << process;
+            }
+        }
+        ghost
+    }
+
+    fn spend(&self, spent: &Spent, action: &Action) -> Spent {
+        let mut spent = *spent;
+        match action {
+            Action::Begins(_) => spent.opens += 1,
+            Action::Dies(_) => spent.deaths += 1,
+            Action::Restarts => spent.restarts += 1,
+            _ => {}
+        }
+        spent
     }
 }
 
@@ -470,63 +497,69 @@ pub mod holds {
 
     /// While a process recovers, no other has the database open and no other recovers.
     pub fn recovery_runs_alone(state: &State) -> bool {
-        let recovering = state.at.iter().filter(|at| **at == At::Recovering).count();
-        recovering == 0 || (recovering == 1 && !state.at.contains(&At::Open))
+        let recovering = state.system.at.iter().filter(|at| **at == At::Recovering).count();
+        recovering == 0 || (recovering == 1 && !state.system.at.contains(&At::Open))
     }
 
     /// A process that has the database open has one a recovery finished, on a machine that has not restarted
     /// since.
     pub fn what_is_open_was_recovered(state: &State) -> bool {
-        state.whole || !state.at.contains(&At::Open)
+        state.ghost.whole || !state.system.at.contains(&At::Open)
     }
 
-    /// Nothing is opening, nothing is open, and the dead hold nothing.
-    pub fn at_rest(state: &State) -> bool {
-        let the_dead_hold_nothing = state.recovery_lock == Held::ByNobody
-            && state.own_of_the_dead == 0
-            && state.tries_of_the_dead == [0; super::PROCESSES]
-            && state.askers == Held::ByNobody;
-        state.at.iter().all(|at| *at == At::Away) && the_dead_hold_nothing
+    /// No process is part-way through opening, and none is left with the database open.
+    pub fn nobody_is_left_part_way(state: &State) -> bool {
+        state.system.at.iter().all(|at| *at == At::Away)
+    }
+
+    /// The dead hold nothing: every lock a dead process held has been let go.
+    pub fn the_dead_hold_nothing(state: &State) -> bool {
+        let system = &state.system;
+        system.recovery_lock == Held::ByNobody
+            && system.own_of_the_dead == 0
+            && system.tries_of_the_dead == [0; super::PROCESSES]
+            && system.askers == Held::ByNobody
     }
 
     /// Two processes have the database open at once.
     pub fn two_are_open(state: &State) -> bool {
-        state.at.iter().filter(|at| **at == At::Open).count() >= 2
+        state.system.at.iter().filter(|at| **at == At::Open).count() >= 2
     }
 
     /// A recovery ended after another process had died in one.
     pub fn a_recovery_follows_a_death_in_recovery(state: &State) -> bool {
-        state.seen.recovered_after_a_death_in_recovery
+        state.ghost.seen.recovered_after_a_death_in_recovery
     }
 
     /// A recovery ended after the machine had restarted.
     pub fn a_recovery_follows_a_restart(state: &State) -> bool {
-        state.seen.recovered_after_a_restart
+        state.ghost.seen.recovered_after_a_restart
     }
 
     /// An opener was refused by a lock that only the dead still held: whoever had the database open was gone.
     pub fn an_opener_is_refused_by_the_dead(state: &State) -> bool {
-        state.seen.refused_by_the_dead
+        state.ghost.seen.refused_by_the_dead
     }
 
     /// A dead process's recovery lock was let go while its own lock was still held.
     pub fn the_recovery_lock_of_the_dead_goes_first(state: &State) -> bool {
-        state.seen.recovery_lock_went_first
+        state.ghost.seen.recovery_lock_went_first
     }
 
     /// A dead process's own lock was let go while its recovery lock was still held.
     pub fn an_own_lock_of_the_dead_goes_first(state: &State) -> bool {
-        state.seen.own_lock_went_first
+        state.ghost.seen.own_lock_went_first
     }
 
     /// An asker died holding a lock it had been given shared, and another asked while the dead still held it.
     pub fn an_opener_asks_past_a_try_of_the_dead(state: &State) -> bool {
-        state.tries_of_the_dead != [0; super::PROCESSES] && state.at.iter().any(|at| matches!(at, At::Asking(_)))
+        state.system.tries_of_the_dead != [0; super::PROCESSES]
+            && state.system.at.iter().any(|at| matches!(at, At::Asking(_)))
     }
 
     /// A process took its own lock after waiting for a dead asker's shared lock on it to go.
     pub fn a_process_waits_for_a_try_of_the_dead(state: &State) -> bool {
-        state.seen.waited_for_a_try_of_the_dead
+        state.ghost.seen.waited_for_a_try_of_the_dead
     }
 }
 
@@ -538,7 +571,9 @@ mod tests {
 
     fn check(model: &Opening) -> Check<'_, Opening> {
         Check::new(model)
-            .may_end(holds::at_rest)
+            .may_end(|_| true)
+            .ends("nobody is left part-way", holds::nobody_is_left_part_way)
+            .ends("the dead hold nothing", holds::the_dead_hold_nothing)
             .limit(8_000_000)
             .always("recovery runs alone", holds::recovery_runs_alone)
             .always("what is open was recovered", holds::what_is_open_was_recovered)
