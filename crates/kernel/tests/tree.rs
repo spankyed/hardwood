@@ -98,6 +98,7 @@ fn what_is_read_is_what_was_put_at_every_commit_and_in_the_open_write() {
         let trees: [&[u8]; 2] = [b"a", b"b"];
         let mut now: [Rows; 2] = [Rows::new(), Rows::new()];
         let mut commits: Vec<[Rows; 2]> = vec![now.clone()];
+        let mut handles = vec![db.hold()];
         db.begin().expect("no write is open");
         for step in 0..steps {
             let said = format!("seed {seed}, step {step}");
@@ -115,6 +116,7 @@ fn what_is_read_is_what_was_put_at_every_commit_and_in_the_open_write() {
                 same(&mut db, At::Writing, trees[which], &now[which], &mut drawn, keys, &said);
                 assert_eq!(db.commit(), Ok(commits.len() as u64), "{said}");
                 commits.push(now.clone());
+                handles.push(db.hold());
                 same(&mut db, At::Newest, trees[which], &now[which], &mut drawn, keys, &said);
                 db.begin().expect("no write is open");
             }
@@ -124,7 +126,7 @@ fn what_is_read_is_what_was_put_at_every_commit_and_in_the_open_write() {
         for (number, rows) in commits.iter().enumerate() {
             for which in 0..2 {
                 let said = format!("seed {seed}, commit {number}");
-                same(&mut db, At::Commit(number as u64), trees[which], &rows[which], &mut drawn, keys, &said);
+                same(&mut db, At::Held(handles[number]), trees[which], &rows[which], &mut drawn, keys, &said);
             }
         }
         let newest = commits.last().expect("there is one");
@@ -147,7 +149,9 @@ fn a_tree_is_there_once_something_is_put_into_it_and_reads_of_one_that_is_not_ar
     assert_eq!(db.put(b"t", b"k", b"v"), Err(Error::NoWrite));
     assert_eq!(db.get(At::Writing, b"t", b"k"), Err(Error::NoWrite));
     assert_eq!(db.commit(), Err(Error::NoWrite));
-    assert_eq!(db.get(At::Commit(1), b"t", b"k"), Err(Error::NoSuchCommit));
+    assert_eq!(db.get(At::Held(1), b"t", b"k"), Err(Error::NoSuchHold));
+    let empty = db.hold();
+    assert_eq!((empty, db.let_go(7)), (1, Err(Error::NoSuchHold)));
     db.begin().expect("no write is open");
     assert_eq!(db.begin(), Err(Error::WriteOpen));
     // A delete of nothing makes no tree, and a put does. An empty key is a key.
@@ -156,15 +160,25 @@ fn a_tree_is_there_once_something_is_put_into_it_and_reads_of_one_that_is_not_ar
     assert_eq!(db.put(b"t", b"", b"again"), Ok(true));
     assert_eq!(db.trees(At::Writing), Ok(vec![b"t".to_vec()]));
     assert_eq!(db.trees(At::Newest), Ok(vec![]));
+    // What is not there is put, what is there is left, and what is there is changed only from what it is.
+    assert_eq!(db.insert_if_absent(b"t", b"new", b"1"), Ok(true));
+    assert_eq!(db.insert_if_absent(b"t", b"new", b"2"), Ok(false));
+    assert_eq!(db.compare_and_put(b"t", b"new", Some(b"2"), Some(b"3")), Ok(false));
+    assert_eq!(db.compare_and_put(b"t", b"new", Some(b"1"), None), Ok(true));
+    assert_eq!(db.compare_and_put(b"none", b"k", None, None), Ok(true));
+    assert_eq!(db.trees(At::Writing), Ok(vec![b"t".to_vec()]));
     assert_eq!(db.commit(), Ok(1));
+    let first = db.hold();
     assert_eq!(db.get(At::Newest, b"t", b""), Ok(Some(b"again".to_vec())));
-    assert_eq!(db.get(At::Commit(0), b"t", b""), Ok(None));
+    assert_eq!(db.get(At::Held(empty), b"t", b""), Ok(None));
     // Emptied, the tree stays.
     db.begin().expect("no write is open");
     assert_eq!(db.delete(b"t", b""), Ok(true));
     assert_eq!(db.commit(), Ok(2));
     assert_eq!((db.trees(At::Newest), db.count(At::Newest, b"t", &all)), (Ok(vec![b"t".to_vec()]), Ok(0)));
-    assert_eq!(db.count(At::Commit(1), b"t", &all), Ok(1));
+    assert_eq!(db.count(At::Held(first), b"t", &all), Ok(1));
+    // Let go, a commit is not read, though its pages are still there.
+    assert_eq!((db.let_go(first), db.count(At::Held(first), b"t", &all)), (Ok(()), Err(Error::NoSuchHold)));
     // A write given up leaves nothing.
     db.begin().expect("no write is open");
     db.put(b"u", b"k", b"v").expect("a write is open");
