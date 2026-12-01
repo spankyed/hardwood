@@ -66,7 +66,7 @@ What exists today:
 
 | Crate | Holds | Sees | `unsafe` |
 | --- | --- | --- | --- |
-| `crates/format` | Every on-disk layout, each with its bytes written out beside it, and the two hash functions. So far the sequence number, the data file's header, a page's, the leaf and the branch | `core` | no |
+| `crates/format` | Every on-disk layout, each with its bytes written out beside it, and the two hash functions. So far the sequence number, the data file's header, a page's, the leaf, the branch and the catalog entry | `core` | no |
 | `crates/kernel` | The kernel, as a machine over what it asks of a system. So far that seam alone (`system`), as stage 1 needs it | `core`, `alloc` | no |
 | `crates/measure` | The readings: the program that takes one and writes its record into `records/`. LMDB will be linked here and nowhere else, for the baselines | `std`, `libc` | yes |
 | `crates/models` | The explorer, and the protocol models as stage 0 writes them | `std` | no |
