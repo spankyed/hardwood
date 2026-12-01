@@ -110,6 +110,7 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 - **A freed extent waits as any freed page does.** It is not given out again until the commit that freed it is at or before the checkpoint before the newest. Given out at once, a new value's bytes are written under a link the journal still holds. Given out after one checkpoint, they are written under a commit a fall back replays: recovery may start from the checkpoint before, and a commit it replays from there can read what was staged. An append reads a value's last chunk, and an edit reads the pages of a tree that was built aside. For a value no commit reads again one checkpoint would do, and the wait is the same for all.
 - **A checkpoint holds what was freed at or before its commit.** What is freed while its data is synced and before its record is appended is no part of it: its tree still links that value.
 - The same three moves stage a subtree: a bulk load, a restore, a reset or an index segment is built aside in leased extents and linked by a root swap.
+- **What is staged is only as durable as its own sync.** The journal can replay every other commit from its record. A link's record names extents, and what is in them was written once and synced once. The checkpoint before the newest covers a checkpoint's sync that lied; nothing covers a fill's.
 
 **The journal's files.** The journal is a chain of records in numbered segment files. Every record, whatever its kind, carries the chain hash of the one before it, the epoch of the session that appended it, and the durable sequence number known when it was appended. The last is reserved: nothing reads it yet. It is there so that damage past the point reading stops can one day be told from a crash, which a field added later could not do for files that already exist.
 
@@ -157,7 +158,8 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 | A sync of the journal fails | Poison flag for every process; no further commits; recovery at next open | An error on that commit. Nothing later is acknowledged |
 | A page write fails | Nothing: the record was not appended | An error on that transaction |
 | An append to the journal fails | Poison, as above | "Committed or unknown", never "aborted" |
-| A sync of the data file returns without writing | The next checkpoint does not verify, and recovery starts from the one before | Nothing: a longer open after the next crash |
+| A checkpoint's sync of the data file returns without writing | The checkpoint does not verify, and recovery starts from the one before | Nothing: a longer open after the next crash |
+| A staged value's sync returns without writing, and the power goes | Nothing can. The bytes were in no record, which is what staging is for, and its link is a commit like any other | The value is linked and its bytes are not there: a read of it fails its extent's checksum and says so. For a tree built aside, a bulk load or a restore, it is the tree |
 | Disk full | Both files grow by preallocated chunks, so most failures arrive before a commit starts | `STORAGE_FULL` on that transaction |
 
 Three things this removes:

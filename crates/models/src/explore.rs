@@ -356,9 +356,30 @@ impl<M: Model> fmt::Display for Trace<M> {
     }
 }
 
+/// Every state of `model` that can be reached: each one as it is, or, with `one_for_many`, the one that
+/// [`Model::canonical`] gives for it, going on from that one alone as a [`Check`] does.
+///
+/// It is for a model that gives states that stand for others to show that they do: every state there is, each
+/// made the one that stands for it, must be exactly the states visited that way. A part of the state that the
+/// model's renaming leaves out makes the two differ.
+#[cfg(test)]
+pub(crate) fn reached<M: Model>(model: &M, one_for_many: bool) -> std::collections::HashSet<M::State> {
+    let stands = |state: M::State| if one_for_many { model.canonical(state) } else { state };
+    let mut reached = std::collections::HashSet::new();
+    let mut ahead: Vec<M::State> = model.initial().into_iter().map(stands).collect();
+    while let Some(state) = ahead.pop() {
+        if reached.contains(&state) {
+            continue;
+        }
+        ahead.extend(model.actions(&state).iter().map(|action| stands(model.apply(&state, action))));
+        reached.insert(state);
+    }
+    reached
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Check, Finding, Model};
+    use super::{Check, Finding, Model, reached};
 
     /// Two counters, either of which may be stepped up to a bound. Which is which makes no difference, and with
     /// `one_for_both` the pair is visited smaller one first, for both ways round.
@@ -432,6 +453,14 @@ mod tests {
         // Every pair but [0, 0..=4], which are behind the start; and of all pairs, those with the smaller first.
         assert_eq!((each.states, one.states), (20, 14));
         assert_eq!(each.depth, one.depth);
+    }
+
+    #[test]
+    fn the_states_visited_for_others_are_those_others_each_made_the_one_that_stands_for_it() {
+        let pair = Pair { bound: 4, one_for_both: true };
+        let (each, one) = (reached(&pair, false), reached(&pair, true));
+        assert_eq!((each.len(), one.len()), (20, 14));
+        assert_eq!(each.into_iter().map(|state| pair.canonical(state)).collect::<std::collections::HashSet<_>>(), one);
     }
 
     /// The trace starts where the model starts, and goes the way the model goes: its moves are not the ones made
