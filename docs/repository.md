@@ -123,6 +123,10 @@ there, and there is no second list of checks to drift from the first.
 The tooling has no dependency. It builds from a clean checkout with no network, and nothing outside this repository
 can change what it does.
 
+One other workflow exists, and it checks nothing: `readings` is started by hand, takes the readings of
+`hardwood-measure` on a hosted runner, and prints the records for whoever started it to commit. A record taken there
+says in its machine row that it is a runner's.
+
 As the exhaustive runs grow, a second tier will hold what is too long for every change: larger bounds, longer seeds,
 mutation testing, sanitizers. `check` stays what a change must pass. That tier does not exist yet.
 
