@@ -251,15 +251,24 @@ Not claims yet: each needs a decision before it can be one.
 - What keeping the previous checkpoint costs in journal and in freed pages held back, on an apack-shaped trace.
 - How a new segment's creation is made durable on each system. A sync of the directory does it on Linux and macOS;
   what Windows promises needs finding out, since no probe can show durability.
-- How wide the content hash is, and the checksum a link record holds for its extents.
 - A sync that lies: returns success and has not written. A sync that fails is decided ([design.md](design.md), A sync that fails ends the session); one that lies is found only by a checkpoint that does not verify, and the journal has no such check.
 - How damage to the medium is handled at all. Every record carries the durable sequence number known when it was
   appended, reserved for this: a whole record past the point reading stopped, saying the missing one was durable,
   shows damage where today the session writes over the evidence. Nothing reads the field yet.
 - Tail-merge exactness: that BM25 statistics and vector recall are the same with a tail as without.
-- How long a reader lease should be. That expiry is on by default is decided.
 - Whether Electron's Crashpad pre-empts the fault handler on macOS. It can only be answered inside Electron, so its
   check will live with elmdb's Node binding.
+
+## Owed
+
+What a stage left for a later one on purpose, each with the stage whose gate it is paid by.
+
+- **The bound on changed pages in memory.** A write's changed nodes are in memory until its commit, where they
+  are given places and written (`kernel::store`, and the tree over it). The design says they come from a bounded
+  pool and that a large transaction spills as a whole; a bulk load of the trace's file is 141 MB of nodes
+  otherwise. Stage 2, with the records a large transaction writes before its commit.
+- **Pages taken from free extents**, the smallest that holds a commit's pages. `Store::take` gives runs from the
+  end of the file. Stage 1, with the code that frees pages (`space.commit-in-runs`).
 
 ## Decisions made in this repository
 
