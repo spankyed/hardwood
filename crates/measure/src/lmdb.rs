@@ -120,6 +120,33 @@ impl Env {
         Ok(Database(dbi))
     }
 
+    /// A named database whose keys are integers of the system's word, compared as numbers: elmdb keeps its rows in
+    /// one, under the entity's key.
+    pub fn database_of_integers(&self, name: &std::ffi::CStr) -> io::Result<Database> {
+        let mut txn = ptr::null_mut();
+        let mut dbi = 0;
+        // SAFETY: as in `database`, with the flag that says how its keys compare.
+        unsafe {
+            checked(ffi::mdb_txn_begin(self.env, ptr::null_mut(), 0, &raw mut txn))?;
+            let opened = ffi::mdb_dbi_open(txn, name.as_ptr(), ffi::MDB_CREATE | ffi::MDB_INTEGERKEY, &raw mut dbi);
+            if let Err(error) = checked(opened) {
+                ffi::mdb_txn_abort(txn);
+                return Err(error);
+            }
+            checked(ffi::mdb_txn_commit(txn))?;
+        }
+        Ok(Database(dbi))
+    }
+
+    /// Begin a write transaction, inside which child transactions can be begun as elmdb begins one for each
+    /// level of a nested unit.
+    pub fn write(&self) -> io::Result<Writing<'_>> {
+        let mut txn = ptr::null_mut();
+        // SAFETY: the environment is open, and only this thread writes through it.
+        checked(unsafe { ffi::mdb_txn_begin(self.env, ptr::null_mut(), 0, &raw mut txn) })?;
+        Ok(Writing { env: self, open: vec![txn] })
+    }
+
     /// The database `rows`, which [`Env::commit`] writes.
     pub fn rows(&self) -> Database {
         Database(self.dbi)
@@ -257,5 +284,124 @@ impl Drop for Reading<'_> {
     fn drop(&mut self) {
         // SAFETY: the transaction was begun by `Env::read`, is live, and is not used again.
         unsafe { ffi::mdb_txn_abort(self.txn) };
+    }
+}
+
+/// A write transaction and the child transactions open inside it, innermost last. Whatever of it is not committed
+/// when it is dropped is undone.
+pub struct Writing<'env> {
+    env: &'env Env,
+    open: Vec<*mut ffi::MDB_txn>,
+}
+
+impl Writing<'_> {
+    /// The innermost transaction, which is the one every read and write goes through.
+    fn innermost(&self) -> *mut ffi::MDB_txn {
+        *self.open.last().expect("a write transaction is open until it is committed")
+    }
+
+    /// How many child transactions are open inside the outermost.
+    pub fn depth(&self) -> usize {
+        self.open.len() - 1
+    }
+
+    /// Begin a child of the innermost transaction: what elmdb v2 does for a savepoint.
+    pub fn child(&mut self) -> io::Result<()> {
+        let mut txn = ptr::null_mut();
+        // SAFETY: the environment is open and the parent is this transaction's live innermost one.
+        checked(unsafe { ffi::mdb_txn_begin(self.env.env, self.innermost(), 0, &raw mut txn) })?;
+        self.open.push(txn);
+        Ok(())
+    }
+
+    /// Commit the innermost child into its parent.
+    ///
+    /// # Panics
+    ///
+    /// If no child is open: the outermost is committed by [`Writing::commit`].
+    pub fn commit_child(&mut self) -> io::Result<()> {
+        assert!(self.depth() > 0, "there is no child transaction to commit");
+        let child = self.open.pop().expect("a child is open");
+        // SAFETY: the child is live and innermost; committing ends it whether it succeeds or fails.
+        checked(unsafe { ffi::mdb_txn_commit(child) })
+    }
+
+    /// Undo the innermost child and everything done in it.
+    ///
+    /// # Panics
+    ///
+    /// If no child is open.
+    pub fn abort_child(&mut self) {
+        assert!(self.depth() > 0, "there is no child transaction to undo");
+        let child = self.open.pop().expect("a child is open");
+        // SAFETY: the child is live and innermost, and is not used again.
+        unsafe { ffi::mdb_txn_abort(child) };
+    }
+
+    /// The length of the value under `key`, as this transaction sees it; `None` if there is no such key.
+    pub fn get(&self, database: Database, key: &[u8]) -> io::Result<Option<usize>> {
+        let mut key = ffi::MDB_val { mv_size: key.len(), mv_data: key.as_ptr().cast_mut().cast() };
+        let mut value = ffi::MDB_val { mv_size: 0, mv_data: ptr::null_mut() };
+        // SAFETY: the transaction is live, the handle is its environment's, and LMDB only reads the key.
+        let got = unsafe { ffi::mdb_get(self.innermost(), database.0, &raw mut key, &raw mut value) };
+        if got == ffi::MDB_NOTFOUND {
+            return Ok(None);
+        }
+        checked(got)?;
+        Ok(Some(value.mv_size))
+    }
+
+    fn put_with(&mut self, database: Database, key: &[u8], value: &[u8], flags: libc::c_uint) -> libc::c_int {
+        let mut key = ffi::MDB_val { mv_size: key.len(), mv_data: key.as_ptr().cast_mut().cast() };
+        let mut value = ffi::MDB_val { mv_size: value.len(), mv_data: value.as_ptr().cast_mut().cast() };
+        // SAFETY: the transaction is live, the handle is its environment's, and LMDB copies the key and the value
+        // out of the two slices, which it only reads, before the call returns.
+        unsafe { ffi::mdb_put(self.innermost(), database.0, &raw mut key, &raw mut value, flags) }
+    }
+
+    /// Put `value` under `key`, over whatever was there.
+    pub fn put(&mut self, database: Database, key: &[u8], value: &[u8]) -> io::Result<()> {
+        checked(self.put_with(database, key, value, 0))
+    }
+
+    /// Put `value` under `key` unless the key is there already. Whether it was put.
+    pub fn put_if_absent(&mut self, database: Database, key: &[u8], value: &[u8]) -> io::Result<bool> {
+        match self.put_with(database, key, value, ffi::MDB_NOOVERWRITE) {
+            ffi::MDB_KEYEXIST => Ok(false),
+            other => checked(other).map(|()| true),
+        }
+    }
+
+    /// Delete `key`. Whether it was there.
+    pub fn delete(&mut self, database: Database, key: &[u8]) -> io::Result<bool> {
+        let mut key = ffi::MDB_val { mv_size: key.len(), mv_data: key.as_ptr().cast_mut().cast() };
+        // SAFETY: the transaction is live, the handle is its environment's, and LMDB only reads the key; a null
+        // value deletes whatever is under it.
+        match unsafe { ffi::mdb_del(self.innermost(), database.0, &raw mut key, ptr::null_mut()) } {
+            ffi::MDB_NOTFOUND => Ok(false),
+            other => checked(other).map(|()| true),
+        }
+    }
+
+    /// Commit the outermost transaction. With `MDB_NOSYNC` nothing is synced.
+    ///
+    /// # Panics
+    ///
+    /// If a child is still open: elmdb commits or undoes every level before the outermost.
+    pub fn commit(mut self) -> io::Result<()> {
+        assert_eq!(self.depth(), 0, "a child transaction is still open");
+        let outermost = self.open.pop().expect("the outermost transaction is open");
+        // SAFETY: the transaction is live and has no child; committing ends it whether it succeeds or fails.
+        checked(unsafe { ffi::mdb_txn_commit(outermost) })
+    }
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        // Innermost first: LMDB requires a child to be ended before its parent.
+        while let Some(txn) = self.open.pop() {
+            // SAFETY: each is a live transaction of this struct's own that nothing else ends.
+            unsafe { ffi::mdb_txn_abort(txn) };
+        }
     }
 }

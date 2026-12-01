@@ -12,10 +12,12 @@
 //! - `durable-commit` (Unix): a small durable commit on LMDB as elmdb v2 makes one, alone and from four processes.
 //! - `point-read`, `range-count`, `drop-index` (Unix): a point read, a count over a range and emptying an index,
 //!   on LMDB as elmdb v2 uses it.
+//! - `step` (Unix): an apack-state step of three nested units and ten handlers, lowered to what elmdb v2 puts.
 //! - `all`: every one of those that is a reading of this system, one after another, under one set of conditions.
 
 mod durable_commit;
 mod reads;
+mod step;
 mod sync_cost;
 
 use std::path::{Path, PathBuf};
@@ -30,6 +32,7 @@ const USAGE: &str = "hardwood-measure <reading> [--record] [--loaded]
   point-read       Unix: a point read on LMDB among keys that share a long prefix
   range-count      Unix: a count over a range on LMDB
   drop-index       Unix: emptying a large index on LMDB
+  step             Unix: an apack-state step of three nested units and ten handlers, as elmdb v2 puts it
   all              every reading above that is of this system, one after another";
 
 /// How a reading that is not of this system begins what it says, so that `all` passes over it.
@@ -39,12 +42,13 @@ const NOT_HERE: &str = "not a reading of this system: ";
 type Reading = fn(&Path, &str, &Conditions) -> Result<hardwood_measure::record::Record, String>;
 
 /// Every reading by name, in the order `all` takes them.
-const READINGS: [(&str, Reading); 5] = [
+const READINGS: [(&str, Reading); 6] = [
     ("sync-cost", sync_cost::read),
     ("durable-commit", durable_commit::read),
     ("point-read", reads::point_read),
     ("range-count", reads::range_count),
     ("drop-index", reads::drop_index),
+    ("step", step::read),
 ];
 
 fn main() -> ExitCode {

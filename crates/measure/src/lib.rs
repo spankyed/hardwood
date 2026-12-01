@@ -11,6 +11,8 @@
 
 pub mod conditions;
 #[cfg(unix)]
+pub mod elmdb_v2;
+#[cfg(unix)]
 pub mod lmdb;
 pub mod random;
 pub mod record;
