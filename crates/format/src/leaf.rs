@@ -297,12 +297,25 @@ impl<'p> Leaf<'p> {
     ///
     /// # Errors
     ///
-    /// What [`page::check`], [`Leaf::open`] and [`Leaf::cell`] refuse.
+    /// What [`page::check`], [`Leaf::open`] and [`Leaf::cell`] refuse; and [`Malformed::Reserved`] for cells that
+    /// are not laid as the writer lays them: the first against the end of the page, each of the rest against the
+    /// one before, and zeros between the slots and the last. So no two overlap and none is said twice.
     pub fn whole(page: &'p [u8]) -> Result<Leaf<'p>, Malformed> {
         page::check(page)?;
         let leaf = Leaf::open(page)?;
-        for cell in leaf.cells() {
-            cell?;
+        // As the writer lays them: the first against the end of the page, each of the rest against the one
+        // before it, and nothing but zeros between the slots and the last. So no two lie over each other, none
+        // is said twice, and a page has one way to be written.
+        let mut above = page.len();
+        for nth in 0..leaf.len() {
+            let begins = usize::from(u16_at(page, PREFIX + leaf.prefix + 2 * nth));
+            if begins + leaf.cell(nth)?.bytes() - 2 != above {
+                return Err(Malformed::Reserved);
+            }
+            above = begins;
+        }
+        if page[leaf.slots_end()..above].iter().any(|byte| *byte != 0) {
+            return Err(Malformed::Reserved);
         }
         Ok(leaf)
     }
@@ -443,6 +456,42 @@ mod tests {
         let first = Cell { key: Part::whole(b"a"), value: Part::whole(b"1") };
         let rest = Some(ELSEWHERE);
         [first, Cell { key: Part { here: b"bcdefghijklmn", rest }, value: Part { here: b"", rest } }]
+    }
+
+    /// A page is whole only as the writer lays it: the first cell against the end of the page, each of the
+    /// rest against the one before, zeros between the slots and the last. A page that reads cell by cell and
+    /// is laid any other way has a sound checksum and is not whole.
+    #[test]
+    fn a_leaf_laid_as_no_writer_lays_one_is_not_whole() {
+        let mut page = [0xEE; 4096];
+        let mut writer = Writer::new(&mut page, Seq::new(1, 5), b"k:").expect("it has room");
+        for (key, value) in [(&b"a"[..], &b"one"[..]), (b"b", b"two"), (b"c", b"three")] {
+            writer.push(&Cell { key: Part::whole(key), value: Part::whole(value) }).expect("it has room");
+        }
+        writer.finish();
+        assert!(Leaf::whole(&page).is_ok());
+        let slot = |nth: usize| super::PREFIX + 2 + 2 * nth;
+        let laid = |change: &dyn Fn(&mut [u8; 4096])| {
+            let mut page = page;
+            change(&mut page);
+            page::seal(&mut page).expect("it is a page");
+            let cells = Leaf::open(&page).expect("it opens").cells().filter(|cell| cell.is_ok()).count();
+            (cells, Leaf::whole(&page).err())
+        };
+        // Two slots that say one cell: every cell reads, and one is there twice.
+        let twice = laid(&|page| page.copy_within(slot(0)..slot(0) + 2, slot(1)));
+        assert_eq!(twice, (3, Some(Malformed::Reserved)));
+        // The cells in another order than their slots: each reads, and none lies against the one before.
+        let swapped = laid(&|page| {
+            let (first, second) = ([page[slot(0)], page[slot(0) + 1]], [page[slot(1)], page[slot(1) + 1]]);
+            page[slot(0)..slot(0) + 2].copy_from_slice(&second);
+            page[slot(1)..slot(1) + 2].copy_from_slice(&first);
+        });
+        assert_eq!(swapped, (3, Some(Malformed::Reserved)));
+        // A byte that is not zero where nothing is.
+        assert_eq!(laid(&|page| page[2000] = 1), (3, Some(Malformed::Reserved)));
+        // And changed back, it is whole.
+        assert_eq!(laid(&|_| {}), (3, None));
     }
 
     #[test]
