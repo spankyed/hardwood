@@ -108,6 +108,19 @@ const CLAIMS: &[Claim] = &[
         &[by(0, Model), by(2, Sim)],
     ),
     claim(
+        "commit.a-waiting-writer-commits",
+        "A writer that waits for the writer lock commits at some time unless it dies, and a checkpointer that waits \
+         for it appends its record, once deaths stop, if the lock is given to each that waits.",
+        &[by(1, Model)],
+    ),
+    claim(
+        "journal.old-end-is-deleted",
+        "The journal's oldest segment, once it is not the only one and with no cursor holding it short of the retention cap, is \
+         deleted at some time, however fast commits come and the journal rolls, once deaths stop and if the writer lock is given to \
+         each that waits.",
+        &[by(1, Model)],
+    ),
+    claim(
         "open.every-opener-opens",
         "A process that begins to open is open at some time unless it dies, once deaths and restarts stop, if a \
          lock that is waited for is given to each that waits.",
