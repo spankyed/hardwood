@@ -8,7 +8,7 @@ Stage 0 is in progress.
 
 ## Stage 0 · Measure and model
 
-23 of 32 held.
+24 of 32 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -18,7 +18,7 @@ Stage 0 is in progress.
 | `baseline.drop-index` | LMDB as elmdb v2 uses it is read for dropping a large index. | a record | nothing yet |
 | `baseline.range-count` | LMDB as elmdb v2 uses it is read for a count over a range. | a record | nothing yet |
 | `baseline.point-read` | LMDB as elmdb v2 uses it is read for a point read among keys that share long prefixes. | a record | nothing yet |
-| `journal.volume` | On a trace shaped like apack's production file, the journal's bytes per commit are below what the data file would have written for the same commits. | a record | nothing yet |
+| `journal.volume` | On a trace shaped like apack's production file, the journal's bytes per commit are below what the data file would have written for the same commits. | a record | `records/journal.volume.md` |
 | `page.size` | The page size is chosen from readings at 4, 8 and 16 KiB on Apple Silicon. | a record | nothing yet |
 | `commit.durable-prefix` | Any crash opens to a committed prefix no older than the last durable acknowledgement, with a writer dying at any step of commit, checkpoint or recovery. | a model | `crates/models/src/journal.rs` |
 | `commit.durable-after-sync` | No commit is acknowledged durable before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a model | `crates/models/src/journal.rs` |
