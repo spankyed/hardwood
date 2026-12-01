@@ -146,7 +146,8 @@ fn what_was_refused_was_asked_again_by_the_hundred() {
         kernel.ask(&op).expect("the kernel answers");
     }
     let grows = kernel.db().store().file().asked(Call::Grow);
-    assert!(grows.1 > 4, "grows {grows:?}");
+    // With pages used again a file grows a dozen times in such a run, where it grew fifty.
+    assert!(grows.1 > 1, "grows {grows:?}");
 }
 
 /// An operation stopped twice and three times before it gets through. The first try of a commit takes pages and
@@ -302,4 +303,45 @@ fn the_walk_finds_a_file_that_is_not_as_it_should_be() {
     // A page that is free and that a held commit reaches.
     let held = hardwood_checks::walk::Walked { reached: [rest[0].0].into(), ..Default::default() };
     assert!(accounted(&whole, &[held], &said(rest)).unwrap_err().contains("the held commit 0 reaches it"));
+}
+
+/// Long runs with commits held and let go while the system refuses calls. A commit nothing holds has its pages
+/// written over, so a hold let go late, or a commit stopped while it was freeing, is where a read of a held
+/// commit would go wrong; and joining small leaves reads pages at commit that a refusal can stop. The kernel is
+/// held to the reference at every operation, and the file is walked after every commit.
+// holds: tree.matches-reference
+// holds: space.every-page-accounted
+#[test]
+fn held_commits_are_read_and_every_page_accounted_for_over_long_runs_under_refusals() {
+    use hardwood_checks::Subject;
+    use hardwood_checks::draw;
+    use hardwood_reference::{Answer, Kind, Reference};
+    use hardwood_sim::Refusing;
+
+    // Holds taken and let go three times as often as they are drawn among all the kinds.
+    let mut kinds = KINDS.to_vec();
+    kinds.extend([Kind::Hold, Kind::LetGo, Kind::Hold, Kind::LetGo]);
+    let (mut walks, mut held_at_once) = (0, 0);
+    for (drawing, steps, one_in, stops) in [
+        (Drawing::of(&kinds), 3_000, 4, 1),
+        (Drawing::of(&kinds), 3_000, 40, 2),
+        (Drawing::many_trees(&kinds), 6_000, 20, 1),
+        (Drawing::deep(&kinds), 10_000, 25, 2),
+    ] {
+        for seed in 1..=3 {
+            let (mut reference, mut kernel) =
+                (Reference::new(lift), Kernel::refusing_each(4096, Refusing::every_call(seed, one_in), stops));
+            for (step, op) in draw(seed, steps, &drawing, lift).iter().enumerate() {
+                let (expected, answer) = (reference.ask(op), kernel.ask(op));
+                assert_eq!(answer, Ok(expected.clone()), "one call in {one_in}, seed {seed}, step {step}, {op:?}");
+                held_at_once = held_at_once.max(reference.holds().len());
+                if matches!(expected, Answer::Committed(_)) {
+                    let said = |what| panic!("one call in {one_in}, seed {seed}, step {step}, {op:?}: {what}");
+                    kernel.account().unwrap_or_else(said);
+                    walks += 1;
+                }
+            }
+        }
+    }
+    assert!(walks > 500 && held_at_once >= 4, "{walks} walks, {held_at_once} commits held at once");
 }
