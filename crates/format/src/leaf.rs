@@ -20,11 +20,20 @@
 //!
 //! **Nothing is too long.** A key of any length is a key: what of it does not fit here lies in pages of its own,
 //! as a big value does, and the cell says where and what those bytes hash to. So that two cells always fit a page,
-//! a cell keeps at most an eighth of a page of a key and a quarter of a page of a value ([`Limits`]).
+//! a prefix is at most an eighth of a page, and a cell keeps at most an eighth of a page of a key and a quarter
+//! of a page of a value ([`Limits`]).
 //!
-//! Reading one believes nothing: every length and every place is held to the page before it is used, so no bytes
-//! make it panic or look outside the page. What it does not say is that the keys are in order or that a spill's
-//! pages hold what its hash says, which need more than this page to know.
+//! **A leaf has one way to be written.** A key goes on elsewhere only when the cell holds all of a key a cell
+//! may, and a value is elsewhere only when it is more than a cell may hold. So two leaves of the same keys and
+//! values under the same prefix are the same bytes but for where their cells lie.
+//!
+//! **Reading one believes nothing, and pays for what it reads.** [`Leaf::open`] holds the header, the prefix and
+//! the slots to the page, and [`Leaf::cell`] holds one cell to it when that cell is asked for: a search touches a
+//! few. Neither looks at the page's checksum. [`Leaf::whole`] does, and holds every cell: it is for whoever
+//! decides a page is to be believed, which is the page store's to say and not every reader's to pay. No bytes
+//! make any of them panic or look outside the page. What none says is that the keys are in order, that no two
+//! cells lie over each other, or that a spill's pages hold what its hash says, which is more than this page
+//! knows or more than a reader needs.
 
 use crate::hash::Hash128;
 use crate::page::{self, Kind};
@@ -56,6 +65,11 @@ pub struct Spill {
 impl Spill {
     /// How many bytes one is stored in.
     pub const BYTES: usize = 8 + PageNumber::BYTES + 16;
+
+    /// Whether it could be one: some bytes, and not in the page the file's header is in.
+    fn is_one(&self) -> bool {
+        self.len > 0 && self.page.get() > 0
+    }
 
     fn write(&self, into: &mut [u8]) {
         into[..8].copy_from_slice(&self.len.to_le_bytes());
@@ -110,9 +124,11 @@ impl Cell<'_> {
     }
 }
 
-/// How much of a key and of a value a cell may hold, in a page of some size.
+/// How long a prefix may be and how much of a key and of a value a cell may hold, in a page of some size.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Limits {
+    /// The most bytes of a prefix. What a leaf's keys share past that stays in its cells.
+    pub prefix: usize,
     /// The most bytes of a key, the leaf's prefix not counted. A longer key goes on elsewhere.
     pub key: usize,
     /// The most bytes of a value. A longer one is elsewhere, all of it.
@@ -120,11 +136,24 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// For a page of `page` bytes: an eighth of it for a key and a quarter for a value, so that two cells of the
-    /// most there can be, and their spills, fit one page.
+    /// For a page of `page` bytes: an eighth of it for a prefix, an eighth for a key and a quarter for a value,
+    /// so that a prefix and two cells of the most there can be, and their spills, fit one page.
     #[must_use]
     pub const fn of(page: usize) -> Limits {
-        Limits { key: page / 8, value: page / 4 }
+        Limits { prefix: page / 8, key: page / 8, value: page / 4 }
+    }
+
+    /// Whether `cell` is one a leaf may hold, and written the one way it can be.
+    fn takes(&self, cell: &Cell<'_>) -> bool {
+        let key = match cell.key.rest {
+            Some(rest) => cell.key.here.len() == self.key && rest.is_one(),
+            None => cell.key.here.len() <= self.key,
+        };
+        let value = match cell.value.rest {
+            Some(rest) => cell.value.here.is_empty() && rest.len > self.value as u64 && rest.is_one(),
+            None => cell.value.here.len() <= self.value,
+        };
+        key && value
     }
 }
 
@@ -133,8 +162,12 @@ impl Limits {
 pub enum Refused {
     /// The page has no room for it.
     Full,
-    /// It holds more of a key or of a value than a cell may, or a value both here and elsewhere.
+    /// It is not a cell a leaf may hold: more of a key or of a value than a cell may have, a key that goes on
+    /// elsewhere from a cell that is not full of it, a value elsewhere that a cell could hold, or a spill of no
+    /// bytes or in the file's first page.
     NotACell,
+    /// The prefix is longer than a prefix may be.
+    PrefixTooLong,
 }
 
 /// A leaf being written into a page.
@@ -152,10 +185,14 @@ impl<'p> Writer<'p> {
     ///
     /// # Errors
     ///
-    /// [`Refused::Full`] if the page cannot hold the prefix and one slot, or is longer than a page can be.
+    /// [`Refused::PrefixTooLong`] if the prefix is more than [`Limits`] allows, and [`Refused::Full`] if the page
+    /// cannot hold the prefix and one slot, or is longer than a page can be.
     pub fn new(page: &'p mut [u8], stamp: Seq, prefix: &[u8]) -> Result<Writer<'p>, Refused> {
         let len = page.len();
-        if len > 1 << 16 || PREFIX + prefix.len() + 2 > len || prefix.len() > usize::from(u16::MAX) {
+        if prefix.len() > Limits::of(len).prefix {
+            return Err(Refused::PrefixTooLong);
+        }
+        if len > 1 << 16 || PREFIX + prefix.len() + 2 > len {
             return Err(Refused::Full);
         }
         page.fill(0);
@@ -178,9 +215,7 @@ impl<'p> Writer<'p> {
     /// [`Refused::NotACell`] if it is not one a leaf of this page may hold, and [`Refused::Full`] if there is no
     /// room. The leaf is then as it was.
     pub fn push(&mut self, cell: &Cell<'_>) -> Result<(), Refused> {
-        let limits = Limits::of(self.page.len());
-        let value_is_both = cell.value.rest.is_some() && !cell.value.here.is_empty();
-        if cell.key.here.len() > limits.key || cell.value.here.len() > limits.value || value_is_both {
+        if !Limits::of(self.page.len()).takes(cell) {
             return Err(Refused::NotACell);
         }
         if cell.bytes() > self.room() || self.cells == usize::from(u16::MAX) {
@@ -225,15 +260,16 @@ pub struct Leaf<'p> {
 }
 
 impl<'p> Leaf<'p> {
-    /// The leaf `page` is, if it is one and is whole: its checksum is its bytes', and every cell lies within it.
+    /// The leaf `page` says it is: its header, its prefix and its slots, each held to the page. The page's
+    /// checksum is not looked at, and no cell is until it is asked for.
     ///
     /// # Errors
     ///
-    /// What [`page::check`] refuses; [`Malformed::NotA`] for a page of another kind; [`Malformed::OutOfPage`] for
-    /// a prefix, a slot or a cell that does not lie within the page; [`Malformed::Reserved`] for a cell that says
-    /// what no cell says.
-    pub fn read(page: &'p [u8]) -> Result<Leaf<'p>, Malformed> {
-        let header = page::check(page)?;
+    /// What [`page::Header::read`] refuses; [`Malformed::NotA`] for a page of another kind;
+    /// [`Malformed::OverLimit`] for a prefix longer than one may be; [`Malformed::OutOfPage`] for a prefix or
+    /// slots that do not lie within the page.
+    pub fn open(page: &'p [u8]) -> Result<Leaf<'p>, Malformed> {
+        let header = page::Header::read(page)?;
         if header.kind != Kind::Leaf {
             return Err(Malformed::NotA(Kind::Leaf));
         }
@@ -241,11 +277,26 @@ impl<'p> Leaf<'p> {
             return Err(Malformed::OutOfPage);
         }
         let leaf = Leaf { page, header, prefix: usize::from(u16_at(page, 16)) };
+        if leaf.prefix > Limits::of(page.len()).prefix {
+            return Err(Malformed::OverLimit);
+        }
         if leaf.slots_end() > page.len() {
             return Err(Malformed::OutOfPage);
         }
-        for nth in 0..leaf.len() {
-            leaf.cell_at(nth)?;
+        Ok(leaf)
+    }
+
+    /// The leaf `page` is, if all of it is to be believed: its checksum is its bytes', and every cell is one.
+    /// This reads the whole page.
+    ///
+    /// # Errors
+    ///
+    /// What [`page::check`], [`Leaf::open`] and [`Leaf::cell`] refuse.
+    pub fn whole(page: &'p [u8]) -> Result<Leaf<'p>, Malformed> {
+        page::check(page)?;
+        let leaf = Leaf::open(page)?;
+        for cell in leaf.cells() {
+            cell?;
         }
         Ok(leaf)
     }
@@ -278,20 +329,25 @@ impl<'p> Leaf<'p> {
         &self.page[PREFIX..PREFIX + self.prefix]
     }
 
-    /// The cell with `nth` cells before it, or `None` if there are not so many.
-    #[must_use]
-    pub fn cell(&self, nth: usize) -> Option<Cell<'p>> {
-        // Every cell was held to the page when the leaf was read.
-        (nth < self.len()).then(|| self.cell_at(nth).ok()).flatten()
+    /// Every cell, in the order of the slots, each held to the page as it is come to.
+    pub fn cells(&self) -> impl Iterator<Item = Result<Cell<'p>, Malformed>> + '_ {
+        (0..self.len()).map(|nth| self.cell(nth))
     }
 
-    /// Every cell, in the order of the slots.
-    pub fn cells(&self) -> impl Iterator<Item = Cell<'p>> + '_ {
-        (0..self.len()).filter_map(|nth| self.cell(nth))
-    }
-
-    fn cell_at(&self, nth: usize) -> Result<Cell<'p>, Malformed> {
+    /// The cell with `nth` cells before it, held to the page.
+    ///
+    /// # Errors
+    ///
+    /// [`Malformed::OutOfPage`] if the leaf has no such cell, or the cell does not lie within the page after the
+    /// slots; [`Malformed::OverLimit`] if it holds more of a key or of a value than a cell may;
+    /// [`Malformed::Reserved`] if it says what no cell says: a flag there is not, a key that goes on from a cell
+    /// not full of it, a value elsewhere that is also here or that a cell could hold, a spill of no bytes or in
+    /// the file's first page.
+    pub fn cell(&self, nth: usize) -> Result<Cell<'p>, Malformed> {
         let page = self.page;
+        if nth >= self.len() {
+            return Err(Malformed::OutOfPage);
+        }
         let begins = usize::from(u16_at(page, PREFIX + self.prefix + 2 * nth));
         if begins < self.slots_end() {
             return Err(Malformed::OutOfPage);
@@ -302,8 +358,9 @@ impl<'p> Leaf<'p> {
             return Err(Malformed::Reserved);
         }
         let (key_here, value_here) = (usize::from(u16_at(head, 1)), usize::from(u16_at(head, 3)));
-        if flags & VALUE_SPILLS != 0 && value_here != 0 {
-            return Err(Malformed::Reserved);
+        let limits = Limits::of(page.len());
+        if key_here > limits.key || value_here > limits.value {
+            return Err(Malformed::OverLimit);
         }
         let mut at = begins + CELL;
         let mut part = |here: usize, spills: bool| -> Result<Part<'p>, Malformed> {
@@ -320,7 +377,8 @@ impl<'p> Leaf<'p> {
         };
         let key = part(key_here, flags & KEY_SPILLS != 0)?;
         let value = part(value_here, flags & VALUE_SPILLS != 0)?;
-        Ok(Cell { key, value })
+        let cell = Cell { key, value };
+        if limits.takes(&cell) { Ok(cell) } else { Err(Malformed::Reserved) }
     }
 }
 
@@ -337,19 +395,23 @@ mod tests {
         hash: [0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF],
     };
 
+    /// A page of 109 bytes, which no file has, so that all of it can be read here. A cell of it holds at most
+    /// thirteen bytes of a key and twenty-seven of a value.
+    const PAGE: usize = 109;
+
     /// A leaf of two cells whose keys begin `k:`. The first is `k:a` over `1`; the second is a key that begins
-    /// `k:bc` and goes on elsewhere, over a value that is elsewhere. A page of 98 bytes, which no file has, so
-    /// that all of it can be read here.
+    /// `k:bcdefghijklmn` and goes on elsewhere, over a value that is elsewhere.
     #[rustfmt::skip]
-    const GOLDEN: [u8; 98] = [
+    const GOLDEN: [u8; PAGE] = [
         1, 0, 2, 0,                         // a leaf of two cells
         0x00, 0x00, 0x00, 0x00,             // its checksum, filled in below
         5, 0, 0, 0, 1, 0, 0, 0,             // written by place 5 of epoch 1
         2, 0, b'k', b':',                   // a prefix of two bytes
-        91, 0, 24, 0,                       // the cells begin at 91 and at 24
+        102, 0, 24, 0,                      // the cells begin at 102 and at 24
         // nothing between: the cells have filled the page
-        // at 24, the second cell: both parts elsewhere, two bytes of the key here and none of the value
-        3, 2, 0, 0, 0, b'b', b'c',
+        // at 24, the second cell: both parts elsewhere, thirteen bytes of the key here and none of the value
+        3, 13, 0, 0, 0,
+        b'b', b'c', b'd', b'e', b'f', b'g', b'h', b'i', b'j', b'k', b'l', b'm', b'n',
         0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x00, 0x00, // the rest of the key: so many bytes,
         0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A,             // from this page on,
         0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, // that hash to this
@@ -358,14 +420,14 @@ mod tests {
         0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A,
         0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7,
         0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF,
-        // at 91, the first cell: one byte of key and one of value, all of each
+        // at 102, the first cell: one byte of key and one of value, all of each
         0, 1, 0, 1, 0, b'a', b'1',
     ];
 
     /// The checksum of that page.
-    const SUM: u32 = 0xCD3C_48F4;
+    const SUM: u32 = 0xCB3E_45B8;
 
-    fn golden() -> [u8; 98] {
+    fn golden() -> [u8; PAGE] {
         let mut page = GOLDEN;
         page[4..8].copy_from_slice(&SUM.to_le_bytes());
         page
@@ -374,118 +436,162 @@ mod tests {
     fn cells() -> [Cell<'static>; 2] {
         let first = Cell { key: Part::whole(b"a"), value: Part::whole(b"1") };
         let rest = Some(ELSEWHERE);
-        [first, Cell { key: Part { here: b"bc", rest }, value: Part { here: b"", rest } }]
+        [first, Cell { key: Part { here: b"bcdefghijklmn", rest }, value: Part { here: b"", rest } }]
     }
 
     #[test]
     fn the_bytes_of_a_leaf() {
-        let mut page = [0xEE; 98];
+        let mut page = [0xEE; PAGE];
         let mut writer = Writer::new(&mut page, Seq::new(1, 5), b"k:").expect("it has room");
-        assert_eq!(writer.room(), 98 - 20);
+        assert_eq!(writer.room(), PAGE - 20);
         for cell in cells() {
             writer.push(&cell).expect("it has room");
         }
         assert_eq!(writer.room(), 0);
         assert_eq!(writer.finish(), SUM);
         assert_eq!(page, golden());
-        let leaf = Leaf::read(&page).expect("it is a leaf");
-        assert_eq!(leaf.header(), page::Header { kind: Kind::Leaf, entries: 2, stamp: Seq::new(1, 5) });
-        assert_eq!((leaf.len(), leaf.is_empty(), leaf.prefix()), (2, false, &b"k:"[..]));
-        assert!(leaf.cells().eq(cells()));
-        assert_eq!(leaf.cell(2), None);
+        for leaf in [Leaf::open(&page), Leaf::whole(&page)] {
+            let leaf = leaf.expect("it is a leaf");
+            assert_eq!(leaf.header(), page::Header { kind: Kind::Leaf, entries: 2, stamp: Seq::new(1, 5) });
+            assert_eq!((leaf.len(), leaf.is_empty(), leaf.prefix()), (2, false, &b"k:"[..]));
+            assert!(leaf.cells().eq(cells().map(Ok)));
+            assert_eq!(leaf.cell(2), Err(Malformed::OutOfPage));
+        }
     }
 
     #[test]
     fn a_leaf_of_nothing_is_a_leaf() {
         let mut page = [0xEE; 64];
         Writer::new(&mut page, Seq::NONE, b"").expect("it has room").finish();
-        let leaf = Leaf::read(&page).expect("it is a leaf");
+        let leaf = Leaf::whole(&page).expect("it is a leaf");
         assert!(leaf.is_empty() && leaf.prefix().is_empty() && leaf.cells().next().is_none());
     }
 
+    /// A prefix and two cells of the most a cell may be, with a spill each, at every size a page is.
     #[test]
-    fn a_cell_that_does_not_fit_or_is_no_cell_is_refused_and_the_leaf_is_as_it_was() {
-        let mut page = [0; 96];
-        let mut writer = Writer::new(&mut page, Seq::NONE, b"").expect("it has room");
-        let limits = Limits::of(96);
-        assert_eq!((limits.key, limits.value), (12, 24));
-        let long = [7u8; 25];
-        let too_much_key = Cell { key: Part::whole(&long[..13]), value: Part::whole(b"") };
-        let too_much_value = Cell { key: Part::whole(b"k"), value: Part::whole(&long) };
-        let both = Cell { key: Part::whole(b"k"), value: Part { here: b"v", rest: Some(ELSEWHERE) } };
-        for no_cell in [too_much_key, too_much_value, both] {
-            assert_eq!(writer.push(&no_cell), Err(Refused::NotACell));
+    fn a_prefix_and_two_cells_of_the_most_there_can_be_fit_a_page() {
+        let long = [7u8; 1 << 14];
+        let mut room = [0u8; 1 << 16];
+        for size in [4096, 8192, 16384, 32768, 65536] {
+            let page = &mut room[..size];
+            let limits = Limits::of(size);
+            let mut writer = Writer::new(page, Seq::NONE, &long[..limits.prefix]).expect("it has room");
+            let key = Part { here: &long[..limits.key], rest: Some(ELSEWHERE) };
+            for _ in 0..2 {
+                writer.push(&Cell { key, value: Part::whole(&long[..limits.value]) }).expect("two fit");
+            }
+            writer.finish();
+            assert_eq!(Leaf::whole(page).map(|leaf| leaf.len()), Ok(2), "{size}");
         }
-        // The most a cell may hold goes in twice, with both spills, and a third time there is no room.
+        assert_eq!(Writer::new(&mut [0; PAGE], Seq::NONE, &long[..14]).err(), Some(Refused::PrefixTooLong));
+    }
+
+    #[test]
+    fn what_is_no_cell_is_refused_and_so_is_one_there_is_no_room_for() {
+        let mut page = [0; PAGE];
+        let mut writer = Writer::new(&mut page, Seq::NONE, b"").expect("it has room");
+        let limits = Limits::of(PAGE);
+        assert_eq!((limits.prefix, limits.key, limits.value), (13, 13, 27));
+        let long = [7u8; 28];
         let rest = Some(ELSEWHERE);
-        let most = Cell { key: Part { here: &long[..2], rest }, value: Part { here: b"", rest } };
+        let small = Some(Spill { len: 27, ..ELSEWHERE });
+        let of_nothing = Some(Spill { len: 0, ..ELSEWHERE });
+        let in_the_header = Some(Spill { page: PageNumber::new(0).expect("it is"), ..ELSEWHERE });
+        let key = Part::whole(b"k");
+        let no_cells = [
+            ("more of a key than a cell may hold", Cell { key: Part::whole(&long[..14]), value: Part::whole(b"") }),
+            ("more of a value", Cell { key, value: Part::whole(&long) }),
+            ("a value here and elsewhere", Cell { key, value: Part { here: b"v", rest } }),
+            ("a value elsewhere that a cell could hold", Cell { key, value: Part { here: b"", rest: small } }),
+            ("a key that goes on from a cell not full of it", Cell { key: Part { here: b"k", rest }, value: key }),
+            ("a spill of nothing", Cell { key, value: Part { here: b"", rest: of_nothing } }),
+            ("a spill in the file's first page", Cell { key, value: Part { here: b"", rest: in_the_header } }),
+        ];
+        for (what, no_cell) in no_cells {
+            assert_eq!(writer.push(&no_cell), Err(Refused::NotACell), "{what}");
+        }
+        // The most a cell may be goes in once, and a second time there is no room: the leaf is as it was.
+        let most = Cell { key: Part { here: &long[..13], rest }, value: Part { here: b"", rest } };
         let room = writer.room();
         writer.push(&most).expect("it has room");
-        assert_eq!(writer.room(), room - most.bytes());
-        let one = Cell { key: Part::whole(&long[..12]), value: Part::whole(&long[..24]) };
-        assert_eq!(writer.push(&one), Err(Refused::Full));
+        assert_eq!(writer.push(&most), Err(Refused::Full));
         assert_eq!(writer.room(), room - most.bytes());
         writer.finish();
-        assert_eq!(Leaf::read(&page).expect("it is a leaf").len(), 1);
+        assert_eq!(Leaf::whole(&page).expect("it is a leaf").len(), 1);
         assert_eq!(Writer::new(&mut [0; 19], Seq::NONE, b"").err(), Some(Refused::Full));
-        assert_eq!(Writer::new(&mut [0; 24], Seq::NONE, b"prefix").err(), Some(Refused::Full));
     }
 
     /// With its checksum made right again, so that what is wrong with it is what it is refused for.
-    fn sealed(mut page: [u8; 98]) -> [u8; 98] {
+    fn sealed(mut page: [u8; PAGE]) -> [u8; PAGE] {
         page::seal(&mut page).expect("it is long enough");
         page
     }
 
     #[test]
     fn what_is_not_a_leaf_is_refused_for_what_it_is() {
-        let mut branch = golden();
-        branch[0] = 2;
-        assert_eq!(Leaf::read(&sealed(branch)).err(), Some(Malformed::NotA(Kind::Leaf)));
-        let mut prefix = golden();
-        prefix[16] = 90;
-        assert_eq!(Leaf::read(&sealed(prefix)).err(), Some(Malformed::OutOfPage));
-        let mut cells = golden();
-        cells[2] = 60;
-        assert_eq!(Leaf::read(&sealed(cells)).err(), Some(Malformed::OutOfPage));
-        // A slot that points into the slots, one that points past the page, and a cell that runs off the end.
-        for (at, byte) in [(20, 21), (20, 98), (92, 9), (94, 9)] {
+        let with = |at: usize, byte: u8| {
             let mut page = golden();
             page[at] = byte;
-            assert_eq!(Leaf::read(&sealed(page)).err(), Some(Malformed::OutOfPage), "{at}");
+            sealed(page)
+        };
+        assert_eq!(Leaf::open(&with(0, 2)).err(), Some(Malformed::NotA(Kind::Leaf)));
+        assert_eq!(Leaf::open(&with(16, 14)).err(), Some(Malformed::OverLimit));
+        assert_eq!(Leaf::open(&with(2, 60)).err(), Some(Malformed::OutOfPage));
+        // A leaf opens whatever its cells are, and each cell is refused for what it is when it is asked for.
+        let refused = [
+            ("a slot that points into the slots", 20, 21, 0, Malformed::OutOfPage),
+            ("a slot that points past the page", 20, PAGE as u8, 0, Malformed::OutOfPage),
+            ("a cell that runs off the end", 105, 9, 0, Malformed::OutOfPage),
+            ("more of a key than a cell may hold", 25, 14, 1, Malformed::OverLimit),
+            ("more of a value", 105, 28, 0, Malformed::OverLimit),
+            ("a flag there is not", 102, 4, 0, Malformed::Reserved),
+            ("a value elsewhere and here", 27, 1, 1, Malformed::Reserved),
+            ("a key that goes on from a cell not full of it", 25, 12, 1, Malformed::Reserved),
+            ("a spill of nothing", 42, 0, 1, Malformed::Reserved),
+        ];
+        for (what, at, byte, nth, why) in refused {
+            let mut page = with(at, byte);
+            if what == "a spill of nothing" {
+                page[42..50].fill(0);
+                page = sealed(page);
+            }
+            let leaf = Leaf::open(&page).expect("its header, prefix and slots are a leaf's");
+            assert_eq!(leaf.cell(nth), Err(why), "{what}");
+            assert_eq!(Leaf::whole(&page).err(), Some(why), "{what}");
         }
-        let mut flag = golden();
-        flag[91] = 4;
-        assert_eq!(Leaf::read(&sealed(flag)).err(), Some(Malformed::Reserved));
-        // A value said to be elsewhere and also here.
-        let mut both = golden();
-        both[27] = 1;
-        assert_eq!(Leaf::read(&sealed(both)).err(), Some(Malformed::Reserved));
+        // Only the whole pass looks at the checksum.
         let mut torn = golden();
-        torn[97] ^= 1;
-        assert!(matches!(Leaf::read(&torn), Err(Malformed::Checksum { .. })));
-        assert_eq!(Leaf::read(&golden()[..15]).err(), Some(Malformed::TooShort { needs: 16, has: 15 }));
+        torn[108] ^= 1;
+        assert!(Leaf::open(&torn).is_ok());
+        assert!(matches!(Leaf::whole(&torn), Err(Malformed::Checksum { .. })));
+        assert_eq!(Leaf::open(&golden()[..15]).err(), Some(Malformed::TooShort { needs: 16, has: 15 }));
     }
 
-    /// Every byte of the leaf made every value it can be, and the page sealed again so that it is read: whatever
-    /// it then says, reading it gives a leaf whose every cell lies within the page, or a reason, and never looks
-    /// outside the page.
+    /// Every byte of the leaf made every value it can be: whatever the page then says, opening it and asking for
+    /// each cell gives cells that lie within the page and are ones a writer would write, or reasons, and never
+    /// looks outside the page.
     #[test]
     fn no_byte_of_a_leaf_makes_reading_it_look_outside_the_page() {
-        let (mut leaves, mut refused) = (0, 0);
-        for at in 0..98 {
+        let (mut cells, mut refused) = (0, 0);
+        for at in 0..PAGE {
             for byte in 0..=255u8 {
                 let mut page = golden();
                 page[at] = byte;
-                match Leaf::read(&sealed(page)) {
-                    Ok(leaf) => {
-                        leaves += 1;
-                        assert!(leaf.cells().count() == leaf.len() && leaf.prefix().len() <= 98);
+                let Ok(leaf) = Leaf::open(&page) else {
+                    refused += 1;
+                    continue;
+                };
+                for cell in leaf.cells() {
+                    match cell {
+                        Ok(cell) => {
+                            cells += 1;
+                            assert!(Limits::of(PAGE).takes(&cell));
+                        }
+                        Err(_) => refused += 1,
                     }
-                    Err(_) => refused += 1,
                 }
             }
         }
-        assert!(leaves > 1000 && refused > 1000, "{leaves} leaves and {refused} refused");
+        assert!(cells > 10_000 && refused > 1000, "{cells} cells and {refused} refused");
     }
 }

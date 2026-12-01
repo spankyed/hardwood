@@ -55,6 +55,8 @@ pub enum Malformed {
     NotA(page::Kind),
     /// Something the page says lies within it does not.
     OutOfPage,
+    /// Something is longer than the layout lets it be.
+    OverLimit,
 }
 
 /// A page's number: its place in the data file, in pages. It is 48 bits, which no file reaches.
@@ -105,6 +107,7 @@ impl core::fmt::Display for Malformed {
             Malformed::Reserved => write!(f, "a byte that is kept zero is not"),
             Malformed::NotA(kind) => write!(f, "not a {kind:?}"),
             Malformed::OutOfPage => write!(f, "something the page says lies within it does not"),
+            Malformed::OverLimit => write!(f, "something is longer than the layout lets it be"),
         }
     }
 }
