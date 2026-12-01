@@ -16,7 +16,8 @@
 //! - every key under an entry is at or after the entry's separator and before the next one's;
 //! - a branch's first separator is its fence: the separator its parent holds for it, and nothing on the
 //!   leftmost spine;
-//! - what a parent says is under a child is under it: how many keys, and what they hash to;
+//! - what a parent says is under a child is under it: how many keys, what they hash to, and the sum and the
+//!   least and greatest of the fields the tree keeps those of;
 //! - bytes in pages of their own, a big value or the rest of a long key, hash to what their cell says;
 //! - no page is reached twice.
 //!
@@ -26,7 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hardwood_format::branch::{Branch, Child};
-use hardwood_format::catalog;
+use hardwood_format::catalog::{self, Field, Layout};
 use hardwood_format::file;
 use hardwood_format::hash::Blake3;
 use hardwood_format::leaf::{Leaf, Part};
@@ -49,6 +50,8 @@ pub struct Walked {
     pub spilled: u64,
     /// The fewest entries any branch had, if there was a branch.
     pub narrowest: Option<usize>,
+    /// How many branch entries carried a summary that was held to what their rows come to.
+    pub summaries: u64,
 }
 
 /// What the content hash is a sum of, written here from what the kernel says it is and not by calling it: the
@@ -69,18 +72,59 @@ struct Walk<'f> {
     file: &'f [u8],
     page: usize,
     found: Walked,
+    /// The summaries the tree being walked keeps, if that is known: every entry's summary is then held to what
+    /// is under it.
+    layout: Option<Layout>,
 }
 
 /// What is under a page: how many keys, what they hash to, and the last of them if there is one.
 struct Under {
     count: u64,
     hash: u128,
+    /// The sum of the field the tree sums, over the rows, wrapping; and the least and the greatest of the field
+    /// it keeps those of. With no rows the least is all ones and the greatest nothing.
+    sum: u128,
+    least: u128,
+    greatest: u128,
+}
+
+impl Under {
+    const NOTHING: Under = Under { count: 0, hash: 0, sum: 0, least: u128::MAX, greatest: 0 };
+
+    fn and(&mut self, more: &Under) {
+        self.count += more.count;
+        self.hash = self.hash.wrapping_add(more.hash);
+        self.sum = self.sum.wrapping_add(more.sum);
+        self.least = self.least.min(more.least);
+        self.greatest = self.greatest.max(more.greatest);
+    }
+
+    /// The summary as an entry stores it for a tree of `layout`: the sum if it is kept, sixteen bytes with the
+    /// least significant first; then the least and the greatest if those are, the same way.
+    fn summary(&self, layout: &Layout) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if layout.sum.is_some() {
+            bytes.extend_from_slice(&self.sum.to_le_bytes());
+        }
+        if layout.least_and_greatest.is_some() {
+            bytes.extend_from_slice(&self.least.to_le_bytes());
+            bytes.extend_from_slice(&self.greatest.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+/// A field of a value: so many bytes at a place, an unsigned number with its first byte the most significant.
+fn field(of: Field, value: &[u8]) -> Result<u128, String> {
+    let (at, width) = (usize::from(of.at), usize::from(of.width));
+    let bytes = value.get(at..at + width).ok_or("a value is too short for a field its tree keeps a summary of")?;
+    Ok(bytes.iter().fold(0, |number, byte| (number << 8) | u128::from(*byte)))
 }
 
 impl<'f> Walk<'f> {
     fn new(file: &'f [u8]) -> Result<Walk<'f>, String> {
         let header = file::Header::from_bytes(file).map_err(|why| format!("the file's header: {why}"))?;
-        Ok(Walk { file, page: header.page_size() as usize, found: Walked::default() })
+        Ok(Walk { file, page: header.page_size() as usize, found: Walked::default(), layout: None })
     }
 
     /// The bytes of `pages` pages from `first`, reached now and not before.
@@ -147,7 +191,7 @@ impl<'f> Walk<'f> {
         if header.kind != expected {
             return Err(format!("page {number} is a {:?}, {levels} levels above the bottom of its tree", header.kind));
         }
-        let mut under = Under { count: 0, hash: 0 };
+        let mut under = Under::NOTHING;
         if levels == 1 {
             let leaf = Leaf::whole(bytes).map_err(|why| format!("leaf {number}: {why}"))?;
             self.found.leaves += 1;
@@ -162,8 +206,17 @@ impl<'f> Walk<'f> {
                     return Err(format!("leaf {number} has a key before the separator its parent holds for it"));
                 }
                 row(&key, &value)?;
-                under.count += 1;
-                under.hash = under.hash.wrapping_add(lift(&key, &value));
+                let mut one = Under { count: 1, hash: lift(&key, &value), ..Under::NOTHING };
+                if let Some(layout) = self.layout {
+                    if let Some(summed) = layout.sum {
+                        one.sum = field(summed, &value).map_err(|what| format!("leaf {number}: {what}"))?;
+                    }
+                    if let Some(kept) = layout.least_and_greatest {
+                        let number = field(kept, &value).map_err(|what| format!("leaf {number}: {what}"))?;
+                        (one.least, one.greatest) = (number, number);
+                    }
+                }
+                under.and(&one);
                 *last = Some(key);
             }
             return Ok(under);
@@ -207,24 +260,48 @@ impl<'f> Walk<'f> {
                     below.count
                 ));
             }
-            under.count += below.count;
-            under.hash = under.hash.wrapping_add(below.hash);
+            self.found.summaries += u64::from(!entry.summary.is_empty());
+            if let Some(layout) = self.layout
+                && entry.summary != below.summary(&layout)
+            {
+                return Err(format!(
+                    "branch {number}'s summary of page {} is not what its rows come to",
+                    entry.child.page.get()
+                ));
+            }
+            under.and(&below);
             before = Some(separator);
         }
         Ok(under)
     }
 
     /// Walk a whole tree from what is said of its root, and hold what is found under it to that.
-    fn tree(&mut self, root: &Child, height: u8, row: &mut Row<'_>) -> Result<(), String> {
+    fn tree(
+        &mut self,
+        root: &Child,
+        height: u8,
+        layout: Layout,
+        summary: &[u8],
+        row: &mut Row<'_>,
+    ) -> Result<(), String> {
         self.found.deepest = self.found.deepest.max(height);
+        self.layout = Some(layout);
         // Down the leftmost spine the fence is of no bytes, which every key is at or after.
-        let under = self.under(root, height, Some(&[]), &mut None, row)?;
+        let under = self.under(root, height, Some(&[]), &mut None, row);
+        self.layout = None;
+        let under = under?;
         if under.count != root.count || under.hash != u128::from_le_bytes(root.hash) {
             return Err(format!(
                 "a tree whose root is page {} is said to hold {} keys, and holds {}, or they hash to something else",
                 root.page.get(),
                 root.count,
                 under.count
+            ));
+        }
+        if summary != under.summary(&layout) {
+            return Err(format!(
+                "the summary of the tree whose root is page {} is not what its rows come to",
+                root.page.get()
             ));
         }
         Ok(())
@@ -242,7 +319,8 @@ pub fn walk(file: &[u8], root: Option<(Child, u8)>) -> Result<Walked, String> {
     // The catalog's rows are read first and its trees walked after: a tree's pages are reached once, and a row
     // borrows nothing of the walk.
     let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    walk.tree(&catalog, height, &mut |name, entry| {
+    // The catalog keeps no summary but its count and its hash.
+    walk.tree(&catalog, height, Layout::default(), &[], &mut |name, entry| {
         entries.push((name.to_vec(), entry.to_vec()));
         Ok(())
     })?;
@@ -260,7 +338,8 @@ pub fn walk(file: &[u8], root: Option<(Child, u8)>) -> Result<Walked, String> {
                 // page's, and the walk does not read it.
                 let root =
                     Child { page, checksum, stamp, interval: entry.swapped, count: entry.count, hash: entry.hash };
-                walk.tree(&root, entry.height, &mut |_, _| Ok(())).map_err(|what| format!("tree {named}: {what}"))?;
+                walk.tree(&root, entry.height, entry.layout, entry.summary, &mut |_, _| Ok(()))
+                    .map_err(|what| format!("tree {named}: {what}"))?;
             }
         }
     }
