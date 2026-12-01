@@ -6,6 +6,7 @@
 //! (`crates/elmdb-storage/src/durability.rs`). This is that, and nothing of elmdb above it.
 
 use std::ffi::{CStr, CString};
+use std::ops::Bound;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::{io, ptr};
@@ -242,6 +243,91 @@ impl Shape {
     }
 }
 
+/// The bytes LMDB gave a pointer to and a length of.
+///
+/// # Safety
+///
+/// `val` is one LMDB filled in, and what it points to is not written or freed while the slice is used.
+unsafe fn bytes<'a>(val: &ffi::MDB_val) -> &'a [u8] {
+    if val.mv_size == 0 {
+        return &[];
+    }
+    // SAFETY: the caller's.
+    unsafe { std::slice::from_raw_parts(val.mv_data.cast::<u8>(), val.mv_size) }
+}
+
+/// The rows of `database` whose keys are within `range`, as `txn` sees them, by a cursor: in rising order from
+/// the range's start or, `backward`, in falling order from its end, and no more than `limit` of them.
+fn rows(
+    txn: *mut ffi::MDB_txn,
+    database: Database,
+    range: (Bound<&[u8]>, Bound<&[u8]>),
+    backward: bool,
+    limit: usize,
+) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut rows = Vec::new();
+    if limit == 0 {
+        return Ok(rows);
+    }
+    let (from, to) = if backward { (range.1, range.0) } else { range };
+    let mut cursor = ptr::null_mut();
+    // SAFETY: the caller's transaction is live and the handle is its environment's.
+    checked(unsafe { ffi::mdb_cursor_open(txn, database.0, &raw mut cursor) })?;
+    let mut key = ffi::MDB_val { mv_size: 0, mv_data: ptr::null_mut() };
+    let mut value = ffi::MDB_val { mv_size: 0, mv_data: ptr::null_mut() };
+    // SAFETY: the cursor is open in a live transaction. LMDB reads the key it is given where the step sets the
+    // cursor at one, and writes back a pointer and a length for the key and the value it stops at.
+    let step =
+        |key: &mut ffi::MDB_val, value: &mut ffi::MDB_val, op| unsafe { ffi::mdb_cursor_get(cursor, key, value, op) };
+    let onward = if backward { ffi::MDB_PREV } else { ffi::MDB_NEXT };
+    // The first row within the bound it starts from. `MDB_SET_RANGE` stops at the first key at or after the one
+    // given: going backward that is one too far unless it is the bound itself and the bound is within the range,
+    // and where there is no such key the last of all is the first to read.
+    let mut got = match from {
+        Bound::Unbounded => step(&mut key, &mut value, if backward { ffi::MDB_LAST } else { ffi::MDB_FIRST }),
+        Bound::Included(at) | Bound::Excluded(at) => {
+            key = ffi::MDB_val { mv_size: at.len(), mv_data: at.as_ptr().cast_mut().cast() };
+            let outside = matches!(from, Bound::Excluded(_));
+            match step(&mut key, &mut value, ffi::MDB_SET_RANGE) {
+                ffi::MDB_NOTFOUND if backward => step(&mut key, &mut value, ffi::MDB_LAST),
+                // SAFETY: LMDB stopped at a key and gave a pointer to it, valid until the cursor moves.
+                0 if backward && (outside || unsafe { bytes(&key) } > at) => step(&mut key, &mut value, ffi::MDB_PREV),
+                // SAFETY: as above.
+                0 if !backward && outside && unsafe { bytes(&key) } == at => step(&mut key, &mut value, ffi::MDB_NEXT),
+                other => other,
+            }
+        }
+    };
+    while got == 0 {
+        // SAFETY: LMDB stopped at a row and gave pointers to its key and its value, valid until the cursor
+        // moves, and both are copied out before it does.
+        let (at, held) = unsafe { (bytes(&key), bytes(&value)) };
+        let past = match (to, backward) {
+            (Bound::Unbounded, _) => false,
+            (Bound::Included(end), false) => at > end,
+            (Bound::Excluded(end), false) => at >= end,
+            (Bound::Included(end), true) => at < end,
+            (Bound::Excluded(end), true) => at <= end,
+        };
+        if past {
+            got = ffi::MDB_NOTFOUND;
+            break;
+        }
+        rows.push((at.to_vec(), held.to_vec()));
+        if rows.len() == limit {
+            got = ffi::MDB_NOTFOUND;
+            break;
+        }
+        got = step(&mut key, &mut value, onward);
+    }
+    // SAFETY: the cursor was opened above and is not used again.
+    unsafe { ffi::mdb_cursor_close(cursor) };
+    if got != ffi::MDB_NOTFOUND {
+        checked(got)?;
+    }
+    Ok(rows)
+}
+
 /// A read transaction, ended when it is dropped.
 pub struct Reading<'env> {
     txn: *mut ffi::MDB_txn,
@@ -264,6 +350,33 @@ impl Reading<'_> {
         // after this borrow of it; nothing writes the map through this environment while it is read here.
         let bytes = unsafe { std::slice::from_raw_parts(value.mv_data.cast::<u8>(), value.mv_size) };
         Ok(Some((bytes.len(), bytes.iter().map(|byte| u64::from(*byte)).sum())))
+    }
+
+    /// The value under `key`, copied out; `None` if there is no such key.
+    pub fn value(&self, database: Database, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        let mut key = ffi::MDB_val { mv_size: key.len(), mv_data: key.as_ptr().cast_mut().cast() };
+        let mut value = ffi::MDB_val { mv_size: 0, mv_data: ptr::null_mut() };
+        // SAFETY: the transaction is live, the handle is its environment's, and LMDB only reads the key.
+        let got = unsafe { ffi::mdb_get(self.txn, database.0, &raw mut key, &raw mut value) };
+        if got == ffi::MDB_NOTFOUND {
+            return Ok(None);
+        }
+        checked(got)?;
+        // SAFETY: LMDB gave a pointer into its map and a length, valid until the transaction ends, and the
+        // bytes are copied out before this returns.
+        Ok(Some(unsafe { bytes(&value) }.to_vec()))
+    }
+
+    /// The rows of `database` whose keys are within `range`, by a cursor: in rising order from the range's
+    /// start or, `backward`, in falling order from its end, and no more than `limit` of them.
+    pub fn scan(
+        &self,
+        database: Database,
+        range: (Bound<&[u8]>, Bound<&[u8]>),
+        backward: bool,
+        limit: usize,
+    ) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        rows(self.txn, database, range, backward, limit)
     }
 
     /// How many keys of `database` are at or after `from` and before `to`: a cursor set at the first and stepped
@@ -400,6 +513,18 @@ impl Writing<'_> {
         // SAFETY: LMDB gave a pointer to the value and its length, valid until this transaction next writes, and
         // `with` returns before anything else is asked of it.
         Ok(Some(with(unsafe { std::slice::from_raw_parts(value.mv_data.cast::<u8>(), value.mv_size) })))
+    }
+
+    /// The rows of `database` whose keys are within `range`, as this transaction sees them: as
+    /// [`Reading::scan`].
+    pub fn scan(
+        &self,
+        database: Database,
+        range: (Bound<&[u8]>, Bound<&[u8]>),
+        backward: bool,
+        limit: usize,
+    ) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        rows(self.innermost(), database, range, backward, limit)
     }
 
     /// Walk every key that begins with `prefix`, by a cursor, reading each. How many there were.

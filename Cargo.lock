@@ -52,6 +52,7 @@ version = "0.0.0"
 dependencies = [
  "hardwood-format",
  "hardwood-kernel",
+ "hardwood-measure",
  "hardwood-reference",
  "hardwood-sim",
 ]
