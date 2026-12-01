@@ -5,17 +5,21 @@ is what is being built; [claims.md](claims.md) is each gate as the claims it nee
 
 ## Where it stands
 
-Stage 0 is in progress and nothing of the kernel is built. What exists is the repository itself: the ledger of
-claims, the rules for what each crate may see, the explorer the protocol models will be written on, and one command
-that checks all of it ([repository.md](repository.md)).
+Stage 0 is in progress and nothing of the kernel is built. What exists is the repository itself (the ledger of
+claims, the rules for what each crate may see, one command that checks all of it: [repository.md](repository.md))
+and the protocol models of stage 0, which every claim that needs a model now has. The probes and the readings of
+stage 0 are not started.
 
 Nothing in the design has been benchmarked. Every speed claim is a consequence of the design, and stage 0 exists to
 replace them with numbers.
 
 The design has had one independent adversarial review and no implementation. That review found the first draft
 unsound in six places: large commits, big values under replay, stamps under structural change, reissued sequence
-numbers, index trees across a recovery, and the text tail as a read set. Each is fixed in the design. None of the
-fixes has been checked by a model yet, and that is the first work of stage 0.
+numbers, index trees across a recovery, and the text tail as a read set. Each is fixed in the design. The models have since
+checked four of those fixes, each by running the design without it: large commits, big values under replay, stamps
+under structural change, and reissued sequence numbers. The other two, index trees across a recovery and the text
+tail as a read set, have no model: they are claims of stage 4 and of elmdb's v3. The models also found the design
+wrong or silent in eight more places, listed under [What the models found](#what-the-models-found).
 
 ## Two tracks, and the rule between them
 
@@ -104,10 +108,39 @@ Three kinds of work, each a set of claims in [claims.md](claims.md):
 Stage 0 also sets the budget the kernel is held to: how long stage 5's gate may take before elmdb is said to stay on
 LMDB.
 
+### What the models found
+
+The models are in `crates/models`, one file a protocol, each visiting every state within bounds its tests give.
+Every rule of the design a model depends on is a field that can be turned off, and a test turns each off and asserts
+the explorer finds the break. These are the places where the design as first written did not survive that, and what
+it says now. Each is in [design.md](design.md).
+
+| Where | What was wrong or unsaid | What the design says now | The test that shows it |
+| --- | --- | --- | --- |
+| Checkpoint | A checkpoint noted the committed commit and synced only the data file, so its meta could name a journal position the disk did not have. After a power loss the data file was ahead of its own journal, which recovery refuses | The journal is made durable through the checkpoint's commit before its meta is installed | `commit`: a checkpoint ahead of the durable journal is refused after a power loss |
+| Checkpoint | "The meta is installed by compare-and-put of the checkpoint sequence number" loses the database under two checkpointers, in each of the three ways it can be read | An install is marked pending under the writer lock, and any process finishes a pending one before its own | `checkpoint`: three tests, one a reading |
+| Durability | Which number a sync publishes as durable was not said. Publishing the one it finds when it returns acknowledges a record that is not on disk | It publishes the committed number it noted before it began | `commit`: a sync that publishes what it finds |
+| Recovery | On the boot the processes died in, recovery read a meta from the page cache that had never reached the disk, then overwrote the only durable one | Recovery syncs both files before it reads them | `commit`: recovery that trusts the page cache |
+| Recovery | What happens when the newest meta's pages do not verify was not said | The database is refused: the other meta's journal is gone, so it is no fallback | Stated; a crash cannot cause it once the data file is synced before the meta |
+| Staged values | "An unlinked reservation is reclaimed at the next checkpoint" frees one that is still being filled | It is freed only when its writer is dead: by a commit while others live, and by recovery | `extents`: a checkpoint that frees every unlinked reservation |
+| Staged values | Reserving the tail's extents once before replay is undone as soon as a freed reservation is in the tail. Withholding every extent the tail names leaves replay with nowhere to put a commit | An extent is kept for the record that names it while that record is still ahead | `extents`: reserving once is undone; keeping replay off every extent |
+| Stamps | A root with one child left gives way to that child, whose page is older than the delete that caused it. Nothing said that counts as a root swap | The catalog's swap stamp moves whenever the root becomes a page the commit did not write | `stamps`: without the root swap stamp a collapsed root hides what was beside it |
+
+One more thing the models show is a cost, not a fault. A large commit is published before any checkpoint holds it,
+and replay cannot make it again. If every process dies in that window, it and every commit after it are lost with
+the power on throughout. None of them was acknowledged durable, so no claim is broken; `commit` has a test that
+records it, and what to do about the window is an open question below.
+
+What the models do not cover: a failed sync or write, damage to the medium, merges of half-empty leaves, extents of
+more than one unit, and more than two of anything.
+
 ## Open questions
 
 Not claims yet: each needs a decision before it can be one.
 
+- A large commit is visible and not recoverable until a checkpoint holds it. Whether it forces that checkpoint at
+  once, or is not published until the checkpoint is durable, which would hold the writer lock across a sync for
+  that one commit.
 - Tail-merge exactness: that BM25 statistics and vector recall are the same with a tail as without.
 - How long a reader lease should be, and whether expiry should be opt-in at first.
 - One commit across two databases. The journal makes a prepare phase possible; whether apack wants it or would
