@@ -116,7 +116,7 @@ review stands in for one.
 
 A check too long for every push is marked `#[ignore]` with what it takes said in the mark, and is run every night
 on master by the nightly tier (`.github/workflows/nightly.yml`), which also runs the fuzz target for twenty
-minutes from the corpus the nights before left, Miri over the format, the reference, the simulated file and the
+minutes from the corpus the nights before left, Miri over the format, the simulated file and the
 kernel, the crates that hold `unsafe` under AddressSanitizer, and every mutant of the format and the kernel
 against their tests and the harness's. A gate's pull request names the night it stands on.
 

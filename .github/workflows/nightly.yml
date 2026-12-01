@@ -59,10 +59,10 @@ jobs:
           name: fuzz-artifacts
           path: fuzz/artifacts
 
-  # Undefined behaviour, by Miri, in the crates a file's bytes pass through. None of them holds `unsafe`: this
-  # is for what they are built on, and so that it stays so.
-  # The kernel's own tests are run and those in `crates/kernel/tests` are not: under Miri they are hours, and
-  # the kernel holds no `unsafe` for them to find.
+  # Undefined behaviour, by Miri, in the crates a file's bytes pass through. None of them holds `unsafe`: this is
+  # for what they are built on, and so that it stays so. The kernel's own tests are run and those in
+  # `crates/kernel/tests` are not, and the reference is not run at all: it is safe code over the standard
+  # library's map, and under Miri its tests ran past two and a half hours, as the kernel's would.
   miri:
     runs-on: ubuntu-latest
     timeout-minutes: 240
@@ -73,7 +73,6 @@ jobs:
       - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri
       # A step each, so that a night says which crate its time went to.
       - run: cargo "+$NIGHTLY" miri test -p hardwood-format
-      - run: cargo "+$NIGHTLY" miri test -p hardwood-reference
       - run: cargo "+$NIGHTLY" miri test -p hardwood-sim
       - run: cargo "+$NIGHTLY" miri test -p hardwood-kernel --lib
 
@@ -109,16 +108,27 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo install cargo-mutants --version 27.1.0 --locked
+      # Each test binary is run with its heap held to 8 GiB (`ulimit -d`, which on Linux counts what a process
+      # allocates and not a file it maps, so LMDB's map of 16 GiB is not counted). A mutant that allocates
+      # without end then fails its tests, where in the first run it took the runner down with it.
+      - run: |
+          printf '#!/bin/sh\nulimit -d 8388608\nexec "$@"\n' > "$RUNNER_TEMP/capped"
+          chmod +x "$RUNNER_TEMP/capped"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$RUNNER_TEMP/capped" >> "$GITHUB_ENV"
       - name: mutants
         env:
           # A check that fails says so at once and does not first make its list small: a mutant is wrong
           # everywhere, and shrinking under one is what a timeout was in this job's first run.
           HARDWOOD_NO_SHRINK: "1"
+        # The limit on a mutant's tests is set and not taken from the baseline: a shard's baseline tests only
+        # the packages its own mutants are in, which for most shards is the format alone and a tenth of a
+        # second, and the first run timed out 448 mutants whose tests were only still running. All three
+        # packages' tests take a minute or two on a runner; ten minutes is a mutant that does not end.
         run: |
           set +e
           cargo mutants --package hardwood-format --package hardwood-kernel \
             --test-package hardwood-format --test-package hardwood-kernel --test-package hardwood-checks \
-            --shard ${{ matrix.shard }}/16 --timeout-multiplier 3 --no-shuffle
+            --shard ${{ matrix.shard }}/16 --timeout 600 --no-shuffle
           code=$?
           echo "--- missed"
           cat mutants.out/missed.txt
