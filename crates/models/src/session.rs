@@ -30,9 +30,13 @@
 //! A recovery that has begun and not ended leaves the shared state as untrustworthy as a restart does: it is what
 //! rewrites it.
 //!
-//! What it leaves out: the shared lock an asker holds for the moment it takes to try one, which refuses nobody
-//! but the owner of a lock that is already gone; recovery because of the poison flag, which runs with processes
-//! open and is told to them by the flag; and everything recovery does, which is `journal.rs`.
+//! An asker holds each lock it is given, shared, for the moment it takes to try it, and can die in that moment, so
+//! the dead hold shared locks too. They refuse no other asker. What they can do is keep a process waiting that
+//! wants its own lock, and the model has a process's file as one it uses again each time it opens, so that the wait
+//! is there to be found. The design makes a new file for each open, which has no such wait.
+//!
+//! What it leaves out: recovery because of the poison flag, which runs with processes open and is told to them by
+//! the flag, and everything recovery does, which is `journal.rs`.
 
 use crate::explore::Model;
 
@@ -94,6 +98,9 @@ enum At {
     Away,
     /// It has begun to open.
     Opening,
+    /// It is asking whether anyone is there, and holds this process's lock shared, having been given it; or none,
+    /// between one try and the next.
+    Asking(Option<usize>),
     /// It asked, and found nobody.
     Alone,
     /// It is recovering.
@@ -124,7 +131,10 @@ pub enum Action {
     Begins(usize),
     /// It takes the recovery lock, which it has waited for.
     TakesTheRecoveryLock(usize),
-    /// It asks whether anyone is there, and finds nobody or is refused.
+    /// It begins to ask whether anyone is there, and is at the moment where it holds the second process's lock
+    /// shared, or holds none.
+    Tries(usize, Option<usize>),
+    /// It has tried every lock, and has found nobody or been refused one.
     Asks(usize),
     /// It begins recovery: from here until recovery ends, the shared state is not to be trusted.
     BeginsRecovery(usize),
@@ -142,8 +152,10 @@ pub enum Action {
     Dies(usize),
     /// The system lets go of the recovery lock a dead process held.
     TheRecoveryLockOfTheDeadGoes,
-    /// The system lets go of a dead process's own lock.
-    AnOwnLockOfTheDeadGoes,
+    /// The system lets go of the lock of its own that this process held when it died.
+    AnOwnLockOfTheDeadGoes(usize),
+    /// The system lets go of a lock that a dead asker held shared, which was this process's.
+    ATryOfTheDeadGoes(usize),
     /// The system lets go of the lock a dead process held from having asked and found nobody.
     TheAskersLockOfTheDeadGoes,
     /// The machine restarts.
@@ -155,9 +167,12 @@ pub enum Action {
 pub struct State {
     at: [At; PROCESSES],
     recovery_lock: Held,
-    /// Which processes hold their own locks, a bit each, and how many own locks the dead hold.
+    /// Which processes hold their own locks, a bit each, and which of those locks a dead process still holds, as
+    /// it did when it died.
     own: u8,
     own_of_the_dead: u8,
+    /// How many dead askers hold each process's lock shared.
+    tries_of_the_dead: [u8; PROCESSES],
     /// The lock an opener holds from finding nobody until it has its own, where asking takes one.
     askers: Held,
     /// The shared state is what the last recovery left and the processes since have kept: the machine has not
@@ -184,6 +199,10 @@ struct Seen {
     /// The recovery lock of a dead process went while its own lock was still held, and the other way round.
     recovery_lock_went_first: bool,
     own_lock_went_first: bool,
+    /// A process took its own lock having waited for a dead asker's shared lock on it to go.
+    waited_for_a_try_of_the_dead: bool,
+    /// Processes whose own lock a dead asker holds shared while they want it, a bit each.
+    waiting: u8,
 }
 
 impl State {
@@ -200,13 +219,32 @@ impl State {
         self.askers != Held::ByNobody && self.askers != Held::By(process)
     }
 
-    /// What an asker finds: some lock it tries is refused it. The dead's count as anyone's do.
+    /// A process's own lock is held exclusively, by it or by the dead.
+    fn exclusively(&self, process: usize) -> bool {
+        (self.own | self.own_of_the_dead) & (1 << process) != 0
+    }
+
+    /// A process's own lock is held shared, by an asker that lives or by a dead one.
+    fn shared(&self, process: usize) -> bool {
+        self.tries_of_the_dead[process] > 0 || self.at.contains(&At::Asking(Some(process)))
+    }
+
+    /// What an asker finds: some lock it tries is refused it. The dead's count as anyone's do, and its own lock,
+    /// if the dead hold it from the last time it was open, counts with the rest.
     fn somebody_but(&self, process: usize) -> bool {
-        self.own & !(1 << process) != 0 || self.own_of_the_dead > 0 || self.asked_with_by_another(process)
+        self.own & !(1 << process) != 0 || self.own_of_the_dead != 0 || self.asked_with_by_another(process)
     }
 }
 
 impl Opening {
+    /// A process that has begun to open has taken what it takes before it asks, and asks next.
+    fn asks_now(&self, state: &State, process: usize) -> bool {
+        let rules = self.protocol;
+        let its_own = rules.its_own_lock_taken_last || state.holds_its_own_lock(process);
+        let the_recovery_lock = !rules.asked_under_the_recovery_lock || state.holds_the_recovery_lock(process);
+        its_own && the_recovery_lock
+    }
+
     /// What a process does next, if it can do it now.
     fn next(&self, state: &State, process: usize) -> Option<Action> {
         let rules = self.protocol;
@@ -215,12 +253,17 @@ impl Opening {
             || (state.recovery_lock == Held::ByNobody).then_some(Action::TakesTheRecoveryLock(process));
         // Where asking takes a lock, a process that wants to say it is there waits for that lock to be let go:
         // shared waits for exclusive.
-        let its_own = || (!state.asked_with_by_another(process)).then_some(Action::TakesItsOwnLock(process));
+        // And it waits for its own lock while anyone holds that in either way: the dead, from the last time it was
+        // open, or an asker that was given it shared.
+        let free = !state.asked_with_by_another(process) && !state.exclusively(process) && !state.shared(process);
+        let its_own = || free.then_some(Action::TakesItsOwnLock(process));
         match state.at[process] {
             At::Away => (state.opens < self.opens).then_some(Action::Begins(process)),
             At::Opening if !rules.its_own_lock_taken_last && !state.holds_its_own_lock(process) => its_own(),
             At::Opening if rules.asked_under_the_recovery_lock && !holds => the_recovery_lock(),
-            At::Opening => Some(Action::Asks(process)),
+            // Which lock it holds at the moment is a choice, and `actions` gives each.
+            At::Opening => None,
+            At::Asking(_) => Some(Action::Asks(process)),
             // Recovery is under the recovery lock, whenever it was taken.
             At::Alone if !holds => the_recovery_lock(),
             At::Alone => Some(Action::BeginsRecovery(process)),
@@ -250,6 +293,7 @@ impl Model for Opening {
             recovery_lock: Held::ByNobody,
             own: 0,
             own_of_the_dead: 0,
+            tries_of_the_dead: [0; PROCESSES],
             askers: Held::ByNobody,
             // A database that has never been opened is to be made, which is the first recovery.
             whole: false,
@@ -264,6 +308,12 @@ impl Model for Opening {
         let mut actions = Vec::new();
         for process in 0..PROCESSES {
             actions.extend(self.next(state, process));
+            if state.at[process] == At::Opening && self.asks_now(state, process) {
+                // It is given, shared, any lock that nobody holds exclusively, its own among them.
+                let given = (0..PROCESSES).filter(|other| !state.exclusively(*other));
+                actions.push(Action::Tries(process, None));
+                actions.extend(given.map(|other| Action::Tries(process, Some(other))));
+            }
             if state.at[process] != At::Away && state.deaths < self.deaths {
                 actions.push(Action::Dies(process));
             }
@@ -271,8 +321,13 @@ impl Model for Opening {
         if state.recovery_lock == Held::ByTheDead {
             actions.push(Action::TheRecoveryLockOfTheDeadGoes);
         }
-        if state.own_of_the_dead > 0 {
-            actions.push(Action::AnOwnLockOfTheDeadGoes);
+        for process in 0..PROCESSES {
+            if state.own_of_the_dead & (1 << process) != 0 {
+                actions.push(Action::AnOwnLockOfTheDeadGoes(process));
+            }
+            if state.tries_of_the_dead[process] > 0 {
+                actions.push(Action::ATryOfTheDeadGoes(process));
+            }
         }
         if state.askers == Held::ByTheDead {
             actions.push(Action::TheAskersLockOfTheDeadGoes);
@@ -281,7 +336,8 @@ impl Model for Opening {
         let anything = state.whole
             || state.at.iter().any(|at| *at != At::Away)
             || state.recovery_lock != Held::ByNobody
-            || state.own_of_the_dead > 0
+            || state.own_of_the_dead != 0
+            || state.tries_of_the_dead != [0; PROCESSES]
             || state.askers != Held::ByNobody;
         if anything && state.restarts < self.restarts {
             actions.push(Action::Restarts);
@@ -300,9 +356,10 @@ impl Model for Opening {
                 assert_eq!(state.recovery_lock, Held::ByNobody, "the recovery lock is held by one at a time");
                 state.recovery_lock = Held::By(process);
             }
+            Action::Tries(process, given) => state.at[process] = At::Asking(given),
             Action::Asks(process) => {
                 if state.somebody_but(process) {
-                    state.seen.refused_by_the_dead |= state.own & !(1 << process) == 0 && state.own_of_the_dead > 0;
+                    state.seen.refused_by_the_dead |= state.own & !(1 << process) == 0 && state.own_of_the_dead != 0;
                     state.at[process] = At::Refused;
                 } else {
                     if !self.protocol.asking_takes_nothing {
@@ -329,6 +386,8 @@ impl Model for Opening {
             }
             Action::TakesItsOwnLock(process) => {
                 state.own |= 1 << process;
+                state.seen.waited_for_a_try_of_the_dead |= state.seen.waiting & (1 << process) != 0;
+                state.seen.waiting &= !(1 << process);
                 // The lock it asked with is let go for its own: exclusive for shared, as the design first had it.
                 if state.askers == Held::By(process) {
                     state.askers = Held::ByNobody;
@@ -363,18 +422,23 @@ impl Model for Opening {
                 }
                 if state.holds_its_own_lock(process) {
                     state.own &= !(1 << process);
-                    state.own_of_the_dead += u8::from(linger);
+                    state.own_of_the_dead |= u8::from(linger) << process;
                 }
+                if let At::Asking(Some(given)) = state.at[process] {
+                    state.tries_of_the_dead[given] += u8::from(linger);
+                }
+                state.seen.waiting &= !(1 << process);
                 state.at[process] = At::Away;
             }
             Action::TheRecoveryLockOfTheDeadGoes => {
-                state.seen.recovery_lock_went_first |= state.own_of_the_dead > 0;
+                state.seen.recovery_lock_went_first |= state.own_of_the_dead != 0;
                 state.recovery_lock = Held::ByNobody;
             }
-            Action::AnOwnLockOfTheDeadGoes => {
+            Action::AnOwnLockOfTheDeadGoes(process) => {
                 state.seen.own_lock_went_first |= state.recovery_lock == Held::ByTheDead;
-                state.own_of_the_dead -= 1;
+                state.own_of_the_dead &= !(1 << process);
             }
+            Action::ATryOfTheDeadGoes(process) => state.tries_of_the_dead[process] -= 1,
             Action::TheAskersLockOfTheDeadGoes => state.askers = Held::ByNobody,
             Action::Restarts => {
                 state.restarts += 1;
@@ -384,8 +448,16 @@ impl Model for Opening {
                 state.recovery_lock = Held::ByNobody;
                 state.own = 0;
                 state.own_of_the_dead = 0;
+                state.tries_of_the_dead = [0; PROCESSES];
+                state.seen.waiting = 0;
                 state.askers = Held::ByNobody;
                 state.whole = false;
+            }
+        }
+        for process in 0..PROCESSES {
+            let wants = matches!(state.at[process], At::Recovered | At::Refused) && !state.holds_its_own_lock(process);
+            if wants && state.tries_of_the_dead[process] > 0 {
+                state.seen.waiting |= 1 << process;
             }
         }
         state
@@ -410,8 +482,10 @@ pub mod holds {
 
     /// Nothing is opening, nothing is open, and the dead hold nothing.
     pub fn at_rest(state: &State) -> bool {
-        let the_dead_hold_nothing =
-            state.recovery_lock == Held::ByNobody && state.own_of_the_dead == 0 && state.askers == Held::ByNobody;
+        let the_dead_hold_nothing = state.recovery_lock == Held::ByNobody
+            && state.own_of_the_dead == 0
+            && state.tries_of_the_dead == [0; super::PROCESSES]
+            && state.askers == Held::ByNobody;
         state.at.iter().all(|at| *at == At::Away) && the_dead_hold_nothing
     }
 
@@ -443,6 +517,16 @@ pub mod holds {
     /// A dead process's own lock was let go while its recovery lock was still held.
     pub fn an_own_lock_of_the_dead_goes_first(state: &State) -> bool {
         state.seen.own_lock_went_first
+    }
+
+    /// An asker died holding a lock it had been given shared, and another asked while the dead still held it.
+    pub fn an_opener_asks_past_a_try_of_the_dead(state: &State) -> bool {
+        state.tries_of_the_dead != [0; super::PROCESSES] && state.at.iter().any(|at| matches!(at, At::Asking(_)))
+    }
+
+    /// A process took its own lock after waiting for a dead asker's shared lock on it to go.
+    pub fn a_process_waits_for_a_try_of_the_dead(state: &State) -> bool {
+        state.seen.waited_for_a_try_of_the_dead
     }
 }
 
@@ -493,6 +577,8 @@ mod tests {
             .sometimes("an opener is refused by the dead", holds::an_opener_is_refused_by_the_dead)
             .sometimes("the recovery lock of the dead goes first", holds::the_recovery_lock_of_the_dead_goes_first)
             .sometimes("an own lock of the dead goes first", holds::an_own_lock_of_the_dead_goes_first)
+            .sometimes("an opener asks past a try of the dead", holds::an_opener_asks_past_a_try_of_the_dead)
+            .sometimes("a process waits for a try of the dead", holds::a_process_waits_for_a_try_of_the_dead)
             .run();
         report.assert_holds();
         eprintln!("session: opening: {} states, depth {}", report.states, report.depth);
