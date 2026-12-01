@@ -10,8 +10,11 @@
 //! Readings:
 //! - `sync-cost` (macOS): what each of the three ways to sync a file costs after a small write.
 //! - `durable-commit` (Unix): a small durable commit on LMDB as elmdb v2 makes one, alone and from four processes.
+//! - `journal-volume`: what a commit puts in the journal against what it makes the data file write. It is counted
+//!   and not timed, so it is recorded whatever the machine's load.
 
 mod durable_commit;
+mod journal_volume;
 mod sync_cost;
 
 use std::path::{Path, PathBuf};
@@ -19,7 +22,10 @@ use std::process::ExitCode;
 
 use hardwood_measure::conditions::Conditions;
 
-const USAGE: &str = "hardwood-measure <reading> [--record] [--loaded]\n\n  sync-cost        macOS: fsync, F_BARRIERFSYNC and F_FULLFSYNC after a 4 KiB write\n  durable-commit   Unix: a small durable commit on LMDB as elmdb v2 makes one, alone and from four processes";
+const USAGE: &str = "hardwood-measure <reading> [--record] [--loaded]\n\n  sync-cost        macOS: fsync, F_BARRIERFSYNC and F_FULLFSYNC after a 4 KiB write\n  durable-commit   Unix: a small durable commit on LMDB as elmdb v2 makes one, alone and from four processes\n  journal-volume   a commit's journal record against the pages it writes, counted from a trace";
+
+/// The readings that count and take no time, which a loaded machine does not spoil.
+const COUNTED: [&str; 1] = ["journal-volume"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -67,7 +73,7 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    if record && !loaded && !conditions.quiet() {
+    if record && !loaded && !conditions.quiet() && !COUNTED.contains(reading) {
         eprintln!("\nthe machine is loaded: a reading taken now is not worth keeping. Nothing was read.");
         return ExitCode::FAILURE;
     }
@@ -78,6 +84,7 @@ fn main() -> ExitCode {
     let taken = match *reading {
         "sync-cost" => sync_cost::read(&repository, &command, &conditions),
         "durable-commit" => durable_commit::read(&repository, &command, &conditions),
+        "journal-volume" => journal_volume::read(&repository, &command, &conditions),
         _ => Err(USAGE.to_string()),
     };
     let taken = match taken {
