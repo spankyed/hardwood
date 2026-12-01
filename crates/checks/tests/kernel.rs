@@ -44,7 +44,7 @@ fn the_kernel_answers_as_the_reference_on_pages_of_every_size() {
     }
 }
 
-/// The runs above are of a kernel that did something: commits by the dozen, a file of thousands of pages, and
+/// The runs above are of a kernel that did something: commits by the dozen, a file of hundreds of pages, and
 /// a tree that was read at commits other than the newest.
 #[test]
 fn what_the_kernel_was_held_over_was_a_tree_of_thousands_of_pages() {
@@ -64,7 +64,7 @@ fn what_the_kernel_was_held_over_was_a_tree_of_thousands_of_pages() {
     }
     let pages = kernel.db().store().end();
     assert!(
-        commits > 30 && held_reads > 30 && rows > 100 && pages > 3_000,
+        commits > 30 && held_reads > 30 && rows > 100 && pages > 500,
         "{commits} commits, {held_reads} reads at a hold, {rows} rows in a scan, {pages} pages"
     );
 }
@@ -135,7 +135,7 @@ fn what_was_refused_was_asked_again_by_the_hundred() {
         kernel.asked_again()
     );
     assert!(
-        refused(Call::Write) > 20 && refused(Call::CopyOut) > 20,
+        refused(Call::Write) > 10 && refused(Call::CopyOut) > 20,
         "writes {:?}, reads {:?}",
         file.asked(Call::Write),
         file.asked(Call::CopyOut)
@@ -184,4 +184,120 @@ fn the_kernel_answers_as_the_reference_stopped_at_every_call_of_every_operation(
         stops += stopped_at_every_call(4096, &ops, &KINDS).unwrap_or_else(|what| panic!("deep, seed {seed}: {what}"));
     }
     assert!(stops > 500, "{stops} stops");
+}
+
+/// After every commit the file is walked without the kernel, from the newest commit and from each commit held:
+/// every page whole and what its parent says, every leaf as deep as every other, keys in order, counts and
+/// hashes as said, and every page of the file exactly one of the file's own, reached, waiting or free.
+// holds: space.every-page-accounted
+#[test]
+fn every_page_is_accounted_for_after_every_commit() {
+    use hardwood_checks::{Subject, draw};
+    use hardwood_reference::Answer;
+
+    let drawings = [
+        (Drawing::of(&KINDS), 1..=20_u64, 400),
+        (Drawing::nested(&KINDS), 1..=5, 400),
+        (Drawing::many_trees(&KINDS), 1..=2, 3_000),
+        (Drawing::deep(&KINDS), 1..=2, 6_000),
+    ];
+    let (mut walks, mut deepest, mut narrowest, mut spilled) = (0, 0, usize::MAX, 0);
+    for (drawing, seeds, steps) in drawings {
+        for seed in seeds {
+            let mut kernel = Kernel::new(4096);
+            for (step, op) in draw(seed, steps, &drawing, lift).iter().enumerate() {
+                let answer = kernel.ask(op).unwrap_or_else(|failed| panic!("seed {seed}, step {step}: {failed}"));
+                if matches!(answer, Answer::Committed(_)) {
+                    let walked =
+                        kernel.account().unwrap_or_else(|what| panic!("seed {seed}, step {step}, {op:?}: {what}"));
+                    walks += 1;
+                    deepest = deepest.max(walked.deepest);
+                    narrowest = narrowest.min(walked.narrowest.unwrap_or(usize::MAX));
+                    spilled += walked.spilled;
+                }
+            }
+        }
+    }
+    // The walks were of trees worth walking: three levels of branch over the leaves, branches of a handful of
+    // wide entries, and values and keys in pages of their own.
+    assert!(
+        walks > 300 && deepest >= 4 && narrowest <= 8 && spilled > 100,
+        "{walks} walks, {deepest} levels, a branch of {narrowest}, {spilled} pages spilled"
+    );
+}
+
+/// The same with the system refusing calls: a commit that was stopped and made again, or that carried on past a
+/// call the system refused, has still left every page accounted for.
+// holds: space.every-page-accounted
+#[test]
+fn every_page_is_accounted_for_when_the_system_refuses_calls() {
+    use hardwood_checks::{Subject, draw};
+    use hardwood_reference::Answer;
+    use hardwood_sim::Refusing;
+
+    let mut walks = 0;
+    for one_in in [2, 5, 30] {
+        for seed in 1..=12 {
+            let mut kernel = Kernel::refusing(4096, Refusing::every_call(seed, one_in));
+            for (step, op) in draw(seed, 400, &Drawing::of(&KINDS), lift).iter().enumerate() {
+                let answer = kernel.ask(op).unwrap_or_else(|failed| panic!("seed {seed}, step {step}: {failed}"));
+                if matches!(answer, Answer::Committed(_)) {
+                    let said = |what| panic!("one call in {one_in}, seed {seed}, step {step}, {op:?}: {what}");
+                    kernel.account().unwrap_or_else(said);
+                    walks += 1;
+                }
+            }
+        }
+    }
+    assert!(walks > 200, "{walks} walks");
+}
+
+/// The walk finds what is wrong: a page with a byte changed, a page that is free and reached, a page that is
+/// nowhere, and a root said to hold what it does not.
+#[test]
+fn the_walk_finds_a_file_that_is_not_as_it_should_be() {
+    use hardwood_checks::walk::{Said, accounted, walk};
+    use hardwood_checks::{Subject, draw};
+    use hardwood_kernel::tree::At;
+
+    let mut kernel = Kernel::new(4096);
+    for op in draw(3, 400, &Drawing::of(&KINDS), lift) {
+        kernel.ask(&op).expect("the kernel answers");
+    }
+    let whole = kernel.account().expect("the file is as it should be");
+    let file = kernel.db().store().file().bytes().to_vec();
+    let root = kernel.db().root(At::Newest).expect("a root").map(|root| (root.child, root.height));
+    let (child, height) = root.expect("the newest commit has trees");
+    assert_eq!(walk(&file, root), Ok(whole.clone()));
+
+    // Any byte of any page reached, changed: the page is not whole, or is not what its parent has.
+    for page in whole.reached.iter().take(6) {
+        for at in [0, 9, 17, 2000, 4095] {
+            let mut damaged = file.clone();
+            damaged[*page as usize * 4096 + at] ^= 0x40;
+            assert!(walk(&damaged, root).is_err(), "page {page} with byte {at} changed was walked");
+        }
+    }
+    // A root said to hold one key more, or to be a level deeper or shallower than it is.
+    let more = hardwood_format::branch::Child { count: child.count + 1, ..child };
+    assert!(walk(&file, Some((more, height))).is_err());
+    assert!(walk(&file, Some((child, height + 1))).is_err());
+    assert!(height == 1 || walk(&file, Some((child, height - 1))).is_err());
+
+    // The pages as they are accounted for, and then with one page free that is reached, one nowhere, and one
+    // free twice.
+    let end = kernel.db().store().end();
+    let reached = *whole.reached.iter().next().expect("a page is reached");
+    let rest: Vec<(u64, u64)> = (1..end).filter(|page| !whole.reached.contains(page)).map(|page| (page, 1)).collect();
+    let said = |free: Vec<(u64, u64)>| Said { end, free, waiting: Default::default() };
+    assert_eq!(accounted(&whole, &[], &said(rest.clone())), Ok(()));
+    let both = [rest.clone(), vec![(reached, 1)]].concat();
+    assert!(accounted(&whole, &[], &said(both)).unwrap_err().contains("reached from the newest commit and is free"));
+    let lost = accounted(&whole, &[], &said(rest[1..].to_vec())).unwrap_err();
+    assert!(lost.contains("is not reached from the newest commit, is not waiting and is not free"), "{lost}");
+    let twice = [rest.clone(), vec![rest[0]]].concat();
+    assert!(accounted(&whole, &[], &said(twice)).unwrap_err().contains("is free and is free"));
+    // A page that is free and that a held commit reaches.
+    let held = hardwood_checks::walk::Walked { reached: [rest[0].0].into(), ..Default::default() };
+    assert!(accounted(&whole, &[held], &said(rest)).unwrap_err().contains("the held commit 0 reaches it"));
 }

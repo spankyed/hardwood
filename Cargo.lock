@@ -50,6 +50,7 @@ dependencies = [
 name = "hardwood-checks"
 version = "0.0.0"
 dependencies = [
+ "hardwood-format",
  "hardwood-kernel",
  "hardwood-reference",
  "hardwood-sim",

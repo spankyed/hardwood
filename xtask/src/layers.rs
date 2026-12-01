@@ -44,7 +44,7 @@ pub const LAYERS: &[Layer] = &[
         package: "hardwood-checks",
         sees: Sees::Std,
         unsafe_code: false,
-        deps: &["hardwood-kernel", "hardwood-reference", "hardwood-sim"],
+        deps: &["hardwood-format", "hardwood-kernel", "hardwood-reference", "hardwood-sim"],
         dev: &[],
     },
     Layer {

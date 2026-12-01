@@ -16,12 +16,15 @@
 //! changed, a commit half written or a node taken apart, then the second asking answers differently or a later
 //! read does, and the harness reports it like any other difference.
 
+use std::collections::BTreeSet;
+
 use hardwood_kernel::store;
 use hardwood_kernel::tree::{self, Db, Error};
 use hardwood_reference::{Answer, At, Field, Kind, Layout, Op, Reference, Refusal};
 use hardwood_sim::{Refusing, Sim};
 
 use crate::Subject;
+use crate::walk::{self, Said, Walked};
 
 /// The kinds of operation the kernel has: every one there is.
 pub const KINDS: [Kind; 26] = [
@@ -65,6 +68,8 @@ pub struct Kernel {
     again: u64,
     /// How many times one operation may be stopped before refusing is held off for it.
     stops: u32,
+    /// The handles that hold a commit, for the walk to read each of.
+    held: BTreeSet<u64>,
 }
 
 impl Kernel {
@@ -75,7 +80,7 @@ impl Kernel {
     /// If the kernel will not make one: nothing here refuses it.
     pub fn new(page_size: u32) -> Kernel {
         let db = Db::create(Sim::new(), page_size, *b"held to the ref.").expect("an empty file takes a database");
-        Kernel { db, again: 0, stops: 1 }
+        Kernel { db, again: 0, stops: 1, held: BTreeSet::new() }
     }
 
     /// The same, over a file that refuses calls as `refusing` says from here on. The database is made first, so
@@ -100,6 +105,45 @@ impl Kernel {
     /// The database, for a check to look at its file.
     pub fn db(&self) -> &Db<Sim> {
         &self.db
+    }
+
+    /// Walk the file without the kernel, from the newest commit and from each commit held, and hold every page
+    /// to `space.every-page-accounted` by what the kernel says is free and what it says waits.
+    ///
+    /// # Errors
+    ///
+    /// What the walk found that is not as a tree is, or the first page that is not accounted for once.
+    pub fn account(&self) -> Result<Walked, String> {
+        let file = self.db.store().file().bytes();
+        let root = |at| match self.db.root(at) {
+            Ok(root) => Ok(root.map(|root| (root.child, root.height))),
+            Err(failed) => Err(format!("the kernel would not say a root: {failed:?}")),
+        };
+        let newest = walk::walk(file, root(tree::At::Newest)?).map_err(|what| format!("the newest commit: {what}"))?;
+        let mut held = Vec::new();
+        for handle in &self.held {
+            let walked = walk::walk(file, root(tree::At::Held(*handle))?);
+            held.push(walked.map_err(|what| format!("the commit handle {handle} holds: {what}"))?);
+        }
+        let space = self.db.space();
+        let mut said = Said { end: self.db.store().end(), free: space.free().collect(), waiting: BTreeSet::new() };
+        let mut wait = |page: u64, why: &str| match said.waiting.insert(page) {
+            true => Ok(()),
+            false => Err(format!("page {page} waits twice: the second time {why}")),
+        };
+        for (_, (first, pages)) in space.queued() {
+            for page in first..first + pages {
+                wait(page, "in the queue")?;
+            }
+        }
+        for (commit, child, levels) in self.db.dropped() {
+            let under = walk::pages_under(file, &child, levels);
+            for page in under.map_err(|what| format!("a subtree commit {commit} stopped using: {what}"))? {
+                wait(page, "under a subtree yet to be taken apart")?;
+            }
+        }
+        walk::accounted(&newest, &held, &said)?;
+        Ok(newest)
     }
 
     /// The database, for a check to say what its file refuses next.
@@ -178,8 +222,18 @@ impl Kernel {
             Op::Begin => answered(db.begin(), |()| Answer::Done),
             Op::Commit => answered(db.commit(), Answer::Committed),
             Op::Abort => answered(db.abort(), |()| Answer::Done),
-            Op::Hold => Ok(Answer::Held(db.hold())),
-            Op::LetGo(handle) => answered(db.let_go(*handle), |()| Answer::Done),
+            Op::Hold => {
+                let handle = db.hold();
+                self.held.insert(handle);
+                Ok(Answer::Held(handle))
+            }
+            Op::LetGo(handle) => {
+                let let_go = db.let_go(*handle);
+                if let_go.is_ok() {
+                    self.held.remove(handle);
+                }
+                answered(let_go, |()| Answer::Done)
+            }
             Op::Savepoint => answered(db.savepoint(), Answer::Mark),
             Op::Rollback(mark) => answered(db.rollback(*mark), |()| Answer::Done),
             Op::Release(mark) => answered(db.release(*mark), |()| Answer::Done),
