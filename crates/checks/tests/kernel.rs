@@ -397,3 +397,46 @@ fn every_summary_a_branch_keeps_is_what_its_rows_come_to() {
     }
     assert!(summaries > 300, "{summaries} summaries held in one walk");
 }
+
+/// Every commit's pages are where the rule puts them: in the smallest free extent that holds them all, one after
+/// another; or, where none does, in the largest free extents first and then at the end of the file. Read from
+/// outside: what was free when the commit began, and the writes the simulated file saw.
+// holds: space.commit-in-runs
+#[test]
+fn every_commit_takes_its_pages_in_runs() {
+    use hardwood_checks::runs::{Taken, in_runs};
+    use hardwood_checks::{Subject, draw};
+    use hardwood_reference::{Answer, Op};
+
+    let (mut commits, mut in_one_extent, mut over_several, mut grew) = (0, 0, 0, 0);
+    for (drawing, seeds, steps) in [
+        (Drawing::of(&KINDS), 1..=20_u64, 500),
+        (Drawing::many_trees(&KINDS), 1..=2, 4_000),
+        (Drawing::deep(&KINDS), 1..=3, 8_000),
+    ] {
+        for seed in seeds {
+            let mut kernel = Kernel::new(4096);
+            for (step, op) in draw(seed, steps, &drawing, lift).iter().enumerate() {
+                let free = kernel.free_for_a_commit();
+                kernel.db_mut().store_mut().file_mut().forget_log();
+                let answer = kernel.ask(op).unwrap_or_else(|failed| panic!("seed {seed}, step {step}: {failed}"));
+                if *op != Op::Commit || !matches!(answer, Answer::Committed(_)) {
+                    continue;
+                }
+                let taken = Taken { writes: kernel.written(), ..free };
+                in_runs(&taken).unwrap_or_else(|what| panic!("seed {seed}, step {step}: {what}\n{taken:?}"));
+                let wrote: u64 = taken.writes.iter().map(|(_, pages)| pages).sum();
+                let held_them = taken.free.iter().any(|(_, pages)| *pages >= wrote + 2);
+                commits += 1;
+                in_one_extent += u64::from(wrote > 1 && held_them);
+                over_several += u64::from(wrote > 1 && !held_them && !taken.free.is_empty());
+                grew += u64::from(taken.writes.iter().any(|(first, pages)| first + pages > taken.end));
+            }
+        }
+    }
+    // Commits of both kinds were held: those a free extent held whole, and those that took several and the end.
+    assert!(
+        commits > 300 && in_one_extent > 50 && over_several > 20 && grew > 50,
+        "{commits} commits: {in_one_extent} in one extent, {over_several} over several, {grew} grew the file"
+    );
+}

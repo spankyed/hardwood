@@ -21,9 +21,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use hardwood_kernel::store;
 use hardwood_kernel::tree::{self, Db, Error};
 use hardwood_reference::{Answer, At, Field, Kind, Layout, Op, Reference, Refusal};
-use hardwood_sim::{Refusing, Sim};
+use hardwood_sim::{Asked, Refusing, Sim};
 
 use crate::Subject;
+use crate::runs::{self, Taken};
 use crate::walk::{self, Said, Walked};
 
 /// The kinds of operation the kernel has: every one there is.
@@ -154,6 +155,28 @@ impl Kernel {
         }
         walk::accounted(&newest, &held, &said)?;
         Ok(newest)
+    }
+
+    /// What a commit made now would have to take its pages from: the pages that are free, and those that wait
+    /// for a commit nothing holds any longer, which a commit frees as it begins; and the end of the file.
+    pub fn free_for_a_commit(&self) -> Taken {
+        let space = self.db.space();
+        let oldest = self.held.values().copied().min().unwrap_or(self.db.newest());
+        let waiting = space.queued().filter(|(commit, _)| *commit <= oldest).map(|(_, extent)| extent);
+        let pages: BTreeSet<u64> =
+            space.free().chain(waiting).flat_map(|(first, pages)| first..first + pages).collect();
+        Taken { free: runs::extents(&pages), end: self.db.store().end(), writes: Vec::new() }
+    }
+
+    /// The pages the file was asked to write since its log was last forgotten, as each write's first page and
+    /// how many: what a commit took, to go with what was free for it.
+    pub fn written(&self) -> Vec<(u64, u64)> {
+        let page = self.db.store().page_size() as u64;
+        let writes = self.db.store().file().log().into_iter().filter_map(|(asked, did)| match (asked, did) {
+            (Asked::Write { at, bytes }, Ok(())) => Some((at / page, (bytes.len() as u64).div_ceil(page))),
+            _ => None,
+        });
+        writes.collect()
     }
 
     /// The database, for a check to say what its file refuses next.
