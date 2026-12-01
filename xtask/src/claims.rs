@@ -107,6 +107,13 @@ const CLAIMS: &[Claim] = &[
         &[by(0, Model), by(2, Sim)],
     ),
     claim(
+        "open.recovers-or-joins",
+        "A process has the database open only after a recovery that finished on a machine that has not restarted \
+         since, and no recovery runs while another process has it open, whatever the order of opens, deaths and \
+         restarts.",
+        &[by(1, Model), by(2, Sim)],
+    ),
+    claim(
         "replay.spares-staged-extents",
         "Replay never gives a commit an extent a staged value was written into, a commit it replays reads what was \
          linked there, a fall back included, and no extent is left held by a writer that is gone.",
@@ -167,19 +174,22 @@ const CLAIMS: &[Claim] = &[
     claim(
         "os.lock-shared.linux",
         "On Linux, an open-file-description lock is held shared by any number of opens, is refused exclusively while \
-         one of them holds it, and is given exclusively once the last has unlocked it, or soon after the last is killed.",
+         one of them holds it, is given exclusively once the last has unlocked it or soon after the last is killed, and held exclusively \
+         is refused to one that asks for it shared.",
         &[by(0, Os)],
     ),
     claim(
         "os.lock-shared.macos",
         "On macOS, a `flock` lock is held shared by any number of opens, is refused exclusively while one of them \
-         holds it, and is given exclusively once the last has unlocked it, or soon after the last is killed.",
+         holds it, is given exclusively once the last has unlocked it or soon after the last is killed, and held exclusively \
+         is refused to one that asks for it shared.",
         &[by(0, Os)],
     ),
     claim(
         "os.lock-shared.windows",
         "On Windows, a `LockFileEx` lock is held shared by any number of opens, is refused exclusively while one of \
-         them holds it, and is given exclusively once the last has unlocked it, or soon after the last is killed.",
+         them holds it, is given exclusively once the last has unlocked it or soon after the last is killed, and held exclusively \
+         is refused to one that asks for it shared.",
         &[by(0, Os)],
     ),
     claim(

@@ -5,7 +5,8 @@
 //! where that fails.
 //!
 //! - [`journal`]: commit, durability, checkpoint and recovery, with a process dying or the power going at any step.
-//! - [`staging`]: a staged value's extents under replay.
+//! - [`staging`]: a staged value's extents under replay and under a fall back.
+//! - [`session`]: which process recovers at open and which joins, under two locks.
 //! - [`reclaim`]: when a page may be reused, under readers, leases, the checkpoint and retained roots.
 //! - [`stamps`]: what `changed_since` may conclude from a stamp.
 //!
@@ -16,5 +17,6 @@
 pub mod explore;
 pub mod journal;
 pub mod reclaim;
+pub mod session;
 pub mod staging;
 pub mod stamps;

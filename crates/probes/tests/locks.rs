@@ -7,7 +7,8 @@
 //! More that the design says of these locks is here. A process that is killed leaves nothing held even when a
 //! child it started lives on, because a file is opened close-on-exec; and on Unix a child that did inherit the
 //! descriptor keeps the lock, which is why. A lock can be held shared, by any number of opens, and is then refused
-//! to one that asks for it exclusively.
+//! to one that asks for it exclusively; and one held exclusively is refused to one that asks for it shared, which
+//! is how a process is asked whether it is there.
 //!
 //! And a lock is let go by unlocking it. Closing the file is not enough on Unix: a child the process is starting
 //! holds a copy of every open from its start until it replaces itself, close-on-exec or not, and the lock is the
@@ -157,7 +158,8 @@ fn a_child_that_inherited_the_descriptor_keeps_the_lock(name: &str) {
 }
 
 /// The lock held shared: by any number of opens at once, in this process and another; refused exclusively while
-/// one of them holds it; and given exclusively once the last is closed or killed.
+/// one of them holds it; and given exclusively once the last has let it go or been killed. And held exclusively:
+/// refused to one that asks for it shared, until its holder is killed.
 fn a_shared_lock_is_held_by_many_and_keeps_out_an_exclusive_one(name: &str) {
     let path = file(name);
     let (first, second, asker) = (open(&path), open(&path), open(&path));
@@ -171,7 +173,7 @@ fn a_shared_lock_is_held_by_many_and_keeps_out_an_exclusive_one(name: &str) {
     assert!(!asked(try_lock_shared(&open(&path))), "the lock was shared while an open held it exclusively");
     let_go(asker);
 
-    // And between processes, which is where the liveness lock is asked about.
+    // And between processes, which is where a process is asked about.
     let (ours, asker) = (open(&path), open(&path));
     let mut holder = Holder::start(&["share"], &path);
     assert!(asked(try_lock_shared(&ours)), "this process was refused a lock another holds shared");
@@ -180,6 +182,23 @@ fn a_shared_lock_is_held_by_many_and_keeps_out_an_exclusive_one(name: &str) {
     assert!(!asked(try_lock(&asker)), "the lock was taken exclusively while another process held it shared");
     let killed = holder.kill();
     given(&asker, killed);
+    unlock(&asker).expect("the lock is let go");
+
+    // The other way round, which is how a process is asked whether it is there: it holds the lock exclusively, a
+    // try for it shared is refused for as long as it lives, and is given once it is killed.
+    let mut holder = Holder::start(&["hold"], &path);
+    assert!(!asked(try_lock_shared(&asker)), "the lock was shared while another process held it exclusively");
+    let killed = holder.kill();
+    loop {
+        if asked(try_lock_shared(&asker)) {
+            break;
+        }
+        assert!(
+            killed.elapsed() < Duration::from_secs(30),
+            "the lock was still held 30 seconds after its process died"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     unlock(&asker).expect("the lock is let go");
 }
 
