@@ -142,8 +142,8 @@ The models are in `crates/models`, one file a protocol, each visiting every stat
 Every rule of the design a model depends on is a field that can be turned off, and a test turns each off and asserts
 the explorer finds the break. A model is being moved to three parts the compiler keeps apart (`explore::Parted`):
 what the system holds, what the checks keep to judge it by, and how much of a run's bounds is spent, so that no
-step can read what only a check should know. `poison`, `failed_sync`, `session`, `staging` and
-`reclaim` are moved; `stamps` and `journal` are still one struct each.
+step can read what only a check should know. `poison`, `failed_sync`, `session`, `staging`,
+`reclaim` and `stamps` are moved; `journal` is still one struct.
 
 **The first round** modelled the design as it stood after the review: two checkpoint metas in the data file, a
 journal beside them, large commits as barriers, and reserved extents. It did not survive in eight places:
