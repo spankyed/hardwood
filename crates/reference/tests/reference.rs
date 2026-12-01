@@ -13,8 +13,11 @@ fn lift(key: &[u8], value: &[u8]) -> u128 {
     mixed ^ (mixed >> 64)
 }
 
+/// The longest key and name the tests' reference takes.
+const LONGEST: usize = 16;
+
 fn fresh() -> Reference {
-    Reference::new(lift)
+    Reference::new(lift, LONGEST)
 }
 
 const T: &[u8] = b"t";
@@ -55,7 +58,8 @@ fn holding(held: &[&[u8]]) -> Reference {
 fn seen(reference: &Reference) -> Vec<Answer> {
     let mut reference = reference.clone();
     let mut seen = Vec::new();
-    let ats = (0..=reference.newest()).map(At::Commit).chain(reference.marks().map(|_| At::Writing));
+    let held = reference.holds().into_iter().map(At::Held);
+    let ats = std::iter::once(At::Newest).chain(held).chain(reference.marks().map(|_| At::Writing));
     for at in ats.collect::<Vec<_>>() {
         let names = reference.ask(&Op::Trees { at });
         let Answer::Names(trees) = names.clone() else { panic!("{names:?}") };
@@ -65,21 +69,23 @@ fn seen(reference: &Reference) -> Vec<Answer> {
         }
     }
     seen.push(Answer::Number(reference.marks().map_or(u64::MAX, |marks| marks as u64)));
+    seen.push(Answer::Number(reference.newest()));
+    seen.push(Answer::Names(reference.holds().into_iter().map(|handle| handle.to_be_bytes().to_vec()).collect()));
     seen
 }
 
 #[test]
-fn before_anything_is_committed_there_is_commit_0_and_it_is_empty() {
+fn before_anything_is_committed_the_newest_commit_is_number_0_and_empty() {
     let mut reference = fresh();
     assert_eq!(reference.newest(), 0);
-    assert_eq!(reference.ask(&Op::Trees { at: At::Commit(0) }), Answer::Names(Vec::new()));
+    assert_eq!(reference.ask(&Op::Trees { at: At::Newest }), Answer::Names(Vec::new()));
     // A tree that is not there is read as an empty one.
-    assert_eq!(reference.ask(&get(At::Commit(0), b"k")), Answer::Value(None));
-    assert_eq!(reference.ask(&scan(At::Commit(0), all(), false, 9)), Answer::Pairs(Vec::new()));
-    assert_eq!(reference.ask(&Op::Count { at: At::Commit(0), tree: T.to_vec(), range: all() }), Answer::Number(0));
-    assert_eq!(reference.ask(&Op::ContentHash { at: At::Commit(0), tree: T.to_vec() }), Answer::Hash(0));
-    // A commit not made yet is not read, nor a write that is not open.
-    assert_eq!(reference.ask(&get(At::Commit(1), b"k")), Answer::Refused(Refusal::NoSuchCommit));
+    assert_eq!(reference.ask(&get(At::Newest, b"k")), Answer::Value(None));
+    assert_eq!(reference.ask(&scan(At::Newest, all(), false, 9)), Answer::Pairs(Vec::new()));
+    assert_eq!(reference.ask(&Op::Count { at: At::Newest, tree: T.to_vec(), range: all() }), Answer::Number(0));
+    assert_eq!(reference.ask(&Op::ContentHash { at: At::Newest, tree: T.to_vec() }), Answer::Hash(0));
+    // Nothing is read at a handle that holds nothing, nor of a write that is not open.
+    assert_eq!(reference.ask(&get(At::Held(1), b"k")), Answer::Refused(Refusal::NoSuchHold));
     assert_eq!(reference.ask(&get(At::Writing, b"k")), Answer::Refused(Refusal::NoWrite));
 }
 
@@ -94,20 +100,87 @@ fn a_write_is_begun_and_then_committed_or_given_up_and_one_is_open_at_a_time() {
     assert_eq!(reference.ask(&put(b"k", b"v")), Answer::Was(false));
     // The write sees what it did; no commit does until it is committed.
     assert_eq!(reference.ask(&get(At::Writing, b"k")), Answer::Value(Some(b"v".to_vec())));
-    assert_eq!(reference.ask(&get(At::Commit(0), b"k")), Answer::Value(None));
+    assert_eq!(reference.ask(&get(At::Newest, b"k")), Answer::Value(None));
     assert_eq!(reference.ask(&Op::Abort), Answer::Done);
     assert_eq!(reference.newest(), 0);
 
     assert_eq!(reference.ask(&Op::Begin), Answer::Done);
     assert_eq!(reference.ask(&put(b"k", b"v")), Answer::Was(false));
     assert_eq!(reference.ask(&Op::Commit), Answer::Committed(1));
+    assert_eq!(reference.ask(&get(At::Newest, b"k")), Answer::Value(Some(b"v".to_vec())));
+    // Every commit takes the next number, one that did nothing included.
     assert_eq!(reference.ask(&Op::Begin), Answer::Done);
-    assert_eq!(reference.ask(&put(b"k", b"w")), Answer::Was(true));
     assert_eq!(reference.ask(&Op::Commit), Answer::Committed(2));
-    // What a commit left is what it left, whatever was committed after.
-    assert_eq!(reference.ask(&get(At::Commit(1), b"k")), Answer::Value(Some(b"v".to_vec())));
-    assert_eq!(reference.ask(&get(At::Commit(2), b"k")), Answer::Value(Some(b"w".to_vec())));
-    assert_eq!(reference.ask(&get(At::Commit(0), b"k")), Answer::Value(None));
+    assert_eq!(reference.newest(), 2);
+}
+
+#[test]
+fn an_older_commit_is_read_only_while_a_handle_holds_it() {
+    let mut reference = holding(&[b"a"]);
+    // A hold is of the newest commit, whether or not a write is open, and each has a handle of its own.
+    assert_eq!(reference.ask(&Op::Hold), Answer::Held(1));
+    reference.ask(&Op::Begin);
+    reference.ask(&put(b"b", b"b"));
+    assert_eq!(reference.ask(&Op::Hold), Answer::Held(2));
+    assert_eq!(reference.ask(&Op::Commit), Answer::Committed(2));
+    assert_eq!(reference.ask(&Op::Hold), Answer::Held(3));
+    reference.ask(&Op::Begin);
+    reference.ask(&Op::Drop { tree: T.to_vec() });
+    assert_eq!(reference.ask(&Op::Commit), Answer::Committed(3));
+
+    let at = |reference: &mut Reference, at| keys(reference.ask(&scan(at, all(), false, 9)));
+    // The first two hold what the first commit left, though the second was taken with a write open on it.
+    assert_eq!(at(&mut reference, At::Held(1)), [b"a".to_vec()]);
+    assert_eq!(at(&mut reference, At::Held(2)), [b"a".to_vec()]);
+    assert_eq!(at(&mut reference, At::Held(3)), [b"a".to_vec(), b"b".to_vec()]);
+    assert_eq!(at(&mut reference, At::Newest), Vec::<Vec<u8>>::new());
+    assert_eq!(reference.holds(), [1, 2, 3]);
+    // Let go, a handle holds nothing, and is not given again.
+    assert_eq!(reference.ask(&Op::LetGo(2)), Answer::Done);
+    assert_eq!(reference.ask(&Op::LetGo(2)), Answer::Refused(Refusal::NoSuchHold));
+    assert_eq!(reference.ask(&get(At::Held(2), b"a")), Answer::Refused(Refusal::NoSuchHold));
+    assert_eq!(at(&mut reference, At::Held(1)), [b"a".to_vec()]);
+    assert_eq!(reference.ask(&Op::Hold), Answer::Held(4));
+    assert_eq!(reference.ask(&Op::LetGo(0)), Answer::Refused(Refusal::NoSuchHold));
+}
+
+#[test]
+fn a_key_or_a_name_past_the_longest_is_refused_by_everything_that_carries_it() {
+    let mut reference = fresh();
+    reference.ask(&Op::Begin);
+    let (longest, too_long) = (vec![b'k'; LONGEST], vec![b'k'; LONGEST + 1]);
+    assert_eq!(reference.ask(&put(&longest, b"v")), Answer::Was(false));
+    let tree = || T.to_vec();
+    let before = seen(&reference);
+    for carries_a_key in [
+        put(&too_long, b"v"),
+        Op::InsertIfAbsent { tree: tree(), key: too_long.clone(), value: Vec::new() },
+        Op::CompareAndPut { tree: tree(), key: too_long.clone(), expected: None, new: None },
+        Op::Delete { tree: tree(), key: too_long.clone() },
+        get(At::Writing, &too_long),
+        Op::Rank { at: At::Writing, tree: tree(), key: too_long.clone() },
+    ] {
+        assert_eq!(reference.ask(&carries_a_key), Answer::Refused(Refusal::KeyTooLong), "{carries_a_key:?}");
+    }
+    let name = || too_long.clone();
+    for carries_a_name in [
+        Op::Create { tree: name(), layout: Layout::default() },
+        Op::Drop { tree: name() },
+        Op::Rename { from: tree(), to: name() },
+        Op::Swap { one: name(), other: tree() },
+        Op::Put { tree: name(), key: Vec::new(), value: Vec::new() },
+        Op::Get { at: At::Writing, tree: name(), key: Vec::new() },
+        Op::DeleteRange { tree: name(), range: all() },
+        Op::Count { at: At::Writing, tree: name(), range: all() },
+        Op::ContentHash { at: At::Writing, tree: name() },
+    ] {
+        assert_eq!(reference.ask(&carries_a_name), Answer::Refused(Refusal::NameTooLong), "{carries_a_name:?}");
+    }
+    assert_eq!(seen(&reference), before);
+    // A bound of a range is not a key that is kept, and a value has no longest.
+    let past = (Bound::Included(too_long.clone()), Bound::Unbounded);
+    assert_eq!(reference.ask(&Op::Count { at: At::Writing, tree: tree(), range: past }), Answer::Number(0));
+    assert_eq!(reference.ask(&put(b"k", &vec![0; 100 * LONGEST])), Answer::Was(false));
 }
 
 #[test]
@@ -150,7 +223,7 @@ fn a_key_is_put_deleted_and_put_only_on_a_condition() {
 #[test]
 fn a_scan_is_in_the_order_of_the_keys_bytes_between_its_bounds_either_way_and_no_more_than_its_limit() {
     let mut reference = holding(&[b"a", b"ab", b"b", b"c", b"\xff"]);
-    let at = At::Commit(1);
+    let at = At::Newest;
     let key = |key: &[u8]| key.to_vec();
     assert_eq!(
         keys(reference.ask(&scan(at, all(), false, 9))),
@@ -176,7 +249,7 @@ fn a_scan_is_in_the_order_of_the_keys_bytes_between_its_bounds_either_way_and_no
 #[test]
 fn a_count_a_rank_and_a_select_say_what_a_scan_would() {
     let mut reference = holding(&[b"a", b"c", b"e", b"g"]);
-    let at = At::Commit(1);
+    let at = At::Newest;
     let tree = || T.to_vec();
     let count = |range| Op::Count { at, tree: tree(), range };
     assert_eq!(reference.ask(&count(all())), Answer::Number(4));
@@ -243,7 +316,7 @@ fn a_rollback_puts_everything_back_as_it_was_at_a_mark_and_a_release_keeps_what_
     assert_eq!(reference.ask(&Op::Savepoint), Answer::Mark(1));
     reference.ask(&put(b"z", b"z"));
     assert_eq!(reference.ask(&Op::Commit), Answer::Committed(2));
-    assert_eq!(keys(reference.ask(&scan(At::Commit(2), all(), false, 9))), [b"a".to_vec(), b"z".to_vec()]);
+    assert_eq!(keys(reference.ask(&scan(At::Newest, all(), false, 9))), [b"a".to_vec(), b"z".to_vec()]);
     assert_eq!(reference.marks(), None);
 }
 
@@ -260,6 +333,9 @@ fn a_tree_is_made_dropped_renamed_and_swapped_with_another() {
         let unsound = Layout { least_and_greatest: Some(Field { at: 0, width }), ..Layout::default() };
         assert_eq!(reference.ask(&create(b"x", unsound)), Answer::Refused(Refusal::FieldUnsound));
     }
+    // A field that is summed is of eight bytes at most, so that its sum cannot wrap.
+    let wide = Layout { sum: Some(Field { at: 0, width: 9 }), ..Layout::default() };
+    assert_eq!(reference.ask(&create(b"x", wide)), Answer::Refused(Refusal::FieldUnsound));
     // A put makes a tree that is not there, with no summary but those every tree has.
     reference.ask(&Op::Put { tree: name(b"b"), key: name(b"k"), value: name(b"v") });
     assert_eq!(reference.ask(&Op::Trees { at: At::Writing }), Answer::Names(vec![name(b"a"), name(b"b")]));
@@ -278,7 +354,7 @@ fn a_tree_is_made_dropped_renamed_and_swapped_with_another() {
     assert_eq!(got(&mut reference, b"c"), Answer::Value(Some(name(b"v"))));
     assert_eq!(got(&mut reference, b"b"), Answer::Value(None));
     let sum = |tree: &[u8]| Op::Sum { at: At::Writing, tree: tree.to_vec(), range: all() };
-    assert_eq!(reference.ask(&sum(b"b")), Answer::Sum([0, 0]));
+    assert_eq!(reference.ask(&sum(b"b")), Answer::Sum(0));
     assert_eq!(reference.ask(&sum(b"c")), Answer::Refused(Refusal::NoSuchSummary));
     assert_eq!(reference.ask(&Op::Swap { one: name(b"b"), other: name(b"b") }), Answer::Done);
 
@@ -291,13 +367,13 @@ fn a_tree_is_made_dropped_renamed_and_swapped_with_another() {
 fn a_summary_is_of_every_row_of_a_range_and_a_value_too_short_for_its_field_is_refused() {
     let mut reference = fresh();
     reference.ask(&Op::Begin);
-    // A field of two bytes after a first byte that is not of it; and one of all sixteen for the sum.
-    let layout = Layout { sum: Some(Field { at: 0, width: 16 }), least_and_greatest: Some(Field { at: 1, width: 2 }) };
+    // A field of two bytes after a first byte that is not of it; and one of the first eight for the sum.
+    let layout = Layout { sum: Some(Field { at: 0, width: 8 }), least_and_greatest: Some(Field { at: 1, width: 2 }) };
     assert_eq!(reference.ask(&Op::Create { tree: T.to_vec(), layout }), Answer::Done);
     let range = |from: &[u8], to: &[u8]| (Bound::Included(from.to_vec()), Bound::Included(to.to_vec()));
     let sum = |range| Op::Sum { at: At::Writing, tree: T.to_vec(), range };
     let ends = |range| Op::LeastAndGreatest { at: At::Writing, tree: T.to_vec(), range };
-    assert_eq!(reference.ask(&sum(all())), Answer::Sum([0, 0]));
+    assert_eq!(reference.ask(&sum(all())), Answer::Sum(0));
     assert_eq!(reference.ask(&ends(all())), Answer::LeastAndGreatest(None));
 
     let mut big = [0xff; 16];
@@ -305,15 +381,15 @@ fn a_summary_is_of_every_row_of_a_range_and_a_value_too_short_for_its_field_is_r
     assert_eq!(reference.ask(&put(b"b", &big)), Answer::Was(false));
     big[1..3].copy_from_slice(&[0x01, 0x02]);
     assert_eq!(reference.ask(&put(b"c", &big)), Answer::Was(false));
-    // Two of the greatest sixteen bytes hold: the sum does not wrap.
-    assert_eq!(reference.ask(&sum(range(b"a", b"b"))), Answer::Sum([1, u128::MAX - 1]));
+    // Two of the greatest eight bytes hold: the sum is past what eight hold, and does not wrap.
+    assert_eq!(reference.ask(&sum(range(b"a", b"b"))), Answer::Sum(2 * u128::from(u64::MAX)));
     assert_eq!(reference.ask(&ends(all())), Answer::LeastAndGreatest(Some((0x0102, 0xffff))));
     assert_eq!(reference.ask(&ends(range(b"c", b"c"))), Answer::LeastAndGreatest(Some((0x0102, 0x0102))));
     assert_eq!(reference.ask(&ends(range(b"x", b"z"))), Answer::LeastAndGreatest(None));
 
     // Too short for a field: refused by every way of putting, and nothing is changed.
     let before = seen(&reference);
-    let short = vec![0; 15];
+    let short = vec![0; 7];
     let tree = || T.to_vec();
     assert_eq!(reference.ask(&put(b"d", &short)), Answer::Refused(Refusal::ValueLacksField));
     let absent = Op::InsertIfAbsent { tree: tree(), key: b"d".to_vec(), value: short.clone() };
@@ -369,12 +445,14 @@ impl Drawn {
         (self.0 >> 11) % bound
     }
 
+    /// A name of one byte, or now and then of three, which is past the longest the drawn reference takes.
     fn name(&mut self) -> Vec<u8> {
-        vec![b'a' + self.below(3) as u8]
+        let name = b'a' + self.below(3) as u8;
+        if self.below(12) == 0 { vec![name; 3] } else { vec![name] }
     }
 
     fn key(&mut self) -> Vec<u8> {
-        (0..self.below(3)).map(|_| b'0' + self.below(4) as u8).collect()
+        (0..self.below(4)).map(|_| b'0' + self.below(4) as u8).collect()
     }
 
     fn range(&mut self) -> Range {
@@ -387,17 +465,24 @@ impl Drawn {
     }
 
     fn op(&mut self, newest: u64) -> Op {
-        let at = if self.below(2) == 0 { At::Writing } else { At::Commit(self.below(newest + 2)) };
+        let _ = newest;
+        let at = match self.below(4) {
+            0 | 1 => At::Writing,
+            2 => At::Newest,
+            _ => At::Held(self.below(5)),
+        };
         let (tree, key, value) = (self.name(), self.key(), self.key());
         match Kind::ALL[self.below(Kind::ALL.len() as u64) as usize] {
             Kind::Begin => Op::Begin,
             Kind::Commit => Op::Commit,
             Kind::Abort => Op::Abort,
+            Kind::Hold => Op::Hold,
+            Kind::LetGo => Op::LetGo(self.below(5)),
             Kind::Savepoint => Op::Savepoint,
             Kind::Rollback => Op::Rollback(self.below(4) as usize),
             Kind::Release => Op::Release(self.below(4) as usize),
             Kind::Create => {
-                let field = Field { at: self.below(2) as u16, width: self.below(3) as u8 };
+                let field = Field { at: 0, width: self.below(3) as u8 };
                 let layout = match self.below(3) {
                     0 => Layout::default(),
                     1 => Layout { sum: Some(field), ..Layout::default() },
@@ -431,18 +516,30 @@ impl Drawn {
     }
 }
 
+/// Everything a commit left, read at `at`.
+fn left(reference: &Reference, at: At) -> Vec<Answer> {
+    let mut reference = reference.clone();
+    let names = reference.ask(&Op::Trees { at });
+    let Answer::Names(trees) = names.clone() else { panic!("{names:?}") };
+    let scan = |tree| Op::Scan { at, tree, range: all(), backward: false, limit: usize::MAX };
+    std::iter::once(names).chain(trees.into_iter().map(|tree| reference.ask(&scan(tree)))).collect()
+}
+
 /// Over operations drawn at random: one that is refused, and one that reads, changes nothing a read can see; a
-/// count is as long as the scan of its range; and what a commit left never changes afterward. Every kind of
-/// operation is drawn, answered and refused at some time, so none of this holds for want of a case.
+/// count is as long as the scan of its range; commits are numbered in order; and what a handle holds is what the
+/// newest commit left when it was given, whatever is committed after. Every kind of operation is drawn and
+/// answered and every refusal given at some time, so none of this holds for want of a case.
 #[test]
-fn a_refused_operation_and_a_read_change_nothing_and_a_commit_is_never_changed() {
+fn a_refused_operation_and_a_read_change_nothing_and_what_is_held_never_changes() {
     let mut answered = std::collections::BTreeSet::new();
     let mut refused = std::collections::BTreeSet::new();
     for seed in 1..=300_u64 {
         let mut drawn = Drawn(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        let mut reference = fresh();
-        let mut commits: Vec<Vec<Answer>> = Vec::new();
-        for step in 0..120 {
+        // Keys and names of up to two bytes, where three are drawn now and then.
+        let mut reference = Reference::new(lift, 2);
+        let mut held: std::collections::BTreeMap<u64, Vec<Answer>> = std::collections::BTreeMap::new();
+        let mut commits = 0;
+        for step in 0..160 {
             let op = drawn.op(reference.newest());
             let before = seen(&reference);
             let answer = reference.ask(&op);
@@ -459,29 +556,37 @@ fn a_refused_operation_and_a_read_change_nothing_and_a_commit_is_never_changed()
                     Op::Scan { at: *at, tree: tree.clone(), range: range.clone(), backward: false, limit: usize::MAX };
                 assert_eq!(keys(reference.ask(&scan)).len() as u64, *count, "seed {seed}, step {step}: {op:?}");
             }
-            if let Answer::Committed(number) = answer {
-                assert_eq!(number as usize, commits.len() + 1, "seed {seed}: commits are numbered in order");
-                let mut left = reference.clone();
-                let Answer::Names(trees) = left.ask(&Op::Trees { at: At::Commit(number) }) else { panic!() };
-                let scan =
-                    |tree| Op::Scan { at: At::Commit(number), tree, range: all(), backward: false, limit: usize::MAX };
-                commits.push(trees.into_iter().map(|tree| left.ask(&scan(tree))).collect());
+            match (&op, &answer) {
+                (_, Answer::Committed(number)) => {
+                    commits += 1;
+                    assert_eq!(*number, commits, "seed {seed}: commits are numbered in order");
+                }
+                (_, Answer::Held(handle)) => {
+                    assert_eq!(left(&reference, At::Held(*handle)), left(&reference, At::Newest), "seed {seed}");
+                    assert!(
+                        held.insert(*handle, left(&reference, At::Newest)).is_none(),
+                        "seed {seed}: a handle twice"
+                    );
+                }
+                (Op::LetGo(handle), Answer::Done) => {
+                    held.remove(handle).expect("it was held");
+                }
+                _ => {}
+            }
+            for (handle, was) in &held {
+                assert_eq!(&left(&reference, At::Held(*handle)), was, "seed {seed}, step {step}: {handle} changed");
             }
         }
-        for (number, left) in commits.iter().enumerate() {
-            let at = At::Commit(number as u64 + 1);
-            let Answer::Names(trees) = reference.ask(&Op::Trees { at }) else { panic!() };
-            let scan = |tree| Op::Scan { at, tree, range: all(), backward: false, limit: usize::MAX };
-            let now: Vec<Answer> = trees.into_iter().map(|tree| reference.ask(&scan(tree))).collect();
-            assert_eq!(&now, left, "seed {seed}: commit {} changed after it was made", number + 1);
-        }
+        assert_eq!(reference.holds(), held.keys().copied().collect::<Vec<_>>(), "seed {seed}");
     }
     assert_eq!(answered.len(), Kind::ALL.len(), "a kind was never answered: {answered:?}");
     for refusal in [
         Refusal::NoWrite,
         Refusal::WriteOpen,
         Refusal::NoSuchMark,
-        Refusal::NoSuchCommit,
+        Refusal::NoSuchHold,
+        Refusal::KeyTooLong,
+        Refusal::NameTooLong,
         Refusal::NoSuchTree,
         Refusal::TreeThere,
         Refusal::FieldUnsound,
@@ -503,7 +608,7 @@ fn every_kind_is_listed_once_and_a_read_is_what_is_given_somewhere_to_read() {
     for _ in 0..2000 {
         let op = drawn.op(3);
         let said = format!("{op:?}");
-        let given_somewhere_to_read = said.contains("at: Writing") || said.contains("at: Commit(");
+        let given_somewhere_to_read = ["at: Writing", "at: Newest", "at: Held("].iter().any(|at| said.contains(at));
         assert_eq!(op.kind().reads(), given_somewhere_to_read, "{op:?}");
     }
 }

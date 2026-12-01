@@ -15,12 +15,19 @@
 //!   until it is dropped. A read of a tree that is not there answers as an empty tree does.
 //! - A key is any bytes, none at all included, and keys are in the order their bytes compare in.
 //! - A write is begun and then committed or given up; one is open at a time. What it has done so far is read
-//!   with [`At::Writing`], and what a commit left with [`At::Commit`].
+//!   with [`At::Writing`].
+//! - Every commit takes the next number, one that did nothing included.
+//! - What the newest commit left is read with [`At::Newest`]. An older commit is read only while something holds
+//!   it: [`Op::Hold`] holds the newest and answers a handle, [`At::Held`] reads at one, and [`Op::LetGo`] lets it
+//!   go. The kernel reuses the pages of a commit nothing holds, so nothing else can be asked of one.
+//! - A key and a tree's name have a longest length, which the format sets and this is given. One past it is
+//!   refused by every operation that carries it. A value has none.
 //! - A mark is a savepoint. Marks nest, and are numbered from one. [`Op::Rollback`] puts everything back as it
 //!   was at a mark and takes that mark and every later one away; [`Op::Release`] takes them away and keeps what
 //!   was done.
 //! - A summary a tree carries is said when the tree is made, and a value too short to hold the field a summary is
-//!   of is refused, so a summary is of every row and never of some.
+//!   of is refused, so a summary is of every row and never of some. A summed field is at most eight bytes, so
+//!   that its sum is sixteen and cannot wrap; one whose least and greatest are kept is at most sixteen.
 //!
 //! **What is not here yet:** the block maximum for postings, which arrives with its user at stage 4.
 
@@ -48,7 +55,7 @@ pub type Range = (Bound<Key>, Bound<Key>);
 pub struct Field {
     /// How many bytes into a value it begins.
     pub at: u16,
-    /// How many bytes it is: one to sixteen.
+    /// How many bytes it is: one to sixteen, and one to eight where it is summed.
     pub width: u8,
 }
 
@@ -60,8 +67,9 @@ impl Field {
         Some(bytes.iter().fold(0, |number, byte| (number << 8) | u128::from(*byte)))
     }
 
-    fn is_sound(self) -> bool {
-        (1..=16).contains(&self.width)
+    /// Whether it is of at least a byte and no more than `widest`.
+    fn is_sound(self, widest: u8) -> bool {
+        (1..=widest).contains(&self.width)
     }
 }
 
@@ -79,8 +87,10 @@ pub struct Layout {
 pub enum At {
     /// The write that is open, with everything it has done so far.
     Writing,
-    /// What a commit left. Commit 0 is the database before anything was committed.
-    Commit(u64),
+    /// What the newest commit left.
+    Newest,
+    /// What the commit a handle holds left.
+    Held(u64),
 }
 
 /// One thing that can be asked.
@@ -92,6 +102,11 @@ pub enum Op {
     Commit,
     /// Give up the write that is open, and everything it did.
     Abort,
+    /// Hold the newest commit, so that what it left can be read after later ones. Answers [`Answer::Held`] with
+    /// a handle no hold has had.
+    Hold,
+    /// Let go of what a handle holds.
+    LetGo(u64),
     /// Set a mark. Answers [`Answer::Mark`] with its number.
     Savepoint,
     /// Put everything back as it was when mark `0` was set, and take that mark and every later one away.
@@ -257,6 +272,8 @@ pub enum Kind {
     Begin,
     Commit,
     Abort,
+    Hold,
+    LetGo,
     Savepoint,
     Rollback,
     Release,
@@ -282,10 +299,12 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind, in the order they are declared.
-    pub const ALL: [Kind; 24] = [
+    pub const ALL: [Kind; 26] = [
         Kind::Begin,
         Kind::Commit,
         Kind::Abort,
+        Kind::Hold,
+        Kind::LetGo,
         Kind::Savepoint,
         Kind::Rollback,
         Kind::Release,
@@ -322,6 +341,8 @@ impl Op {
             Op::Begin => Kind::Begin,
             Op::Commit => Kind::Commit,
             Op::Abort => Kind::Abort,
+            Op::Hold => Kind::Hold,
+            Op::LetGo(_) => Kind::LetGo,
             Op::Savepoint => Kind::Savepoint,
             Op::Rollback(_) => Kind::Rollback,
             Op::Release(_) => Kind::Release,
@@ -356,13 +377,18 @@ pub enum Refusal {
     WriteOpen,
     /// The mark it names was never set, or has been taken away.
     NoSuchMark,
-    /// The commit it would read has not been made.
-    NoSuchCommit,
+    /// The handle it names holds nothing: it was never given, or was let go.
+    NoSuchHold,
+    /// A key it carries is longer than a key may be.
+    KeyTooLong,
+    /// A tree's name it carries is longer than a name may be.
+    NameTooLong,
     /// The tree it names is not there.
     NoSuchTree,
     /// A tree of the name it would give is there already.
     TreeThere,
-    /// A field of the layout it would make a tree with is of no bytes or of more than sixteen.
+    /// A field of the layout it would make a tree with is of no bytes, or of more than sixteen, or is summed and
+    /// of more than eight.
     FieldUnsound,
     /// The value is too short to hold a field the tree keeps a summary of.
     ValueLacksField,
@@ -379,6 +405,8 @@ pub enum Answer {
     Committed(u64),
     /// A mark was set, and this is its number.
     Mark(usize),
+    /// The newest commit is held, and this is the handle that holds it.
+    Held(u64),
     /// Whether what was put, deleted or dropped was there before.
     Was(bool),
     /// Whether anything was done.
@@ -393,8 +421,8 @@ pub enum Answer {
     Pair(Option<(Key, Value)>),
     /// Keys and what is under them, in the order asked for.
     Pairs(Vec<(Key, Value)>),
-    /// A sum of a field, which never wraps: a field is at most sixteen bytes and a sum is kept in thirty-two.
-    Sum([u128; 2]),
+    /// A sum of a field, which cannot wrap: a summed field is at most eight bytes.
+    Sum(u128),
     /// The least and the greatest of a field, if any key is in the range.
     LeastAndGreatest(Option<(u128, u128)>),
     /// A content hash.
@@ -434,26 +462,30 @@ struct Write {
 #[derive(Clone, Debug)]
 pub struct Reference {
     lift: fn(&[u8], &[u8]) -> u128,
-    commits: Vec<Trees>,
+    longest: usize,
+    /// The number of the newest commit, and what it left.
+    number: u64,
+    newest: Trees,
+    /// What each handle holds.
+    held: BTreeMap<u64, Trees>,
+    handles: u64,
     write: Option<Write>,
 }
 
-fn sum_of(numbers: impl Iterator<Item = u128>) -> [u128; 2] {
-    numbers.fold([0, 0], |[high, low], number| {
-        let (low, carried) = low.overflowing_add(number);
-        [high + u128::from(carried), low]
-    })
-}
-
 impl Reference {
-    /// A database with nothing committed.
-    pub fn new(lift: fn(&[u8], &[u8]) -> u128) -> Reference {
-        Reference { lift, commits: alloc::vec![Trees::new()], write: None }
+    /// A database with nothing committed, in which a key and a tree's name are at most `longest` bytes.
+    pub fn new(lift: fn(&[u8], &[u8]) -> u128, longest: usize) -> Reference {
+        Reference { lift, longest, number: 0, newest: Trees::new(), held: BTreeMap::new(), handles: 0, write: None }
     }
 
     /// The number of the newest commit.
     pub fn newest(&self) -> u64 {
-        self.commits.len() as u64 - 1
+        self.number
+    }
+
+    /// Every handle that holds a commit, in the order they were given.
+    pub fn holds(&self) -> Vec<u64> {
+        self.held.keys().copied().collect()
     }
 
     /// How many marks the open write has, if one is open.
@@ -473,9 +505,8 @@ impl Reference {
     fn read(&self, at: At) -> Result<&Trees, Refusal> {
         match at {
             At::Writing => self.write.as_ref().map(|write| &write.trees).ok_or(Refusal::NoWrite),
-            At::Commit(number) => {
-                usize::try_from(number).ok().and_then(|number| self.commits.get(number)).ok_or(Refusal::NoSuchCommit)
-            }
+            At::Newest => Ok(&self.newest),
+            At::Held(handle) => self.held.get(&handle).ok_or(Refusal::NoSuchHold),
         }
     }
 
@@ -508,23 +539,64 @@ impl Reference {
         Ok(self.read(at)?.get(tree).map(|tree| tree.layout).unwrap_or_default())
     }
 
+    /// The refusal of a key or a name `op` carries that is longer than one may be, if it carries one.
+    fn too_long(&self, op: &Op) -> Option<Refusal> {
+        let (names, keys): (&[&Name], &[&Key]) = match op {
+            Op::Create { tree, .. } | Op::Drop { tree } => (&[tree], &[]),
+            Op::Rename { from, to } => (&[from, to], &[]),
+            Op::Swap { one, other } => (&[one, other], &[]),
+            Op::Put { tree, key, .. }
+            | Op::InsertIfAbsent { tree, key, .. }
+            | Op::CompareAndPut { tree, key, .. }
+            | Op::Delete { tree, key }
+            | Op::Get { tree, key, .. }
+            | Op::Rank { tree, key, .. } => (&[tree], &[key]),
+            // A bound of a range is not a key that is kept, and may be of any length.
+            Op::DeleteRange { tree, .. }
+            | Op::Scan { tree, .. }
+            | Op::Count { tree, .. }
+            | Op::Select { tree, .. }
+            | Op::Sum { tree, .. }
+            | Op::LeastAndGreatest { tree, .. }
+            | Op::ContentHash { tree, .. } => (&[tree], &[]),
+            _ => (&[], &[]),
+        };
+        if names.iter().any(|name| name.len() > self.longest) {
+            return Some(Refusal::NameTooLong);
+        }
+        keys.iter().any(|key| key.len() > self.longest).then_some(Refusal::KeyTooLong)
+    }
+
     fn answer(&mut self, op: &Op) -> Result<Answer, Refusal> {
+        if let Some(refusal) = self.too_long(op) {
+            return Err(refusal);
+        }
         Ok(match op {
             Op::Begin => {
                 if self.write.is_some() {
                     return Err(Refusal::WriteOpen);
                 }
-                let trees = self.commits.last().expect("there is always commit 0").clone();
+                let trees = self.newest.clone();
                 self.write = Some(Write { trees, marks: Vec::new() });
                 Answer::Done
             }
             Op::Commit => {
                 let write = self.write.take().ok_or(Refusal::NoWrite)?;
-                self.commits.push(write.trees);
-                Answer::Committed(self.newest())
+                self.newest = write.trees;
+                self.number += 1;
+                Answer::Committed(self.number)
             }
             Op::Abort => {
                 self.write.take().ok_or(Refusal::NoWrite)?;
+                Answer::Done
+            }
+            Op::Hold => {
+                self.handles += 1;
+                self.held.insert(self.handles, self.newest.clone());
+                Answer::Held(self.handles)
+            }
+            Op::LetGo(handle) => {
+                self.held.remove(handle).ok_or(Refusal::NoSuchHold)?;
                 Answer::Done
             }
             Op::Savepoint => {
@@ -548,7 +620,8 @@ impl Reference {
                 if trees.contains_key(tree) {
                     return Err(Refusal::TreeThere);
                 }
-                if ![layout.sum, layout.least_and_greatest].into_iter().flatten().all(Field::is_sound) {
+                let sound = |field: Option<Field>, widest| field.is_none_or(|field| field.is_sound(widest));
+                if !sound(layout.sum, 8) || !sound(layout.least_and_greatest, 16) {
                     return Err(Refusal::FieldUnsound);
                 }
                 trees.insert(tree.clone(), Tree { layout: *layout, rows: BTreeMap::new() });
@@ -648,7 +721,7 @@ impl Reference {
                 let field = self.layout(*at, tree)?.sum.ok_or(Refusal::NoSuchSummary)?;
                 let fields =
                     self.within(*at, tree, range)?.map(|(_, value)| field.of(value).expect("every value holds it"));
-                Answer::Sum(sum_of(fields))
+                Answer::Sum(fields.sum())
             }
             Op::LeastAndGreatest { at, tree, range } => {
                 let field = self.layout(*at, tree)?.least_and_greatest.ok_or(Refusal::NoSuchSummary)?;
