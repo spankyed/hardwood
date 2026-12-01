@@ -27,7 +27,7 @@ const fn by(stage: u8, evidence: Evidence) -> Need {
 }
 
 const fn claim(id: &'static str, says: &'static str, needs: &'static [Need]) -> Claim {
-    Claim { id, says, needs, standing: Standing::Open }
+    Claim { id, says, needs, standing: Standing::Open, only: None }
 }
 
 const CLAIMS: &[Claim] = &[
@@ -156,12 +156,14 @@ const CLAIMS: &[Claim] = &[
         "os.view-write.windows",
         "On Windows, a page written through a mapped view is what another process's view of the file holds.",
         &[by(0, Os)],
-    ),
+    )
+    .only_where("windows", None),
     claim(
         "os.reserve-grow.windows",
         "On Windows, a reserved address range comes to cover a file that has grown without remapping what was mapped.",
         &[by(0, Os)],
-    ),
+    )
+    .only_where("windows", None),
     claim(
         "os.lock-release.windows",
         "On Windows, a `LockFileEx` lock is released once its process is killed, within a time read here.",
@@ -250,14 +252,18 @@ const CLAIMS: &[Claim] = &[
         "On Windows, a `LockFileEx` lock refuses `ReadFile` and `WriteFile` of the bytes it covers to every other \
          handle and leaves a mapped view alone; taken on a byte past the data, it refuses nothing but another lock.",
         &[by(1, Os)],
-    ),
+    )
+    .only_where("windows", None),
     // The tree and the page store.
     claim(
         "tree.matches-reference",
         "The tree answers as an ordered map does on any sequence of operations, savepoints and rollbacks included.",
         &[by(1, Sim)],
     ),
-    claim("tree.matches-lmdb", "The tree answers as LMDB does on any sequence of operations both have.", &[by(1, Sim)]),
+    // LMDB is linked on macOS and Linux and not on Windows: the claim is of the kernel, which is one program on
+    // all three, so it is held where LMDB is until the last gate, which is of every system.
+    claim("tree.matches-lmdb", "The tree answers as LMDB does on any sequence of operations both have.", &[by(1, Sim)])
+        .only_where("unix", Some(5)),
     claim(
         "summary.exact",
         "Counts and registered summaries equal a plain scan after any sequence of operations.",
@@ -325,6 +331,7 @@ const CLAIMS: &[Claim] = &[
             "Every tree is journaled now, so none is brought forward after a crash. That an index equals its rebuild \
              is elmdb's to check.",
         ),
+        only: None,
     },
     claim(
         "value.append-writes-its-tail",
@@ -401,5 +408,6 @@ const CLAIMS: &[Claim] = &[
             "It was the gate of a stage that is not being built until someone asks for what it held. The format \
              specification and the golden files are still built, in stage 5.",
         ),
+        only: None,
     },
 ];

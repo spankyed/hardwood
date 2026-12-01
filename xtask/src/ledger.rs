@@ -79,6 +79,26 @@ pub struct Claim {
     pub says: &'static str,
     pub needs: &'static [Need],
     pub standing: Standing,
+    /// Where its checks are compiled, if not everywhere.
+    pub only: Option<Only>,
+}
+
+/// A claim whose checks are compiled only where a `cfg` holds, as a file's `#![cfg(..)]` says it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Only {
+    /// What is between the brackets of the file's `#![cfg(..)]`: `unix`, `windows`.
+    pub cfg: &'static str,
+    /// The stage by whose gate it must be held on every system: from that gate on, a check that is compiled
+    /// only somewhere holds nothing. `None` for a claim that is of that system and of no other.
+    pub everywhere_by: Option<u8>,
+}
+
+impl Claim {
+    /// The same claim, said to be held only where `cfg` holds until the gate of stage `everywhere_by`, or for
+    /// good if the claim is of that system.
+    pub const fn only_where(self, cfg: &'static str, everywhere_by: Option<u8>) -> Claim {
+        Claim { only: Some(Only { cfg, everywhere_by }), ..self }
+    }
 }
 
 pub struct Ledger {
@@ -96,6 +116,24 @@ pub struct Mark {
     pub evidence: Evidence,
     /// From the repository's root, with `/` between its parts.
     pub path: String,
+    /// What the file's `#![cfg(..)]` says it is compiled under, if it has one: where that does not hold, the
+    /// mark is text in a file the compiler never read.
+    pub only: Option<String>,
+}
+
+/// What a file's own `#![cfg(..)]` has between its brackets, if the file has one.
+fn compiled_only(text: &str) -> Option<String> {
+    let inner = text.lines().find_map(|line| line.trim().strip_prefix("#![cfg("))?;
+    Some(inner.strip_suffix(")]")?.trim().to_string())
+}
+
+/// Whether a `cfg` holds on the system this is running on: of the ones a ledger may name.
+fn holds_here(cfg: &str) -> Option<bool> {
+    match cfg {
+        "unix" => Some(cfg!(unix)),
+        "windows" => Some(cfg!(windows)),
+        _ => None,
+    }
 }
 
 /// What the tree was found to hold.
@@ -127,6 +165,7 @@ impl Found {
 
     /// The marks of one source file.
     fn source(&mut self, path: &str, text: &str) {
+        let only = compiled_only(text);
         for (number, line) in text.lines().enumerate() {
             let Some(id) = line.trim().strip_prefix(MARK) else { continue };
             let (id, at) = (id.trim(), format!("{path}:{}", number + 1));
@@ -135,7 +174,9 @@ impl Found {
                 continue;
             }
             match Evidence::ALL.into_iter().find(|kind| *kind != Evidence::Record && path.starts_with(kind.home())) {
-                Some(evidence) => self.marks.push(Mark { id: id.to_string(), evidence, path: path.to_string() }),
+                Some(evidence) => {
+                    self.marks.push(Mark { id: id.to_string(), evidence, path: path.to_string(), only: only.clone() });
+                }
                 None => self.strays.push(format!("{at}: `{id}` is marked held in a file that is no kind of evidence")),
             }
         }
@@ -145,18 +186,33 @@ impl Found {
     fn record(&mut self, path: &str) {
         let name = path.strip_prefix(Evidence::Record.home()).unwrap_or(path);
         let id = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-        self.marks.push(Mark { id: id.to_string(), evidence: Evidence::Record, path: path.to_string() });
+        self.marks.push(Mark { id: id.to_string(), evidence: Evidence::Record, path: path.to_string(), only: None });
     }
 
-    /// The files that hold `claim` with `evidence`, in order, each once.
-    fn held(&self, claim: &Claim, evidence: Evidence) -> Vec<&str> {
+    /// The files that hold `claim` with `evidence` at the gate of `stage`, in order, each once. A file that is
+    /// compiled only somewhere holds a claim that is of that system, and holds any other until the gate by
+    /// which the claim is to be held everywhere.
+    fn held(&self, claim: &Claim, evidence: Evidence, stage: u8) -> Vec<&str> {
+        let counts = |mark: &&Mark| match (&mark.only, claim.only) {
+            (None, _) => true,
+            (Some(_), Some(Only { everywhere_by, .. })) => everywhere_by.is_none_or(|by| stage < by),
+            // Said by `problems`: the ledger has to say so first.
+            (Some(_), None) => false,
+        };
         let paths: BTreeSet<&str> = self
             .marks
             .iter()
             .filter(|mark| mark.id == claim.id && mark.evidence == evidence)
+            .filter(counts)
             .map(|mark| mark.path.as_str())
             .collect();
         paths.into_iter().collect()
+    }
+
+    /// Whether what holds `claim` with `evidence` is all compiled only somewhere.
+    fn only_somewhere(&self, claim: &Claim, evidence: Evidence) -> bool {
+        let mut marks = self.marks.iter().filter(|mark| mark.id == claim.id && mark.evidence == evidence).peekable();
+        marks.peek().is_some() && marks.all(|mark| mark.only.is_some())
     }
 }
 
@@ -201,6 +257,17 @@ pub fn problems(ledger: &Ledger, found: &Found) -> Vec<String> {
         if claim.says.trim().is_empty() {
             problems.push(format!("`{id}` says nothing"));
         }
+        if let Some(only) = claim.only {
+            if holds_here(only.cfg).is_none() {
+                problems.push(format!(
+                    "`{id}` is held only where `{}`, which the ledger cannot tell of a system",
+                    only.cfg
+                ));
+            }
+            if only.everywhere_by.is_some_and(|by| usize::from(by) >= ledger.stages.len()) {
+                problems.push(format!("`{id}` is to be held everywhere by a stage that is no stage"));
+            }
+        }
         match claim.standing {
             Standing::Withdrawn(why) if why.trim().is_empty() => {
                 problems.push(format!("`{id}` is withdrawn without saying why"));
@@ -220,7 +287,7 @@ pub fn problems(ledger: &Ledger, found: &Found) -> Vec<String> {
                 problems.push(format!("`{id}` needs {} twice", need.evidence.name()));
             }
             let open = matches!(claim.standing, Standing::Open);
-            if open && need.by < ledger.working_on && found.held(claim, need.evidence).is_empty() {
+            if open && need.by < ledger.working_on && found.held(claim, need.evidence, need.by).is_empty() {
                 problems.push(format!(
                     "stage {}'s gate is passed, and `{id}` has no {} in `{}`",
                     need.by,
@@ -231,7 +298,19 @@ pub fn problems(ledger: &Ledger, found: &Found) -> Vec<String> {
         }
     }
     for mark in &found.marks {
-        let Mark { id, evidence, path } = mark;
+        let Mark { id, evidence, path, only } = mark;
+        let said = ledger.claims.iter().find(|claim| claim.id == id).and_then(|claim| claim.only);
+        match (only, said) {
+            (Some(cfg), None) => problems.push(format!(
+                "{path}: `{id}` is marked held in a file compiled only where `{cfg}`, and the ledger does not say the \
+                 claim is held only there"
+            )),
+            (Some(cfg), Some(said)) if cfg != said.cfg => problems.push(format!(
+                "{path}: `{id}` is marked held in a file compiled only where `{cfg}`, and the ledger says `{}`",
+                said.cfg
+            )),
+            _ => {}
+        }
         match ledger.claims.iter().find(|claim| claim.id == id) {
             None => problems.push(format!("{path}: `{id}` is not a claim in xtask/src/claims.rs")),
             Some(Claim { standing: Standing::Withdrawn(_), .. }) => {
@@ -262,13 +341,19 @@ pub fn render(ledger: &Ledger, found: &Found) -> String {
         let (mut held, mut needed) = (0, 0);
         for claim in ledger.claims.iter().filter(|claim| matches!(claim.standing, Standing::Open)) {
             for need in claim.needs.iter().filter(|need| usize::from(need.by) == stage) {
-                let by = found.held(claim, need.evidence);
+                let by = found.held(claim, need.evidence, need.by);
                 needed += 1;
                 held += usize::from(!by.is_empty());
-                let by = match by.as_slice() {
+                let mut by = match by.as_slice() {
                     [] => "nothing yet".to_string(),
                     paths => paths.iter().map(|path| format!("`{path}`")).collect::<Vec<_>>().join(", "),
                 };
+                // Said where it is held, so that nobody reads a claim held on two systems as held on three.
+                if let (Some(Only { cfg, everywhere_by: Some(stage) }), true) =
+                    (claim.only, found.only_somewhere(claim, need.evidence))
+                {
+                    let _ = write!(by, ", only where `{cfg}`: on every system by stage {stage}'s gate");
+                }
                 let _ = writeln!(rows, "| `{}` | {} | {} | {by} |", claim.id, cell(claim.says), need.evidence.name());
             }
         }
@@ -310,6 +395,11 @@ pub fn check(root: &Path, ledger: &Ledger) -> Outcome {
     if fs::read_to_string(root.join(RENDERED)).ok().as_deref() != Some(render(ledger, &found).as_str()) {
         problems.push(format!("{RENDERED} is not what the ledger and the tree give: run `cargo xtask claims --write`"));
     }
+    // What the gates already passed count as held that this system did not compile, said on every run so that
+    // a pass here is not read as a run here.
+    if let Some(passed) = ledger.working_on.checked_sub(1) {
+        elsewhere(ledger, &found, passed).iter().for_each(|line| println!("{line}"));
+    }
     if problems.is_empty() { Ok(()) } else { Err(problems) }
 }
 
@@ -328,9 +418,11 @@ pub fn open(ledger: &Ledger, found: &Found, stage: u8) -> Vec<String> {
     let mut open = Vec::new();
     for claim in ledger.claims.iter().filter(|claim| matches!(claim.standing, Standing::Open)) {
         for need in claim.needs.iter().filter(|need| need.by <= stage) {
-            if found.held(claim, need.evidence).is_empty() {
+            if found.held(claim, need.evidence, stage).is_empty() {
+                let everywhere =
+                    if found.only_somewhere(claim, need.evidence) { " that every system compiles" } else { "" };
                 open.push(format!(
-                    "stage {}  {:<40}  needs {} in {}",
+                    "stage {}  {:<40}  needs {}{everywhere} in {}",
                     need.by,
                     claim.id,
                     need.evidence.name(),
@@ -342,6 +434,28 @@ pub fn open(ledger: &Ledger, found: &Found, stage: u8) -> Vec<String> {
     open
 }
 
+/// What `stage`'s gate counts as held that was not compiled on the system this is running on: each a claim
+/// whose checks the ledger says are compiled only somewhere, until a later gate.
+pub fn elsewhere(ledger: &Ledger, found: &Found, stage: u8) -> Vec<String> {
+    let mut elsewhere = Vec::new();
+    for claim in ledger.claims.iter().filter(|claim| matches!(claim.standing, Standing::Open)) {
+        let Some(Only { cfg, everywhere_by: Some(by) }) = claim.only else { continue };
+        let here = holds_here(cfg) == Some(true);
+        for need in claim.needs.iter().filter(|need| need.by <= stage) {
+            if !here
+                && found.only_somewhere(claim, need.evidence)
+                && !found.held(claim, need.evidence, stage).is_empty()
+            {
+                elsewhere.push(format!(
+                    "stage {}  {:<40}  is held only where `{cfg}`, which is not here: on every system by stage {by}'s gate",
+                    need.by, claim.id
+                ));
+            }
+        }
+    }
+    elsewhere
+}
+
 /// Say what `stage`'s gate still needs, and fail if it needs anything.
 pub fn gate(root: &Path, ledger: &Ledger, stage: u8) -> Outcome {
     if usize::from(stage) >= ledger.stages.len() {
@@ -350,7 +464,14 @@ pub fn gate(root: &Path, ledger: &Ledger, stage: u8) -> Outcome {
     let found = read(root)?;
     let open = open(ledger, &found, stage);
     if open.is_empty() {
-        println!("stage {stage}'s gate is passed");
+        let elsewhere = elsewhere(ledger, &found, stage);
+        elsewhere.iter().for_each(|line| println!("{line}"));
+        match elsewhere.len() {
+            0 => println!("stage {stage}'s gate is passed"),
+            held => {
+                println!("stage {stage}'s gate is passed, with {held} held on another system and not run on this one")
+            }
+        }
         return Ok(());
     }
     let count = open.len();
@@ -362,7 +483,7 @@ mod tests {
     use super::*;
 
     const fn claim(id: &'static str, needs: &'static [Need]) -> Claim {
-        Claim { id, says: "It holds.", needs, standing: Standing::Open }
+        Claim { id, says: "It holds.", needs, standing: Standing::Open, only: None }
     }
 
     fn ledger(working_on: u8, claims: &'static [Claim]) -> Ledger {
@@ -468,12 +589,13 @@ mod tests {
             claim("twice", &[Need { by: 0, evidence: Evidence::Model }, Need { by: 1, evidence: Evidence::Model }]),
             claim("twice", &[Need { by: 2, evidence: Evidence::Sim }]),
             claim("needs-nothing", &[]),
-            Claim { id: "unexplained", says: "It held.", needs: &[], standing: Standing::Withdrawn(" ") },
+            Claim { id: "unexplained", says: "It held.", needs: &[], standing: Standing::Withdrawn(" "), only: None },
             Claim {
                 id: "silent",
                 says: "",
                 needs: &[Need { by: 0, evidence: Evidence::Os }],
                 standing: Standing::Open,
+                only: None,
             },
         ];
         let problems = problems(&ledger(0, BAD), &Found::default());
@@ -500,6 +622,7 @@ mod tests {
             says: "A barrier costs less than a full sync.",
             needs: &[Need { by: 0, evidence: Evidence::Record }],
             standing: Standing::Withdrawn("It was read and it does not."),
+            only: None,
         }];
         assert!(problems(&ledger(1, GONE), &Found::default()).is_empty());
         let problems = problems(&ledger(1, GONE), &found(&[], &["records/barrier.cheap.md"]));
@@ -515,6 +638,7 @@ mod tests {
             says: "A barrier costs less | than a full sync.",
             needs: &[],
             standing: Standing::Withdrawn("It was read and it does not."),
+            only: None,
         },
     ];
 
@@ -553,5 +677,50 @@ mod tests {
         assert_eq!(later.len(), 2);
         assert!(later[0].contains("commit.prefix") && later[0].contains("a simulation in crates/checks/"));
         assert!(later[1].contains("speed.commit") && later[1].contains("a record in records/"));
+    }
+
+    /// A check compiled only on some systems holds a claim only if the ledger says the claim is held only
+    /// there, and only until the gate by which it is to be held everywhere.
+    #[test]
+    fn a_check_compiled_only_somewhere_holds_what_the_ledger_says_it_may_and_until_it_says() {
+        const NEEDS: &[Need] = &[Need { by: 0, evidence: Evidence::Sim }];
+        const UNSAID: &[Claim] = &[claim("tree.as-lmdb", NEEDS)];
+        const UNTIL: &[Claim] = &[claim("tree.as-lmdb", NEEDS).only_where("unix", Some(1))];
+        const OF_IT: &[Claim] = &[claim("os.lock.windows", NEEDS).only_where("windows", None)];
+        let unix = found(&[("crates/checks/tests/lmdb.rs", "//! It.\n#![cfg(unix)]\n// holds: tree.as-lmdb\n")], &[]);
+        assert_eq!(unix.marks[0].only.as_deref(), Some("unix"));
+        // Unsaid, the mark is refused and holds nothing.
+        let unsaid = problems(&ledger(1, UNSAID), &unix);
+        assert!(unsaid.iter().any(|problem| problem.contains("compiled only where `unix`")), "{unsaid:?}");
+        assert_eq!(open(&ledger(0, UNSAID), &unix, 0).len(), 1);
+        // Said, it holds at the gates before the one it is to be held everywhere by, and not from that one on.
+        assert_eq!(problems(&ledger(1, UNTIL), &unix), Vec::<String>::new());
+        assert_eq!(open(&ledger(0, UNTIL), &unix, 0), Vec::<String>::new());
+        let later = open(&ledger(0, UNTIL), &unix, 1);
+        assert!(later.len() == 1 && later[0].contains("that every system compiles"), "{later:?}");
+        assert!(render(&ledger(0, UNTIL), &unix).contains("only where `unix`: on every system by stage 1's gate"));
+        // Where the cfg does not hold, the gate says the claim was not run here.
+        assert_eq!(elsewhere(&ledger(0, UNTIL), &unix, 0).len(), usize::from(!cfg!(unix)));
+        // A check that every system compiles holds it for good, and nothing is said of elsewhere.
+        let both = found(
+            &[
+                ("crates/checks/tests/lmdb.rs", "#![cfg(unix)]\n// holds: tree.as-lmdb\n"),
+                ("crates/checks/tests/other.rs", "// holds: tree.as-lmdb\n"),
+            ],
+            &[],
+        );
+        assert_eq!(open(&ledger(0, UNTIL), &both, 1), Vec::<String>::new());
+        assert_eq!(elsewhere(&ledger(0, UNTIL), &both, 0), Vec::<String>::new());
+        assert!(!render(&ledger(0, UNTIL), &both).contains("only where"));
+        // A claim that is of one system is held by that system's check at every gate.
+        let windows = found(&[("crates/checks/tests/locks.rs", "#![cfg(windows)]\n// holds: os.lock.windows\n")], &[]);
+        assert_eq!(problems(&ledger(2, OF_IT), &windows), Vec::<String>::new());
+        assert_eq!(open(&ledger(0, OF_IT), &windows, 1), Vec::<String>::new());
+        assert_eq!(elsewhere(&ledger(0, OF_IT), &windows, 1), Vec::<String>::new());
+        // The ledger and the file must name the same cfg, and one the ledger can tell of a system.
+        const OTHER: &[Claim] = &[claim("tree.as-lmdb", NEEDS).only_where("windows", Some(1))];
+        const UNKNOWN: &[Claim] = &[claim("tree.as-lmdb", NEEDS).only_where("target_os = \"plan9\"", Some(1))];
+        assert!(problems(&ledger(0, OTHER), &unix).iter().any(|problem| problem.contains("the ledger says `windows`")));
+        assert!(problems(&ledger(0, UNKNOWN), &unix).iter().any(|problem| problem.contains("cannot tell")));
     }
 }
