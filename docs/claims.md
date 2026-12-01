@@ -8,7 +8,7 @@ Stage 0 is in progress.
 
 ## Stage 0 · Measure and model
 
-16 of 26 held.
+17 of 26 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -33,7 +33,7 @@ Stage 0 is in progress.
 | `os.view-write.windows` | On Windows, a page written through a mapped view is what another process's view and a later `ReadFile` give. | a run on the system | `crates/probes/tests/views.rs` |
 | `os.reserve-grow.windows` | On Windows, a reserved address range comes to cover a file that has grown without remapping what was mapped. | a run on the system | `crates/probes/tests/views.rs` |
 | `os.lock-release.windows` | On Windows, a `LockFileEx` lock is released once its process is killed, within a time read here. | a run on the system | `crates/probes/tests/locks.rs` |
-| `os.lock-release.windows` | On Windows, a `LockFileEx` lock is released once its process is killed, within a time read here. | a record | nothing yet |
+| `os.lock-release.windows` | On Windows, a `LockFileEx` lock is released once its process is killed, within a time read here. | a record | `records/os.lock-release.windows.md` |
 | `os.lock-per-open.linux` | On Linux, an open-file-description lock is refused to a second open of the file in the same process, and is released when its process is killed. | a run on the system | `crates/probes/tests/locks.rs` |
 | `os.lock-per-open.macos` | On macOS, a `flock` lock is refused to a second open of the file in the same process, and is released when its process is killed. | a run on the system | `crates/probes/tests/locks.rs` |
 | `os.lock-per-open.windows` | On Windows, a `LockFileEx` lock is refused to a second open of the file in the same process. | a run on the system | `crates/probes/tests/locks.rs` |
