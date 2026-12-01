@@ -53,7 +53,7 @@ pub const LAYERS: &[Layer] = &[
         sees: Sees::Alloc,
         unsafe_code: false,
         deps: &["hardwood-format"],
-        dev: &[],
+        dev: &["hardwood-sim"],
     },
     Layer {
         dir: "crates/measure",

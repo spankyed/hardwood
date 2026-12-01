@@ -55,6 +55,7 @@ name = "hardwood-kernel"
 version = "0.0.0"
 dependencies = [
  "hardwood-format",
+ "hardwood-sim",
 ]
 
 [[package]]

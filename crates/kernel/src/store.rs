@@ -1,0 +1,350 @@
+//! The page store: the data file as numbered pages.
+//!
+//! Everything above this asks for a page by its number and is handed the page's bytes, in memory the store
+//! owns. It never sees the file. The store is where a page is read once and kept, where it is decided whether a
+//! page is to be believed, where new pages are given their places, and where they are written.
+//!
+//! **A page is believed once.** The first time a session reads a page the store holds it to its own checksum.
+//! After that a read of the page is the bytes it has. What a parent says of a child, its checksum and its stamp,
+//! is held against the child's header on every read that gives them, which is two compares: that is what tells a
+//! page left at its earlier content, whose own checksum is right.
+//!
+//! **A page that is not to be believed poisons the store.** The read answers [`Error::Damaged`] or
+//! [`Error::NotTheChild`], and every call after it answers [`Error::Poisoned`]. It is the answer a fault under a
+//! read gives, and it is never a panic. What is damaged is not written over, since the store writes nothing more.
+//!
+//! **Pages are given their places in runs.** [`Store::take`] gives so many pages one after another. At this
+//! stage it gives them from the end of the file, which grows a chunk at a time; the free extents it will take
+//! them from, and the rule for which, arrive with the code that frees pages.
+//!
+//! **A call the system refuses has changed nothing**, in the file or here, and may be made again. A page the
+//! system would not write is still to be written; pages taken and never written are pages nothing refers to.
+
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::rc::Rc;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use hardwood_format::file::{self, Database};
+use hardwood_format::page;
+use hardwood_format::seq::Seq;
+use hardwood_format::{Malformed, PageNumber};
+
+use crate::system::{Fault, File};
+
+/// Why the store did not do what was asked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    /// The system refused. Nothing was changed, and the call may be made again.
+    System(Fault),
+    /// The file is not a data file this build can read, or not one at all.
+    NotADatabase(Malformed),
+    /// A file a database is to be made in already holds something.
+    NotEmpty,
+    /// The file's length is not a whole number of its pages.
+    Ragged {
+        /// How long the file is.
+        file: u64,
+        /// How long its pages are.
+        page: u32,
+    },
+    /// No such page has been given out: it is the file's first, or past every page there is.
+    NoSuchPage(PageNumber),
+    /// What was to be written is not one page long.
+    NotAPage(usize),
+    /// A page is not whole. The store is poisoned.
+    Damaged {
+        /// The page.
+        page: PageNumber,
+        /// What is wrong with it.
+        why: Malformed,
+    },
+    /// A page is whole and is not the one its parent has: it carries another checksum or another stamp. The store
+    /// is poisoned.
+    NotTheChild {
+        /// The page.
+        page: PageNumber,
+    },
+    /// A page was found that is not to be believed, and nothing more is read or written.
+    Poisoned,
+}
+
+impl From<Fault> for Error {
+    fn from(fault: Fault) -> Error {
+        Error::System(fault)
+    }
+}
+
+/// What a parent says of a child: the checksum the child's page carries, and its stamp.
+pub type Expected = (u32, Seq);
+
+/// How many pages the file grows by when it has no room.
+pub const GROWS_BY: u64 = 64;
+
+/// The data file as numbered pages.
+#[derive(Debug)]
+pub struct Store<F: File> {
+    file: F,
+    header: file::Header,
+    /// How many pages the file has room for.
+    room: u64,
+    /// The first page that has never been given out.
+    next: u64,
+    /// The pages that have been believed, a bit each.
+    believed: Vec<u64>,
+    /// The pages kept in memory, and the order they were last brought in, oldest first.
+    kept: BTreeMap<u64, Rc<[u8]>>,
+    order: VecDeque<u64>,
+    keeps: usize,
+    poisoned: bool,
+}
+
+impl<F: File> Store<F> {
+    /// Make a database in an empty file: its header, and room for some pages.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotEmpty`] if the file holds anything, [`Error::NotADatabase`] if `page_size` is not one, and
+    /// [`Error::System`] if the system refused. A file the system refused part-way holds something, and is to be
+    /// emptied by whoever made it before a database is made in it again.
+    pub fn create(mut file: F, page_size: u32, database: Database, keeps: usize) -> Result<Store<F>, Error> {
+        let header = file::Header::new(page_size, database).map_err(Error::NotADatabase)?;
+        if !file.is_empty() {
+            return Err(Error::NotEmpty);
+        }
+        file.grow(GROWS_BY * u64::from(page_size))?;
+        file.write(0, &header.to_bytes())?;
+        Ok(Store::over(file, header, GROWS_BY, 1, keeps))
+    }
+
+    /// Open the database a file holds.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotADatabase`] if its first bytes are not a header this build can read, [`Error::Ragged`] if it
+    /// is not a whole number of pages long, and [`Error::System`] if the system refused.
+    pub fn open(file: F, keeps: usize) -> Result<Store<F>, Error> {
+        let mut bytes = [0; file::Header::BYTES];
+        let has = file.len().min(bytes.len() as u64) as usize;
+        file.copy_out(0, &mut bytes[..has])?;
+        let header = file::Header::from_bytes(&bytes[..has]).map_err(Error::NotADatabase)?;
+        let page = header.page_size();
+        if !file.len().is_multiple_of(u64::from(page)) {
+            return Err(Error::Ragged { file: file.len(), page });
+        }
+        let room = file.len() / u64::from(page);
+        // Every page the file has may be a tree's: which are is the journal's to say.
+        Ok(Store::over(file, header, room, room, keeps))
+    }
+
+    fn over(file: F, header: file::Header, room: u64, next: u64, keeps: usize) -> Store<F> {
+        let believed = vec![0; room.div_ceil(64) as usize];
+        Store {
+            file,
+            header,
+            room,
+            next,
+            believed,
+            kept: BTreeMap::new(),
+            order: VecDeque::new(),
+            keeps,
+            poisoned: false,
+        }
+    }
+
+    /// How many bytes a page is.
+    #[must_use]
+    pub fn page_size(&self) -> usize {
+        self.header.page_size() as usize
+    }
+
+    /// Which database this is.
+    #[must_use]
+    pub fn database(&self) -> Database {
+        self.header.database()
+    }
+
+    /// The first page that has never been given out: every page before it but the file's first may be read.
+    #[must_use]
+    pub fn end(&self) -> u64 {
+        self.next
+    }
+
+    /// Whether a page was found that is not to be believed.
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// The file, for a check to look at what was asked of it.
+    #[must_use]
+    pub fn file(&self) -> &F {
+        &self.file
+    }
+
+    /// The file, for a check to say what the system refuses next.
+    pub fn file_mut(&mut self) -> &mut F {
+        &mut self.file
+    }
+
+    fn live(&self) -> Result<(), Error> {
+        if self.poisoned { Err(Error::Poisoned) } else { Ok(()) }
+    }
+
+    fn within(&self, page: PageNumber, pages: u64) -> Result<u64, Error> {
+        let number = page.get();
+        match number.checked_add(pages) {
+            Some(end) if number >= 1 && end <= self.next => Ok(number * self.page_size() as u64),
+            _ => Err(Error::NoSuchPage(page)),
+        }
+    }
+
+    fn is_believed(&self, number: u64) -> bool {
+        self.believed.get((number / 64) as usize).is_some_and(|bits| bits & (1 << (number % 64)) != 0)
+    }
+
+    fn believe(&mut self, number: u64) {
+        let at = (number / 64) as usize;
+        if self.believed.len() <= at {
+            self.believed.resize(at + 1, 0);
+        }
+        self.believed[at] |= 1 << (number % 64);
+    }
+
+    fn keep(&mut self, number: u64, bytes: Rc<[u8]>) {
+        if self.kept.insert(number, bytes).is_none() {
+            self.order.push_back(number);
+        }
+        while self.kept.len() > self.keeps {
+            match self.order.pop_front() {
+                Some(oldest) => self.kept.remove(&oldest),
+                None => break,
+            };
+        }
+    }
+
+    fn poison<T>(&mut self, error: Error) -> Result<T, Error> {
+        self.poisoned = true;
+        Err(error)
+    }
+
+    /// The bytes of a page, held to what its parent says of it if `expected` is given.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchPage`]; [`Error::System`], with nothing changed; and, poisoning the store,
+    /// [`Error::Damaged`] for a page that is not whole the first time it is read and [`Error::NotTheChild`] for
+    /// one that is whole and is not what `expected` says.
+    pub fn page(&mut self, page: PageNumber, expected: Option<Expected>) -> Result<Rc<[u8]>, Error> {
+        self.live()?;
+        let at = self.within(page, 1)?;
+        let number = page.get();
+        let bytes = match self.kept.get(&number) {
+            Some(bytes) => Rc::clone(bytes),
+            None => {
+                let mut bytes = vec![0; self.page_size()];
+                self.file.copy_out(at, &mut bytes)?;
+                let bytes: Rc<[u8]> = bytes.into();
+                if !self.is_believed(number) {
+                    if let Err(why) = page::check(&bytes) {
+                        return self.poison(Error::Damaged { page, why });
+                    }
+                    self.believe(number);
+                }
+                self.keep(number, Rc::clone(&bytes));
+                bytes
+            }
+        };
+        if let Some((checksum, stamp)) = expected {
+            let carried = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            let header = match page::Header::read(&bytes) {
+                Ok(header) => header,
+                Err(why) => return self.poison(Error::Damaged { page, why }),
+            };
+            if carried != checksum || header.stamp != stamp {
+                return self.poison(Error::NotTheChild { page });
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Give out `pages` pages one after another, and say which is the first. Nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::System`] if the file had to grow and the system refused: nothing is then given out.
+    pub fn take(&mut self, pages: u64) -> Result<PageNumber, Error> {
+        self.live()?;
+        let end = self.next + pages;
+        let first = PageNumber::new(self.next).filter(|_| end <= 1 << 48).ok_or(Error::System(Fault::Full))?;
+        if end > self.room {
+            let room = end.div_ceil(GROWS_BY) * GROWS_BY;
+            self.file.grow(room * self.page_size() as u64)?;
+            self.room = room;
+        }
+        self.next = end;
+        Ok(first)
+    }
+
+    /// Write a page that was given out. It is sealed already: the store writes what it is given, and believes it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotAPage`], [`Error::NoSuchPage`], and [`Error::System`] with nothing changed.
+    pub fn write(&mut self, page: PageNumber, bytes: &[u8]) -> Result<(), Error> {
+        self.live()?;
+        if bytes.len() != self.page_size() {
+            return Err(Error::NotAPage(bytes.len()));
+        }
+        let at = self.within(page, 1)?;
+        self.file.write(at, bytes)?;
+        self.believe(page.get());
+        self.keep(page.get(), bytes.into());
+        Ok(())
+    }
+
+    /// Write bytes that lie in pages of their own, from `first` on: a big value, or the rest of a long key. What
+    /// is left of the last page is zero.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchPage`] if the pages they need were not all given out, and [`Error::System`]. A refusal
+    /// part-way leaves some of the bytes written, in pages nothing refers to yet: the whole is written again.
+    pub fn write_spilled(&mut self, first: PageNumber, bytes: &[u8]) -> Result<(), Error> {
+        self.live()?;
+        let page = self.page_size();
+        let at = self.within(first, (bytes.len() as u64).div_ceil(page as u64))?;
+        let whole = bytes.len() - bytes.len() % page;
+        self.file.write(at, &bytes[..whole])?;
+        if whole < bytes.len() {
+            let mut last = vec![0; page];
+            last[..bytes.len() - whole].copy_from_slice(&bytes[whole..]);
+            self.file.write(at + whole as u64, &last)?;
+        }
+        Ok(())
+    }
+
+    /// Copy out bytes that lie in pages of their own from `first` on: `into.len()` of them, beginning `skip` bytes
+    /// in. Whether they are what their hash says is for whoever has the hash.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchPage`] if they do not lie within pages that were given out, and [`Error::System`].
+    pub fn read_spilled(&mut self, first: PageNumber, skip: u64, into: &mut [u8]) -> Result<(), Error> {
+        self.live()?;
+        let page = self.page_size() as u64;
+        let end = skip.checked_add(into.len() as u64).ok_or(Error::NoSuchPage(first))?;
+        let at = self.within(first, end.div_ceil(page))?;
+        Ok(self.file.copy_out(at + skip, into)?)
+    }
+
+    /// Put on the medium everything written.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::System`] if the system says it could not. What the kernel then does is the session's to say.
+    pub fn sync(&mut self) -> Result<(), Error> {
+        self.live()?;
+        Ok(self.file.sync()?)
+    }
+}
