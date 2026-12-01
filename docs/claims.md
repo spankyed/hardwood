@@ -28,7 +28,7 @@ Stage 0 is in progress.
 | `open.syncs-nothing` | An open syncs nothing, and where it has nothing to replay it writes nothing. | a model | `crates/models/src/journal.rs` |
 | `commit.unfinished-never-replayed` | A transaction whose commit record is missing is never replayed, in whole or in part, and what it wrote to the journal is written over. | a model | `crates/models/src/journal.rs` |
 | `sequence.never-reissued` | A sequence number is never issued twice, across any recovery. | a model | `crates/models/src/journal.rs` |
-| `replay.spares-staged-extents` | Replay never gives a commit an extent a staged value was written into, and no extent is left held by a writer that is gone. | a model | `crates/models/src/staging.rs` |
+| `replay.spares-staged-extents` | Replay never gives a commit an extent a staged value was written into, a commit it replays reads what was linked there, a fall back included, and no extent is left held by a writer that is gone. | a model | `crates/models/src/staging.rs` |
 | `os.barrier-fsync-cost.macos` | `F_BARRIERFSYNC` is read against `F_FULLFSYNC` and `fsync` on APFS. | a record | nothing yet |
 | `os.view-write.windows` | On Windows, a page written through a mapped view is what another process's view and a later `ReadFile` give. | a run on the system | `crates/probes/tests/views.rs` |
 | `os.reserve-grow.windows` | On Windows, a reserved address range comes to cover a file that has grown without remapping what was mapped. | a run on the system | `crates/probes/tests/views.rs` |
@@ -91,7 +91,7 @@ Stage 0 is in progress.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
-| `replay.spares-staged-extents` | Replay never gives a commit an extent a staged value was written into, and no extent is left held by a writer that is gone. | a simulation | nothing yet |
+| `replay.spares-staged-extents` | Replay never gives a commit an extent a staged value was written into, a commit it replays reads what was linked there, a fall back included, and no extent is left held by a writer that is gone. | a simulation | nothing yet |
 | `os.punch-hole-under-map.macos` | On macOS, punching a hole in a file leaves a live shared mapping of it valid and every other page as it was. | a run on the system | nothing yet |
 | `os.punch-hole-under-map.windows` | On Windows, zeroing a range of a sparse file leaves a live mapped view of it valid and every other page as it was. | a run on the system | nothing yet |
 | `value.append-writes-its-tail` | An append to a big value writes its new bytes and its last chunk, however large the value is. | a simulation | nothing yet |

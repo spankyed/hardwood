@@ -7,8 +7,8 @@ is what is being built; [claims.md](claims.md) is each gate as the claims it nee
 
 Stage 0 is in progress and nothing of the kernel is built. What exists is the repository itself (the ledger of
 claims, the rules for what each crate may see, one command that checks all of it: [repository.md](repository.md))
-and the protocol models of stage 0, which every claim that needs a model now has. The probes and the readings of
-stage 0 are not started.
+and the protocol models of stage 0, which every claim that needs a model now has. Its probes pass on Linux, macOS
+and Windows (`crates/probes`). Its readings are not started.
 
 Nothing in the design has been benchmarked. Every speed claim is a consequence of the design, and stage 0 exists to
 replace them with numbers.
@@ -187,13 +187,17 @@ What the second round's models found, each now a rule in [design.md](design.md) 
 | Commit | The writer that finds a dead writer's whole record has no roots to publish, since the dead writer published none and a record names no pages. It replays the record. Found in review: in the model a commit was only a number | `journal`: a process dying at any step, where a dead writer's record is replayed |
 | Staged values | An extent given out as soon as it is freed is overwritten under a link the journal still holds | `staging`: an extent given out as soon as it is freed |
 | Staged values | Replay must keep an extent for the link still ahead that names it, across any number of recoveries of one tail | `staging`: replay that keeps nothing back |
+| Staged values | What the second checkpoint of a freed extent's wait is for. After one, every recovery replays the delete, and a value no commit reads again is safe. A fall back replays the commits before the delete too, and one that reads the value finds another's bytes | `staging`: an extent given out after one checkpoint; one checkpoint is enough where no commit reads a value |
+| Checkpoints | A checkpoint must count toward that wait from its commit, not from its record. A value deleted while the checkpoint was being taken is still linked in its tree | `staging`: a checkpoint counted for what was freed while it was taken |
+| Recovery | "Pages stay unreusable from the checkpoint before the one recovery started from" gave out less after a fall back than the run before had. An extent that run gave out, to a value whose link is in the tail, was still waiting when replay linked it. Recovery counts every checkpoint the journal records | `staging`: a fall back that forgets the newest checkpoint |
 
 And what they show holds that the first design could not: two checkpointers with no protocol between them; an open
 that syncs nothing and, after a clean close, writes nothing; every commit a reader saw surviving every process
 dying; no extent left held by a writer that is gone.
 
-What the models do not cover: a failed write, a sync of the journal that lies, damage to the medium, a record that
-spans segments, merges of half-empty leaves, extents of more than one unit, and more than two of anything. The
+What the models do not cover: a failed write, a sync of the journal or of a staged value's bytes that lies, damage
+to the medium, a record that spans segments, merges of half-empty leaves, extents of more than one unit, a fall back
+past two checkpoints that do not verify, and more than two or three of anything. The
 content hash is a check made at run time, not an ordering, so no model has it.
 
 ## Open questions
@@ -208,8 +212,6 @@ Not claims yet: each needs a decision before it can be one.
 - How damage to the medium is handled at all. Every record carries the durable sequence number known when it was
   appended, reserved for this: a whole record past the point reading stopped, saying the missing one was durable,
   shows damage where today the session writes over the evidence. Nothing reads the field yet.
-- The staging model has one checkpoint and no fall back. The rule that a freed extent waits until the checkpoint
-  before the newest is in the design and in `reclaim`, and not yet in a model with staged values.
 - Tail-merge exactness: that BM25 statistics and vector recall are the same with a tail as without.
 - How long a reader lease should be. That expiry is on by default is decided.
 - Whether Electron's Crashpad pre-empts the fault handler on macOS. It can only be answered inside Electron, so its
