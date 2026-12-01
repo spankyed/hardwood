@@ -96,5 +96,9 @@ fn a_lockfileex_lock_is_released_when_its_process_is_killed() {
     for round in 0..20 {
         longest = longest.max(a_killed_process_releases_its_lock(&format!("lock-of-the-killed-{round}")));
     }
-    println!("os.lock-release.windows: released within {longest:?} of the kill, the longest of 20");
+    // Written straight to the stream, which the test harness does not capture, so that a run's log has the reading.
+    use std::io::Write as _;
+    let reading =
+        format!("reading os.lock-release.windows: released within {longest:?} of the kill, the longest of 20");
+    writeln!(std::io::stderr(), "{reading}").expect("the reading is written");
 }
