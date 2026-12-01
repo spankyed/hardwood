@@ -64,6 +64,14 @@ pub const LAYERS: &[Layer] = &[
         deps: &["libc", "windows-sys"],
         dev: &[],
     },
+    Layer {
+        dir: "crates/reference",
+        package: "hardwood-reference",
+        sees: Sees::Alloc,
+        unsafe_code: false,
+        deps: &[],
+        dev: &[],
+    },
     Layer { dir: "xtask", package: "xtask", sees: Sees::Std, unsafe_code: false, deps: &[], dev: &[] },
 ];
 
