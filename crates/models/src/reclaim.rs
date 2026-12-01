@@ -52,6 +52,9 @@ pub struct Protocol {
     /// expired only if its reader has stalled for that long without seeing it. A reader that reaches its swap
     /// within a lease of being given is started.
     pub given_has_a_lease: bool,
+    /// The store by which a reader takes the snapshot it was given is a swap of the whole word, from given that
+    /// snapshot to holding it, and is refused if the slot is anything else by then.
+    pub given_is_taken_by_a_swap: bool,
 }
 
 impl Protocol {
@@ -65,6 +68,7 @@ impl Protocol {
         retained_root_holds: true,
         readers_hold: true,
         given_has_a_lease: true,
+        given_is_taken_by_a_swap: true,
     };
 }
 
@@ -132,6 +136,8 @@ enum Reader {
     Pended,
     /// Has loaded the committed number, with its slot still as it left it or as a writer has.
     Chose(u8),
+    /// Its swap was refused and it has seen the snapshot a writer gave it, which it has not yet taken.
+    Saw(u8),
     /// Has loaded the committed sequence number.
     Loaded(u8),
     /// Has stored it in its slot.
@@ -189,8 +195,10 @@ pub enum Action {
     /// The reader is stopped, while its slot holds a snapshot it was given and has not seen, for as long as a
     /// lease: a process paused, a thread parked. It is no step of the reader's, and what it does next is.
     Stall(usize),
-    /// It swaps the mark for the number it loaded, or finds the mark gone and takes what is there.
+    /// It swaps the mark for the number it loaded, or finds the mark gone and sees what is there.
     Swap(usize),
+    /// It takes the snapshot it saw it was given: it swaps given for holding.
+    Take(usize),
     /// It stores it in its slot.
     Store(usize),
     /// It checks the committed sequence number again.
@@ -316,6 +324,7 @@ impl Parted for Reclaiming {
                 Reader::Idle => actions.push(Action::Pend(reader)),
                 Reader::Pended => actions.push(Action::Load(reader)),
                 Reader::Chose(_) => actions.push(Action::Swap(reader)),
+                Reader::Saw(_) => actions.push(Action::Take(reader)),
                 Reader::Loaded(_) => actions.push(Action::Store(reader)),
                 Reader::Stored(_) => actions.push(Action::Recheck(reader)),
                 Reader::Open(_) if self.protocol.slot_checked_after_reading => {
@@ -390,18 +399,31 @@ impl Parted for Reclaiming {
                         system.slots[reader] = Slot::Holding(chosen);
                         Reader::Open(chosen)
                     }
-                    // A writer got there first and said which: the reader has now seen it. In the kernel this is
-                    // two steps, a swap that is refused and then a store that says the reader has seen what it
-                    // was given. They are one here because between them nothing else writes a given slot but a
-                    // writer expiring it, which the reader finds at its next check as it would have at this one.
-                    Slot::Given(given) | Slot::Holding(given) => {
-                        system.slots[reader] = Slot::Holding(given);
-                        Reader::Open(given)
-                    }
+                    // A writer got there first and said which. The reader has seen it, and has still to take it:
+                    // the slot is the writer's word until the reader's own is in it.
+                    Slot::Given(given) => Reader::Saw(given),
+                    Slot::Holding(held) => Reader::Open(held),
                     Slot::Expired | Slot::Empty => {
                         system.slots[reader] = Slot::Empty;
                         Reader::Idle
                     }
+                };
+            }
+            Action::Take(reader) => {
+                let Reader::Saw(given) = system.readers[reader] else { wrong(&system) };
+                // The swap is of the whole word: from given this snapshot, and from nothing else. A writer may
+                // have marked the slot expired since the reader saw it, and a store that did not look would put
+                // the reader's word over the mark and have it read at a snapshot whose pages may be gone. Nothing
+                // sets a slot back to given the same snapshot between the seeing and the taking: only the
+                // reader's own mark makes a slot pending again. The day a writer may give again without one,
+                // comparing the kind and not the number is the bug.
+                let still_given = system.slots[reader] == Slot::Given(given);
+                system.readers[reader] = if still_given || !self.protocol.given_is_taken_by_a_swap {
+                    system.slots[reader] = Slot::Holding(given);
+                    Reader::Open(given)
+                } else {
+                    system.slots[reader] = Slot::Empty;
+                    Reader::Idle
                 };
             }
             Action::Store(reader) => {
@@ -515,6 +537,7 @@ impl Parted for Reclaiming {
             | Action::Pend(_)
             | Action::Stall(_)
             | Action::Swap(_)
+            | Action::Take(_)
             | Action::See(_)
             | Action::Store(_)
             | Action::Recheck(_)
@@ -567,6 +590,7 @@ impl Parted for Reclaiming {
         for reader in &mut system.readers {
             match reader {
                 Reader::Chose(snapshot)
+                | Reader::Saw(snapshot)
                 | Reader::Loaded(snapshot)
                 | Reader::Stored(snapshot)
                 | Reader::Open(snapshot)
@@ -590,6 +614,7 @@ impl Action {
             Action::Load(reader)
             | Action::Pend(reader)
             | Action::Swap(reader)
+            | Action::Take(reader)
             | Action::Store(reader)
             | Action::Recheck(reader)
             | Action::Read(reader)
@@ -623,7 +648,10 @@ pub mod holds {
 
     /// The first reader has begun to start and has no snapshot yet.
     pub fn the_first_reader_is_starting(state: &State) -> bool {
-        matches!(state.system.readers[0], Reader::Pended | Reader::Chose(_) | Reader::Loaded(_) | Reader::Stored(_))
+        matches!(
+            state.system.readers[0],
+            Reader::Pended | Reader::Chose(_) | Reader::Saw(_) | Reader::Loaded(_) | Reader::Stored(_)
+        )
     }
 
     /// The first reader has a snapshot.
@@ -636,9 +664,20 @@ pub mod holds {
         state.system.stalled & 1 != 0
     }
 
+    /// A reader saw the snapshot it was given, and the writer marked the slot expired before the reader took it.
+    pub fn a_given_slot_is_expired_between_the_seeing_and_the_taking(state: &State) -> bool {
+        let seen = |reader: &Reader| matches!(reader, Reader::Saw(_));
+        state
+            .system
+            .readers
+            .iter()
+            .zip(&state.system.slots)
+            .any(|(reader, slot)| seen(reader) && *slot == Slot::Expired)
+    }
+
     /// A slot was marked expired while its reader was still starting: the reader will find it so and begin again.
     pub fn a_starting_reader_is_expired(state: &State) -> bool {
-        let starting = |reader: &Reader| matches!(reader, Reader::Pended | Reader::Chose(_));
+        let starting = |reader: &Reader| matches!(reader, Reader::Pended | Reader::Chose(_) | Reader::Saw(_));
         state
             .system
             .readers
@@ -796,6 +835,10 @@ mod tests {
             .sometimes("a reader holds pages back", holds::a_reader_holds_pages_back)
             .sometimes("a writer gives a reader its snapshot", holds::a_writer_gives_a_reader_its_snapshot)
             .sometimes("a starting reader is expired", holds::a_starting_reader_is_expired)
+            .sometimes(
+                "a given slot is expired between the seeing and the taking",
+                holds::a_given_slot_is_expired_between_the_seeing_and_the_taking,
+            )
             .sometimes("a reader chooses while a writer looks", holds::a_reader_chooses_while_a_writer_looks)
             .sometimes("an expired reader reads reused bytes", holds::an_expired_reader_reads_reused_bytes)
             .sometimes("a reader is refused", holds::a_reader_is_refused)
@@ -943,6 +986,10 @@ mod tests {
                 .sometimes("a reader is refused", holds::a_reader_is_refused)
                 .sometimes("everything older is reused", holds::everything_older_is_reused)
                 .sometimes("a starting reader is expired", holds::a_starting_reader_is_expired)
+                .sometimes(
+                    "a given slot is expired between the seeing and the taking",
+                    holds::a_given_slot_is_expired_between_the_seeing_and_the_taking,
+                )
                 .run();
             report.assert_holds();
             eprintln!(
@@ -970,6 +1017,18 @@ mod tests {
         let round = never_started("load, store, check", &starting(Start::LoadStoreRecheck, FOR_EVER));
         assert!(round.iter().any(|action| matches!(action, super::Action::Commit(_))), "{round:?}");
         assert!(round.iter().any(|action| matches!(action, super::Action::Recheck(0))), "{round:?}");
+    }
+
+    /// A reader that takes what it was given with a store that does not look puts its word over the writer's
+    /// mark: it reads at a snapshot the writer has told it is gone, and whose pages the writer then reuses.
+    #[test]
+    fn a_given_snapshot_taken_without_looking_is_read_after_it_was_expired() {
+        let model = without(|protocol| protocol.given_is_taken_by_a_swap = false);
+        assert!(breaks(
+            &Reclaiming { commits: 4, ..model },
+            "a reader holds its snapshot",
+            holds::a_reader_holds_its_snapshot
+        ));
     }
 
     /// The stall is what is asked past, and only that: asked whether a reader that starts is started with no
