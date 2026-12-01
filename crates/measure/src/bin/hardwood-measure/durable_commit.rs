@@ -179,7 +179,7 @@ mod unix {
     }
 
     /// What a process started by [`read`] does: open, say it is ready, wait to be told to go, commit, and say how
-    /// long each round took.
+    /// long each round took. Told anything else, or nothing because its input ended, it ends without committing.
     pub fn work(dir: &Path) -> Result<(), String> {
         let id: u8 = std::env::var("HARDWOOD_MEASURE_WRITER").ok().and_then(|id| id.parse().ok()).unwrap_or(1);
         let worked = (|| -> io::Result<()> {
@@ -187,7 +187,13 @@ mod unix {
             let mut out = io::stdout();
             writeln!(out, "ready")?;
             out.flush()?;
-            io::stdin().lock().read_line(&mut String::new())?;
+            // Only on being told to. If whoever started this is gone, its input ends and nothing is read: commit
+            // nothing with nobody listening.
+            let mut told = String::new();
+            io::stdin().lock().read_line(&mut told)?;
+            if told.trim() != "go" {
+                return Ok(());
+            }
             for sample in writer.run()? {
                 writeln!(out, "{}", sample.as_nanos())?;
             }
@@ -255,10 +261,17 @@ mod unix {
             conditions,
             "This is LMDB with elmdb's settings and elmdb's two syncs for a durable commit, and nothing of elmdb \
              above them: no rows packed, no indexes kept, no commit log. A commit through elmdb itself costs more. \
-             It is the floor a kernel under elmdb is compared with.",
+             It is the floor a kernel under elmdb is compared with. Two things elmdb's gate does while sealing are \
+             left out, each small beside two syncs: it reads the active meta page, and it reads both slots of \
+             the file beside the data before it writes one.",
         )
         .with("What was timed", "Alone", &alone.phrase())
-        .with("Alone", &format!("From {PROCESSES} processes at once"), &format!("{}; {rate:.0} commits a second between them", together.phrase()))
+        .with("Alone", &format!("From {PROCESSES} processes at once"), &format!(
+                "{}; {rate:.0} commits a second between them, which is every commit of all {PROCESSES}, the ones not kept \
+                 included, over the time from telling them to go until the last had finished, so fewer than \
+                 {PROCESSES} were committing toward the end",
+                together.phrase()
+            ))
         .with("Program", "LMDB", &format!("`lmdb-master-sys` 0.2.6, opened `MDB_NOTLS`, `MDB_NOSYNC`, `MDB_NORDAHEAD`; pages of {page_size} bytes, which it takes from the system"))
         .with("LMDB", "Follows", &format!("elmdb at `{ELMDB}`: `crates/elmdb-lmdb/src/env.rs` for how LMDB is opened, `crates/elmdb-storage/src/durability.rs` for how a commit is made durable"))
         .with("System", "Volume", &volume(&repository.join("target")));
