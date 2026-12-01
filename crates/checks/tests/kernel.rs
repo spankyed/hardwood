@@ -56,3 +56,75 @@ fn the_kernel_answers_as_the_reference_on_deep_trees_at_length() {
     hold(|| Kernel::new(4096), &Drawing::deep(&KINDS), 1..=10, 100_000, lift);
     hold(|| Kernel::new(4096), &Drawing::many_trees(&KINDS), 1..=10, 30_000, lift);
 }
+
+/// The system refuses a call under an operation, at a place a seed chooses, and the operation is asked again.
+/// A call the system refuses has changed nothing, so the kernel still answers as the reference: at the operation
+/// that was stopped, when it gets through, and at every read after. The system is asked little: a put is in
+/// memory, and it is a commit that writes. So one call in two stops nearly every commit at its first page, and
+/// one in three hundred stops a large one far into its writes.
+#[test]
+fn the_kernel_answers_as_the_reference_when_the_system_refuses_calls_under_it() {
+    use hardwood_sim::Refusing;
+    for one_in in [2, 5, 20] {
+        let refusing = Refusing::every_call(u64::from(one_in), one_in);
+        hold(|| Kernel::refusing(4096, refusing), &Drawing::of(&KINDS), 1..=20, 400, lift);
+    }
+    for one_in in [5, 30, 300] {
+        let refusing = Refusing::every_call(u64::from(one_in), one_in);
+        hold(|| Kernel::refusing(4096, refusing), &Drawing::deep(&KINDS), 1..=1, 12_000, lift);
+    }
+}
+
+/// Each kind of call refused alone, so that a commit is stopped at a write, at a grow and at a read, and not
+/// only wherever one refusal in a few happens to fall.
+#[test]
+fn the_kernel_answers_as_the_reference_when_one_kind_of_call_is_refused() {
+    use hardwood_sim::Refusing;
+    let none = Refusing::default();
+    for refusing in [
+        Refusing { seed: 1, write: 10, ..none },
+        Refusing { seed: 2, grow: 2, ..none },
+        Refusing { seed: 3, copy_out: 10, ..none },
+        Refusing { seed: 4, sync: 2, ..none },
+    ] {
+        hold(|| Kernel::refusing(4096, refusing), &Drawing::of(&KINDS), 1..=20, 400, lift);
+        hold(|| Kernel::refusing(4096, refusing), &Drawing::deep(&KINDS), 1..=1, 8_000, lift);
+    }
+}
+
+/// Those runs were of a system that did refuse: operations were asked again by the hundred, commits among them,
+/// stopped at writes, at reads and at grows of the file.
+#[test]
+fn what_was_refused_was_asked_again_by_the_hundred() {
+    use hardwood_checks::{Subject, draw};
+    use hardwood_reference::Op;
+    use hardwood_sim::{Call, Refusing};
+
+    let mut kernel = Kernel::refusing(4096, Refusing::every_call(9, 30));
+    let mut commits_asked_again = 0;
+    for op in draw(1, 12_000, &Drawing::deep(&KINDS), lift) {
+        let before = kernel.asked_again();
+        kernel.ask(&op).expect("the kernel answers");
+        commits_asked_again += u64::from(op == Op::Commit && kernel.asked_again() > before);
+    }
+    let file = kernel.db().store().file();
+    let refused = |call| file.asked(call).1;
+    assert!(
+        kernel.asked_again() > 100 && commits_asked_again > 20,
+        "{} asked again, {commits_asked_again} of them commits",
+        kernel.asked_again()
+    );
+    assert!(
+        refused(Call::Write) > 20 && refused(Call::CopyOut) > 20,
+        "writes {:?}, reads {:?}",
+        file.asked(Call::Write),
+        file.asked(Call::CopyOut)
+    );
+    // A file grows seldom, so a grow is refused seldom by one call in thirty: refused one time in two, it is.
+    let mut kernel = Kernel::refusing(4096, Refusing { seed: 2, grow: 2, ..Refusing::default() });
+    for op in draw(1, 8_000, &Drawing::deep(&KINDS), lift) {
+        kernel.ask(&op).expect("the kernel answers");
+    }
+    let grows = kernel.db().store().file().asked(Call::Grow);
+    assert!(grows.1 > 4, "grows {grows:?}");
+}

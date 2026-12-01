@@ -5,12 +5,22 @@
 //! nothing the kernel should. Where the kernel has no call for an operation yet, the operation is not among
 //! [`KINDS`] and is not drawn.
 //!
-//! **A failure is not an answer.** A page the kernel could not read, or found damaged, is reported as a
-//! failure of the subject, which is always a difference: the file is in memory and refuses nothing here.
+//! **A failure is not an answer.** A page the kernel found damaged, or anything else it could not do that the
+//! contract has no refusal for, is reported as a failure of the subject, which is always a difference.
+//!
+//! **A call the system refused is made again.** The simulated file can be told to refuse calls from a seed
+//! ([`Kernel::refusing`]). The kernel's rule is that a call the system refuses has changed nothing and may be
+//! made again, so that is what this does with an operation the kernel could not finish for that reason: asks it
+//! again, with the system refusing nothing more until it is through. So each operation is stopped once, at a
+//! call the seed chose, and not for ever by one refusal in every few calls. If the rule holds, the answer is the
+//! one the reference gives and everything read afterward is the same. If a refusal part-way left something
+//! changed, a commit half written or a node taken apart, then the second asking answers differently or a later
+//! read does, and the harness reports it like any other difference.
 
+use hardwood_kernel::store;
 use hardwood_kernel::tree::{self, Db, Error};
 use hardwood_reference::{Answer, At, Kind, Op, Refusal};
-use hardwood_sim::Sim;
+use hardwood_sim::{Refusing, Sim};
 
 use crate::Subject;
 
@@ -39,6 +49,8 @@ pub fn lift(key: &[u8], value: &[u8]) -> u128 {
 /// The kernel over a simulated file, answering as the contract asks.
 pub struct Kernel {
     db: Db<Sim>,
+    /// How many times an operation was asked again because the system refused a call under it.
+    again: u64,
 }
 
 impl Kernel {
@@ -49,7 +61,20 @@ impl Kernel {
     /// If the kernel will not make one: nothing here refuses it.
     pub fn new(page_size: u32) -> Kernel {
         let db = Db::create(Sim::new(), page_size, *b"held to the ref.").expect("an empty file takes a database");
-        Kernel { db }
+        Kernel { db, again: 0 }
+    }
+
+    /// The same, over a file that refuses calls as `refusing` says from here on. The database is made first, so
+    /// that every run begins from the same file.
+    pub fn refusing(page_size: u32, refusing: Refusing) -> Kernel {
+        let mut kernel = Kernel::new(page_size);
+        kernel.db.store_mut().file_mut().refuse(refusing);
+        kernel
+    }
+
+    /// How many times an operation was asked again because the system refused a call under it.
+    pub fn asked_again(&self) -> u64 {
+        self.again
     }
 
     /// The database, for a check to look at its file.
@@ -68,18 +93,48 @@ fn at(at: At) -> tree::At {
 }
 
 /// What the kernel returned as an answer: a refusal the contract has, or a failure that is no answer.
-fn answered<T>(returned: Result<T, Error>, answer: impl FnOnce(T) -> Answer) -> Result<Answer, String> {
+fn answered<T>(returned: Result<T, Error>, answer: impl FnOnce(T) -> Answer) -> Result<Answer, Failed> {
     match returned {
         Ok(returned) => Ok(answer(returned)),
         Err(Error::NoWrite) => Ok(Answer::Refused(Refusal::NoWrite)),
         Err(Error::WriteOpen) => Ok(Answer::Refused(Refusal::WriteOpen)),
         Err(Error::NoSuchHold) => Ok(Answer::Refused(Refusal::NoSuchHold)),
-        Err(failed) => Err(format!("{failed:?}")),
+        Err(Error::Store(store::Error::System(_))) => Err(Failed::Refused),
+        Err(failed) => Err(Failed::Otherwise(format!("{failed:?}"))),
     }
+}
+
+/// Why the kernel did not answer.
+enum Failed {
+    /// The system refused a call under the operation: the operation is to be asked again.
+    Refused,
+    /// Anything else, which is no answer of the contract's.
+    Otherwise(String),
 }
 
 impl Subject for Kernel {
     fn ask(&mut self, op: &Op) -> Result<Answer, String> {
+        match self.once(op) {
+            Ok(answer) => Ok(answer),
+            Err(Failed::Otherwise(failed)) => Err(failed),
+            Err(Failed::Refused) => {
+                self.again += 1;
+                self.db.store_mut().file_mut().hold_off(true);
+                let again = self.once(op);
+                self.db.store_mut().file_mut().hold_off(false);
+                match again {
+                    Ok(answer) => Ok(answer),
+                    Err(Failed::Refused) => Err("the system refused it again, with refusing held off".to_string()),
+                    Err(Failed::Otherwise(failed)) => Err(format!("asked again after a refusal: {failed}")),
+                }
+            }
+        }
+    }
+}
+
+impl Kernel {
+    /// Ask the kernel once.
+    fn once(&mut self, op: &Op) -> Result<Answer, Failed> {
         let db = &mut self.db;
         match op {
             Op::Begin => answered(db.begin(), |()| Answer::Done),
@@ -99,7 +154,9 @@ impl Subject for Kernel {
                 answered(db.scan(at(*read), tree, range, *backward, *limit), Answer::Pairs)
             }
             Op::Count { at: read, tree, range } => answered(db.count(at(*read), tree, range), Answer::Number),
-            other => Err(format!("the kernel has no {:?} yet, and it was asked for one", other.kind())),
+            other => {
+                Err(Failed::Otherwise(format!("the kernel has no {:?} yet, and it was asked for one", other.kind())))
+            }
         }
     }
 }

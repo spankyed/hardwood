@@ -123,6 +123,8 @@ pub struct Sim {
     bytes: Vec<u8>,
     synced: Vec<u8>,
     refusing: Refusing,
+    /// Whether refusing by the seed is held off for now.
+    held_off: bool,
     kept: RefCell<Kept>,
 }
 
@@ -141,7 +143,21 @@ impl Sim {
     /// An empty file that refuses as `refusing` says.
     pub fn refusing(refusing: Refusing) -> Sim {
         let kept = Kept { log: Vec::new(), drawn: refusing.seed, next: Vec::new() };
-        Sim { bytes: Vec::new(), synced: Vec::new(), refusing, kept: RefCell::new(kept) }
+        Sim { bytes: Vec::new(), synced: Vec::new(), refusing, held_off: false, kept: RefCell::new(kept) }
+    }
+
+    /// Refuse from here as `refusing` says, its seed begun afresh. What was to be refused next by request still is.
+    pub fn refuse(&mut self, refusing: Refusing) {
+        self.refusing = refusing;
+        self.kept.get_mut().drawn = refusing.seed;
+    }
+
+    /// Hold off refusing by the seed, or take it up again where it left off. While it is held off no number is
+    /// drawn, so what is refused afterward is what would have been had the calls between not been made. A check
+    /// that makes a refused operation again holds it off for that, so that one operation is stopped once and
+    /// not, by one refusal in every few calls, for ever.
+    pub fn hold_off(&mut self, held_off: bool) {
+        self.held_off = held_off;
     }
 
     /// Refuse the next call of this kind, whatever the seed says. Asked twice, the next two.
@@ -188,7 +204,7 @@ impl Sim {
     fn refuses(&self, call: Call) -> bool {
         let mut kept = self.kept.borrow_mut();
         let one_in = self.refusing.one_in(call);
-        let by_seed = one_in != 0 && {
+        let by_seed = one_in != 0 && !self.held_off && {
             // splitmix64: the same on every system.
             kept.drawn = kept.drawn.wrapping_add(0x9e37_79b9_7f4a_7c15);
             let mut mixed = kept.drawn;
