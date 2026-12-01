@@ -66,7 +66,7 @@ What exists today:
 
 | Crate | Holds | Sees | `unsafe` |
 | --- | --- | --- | --- |
-| `crates/kernel` | The kernel, as a machine over what it asks of a system. So far that seam alone (`system`), as stage 1 needs it | `core`, `alloc` | no |
+| `crates/kernel` | The kernel, as a machine over what it asks of a system. So far that seam (`system`), as stage 1 needs it, and the two hash functions (`hash`) | `core`, `alloc` | no |
 | `crates/measure` | The readings: the program that takes one and writes its record into `records/`. LMDB will be linked here and nowhere else, for the baselines | `std`, `libc` | yes |
 | `crates/models` | The explorer, and the protocol models as stage 0 writes them | `std` | no |
 | `crates/reference` | The contract as the simplest program that meets it: an ordered map for each tree and a list of commits. Every operation there is and every answer, which the kernel is checked against | `core`, `alloc` | no |

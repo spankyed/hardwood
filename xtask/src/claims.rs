@@ -275,6 +275,12 @@ const CLAIMS: &[Claim] = &[
         &[by(1, Sim)],
     ),
     claim(
+        "hash.official-vectors",
+        "BLAKE3 and CRC32C as the kernel has them give what their official test vectors give, at every length \
+         the vectors have.",
+        &[by(1, Sim)],
+    ),
+    claim(
         "file.any-bytes-safe",
         "No file contents cause a panic, undefined behaviour or an allocation the file's size does not bound.",
         &[by(1, Fuzz)],

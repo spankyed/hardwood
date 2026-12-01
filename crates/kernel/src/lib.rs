@@ -4,8 +4,10 @@
 //! none of them. What it needs of a system it asks through [`system`], which the real system and the simulated
 //! one both answer, so every run of it can be made again from a seed.
 //!
-//! At this stage it is that seam and no more. `docs/plan.md` has what each stage adds.
+//! So far it is that seam and the two functions it tells bytes apart by ([`hash`]). `docs/plan.md` has what each
+//! stage adds.
 
 #![no_std]
 
+pub mod hash;
 pub mod system;
