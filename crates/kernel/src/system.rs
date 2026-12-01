@@ -6,8 +6,13 @@
 //!
 //! **The kernel is given no reference into a file.** A file can be truncated or replaced under a map by another
 //! process, and bytes read through a reference could then change under the code that holds it, or fault. So the
-//! kernel never borrows a file's bytes: it has them copied out, or asks for an answer about them. An answer is
-//! computed by the system where the bytes are, which for the real system is in the map, without a copy.
+//! kernel never borrows a file's bytes: it has them copied out, or asks for an answer about them.
+//!
+//! **A system writes five things:** [`File::len`], [`File::copy_out`], [`File::write`], [`File::grow`] and
+//! [`File::sync`]. An answer about bytes, such as [`File::compare`], is written here once, over `copy_out`, so
+//! the answer every check runs is the answer the kernel ships with, and none is logic in the one crate that
+//! holds `unsafe` and that no simulation runs. A system may put its own in an answer's place for speed, on a
+//! reading that asks for it, and it is then held to this one on offsets, lengths and bytes drawn at random.
 //!
 //! **It is what stage 1 needs, and each stage adds to it.** A tree and a page store need one file that is read,
 //! written, grown and synced. Locks, a second file, shared memory, a clock and a wake are stage 2's, and are not
@@ -18,7 +23,9 @@
 //! - A read gives what the last write of each byte put there, whether or not it was synced, and zero for a byte
 //!   the file grew by and nothing has written.
 //! - A read or a write that would pass the end of the file is refused with [`Fault::PastTheEnd`], and reads and
-//!   writes nothing. A file changes its length only by [`File::grow`].
+//!   writes nothing. One of no bytes is allowed anywhere up to the end, the end itself included, and refused past
+//!   it. A file changes its length only by [`File::grow`].
+//! - Growing a file to the length it has is no fault and does nothing. [`Fault::Shrinks`] is for less.
 //! - A call that is refused has done nothing, with one exception: a [`File::sync`] that fails may have put any
 //!   part of what was written on the medium, and the kernel treats the file as `docs/design.md` says a file
 //!   whose sync failed is treated.
@@ -53,15 +60,30 @@ pub trait File {
     /// the system could not read them.
     fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault>;
 
-    /// How the `len` bytes at `at` compare with `with`, byte by byte and then by length, as slices compare.
-    ///
-    /// This is a key compared where it lies. It answers exactly as copying the bytes out and comparing them
-    /// would, and a system may do that.
+    /// How the `len` bytes at `at` compare with `with`, byte by byte and then by length, as slices compare: a
+    /// key compared where it lies.
     ///
     /// # Errors
     ///
-    /// As [`File::copy_out`].
-    fn compare(&self, at: u64, len: usize, with: &[u8]) -> Result<Ordering, Fault>;
+    /// As [`File::copy_out`] of all `len` bytes, though it stops reading at the first that differs: a key that
+    /// does not lie within the file is refused whatever it is compared with.
+    fn compare(&self, at: u64, len: usize, with: &[u8]) -> Result<Ordering, Fault> {
+        if let Some(fault) = Fault::past_the_end(at, len, self.len()) {
+            return Err(fault);
+        }
+        let mut piece = [0; PIECE];
+        let both = len.min(with.len());
+        let mut done = 0;
+        while done < both {
+            let now = (both - done).min(PIECE);
+            self.copy_out(at + done as u64, &mut piece[..now])?;
+            match piece[..now].cmp(&with[done..done + now]) {
+                Ordering::Equal => done += now,
+                differs => return Ok(differs),
+            }
+        }
+        Ok(len.cmp(&with.len()))
+    }
 
     /// Write `bytes` at `at`, over what is there.
     ///
@@ -75,8 +97,8 @@ pub trait File {
     ///
     /// # Errors
     ///
-    /// [`Fault::Shrinks`] if `len` is less than the file has: a file is never made shorter here. [`Fault::Full`]
-    /// if the system has no room, and the file is then as long as it was.
+    /// [`Fault::Shrinks`] if `len` is less than the file has: a file is never made shorter here. The length it
+    /// has is no fault. [`Fault::Full`] if the system has no room, and the file is then as long as it was.
     fn grow(&mut self, len: u64) -> Result<(), Fault>;
 
     /// Put on the medium everything written to the file before this call.
@@ -86,6 +108,9 @@ pub trait File {
     /// [`Fault::Io`] if the system says it could not. What is on the medium is then unknown.
     fn sync(&mut self) -> Result<(), Fault>;
 }
+
+/// How many bytes an answer copies out at a time.
+const PIECE: usize = 64;
 
 /// Why a system refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -142,7 +167,40 @@ impl core::error::Error for Fault {}
 
 #[cfg(test)]
 mod tests {
-    use super::Fault;
+    use core::cmp::Ordering;
+
+    use super::{Fault, File, PIECE};
+
+    /// Some bytes that are only ever read, for an answer to be asked of.
+    struct Bytes<'b>(&'b [u8]);
+
+    impl File for Bytes<'_> {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+            match Fault::past_the_end(at, into.len(), self.len()) {
+                Some(fault) => Err(fault),
+                None => {
+                    into.copy_from_slice(&self.0[at as usize..at as usize + into.len()]);
+                    Ok(())
+                }
+            }
+        }
+
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), Fault> {
+            Err(Fault::Io(0))
+        }
+
+        fn grow(&mut self, _: u64) -> Result<(), Fault> {
+            Err(Fault::Full)
+        }
+
+        fn sync(&mut self) -> Result<(), Fault> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn what_is_within_a_file_is_what_ends_at_or_before_its_end() {
@@ -155,5 +213,48 @@ mod tests {
         // An offset and a length whose sum is past what a `u64` holds are past the end of any file.
         let far = Fault::past_the_end(u64::MAX, 2, u64::MAX);
         assert_eq!(far, Some(Fault::PastTheEnd { at: u64::MAX, len: 2, file: u64::MAX }));
+    }
+
+    /// Every stretch of a file against every stretch of another run of bytes, where the two agree for a while
+    /// and differ at places on both sides of where one piece ends and the next begins.
+    #[test]
+    fn a_key_compared_where_it_lies_compares_as_the_bytes_copied_out_would() {
+        let mut lies = [0u8; 3 * PIECE];
+        for (at, byte) in lies.iter_mut().enumerate() {
+            *byte = (at % 7) as u8;
+        }
+        let file = Bytes(&lies);
+        let mut asked = 0;
+        for differs_at in [0, 1, PIECE - 1, PIECE, PIECE + 1, 2 * PIECE, 3 * PIECE - 1, 3 * PIECE] {
+            for change in [-1i16, 0, 1] {
+                let mut with = lies;
+                if differs_at < with.len() {
+                    with[differs_at] = (i16::from(with[differs_at]) + 3 + change) as u8;
+                }
+                for at in [0, 1, PIECE - 1, PIECE] {
+                    for len in [0, 1, PIECE - 1, PIECE, PIECE + 1, 2 * PIECE] {
+                        for with_len in [0, 1, len.saturating_sub(1), len, len + 1] {
+                            let with = &with[at..(at + with_len).min(with.len())];
+                            let answer = file.compare(at as u64, len, with);
+                            assert_eq!(answer, Ok(lies[at..at + len].cmp(with)), "{at} {len} {differs_at}");
+                            asked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(asked > 2000);
+        assert_eq!(file.compare(0, 0, &[]), Ok(Ordering::Equal));
+        assert_eq!(file.compare(lies.len() as u64, 0, &[1]), Ok(Ordering::Less));
+    }
+
+    #[test]
+    fn a_key_that_does_not_lie_within_the_file_is_refused_whatever_it_is_compared_with() {
+        let file = Bytes(&[1, 2, 3]);
+        let past = Fault::PastTheEnd { at: 2, len: 2, file: 3 };
+        // Even where the first byte would have settled it.
+        assert_eq!(file.compare(2, 2, &[9]), Err(past));
+        assert_eq!(file.compare(2, 2, &[]), Err(past));
+        assert_eq!(file.compare(4, 0, &[]), Err(Fault::PastTheEnd { at: 4, len: 0, file: 3 }));
     }
 }
