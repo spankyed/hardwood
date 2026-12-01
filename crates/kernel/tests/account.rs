@@ -501,6 +501,63 @@ fn a_page_that_gives_way_is_accounted_for_whoever_wrote_it() {
     }
 }
 
+/// How full each page of the trees a commit names is: the page, the bytes of it that are used, and whether
+/// it is one that may be nearly empty, which is the last page of a tree at its level, a page alone under its
+/// parent, and a root.
+fn fills(
+    file: &[u8],
+    number: PageNumber,
+    level: u8,
+    (is_catalog, may_be_small): (bool, bool),
+    into: &mut Vec<(u64, usize, bool)>,
+) {
+    let at = number.get() as usize * PAGE;
+    let bytes = &file[at..at + PAGE];
+    match (page::Header::read(bytes).expect("it has a header").kind, level) {
+        (Kind::Leaf, 1) => {
+            let leaf = Leaf::open(bytes).expect("it is a leaf");
+            let cells: Vec<_> = leaf.cells().map(|cell| cell.expect("it is a cell")).collect();
+            if is_catalog {
+                for cell in &cells {
+                    let entry = catalog::Entry::read(cell.value.here).expect("it is an entry");
+                    if let Some((page, _, _)) = entry.root {
+                        fills(file, page, entry.height, (false, true), into);
+                    }
+                }
+            } else {
+                let used = 18 + leaf.prefix().len() + cells.iter().map(|cell| cell.bytes()).sum::<usize>();
+                into.push((number.get(), used, may_be_small));
+            }
+        }
+        (Kind::Branch, 2..) => {
+            let branch = Branch::open(bytes).expect("it is a branch");
+            let entries: Vec<_> = branch.entries().map(|entry| entry.expect("it is an entry")).collect();
+            if !is_catalog {
+                let used = 20 + branch.prefix().len() + entries.iter().map(|entry| entry.bytes()).sum::<usize>();
+                into.push((number.get(), used, may_be_small));
+            }
+            for (nth, entry) in entries.iter().enumerate() {
+                // The last under the end of the tree is the end of the tree, and one alone is alone.
+                let small = (may_be_small && nth + 1 == entries.len()) || entries.len() == 1;
+                fills(file, entry.child.page, level - 1, (is_catalog, is_catalog || small), into);
+            }
+        }
+        (kind, level) => panic!("page {} is a {kind:?} at level {level}", number.get()),
+    }
+}
+
+/// No page of a tree is less than two fifths full but one that may be: an overflow was cut in halves, and
+/// what a write left small was joined to what is beside it.
+fn no_page_is_nearly_empty(db: &Db<Sim>, said: &str) {
+    let mut pages = Vec::new();
+    if let Some(root) = db.root(At::Newest).expect("it is there") {
+        fills(db.store().file().bytes(), root.child.page, root.height, (true, true), &mut pages);
+    }
+    for (page, used, may_be_small) in pages {
+        assert!(may_be_small || used * 5 >= PAGE * 2, "{said}: page {page} has {used} bytes used");
+    }
+}
+
 /// A tree whose rows are written over and over with values of other sizes, and deleted and put again, is
 /// never many more pages than it was once its keys were all there: a leaf that has become small is joined to
 /// the one beside it, and one that overflows is cut in two halves. And the file stops growing.
@@ -509,6 +566,7 @@ fn a_tree_written_over_and_over_stays_the_size_it_was() {
     let mut drawn = Drawn(0x9e37_79b9_7f4a_7c15);
     let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
     let (mut early, mut early_end, mut most) = (0, 0, 0);
+    let mut lens: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
     for commit in 0..4000 {
         db.begin().expect("no write is open");
         for _ in 0..40 {
@@ -516,13 +574,22 @@ fn a_tree_written_over_and_over_stays_the_size_it_was() {
             let key = format!("key/{:06}", drawn.below(12_000)).into_bytes();
             if drawn.below(5) == 0 {
                 db.delete(b"t", &key).expect("a write is open");
+                lens.remove(&key);
             } else {
                 let len = drawn.below(121);
                 let value: Vec<u8> = (0..len).map(|_| drawn.below(256) as u8).collect();
                 db.put(b"t", &key, &value).expect("a write is open");
+                lens.insert(key, value.len());
             }
         }
         db.commit().expect("it is committed");
+        if commit % 50 == 0 {
+            no_page_is_nearly_empty(&db, &format!("commit {commit}"));
+            // And the whole tree is no more than half as many pages again as its rows need, and a few.
+            let needed = lens.iter().map(|(key, len)| 7 + key.len() - 4 + len).sum::<usize>().div_ceil(PAGE - 30);
+            let pages = reached(&db, At::Newest, "").len();
+            assert!(pages <= needed + needed / 2 + 4, "commit {commit}: {pages} pages for rows that need {needed}");
+        }
         if commit == 1000 {
             (early, early_end) = (reached(&db, At::Newest, "").len(), db.store().end());
         }
@@ -552,11 +619,19 @@ fn rows_put_in_order_fill_their_leaves() {
             bytes += 7 + 2 + value.len();
             db.put(b"t", &key, &value).expect("a write is open");
             if n % each == each - 1 {
-                db.commit().expect("it is committed");
+                let number = db.commit().expect("it is committed");
                 db.begin().expect("no write is open");
+                // A row put at the end is its leaf written again, what is over that, and the catalog's: no
+                // leaf beside it is read and written again to no purpose.
+                if each == 1 && n % 500 == 499 {
+                    let stamped = |stamp: &Seq| *stamp == Seq::new(1, number as u32);
+                    let wrote = reached(&db, At::Newest, "").into_values().filter(stamped).count();
+                    assert!(wrote <= 5, "row {n} put at the end wrote {wrote} pages");
+                }
             }
         }
         db.commit().expect("it is committed");
+        no_page_is_nearly_empty(&db, &format!("{each} rows a commit"));
         let pages = reached(&db, At::Newest, "").len();
         let needed = bytes.div_ceil(PAGE - 30);
         assert!(pages <= needed + needed / 10, "{each} rows a commit: {pages} pages for rows that need {needed}");
@@ -603,4 +678,39 @@ fn a_tree_thinned_all_through_is_written_as_what_is_left_needs() {
             "account: thinned, in one write {in_one_write}: {pages} pages of {full}, for rows that need {needed}"
         );
     }
+}
+
+/// A branch a write read into memory, emptied with a range, and then put a row into is small, and is joined
+/// to the branch before it under a separator of its own: every row is found where it was.
+#[test]
+fn a_branch_emptied_and_put_into_is_joined_under_its_own_separator() {
+    let row = |n: u32| format!("row/{n:08}").into_bytes();
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+    db.begin().expect("no write is open");
+    for n in 0..40_000 {
+        db.put(b"t", &row(n), &[n as u8; 150]).expect("a write is open");
+    }
+    db.commit().expect("it is committed");
+    db.begin().expect("no write is open");
+    // The put reads the branch over the row into memory, so the range empties it and does not take it whole.
+    assert_eq!(db.put(b"t", &row(12_000), b"read into memory"), Ok(true));
+    assert_eq!(db.delete_range(b"t", &(Bound::Included(row(10_000)), Bound::Excluded(row(14_000)))), Ok(4000));
+    assert_eq!(db.put(b"t", &row(12_000), b"put into what was emptied"), Ok(false));
+    let left: Vec<(Vec<u8>, Vec<u8>)> = (0..40_000)
+        .filter(|n| !(10_000..14_000).contains(n))
+        .map(|n| (row(n), vec![n as u8; 150]))
+        .chain([(row(12_000), b"put into what was emptied".to_vec())])
+        .collect::<BTreeMap<_, _>>()
+        .into_iter()
+        .collect();
+    assert!(db.scan(At::Writing, b"t", &all, false, usize::MAX).expect("it is read") == left, "in the write");
+    db.commit().expect("it is committed");
+    accounted(&db, &BTreeMap::new(), "emptied and put into");
+    assert!(db.scan(At::Newest, b"t", &all, false, usize::MAX).expect("it is read") == left, "committed");
+    for n in [9_999, 12_000, 14_000, 14_001, 39_999] {
+        let expected = left.iter().find(|(key, _)| *key == row(n)).map(|(_, value)| value.clone());
+        assert_eq!(db.get(At::Newest, b"t", &row(n)), Ok(expected), "row {n}");
+    }
+    no_page_is_nearly_empty(&db, "emptied and put into");
 }

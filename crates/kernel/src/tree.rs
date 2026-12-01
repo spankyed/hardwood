@@ -1771,12 +1771,16 @@ impl<F: File> Db<F> {
                     }
                     Rc::make_mut(under).append(more);
                     read.append(&mut also);
+                    // What was alone under the one may be small beside what is under the other.
+                    let ends = last && into + 1 == entries.len();
+                    self.settle(&mut entries[into].1, level - 1, wide, ends)?;
                 }
                 // Every node under a branch is at one level, so they are both leaves or both branches.
                 _ => return Err(Error::NotTheTree(Malformed::Reserved)),
             }
-            // The first is looked at again, with what was after it gone. Any other was joined to the one
-            // before, and the one after it is now where it was.
+            // What it was joined to is looked at next: the two together may be small still, as they are when
+            // the one before held nothing.
+            at = into;
         }
         Ok(())
     }
