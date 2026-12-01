@@ -361,6 +361,14 @@ impl<F: File> Db<F> {
         &mut self.store
     }
 
+    /// Forget every page kept in memory and believe none, so that the next thing asked reads its pages from the
+    /// file and holds each to its checksum, as a database just opened would. What a write has changed is the
+    /// write's and is not forgotten. It is for a check: when a database can be opened again, this goes.
+    pub fn forget(&mut self) {
+        self.kept = Kept::new(KEEPS);
+        self.store.forget();
+    }
+
     /// Where the commit a read at `at` is of begins, or nothing if the commit has no tree. The open write has no
     /// root until it is committed: asked of it, this is the commit it began from.
     ///
