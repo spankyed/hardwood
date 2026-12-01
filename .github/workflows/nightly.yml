@@ -61,6 +61,8 @@ jobs:
 
   # Undefined behaviour, by Miri, in the crates a file's bytes pass through. None of them holds `unsafe`: this
   # is for what they are built on, and so that it stays so.
+  # The kernel's own tests are run and those in `crates/kernel/tests` are not: under Miri they are hours, and
+  # the kernel holds no `unsafe` for them to find.
   miri:
     runs-on: ubuntu-latest
     timeout-minutes: 240
