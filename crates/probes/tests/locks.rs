@@ -4,10 +4,15 @@
 //! one process are held apart like two processes, and so that a process that is killed leaves nothing held. POSIX
 //! record locks do neither: they belong to the process, and closing any descriptor of the file drops them.
 //!
-//! Three more things the design says of these locks are here. A process that is killed leaves nothing held even
-//! when a child it started lives on, because a file is opened close-on-exec; and on Unix a child that did inherit
-//! the descriptor keeps the lock, which is why. And a lock can be held shared: the liveness lock is, by every
-//! process that has the database open, and whether anyone is alive is asked by trying to take it exclusively.
+//! More that the design says of these locks is here. A process that is killed leaves nothing held even when a
+//! child it started lives on, because a file is opened close-on-exec; and on Unix a child that did inherit the
+//! descriptor keeps the lock, which is why. A lock can be held shared, by any number of opens, and is then refused
+//! to one that asks for it exclusively.
+//!
+//! And a lock is let go by unlocking it. Closing the file is not enough on Unix: a child the process is starting
+//! holds a copy of every open from its start until it replaces itself, close-on-exec or not, and the lock is the
+//! open's. The tests of one file run as threads of one process and start children, so each of them unlocks what it
+//! holds before it closes it, as the kernel will; the last probe here is what shows the difference.
 
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -15,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use hardwood_probes::{try_lock, try_lock_shared};
+use hardwood_probes::{try_lock, try_lock_shared, unlock};
 
 /// A file of this test's own, empty.
 fn file(name: &str) -> PathBuf {
@@ -30,6 +35,11 @@ fn open(path: &Path) -> File {
 
 fn asked(taken: std::io::Result<bool>) -> bool {
     taken.expect("the lock is asked for")
+}
+
+/// Let go of the lock an open holds, and then of the open.
+fn let_go(file: File) {
+    unlock(&file).expect("the lock is let go");
 }
 
 /// Another process that has taken the lock, and what it says and hears.
@@ -92,7 +102,7 @@ fn given(ours: &File, since: Instant) -> Duration {
 }
 
 /// A second open of the file in this process is refused the lock, whatever other open of it is closed meanwhile,
-/// and has it once the first is closed.
+/// and has it once the first lets it go.
 fn a_second_open_in_the_process_is_refused(name: &str) {
     let path = file(name);
     let (first, second) = (open(&path), open(&path));
@@ -101,8 +111,9 @@ fn a_second_open_in_the_process_is_refused(name: &str) {
     // A POSIX record lock is dropped when any descriptor of the file is closed. This one is not.
     drop(open(&path));
     assert!(!asked(try_lock(&second)), "closing another open of the file dropped the lock");
-    drop(first);
-    assert!(asked(try_lock(&second)), "the lock outlived the open that took it");
+    let_go(first);
+    assert!(asked(try_lock(&second)), "the lock was held after the open that took it let it go");
+    unlock(&second).expect("the lock is let go");
 }
 
 /// A process that holds the lock and is killed leaves it free. How long that took.
@@ -153,22 +164,81 @@ fn a_shared_lock_is_held_by_many_and_keeps_out_an_exclusive_one(name: &str) {
     assert!(asked(try_lock_shared(&first)), "nothing holds the lock yet");
     assert!(asked(try_lock_shared(&second)), "a second open was refused a lock the first holds shared");
     assert!(!asked(try_lock(&asker)), "the lock was taken exclusively while two opens held it shared");
-    drop(first);
+    let_go(first);
     assert!(!asked(try_lock(&asker)), "the lock was taken exclusively while an open held it shared");
-    drop(second);
+    let_go(second);
     assert!(asked(try_lock(&asker)), "the lock was refused with no open holding it");
     assert!(!asked(try_lock_shared(&open(&path))), "the lock was shared while an open held it exclusively");
-    drop(asker);
+    let_go(asker);
 
     // And between processes, which is where the liveness lock is asked about.
     let (ours, asker) = (open(&path), open(&path));
     let mut holder = Holder::start(&["share"], &path);
     assert!(asked(try_lock_shared(&ours)), "this process was refused a lock another holds shared");
     assert!(!asked(try_lock(&asker)), "the lock was taken exclusively while two processes held it shared");
-    drop(ours);
+    let_go(ours);
     assert!(!asked(try_lock(&asker)), "the lock was taken exclusively while another process held it shared");
     let killed = holder.kill();
     given(&asker, killed);
+    unlock(&asker).expect("the lock is let go");
+}
+
+/// A lock that is unlocked is free at once, whatever children the process is starting. How many of `ROUNDS` locks
+/// that were closed and not unlocked were still held straight after.
+///
+/// Another thread starts children for as long as this runs. Each round two opens hold the lock shared, both let it
+/// go, and a third asks for it exclusively at once.
+fn an_unlocked_lock_is_free_at_once_while_children_are_started(name: &str) -> usize {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const ROUNDS: usize = 400;
+
+    let path = file(name);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                let started = Command::new(env!("CARGO_BIN_EXE_hardwood-probe")).arg("nothing").status();
+                assert!(started.expect("a child is started").success());
+            }
+        });
+        let round = |unlocked: bool| {
+            let (first, second, asker) = (open(&path), open(&path), open(&path));
+            assert!(asked(try_lock_shared(&first)) && asked(try_lock_shared(&second)));
+            // Held for about as long as a child takes to start, so that one is often started meanwhile. Spun, not
+            // slept: a sleep this short is not one every system gives.
+            let held_since = Instant::now();
+            while held_since.elapsed() < Duration::from_micros(300) {
+                std::hint::spin_loop();
+            }
+            if unlocked {
+                unlock(&first).expect("the lock is let go");
+                unlock(&second).expect("the lock is let go");
+            }
+            drop((first, second));
+            let free = asked(try_lock(&asker));
+            // The asker's own lock, or after a while the one a child still holds, is gone before the next round.
+            if !free {
+                given(&asker, Instant::now());
+            }
+            unlock(&asker).expect("the lock is let go");
+            free
+        };
+        for _ in 0..ROUNDS {
+            assert!(round(true), "a lock that was unlocked was still held");
+        }
+        let held = (0..ROUNDS).filter(|_| !round(false)).count();
+        done.store(true, Ordering::Relaxed);
+        held
+    })
+}
+
+/// What was seen of closing without unlocking, where a run's log shows it. Nothing fails on it: how often a child
+/// is caught between its start and its replacing itself is the machine's business.
+fn observed_of_closing(claim: &str, held: usize) {
+    let line = format!(
+        "observed {claim}: of 400 locks closed and not unlocked while children were started, {held} were still held straight after"
+    );
+    writeln!(std::io::stderr(), "{line}").expect("what was seen is written");
 }
 
 // holds: os.lock-per-open.linux
@@ -218,6 +288,30 @@ fn a_flock_lock_is_held_shared_by_many_and_keeps_out_an_exclusive_one() {
 #[test]
 fn a_lockfileex_lock_is_held_shared_by_many_and_keeps_out_an_exclusive_one() {
     a_shared_lock_is_held_by_many_and_keeps_out_an_exclusive_one("lock-shared");
+}
+
+// holds: os.lock-unlock.linux
+#[cfg(target_os = "linux")]
+#[test]
+fn an_open_file_description_lock_is_free_as_soon_as_it_is_unlocked() {
+    let held = an_unlocked_lock_is_free_at_once_while_children_are_started("lock-unlocked");
+    observed_of_closing("os.lock-unlock.linux", held);
+}
+
+// holds: os.lock-unlock.macos
+#[cfg(target_os = "macos")]
+#[test]
+fn a_flock_lock_is_free_as_soon_as_it_is_unlocked() {
+    let held = an_unlocked_lock_is_free_at_once_while_children_are_started("lock-unlocked");
+    observed_of_closing("os.lock-unlock.macos", held);
+}
+
+// holds: os.lock-unlock.windows
+#[cfg(windows)]
+#[test]
+fn a_lockfileex_lock_is_free_as_soon_as_it_is_unlocked() {
+    let held = an_unlocked_lock_is_free_at_once_while_children_are_started("lock-unlocked");
+    observed_of_closing("os.lock-unlock.windows", held);
 }
 
 /// The time is printed for `records/os.lock-release.windows.md`, which is read from a run of this on Windows.
