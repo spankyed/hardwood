@@ -582,6 +582,9 @@ impl<F: File> Db<F> {
     /// Bytes that lie in pages of their own, held to their hash.
     fn spilled(&mut self, spill: &Spill) -> Result<Bytes, Error> {
         let len = usize::try_from(spill.len).map_err(|_| Malformed::OverLimit)?;
+        // A length is what a page says, and memory is not taken on a page's word: the bytes are in the file or
+        // they are not.
+        self.store.holds(spill.page, spill.len)?;
         let mut bytes = vec![0; len];
         self.store.read_spilled(spill.page, 0, &mut bytes)?;
         if Blake3::of(&bytes) == spill.hash { Ok(bytes) } else { Err(Error::NotTheTree(Malformed::Reserved)) }
@@ -1451,17 +1454,21 @@ impl<F: File> Db<F> {
         let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
         let size = self.store.page_size() as u64;
         let run = |part: &Part<'_>| part.rest.map(|spill| (spill.page.get(), spill.len.div_ceil(size)));
+        // Nothing is said to wait or to be free that is not a page of the file.
+        let within = |part: &Part<'_>| part.rest.map_or(Ok(()), |spill| self.store.holds(spill.page, spill.len));
         let (mut spills, mut children) = (Vec::new(), Vec::new());
         match (page::Header::read(&bytes)?.kind, level) {
             (Kind::Leaf, 1) => {
                 for cell in Leaf::open(&bytes)?.cells() {
                     let cell = cell?;
+                    within(&cell.key).and(within(&cell.value))?;
                     spills.extend(run(&cell.key).into_iter().chain(run(&cell.value)));
                 }
             }
             (Kind::Branch, 2..) => {
                 for entry in Branch::open(&bytes)?.entries() {
                     let entry = entry?;
+                    within(&entry.key)?;
                     spills.extend(run(&entry.key));
                     children.push(entry.child);
                 }
