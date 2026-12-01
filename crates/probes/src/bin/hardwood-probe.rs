@@ -2,22 +2,31 @@
 //! its own.
 //!
 //! `hardwood-probe hold <file>` takes the lock, says `held`, and waits to be killed.
+//! `hardwood-probe share <file>` does the same with the lock shared.
+//! `hardwood-probe hold-with-child <file>` takes the lock, says `held`, starts a child that lingers, and waits to
+//! be killed. With `--inherited` the child is let inherit the file's descriptor (Unix).
+//! `hardwood-probe linger` says `lingering`, answers each line it is sent with `here`, and ends when no more can
+//! come.
 //! `hardwood-probe peek <file> <offset> <len>` prints, as hex, what a view of the file holds there (Windows).
 
 use std::fs::File;
-use std::io::Write as _;
-use std::process::ExitCode;
+use std::io::{BufRead as _, Write as _};
+use std::process::{Command, ExitCode};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match args.as_slice() {
-        ["hold", path] => hold(path),
+        ["hold", path] => hold(path, Lock::Exclusive, Child::None),
+        ["share", path] => hold(path, Lock::Shared, Child::None),
+        ["hold-with-child", path] => hold(path, Lock::Exclusive, Child::Apart),
+        ["hold-with-child", path, "--inherited"] => hold(path, Lock::Exclusive, Child::Inheriting),
+        ["linger"] => linger(),
         ["peek", path, offset, len] => match (offset.parse(), len.parse()) {
             (Ok(offset), Ok(len)) => peek(path, offset, len),
             _ => Err("the offset and the length are numbers".into()),
         },
-        _ => Err("hardwood-probe hold <file> | peek <file> <offset> <len>".into()),
+        _ => Err("hardwood-probe hold <file> | share <file> | hold-with-child <file> [--inherited] | linger | peek <file> <offset> <len>".into()),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -28,23 +37,81 @@ fn main() -> ExitCode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lock {
+    Exclusive,
+    Shared,
+}
+
+/// The child the holder starts, if any.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Child {
+    None,
+    /// One that has nothing of the file, as any child the design's processes start.
+    Apart,
+    /// One that inherits the file's descriptor.
+    Inheriting,
+}
+
 fn open(path: &str) -> Result<File, String> {
     File::options().read(true).write(true).open(path).map_err(|error| format!("{path}: {error}"))
 }
 
-fn hold(path: &str) -> Result<(), String> {
+fn say(line: &str) -> Result<(), String> {
+    let mut out = std::io::stdout();
+    writeln!(out, "{line}").and_then(|()| out.flush()).map_err(|error| error.to_string())
+}
+
+fn hold(path: &str, lock: Lock, child: Child) -> Result<(), String> {
     let file = open(path)?;
-    match hardwood_probes::try_lock(&file) {
+    let taken = match lock {
+        Lock::Exclusive => hardwood_probes::try_lock(&file),
+        Lock::Shared => hardwood_probes::try_lock_shared(&file),
+    };
+    match taken {
         Ok(true) => {}
         Ok(false) => return Err(format!("{path} is locked by another open")),
         Err(error) => return Err(format!("{path}: {error}")),
     }
-    let mut out = std::io::stdout();
-    writeln!(out, "held").and_then(|()| out.flush()).map_err(|error| error.to_string())?;
+    say("held")?;
+    // The child has this process's input and output, so it says `lingering` to whoever started this one, and
+    // hears from them once this one is gone.
+    let _child = match child {
+        Child::None => None,
+        Child::Apart => Some(lingerer()?),
+        Child::Inheriting => {
+            inherited(&file)?;
+            Some(lingerer()?)
+        }
+    };
     // Until it is killed, with the lock held by the open above.
     loop {
         std::thread::park();
     }
+}
+
+fn lingerer() -> Result<std::process::Child, String> {
+    let this = std::env::current_exe().map_err(|error| error.to_string())?;
+    Command::new(this).arg("linger").spawn().map_err(|error| format!("the child was not started: {error}"))
+}
+
+#[cfg(unix)]
+fn inherited(file: &File) -> Result<(), String> {
+    hardwood_probes::let_children_inherit(file).map_err(|error| error.to_string())
+}
+
+#[cfg(not(unix))]
+fn inherited(_: &File) -> Result<(), String> {
+    Err("a child that inherits the descriptor is a probe of Unix".into())
+}
+
+fn linger() -> Result<(), String> {
+    say("lingering")?;
+    for line in std::io::stdin().lock().lines() {
+        line.map_err(|error| error.to_string())?;
+        say("here")?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

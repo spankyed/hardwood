@@ -163,7 +163,7 @@ Three things this removes:
 - **Boot ids.** If any process is alive, the machine hasn't rebooted and the page cache is whole. If none is, recovery runs, and it costs one checkpoint interval of replay.
 - **A page left at its earlier, valid content.** v1's notes rejected page checksums because a page's own checksum can't see this tear. A checksum held by the parent can.
 
-On Windows the writer writes through a mapped view, because Microsoft documents that `WriteFile` and a mapped view aren't necessarily coherent. Whether one process's flush covers another process's view writes there is unverified, so until it is, each writer flushes its own.
+On Windows a file is read the way it is written. Microsoft documents that views of one file are coherent with each other, in one process and between processes, and that a view and a `ReadFile` or `WriteFile` of the same file need not be; files on another machine are the exception to the first, and open refuses those unless asked. So the data file is written and read through views alone, by the writer, by readers, by recovery and by export and backup, and the journal through file calls alone. Whether one process's flush covers another process's view writes there is unverified, so until it is, each writer flushes its own.
 
 Precedent: WiredTiger pairs no-overwrite checkpoints with a journal replayed from the last checkpoint. PostgreSQL records its checkpoints in the write-ahead log and makes segments ahead of need. TigerBeetle checks replicas' storage against each other byte for byte; the content hash here is the logical form of that check, which leaves layout free.
 
@@ -174,8 +174,8 @@ Every cross-process wait is on a lock the kernel releases at death, or on a word
 **Locks**
 
 - **Writer lock.** `flock` on macOS, an open-file-description lock on Linux, `LockFileEx` on Windows. macOS only made open-file-description locks public in macOS 14, so `flock` is the portable choice there.
-- **Close-on-exec, always.** These locks belong to the open file description, so a spawned child that inherited the descriptor would keep the lock alive after its parent died.
-- **One lock per file.** Each lock is its own small file, because flock has no byte ranges and POSIX range locks drop when any descriptor in the process closes. The set is: writer, recovery, a liveness lock every process holds shared for its lifetime, and one per process for its reader slots. Nothing is leased to prevent duplicate work: two checkpoints at once, or two folds, are safe, and the second finds nothing to add.
+- **Close-on-exec, always.** These locks belong to the open file description, so a spawned child that inherited the descriptor would keep the lock alive after its parent died. apack's agents are children of the process that has the database open.
+- **One lock per file.** Each lock is its own small file, because flock has no byte ranges and POSIX range locks drop when any descriptor in the process closes. The set is: writer, recovery, a liveness lock every process holds shared for its lifetime, and one per process for its reader slots. Whether anyone is alive is asked by trying to take the liveness lock exclusively, by a process that holds the recovery lock, and one that finds nobody goes from exclusive to shared before it lets the recovery lock go. `flock` changes a lock's kind by dropping it first, and the recovery lock is what keeps anyone from asking in that gap. Nothing is leased to prevent duplicate work: two checkpoints at once, or two folds, are safe, and the second finds nothing to add.
 - **One environment per file per process.** A process-wide registry keyed by device and inode hands every opener the same environment. A second open in the same process, or from a worker thread, just works. The app's planned code index wants exactly that.
 
 **Readers**
