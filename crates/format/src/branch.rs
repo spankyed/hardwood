@@ -26,9 +26,16 @@
 //! | 16 | the content hash of everything under the child |
 //! | then | the summary of everything under the child, of the width the page says |
 //!
-//! An entry covers the keys from its separator up to the next entry's, and the first covers from wherever the
-//! branch does: what its separator is, and whether it is read at all, is the tree's to say. A separator is a key
-//! as a leaf's cell has one, with the same limit and the same one way to be written.
+//! An entry covers the keys from its separator up to the next entry's. **The first separator is a fence**: it is
+//! the separator the branch's parent holds for the branch, and down the leftmost spine of a tree it is empty. A
+//! search never compares it. It is there so that a branch has one way to be written, with nothing stale in a
+//! field nobody reads, and so that a walk can hold each branch to its parent: a page put where another should be
+//! fails that though its own checksum is right. A separator is a key as a leaf's cell has one, with the same
+//! limit and the same one way to be written.
+//!
+//! **Why every entry carries a count and a content hash.** They are not for reads. A range delete cuts whole
+//! subtrees without visiting them, and has to say how many keys went and take what they hashed to out of the
+//! tree's total; a drop needs the same. It has those from the entries of what it cut.
 //!
 //! What a summary's bytes mean is the tree's layout, in its catalog entry. Here they are bytes of one width for
 //! the whole page, so that a page can be read with nothing but itself.
