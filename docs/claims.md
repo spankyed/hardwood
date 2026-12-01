@@ -47,7 +47,7 @@ Stage 1 is in progress.
 
 ## Stage 1 · Tree and page store
 
-7 of 15 held.
+9 of 15 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -58,9 +58,9 @@ Stage 1 is in progress.
 | `os.lock-file-removed.macos` | On macOS, a file is removed while other processes have it open, mapped and locked; they go on using it, and its name is gone at once. | a run on the system | `crates/probes/tests/locks.rs` |
 | `os.lock-file-removed.windows` | On Windows, a file every open of which shares deletion is removed while another process has it open and locked, and that process goes on using it. Whether it is removed while mapped is read here, and the design does not lean on it. | a run on the system | `crates/probes/tests/locks.rs` |
 | `os.lock-range.windows` | On Windows, a `LockFileEx` lock refuses `ReadFile` and `WriteFile` of the bytes it covers to every other handle and leaves a mapped view alone; taken on a byte past the data, it refuses nothing but another lock. | a run on the system | `crates/probes/tests/views.rs` |
-| `tree.matches-reference` | The tree answers as an ordered map does on any sequence of operations, savepoints and rollbacks included. | a simulation | nothing yet |
+| `tree.matches-reference` | The tree answers as an ordered map does on any sequence of operations, savepoints and rollbacks included. | a simulation | `crates/checks/tests/kernel.rs` |
 | `tree.matches-lmdb` | The tree answers as LMDB does on any sequence of operations both have. | a simulation | nothing yet |
-| `summary.exact` | Counts and registered summaries equal a plain scan after any sequence of operations. | a simulation | nothing yet |
+| `summary.exact` | Counts and registered summaries equal a plain scan after any sequence of operations. | a simulation | `crates/checks/tests/kernel.rs` |
 | `space.every-page-accounted` | Every page is exactly one of meta, reachable from a held root, queued, or free. | a simulation | nothing yet |
 | `space.commit-in-runs` | A commit's pages are taken from free space in runs: all in one where a free extent holds them, and in no more than the free space forces where none does. | a simulation | nothing yet |
 | `hash.official-vectors` | BLAKE3 and CRC32C as the kernel has them give what their official test vectors give, at every length the vectors have. | a simulation | nothing yet |

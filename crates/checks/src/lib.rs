@@ -484,8 +484,8 @@ impl fmt::Display for Difference {
     }
 }
 
-/// Every read of everything a read can see, as the reference stands: the trees and, of each, its rows, its count
-/// and its content hash, of the newest commit, of each commit held, and of the write if one is open.
+/// Every read of everything a read can see, as the reference stands: the trees and, of each, its rows, its count,
+/// the summaries it keeps and its content hash, of the newest commit, of each commit held, and of the write if one is open.
 pub(crate) fn sweep(reference: &mut Reference, kinds: &[Kind]) -> Vec<Op> {
     let has = |kind| kinds.contains(&kind);
     let all = || (Bound::Unbounded, Bound::Unbounded);
@@ -504,6 +504,12 @@ pub(crate) fn sweep(reference: &mut Reference, kinds: &[Kind]) -> Vec<Op> {
             }
             if has(Kind::Count) {
                 reads.push(Op::Count { at, tree: tree.clone(), range: all() });
+            }
+            if has(Kind::Sum) {
+                reads.push(Op::Sum { at, tree: tree.clone(), range: all() });
+            }
+            if has(Kind::LeastAndGreatest) {
+                reads.push(Op::LeastAndGreatest { at, tree: tree.clone(), range: all() });
             }
             if has(Kind::ContentHash) {
                 reads.push(Op::ContentHash { at, tree });
