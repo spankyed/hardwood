@@ -63,6 +63,10 @@ pub trait File {
     /// How the `len` bytes at `at` compare with `with`, byte by byte and then by length, as slices compare: a
     /// key compared where it lies.
     ///
+    /// It copies out [`PIECE`] bytes at a time. That is part of what the kernel asks of a system and not a detail
+    /// of how: a check that replays a seed must see the calls it saw, so a seed is kept with the piece it was
+    /// kept under.
+    ///
     /// # Errors
     ///
     /// As [`File::copy_out`] of all `len` bytes, though it stops reading at the first that differs: a key that
@@ -110,7 +114,7 @@ pub trait File {
 }
 
 /// How many bytes an answer copies out at a time.
-const PIECE: usize = 64;
+pub const PIECE: usize = 64;
 
 /// Why a system refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
