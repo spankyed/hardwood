@@ -69,7 +69,6 @@ pub struct Need {
 pub enum Standing {
     Open,
     /// No longer claimed, and why: kept so that what was once believed is on the record.
-    #[allow(dead_code, reason = "nothing has been withdrawn yet")]
     Withdrawn(&'static str),
 }
 

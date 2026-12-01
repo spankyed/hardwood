@@ -8,7 +8,7 @@ Stage 0 is in progress.
 
 ## Stage 0 · Measure and model
 
-9 of 27 held.
+10 of 26 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -26,11 +26,10 @@ Stage 0 is in progress.
 | `stamp.covers-change` | Where `changed_since(range, S)` says no, the range holds what it held at snapshot S, across leaf removal, range delete and root swap. | a model | `crates/models/src/stamps.rs` |
 | `checkpoint.stalled-blocks-none` | A checkpointer stalled or dead at any step keeps no other process from checkpointing. | a model | `crates/models/src/journal.rs` |
 | `open.syncs-nothing` | An open syncs nothing, and where it has nothing to replay it writes nothing. | a model | `crates/models/src/journal.rs` |
+| `commit.unfinished-never-replayed` | A transaction whose commit record is missing is never replayed, in whole or in part, and what it wrote to the journal is written over. | a model | `crates/models/src/journal.rs` |
 | `sequence.never-reissued` | A sequence number is never issued twice, across any recovery. | a model | `crates/models/src/journal.rs` |
 | `replay.spares-staged-extents` | Replay never gives a commit an extent a staged value was written into, and no extent is left held by a writer that is gone. | a model | `crates/models/src/staging.rs` |
 | `os.barrier-fsync-cost.macos` | `F_BARRIERFSYNC` is read against `F_FULLFSYNC` and `fsync` on APFS. | a record | nothing yet |
-| `os.punch-hole-under-map.macos` | On macOS, punching a hole in a file leaves a live shared mapping of it valid and every other page as it was. | a run on the system | nothing yet |
-| `os.punch-hole-under-map.windows` | On Windows, zeroing a range of a sparse file leaves a live mapped view of it valid and every other page as it was. | a run on the system | nothing yet |
 | `os.view-write.windows` | On Windows, a page written through a mapped view is what another process's view and a later `ReadFile` give. | a run on the system | nothing yet |
 | `os.reserve-grow.windows` | On Windows, a reserved address range comes to cover a file that has grown without remapping what was mapped. | a run on the system | nothing yet |
 | `os.lock-release.windows` | On Windows, a `LockFileEx` lock is released once its process is killed, within a time read here. | a run on the system | nothing yet |
@@ -55,7 +54,7 @@ Stage 0 is in progress.
 
 ## Stage 2 · Commit protocol
 
-0 of 14 held.
+0 of 15 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -64,6 +63,7 @@ Stage 0 is in progress.
 | `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a simulation | nothing yet |
 | `checkpoint.stalled-blocks-none` | A checkpointer stalled or dead at any step keeps no other process from checkpointing. | a simulation | nothing yet |
 | `open.syncs-nothing` | An open syncs nothing, and where it has nothing to replay it writes nothing. | a simulation | nothing yet |
+| `commit.unfinished-never-replayed` | A transaction whose commit record is missing is never replayed, in whole or in part, and what it wrote to the journal is written over. | a simulation | nothing yet |
 | `sequence.never-reissued` | A sequence number is never issued twice, across any recovery. | a simulation | nothing yet |
 | `replay.equals-live` | Recovering from any checkpoint and the journal after it gives the keys and values of the live state. | a simulation | nothing yet |
 | `reader.expired-reads-nothing-reused` | A reader whose lease has expired never returns bytes of a page that was reused. | a simulation | nothing yet |
@@ -76,24 +76,24 @@ Stage 0 is in progress.
 
 ## Stage 3 · Reads that know what they read
 
-0 of 5 held.
+0 of 4 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `stamp.covers-change` | Where `changed_since(range, S)` says no, the range holds what it held at snapshot S, across leaf removal, range delete and root swap. | a simulation | nothing yet |
 | `tracked.misses-nothing` | If running a tracked read again after a commit gives a different result, its ranges meet that commit's dirty ranges. | a simulation | nothing yet |
-| `derived.equals-rebuild` | A tree that is not journaled, brought forward by stamp after any crash, equals its rebuild from the trees it is derived from. | a model | nothing yet |
 | `use.live-query` | A watch runs again when what it read changed and at no other time, whichever process made the change. | an exemplar | nothing yet |
 | `use.feed-cursor` | A consumer reads the feed 500 changes at a time and keeps its cursor in the commit that holds what it derived: each change is processed once. | an exemplar | nothing yet |
 
-## Stage 4 · Big values and derived trees
+## Stage 4 · Staged values and space
 
-0 of 6 held.
+0 of 7 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `replay.spares-staged-extents` | Replay never gives a commit an extent a staged value was written into, and no extent is left held by a writer that is gone. | a simulation | nothing yet |
-| `derived.equals-rebuild` | A tree that is not journaled, brought forward by stamp after any crash, equals its rebuild from the trees it is derived from. | a simulation | nothing yet |
+| `os.punch-hole-under-map.macos` | On macOS, punching a hole in a file leaves a live shared mapping of it valid and every other page as it was. | a run on the system | nothing yet |
+| `os.punch-hole-under-map.windows` | On Windows, zeroing a range of a sparse file leaves a live mapped view of it valid and every other page as it was. | a run on the system | nothing yet |
 | `value.append-writes-its-tail` | An append to a big value writes its new bytes and its last chunk, however large the value is. | a simulation | nothing yet |
 | `use.streamed-reply` | A streamed reply is 41 appends to one value, each a commit that writes its new bytes. | an exemplar | nothing yet |
 | `use.text-index` | A text-indexed write adds small keys to a delta tree, a fold moves them into a segment, and every answer is the same bits before the fold and after. | an exemplar | nothing yet |
@@ -109,10 +109,9 @@ Stage 0 is in progress.
 | `speed.durable-commit-faster` | A small durable commit, alone and from four processes, is faster than LMDB's baseline. | a record | nothing yet |
 | `speed.step-and-reply` | The step and the streamed reply, as their exemplars, are faster than LMDB's baselines for them. | a record | nothing yet |
 
-## Stage 6 · Ecosystem
+## Withdrawn
 
-0 of 1 held.
-
-| Claim | Says | Needs | Held by |
-| --- | --- | --- | --- |
-| `format.second-reader` | A second reader, written from the format specification alone, passes the golden files. | a simulation | nothing yet |
+| Claim | Said | Why it is not claimed |
+| --- | --- | --- |
+| `derived.equals-rebuild` | A tree that is not journaled, brought forward by stamp after any crash, equals its rebuild from the trees it is derived from. | Every tree is journaled now, so none is brought forward after a crash. That an index equals its rebuild is elmdb's to check. |
+| `format.second-reader` | A second reader, written from the format specification alone, passes the golden files. | It was the gate of a stage that is not being built until someone asks for what it held. The format specification and the golden files are still built, in stage 5. |

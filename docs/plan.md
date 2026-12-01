@@ -35,7 +35,7 @@ that exists only to carry v2 across.
 | --- | --- | --- |
 | While v2 lands | Stages 0 to 2: measured, modelled, a tree, a commit protocol | v2 lands on LMDB, with LMDB's defects fixed on LMDB. Nothing in it changes for the kernel |
 | Once v2 has landed | Stages 3 to 5, the ones shaped most by what a consumer needs | v3's design opens: how each layer is re-made on the kernel's primitives. It reads the kernel as built so far and can ask it to change |
-| After stage 5's gate | Changes v3 asks for; stage 6 | v3 is built. One format change, and one migration: v2's `dump` into v3's `load` |
+| After stage 5's gate | Changes v3 asks for | v3 is built. One format change, and one migration: v2's `dump` into v3's `load` |
 
 - **v2 never waits for the kernel and never depends on it.** If stage 5's gate is not met within the budget stage 0
   sets, elmdb stays on v2 over LMDB, which by then is a landed product, and libmdbx is the fallback to measure.
@@ -56,23 +56,45 @@ stand in for the consumer until v3's design does:
 
 ## Stages
 
-Seven stages. No stage starts until the one before it has passed its gate, and a gate is a check, not a judgement.
+Six stages. No stage starts until the one before it has passed its gate, and a gate is a check, not a judgement.
 
 | Stage | Builds | Gate: what must hold before the next stage starts |
 | --- | --- | --- |
-| 0 · Measure and model | LMDB baselines; protocol models first; what the design assumes of each system, probed | Baselines recorded. Models of commit, recovery, reclamation and stamps pass. Probes pass on each system |
+| 0 · Measure and model | LMDB baselines; protocol models first; what the design assumes of each system, probed | Baselines recorded. Models of the journal, staged values, reclamation and stamps pass. Probes pass on each system |
 | 1 · Tree and page store | Simulator, page store, tree with counts and summaries, savepoints, space | Matches an ordered-map reference and LMDB on random operations. Load-level fuzzer and mutation gate clean |
 | 2 · Commit protocol | Journal, checkpoints, recovery, locks, reader slots and leases, wake, `durable(seq)`, the door | Every crash ordering opens to a durable prefix. `kill -9` at every commit step on three systems. A step, an output gate and several processes each work as an exemplar |
-| 3 · Reads that know what they read | Tracked reads, changed-since, the journal as a feed with cursors, optimistic units | Tracked reads shown to miss nothing. A stamp never hides a change. A watch and a feed consumer each work as an exemplar |
-| 4 · Big values and derived trees | Staged extents, stream-in and append; trees that are not journaled, brought forward by stamp; bulk load, scratch trees, root swap, maintenance commits; restore and reset as commits | Replay never allocates over a staged extent. A derived tree equals its rebuild after any crash. A streamed reply and a text index each work as an exemplar |
-| 5 · The kernel, whole | The door's interface settled against v3's design; the format specification and golden files; `verify`, `stat` and `dump`; every baseline read again | Every claim held. Reads no slower and durable commits faster than LMDB's baselines |
-| 6 · Ecosystem | A C ABI and a Node binding for the raw kernel; a buffer-pool page store; an LMDB importer | A second reader of the format passes the golden files |
+| 3 · Reads that know what they read | Tracked reads, changed-since, the journal as a feed with cursors | Tracked reads shown to miss nothing. A stamp never hides a change. A watch and a feed consumer each work as an exemplar |
+| 4 · Staged values and space | Leased extents, stream-in and append; bulk load, root swap, maintenance commits; restore and reset as commits; giving space back by punching holes and by the vacuum | Replay never allocates over a staged value. The probes for punching a hole under a live mapping pass on macOS and Windows. A streamed reply and a text index each work as an exemplar |
+| 5 · The kernel, whole | The door's interface settled against v3's design; the format specification and golden files; `verify`, `stat`, `dump` and `export`; every baseline read again | Every claim held. Reads no slower and durable commits faster than LMDB's baselines |
 
 - **Stages 0 to 2 need nothing from elmdb.** A tree and a commit protocol are right or wrong on their own.
 - **Stages 3 and 4 are where a consumer shapes the kernel**, and they are the ones v3's design reads while they are
   built. They can start before that design opens; they do not close stage 5 without it.
 - **Stage 5 is the decision point.** Its gate is what v3's build waits for.
-- **Stage 6 waits for no one and blocks nothing.** It can run beside v3.
+- **There is no stage after it.** What was once a sixth stage (a C interface, a raw Node binding, a buffer-pool page
+  store, an LMDB importer) is not being built until someone asks: [not-building.md](not-building.md).
+
+## Scope
+
+What the kernel has, stated so that none of it is cut for want of saying, and what it reserves room for.
+[not-building.md](not-building.md) is what it does not have.
+
+**Built:**
+
+- Several processes writing, one at a time, and any number reading. That is parity with LMDB and with elmdb today.
+- Reader expiry, on by default. elmdb's needs record an idle reader growing a file 32 times over; off by default
+  would make that the default.
+- `changed_since`, in stage 3. The journal as a feed fails a consumer that falls behind the point it is trimmed to,
+  and the stamps are what it falls back on.
+- Giving space back to the system, by punching holes and by the vacuum, in stage 4.
+- Tracked reads, counts, big values with append, savepoints, and a wake across processes.
+
+**Reserved in the format now**, because neither can be added cheaply to files that exist:
+
+- A layout field in each catalog entry, so that summaries a caller registers could be added later without touching
+  existing trees. Only the built-in summaries ship.
+- The durable sequence number known at append, in every journal record. Nothing reads it yet. It is what would
+  let damage past the point reading stops be told from a crash, once how damage is handled is decided.
 
 ## How a gate is passed
 
@@ -107,8 +129,7 @@ Three kinds of work, each a set of claims in [claims.md](claims.md):
   lock release. Kimura and colleagues (SIGMOD 2013) show early lock release can return wrong results when a reader
   externalizes data that isn't durable yet. The output gate is the defence, and the API has to make a snapshot's
   sequence number visible for it to work.
-- **Probes** of what the design assumes of each system: hole punching under a live mapping on macOS and Windows; on
-  Windows, writing through a view, growing a reserved range without remapping, and how long `LockFileEx` takes to
+- **Probes** of what the design assumes of each system: on Windows, writing through a view, growing a reserved range without remapping, and how long `LockFileEx` takes to
   release after a death; that a file lock belongs to its open on each system; what `F_BARRIERFSYNC` costs.
 
 Stage 0 also sets the budget the kernel is held to: how long stage 5's gate may take before elmdb is said to stay on
@@ -160,6 +181,7 @@ What the second round's models found, each now a rule in [design.md](design.md) 
 | Journal segments | A segment used before its creation is synced takes acknowledged commits with it | `journal`: a segment used before its creation is synced |
 | Sessions | The epoch record must be synced before the session's first commit, or the same epoch starts twice | `journal`: an epoch record not synced before the first commit |
 | Checkpoints | Keeping the previous checkpoint covers one checkpoint that does not verify. It does not cover a kernel that records every checkpoint before its sync | `journal`: a sync of the data file that lies; a checkpoint recorded before its sync every time |
+| Commit | A transaction too large for one record is a series of records, the last its commit. One with no commit record must be gone over from where it began, or its records are joined to the next commit's | `journal`: a tail left past an unfinished transaction |
 | Journal segments | A deleted segment can be back after a power loss, and a reader that starts at the lowest segment there is stops at it and loses everything after. Found in review: the model had been handing the reader its starting point | `journal`: a reader that starts at the lowest segment |
 | Commit | The writer that finds a dead writer's whole record has no roots to publish, since the dead writer published none and a record names no pages. It replays the record. Found in review: in the model a commit was only a number | `journal`: a process dying at any step, where a dead writer's record is replayed |
 | Staged values | An extent given out as soon as it is freed is overwritten under a link the journal still holds | `staging`: an extent given out as soon as it is freed |
@@ -182,22 +204,15 @@ Not claims yet: each needs a decision before it can be one.
   what Windows promises needs finding out, since no probe can show durability.
 - How wide the content hash is, and the checksum a link record holds for its extents.
 - A sync of the journal that fails or lies. It is where databases have lost data, and no model has it yet.
-- How a record larger than a segment crosses segments, given that the chain leaves a segment only by a seal.
-- Whether each record should carry the durable sequence number known when it was appended. A whole record past
-  the point reading stopped, saying the missing one was durable, would then show damage where today the session
-  writes over the evidence.
+- How damage to the medium is handled at all. Every record carries the durable sequence number known when it was
+  appended, reserved for this: a whole record past the point reading stopped, saying the missing one was durable,
+  shows damage where today the session writes over the evidence. Nothing reads the field yet.
 - The staging model has one checkpoint and no fall back. The rule that a freed extent waits until the checkpoint
   before the newest is in the design and in `reclaim`, and not yet in a model with staged values.
 - Tail-merge exactness: that BM25 statistics and vector recall are the same with a tail as without.
-- How long a reader lease should be, and whether expiry should be opt-in at first.
-- One commit across two databases. The journal makes a prepare phase possible; whether apack wants it or would
-  rather keep run history in the same file is undecided.
-- Whether apack-terminal's `apack-wal` crate, an immutable segmented log already in Rust, can be the journal's
-  segment layer.
-- Fallible allocation throughout, or abort on out-of-memory.
+- How long a reader lease should be. That expiry is on by default is decided.
 - Whether Electron's Crashpad pre-empts the fault handler on macOS. It can only be answered inside Electron, so its
   check will live with elmdb's Node binding.
-- OPFS `flush` states no power-loss guarantee. This bounds what the buffer-pool page store of stage 6 can promise.
 - The name. `lmdb-rust` signals the lineage, and the file format and the commit model are not LMDB's. A rename is
   cheapest before anything depends on it.
 

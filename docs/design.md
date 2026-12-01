@@ -15,7 +15,7 @@ Every choice below is held to these eight rules. Each one names the class of bug
 1. **Three shapes, one file.** Mutable data lives in the B+tree, immutable bulk in big values inside that tree, and history in the journal. Nothing else is built. A fourth shape has to name the call sites it deletes.
 2. **One path for each job.** One write path, and recovery replays through it. One rebuild path. One function decides what a field holds. One codec in both directions. A second path is where the audit's bugs lived.
 3. **The journal is the truth; everything else is a view of it.** The data file is a checkpointed view. Indexes are derived views. Watches, sync cursors and backups read the same record a commit wrote.
-4. **Wrong states don't compile or can't be written.** An environment that is still recovering hands out no transactions. A tree whose summary function isn't registered opens read-only. A write that would collide with a reserved namespace is rejected at the wire.
+4. **Wrong states don't compile or can't be written.** An environment that is still recovering hands out no transactions. A tree whose layout this build does not know opens read-only. A write that would collide with a reserved namespace is rejected at the wire.
 5. **No option can corrupt.** No `NOSYNC`, no writable map, no `NOLOCK`, no map size, no reader limit, no comparator the caller must remember. The defaults are the safe configuration, and there is no unsafe one except a named test mode.
 6. **Every answer has one value.** A score, a sum or a page of results is a pure function of the snapshot and the query. It doesn't depend on plan, limit, cursor history or evaluation order.
 7. **Every ordering, not a likely one.** Crash states, process deaths and schedules are enumerated where that is feasible and seeded where it isn't. A failure names its seed.
@@ -40,9 +40,9 @@ A database is one data file of fixed-size pages, a journal beside it, and a lock
 
 **Trees**
 
-- **Catalog.** A tree of named trees. An entry holds the root, the flags (journaled or derived), the summary id and the creating commit. There is no handle table and no tree limit.
+- **Catalog.** A tree of named trees. An entry holds the root, a layout field and the creating commit. The layout field says which summaries the tree carries. Only the built-in ones exist, and the field is there so that summaries a caller registers could be added later without touching trees that exist. There is no handle table and no tree limit.
 - **Counts, always.** Every tree answers `count(range)`, `rank(key)` and `select(n)` in O(log n). That gives exact selectivity to a planner, O(log n) offsets, medians and uniform samples.
-- **Summaries, when registered.** A summary is a fixed-size value with a `lift(key, value)` and an associative `combine`. Built in: min and max of a fixed-width field, exact 128-bit integer sum, block-max for postings, and the content hash every tree carries, which is what a journal record's hash is made from. A scan can skip any subtree its summary rules out. A summary id carries a version, and a tree whose id and version aren't registered in this process opens read-only.
+- **Summaries.** A summary is a fixed-size value with a `lift(key, value)` and an associative `combine`. The built-in ones are all there are: min and max of a fixed-width field, exact 128-bit integer sum, block-max for postings, and the content hash every tree carries, which is what a journal record's hash is made from. A scan can skip any subtree its summary rules out.
 - **Changed-since.** A parent's stamp is the newest stamp beneath it, so `changed_since(range, seq)` prunes every subtree at or below `seq`. It finds what changed in O(changed × log n) with no log at all. It reads two more stamps, because a subtree's own stamp misses two kinds of change. An entry whose interval stamp is newer than `seq` counts as changed over its whole range: a removed leaf or a subtree a range delete cut out leaves a neighbouring entry covering its keys, and that neighbour's page was not rewritten. And each catalog entry records the commit that last made its root a page that commit did not write: a tree swapped in, and also a root with one child left giving way to that child, whose page is older than the delete that caused it.
 
 **Values**
@@ -73,7 +73,7 @@ The journal is the only root. A commit, a checkpoint and the start of a session 
 
 1. Set the in-progress word in the lock file.
 2. Write the dirty pages into the data file. They are copy-on-write pages that nothing reaches yet, so a writer that stops here has done nothing, and a write that fails here is an ordinary error on that transaction.
-3. Append the commit's record to the journal: its sequence number, the exact keys written in journaled trees, the leaf ranges replaced in trees that aren't journaled, any structural operation with its full range, the content hash below, and a checksum chained to the previous record.
+3. Append the commit's record to the journal: its sequence number, the exact keys written, any structural operation with its full range, the content hash below, and a checksum chained to the previous record.
 4. Publish the new roots and the committed sequence number, clear the in-progress word, bump the wake word, release the lock.
 
 - The writer lock is never held across a sync, so write throughput across processes is bounded by CPU, not by the disk.
@@ -81,9 +81,9 @@ The journal is the only root. A commit, a checkpoint and the start of a session 
 - Writing the pages first is what makes a failed page write an ordinary error. It happens before the commit point, where a failure after the record would leave the outcome unknown.
 - A failure while the record is being appended poisons the environment, and the caller is told the outcome is unknown: the record may be whole on disk, and then it is a commit.
 
-**No commit is too large.** Content is in a record, of any size, streamed into the journal as the transaction runs, or it is in staged extents that a record names. There is no third kind of commit, and none whose record lacks what replay needs. A transaction that edits a great deal in place pays for it in journal bytes, once. Anything built whole (a bulk load, a restore, a reset, an index segment) is staged.
+**No commit is too large.** Content is in the journal, in as many chained records as it takes, or it is in staged extents that a record names. A record never spans segments: a large transaction is a series of ordinary records, the last of which is its commit, and the journal can leave a segment between any two of them. Without its commit record the earlier ones are dead. They are never replayed, and they are written over: by the next writer if their writer died, by the next session if every process did. A transaction that edits a great deal in place pays for it in journal bytes, once. Anything built whole (a bulk load, a restore, a reset, an index segment) is staged.
 
-**Every record carries a content hash**: a hash of the keys and values of every journaled tree as of its commit. Trees that aren't journaled are left out, since replay does not rebuild them. It is kept incrementally, added to on insert and subtracted from on delete, and it is a built-in summary (`lift` is a hash of the key and value, `combine` is a wrapping add), so a range delete or a drop subtracts a whole subtree in O(log n). Replay recomputes it and compares at every record, which makes "replay gives the live state" something every recovery checks. A mismatch is a kernel bug, and recovery refuses to open past it.
+**Every record carries a content hash**: a hash of the keys and values of every tree as of its commit. It is kept incrementally, added to on insert and subtracted from on delete, and it is a built-in summary (`lift` is a hash of the key and value, `combine` is a wrapping add), so a range delete or a drop subtracts a whole subtree in O(log n). Replay recomputes it and compares at every record, which makes "replay gives the live state" something every recovery checks. A mismatch is a kernel bug, and recovery refuses to open past it.
 
 Replay is logical, not bit for bit: it is free to lay pages out and allocate differently from the first time. Page layout is therefore no part of the journal's format, and a new build can replay a tail an older one wrote.
 
@@ -110,9 +110,9 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 - **A freed extent waits as any freed page does.** It is not given out again until the commit that freed it is at or before the checkpoint before the newest. Given out sooner, a new value's bytes are written under a link the journal still holds.
 - The same three moves stage a subtree: a bulk load, a restore, a reset or an index segment is built aside in leased extents and linked by a root swap.
 
-**The journal's files.** The journal is a chain of records in numbered segment files. Every record, whatever its kind, carries the chain hash of the one before it and the epoch of the session that appended it.
+**The journal's files.** The journal is a chain of records in numbered segment files. Every record, whatever its kind, carries the chain hash of the one before it, the epoch of the session that appended it, and the durable sequence number known when it was appended. The last is reserved: nothing reads it yet. It is there so that damage past the point reading stops can one day be told from a crash, which a field added later could not do for files that already exist.
 
-- **It is written only at its tail.** The tail is where the next record goes. It starts again where reading stopped after a crash, and at the head of each segment the journal moves into. A record that is not whole, from a writer that died or a transaction that gave up part-way, is written over, never stepped past. Everything from the tail on is dead: it stays where it was until it is written over, and the chain hash keeps any of it from being read as part of the history.
+- **It is written only at its tail.** The tail is where the next record goes. It starts again where reading stopped after a crash, and at the head of each segment the journal moves into. A transaction that has no commit record, because its writer died or it gave up part-way, is gone over: the tail goes back to where it began, and what it wrote is written over, never stepped past. Everything from the tail on is dead: it stays where it was until it is written over, and the chain hash keeps any of it from being read as part of the history.
 - **The chain leaves a segment by a seal record** and is read into the next segment only through one. Without it, dead records in what is left of an old segment would hide the segment after it.
 - **A segment is used only once its creation is synced into its directory.** Segments are made ahead of need, so that sync is never on a commit's path. One used before then can be gone after a power loss, with every commit acknowledged in it.
 - **Reading starts at the run of consecutive segments that ends at the highest-numbered one.** Deleting a segment, like making one, reaches the disk only with a sync of the directory, so after a power loss a deleted segment can be back. One that is back the other side of a gap is no part of the journal, and a reader that started at the lowest segment it found would stop there and lose everything after it.
@@ -132,15 +132,13 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 - **Two checkpointers need no protocol between them.** Appends are serialized by the writer lock, the checkpoint of the newest commit wins, and a late record for an older commit says nothing new. A checkpointer that stalls or dies at any step blocks no other.
 - **The previous checkpoint is kept.** The journal is trimmed, and pages reused, up to the commit of the checkpoint before the newest. If the newest does not verify, because a sync of the data file returned without writing, recovery starts from the one before and replays further, and nothing acknowledged is lost. The price is one more interval of journal and of freed pages. It covers one such checkpoint. It does not cover a kernel that records every checkpoint before its sync: the next checkpoint would trim to one that was never synced.
 - **Backpressure.** A checkpoint is forced when retained pages or journal size pass a bound. This is v1's `max(16 MiB, file/4)` rule, built in.
-- **Leases are advisory.** A checkpoint lease only prevents duplicate work.
 
 **Recovery** runs under the recovery lock when an opener finds no live process, or finds the poison flag. It syncs nothing:
 
 1. Read the journal from the head of its newest run of segments, through each seal, to the first record that is not whole or does not follow the one before it.
 2. Take the newest checkpoint it records whose commit's record was read and whose pages verify: walk every page stamped since the checkpoint before it, against the checksum and stamp its parent holds. That is one interval of writes, not the whole file. If it does not verify, take the checkpoint before it. If neither does, the database is refused.
 3. Replay every record after that checkpoint, in order, through the normal write path, keeping each extent a link still ahead names, and comparing the content hash at each record.
-4. Bring index trees forward from their watermarks, as [Derived indexes](#derived-indexes) describes.
-5. Open. Only what the checkpoint holds is published as durable; the session's first sync finds the rest. Pages stay unreusable from the checkpoint before the one recovery started from.
+4. Open. Only what the checkpoint holds is published as durable; the session's first sync finds the rest. Pages stay unreusable from the checkpoint before the one recovery started from.
 
 - **An open after a clean close does nothing.** A clean close ends in a checkpoint, so the next open finds nothing to replay, writes nothing and syncs nothing.
 - **Recovery can read the page cache.** On the boot the processes died in, what it reads may not be on disk yet. That is safe because nothing it writes, and nothing the session after it writes, can undo what the disk holds.
@@ -176,20 +174,19 @@ Every cross-process wait is on a lock the kernel releases at death, or on a word
 
 - **Writer lock.** `flock` on macOS, an open-file-description lock on Linux, `LockFileEx` on Windows. macOS only made open-file-description locks public in macOS 14, so `flock` is the portable choice there.
 - **Close-on-exec, always.** These locks belong to the open file description, so a spawned child that inherited the descriptor would keep the lock alive after its parent died.
-- **Leases.** Leases for checkpointing and maintenance only prevent duplicate work. A maintainer's result is installed by compare-and-put under the writer lock, and a checkpoint's is a record appended under it; either way a stalled holder blocks nobody. Each lock is its own small file, because flock has no byte ranges and POSIX range locks drop when any descriptor in the process closes. The set is: writer, recovery, a liveness lock every process holds shared for its lifetime, and one per process for its reader slots.
+- **One lock per file.** Each lock is its own small file, because flock has no byte ranges and POSIX range locks drop when any descriptor in the process closes. The set is: writer, recovery, a liveness lock every process holds shared for its lifetime, and one per process for its reader slots. Nothing is leased to prevent duplicate work: two checkpoints at once, or two folds, are safe, and the second finds nothing to add.
 - **One environment per file per process.** A process-wide registry keyed by device and inode hands every opener the same environment. A second open in the same process, or from a worker thread, just works. The app's planned code index wants exactly that.
 
 **Readers**
 
 - **Slots.** Each process claims a block of reader slots once, held by that process's own lock file. Starting a read is one atomic store and a re-check; ending it stores zero. Blocks are added on demand, so there is no reader limit to hit.
 - **Idle readers hold nothing.** A pooled read transaction pins no snapshot between uses. v1 recorded an idle cached reader growing a 1.6 MB file to 52 MB; that can't happen here.
-- **Reader leases.** A snapshot older than its lease is marked expired by the writer, which may then reuse its pages. Every read operation ends with one atomic check of its own slot, so an expired reader gets `SNAPSHOT_EXPIRED`, never stale bytes. File growth is bounded even when a caller forgets a snapshot. Every error path and the fault handler check the slot first, so an expired reader that lands on a reused or punched page reports expiry and poisons nothing. Backups don't use leases; they take a retained root.
+- **Reader leases, on by default.** A snapshot older than its lease is marked expired by the writer, which may then reuse its pages. Every read operation ends with one atomic check of its own slot, so an expired reader gets `SNAPSHOT_EXPIRED`, never stale bytes. File growth is bounded even when a caller forgets a snapshot. Every error path and the fault handler check the slot first, so an expired reader that lands on a reused or punched page reports expiry and poisons nothing. Backups don't use leases; they take a retained root.
 - **Oldest reader.** Computed once per write transaction, not once per page allocation.
 
 **Writers**
 
 - **`transact` stays synchronous and pessimistic.** It takes the writer lock at its first write, as apack-state's plan requires, and a unit that wrote nothing commits nothing.
-- **Optimistic transactions, opt in.** The caller's code runs on a tracked snapshot with writes buffered. Commit takes the lock, checks the read ranges by stamp, applies the buffer and commits, or returns `CONFLICT`. No user code runs under the cross-process lock, and a transaction may span an `await`. v1's roadmap designed this and never built it.
 
 **Group sync.** One sync runs at a time, guarded by a sync lock. Waiters wait on the durable sequence number.
 
@@ -211,7 +208,7 @@ One rule decides when a page may be reused, and everything that needs old pages 
 A retained root is a named, durable pin on one snapshot, and it reports how many bytes it is holding back.
 
 - The checkpoint before the newest is one, since recovery may have to start from it.
-- A running backup is one. An incremental backup waits for its snapshot to be durable, then copies only pages stamped since the previous backup. Stamps carry the epoch, so a stamp is never reused.
+- A running backup is one, and what it produces is the self-contained file `export` writes, since a data file can't be opened alone. An incremental backup waits for its snapshot to be durable, then copies only pages stamped since the previous backup. Stamps carry the epoch, so a stamp is never reused.
 - A named snapshot for history or branching would be one. Nothing needs it yet; it costs nothing to leave possible.
 
 **Restore, replace and reset are commits.** A restore loads into new trees, then swaps roots in one commit. Readers in other processes finish on the old snapshot, and the old trees are dropped lazily. This replaces v1's `replaceWith`, `adoptReplacement` and `DATA_REPLACED` epoch, and the CLI's `db-write.lock`. A reset is a drop.
@@ -224,11 +221,10 @@ A retained root is a named, durable pin on one snapshot, and it reports how many
 
 **Savepoints**
 
-- A savepoint is a mark in an undo log over one dirty-page table. Its cost is the pages changed inside it. Rolling back also truncates the pending journal record to the mark.
+- A savepoint is a mark in an undo log over one dirty-page table. Its cost is the pages changed inside it. Rolling back also takes the journal's tail back to the mark, when the transaction has written records already.
 - apack-state nests three deep on every step: the step, each handler, each repository command. v2 gives each level an LMDB nested transaction of about 3 MiB.
 - Dirty pages come from a bounded pool, and a large transaction spills as a whole.
 
-**Scratch trees.** A tree can be created as scratch: not journaled, and dropped at recovery. Sorts, checks and staged loads use them. v1's roadmap wanted scratch files with quotas and cleanup after a hard exit; inside the file, cleanup is automatic.
 
 ## Reads
 
@@ -238,8 +234,8 @@ Every read goes through one door that never creates a Rust reference into the ma
 - **Kernels.** Work on payload bytes happens in a small set of audited kernels: compare, prefix match, checksum, copy out, posting-block decode, and distance over aligned quantized vectors. Code above them is safe Rust and computes on mapped bytes without copying them.
 - **One copy to JavaScript.** A result crosses to JS as one binary buffer in the wire format writes already use. A 16 MiB bytes value costs 16 MiB to read, where the audit measured 2.68 GB, and a `Date` or `Uint8Array` comes back as what was written.
 - **One reservation, never remapped.** The file is mapped once into a large reserved range and grows inside it. There is no map-full error and no resize protocol between processes. Windows needs its own path, reserving address space and mapping the file in sections as it grows; that path is unverified.
-- **A seam under the door.** Page access goes through a `PageStore` with three implementations: the map, the simulator, and a buffer pool for hosts with no `mmap`. Nothing above the door can tell them apart, because nothing above it holds a reference. The buffer pool is what would run in a browser worker over OPFS, which offers read and write at an offset and a flush. It isn't built first; the seam is fixed from day one because the simulator already needs it.
-- **Read-only media.** A database opened without its lock file reads the newest checkpoint and nothing newer, and re-checks the checkpoint sequence after each operation. That stays safe when a writer exists through another mount. v1 refused read-only mounts.
+- **A seam under the door.** Page access goes through a `PageStore` with two implementations: the map and the simulator. Nothing above the door can tell them apart, because nothing above it holds a reference. The seam is fixed from day one because the simulator needs it.
+- **Read-only media.** A database opened without its lock file reads the newest checkpoint its journal records and nothing newer. Pages are reusable only up to the checkpoint before the newest, so such a reader is safe on the newest checkpoint or the one before it, and has to move on when a second newer one appears. That stays safe when a writer exists through another mount. v1 refused read-only mounts.
 - **Open checks.** Open refuses network filesystems, FUSE and synced folders unless asked, and records device, inode and size so a replaced or truncated file is detected.
 
 ## Change detection
@@ -248,15 +244,15 @@ Every read goes through one door that never creates a Rust reference into the ma
 
 | Answer | Where it comes from | Cost | Who uses it |
 | --- | --- | --- | --- |
-| Dirty ranges | Each journal record lists the exact keys written in journaled trees, the leaf ranges replaced in other trees, and the full range of any range delete, drop or root swap | Free at commit | Watch fan-out, in this process and in others tailing the journal |
+| Dirty ranges | Each journal record lists the exact keys written and the full range of any range delete, drop or root swap | Free at commit | Watch fan-out, in this process and in others tailing the journal |
 | Stamps | `changed_since(range, seq)` on the tree itself | O(log n) when nothing changed | A process that just opened or fell behind the journal; incremental backup; the proof that fan-out missed nothing |
-| Records | The journal's key-level operations for journaled trees | Sequential read | Sync cursors, replication, derived-index maintenance, point-in-time restore |
+| Records | The journal's key-level operations | Sequential read | Sync cursors, replication, derived-index maintenance, point-in-time restore |
 
 **Tracked reads.** A read transaction opened as tracked records every key range it touches: gets, seeks, scans, counts and summary lookups, merged as they accumulate. A missing key records the gap it fell in, so inserts are caught. A scan that stops early records only what it read, so a top-k or limited query gets the right watermark without any watermark code. Planner probes run in an untracked scope, so asking how many rows a plan would touch doesn't make a watch depend on them.
 
 The read set of a query is then a fact the kernel reports, not something each operator must remember to record. A watch is that read set plus the snapshot's sequence number.
 
-**Invalidation becomes one rule.** A watch is stale when any of its ranges has a stamp newer than its snapshot. Fan-out is an interval index of watch ranges, stabbed by each commit's dirty ranges. It is exact to the key for journaled trees, as v2's read sets are today. Only the stamp check is conservative: a leaf is one unit, and so is an entry whose interval moved. elmdb already drops a re-run whose result hash is unchanged. It cannot miss, because both sides are produced by the tree, not by code that mirrors it.
+**The kernel reports; it does not match.** It says what a read touched and what a commit changed. Matching the two, which is an interval index of watch ranges stabbed by each commit's dirty ranges, is the consumer's: elmdb's here. A watch is stale when any of its ranges has a stamp newer than its snapshot. The dirty ranges are exact to the key. Only the stamp check is conservative: a leaf is one unit, and so is an entry whose interval moved. It cannot miss, because both sides are produced by the tree, not by code that mirrors it.
 
 **Other processes.** They tail the journal for dirty ranges. One that falls behind the journal's retention checks its watches by stamp. Nothing falls back to invalidating everything, and there is no 4,096-commit window.
 
@@ -290,13 +286,13 @@ Indexes split into two classes by what they cost a commit. Cheap ones are update
 
 **The maintainer.** Any process may run it.
 
-- A lease only prevents duplicate work. The result is installed by compare-and-put of the watermark under the writer lock, so a stalled lease holder blocks nobody.
+- Nothing stops two from folding the same slice. The result is installed by compare-and-put of the watermark under the writer lock, so the second finds nothing to install and a stalled one blocks nobody.
 - Segment bytes are written outside the writer lock, as staged big values.
 - When a delta passes a size bound, the next writer folds a bounded slice itself after its commit returns, never on the commit path.
 
-**Recovery.** Index trees aren't journaled. After a recovery each is at its checkpoint state with its watermark, and open brings it forward by stamp through `apply`. Replaying the creation or root swap of an index resets it to empty at watermark zero. Synchronous indexes are journaled with the rows they index.
+**Recovery.** Index trees are journaled like any other. The delta keys a commit writes are in its record, and a fold's record links the staged segment and deletes the keys it folded. Replay leaves each index where the journal left it, and nothing has to be brought forward.
 
-**Check.** A check rebuilds into scratch space and compares the two as logical streams: term, entity, frequency, positions. It doesn't compare bytes, because tier-merged segments and a one-shot build lay the same content out differently.
+**Check.** A check rebuilds aside, in leased extents, and compares the two as logical streams: term, entity, frequency, positions. It doesn't compare bytes, because tier-merged segments and a one-shot build lay the same content out differently.
 
 **Layout for computing in place.** A vector segment stores quantized vectors at aligned, fixed offsets with the graph beside them, so a neighbour fetch is offset arithmetic and a distance is one kernel call on mapped bytes.
 
@@ -312,12 +308,12 @@ Every guarantee has a check that fails if the guarantee breaks, and the protocol
 | Replay equals live | After every test sequence, and for every checkpoint position in it, recovering from checkpoint plus journal gives the same keys and values as the live state. In the field, every recovery checks it against each record's content hash |
 | A stamp never hides a change | Property: if `changed_since(range, S)` says no, the range's contents equal snapshot S. Removed leaves, range deletes and root swaps are the hard cases, and interval stamps exist for them. ZFS shipped send bugs in its equivalent (hole birth times) |
 | Tracked reads miss nothing | Property: if re-running a tracked read after a commit gives a different result, its ranges intersect that commit's dirty ranges. Proven once in the kernel, not once per query operator |
-| Counts and summaries are exact | Compared against a plain scan after random operations; associativity of each registered summary is property-tested when it is registered |
+| Counts and summaries are exact | Compared against a plain scan after random operations; associativity of each built-in summary is property-tested |
 | No page is reused while a holder can read it | A model of the reclamation rule with readers, leases, checkpoints and retained roots, every state of it visited (`crates/models`). In tests, page accounting: every page is exactly one of meta, reachable from a held root, queued, or free |
 | An expired reader never returns reused bytes | loom and shuttle over the slot protocol and the end-of-operation check |
 | Memory-safe on any file contents | A fuzzer that chooses the value of every individual load; Kani on the door's arithmetic; Miri over the simulated door |
 | The format doesn't drift | Golden bytes for every on-disk encoding. A changed byte without a version bump fails |
-| Derived indexes equal a rebuild | Rebuild into scratch and compare logical streams. Corrupt one random byte in any index and the check must fail |
+| Derived indexes equal a rebuild | Rebuild aside and compare logical streams. Corrupt one random byte in any index and the check must fail |
 | Every answer has one value | For exact indexes, scores and results compared bitwise: folded against unfolded, with a limit against without, paged against unpaged |
 | Behaviour matches LMDB where both apply | The same operation sequences run against the LMDB wrapper and a `BTreeMap` model |
 | Nothing is left behind by a death | `kill -9` at every step of commit, checkpoint and recovery, with other processes waiting, on Linux, macOS and Windows |
@@ -358,8 +354,6 @@ db.changes(cursor)?;                           // the journal, from a cursor
 
 - **A format specification** with golden files, so the format is a document and not an implementation.
 - **`verify`, `stat`, `dump` and `export` tools.** `stat` reports space by holder: readers, checkpoints, retained roots, leases, garbage. `export` writes a database as one self-contained file.
-- **A C ABI and a Node binding** for the raw kernel, so it serves projects that aren't elmdb.
-- **An LMDB importer** as a separate tool that reads through liblmdb and bulk-loads.
 - **Order-preserving codecs** for integers, floats, strings and tuples: the encodings `elmdb-wire` already has.
 
 **What it doesn't try to be:** file-compatible with LMDB, a server, or a SQL engine.

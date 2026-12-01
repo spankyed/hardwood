@@ -8,6 +8,8 @@ is what to know before changing it. Nothing of the kernel is built: stage 0 of `
 - `docs/design.md` is the design with no history; `docs/plan.md` the stages, their gates, what is open and what was
   decided against; `docs/elmdb.md` what elmdb needs and how it moves onto the kernel; `docs/repository.md` why the
   repository is shaped as it is and which crate arrives at which stage.
+- `docs/not-building.md` is what the kernel does not have, on purpose: each entry with why, and what would bring it
+  back.
 - `xtask/src/claims.rs` is the ledger: every claim the design makes and the evidence each needs by which stage.
   `docs/claims.md` is the ledger and the tree rendered (`cargo xtask claims --write`), and is never edited by hand.
 - `xtask/src/layers.rs` is what each crate may see and depend on. A crate under `crates/` that it does not list fails
@@ -48,6 +50,8 @@ is what to know before changing it. Nothing of the kernel is built: stage 0 of `
   with the machine, the system and the commit it was read at.
 - **No dependency without a line in `layers.rs`.** The kernel has none at run time beyond the system's own
   bindings, and the tooling has none at all.
+- **What is cut stays cut.** Before proposing a mechanism, read `docs/not-building.md`. Bringing one back is a
+  decision that names what changed since it was cut, not a patch.
 - **Nothing before its stage.** No empty crate, no trait with one implementor waiting for a second, no option that
   nothing reads.
 - **No compatibility with LMDB**, of file or of interface, and nothing kept for elmdb v1.
