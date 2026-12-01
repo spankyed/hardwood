@@ -370,3 +370,30 @@ fn the_kernel_answers_as_the_reference_stopped_at_every_read_of_a_cold_kernel() 
     }
     assert!(stops > 500, "{stops} stops");
 }
+
+/// A deep tree that keeps a sum and a least and greatest: every branch entry's summary, and the catalog entry's,
+/// is what the rows under it come to, recomputed by the walk from the rows.
+// holds: summary.exact
+#[test]
+fn every_summary_a_branch_keeps_is_what_its_rows_come_to() {
+    use hardwood_checks::{Subject, draw};
+    use hardwood_reference::{Answer, Field, Layout, Op, Reference};
+
+    let layout = Layout { sum: Some(Field { at: 0, width: 4 }), least_and_greatest: Some(Field { at: 1, width: 8 }) };
+    let mut summaries = 0;
+    for seed in 1..=2 {
+        let (mut reference, mut kernel) = (Reference::new(lift), Kernel::new(4096));
+        // The deep drawing's one tree, made with a layout before anything is put into it.
+        let made = [Op::Begin, Op::Create { tree: b"t0".to_vec(), layout }, Op::Commit];
+        let ops = made.into_iter().chain(draw(seed, 8_000, &Drawing::deep(&KINDS), lift));
+        for (step, op) in ops.enumerate() {
+            let (expected, answer) = (reference.ask(&op), kernel.ask(&op));
+            assert_eq!(answer, Ok(expected.clone()), "seed {seed}, step {step}, {op:?}");
+            if matches!(expected, Answer::Committed(_)) {
+                let walked = kernel.account().unwrap_or_else(|what| panic!("seed {seed}, step {step}: {what}"));
+                summaries = summaries.max(walked.summaries);
+            }
+        }
+    }
+    assert!(summaries > 300, "{summaries} summaries held in one walk");
+}
