@@ -71,8 +71,8 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "commit.durable-after-sync",
-        "No commit is acknowledged durable before its journal record is synced, and a snapshot gives its sequence \
-         number, so output can be held until what it read is durable.",
+        "No commit is acknowledged durable, or published as durable by a recovery, before its journal record is \
+         synced, and a snapshot gives its sequence number, so output can be held until what it read is durable.",
         &[by(0, Model), by(2, Sim)],
     ),
     claim(
