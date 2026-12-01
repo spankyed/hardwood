@@ -25,8 +25,18 @@
 //! What is here so far: trees made with a layout or by what is put into them, dropped, renamed and swapped; put,
 //! insert if absent, compare and put, delete, and delete of a range, which cuts out whole pages it does not
 //! read; get, scan, count and the names of the trees. A read is of the open write, of the newest commit, or of a
-//! commit that is held: nothing is freed yet, so every commit's pages are there, and the kernel reads one only
-//! while something holds it all the same, since that is the contract a caller has.
+//! commit that is held, and of no other: a commit nothing holds has pages that are written over.
+//!
+//! **What a commit stops using is found when it is made.** A node in memory remembers the page it was read
+//! from. A page the write still has as a page is used, with all under it; a page it read into memory is written
+//! again somewhere else, so it and what it spilled wait in [`crate::space`]'s queue; and a page it neither has
+//! nor read went whole, with everything under it, and is read a few pages a commit by the commits after. Nothing
+//! is noted as the write goes, so a write given up or gone back to a mark has nothing to undo.
+//!
+//! **A commit's pages are counted, then placed, then written.** The smallest free extent that holds them all is
+//! found by their count, so a commit is packed once to count and once to write. Where no extent holds them it is
+//! given the largest first and then the end of the file, and a page goes into the smallest run with room for it.
+//! A commit that fails gives back every run it took.
 //!
 //! **A mark is the write's trees as they were.** A node in memory is shared, and copied only where it is
 //! changed, so a mark shares every node with the write until the write changes it: setting one costs a count for
