@@ -67,6 +67,7 @@ What exists today:
 | Crate | Holds | Sees | `unsafe` |
 | --- | --- | --- | --- |
 | `crates/models` | The explorer, and the protocol models as stage 0 writes them | `std` | no |
+| `crates/probes` | What the design assumes of each system, as tests that run on it, and the helper process they start | `std`, `libc`, `windows-sys` | yes |
 | `xtask` | The ledger, the layer table, and the one command | `std` | no |
 
 What arrives, and when. This is the intent, and the table in `layers.rs` gains each row in the change that adds the
@@ -74,7 +75,6 @@ crate:
 
 | Crate | Holds | Sees | `unsafe` | Stage |
 | --- | --- | --- | --- | --- |
-| `probes` | What the design assumes of each system, as programs that run on it | `std`, the system's bindings | yes | 0 |
 | `measure` | The readings, and what writes `records/`. The only place LMDB is linked | `std`, LMDB | no | 0 |
 | `format` | Every on-disk layout and its golden bytes | `core` | no | 1 |
 | `kernel` | Tree, commit, recovery, free space, tracked reads, as a deterministic machine over the system seam | `core`, `alloc` | no | 1 |
