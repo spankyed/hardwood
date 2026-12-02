@@ -138,7 +138,8 @@ pub struct Journal<F: File> {
     tail: Place,
     /// The chain hash of the record before the tail, if any is known.
     chain: Option<Hash128>,
-    /// The segment after the tail's, once this process has made it ready.
+    /// The segment this process last made ready. Made ready, a segment stays so: it is deleted only once the
+    /// tail is past it, and the tail never goes back into a segment it has left but by a reading of it.
     ready: Option<u64>,
     /// Each segment written since it was last synced.
     unsynced: BTreeSet<u64>,
@@ -270,9 +271,6 @@ impl<F: File> Journal<F> {
 
     /// Put the tail where it is: where a reading ended, or where another process left it.
     pub fn at(&mut self, tail: Place, chain: Option<Hash128>) {
-        if self.ready.is_some_and(|ready| ready <= tail.segment) {
-            self.ready = None;
-        }
         self.tail = tail;
         self.chain = chain;
     }

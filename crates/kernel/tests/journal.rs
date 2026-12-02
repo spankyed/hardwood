@@ -2,7 +2,7 @@
 //! synced is there after a crash and what is read is a prefix of what was appended, nothing past the tail is
 //! read, and reading starts at the newest run of segments.
 use hardwood_format::file::Database;
-use hardwood_format::journal::{Kind, Op, Record, Segment};
+use hardwood_format::journal::{Kind, Op, Record, Segment, Writer};
 use hardwood_format::seq::Seq;
 use hardwood_sim::machine::{Machine, Name, Process};
 
@@ -339,6 +339,26 @@ fn a_journal_whose_segments_are_not_its_own_or_not_whole_is_refused() {
 }
 
 #[test]
+fn a_seal_that_names_a_segment_other_than_the_next_is_refused_as_damage() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    journal.append(&mut process, commit(1), 1, Seq::NONE, &put(b"one")).expect("it is appended");
+    // Whole, and following the record before it: only a writer that is wrong writes it.
+    let mut seal = [0; 64];
+    let follows = journal.chain().expect("a record was appended");
+    let len = Writer::new(&mut seal, Kind::Seal { next: 5 }, 1, Seq::NONE, follows).expect("there is room").finish();
+    let mut segment = process.segment(0, false).expect("the system answers").expect("it is there");
+    segment.write(journal.tail().at, &seal[..len]).expect("it is written");
+    let mut process = machine.process();
+    let mut again = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    let mut reading = again.read();
+    assert!(reading.next(&mut process).expect("the system answers").is_some());
+    assert_eq!(reading.next(&mut process).map(|read| read.is_some()), Err(Error::Seal { number: 0, next: 5 }));
+    assert_eq!(reading.next(&mut process).map(|read| read.is_some()), Ok(false));
+}
+
+#[test]
 fn a_seal_or_a_record_too_large_is_refused_and_nothing_is_written() {
     let machine = Machine::new();
     let mut process = machine.process();
@@ -362,6 +382,10 @@ fn what_the_journal_says_of_itself() {
     let journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
     let said = format!("{journal:?}");
     assert!(said.contains("tail: Place { segment: 0, at: 44 }") && said.contains("segments: [0]"), "{said}");
+    let mut journal = journal;
+    let reading = journal.read();
+    let said = format!("{reading:?}");
+    assert!(said.contains("at: Place { segment: 0, at: 44 }") && said.contains("done: false"), "{said}");
     let errors = [
         (Error::NoJournal, "there is no journal segment whose header is whole"),
         (Error::Misnumbered { number: 1, says: 5 }, "journal segment 1 says it is 5"),
