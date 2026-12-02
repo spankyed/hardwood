@@ -108,7 +108,7 @@ pub const LAYERS: &[Layer] = &[
         package: "hardwood-sys",
         sees: Sees::Std,
         unsafe_code: true,
-        deps: &["hardwood-kernel", "libc", "windows-sys"],
+        deps: &["hardwood-kernel", "libc"],
         dev: &[],
     },
     Layer { dir: "xtask", package: "xtask", sees: Sees::Std, unsafe_code: false, deps: &[], dev: &[] },
