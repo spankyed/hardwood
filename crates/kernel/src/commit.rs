@@ -176,13 +176,22 @@ impl<S: System> Hold<S> {
         self.epoch = epoch;
         self.locked(|hold| {
             let copy = hold.ready()?;
+            // The record is on the medium only once every record before it is, since a reading stops at the first
+            // that is not: what this process cannot vouch for it appends again first, as a sync does.
+            let (durable, from) = (hold.lock.durable(), hold.lock.durable_at());
+            if !hold.journal.vouches(from.segment, copy.tail.segment, durable)
+                && let Err(refused) = hold.journal.append_again(&mut hold.system, from, copy.tail, durable)
+            {
+                hold.lock.poison();
+                return Err(refused.into());
+            }
             hold.lock.begin();
-            let durable = hold.lock.durable();
             if let Err(refused) = hold.journal.append(&mut hold.system, Kind::Epoch, epoch, durable, &[]) {
                 hold.lock.poison();
                 return Err(refused.into());
             }
-            if hold.journal.sync().is_err() {
+            let tail = hold.journal.tail();
+            if hold.journal.sync_through(&mut hold.system, from.segment, tail.segment).is_err() {
                 hold.lock.poison();
                 return Err(Error::Poisoned);
             }
