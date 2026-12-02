@@ -437,6 +437,11 @@ Not claims yet: each needs a decision before it can be one.
 
 What a stage left for a later one on purpose, each with the stage whose gate it is paid by.
 
+- **The real system is Unix's alone, and wakes by futex on Linux only.** `crates/sys` has a database's files,
+  locks, shared memory, reader slots and clock on Linux and macOS. On Windows it has nothing yet. On macOS a wait
+  sleeps a millisecond and returns, which the contract allows and costs a commit's waiters that much: the wait
+  on an address of macOS 14.4 and the mailbox before it are to come. Stage 2, before its gate, which is of three
+  systems.
 - **The bound on a write's nodes in memory is chosen, not measured.** A write spills its nodes once it has more in
   memory than 16 MiB of pages would hold (`tree::BOUND`), and how often it looks is fixed. What a spill costs
   against what it saves has not been read. Stage 5, where what a commit costs is read.
