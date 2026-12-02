@@ -149,6 +149,8 @@ fn accounted(db: &Db<Sim>, holds: &BTreeMap<u64, u64>, said: &str) -> BTreeMap<u
     for (first, pages) in db.space().free() {
         (first..first + pages).for_each(|page| own(page, "free"));
     }
+    // What the write that is open spilled is its own until it commits.
+    db.spilled_pages().iter().for_each(|&page| own(page, "spilled by the open write"));
     // What waits is under the sequence number of the commit that stopped using it, as numbers are ordered.
     let key = |at: At| u64::from_le_bytes(db.seq(at).expect("it is held").to_bytes());
     let newest_key = key(At::Newest);
@@ -235,12 +237,17 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
                 Err(other) => panic!("seed {seed}: {other:?}"),
             }
         };
+        // Some seeds with a write that spills what it has in memory every few operations.
+        if seed % 2 == 1 {
+            db.set_bound(4);
+        }
         let names: [&[u8]; 3] = [b"a", b"b", &[b'n'; 1500]];
         let mut now = Trees::new();
         // What each handle holds: the commit's number, and what the trees were.
         let mut holds: BTreeMap<u64, u64> = BTreeMap::new();
         let mut held: BTreeMap<u64, Trees> = BTreeMap::new();
         let (mut in_one, mut in_more, mut reused, mut let_go, mut dropped_most) = (0, 0, 0u64, 0, 0);
+        let mut spilled_commits = 0;
         db.begin().expect("no write is open");
         for step in 0..6000 {
             let said = format!("seed {seed}, step {step}");
@@ -316,7 +323,10 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
                         }
                     }
                     let end = db.store().end();
+                    // What the write spilled it took before the commit, and the commit may still reach.
+                    let spilled: BTreeSet<u64> = db.spilled_pages().iter().copied().collect();
                     let number = asked(&mut db, &mut refusals, |db| db.commit()).expect("it is committed");
+                    spilled_commits += usize::from(!spilled.is_empty());
                     let newest = accounted(&db, &holds, &said);
                     dropped_most = dropped_most.max(db.dropped().count());
                     // What the commit wrote: the pages it stamped, and what they spilled.
@@ -325,9 +335,13 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
                         newest.iter().filter(|(_, stamp)| **stamp == seq).map(|(page, _)| *page).collect();
                     let was_free =
                         |page: &u64| free.iter().any(|&(first, pages)| (first..first + pages).contains(page));
-                    assert!(wrote.iter().all(|page| was_free(page) || *page >= end), "{said}: a page written over");
+                    assert!(
+                        wrote.iter().all(|page| was_free(page) || *page >= end || spilled.contains(page)),
+                        "{said}: a page written over"
+                    );
                     reused += wrote.iter().filter(|page| was_free(page)).count() as u64;
-                    if let (Some(&first), Some(&last)) = (wrote.first(), wrote.last()) {
+                    // A write that spilled took its pages at more than one time, and they lie where each spill put them.
+                    if let (true, Some(&first), Some(&last)) = (spilled.is_empty(), wrote.first(), wrote.last()) {
                         // A page or two may have been written and given way, so a run may have that many gaps.
                         let pages = wrote.len() as u64;
                         let longest = free.iter().map(|&(_, pages)| pages).max().unwrap_or(0);
@@ -385,6 +399,7 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
             db.commit().expect("it is committed");
         }
         accounted(&db, &BTreeMap::new(), &format!("seed {seed}, at the end"));
+        assert_eq!(spilled_commits > 0, seed % 2 == 1, "seed {seed}: {spilled_commits} commits of a write that spilled");
         let newest = u64::from_le_bytes(db.seq(At::Newest).expect("it is there").to_bytes());
         let waiting: Vec<_> = db.space().queued().collect();
         assert!(waiting.iter().all(|(commit, _)| *commit == newest), "seed {seed}: something still waits");
