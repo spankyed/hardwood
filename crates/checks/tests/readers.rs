@@ -21,6 +21,8 @@ use hardwood_sim::schedule::{self, Deaths, Ended, Part};
 const WHICH: [u8; 16] = *b"read under reuse";
 const PAGE: u32 = 4096;
 const TREE: &[u8] = b"t";
+/// How many keys: a tree of several leaves, so that a reader comes to pages it has not read before.
+const KEYS: u64 = 400;
 
 type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
@@ -35,7 +37,7 @@ enum Asked {
 }
 
 fn key(n: u64) -> Vec<u8> {
-    format!("k{n:02}").into_bytes()
+    format!("k{n:03}").into_bytes()
 }
 
 /// Run one seed: what each read answered, with the commit it was of and the number its slot held, and what each
@@ -46,14 +48,14 @@ fn run(seed: u64) -> Ran {
     let mut rows = Rows::new();
     let (first, ()) = maker
         .transact(|db| {
-            for n in 0..20 {
-                db.put(TREE, &key(n), b"first")?;
+            for n in 0..KEYS {
+                db.put(TREE, &key(n), &[b'f'; 60])?;
             }
             Ok(())
         })
         .expect("committed");
-    for n in 0..20 {
-        rows.insert(key(n), b"first".to_vec());
+    for n in 0..KEYS {
+        rows.insert(key(n), vec![b'f'; 60]);
     }
     drop(maker);
     let left = Arc::new(Mutex::new(BTreeMap::from([(first, rows.clone())])));
@@ -63,7 +65,9 @@ fn run(seed: u64) -> Ran {
     parts.push(Box::new(move |process: &mut Process| {
         let mut drawn = Drawn::new(seed ^ 0x5717);
         let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
-        hold.set_lease(1);
+        // Half the seeds with a lease no reader outlives, so that only the readers' slots keep their pages; half
+        // with one every reader does, so that readers are expired.
+        hold.set_lease(if seed % 2 == 0 { u64::MAX / 4 } else { 1 });
         for _ in 0..120 {
             // Checkpoints often: until two have passed it, a snapshot is held back by the checkpoint before
             // the newest anyway, and only the readers' slots keep its pages after that.
@@ -73,7 +77,7 @@ fn run(seed: u64) -> Ran {
             }
             let mut changes: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
             for _ in 0..1 + drawn.below(5) {
-                let k = key(drawn.below(30));
+                let k = key(drawn.below(KEYS));
                 if drawn.once_in(4) {
                     changes.push((k, None));
                 } else {
@@ -115,7 +119,7 @@ fn run(seed: u64) -> Ran {
                 // Held for many reads, so that commits, checkpoints and the clock pass while it is.
                 for _ in 0..10 + drawn.below(40) {
                     let asked = if drawn.once_in(3) {
-                        let from = key(drawn.below(30));
+                        let from = key(drawn.below(KEYS));
                         let range = (Bound::Included(from.clone()), Bound::Unbounded);
                         let read =
                             snapshot.read(|db| db.scan(hardwood_kernel::tree::At::Newest, TREE, &range, false, 8));
@@ -124,7 +128,7 @@ fn run(seed: u64) -> Ran {
                             read.map(|found| found.into_iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect()),
                         )
                     } else {
-                        let k = key(drawn.below(30));
+                        let k = key(drawn.below(KEYS));
                         let read = snapshot.read(|db| db.get(hardwood_kernel::tree::At::Newest, TREE, &k));
                         Asked::Get(k, read)
                     };
