@@ -1,0 +1,149 @@
+//! The simulated file's crashes and failed syncs, held to what a system promises and no more.
+
+use hardwood_kernel::system::File;
+use hardwood_sim::{SECTOR, Sim, Syncing, crash};
+
+const LIMIT: usize = 1 << 16;
+
+fn grown(len: usize) -> Sim {
+    let mut file = Sim::new();
+    file.keep_crashes();
+    file.grow(len as u64).expect("it grows");
+    file.sync().expect("it syncs");
+    file
+}
+
+#[test]
+fn a_file_with_nothing_unsynced_is_left_as_it_was_synced() {
+    let mut file = grown(4 * SECTOR);
+    file.write(10, b"kept").expect("written");
+    file.sync().expect("synced");
+    let every = crash::every(&file, LIMIT).expect("one");
+    assert_eq!(every, vec![file.synced().to_vec()]);
+    assert_eq!(&every[0][10..14], b"kept");
+}
+
+/// Two sectors written since the sync: each is left as the medium had it or as written, the four together.
+#[test]
+fn sectors_written_since_a_sync_are_left_each_either_way() {
+    let mut file = grown(4 * SECTOR);
+    file.write(0, b"first").expect("written");
+    file.write(2 * SECTOR as u64, b"second").expect("written");
+    let every = crash::every(&file, LIMIT).expect("four");
+    assert_eq!(every.len(), 4);
+    let seen: Vec<(bool, bool)> =
+        every.iter().map(|bytes| (&bytes[..5] == b"first", &bytes[1024..1030] == b"second")).collect();
+    for both in [(false, false), (true, false), (false, true), (true, true)] {
+        assert!(seen.contains(&both), "{both:?} is not among {seen:?}");
+    }
+}
+
+/// A sector written twice is left as the medium had it, as the first write left it, or as the second did; and a
+/// sector is whole as one of those, never part of one and part of another.
+#[test]
+fn a_sector_written_twice_is_left_as_any_one_write_left_it_and_whole() {
+    let mut file = grown(SECTOR);
+    file.write(0, &[1; SECTOR]).expect("written");
+    file.write(0, &[2; SECTOR]).expect("written");
+    let every = crash::every(&file, LIMIT).expect("three");
+    assert_eq!(every, vec![vec![0; SECTOR], vec![1; SECTOR], vec![2; SECTOR]]);
+}
+
+/// One write across a sector's edge is two sectors, each kept or not apart: the write is torn at the edge.
+#[test]
+fn a_write_across_two_sectors_can_be_torn_at_the_edge() {
+    let mut file = grown(2 * SECTOR);
+    file.write(SECTOR as u64 - 2, &[7; 4]).expect("written");
+    let every = crash::every(&file, LIMIT).expect("four");
+    let torn = every.iter().any(|bytes| bytes[SECTOR - 1] == 7 && bytes[SECTOR] == 0);
+    let other = every.iter().any(|bytes| bytes[SECTOR - 1] == 0 && bytes[SECTOR] == 7);
+    assert!(torn && other, "the two halves are not kept apart");
+}
+
+/// A grow not synced may be kept or not; what was written in it only where it is.
+#[test]
+fn a_grow_since_the_sync_may_be_lost_with_what_was_written_in_it() {
+    let mut file = grown(SECTOR);
+    file.grow(3 * SECTOR as u64).expect("grows");
+    file.write(2 * SECTOR as u64, b"late").expect("written");
+    let every = crash::every(&file, LIMIT).expect("some");
+    let lengths: Vec<usize> = every.iter().map(Vec::len).collect();
+    assert!(lengths.contains(&SECTOR) && lengths.contains(&(3 * SECTOR)), "{lengths:?}");
+    assert!(
+        every.iter().all(|bytes| bytes.len() == SECTOR || bytes[1024..1028] == *b"late" || bytes[1024..1028] == [0; 4])
+    );
+}
+
+/// What a drawn crash gives is one of what every crash gives, and the same for the same seed.
+#[test]
+fn a_crash_drawn_from_a_seed_is_one_that_can_happen() {
+    let mut file = grown(8 * SECTOR);
+    for (at, byte) in [(0, 1), (700, 2), (1500, 3), (3000, 4), (700, 5)] {
+        file.write(at, &[byte; 40]).expect("written");
+    }
+    let every = crash::every(&file, LIMIT).expect("some");
+    for seed in 0..200 {
+        let one = crash::drawn(&file, seed);
+        assert!(every.contains(&one), "seed {seed} gave a file no crash leaves");
+        assert_eq!(one, crash::drawn(&file, seed));
+    }
+    assert!(crash::how_many(&file, 3).is_none());
+}
+
+/// Linux: a sync that fails writes some of what was dirty and marks the rest clean. The next sync succeeds and
+/// does not write it, and it is read back as written until the system lets it go.
+#[test]
+fn a_failed_sync_as_linux_has_it_loses_what_it_marked_clean() {
+    let mut lost_one = false;
+    for seed in 0..64 {
+        let mut file = grown(8 * SECTOR);
+        file.sync_as(Syncing::AsLinux);
+        for sector in 0..8 {
+            file.write((sector * SECTOR) as u64, &[9; 8]).expect("written");
+        }
+        file.refuse(hardwood_sim::Refusing { seed, sync: 1, ..Default::default() });
+        assert!(file.sync().is_err(), "the sync fails");
+        file.refuse_no_more();
+        file.sync().expect("the next sync succeeds");
+        assert!(file.bytes().chunks(SECTOR).all(|sector| sector[..8] == [9; 8]), "read back as written");
+        // Nothing is left unsynced, so every crash leaves what is on the medium: some sectors never written.
+        let after = crash::every(&file, LIMIT).expect("one");
+        assert_eq!(after, vec![file.synced().to_vec()]);
+        let missing = file.synced().chunks(SECTOR).filter(|sector| sector[..8] != [9; 8]).count();
+        lost_one |= missing > 0;
+        file.evict();
+        assert_eq!(file.bytes(), file.synced(), "once let go, what is read is what the medium has");
+    }
+    assert!(lost_one, "no seed lost a sector");
+}
+
+/// A sync that lies writes nothing, and every crash may still lose all of it.
+#[test]
+fn a_sync_that_lies_leaves_everything_to_be_lost() {
+    let mut file = grown(2 * SECTOR);
+    file.sync_as(Syncing::Lies);
+    file.write(0, b"said to be safe").expect("written");
+    file.sync().expect("it says so");
+    let every = crash::every(&file, LIMIT).expect("two");
+    assert!(every.iter().any(|bytes| bytes[..4] == [0; 4]), "nothing was lost");
+}
+
+/// A crash is not asked of a file that kept nothing for one.
+#[test]
+#[should_panic(expected = "does not keep")]
+fn a_crash_of_a_file_that_keeps_none_is_refused() {
+    let mut file = Sim::new();
+    file.grow(SECTOR as u64).expect("grows");
+    file.write(0, b"x").expect("written");
+    let _ = crash::every(&file, LIMIT);
+}
+
+/// The file is still held to the seam's contract.
+#[test]
+fn the_crashing_file_keeps_the_contract() {
+    for seed in 0..50 {
+        let mut file = Sim::new();
+        file.keep_crashes();
+        hardwood_sim::contract::holds_for(file, seed, 300);
+    }
+}
