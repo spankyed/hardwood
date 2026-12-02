@@ -5,19 +5,26 @@
 //! as a seed says. A run of the kernel on it can be made again exactly, and a check can read afterward what the
 //! kernel did and what a sync had covered.
 //!
-//! **What it is at stage 1, and no more.** A tree and a page store need a file that is read, written, grown and
-//! synced, and error paths that are taken. So this refuses: a read, a write, a grow or a sync says no and has done
-//! nothing, as the seam's contract says a refused call has. What it does not do yet is lie or lose: a write that
-//! is kept in part, a sync that fails having written some, writes that are gone after a crash, a process that
-//! dies. Those break a commit protocol, and arrive with one, at stage 2.
+//! **Refusing.** A read, a write, a grow or a sync says no and has done nothing, as the seam's contract says a
+//! refused call has, as a seed says or as a check asks.
 //!
-//! **What a refused sync is here.** The contract lets a sync that fails leave any part of what was written on
-//! the medium. Here it leaves none: what [`Sim::synced`] gives is as it was. The rest of what the contract allows
-//! is stage 2's.
+//! **Crashing** ([`crash`]). What a crash leaves of a file is what was synced, and of everything written since, any
+//! part a sector at a time: each sector is as the last sync left it or as any write since left it, and the file is
+//! as long as the last sync left it or as any grow since made it. That is what a system promises and no more, and
+//! [`crash::every`] gives each such file where they are few enough, and [`crash::drawn`] one from a seed. A file
+//! keeps what a crash needs only once told to ([`Sim::keep_crashes`]), so a long run that never syncs keeps nothing
+//! more than it did.
+//!
+//! **Syncs that fail and syncs that lie** ([`Syncing`]). A sync refused here writes nothing, unless the file is
+//! told to fail as Linux does: then it writes some of what was dirty, marks the rest clean without writing it, and
+//! the next sync succeeds with those bytes never written. They are still read back until [`Sim::evict`] says the
+//! system has let them go. A sync that lies says it wrote and wrote nothing.
 
 pub mod contract;
+pub mod crash;
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hardwood_kernel::system::{Fault, File};
 
@@ -108,6 +115,23 @@ impl Refusing {
 /// the kernel runs on.
 pub const EIO: i32 = 5;
 
+/// How many bytes a write reaches the medium in at once: a crash keeps all of a sector as one write left it or
+/// none of it. 512, the least any disk the kernel runs on writes, so that what holds here holds of every larger one.
+pub const SECTOR: usize = 512;
+
+/// What a sync does when it does not do what it should.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Syncing {
+    /// A refused sync writes nothing and changes nothing: it can be asked again. As stage 1's checks have it.
+    #[default]
+    Refused,
+    /// A refused sync writes some of what was dirty and marks the rest clean without writing it, as Linux does: the
+    /// next sync succeeds and does not write them, and they are read back as written until [`Sim::evict`].
+    AsLinux,
+    /// Every sync says it wrote, and writes nothing: a device that lies.
+    Lies,
+}
+
 /// What only a `&self` call changes: the log, and where the refusals have got to.
 #[derive(Clone, Debug)]
 struct Kept {
@@ -124,6 +148,16 @@ struct Kept {
 pub struct Sim {
     bytes: Vec<u8>,
     synced: Vec<u8>,
+    /// Each sector written since the last sync that wrote it, and every way a write since has left it, in order.
+    unsynced: BTreeMap<u64, Vec<Vec<u8>>>,
+    /// Every length the file has had since the last sync, that one first.
+    lengths: Vec<u64>,
+    /// Sectors a failed sync marked clean and did not write: read as written until they are let go.
+    dropped: BTreeSet<u64>,
+    syncing: Syncing,
+    /// Whether every write since a sync is kept, for a crash to choose among. Off, a crash cannot be asked of
+    /// the file, and a run that never syncs keeps nothing it does not need.
+    keeps_crashes: bool,
     refusing: Refusing,
     /// Whether refusing by the seed is held off for now.
     held_off: bool,
@@ -145,7 +179,18 @@ impl Sim {
     /// An empty file that refuses as `refusing` says.
     pub fn refusing(refusing: Refusing) -> Sim {
         let kept = Kept { log: Vec::new(), drawn: refusing.seed, next: Vec::new(), after: None };
-        Sim { bytes: Vec::new(), synced: Vec::new(), refusing, held_off: false, kept: RefCell::new(kept) }
+        Sim {
+            bytes: Vec::new(),
+            synced: Vec::new(),
+            unsynced: BTreeMap::new(),
+            lengths: vec![0],
+            dropped: BTreeSet::new(),
+            syncing: Syncing::default(),
+            keeps_crashes: false,
+            refusing,
+            held_off: false,
+            kept: RefCell::new(kept),
+        }
     }
 
     /// Refuse from here as `refusing` says, its seed begun afresh. What was to be refused next by request still is.
@@ -190,9 +235,93 @@ impl Sim {
         &self.bytes
     }
 
-    /// The file as the last sync that was not refused left it: empty if there has been none.
+    /// What is surely on the medium: everything a sync has written. Empty if nothing has been.
     pub fn synced(&self) -> &[u8] {
         &self.synced
+    }
+
+    /// Keep, from here, what a crash may leave of every write. Asked of a file that has been written and not
+    /// synced, a crash is then of what was written from here on, the rest taken as on the medium.
+    pub fn keep_crashes(&mut self) {
+        self.keeps_crashes = true;
+    }
+
+    /// What a sync does when it does not do what it should, from here.
+    pub fn sync_as(&mut self, syncing: Syncing) {
+        self.syncing = syncing;
+    }
+
+    /// The system lets go of what it held of the file and did not write: a sector a failed sync dropped is read
+    /// from here as the medium has it.
+    pub fn evict(&mut self) {
+        for sector in std::mem::take(&mut self.dropped) {
+            let (start, end) = self.sector(sector);
+            let end = end.min(self.bytes.len());
+            for at in start..end {
+                self.bytes[at] = self.synced.get(at).copied().unwrap_or(0);
+            }
+        }
+    }
+
+    /// The bytes a sector spans.
+    fn sector(&self, sector: u64) -> (usize, usize) {
+        let start = sector as usize * SECTOR;
+        (start, start + SECTOR)
+    }
+
+    /// The sector as the file now has it, as many bytes of it as the file has.
+    fn sector_now(&self, sector: u64) -> Vec<u8> {
+        let (start, end) = self.sector(sector);
+        self.bytes[start..end.min(self.bytes.len())].to_vec()
+    }
+
+    /// Write `sector`, as the file now has it, to the medium.
+    fn put_on_the_medium(&mut self, sector: u64) {
+        let (start, end) = self.sector(sector);
+        let end = end.min(self.bytes.len());
+        if self.synced.len() < end {
+            self.synced.resize(end, 0);
+        }
+        self.synced[start..end].copy_from_slice(&self.bytes[start..end]);
+    }
+
+    /// Every sector written and not yet synced, and how many ways each can be after a crash: as the medium has
+    /// it, or as each write since left it.
+    pub(crate) fn ways(&self) -> (Vec<u64>, Vec<usize>) {
+        let sectors: Vec<u64> = self.unsynced.keys().copied().collect();
+        let ways = self.unsynced.values().map(|versions| versions.len() + 1).collect();
+        (sectors, ways)
+    }
+
+    /// The file after a crash: as long as the `length`th length it has had since its last sync, and each sector
+    /// written since as the medium had it (`0`) or as the write that many after the sync left it.
+    pub(crate) fn after_a_crash(&self, length: usize, versions: &[usize]) -> Vec<u8> {
+        let len = self.lengths[length] as usize;
+        let mut bytes = self.synced.clone();
+        bytes.resize(len, 0);
+        for ((sector, written), version) in self.unsynced.iter().zip(versions) {
+            if *version == 0 {
+                continue;
+            }
+            let start = *sector as usize * SECTOR;
+            let left = &written[*version - 1];
+            for (at, byte) in left.iter().enumerate() {
+                if let Some(into) = bytes.get_mut(start + at) {
+                    *into = *byte;
+                }
+            }
+        }
+        bytes
+    }
+
+    /// Whether it keeps what a crash may leave.
+    pub(crate) fn keeps_crashes(&self) -> bool {
+        self.keeps_crashes
+    }
+
+    /// How many lengths the file has had since its last sync.
+    pub(crate) fn lengths(&self) -> usize {
+        self.lengths.len()
     }
 
     /// Everything asked, in order, and whether each was done.
@@ -285,9 +414,19 @@ impl File for Sim {
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
         let at_fault = Fault::past_the_end(at, bytes.len(), self.len());
         let may = self.may(Call::Write, at_fault, Fault::Io(EIO));
-        if may.is_ok() {
+        if may.is_ok() && !bytes.is_empty() {
             let start = at as usize;
             self.bytes[start..start + bytes.len()].copy_from_slice(bytes);
+            let (first, last) = (at / SECTOR as u64, (at + bytes.len() as u64 - 1) / SECTOR as u64);
+            for sector in first..=last {
+                self.dropped.remove(&sector);
+                if self.keeps_crashes {
+                    let now = self.sector_now(sector);
+                    self.unsynced.entry(sector).or_default().push(now);
+                } else {
+                    self.unsynced.entry(sector).or_default();
+                }
+            }
         }
         self.did(Asked::Write { at, bytes: bytes.to_vec() }, may)
     }
@@ -300,14 +439,40 @@ impl File for Sim {
         let may = self.may(Call::Grow, at_fault, Fault::Full);
         if let (Ok(()), Some(len)) = (may, fits) {
             self.bytes.resize(len, 0);
+            if self.lengths.last() != Some(&(len as u64)) {
+                self.lengths.push(len as u64);
+            }
         }
         self.did(Asked::Grow { len }, may)
     }
 
     fn sync(&mut self) -> Result<(), Fault> {
         let may = self.may(Call::Sync, None, Fault::Io(EIO));
-        if may.is_ok() {
-            self.synced.clone_from(&self.bytes);
+        match (may, self.syncing) {
+            (Ok(()), Syncing::Lies) => {}
+            (Ok(()), _) => {
+                // What is dirty is written. A sector a failed sync dropped is not: it is clean to the system.
+                for sector in std::mem::take(&mut self.unsynced).into_keys() {
+                    self.put_on_the_medium(sector);
+                }
+                self.synced.resize(self.bytes.len(), 0);
+                self.lengths = vec![self.bytes.len() as u64];
+            }
+            (Err(_), Syncing::AsLinux) => {
+                // Some of what was dirty is written, as a seed says, and the rest is marked clean unwritten.
+                let mut drawn = self.kept.borrow().drawn;
+                for sector in std::mem::take(&mut self.unsynced).into_keys() {
+                    drawn = drawn.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    if drawn >> 63 == 1 {
+                        self.put_on_the_medium(sector);
+                    } else {
+                        self.dropped.insert(sector);
+                    }
+                }
+                self.kept.get_mut().drawn = drawn;
+                // Whether the length reached the medium is not known: a crash may still leave any of them.
+            }
+            (Err(_), _) => {}
         }
         self.did(Asked::Sync, may)
     }
