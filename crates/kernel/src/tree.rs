@@ -63,7 +63,8 @@ use hardwood_format::branch::{self, Branch, Child};
 use hardwood_format::catalog;
 pub use hardwood_format::catalog::{Field, Layout};
 use hardwood_format::file::Database;
-use hardwood_format::hash::Blake3;
+use hardwood_format::hash::{Blake3, Hash128};
+use hardwood_format::journal::Op;
 use hardwood_format::leaf::{self, Cell, Leaf, Limits, Part, Spill};
 use hardwood_format::page::{self, Kind};
 use hardwood_format::seq::Seq;
@@ -282,8 +283,85 @@ struct Write {
     /// The trees it has touched, and those it has taken away, which are `None`. The rest are as the commit it
     /// began from has them.
     trees: BTreeMap<Bytes, Option<Tree>>,
-    /// What the trees were when each mark was set, the first set first.
-    marks: Vec<BTreeMap<Bytes, Option<Tree>>>,
+    /// What it has done, in order: what its journal record says, for replay to do again.
+    done: Vec<Done>,
+    /// What the trees were when each mark was set, and how much had been done, the first set first.
+    marks: Vec<(BTreeMap<Bytes, Option<Tree>>, usize)>,
+}
+
+/// One thing a write did, as its journal record says it: what replay does again. A delete of a key that is not
+/// there, a range delete that took nothing and a drop of a tree that is not there changed nothing, and are not
+/// here.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Done {
+    /// A value put under a key.
+    Put {
+        /// The tree.
+        tree: Bytes,
+        /// The key.
+        key: Bytes,
+        /// The value.
+        value: Bytes,
+    },
+    /// A key taken away.
+    Delete {
+        /// The tree.
+        tree: Bytes,
+        /// The key.
+        key: Bytes,
+    },
+    /// Every key of a range taken away.
+    DeleteRange {
+        /// The tree.
+        tree: Bytes,
+        /// The range.
+        range: Range,
+    },
+    /// A tree made.
+    Create {
+        /// Its name.
+        tree: Bytes,
+        /// Its layout.
+        layout: Layout,
+    },
+    /// A tree taken away.
+    Drop {
+        /// Its name.
+        tree: Bytes,
+    },
+    /// A tree given another name.
+    Rename {
+        /// The name it had.
+        from: Bytes,
+        /// The name it has.
+        to: Bytes,
+    },
+    /// Two trees given what each other held.
+    Swap {
+        /// One.
+        one: Bytes,
+        /// The other.
+        other: Bytes,
+    },
+}
+
+impl Done {
+    /// As a journal record carries it.
+    #[must_use]
+    pub fn op(&self) -> Op<'_> {
+        fn bound(bound: &Bound<Bytes>) -> Bound<&[u8]> {
+            bound.as_ref().map(Vec::as_slice)
+        }
+        match self {
+            Done::Put { tree, key, value } => Op::Put { tree, key, value },
+            Done::Delete { tree, key } => Op::Delete { tree, key },
+            Done::DeleteRange { tree, range } => Op::DeleteRange { tree, start: bound(&range.0), end: bound(&range.1) },
+            Done::Create { tree, layout } => Op::Create { tree, layout: *layout },
+            Done::Drop { tree } => Op::Drop { tree },
+            Done::Rename { from, to } => Op::Rename { from, to },
+            Done::Swap { one, other } => Op::Swap { one, other },
+        }
+    }
 }
 
 /// A commit: the root of its catalog, if it has any tree, how many levels the catalog has, and where what it
@@ -477,6 +555,29 @@ impl<F: File> Db<F> {
         })
     }
 
+    /// The database a file another process made holds, with nothing yet known of what is committed in it: the
+    /// commits it has are [followed](Db::follow) as the lock file says them.
+    ///
+    /// # Errors
+    ///
+    /// What [`Store::open`] refuses.
+    pub fn open(file: F) -> Result<Db<F>, Error> {
+        let store = Store::open(file)?;
+        let none = Commit { seq: Seq::NONE, catalog: None, height: 0, space: None };
+        Ok(Db {
+            store,
+            kept: Kept::new(KEEPS),
+            commits: vec![none],
+            held: BTreeMap::new(),
+            handles: 0,
+            write: None,
+            space: Space::new(),
+            dropped: Vec::new(),
+            plan: Plan::default(),
+            put_off: 0,
+        })
+    }
+
     /// The page store, for a check to look at.
     #[must_use]
     pub fn store(&self) -> &Store<F> {
@@ -552,7 +653,7 @@ impl<F: File> Db<F> {
         if self.write.is_some() {
             return Err(Error::WriteOpen);
         }
-        self.write = Some(Write { seq, trees: BTreeMap::new(), marks: Vec::new() });
+        self.write = Some(Write { seq, trees: BTreeMap::new(), done: Vec::new(), marks: Vec::new() });
         Ok(())
     }
 
@@ -1186,7 +1287,24 @@ impl<F: File> Db<F> {
             return Err(Error::FieldUnsound);
         }
         self.set(tree, Some(Tree::new(self.making(), layout)));
+        self.did(Done::Create { tree: tree.to_vec(), layout });
         Ok(())
+    }
+
+    /// Say what the write that is open did.
+    fn did(&mut self, done: Done) {
+        if let Some(write) = self.write.as_mut() {
+            write.done.push(done);
+        }
+    }
+
+    /// What the write that is open has done, in order: what its journal record is to say.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`].
+    pub fn done(&self) -> Result<&[Done], Error> {
+        Ok(&self.write.as_ref().ok_or(Error::NoWrite)?.done)
     }
 
     /// Take a tree away, with everything in it. Whether it was there.
@@ -1198,6 +1316,7 @@ impl<F: File> Db<F> {
         let was = self.there(tree)?;
         if was {
             self.set(tree, None);
+            self.did(Done::Drop { tree: tree.to_vec() });
         }
         Ok(was)
     }
@@ -1215,6 +1334,7 @@ impl<F: File> Db<F> {
         }
         self.set(from, None);
         self.set(to, Some(moved));
+        self.did(Done::Rename { from: from.to_vec(), to: to.to_vec() });
         Ok(())
     }
 
@@ -1230,6 +1350,7 @@ impl<F: File> Db<F> {
         };
         self.set(one, Some(others));
         self.set(other, Some(held));
+        self.did(Done::Swap { one: one.to_vec(), other: other.to_vec() });
         Ok(())
     }
 
@@ -1252,6 +1373,7 @@ impl<F: File> Db<F> {
             (held.root, held.height) = (Some(root), height);
             was
         })?;
+        self.did(Done::Put { tree: tree.to_vec(), key: key.to_vec(), value: value.to_vec() });
         Ok(was.unwrap_or(false))
     }
 
@@ -1300,7 +1422,11 @@ impl<F: File> Db<F> {
                 None => Ok(false),
             }
         })?;
-        Ok(was.unwrap_or(false))
+        let was = was.unwrap_or(false);
+        if was {
+            self.did(Done::Delete { tree: tree.to_vec(), key: key.to_vec() });
+        }
+        Ok(was)
     }
 
     /// Take every key of a range away, and say how many there were.
@@ -1329,7 +1455,63 @@ impl<F: File> Db<F> {
                 None => Ok(0),
             }
         })?;
-        Ok(gone.unwrap_or(0))
+        let gone = gone.unwrap_or(0);
+        if gone > 0 {
+            self.did(Done::DeleteRange { tree: tree.to_vec(), range: range.clone() });
+        }
+        Ok(gone)
+    }
+
+    /// Do again what a journal record says was done: what replay is.
+    ///
+    /// # Errors
+    ///
+    /// What the call it is would answer; and [`Error::NotTheTree`] for an epoch's end, which is no write's to
+    /// do but the epoch commit's.
+    pub fn apply(&mut self, op: &Op<'_>) -> Result<(), Error> {
+        let range = |start: Bound<&[u8]>, end: Bound<&[u8]>| (start.map(<[u8]>::to_vec), end.map(<[u8]>::to_vec));
+        match *op {
+            Op::Put { tree, key, value } => self.put(tree, key, value).map(|_| ()),
+            Op::Delete { tree, key } => self.delete(tree, key).map(|_| ()),
+            Op::DeleteRange { tree, start, end } => self.delete_range(tree, &range(start, end)).map(|_| ()),
+            Op::Create { tree, layout } => self.create_tree(tree, layout),
+            Op::Drop { tree } => self.drop_tree(tree).map(|_| ()),
+            Op::Rename { from, to } => self.rename(from, to),
+            Op::Swap { one, other } => self.swap(one, other),
+            Op::Ended { .. } => Err(Error::NotTheTree(Malformed::Reserved)),
+        }
+    }
+
+    /// The content hash of every tree as of a commit: the wrapping sum of each tree's, least significant byte
+    /// first. What a commit's record carries, and replay is held to.
+    ///
+    /// # Errors
+    ///
+    /// What reading the catalog can answer, and [`Error::NoWrite`] and [`Error::NoSuchHold`].
+    pub fn content(&mut self, at: At) -> Result<Hash128, Error> {
+        let mut sum = 0u128;
+        for tree in self.trees(at)? {
+            sum = sum.wrapping_add(self.content_hash(at, &tree)?);
+        }
+        Ok(sum.to_le_bytes())
+    }
+
+    /// Have the newest commit be one another process made and published: its sequence number, its catalog's
+    /// root and how many levels it has, and where what it says of the space is. The space is loaded from there.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WriteOpen`] if a write is open, and what [`Db::adopt_space`] answers. Nothing is then changed.
+    pub fn follow(&mut self, seq: Seq, catalog: Option<(Child, u8)>, space: Option<Spill>) -> Result<(), Error> {
+        if self.write.is_some() {
+            return Err(Error::WriteOpen);
+        }
+        if let Some(space) = space {
+            self.adopt_space(space)?;
+        }
+        let (catalog, height) = catalog.map_or((None, 0), |(child, height)| (Some(Under::new(child, &[])), height));
+        self.commits.push(Commit { seq, catalog, height, space });
+        Ok(())
     }
 
     /// Set a mark, and say its number: one more than the marks there are.
@@ -1343,7 +1525,7 @@ impl<F: File> Db<F> {
     /// [`Error::NoWrite`].
     pub fn savepoint(&mut self) -> Result<usize, Error> {
         let write = self.write.as_mut().ok_or(Error::NoWrite)?;
-        write.marks.push(write.trees.clone());
+        write.marks.push((write.trees.clone(), write.done.len()));
         Ok(write.marks.len())
     }
 
@@ -1358,7 +1540,9 @@ impl<F: File> Db<F> {
             return Err(Error::NoSuchMark);
         }
         write.marks.truncate(mark);
-        write.trees = write.marks.pop().unwrap_or_default();
+        let (trees, done) = write.marks.pop().unwrap_or_default();
+        write.trees = trees;
+        write.done.truncate(done);
         Ok(())
     }
 
