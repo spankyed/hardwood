@@ -243,3 +243,35 @@ fn a_session_whose_epoch_has_no_place_left_begins_the_next_where_it_stands() {
     assert_eq!(again, rows);
     assert_eq!(opened.lock_file().pending_epoch(), Some(3));
 }
+
+/// A process that joined while the session's epoch had places left, and writes after another took the last, begins
+/// the next epoch itself: its write is the next epoch's second commit, and a recovery after comes to the same.
+#[test]
+fn a_process_that_joined_before_the_last_place_begins_the_next_epoch_when_it_writes() {
+    let (machine, mut first) = made();
+    first.transact(|db| db.put(b"t", b"a", b"1")).expect("it is committed");
+    let mut second = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    let lock = first.lock_file();
+    let in_use = lock.state().in_use;
+    let mut words = lock.words(in_use);
+    words.committed = Seq::new(1, u32::MAX - 1);
+    lock.write_words(in_use, &words);
+    lock.store_committed(words.committed);
+    let (last, _) = first.transact(|db| db.put(b"t", b"b", b"2")).expect("it is committed");
+    assert_eq!(last, Seq::new(1, u32::MAX));
+    let (next, _) = second.transact(|db| db.put(b"t", b"c", b"3")).expect("it is committed");
+    assert_eq!(next, Seq::new(2, 2));
+    assert_eq!(second.tree().ends(At::Newest), Ok(vec![(1, u32::MAX, 2)]));
+    // The first, still in epoch 1 as it knows it, follows into epoch 2.
+    let (after, _) = first.transact(|db| db.put(b"t", b"d", b"4")).expect("it is committed");
+    assert_eq!(after, Seq::new(2, 3));
+    let all = (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+    let rows = first.tree().scan(At::Newest, b"t", &all, false, 9);
+    assert_eq!(first.sync(), Ok(after));
+    drop((first, second));
+    machine.restart(0);
+    let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+    assert_eq!(opened.lock_file().committed(), after);
+    assert_eq!(opened.tree().scan(At::Newest, b"t", &all, false, 9), rows);
+    assert_eq!(opened.tree().ends(At::Newest), Ok(vec![(1, u32::MAX, 2)]));
+}
