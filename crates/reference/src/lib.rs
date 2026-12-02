@@ -29,6 +29,14 @@
 //!   of is refused, so a summary is of every row and never of some. A summed field is at most eight bytes, so
 //!   that its sum is sixteen and cannot wrap; one whose least and greatest are kept is at most sixteen.
 //!
+//! **A crash, and what a recovery may open to.** A commit is acknowledged durable when a caller is told it is, and
+//! that is [`Reference::acknowledged`]. A crash may take every commit after the newest acknowledged one, and no
+//! more: a recovery opens to the state some commit left, one of [`Reference::may_open_to`], and to no state that
+//! is part of one commit and part of another. Which of them it is, is the system's to say. So a check of a crash
+//! reads the recovered database whole, finds which commit's state it is ([`Reference::state`] of each), and
+//! goes on from there with [`Reference::recovered_to`]: every write, hold and mark is gone with the processes
+//! that had them, and the next commit takes the number after that one.
+//!
 //! **What is not here yet:** the block maximum for postings, which arrives with its user at stage 4.
 
 #![no_std]
@@ -444,6 +452,9 @@ impl Tree {
 /// Every tree, by name.
 type Trees = BTreeMap<Name, Tree>;
 
+/// What one commit left, whole: each tree's name, what it keeps a summary of, and its rows in order.
+pub type State = Vec<(Name, Layout, Vec<(Key, Value)>)>;
+
 /// A write that is open: the trees as it has them, and as they were at each mark.
 #[derive(Clone, Debug)]
 struct Write {
@@ -461,6 +472,13 @@ pub struct Reference {
     /// The number of the newest commit, and what it left.
     number: u64,
     newest: Trees,
+    /// What every commit since the last recovery left, by its number from that recovery's: what a crash may
+    /// take the database back to.
+    history: Vec<Trees>,
+    /// How many commits of `history` there were before its first: the commit a recovery opened to.
+    from: u64,
+    /// The newest commit a caller was told is durable.
+    durable: u64,
     /// What each handle holds.
     held: BTreeMap<u64, Trees>,
     handles: u64,
@@ -470,7 +488,74 @@ pub struct Reference {
 impl Reference {
     /// A database with nothing committed.
     pub fn new(lift: fn(&[u8], &[u8]) -> u128) -> Reference {
-        Reference { lift, number: 0, newest: Trees::new(), held: BTreeMap::new(), handles: 0, write: None }
+        Reference {
+            lift,
+            number: 0,
+            newest: Trees::new(),
+            history: alloc::vec![Trees::new()],
+            from: 0,
+            durable: 0,
+            held: BTreeMap::new(),
+            handles: 0,
+            write: None,
+        }
+    }
+
+    /// A caller was told that commit `number`, and so every commit before it, is durable.
+    ///
+    /// # Panics
+    ///
+    /// If there is no such commit yet.
+    pub fn acknowledged(&mut self, number: u64) {
+        assert!(number <= self.number, "commit {number} is acknowledged, and the newest is {}", self.number);
+        self.durable = self.durable.max(number);
+    }
+
+    /// The newest commit a caller has been told is durable.
+    pub fn durable(&self) -> u64 {
+        self.durable
+    }
+
+    /// The commits a recovery after a crash may open to: the newest acknowledged durable, every one after it, and
+    /// none before.
+    pub fn may_open_to(&self) -> core::ops::RangeInclusive<u64> {
+        self.durable..=self.number
+    }
+
+    /// What commit `number` left, whole: each tree's name, what it keeps a summary of, and its rows in order.
+    /// Nothing for a commit a crash can no longer take the database back to.
+    pub fn state(&self, number: u64) -> Option<State> {
+        let at = usize::try_from(number.checked_sub(self.from)?).ok()?;
+        let trees = self.history.get(at)?;
+        Some(
+            trees
+                .iter()
+                .map(|(name, tree)| (name.clone(), tree.layout, tree.rows.clone().into_iter().collect()))
+                .collect(),
+        )
+    }
+
+    /// The database is as a recovery left it: as commit `number` left it. Every write, hold and mark went with
+    /// the processes that had them; the next commit takes the number after this one, and only this commit and
+    /// later ones can be opened to after the next crash.
+    ///
+    /// # Panics
+    ///
+    /// If `number` is not one a recovery may open to: before the newest acknowledged durable, or never made.
+    pub fn recovered_to(&mut self, number: u64) {
+        assert!(
+            self.may_open_to().contains(&number),
+            "a recovery opened to commit {number}, outside {:?}",
+            self.may_open_to()
+        );
+        let trees = self.history[(number - self.from) as usize].clone();
+        self.newest = trees.clone();
+        self.number = number;
+        self.history = alloc::vec![trees];
+        self.from = number;
+        self.durable = number;
+        self.held.clear();
+        self.write = None;
     }
 
     /// The number of the newest commit.
@@ -547,6 +632,7 @@ impl Reference {
             Op::Commit => {
                 let write = self.write.take().ok_or(Refusal::NoWrite)?;
                 self.newest = write.trees;
+                self.history.push(self.newest.clone());
                 self.number += 1;
                 Answer::Committed(self.number)
             }
