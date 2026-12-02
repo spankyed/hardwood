@@ -13,7 +13,9 @@ tail, sealed into the next segment, read from the newest run. The lock file's me
 A commit by any process is made through them (`kernel::commit`): the writer lock, the in-progress word, the record
 as the commit point, the commit published by a switch, and a dead writer's commit mended; and a sync publishes as durable
 what its process vouches for, appending again what it cannot. A new database begins its first epoch with an
-epoch record and an epoch commit, and a number is answered durable, lost or not yet by its own epoch. [Stage 1](#stage-1) says what was built, what it found and what it
+epoch record and an epoch commit, and a number is answered durable, lost or not yet by its own epoch. A checkpoint
+is taken as design.md's steps say, its record naming its commit's roots and space, and the one before the newest
+is held and the journal kept from its commit's record. [Stage 1](#stage-1) says what was built, what it found and what it
 changed. Beside it are the repository itself (the ledger of claims, the rules for what each crate may see, one
 command that checks all of it: [repository.md](repository.md)), the protocol models of stage 0, its probes, which
 pass on Linux, macOS and Windows (`crates/probes`), and its nine readings in `records/`:
