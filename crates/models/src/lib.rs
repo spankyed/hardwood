@@ -9,6 +9,7 @@
 //! - [`session`]: which process recovers at open and which joins, under two locks.
 //! - [`poison`]: recovery after a failed sync, with processes still attached.
 //! - [`failed_sync`]: what a sync that fails leaves unwritten, and how nothing is acknowledged on it.
+//! - [`publish`]: how a commit is published in the lock file, with its writer dying at any step.
 //! - [`reclaim`]: when a page may be reused, under readers, leases, the checkpoint and retained roots.
 //! - [`stamps`]: what `changed_since` may conclude from a stamp.
 //!
@@ -25,6 +26,7 @@ pub mod failed_sync;
 pub mod journal;
 pub mod poison;
 pub mod progress;
+pub mod publish;
 pub mod reclaim;
 pub mod session;
 pub mod staging;
