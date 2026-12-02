@@ -114,10 +114,12 @@ fn run(seed: u64) -> Ran {
         parts.push(Box::new(move |process: &mut Process| {
             let mut drawn = Drawn::new(seed.wrapping_mul(31) ^ reader);
             let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
-            for _ in 0..4 {
+            for _ in 0..12 {
                 let Ok(mut snapshot) = hold.read() else { continue };
                 // Held for many reads, so that commits, checkpoints and the clock pass while it is.
-                for _ in 0..10 + drawn.below(40) {
+                // Some snapshots for one read, so that many are begun while the writer commits; the rest held long.
+                let reads = if drawn.once_in(2) { 1 } else { 10 + drawn.below(40) };
+                for _ in 0..reads {
                     let asked = if drawn.once_in(3) {
                         let from = key(drawn.below(KEYS));
                         let range = (Bound::Included(from.clone()), Bound::Unbounded);
