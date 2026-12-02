@@ -116,3 +116,18 @@ fn an_epoch_s_end_is_done_again_from_its_record() {
     assert_eq!(db.ends(At::Newest), Ok(vec![(3, 77, 4)]));
     assert_eq!(db.get(At::Newest, EPOCHS, &3u32.to_be_bytes()), Ok(Some([0, 0, 0, 77, 0, 0, 0, 4].to_vec())));
 }
+
+/// An epoch that reached the history and whose end is not believed yet is not yet answered: the epoch commit of
+/// its own epoch, which ended the one before, says nothing against it.
+#[test]
+fn a_number_of_an_epoch_whose_end_is_not_believed_yet_is_not_yet_answered() {
+    let (_machine, mut hold) = made();
+    hold.begin_epoch(2, Some((1, 1))).expect("it begins");
+    let (two, _) = hold.transact(|db| db.put(b"t", b"k", b"v")).expect("it is committed");
+    assert_eq!(hold.sync(), Ok(two));
+    hold.begin_epoch(3, Some((2, 2))).expect("it begins");
+    // Epoch 3's commit is not durable: only epoch 2's, which ended epoch 1, is believed.
+    assert_eq!(hold.durable(two), Ok(Durability::NotYet));
+    assert_eq!(hold.sync(), Ok(Seq::new(3, 1)));
+    assert_eq!(hold.durable(two), Ok(Durability::Durable));
+}
