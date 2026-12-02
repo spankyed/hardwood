@@ -78,7 +78,7 @@ impl Child {
     /// How many bytes one is stored in.
     pub const BYTES: usize = PageNumber::BYTES + 4 + 8 + 8 + 8 + 16;
 
-    fn write(&self, into: &mut [u8]) {
+    pub(crate) fn write(&self, into: &mut [u8]) {
         into[..6].copy_from_slice(&self.page.to_bytes());
         into[6..10].copy_from_slice(&self.checksum.to_le_bytes());
         into[10..18].copy_from_slice(&self.stamp.to_bytes());
@@ -87,7 +87,7 @@ impl Child {
         into[34..50].copy_from_slice(&self.hash);
     }
 
-    fn read(from: &[u8; Child::BYTES]) -> Child {
+    pub(crate) fn read(from: &[u8; Child::BYTES]) -> Child {
         let (mut page, mut hash) = ([0; PageNumber::BYTES], [0; 16]);
         page.copy_from_slice(&from[..6]);
         hash.copy_from_slice(&from[34..]);

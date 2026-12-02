@@ -14,6 +14,7 @@
 //! - [`leaf`]: keys in order and what is under each.
 //! - [`catalog`]: what the tree of named trees holds of each tree.
 //! - [`branch`]: separators in order, and the page each leads to with what is known of everything under it.
+//! - [`journal`]: a segment's header, and the records the segments hold.
 
 #![no_std]
 
@@ -21,6 +22,7 @@ pub mod branch;
 pub mod catalog;
 pub mod file;
 pub mod hash;
+pub mod journal;
 pub mod leaf;
 pub mod page;
 pub mod seq;
@@ -61,6 +63,12 @@ pub enum Malformed {
     OutOfPage,
     /// Something is longer than the layout lets it be.
     OverLimit,
+    /// The file does not begin as a segment of the journal does.
+    NotAJournal,
+    /// The record says it is of a kind there is not.
+    RecordKind(u8),
+    /// An operation in a record says it is of a kind there is not.
+    OpKind(u8),
 }
 
 /// A page's number: its place in the data file, in pages. It is 48 bits, which no file reaches.
@@ -112,6 +120,9 @@ impl core::fmt::Display for Malformed {
             Malformed::NotA(kind) => write!(f, "not a {kind:?}"),
             Malformed::OutOfPage => write!(f, "something the page says lies within it does not"),
             Malformed::OverLimit => write!(f, "something is longer than the layout lets it be"),
+            Malformed::NotAJournal => write!(f, "not a segment of a journal"),
+            Malformed::RecordKind(kind) => write!(f, "a record of kind {kind}"),
+            Malformed::OpKind(kind) => write!(f, "an operation of kind {kind}"),
         }
     }
 }
