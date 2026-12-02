@@ -21,7 +21,9 @@ given by a writer's look when it is starting and marked expired once its lease r
 and reads the commit the root word names. A sync that fails poisons the session, and a process recovers it with
 the others attached: the stretch appended again, a new epoch begun and synced, and the generation raised, which
 expires every other process until it attaches again. A transaction larger than a record is a series of records,
-parts and then its commit. [Stage 1](#stage-1) says what was built, what it found and what it
+parts and then its commit. A read can record every range it touches, a commit says what it changed, and a process
+reads the commits after one it has seen with what each changed, or asks the stamps whether a range changed since a
+commit. [Stage 1](#stage-1) says what was built, what it found and what it
 changed. Beside it are the repository itself (the ledger of claims, the rules for what each crate may see, one
 command that checks all of it: [repository.md](repository.md)), the protocol models of stage 0, its probes, which
 pass on Linux, macOS and Windows (`crates/probes`), and its nine readings in `records/`:
@@ -483,9 +485,9 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   searches that, and a changed leaf's content hash is summed again from its rows when it is written.
   `space.every-page-accounted` says where every page is and nothing of how many a tree should need: no claim
   says that yet. Stage 5, where reads are held to LMDB's and the format is fixed.
-- **The interval stamp and the commit a root was last swapped at.** A page written by a commit says so of every
-  entry in it, which is more than changed and never less, and the catalog's `swapped` is not kept yet. Stage 3,
-  with `changed_since`, which is what reads them.
+- **An interval stamp moves for every entry of a branch written.** A page written by a commit says so of every
+  entry in it, which is more than changed and never less: `changed_since` then says yes for some ranges that did
+  not change, which costs a read again. Stage 5, where what a watch costs is read.
 - **The tree is held to LMDB on macOS and Linux, and not on Windows.** LMDB is linked where elmdb v2 links it,
   and `tree.matches-lmdb` is held by a check that is compiled only there (`crates/checks/tests/lmdb.rs`). On
   Windows the same operations are held to the reference alone. Stage 5, whose gate is of three systems: LMDB
