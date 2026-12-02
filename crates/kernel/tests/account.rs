@@ -507,12 +507,13 @@ fn a_page_that_gives_way_is_accounted_for_whoever_wrote_it() {
             assert_eq!(db.put(b"t", &row(29_999), b"another"), Ok(true));
         }
         assert_eq!(db.delete_range(b"t", &(Bound::Unbounded, Bound::Included(row(15_000)))), Ok(15_001));
-        let number = db.commit().expect("it is committed");
+        let written = db.store().file().asked(hardwood_sim::Call::Write).0;
+        db.commit().expect("it is committed");
         let holds = BTreeMap::from([(handle, 2)]);
-        let newest = accounted(&db, &holds, said);
+        accounted(&db, &holds, said);
         // Left as it was, the last branch is not read to be joined to a branch that holds nothing, and not
-        // written again: the commit writes the catalog's page and no other.
-        let wrote = newest.values().filter(|stamp| **stamp == Seq::new(1, number as u32)).count();
+        // written again to give way at once: the commit writes the catalog's page and no other.
+        let wrote = db.store().file().asked(hardwood_sim::Call::Write).0 - written;
         assert!(touched || wrote == 1, "{said}: the commit wrote {wrote} pages");
         let last = if touched { b"another".to_vec() } else { vec![29_999u32 as u8; 200] };
         assert_eq!(
