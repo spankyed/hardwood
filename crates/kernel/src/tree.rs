@@ -1273,6 +1273,61 @@ impl<F: File> Db<F> {
         })
     }
 
+    /// Whether the keys of `range` in `tree` may hold other than they held as of commit `since`: no only where they
+    /// cannot (`docs/design.md`, Change detection; the model of stamps, `stamps.rs`). A tree made, swapped or named
+    /// again since has changed. Otherwise every subtree whose page is stamped no later than `since`, and whose entry's
+    /// interval stamp is no later either, is passed over unread, and a leaf that is newer has changed: a leaf is one
+    /// unit, and an entry whose interval moved is one unit, so it may say yes for a range that did not change, which
+    /// costs a read again and nothing else. A tree that is not there, or has no rows, may have changed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::trees`].
+    pub fn changed_since(&mut self, at: At, tree: &[u8], range: &Range, since: Seq) -> Result<bool, Error> {
+        self.reading(at, tree, |db, tree| {
+            let Some(tree) = tree else { return Ok(true) };
+            if tree.created > since || tree.swapped > since {
+                return Ok(true);
+            }
+            match &tree.root {
+                Some(root) => db.changed_under(root, tree.height, range, since),
+                None => Ok(true),
+            }
+        })
+    }
+
+    fn changed_under(&mut self, node: &Node, level: u8, range: &Range, since: Seq) -> Result<bool, Error> {
+        let Node::Page(child) = node else {
+            // In memory: written by the write that is open, after every commit.
+            return Ok(true);
+        };
+        if child.stamp <= since && child.interval <= since {
+            return Ok(false);
+        }
+        if level <= 1 {
+            return Ok(true);
+        }
+        let Node::Branch(entries, _) = self.load(child, level)? else { return Ok(true) };
+        let first = match &range.0 {
+            Bound::Included(key) | Bound::Excluded(key) => Self::under(&entries, key),
+            Bound::Unbounded => 0,
+        };
+        for (at, (separator, entry)) in entries.iter().enumerate().skip(first) {
+            let past = match &range.1 {
+                Bound::Included(end) => at > first && separator > end,
+                Bound::Excluded(end) => at > first && separator >= end,
+                Bound::Unbounded => false,
+            };
+            if past {
+                break;
+            }
+            if self.changed_under(entry, level - 1, range, since)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Record from here on what every read touches ([`crate::tracked`]), forgetting what was recorded before.
     pub fn track(&mut self) {
         self.tracking = Some(Ranges::new());
@@ -1580,6 +1635,8 @@ impl<F: File> Db<F> {
             return Err(Error::TreeThere);
         }
         self.set(from, None);
+        // Under its new name it is a root this commit did not write: what was under that name is not what is.
+        let moved = Tree { swapped: self.making(), ..moved };
         self.set(to, Some(moved));
         self.did(Done::Rename { from: from.to_vec(), to: to.to_vec() });
         Ok(())
@@ -1595,8 +1652,10 @@ impl<F: File> Db<F> {
         let (Some(held), Some(others)) = (self.fetch(one)?, self.fetch(other)?) else {
             return Err(Error::NoSuchTree);
         };
-        self.set(one, Some(others));
-        self.set(other, Some(held));
+        // Each name has a root this commit did not write there.
+        let now = self.making();
+        self.set(one, Some(Tree { swapped: now, ..others }));
+        self.set(other, Some(Tree { swapped: now, ..held }));
         self.did(Done::Swap { one: one.to_vec(), other: other.to_vec() });
         Ok(())
     }

@@ -184,3 +184,63 @@ fn a_process_reads_the_commits_after_one_it_has_seen_with_what_each_changed() {
     }
     assert_eq!(watcher.changes(seen).expect("read"), None, "the journal no longer holds every commit after it");
 }
+
+/// Where `changed_since(range, S)` says no, the range holds what it held at S, after leaves emptied, ranges cut
+/// out, trees dropped, made again, named again and swapped (`stamp.covers-change`): over commits drawn from a seed,
+/// each held, and every range asked of each held one.
+#[test]
+fn where_changed_since_says_no_the_range_holds_what_it_held() {
+    let (mut unchanged, mut asked) = (0, 0);
+    for seed in 1..=60u64 {
+        let mut drawn = Drawn(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+        // Enough rows that trees have branches, and leaves that are left alone.
+        db.begin().expect("no write is open");
+        for tree in [b"a", b"b", b"c"] {
+            for n in 0..400u32 {
+                db.put(tree, format!("k{n:04}").as_bytes(), &[7; 30]).expect("it is put");
+            }
+        }
+        db.commit().expect("it is committed");
+        let mut held = Vec::new();
+        for _ in 0..12 {
+            held.push((db.hold(), db.seq(At::Newest).expect("it is there")));
+            db.begin().expect("no write is open");
+            for _ in 0..1 + drawn.below(4) {
+                let tree = drawn.tree();
+                let key = format!("k{:04}", drawn.below(400)).into_bytes();
+                let _ = match drawn.below(12) {
+                    0..=5 => db.put(&tree, &key, &[drawn.below(9) as u8; 30]).map(|_| ()),
+                    6 | 7 => db.delete(&tree, &key).map(|_| ()),
+                    8 => {
+                        let end = format!("k{:04}", drawn.below(400)).into_bytes();
+                        db.delete_range(&tree, &(Bound::Included(key), Bound::Excluded(end))).map(|_| ())
+                    }
+                    9 => db.drop_tree(&tree).map(|_| ()),
+                    10 => db.rename(&tree, &drawn.tree()),
+                    _ => db.swap(&tree, &drawn.tree()),
+                };
+            }
+            db.commit().expect("it is committed");
+        }
+        for (handle, since) in &held {
+            for tree in [b"a", b"b", b"c"] {
+                for _ in 0..6 {
+                    let start = format!("k{:04}", drawn.below(400)).into_bytes();
+                    let end = format!("k{:04}", drawn.below(400)).into_bytes();
+                    let range = (Bound::Included(start), Bound::Included(end));
+                    asked += 1;
+                    if db.changed_since(At::Newest, tree, &range, *since).expect("it answers") {
+                        continue;
+                    }
+                    unchanged += 1;
+                    let then = db.scan(At::Held(*handle), tree, &range, false, usize::MAX);
+                    let now = db.scan(At::Newest, tree, &range, false, usize::MAX);
+                    assert_eq!(then, now, "seed {seed}: {tree:?} {range:?} since {since:?} said unchanged");
+                }
+            }
+        }
+    }
+    // It says no often enough to be worth asking, and not always.
+    assert!(unchanged > asked / 10 && unchanged < asked, "{unchanged} of {asked} said unchanged");
+}
