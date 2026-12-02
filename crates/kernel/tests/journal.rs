@@ -187,6 +187,35 @@ fn what_is_past_the_tail_is_dead_and_written_over() {
 }
 
 #[test]
+fn a_whole_commit_a_dead_writer_left_past_the_tail_is_read_from_the_tail_and_a_torn_one_is_not() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    journal.append(&mut process, commit(1), 1, Seq::NONE, &put(b"one")).expect("it is appended");
+    // The tail as it was published, and a writer that appended a part and its commit and died before publishing.
+    let (tail, chain) = (journal.tail(), journal.chain());
+    journal.append(&mut process, Kind::Part, 1, Seq::NONE, &put(b"part")).expect("it is appended");
+    let end = journal.append(&mut process, commit(2), 1, Seq::NONE, &put(b"two")).expect("it is appended");
+    let after = (journal.tail(), journal.chain());
+    let mut process = machine.process();
+    let mut next = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    next.at(tail, chain);
+    let read = read_all(&mut next, &mut process);
+    assert_eq!(read.iter().map(|(_, kind, _)| *kind).collect::<Vec<_>>(), [Kind::Part, commit(2)]);
+    assert_eq!((next.tail(), next.chain()), after);
+    // The same commit with its last byte not written is not whole: the reading ends before it.
+    let mut segment = process.segment(0, false).expect("the system answers").expect("it is there");
+    let last = after.0.at - 1;
+    let mut byte = [0];
+    segment.copy_out(last, &mut byte).expect("it is read");
+    segment.write(last, &[byte[0] ^ 1]).expect("it is written");
+    next.at(tail, chain);
+    let read = read_all(&mut next, &mut process);
+    assert_eq!(read.iter().map(|(_, kind, _)| *kind).collect::<Vec<_>>(), [Kind::Part]);
+    assert_eq!(next.tail(), end);
+}
+
+#[test]
 fn a_transaction_gone_over_across_a_seal_leaves_nothing_read_in_the_segment_after() {
     let machine = Machine::new();
     let mut process = machine.process();
