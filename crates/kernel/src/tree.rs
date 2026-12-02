@@ -346,6 +346,25 @@ pub enum Done {
 }
 
 impl Done {
+    /// What a journal record's operation did, owned: none for an epoch's end, which is no write's.
+    #[must_use]
+    pub fn of(op: &Op<'_>) -> Option<Done> {
+        let owned = |bytes: &[u8]| bytes.to_vec();
+        let bound = |bound: Bound<&[u8]>| bound.map(<[u8]>::to_vec);
+        Some(match *op {
+            Op::Put { tree, key, value } => Done::Put { tree: owned(tree), key: owned(key), value: owned(value) },
+            Op::Delete { tree, key } => Done::Delete { tree: owned(tree), key: owned(key) },
+            Op::DeleteRange { tree, start, end } => {
+                Done::DeleteRange { tree: owned(tree), range: (bound(start), bound(end)) }
+            }
+            Op::Create { tree, layout } => Done::Create { tree: owned(tree), layout },
+            Op::Drop { tree } => Done::Drop { tree: owned(tree) },
+            Op::Rename { from, to } => Done::Rename { from: owned(from), to: owned(to) },
+            Op::Swap { one, other } => Done::Swap { one: owned(one), other: owned(other) },
+            Op::Ended { .. } => return None,
+        })
+    }
+
     /// As a journal record carries it.
     #[must_use]
     pub fn op(&self) -> Op<'_> {
@@ -693,8 +712,8 @@ impl<F: File> Db<F> {
         self.reclaim_before(self.commits[self.commits.len() - 1].seq);
     }
 
-    /// Make free what no commit that is held can read, `newest` being the newest commit: one being made counts,
-    /// since what it stops using is what it is made without.
+    /// Make free what no commit that is held can read, `newest` being the newest commit that is published: not
+    /// one being made, whose pages are not yet what anyone reads, and whose writer may die before they are.
     fn reclaim_before(&mut self, newest: Seq) {
         // Nothing is held that is newer than the newest commit, so the oldest held is the oldest there is.
         let held = self.held.values().map(|at| self.commits[*at].seq).min();
@@ -2158,7 +2177,13 @@ impl<F: File> Db<F> {
     /// writing that fails leaves every run it took free, which they were: nothing that is read has a page in
     /// them.
     fn commit_of(&mut self, write: &Write) -> Result<u64, Error> {
-        // As the space was, for a commit refused at its last step to leave as it found it.
+        // Free what the commits up to the newest stopped using, before this one takes its pages. What this one
+        // stops using is read by the newest, which is what every reader and every other writer knows of until
+        // this one is published, and whose writer may die before it is: it waits for the next commit.
+        let newest = self.commits[self.commits.len() - 1].seq;
+        self.reclaim_before(newest);
+        // As the space was, for a commit refused at its last step to leave as it found it: freed is free whether
+        // or not the commit is made.
         let was = (self.space.clone(), self.dropped.clone(), self.store.end());
         self.plan = Plan { counting: true, ..Plan::default() };
         let counted = self.build(write);
@@ -2187,8 +2212,9 @@ impl<F: File> Db<F> {
             let size = self.store.page_size() as u64;
             self.space.queue(number, (was.page.get(), was.len.div_ceil(size)));
         }
+        // What is read of what was dropped waits under the commit that dropped it, which may be one nothing holds.
         self.walk_dropped();
-        self.reclaim_before(write.seq);
+        self.reclaim_before(newest);
         let written = match self.write_space() {
             Ok(written) => written,
             Err(refused) => {
@@ -2245,8 +2271,25 @@ impl<F: File> Db<F> {
     /// [`Error::NotTheTree`] for bytes that are not what their hash says or not a file's space, and what the
     /// page store refuses. The space is then as it was.
     pub fn adopt_space(&mut self, spill: Spill) -> Result<(), Error> {
-        let bytes = self.spilled(&spill)?;
-        let read = hardwood_format::space::read(&bytes)?;
+        // It is past the end this process knew of when another process wrote it there, and the end it says is in
+        // it: its own pages are given out first, to be read.
+        let end = self.store.end();
+        let pages = spill.len.div_ceil(self.store.page_size() as u64);
+        self.store.given_out(end.max(spill.page.get().saturating_add(pages)))?;
+        let bytes = match self.spilled(&spill) {
+            Ok(bytes) => bytes,
+            Err(refused) => {
+                self.store.given_out(end)?;
+                return Err(refused);
+            }
+        };
+        let read = match hardwood_format::space::read(&bytes) {
+            Ok(read) => read,
+            Err(why) => {
+                self.store.given_out(end)?;
+                return Err(why.into());
+            }
+        };
         let mut space = Space::new();
         read.free().for_each(|extent| space.give(extent));
         read.waiting().for_each(|(commit, extent)| space.queue(commit, extent));

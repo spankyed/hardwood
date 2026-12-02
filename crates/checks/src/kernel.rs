@@ -137,12 +137,14 @@ impl Kernel {
             true => Ok(()),
             false => Err(format!("page {page} waits twice: the second time {why}")),
         };
-        // Nothing waits that nothing holds. What a commit stopped using is wanted by the commits before it, so
-        // it waits only while one of those is held: its commit's number is past the oldest commit held, or the
-        // newest if none is.
+        // Nothing waits that nothing holds, but what the newest commit stopped using, which the next commit
+        // frees. What a commit stopped using is wanted by the commits before it, so it waits only while one of
+        // those is held: its commit's number is past the oldest commit held, or the newest if none is.
         let oldest = self.oldest_held();
+        let newest_seq = u64::from_le_bytes(self.db.seq(tree::At::Newest).expect("it is there").to_bytes());
         for (commit, (first, pages)) in space.queued() {
-            if commit <= oldest {
+            // What the newest commit stopped using waits for the next, which frees it.
+            if commit <= oldest && commit != newest_seq {
                 return Err(format!(
                     "pages {first} to {} wait for commit {commit}, and the oldest commit held is {oldest}",
                     first + pages
