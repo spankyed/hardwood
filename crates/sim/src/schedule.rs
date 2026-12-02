@@ -1,0 +1,421 @@
+//! Several processes on one machine, one running at a time, in an order drawn from a seed.
+//!
+//! Each process is a thread of the check's, and the kernel in it is the kernel as it ships: single-threaded, and
+//! unaware that anything else runs. What makes it one process among several is the machine's [`Turns`]: at every
+//! call of the seam the process gives up the turn, and the schedule chooses from a seed who goes next. So two
+//! processes interleave at the grain of the seam's calls, which is the only grain at which they meet, and a run is
+//! made again exactly from its seed, whatever the threads' own timing.
+//!
+//! **What the schedule does to them:**
+//!
+//! - **It kills.** A process dies at a call by its turn never coming back: no line of it runs after, no error is
+//!   handed back, nothing is let go. Which call is said by [`Deaths`]. A process that dies in a write of several
+//!   sectors may leave any number of them written.
+//! - **It lets go of the dead's locks**, each at a turn it chooses, as a system does some time after a death.
+//! - **It wakes sleepers.** A process that waits for a lock or a word sleeps until something has changed since it
+//!   began to, and now and then is woken for nothing, as a wait may be.
+//! - **It finds what never ends.** If every process that lives is asleep and nothing has changed, none will wake:
+//!   the run ends there with that as its finding.
+//! - **It moves the clock**, by a lease's length at a turn now and then, so that a stall is one step.
+//!
+//! When a run is over the dead are unwound, with a payload of their own, and what that runs of them changes
+//! nothing: a dead process's calls do nothing (`machine`).
+
+use std::collections::BTreeMap;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+
+use hardwood_kernel::system::System;
+
+use crate::machine::{Machine, Process, Turns};
+
+/// The payload a dead process's thread is unwound with once a run is over.
+pub struct Died;
+
+/// When processes die.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Deaths {
+    /// None.
+    None,
+    /// The process started `nth` (from zero) dies at its call numbered `call` (from zero), if it makes that many.
+    At {
+        /// Which process, in the order the run was given them.
+        nth: usize,
+        /// Which of its calls.
+        call: u64,
+    },
+    /// Each call of every process is its death one time in this many, by the seed, until `most` have died.
+    OneIn {
+        /// How seldom.
+        one_in: u64,
+        /// How many may.
+        most: usize,
+    },
+}
+
+/// What came of a run.
+#[derive(Debug, Default)]
+pub struct Outcome {
+    /// Each process, by its number, and what became of it.
+    pub ended: BTreeMap<u64, Ended>,
+    /// What the run found, if anything: a process that panicked, or every process asleep with nothing to wake one.
+    pub finding: Option<String>,
+    /// How many turns were taken in all.
+    pub turns: u64,
+    /// The turns, in order: whose each was.
+    pub trace: Vec<u64>,
+}
+
+/// What became of one process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// It ran to its end.
+    Finished,
+    /// It died at its call of this number.
+    Died(u64),
+    /// It was asleep when the run ended with nothing to wake it.
+    Asleep,
+    /// It panicked: a check inside it failed.
+    Panicked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Is {
+    /// Waiting for its first turn.
+    Starting,
+    /// Wants a turn.
+    Ready,
+    /// Asleep since the change of this number: it is woken only by a later one, or for nothing.
+    Asleep(u64),
+    Over(Ended),
+}
+
+struct Inner {
+    drawn: u64,
+    deaths: Deaths,
+    died: usize,
+    /// The process whose turn it is, if any.
+    running: Option<u64>,
+    is: BTreeMap<u64, Is>,
+    /// The processes in the order they were given, for `Deaths::At`.
+    order: Vec<u64>,
+    calls: BTreeMap<u64, u64>,
+    /// Bumped by every turn: something may have changed.
+    changes: u64,
+    over: bool,
+    outcome: Outcome,
+}
+
+impl Inner {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.drawn = self.drawn.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.drawn;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (mixed ^ (mixed >> 31)) % bound.max(1)
+    }
+
+    /// Whether `process` dies at the call it is about to make.
+    fn dies(&mut self, process: u64) -> bool {
+        let call = self.calls.get(&process).copied().unwrap_or(0);
+        match self.deaths.clone() {
+            Deaths::None => false,
+            Deaths::At { nth, call: at } => self.order.get(nth) == Some(&process) && call == at,
+            Deaths::OneIn { one_in, most } => self.died < most && self.below(one_in) == 0,
+        }
+    }
+
+    /// Choose who goes next, and do what the world does between turns. `None` when nothing can go.
+    fn choose(&mut self, machine: &Machine) -> Option<u64> {
+        // The system lets go of a lock of the dead now and then, and the clock moves.
+        let held = machine.held_by_the_dead();
+        if !held.is_empty() && self.below(3) == 0 {
+            let (lock, process) = held[self.below(held.len() as u64) as usize];
+            machine.let_go(lock, process);
+            self.changes += 1;
+        }
+        if self.below(16) == 0 {
+            machine.advance(30_000);
+            self.changes += 1;
+        }
+        let changes = self.changes;
+        let mut can: Vec<u64> = Vec::new();
+        let mut woken_for_nothing: Vec<u64> = Vec::new();
+        for (process, is) in &self.is {
+            match is {
+                Is::Starting | Is::Ready => can.push(*process),
+                Is::Asleep(since) if *since < changes => can.push(*process),
+                Is::Asleep(_) => woken_for_nothing.push(*process),
+                Is::Over(_) => {}
+            }
+        }
+        if can.is_empty() && !woken_for_nothing.is_empty() {
+            // Every process that lives is asleep and nothing has changed since each slept. A lock of the dead may
+            // yet be let go, and that would change something.
+            if let Some(&(lock, process)) = machine.held_by_the_dead().first() {
+                machine.let_go(lock, process);
+                self.changes += 1;
+                return self.choose(machine);
+            }
+            for process in woken_for_nothing {
+                self.is.insert(process, Is::Over(Ended::Asleep));
+            }
+            let asleep: Vec<String> =
+                self.is.iter().filter(|(_, is)| **is == Is::Over(Ended::Asleep)).map(|(p, _)| p.to_string()).collect();
+            self.outcome.finding.get_or_insert_with(|| {
+                format!("processes {} sleep, and nothing that runs could wake them", asleep.join(", "))
+            });
+            return None;
+        }
+        // Now and then one asleep is woken though nothing changed, as a wait may return for no reason.
+        if !woken_for_nothing.is_empty() && self.below(20) == 0 {
+            can.push(woken_for_nothing[self.below(woken_for_nothing.len() as u64) as usize]);
+        }
+        if can.is_empty() {
+            return None;
+        }
+        Some(can[self.below(can.len() as u64) as usize])
+    }
+}
+
+/// A schedule: what decides, for a machine, who runs at each turn.
+pub struct Schedule {
+    inner: Mutex<Inner>,
+    turned: Condvar,
+}
+
+impl Schedule {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Hand the turn on from `process`, and wait until it comes back to it, or the run is over.
+    fn hand_on<'a>(
+        &'a self,
+        machine: &Machine,
+        mut inner: MutexGuard<'a, Inner>,
+        process: u64,
+    ) -> MutexGuard<'a, Inner> {
+        let next = inner.choose(machine);
+        inner.running = next;
+        if next.is_none() {
+            inner.over = true;
+        }
+        self.turned.notify_all();
+        while inner.running != Some(process) && !inner.over {
+            inner = self.turned.wait(inner).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        inner
+    }
+
+    /// End a thread that the run is over for: it is unwound, and what that runs of it does nothing.
+    fn unwind(machine: &Machine, process: u64) -> ! {
+        machine.kill(process);
+        panic::resume_unwind(Box::new(Died))
+    }
+
+    /// The process dies at this turn: marked so, and its turn never comes back.
+    fn die<'a>(&'a self, machine: &Machine, mut inner: MutexGuard<'a, Inner>, process: u64) -> ! {
+        let call = inner.calls.get(&process).copied().unwrap_or(0);
+        inner.died += 1;
+        inner.is.insert(process, Is::Over(Ended::Died(call)));
+        machine.kill(process);
+        inner.changes += 1;
+        self.park_dead(machine, inner, process)
+    }
+
+    /// A dead process: it hands the turn on if it has it, and its thread waits for the run to be over and is
+    /// then unwound.
+    fn park_dead<'a>(&'a self, machine: &Machine, mut inner: MutexGuard<'a, Inner>, process: u64) -> ! {
+        if inner.running == Some(process) {
+            let next = inner.choose(machine);
+            inner.running = next;
+            if next.is_none() {
+                inner.over = true;
+            }
+            self.turned.notify_all();
+        }
+        while !inner.over {
+            inner = self.turned.wait(inner).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        drop(inner);
+        Schedule::unwind(machine, process)
+    }
+
+    /// A process found dead at its turn, killed by a death in a write or from outside the run.
+    fn found_dead<'a>(&'a self, machine: &Machine, mut inner: MutexGuard<'a, Inner>, process: u64) -> ! {
+        if !matches!(inner.is.get(&process), Some(Is::Over(_))) {
+            let call = inner.calls.get(&process).copied().unwrap_or(0);
+            inner.is.insert(process, Is::Over(Ended::Died(call)));
+        }
+        inner.changes += 1;
+        self.park_dead(machine, inner, process)
+    }
+}
+
+impl Turns for Schedule {
+    fn turn(&self, machine: &Machine, process: u64) {
+        if thread::panicking() {
+            // A dead process's code runs only as it is unwound, and its calls do nothing.
+            return;
+        }
+        let mut inner = self.lock();
+        if !machine.is_alive(process) {
+            self.found_dead(machine, inner, process);
+        }
+        if inner.over {
+            drop(inner);
+            Schedule::unwind(machine, process);
+        }
+        if inner.dies(process) {
+            self.die(machine, inner, process);
+        }
+        *inner.calls.entry(process).or_default() += 1;
+        inner.changes += 1;
+        inner.outcome.turns += 1;
+        inner.outcome.trace.push(process);
+        inner.is.insert(process, Is::Ready);
+        let inner = self.hand_on(machine, inner, process);
+        if inner.over {
+            drop(inner);
+            Schedule::unwind(machine, process);
+        }
+    }
+
+    fn sleep(&self, machine: &Machine, process: u64, _ready: &dyn Fn(&Machine) -> bool) {
+        if thread::panicking() {
+            return;
+        }
+        let mut inner = self.lock();
+        if !machine.is_alive(process) {
+            self.found_dead(machine, inner, process);
+        }
+        let since = inner.changes;
+        inner.is.insert(process, Is::Asleep(since));
+        let inner = self.hand_on(machine, inner, process);
+        if inner.over {
+            drop(inner);
+            Schedule::unwind(machine, process);
+        }
+    }
+
+    fn dies_writing(&self, machine: &Machine, process: u64, sectors: usize) -> Option<usize> {
+        if thread::panicking() || !machine.is_alive(process) {
+            return None;
+        }
+        let mut inner = self.lock();
+        // A death at a numbered call is a death at its turn, before the call: only a death drawn from the seed
+        // falls inside a write.
+        if !matches!(inner.deaths, Deaths::OneIn { .. }) || !inner.dies(process) {
+            return None;
+        }
+        // It dies in this write: the system had taken some of its sectors, from none to all but one. Its next turn
+        // is its death.
+        let taken = inner.below(sectors as u64) as usize;
+        let call = inner.calls.get(&process).copied().unwrap_or(0);
+        inner.died += 1;
+        inner.is.insert(process, Is::Over(Ended::Died(call)));
+        Some(taken)
+    }
+}
+
+/// A process's part in a run: what it does with the system it is given.
+pub type Part = Box<dyn FnOnce(&mut Process) + Send>;
+
+/// Run `parts` on `machine`, each as a process of its own, one at a time in an order drawn from `seed`, dying as
+/// `deaths` says. Returns once every process has ended, died, or slept with nothing to wake it.
+///
+/// # Panics
+///
+/// If a thread cannot be started.
+pub fn run(machine: &Machine, seed: u64, deaths: Deaths, parts: Vec<Part>) -> Outcome {
+    let schedule = Arc::new(Schedule {
+        inner: Mutex::new(Inner {
+            drawn: seed,
+            deaths,
+            died: 0,
+            running: None,
+            is: BTreeMap::new(),
+            order: Vec::new(),
+            calls: BTreeMap::new(),
+            changes: 0,
+            over: false,
+            outcome: Outcome::default(),
+        }),
+        turned: Condvar::new(),
+    });
+    let on = machine.with_turns(schedule.clone());
+    let mut threads = Vec::new();
+    {
+        let mut inner = schedule.lock();
+        for part in parts {
+            let mut process = on.process();
+            let number = process.me();
+            inner.is.insert(number, Is::Starting);
+            inner.order.push(number);
+            let schedule = schedule.clone();
+            let on = on.clone();
+            let thread = thread::Builder::new()
+                .name(format!("process {number}"))
+                .spawn(move || {
+                    // Its first turn, before any of its calls.
+                    {
+                        let mut inner = schedule.lock();
+                        while inner.running != Some(number) && !inner.over {
+                            inner = schedule.turned.wait(inner).unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        if inner.over {
+                            return;
+                        }
+                    }
+                    let ran = panic::catch_unwind(AssertUnwindSafe(|| part(&mut process)));
+                    let mut inner = schedule.lock();
+                    match ran {
+                        Ok(()) => {
+                            inner.is.insert(number, Is::Over(Ended::Finished));
+                        }
+                        Err(payload) if payload.is::<Died>() => {}
+                        Err(payload) => {
+                            let said = payload
+                                .downcast_ref::<String>()
+                                .cloned()
+                                .or_else(|| payload.downcast_ref::<&str>().map(|said| (*said).to_string()))
+                                .unwrap_or_default();
+                            inner.outcome.finding.get_or_insert(format!("process {number} panicked: {said}"));
+                            inner.is.insert(number, Is::Over(Ended::Panicked));
+                            on.kill(number);
+                        }
+                    }
+                    if inner.running == Some(number) {
+                        inner.changes += 1;
+                        let next = inner.choose(&on);
+                        inner.running = next;
+                        if next.is_none() {
+                            inner.over = true;
+                        }
+                        schedule.turned.notify_all();
+                    }
+                })
+                .expect("a thread starts");
+            threads.push((number, thread));
+        }
+        let first = inner.choose(&on);
+        inner.running = first;
+        inner.over = first.is_none();
+        schedule.turned.notify_all();
+    }
+    for (_, thread) in threads {
+        let _ = thread.join();
+    }
+    let mut inner = schedule.lock();
+    let mut outcome = std::mem::take(&mut inner.outcome);
+    for (process, is) in &inner.is {
+        let ended = match is {
+            Is::Over(ended) => *ended,
+            Is::Starting | Is::Ready | Is::Asleep(_) => Ended::Asleep,
+        };
+        outcome.ended.insert(*process, ended);
+    }
+    outcome
+}

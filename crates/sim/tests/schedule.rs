@@ -1,0 +1,220 @@
+//! The schedule held to what it is for: processes that interleave at every call, die at any call (inside a
+//! write too), sleep until something changes, and are found when none can wake.
+
+use hardwood_kernel::system::{File, How, Lock, Shared, System};
+use hardwood_sim::machine::{Machine, Name, Process};
+use hardwood_sim::schedule::{self, Deaths, Ended, Outcome, Part};
+
+/// Each process adds one to a word `times` times, by a load and then a store: not whole.
+fn adders(times: u64, whole: bool) -> Vec<Part> {
+    (0..2)
+        .map(|_| -> Part {
+            Box::new(move |process: &mut Process| {
+                let words = process.shared(1).expect("made");
+                for _ in 0..times {
+                    if whole {
+                        let _ = words.add(0, 1);
+                    } else {
+                        let held = words.load(0);
+                        words.store(0, held + 1);
+                    }
+                }
+            })
+        })
+        .collect()
+}
+
+/// What the first word holds, read by a process of the check's own, once the run is over.
+fn total(machine: &Machine) -> u64 {
+    total_of(machine, 1)
+}
+
+fn total_of(machine: &Machine, words: usize) -> u64 {
+    let mut reader = machine.process();
+    reader.shared(words).expect("there").load(0)
+}
+
+/// Two processes that load and store are interleaved between the two, so some seed loses an add; with a whole
+/// add none does. So the schedule does put another process between two calls of one.
+#[test]
+fn processes_are_interleaved_between_any_two_calls() {
+    let mut lost = false;
+    for seed in 0..64 {
+        let machine = Machine::new();
+        let outcome = schedule::run(&machine, seed, Deaths::None, adders(5, false));
+        assert!(outcome.finding.is_none(), "seed {seed}: {:?}", outcome.finding);
+        lost |= total(&machine) < 10;
+        let machine = Machine::new();
+        schedule::run(&machine, seed, Deaths::None, adders(5, true));
+        assert_eq!(total(&machine), 10, "seed {seed}: a whole add is lost");
+    }
+    assert!(lost, "no seed put one process between another's load and store");
+}
+
+/// The same seed gives the same run.
+#[test]
+fn a_run_is_made_again_from_its_seed() {
+    for seed in 0..16 {
+        let traced = |seed| {
+            let machine = Machine::new();
+            let outcome = schedule::run(&machine, seed, Deaths::OneIn { one_in: 7, most: 1 }, adders(6, false));
+            (outcome.trace, outcome.ended, total(&machine))
+        };
+        assert_eq!(traced(seed), traced(seed), "seed {seed}");
+    }
+}
+
+/// A process told to die at a call does: nothing of it runs from that call on, and the other goes on.
+#[test]
+fn a_process_dies_at_any_call_and_nothing_of_it_runs_after() {
+    // A process of five adders makes six calls: the memory, then five adds.
+    for call in 0..6 {
+        let machine = Machine::new();
+        let outcome = schedule::run(&machine, 3, Deaths::At { nth: 0, call }, adders(5, true));
+        let ended: Vec<Ended> = outcome.ended.values().copied().collect();
+        assert_eq!(ended[0], Ended::Died(call), "it died at call {call}");
+        assert_eq!(ended[1], Ended::Finished);
+        // Its first call makes the memory, and each after is one whole add: so many are done, and no more.
+        let done = call.saturating_sub(1);
+        assert_eq!(total(&machine), 5 + done, "call {call}");
+    }
+    // Told to die at a call it never makes, it finishes.
+    let machine = Machine::new();
+    let outcome = schedule::run(&machine, 3, Deaths::At { nth: 0, call: 6 }, adders(5, true));
+    assert!(outcome.ended.values().all(|ended| *ended == Ended::Finished));
+}
+
+/// A process that dies in a write of several sectors leaves some of them written and not the rest, in what
+/// every process reads and not only on the medium.
+#[test]
+fn a_death_inside_a_write_tears_it_where_the_process_left_it() {
+    let mut torn = false;
+    for seed in 0..200 {
+        let machine = Machine::new();
+        let writer: Part = Box::new(|process: &mut Process| {
+            let mut data = process.data().expect("made");
+            data.grow(4 * 512).expect("grown");
+            let _ = data.write(0, &[9; 4 * 512]);
+        });
+        let outcome = schedule::run(&machine, seed, Deaths::OneIn { one_in: 3, most: 1 }, vec![writer]);
+        let Some(bytes) = machine.bytes(Name::Data) else { continue };
+        if bytes.len() < 4 * 512 || !matches!(outcome.ended.values().next(), Some(Ended::Died(_))) {
+            continue;
+        }
+        let written: Vec<bool> = bytes.chunks(512).map(|sector| sector[0] == 9).collect();
+        // Written sectors come first: a write is taken from its start.
+        assert!(written.windows(2).all(|pair| pair[0] || !pair[1]), "seed {seed}: {written:?}");
+        torn |= written.contains(&true) && written.contains(&false);
+    }
+    assert!(torn, "no death tore a write");
+}
+
+/// Two processes that each hold one lock and wait for the other's never wake: the run says so and ends.
+#[test]
+fn processes_that_wait_for_each_other_are_found() {
+    let crossed = |first: Lock, second: Lock| -> Part {
+        Box::new(move |process: &mut Process| {
+            assert_eq!(process.lock(first, How::Exclusive, true), Ok(true));
+            let _ = process.lock(second, How::Exclusive, true);
+        })
+    };
+    let (mut found, mut both) = (false, false);
+    for seed in 0..32 {
+        let machine = Machine::new();
+        let outcome = schedule::run(
+            &machine,
+            seed,
+            Deaths::None,
+            vec![crossed(Lock::Writer, Lock::Recovery), crossed(Lock::Recovery, Lock::Writer)],
+        );
+        if let Some(finding) = &outcome.finding {
+            // Either both hold one and wait for the other's, or one took both and ended holding them.
+            assert!(finding.contains("nothing that runs could wake them"), "{finding}");
+            let asleep = outcome.ended.values().filter(|ended| **ended == Ended::Asleep).count();
+            assert!(asleep >= 1, "seed {seed}: {:?}", outcome.ended);
+            found = true;
+            both |= asleep == 2;
+        } else {
+            panic!("seed {seed}: neither lets go, so one must be left waiting");
+        }
+    }
+    assert!(found && both, "no seed crossed the locks");
+}
+
+/// A lock waited for is given once it is let go, and a dead process's lock once the system lets it go: every
+/// process that waits gets it, and does what it holds it for alone.
+#[test]
+fn a_lock_that_is_waited_for_is_given_and_held_alone() {
+    // `alone` checks that no other is inside while it is: true unless one may die inside and leave its mark.
+    let holder = |alone: bool| -> Part {
+        Box::new(move |process: &mut Process| {
+            let words = process.shared(2).expect("made");
+            for _ in 0..3 {
+                assert_eq!(process.lock(Lock::Writer, How::Exclusive, true), Ok(true));
+                let inside = words.add(1, 1);
+                assert!(!alone || inside == 0, "another holds it");
+                words.store(0, words.load(0) + 1);
+                let _ = words.add(1, u64::MAX);
+                process.unlock(Lock::Writer).expect("let go");
+            }
+        })
+    };
+    for seed in 0..48 {
+        let machine = Machine::new();
+        let outcome = schedule::run(&machine, seed, Deaths::None, vec![holder(true), holder(true), holder(true)]);
+        assert!(outcome.finding.is_none(), "seed {seed}: {:?}", outcome.finding);
+        assert_eq!(total_of(&machine, 2), 9, "seed {seed}");
+    }
+    // One dies holding it; the system lets it go in time and the others finish.
+    let mut died_holding = false;
+    for seed in 0..48 {
+        let machine = Machine::new();
+        let outcome = schedule::run(
+            &machine,
+            seed,
+            Deaths::OneIn { one_in: 6, most: 1 },
+            vec![holder(false), holder(false), holder(false)],
+        );
+        assert!(outcome.finding.is_none(), "seed {seed}: {:?}", outcome.finding);
+        let finished = outcome.ended.values().filter(|ended| **ended == Ended::Finished).count();
+        let died = outcome.ended.values().filter(|ended| matches!(ended, Ended::Died(_))).count();
+        assert_eq!(finished + died, 3, "seed {seed}: {:?}", outcome.ended);
+        died_holding |= died == 1 && total_of(&machine, 2) % 3 != 0;
+    }
+    assert!(died_holding, "no process died part-way through what it held the lock for");
+}
+
+/// A wait ends once its word changes; the waiter is not run until then, but may be woken for nothing.
+#[test]
+fn a_wait_ends_once_its_word_changes() {
+    for seed in 0..32 {
+        let machine = Machine::new();
+        let waiter: Part = Box::new(|process: &mut Process| {
+            let words = process.shared(1).expect("made");
+            while words.load(0) == 0 {
+                process.wait(0, 0).expect("waited");
+            }
+        });
+        let setter: Part = Box::new(|process: &mut Process| {
+            let words = process.shared(1).expect("made");
+            words.store(0, 1);
+            process.wake(0).expect("woken");
+        });
+        let outcome: Outcome = schedule::run(&machine, seed, Deaths::None, vec![waiter, setter]);
+        assert!(outcome.finding.is_none(), "seed {seed}: {:?}", outcome.finding);
+        assert!(outcome.ended.values().all(|ended| *ended == Ended::Finished));
+    }
+}
+
+/// A check that fails inside a process is the run's finding, with the process named.
+#[test]
+fn a_check_that_fails_in_a_process_is_the_runs_finding() {
+    let machine = Machine::new();
+    let failing: Part = Box::new(|process: &mut Process| {
+        let words = process.shared(1).expect("made");
+        assert_eq!(words.load(0), 1, "the word is not one");
+    });
+    let outcome = schedule::run(&machine, 1, Deaths::None, vec![failing]);
+    let finding = outcome.finding.expect("found");
+    assert!(finding.contains("panicked") && finding.contains("the word is not one"), "{finding}");
+}
