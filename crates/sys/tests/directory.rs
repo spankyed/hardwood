@@ -182,3 +182,32 @@ fn a_dead_starter_s_file_is_tidied_and_a_living_one_s_is_not() {
     drop((made, joined));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A wait sleeps on the word until another process changes it and wakes it, and not by looking again every moment:
+/// unwoken it sleeps until its timeout, and woken it returns soon after. On Linux it is a futex and on macOS from
+/// 14.4 its wait on an address; Windows's named events are owed (plan.md), and it looks again every moment there.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_wait_sleeps_until_another_process_wakes_it() {
+    use std::time::{Duration, Instant};
+    let dir = fresh("wake");
+    let mut one = Directory::open(&dir).expect("there");
+    let mut two = Directory::open(&dir).expect("there");
+    let (_, theirs) = (one.shared(8).expect("made"), two.shared(8).expect("there"));
+    // Unwoken, it sleeps for as long as a wait is let sleep.
+    let began = Instant::now();
+    one.wait(2, 0).expect("it returns");
+    assert!(began.elapsed() >= Duration::from_millis(50), "it slept {:?}: it looked again, not slept", began.elapsed());
+    // Woken by the other, after the word changed, it returns well before that.
+    let waker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(10));
+        theirs.store(2, 1);
+        two.wake(2).expect("it wakes");
+    });
+    let began = Instant::now();
+    one.wait(2, 0).expect("it returns");
+    let slept = began.elapsed();
+    waker.join().expect("it woke");
+    assert!(slept < Duration::from_millis(90), "woken, it slept {slept:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

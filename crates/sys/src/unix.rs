@@ -177,14 +177,73 @@ pub(crate) fn wake(word: &AtomicU64) {
     };
 }
 
-/// A moment's sleep and back, unless the word has already changed: the waiter looks again.
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn wait(word: &AtomicU64, while_it_holds: u64) {
-    use std::sync::atomic::Ordering;
-    if word.load(Ordering::SeqCst) == while_it_holds {
-        std::thread::sleep(std::time::Duration::from_millis(1));
+/// macOS's wait on an address and its wake, shared between processes, which macOS has from 14.4: looked up when
+/// first asked for, so that a system without them still runs, with a moment's sleep in their place.
+#[cfg(target_os = "macos")]
+mod address {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    pub(super) type Wait = unsafe extern "C" fn(*mut c_void, u64, usize, u32, u32, u64) -> libc::c_int;
+    pub(super) type Wake = unsafe extern "C" fn(*mut c_void, usize, u32) -> libc::c_int;
+
+    pub(super) fn calls() -> Option<(Wait, Wake)> {
+        static CALLS: OnceLock<Option<(Wait, Wake)>> = OnceLock::new();
+        *CALLS.get_or_init(|| {
+            // SAFETY: the names are nul-terminated, and the default handle searches every image loaded.
+            let (wait, wake) = unsafe {
+                (
+                    libc::dlsym(libc::RTLD_DEFAULT, c"os_sync_wait_on_address_with_timeout".as_ptr()),
+                    libc::dlsym(libc::RTLD_DEFAULT, c"os_sync_wake_by_address_all".as_ptr()),
+                )
+            };
+            if wait.is_null() || wake.is_null() {
+                return None;
+            }
+            // SAFETY: each symbol is the function of that name, whose signature is as declared in
+            // <os/os_sync_wait_on_address.h>, which these types are.
+            Some(unsafe {
+                (std::mem::transmute::<*mut c_void, Wait>(wait), std::mem::transmute::<*mut c_void, Wake>(wake))
+            })
+        })
     }
 }
 
+/// Sleep while the word holds `while_it_holds`, on macOS's wait on an address where it has one, and for a moment
+/// where it has not: the waiter looks again either way.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn wake(_: &AtomicU64) {}
+pub(crate) fn wait(word: &AtomicU64, while_it_holds: u64) {
+    use std::sync::atomic::Ordering;
+    if word.load(Ordering::SeqCst) != while_it_holds {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some((wait, _)) = address::calls() {
+        // A wait comes back after a while whatever happens, since a wake can be lost: the numbers are the truth.
+        // SAFETY: the address is of a word of a shared mapping that outlives the call, aligned to eight, and eight
+        // bytes long; the shared flag is what a word other processes wake asks for.
+        unsafe {
+            wait(
+                word.as_ptr().cast(),
+                while_it_holds,
+                8,
+                libc::OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                libc::OS_CLOCK_MACH_ABSOLUTE_TIME,
+                100_000_000,
+            )
+        };
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1));
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn wake(word: &AtomicU64) {
+    #[cfg(target_os = "macos")]
+    if let Some((_, wake)) = address::calls() {
+        // SAFETY: as in `wait`; waking reads nothing but the address. One that nobody waits on answers so, which is
+        // no fault.
+        unsafe { wake(word.as_ptr().cast(), 8, libc::OS_SYNC_WAKE_BY_ADDRESS_SHARED) };
+    }
+    let _ = word;
+}
