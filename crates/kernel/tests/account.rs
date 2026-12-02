@@ -507,9 +507,14 @@ fn a_page_that_gives_way_is_accounted_for_whoever_wrote_it() {
             assert_eq!(db.put(b"t", &row(29_999), b"another"), Ok(true));
         }
         assert_eq!(db.delete_range(b"t", &(Bound::Unbounded, Bound::Included(row(15_000)))), Ok(15_001));
+        let written = db.store().file().asked(hardwood_sim::Call::Write).0;
         db.commit().expect("it is committed");
         let holds = BTreeMap::from([(handle, 2)]);
         accounted(&db, &holds, said);
+        // Left as it was, the last branch is not read to be joined to a branch that holds nothing, and not
+        // written again to give way at once: the commit writes the catalog's page and no other.
+        let wrote = db.store().file().asked(hardwood_sim::Call::Write).0 - written;
+        assert!(touched || wrote == 1, "{said}: the commit wrote {wrote} pages");
         let last = if touched { b"another".to_vec() } else { vec![29_999u32 as u8; 200] };
         assert_eq!(
             db.scan(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded), false, 9),
@@ -884,6 +889,14 @@ fn a_read_reads_the_pages_it_needs_and_no_others() {
         let read = reads(&mut db, ask.as_mut());
         assert!(read <= *most, "{what} read {read} pages of {pages}, and needs no more than {most}");
     }
+    db.begin().expect("no write is open");
+    // Ten rows of one leaf: the way down to it, and nothing beside it.
+    let read = reads(&mut db, &mut |db| assert_eq!(db.delete_range(b"t", &few), Ok(10)));
+    assert!(read <= 5, "a delete of ten rows read {read} pages");
+    // Most of the tree: the pages at the two ends, and none of those that go whole.
+    let read = reads(&mut db, &mut |db| assert_eq!(db.delete_range(b"t", &within), Ok(27_990)));
+    assert!(read <= 10, "a delete of most of it read {read} pages");
+    db.abort().expect("a write is open");
     db.begin().expect("no write is open");
     let read = reads(&mut db, &mut |db| assert_eq!(db.delete_range(b"t", &all), Ok(30_000)));
     // The catalog's page, to find the tree, and no page of the tree.
