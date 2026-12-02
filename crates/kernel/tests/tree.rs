@@ -833,7 +833,7 @@ fn verifying_reads_every_page_stamped_since_and_no_other() {
     db.commit().expect("it is committed");
     let catalog = db.root(At::Newest).expect("it is there").expect("it has trees").child.page.get();
     let newer = written_between(&after_first, db.store().file().bytes(), page);
-    let older: Vec<u64> = written_between(&made(Sim::new()).store().file().bytes().to_vec(), &after_first, page)
+    let older: Vec<u64> = written_between(made(Sim::new()).store().file().bytes(), &after_first, page)
         .into_iter()
         .filter(|n| !newer.contains(n))
         .collect();

@@ -15,8 +15,11 @@ use hardwood_sim::schedule::{self, Deaths, Ended, Part};
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
 
+/// Records, each as its kind and its operations.
+type Records = Vec<(Kind, Vec<String>)>;
+
 /// Every record the journal holds, as its kind and operations, read from its files.
-fn records(machine: &Machine) -> Vec<(Kind, Vec<String>)> {
+fn records(machine: &Machine) -> Records {
     let mut process = machine.process();
     let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
     let mut reading = journal.read();
@@ -136,7 +139,7 @@ fn a_number_of_an_epoch_whose_end_is_not_believed_yet_is_not_yet_answered() {
 /// A database with commit 2 made, and a process beginning epoch 2 dying at its call numbered `call`. Say whether it
 /// died, the journal's records right after, and what the next writer's first commit is, with the journal's records
 /// once it is made.
-fn dies_beginning_at(call: u64) -> (Ended, Vec<(Kind, Vec<String>)>, Seq, Vec<(Kind, Vec<String>)>) {
+fn dies_beginning_at(call: u64) -> (Ended, Records, Seq, Records) {
     let (machine, mut maker) = made();
     maker.transact(|db| db.put(b"t", b"before", b"it")).expect("it is committed");
     let part: Part = Box::new(|process: &mut Process| {
