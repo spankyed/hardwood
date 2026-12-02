@@ -105,7 +105,6 @@ pub struct Hold<S: System> {
     lock: LockFile<S::Shared>,
     journal: Journal<S::File>,
     tree: Db<S::File>,
-    database: Database,
     /// The session's epoch, whose numbers this process's commits take.
     epoch: u32,
 }
@@ -137,7 +136,7 @@ impl<S: System> Hold<S> {
             space: None,
         };
         lock.write_words(0, &none);
-        Ok(Hold { system, lock, journal, tree, database, epoch })
+        Ok(Hold { system, lock, journal, tree, epoch })
     }
 
     /// Join a database whose lock file is laid out and whose session is live.
@@ -152,7 +151,7 @@ impl<S: System> Hold<S> {
         }
         let tree = Db::open(system.data()?)?;
         let journal = Journal::open(&mut system, database, segment)?;
-        Ok(Hold { system, lock, journal, tree, database, epoch })
+        Ok(Hold { system, lock, journal, tree, epoch })
     }
 
     /// The tree, as this process last followed it.
@@ -284,10 +283,8 @@ impl<S: System> Hold<S> {
             // The record may be whole on the medium, and then it is a commit: nothing may be built on the tree
             // as this process has it until a recovery has said which.
             self.lock.poison();
-            return Err(match refused {
-                journal::Error::TooLarge | journal::Error::NotASeal => Error::Journal(refused),
-                _ => Error::Unknown,
-            });
+            let _ = refused;
+            return Err(Error::Unknown);
         }
         self.publish(seq, content);
         Ok(())
@@ -360,10 +357,5 @@ impl<S: System> Hold<S> {
         self.journal.at(end, chain);
         self.publish(seq, content);
         Ok(())
-    }
-
-    /// Which database this is.
-    pub fn database(&self) -> Database {
-        self.database
     }
 }

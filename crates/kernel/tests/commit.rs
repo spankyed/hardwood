@@ -2,9 +2,10 @@
 //! that dies at any one of its calls leaves either its commit, published whole by the next writer, or nothing of
 //! it.
 
+use hardwood_format::journal::{Kind, Op, Record};
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold};
-use hardwood_kernel::journal::LEAST;
+use hardwood_kernel::journal::{Journal, LEAST};
 use hardwood_kernel::tree::At;
 use hardwood_sim::machine::{Machine, Process};
 use hardwood_sim::schedule::{self, Deaths, Ended, Part};
@@ -35,6 +36,18 @@ fn each_process_builds_on_the_commits_of_the_others() {
     assert!(!one.lock_file().state().in_progress);
 }
 
+/// Whether the journal holds a whole record of commit `seq`, as read from its files and not by any hold.
+fn recorded(machine: &Machine, seq: Seq) -> bool {
+    let mut process = machine.process();
+    let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    let mut reading = journal.read();
+    let mut found = false;
+    while let Some((_, record)) = reading.next(&mut process).expect("the system answers") {
+        found |= matches!(record.kind, Kind::Commit { seq: said, .. } if said == seq);
+    }
+    found
+}
+
 /// A database with commit 1 made, and a process that is to write commit 2 dying at its call numbered `call`.
 /// Say whether it died, and then what the next writer finds: the committed number and the value it wrote.
 fn dies_at(call: Option<u64>) -> (Ended, Seq, Option<Vec<u8>>) {
@@ -52,10 +65,19 @@ fn dies_at(call: Option<u64>) -> (Ended, Seq, Option<Vec<u8>>) {
     for (lock, process) in machine.held_by_the_dead() {
         machine.let_go(lock, process);
     }
+    // A record that is whole is a commit, and one that is not is nothing.
+    let whole = recorded(&machine, Seq::new(1, 2));
     let mut next = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
     let committed = next.catch_up().expect("the next writer goes on");
     let x = get(&mut next, b"x");
     assert_eq!(get(&mut next, b"before"), Some(b"it".to_vec()), "{call:?}");
+    assert_eq!(committed == Seq::new(1, 2), whole, "{call:?}: the commit is made exactly when its record is whole");
+    // And readers are told it: the root word and the committed number are the copy in use's.
+    let lock = next.lock_file();
+    let copy = lock.words(lock.state().in_use);
+    assert_eq!((lock.committed(), copy.committed), (committed, committed), "{call:?}");
+    assert_eq!(lock.root(), copy.catalog.map(|(child, height)| (child.page, height)), "{call:?}");
+    assert!(!lock.state().in_progress, "{call:?}");
     // What the next writer builds is built on what it found.
     let (seq, _) = next.transact(|db| db.put(b"t", b"after", b"too")).expect("it is committed");
     assert_eq!(seq, committed.next().expect("there is room"));
@@ -92,4 +114,64 @@ fn a_writer_that_dies_at_any_call_leaves_its_commit_whole_or_not_at_all() {
     // Some deaths come before the record is whole and some after: both are reached.
     assert!(lost > 0 && kept > 0, "{lost} lost, {kept} kept");
     eprintln!("commit: a writer dying at each of its calls: {lost} left nothing, {kept} left the commit");
+}
+
+/// A whole record at the tail that is not the next commit is not one: nothing a writer appends there is numbered
+/// so, and the next writer writes over it.
+#[test]
+fn a_record_at_the_tail_that_is_not_the_next_commit_is_written_over() {
+    let machine = Machine::new();
+    let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    maker.transact(|db| db.put(b"t", b"before", b"it")).expect("it is committed");
+    let copy = maker.lock_file().words(maker.lock_file().state().in_use);
+    let mut process = machine.process();
+    let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    journal.at(copy.tail, copy.chain);
+    let put = [Op::Put { tree: b"t", key: b"x", value: b"y" }];
+    let kind = Kind::Commit { seq: Seq::new(1, 5), content: [0; 16] };
+    journal.append(&mut process, kind, 1, Seq::NONE, &put).expect("it is appended");
+    maker.lock_file().begin();
+    let mut next = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    assert_eq!(next.catch_up(), Ok(Seq::new(1, 1)));
+    assert_eq!(get(&mut next, b"x"), None);
+    assert!(!next.lock_file().state().in_progress);
+    assert_eq!(next.transact(|db| db.put(b"t", b"z", b"1")).map(|(seq, _)| seq), Ok(Seq::new(1, 2)));
+    assert!(!recorded(&machine, Seq::new(1, 5)), "it is written over");
+}
+
+/// A write is refused, before anything is written, if its record would be more than a record may be, and taken
+/// if it is exactly that.
+#[test]
+fn a_write_more_than_a_record_holds_is_refused_and_one_that_fits_exactly_is_made() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    // A header of 40, a commit's 24, and a put of a tree of one byte, a key of one and the value.
+    let fits = Record::MOST - 40 - 24 - (1 + 5 + 5 + 4);
+    let refused = hold.transact(|db| db.put(b"t", b"k", &vec![1; fits + 1]));
+    assert_eq!(refused.map(|(seq, _)| seq), Err(Error::TooLarge));
+    assert!(!hold.lock_file().state().in_progress);
+    assert_eq!(hold.transact(|db| db.put(b"t", b"k", &vec![2; fits])).map(|(seq, _)| seq), Ok(Seq::new(1, 1)));
+    assert_eq!(get(&mut hold, b"k").map(|value| value.len()), Some(fits));
+}
+
+#[test]
+fn what_a_hold_and_its_errors_say_of_themselves() {
+    let machine = Machine::new();
+    let hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let said = format!("{hold:?}");
+    assert!(said.contains("Hold") && said.contains("epoch: 1"), "{said}");
+    for (error, says) in [
+        (Error::TooLarge, "a write did more than a record holds"),
+        (Error::Unknown, "the record's append failed: the commit may or may not be made"),
+        (Error::Poisoned, "the session is to be recovered"),
+        (Error::NotLaidOut, "the lock file is not laid out for this database"),
+        (Error::System(hardwood_kernel::system::Fault::Full), "the system has no room"),
+    ] {
+        assert_eq!(error.to_string(), says);
+    }
+    assert!(Error::Replayed { seq: Seq::new(1, 2) }.to_string().starts_with("commit "));
+    assert_eq!(
+        Error::from(hardwood_kernel::journal::Error::System(hardwood_kernel::system::Fault::Full)),
+        Error::System(hardwood_kernel::system::Fault::Full)
+    );
 }
