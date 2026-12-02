@@ -60,6 +60,7 @@ fn a_process_recovers_the_session_and_every_other_is_expired_until_it_attaches_a
     assert_eq!(lock.generation().number, generation.number + 1);
     assert!(!lock.generation().poisoned);
     assert_eq!((lock.committed(), lock.durable(), lock.epoch()), (epoch, epoch, Some((2, false))));
+    assert_eq!(lock.durable_at(), maker.journal().tail(), "the epoch commit's record ends at the tail");
     // What the system still had of the stretch is kept, and written: every commit is durable, by where its
     // epoch ended.
     assert_eq!(rows(&mut maker), after);
@@ -92,6 +93,28 @@ fn an_opener_that_finds_the_flag_recovers_with_the_others_attached() {
     assert_eq!(opener.lock_file().committed(), Seq::new(2, 1));
     assert_eq!(rows(&mut opener), after);
     assert_eq!(writer.transact(|db| db.put(b"t", b"x", b"y")).map(|_| ()), Err(Error::Expired));
+}
+
+/// A checkpoint whose record was appended and whose sync of the journal failed is not one the session stands on:
+/// recovery takes the one it does, though the newer record is there to be read.
+#[test]
+fn a_recovery_takes_no_checkpoint_newer_than_the_session_stands_on() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    hold.transact(|db| db.put(b"t", b"a", &[1; 300])).expect("it is committed");
+    let stands_on = hold.checkpoint().expect("it is taken").expect("there is something newer");
+    hold.transact(|db| db.put(b"t", b"b", &[2; 300])).expect("it is committed");
+    // Synced, so that the checkpoint's own sync of the journal is the next, and the one that fails.
+    hold.sync().expect("it syncs");
+    let after = rows(&mut hold);
+    machine.sync_as(Syncing::AsLinux);
+    machine.refuse_next_sync(Name::Segment(0));
+    assert_eq!(hold.checkpoint(), Err(Error::Poisoned));
+    machine.sync_as(Syncing::Refused);
+    assert_eq!(hold.lock_file().checkpoints().0, stands_on);
+    hold.recover().expect("it recovers");
+    assert_eq!(hold.lock_file().checkpoints().0, stands_on);
+    assert_eq!(rows(&mut hold), after);
 }
 
 /// A process recovering dies at its call numbered `call`; then another process recovers. Say whether it died,
