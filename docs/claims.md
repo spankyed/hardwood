@@ -75,7 +75,7 @@ Stage 2 is in progress.
 
 ## Stage 2 · Commit protocol
 
-0 of 19 held.
+1 of 19 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -93,7 +93,7 @@ Stage 2 is in progress.
 | `durable.answered-by-its-epoch` | A sequence number held through any number of recoveries is answered durable if and only if its commit is in the history: a number a recovery lost is never answered durable, nor a kept one lost. | a simulation | nothing yet |
 | `reader.expired-reads-nothing-reused` | A reader whose lease has expired never returns bytes of a page that was reused. | a simulation | nothing yet |
 | `death.leaves-nothing` | A process killed at any step of commit, checkpoint or recovery, with others waiting, leaves nothing a person must clear, on Linux, macOS and Windows. | a run on the system | nothing yet |
-| `tracked.misses-nothing` | If running a tracked read again after a commit gives a different result, its ranges meet that commit's dirty ranges. | a model | nothing yet |
+| `tracked.misses-nothing` | If running a tracked read again after a commit gives a different result, its ranges meet that commit's dirty ranges. | a model | `crates/models/src/tracked.rs` |
 | `use.step` | An apack-state step, three units nested and undone by an error, is one write with savepoints. | an exemplar | nothing yet |
 | `use.output-gate` | What a step says is held until `durable(seq)` and released by it, with no mode chosen at open. | an exemplar | nothing yet |
 | `use.several-processes` | A writer, readers and a backup in separate processes share one database, and each hears the others' commits without polling. | an exemplar | nothing yet |
