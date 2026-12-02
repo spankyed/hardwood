@@ -23,6 +23,12 @@
 //!
 //! A [`Reading`] is how the journal is read: from the head of the run when it is opened, and from the tail when a
 //! writer finds that one before it died while appending.
+//!
+//! **What [`Journal::sync`] says is of this process's descriptors.** A segment's descriptor is opened the first
+//! time this process touches it, and a failed write-back is told only to descriptors that were open when it
+//! happened (`System`'s contract, held by #89 on the simulated machine). So a sync through a descriptor opened
+//! after another process appended a record says nothing of that record. Whose sync acknowledges a commit durable
+//! is the commit's to decide, by when each descriptor was opened; a sync returning here is not that alone.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
