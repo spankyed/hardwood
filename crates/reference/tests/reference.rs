@@ -635,8 +635,25 @@ fn a_recovery_goes_on_from_the_commit_it_opened_to() {
     assert_eq!(reference.ask(&Op::Commit), Answer::Refused(Refusal::NoWrite));
     assert_eq!(reference.ask(&Op::Begin), Answer::Done);
     assert_eq!(reference.ask(&Op::Commit), Answer::Committed(3));
+    // The recovery made nothing durable: a crash may still go back to the acknowledged commit, and no further.
+    assert_eq!(reference.may_open_to(), 1..=3);
+    assert!(reference.state(1).is_some() && reference.state(0).is_none());
+    assert_eq!(reference.state(3).map(|state| state[0].2.len()), Some(2), "the new commit 3 is not the lost one");
+    // Once the kernel says commit 2 is durable, or a loss of power showed it on the medium, nothing before it.
+    reference.acknowledged(2);
     assert_eq!(reference.may_open_to(), 2..=3);
-    assert!(reference.state(1).is_none(), "nothing before the commit recovered to can be opened to again");
+    assert!(reference.state(1).is_none());
+}
+
+/// A recovery that read the page cache opened to commits no sync covered; a loss of power after it may take the
+/// database back below them, to the acknowledged commit, and that is a crash the contract allows.
+#[test]
+fn a_crash_after_a_recovery_from_the_page_cache_may_go_back_to_the_acknowledged_commit() {
+    let mut reference = three_commits_one_acknowledged();
+    reference.recovered_to(3);
+    reference.recovered_to(1);
+    assert_eq!(reference.newest(), 1);
+    assert_eq!(reference.ask(&get(At::Newest, b"b")), Answer::Value(None));
 }
 
 #[test]

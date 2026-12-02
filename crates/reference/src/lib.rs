@@ -35,7 +35,8 @@
 //! is part of one commit and part of another. Which of them it is, is the system's to say. So a check of a crash
 //! reads the recovered database whole, finds which commit's state it is ([`Reference::state`] of each), and
 //! goes on from there with [`Reference::recovered_to`]: every write, hold and mark is gone with the processes
-//! that had them, and the next commit takes the number after that one.
+//! that had them, and the next commit takes the number after that one. A recovery does not make what it opened
+//! to durable: one that read the page cache opened to commits no sync covered.
 //!
 //! **What is not here yet:** the block maximum for postings, which arrives with its user at stage 4.
 
@@ -525,6 +526,9 @@ impl Reference {
     /// What commit `number` left, whole: each tree's name, what it keeps a summary of, and its rows in order.
     /// Nothing for a commit a crash can no longer take the database back to.
     pub fn state(&self, number: u64) -> Option<State> {
+        if !self.may_open_to().contains(&number) {
+            return None;
+        }
         let at = usize::try_from(number.checked_sub(self.from)?).ok()?;
         let trees = self.history.get(at)?;
         Some(
@@ -536,8 +540,14 @@ impl Reference {
     }
 
     /// The database is as a recovery left it: as commit `number` left it. Every write, hold and mark went with
-    /// the processes that had them; the next commit takes the number after this one, and only this commit and
-    /// later ones can be opened to after the next crash.
+    /// the processes that had them, every commit after `number` is gone, and the next commit takes the number
+    /// after it.
+    ///
+    /// What was acknowledged durable is not moved. A recovery after every process died with the power on reads
+    /// the page cache, and can open to commits no sync has covered; a loss of power before the next sync may then
+    /// take the database back below `number`, to any commit from the acknowledged one on. A check that knows the
+    /// commits it opened to are on the medium, as after a loss of power, or that is told the kernel published one
+    /// durable, says so with [`Reference::acknowledged`].
     ///
     /// # Panics
     ///
@@ -548,12 +558,12 @@ impl Reference {
             "a recovery opened to commit {number}, outside {:?}",
             self.may_open_to()
         );
-        let trees = self.history[(number - self.from) as usize].clone();
-        self.newest = trees.clone();
+        // What a later crash may still open to: the acknowledged commit and every one up to this.
+        let kept = (self.durable - self.from) as usize..=(number - self.from) as usize;
+        self.history = self.history[kept].to_vec();
+        self.from = self.durable;
+        self.newest = self.history.last().expect("the commit opened to is kept").clone();
         self.number = number;
-        self.history = alloc::vec![trees];
-        self.from = number;
-        self.durable = number;
         self.held.clear();
         self.write = None;
     }
