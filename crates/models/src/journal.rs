@@ -413,6 +413,10 @@ pub struct Ghost {
     left_a_whole_checkpoint: bool,
     /// The power went while a checkpointer had part of its record in the journal.
     power_lost_mid_checkpoint_record: bool,
+    /// The commits a checkpoint of was ever published, a bit each.
+    published: u8,
+    /// A recovery started from, or kept as the one before, a checkpoint no checkpointer published.
+    recovered_by_an_unpublished_checkpoint: bool,
     /// What the recovery under way found as it read.
     found: Found,
 }
@@ -1280,6 +1284,9 @@ impl Parted for Database {
                     let corrupt = reading.replay.iter().any(|&(id, read)| read != wrote(id));
                     let replayed_parts = reading.replay.iter().any(|&(id, _)| wrote(id) > 0);
                     ghost.corrupt |= corrupt;
+                    let unpublished = |id: Id| id != 0 && ghost.published & bit(id) == 0;
+                    ghost.recovered_by_an_unpublished_checkpoint |=
+                        unpublished(reading.older) || (reading.fell_back && unpublished(reading.from));
                     ghost.found = Found {
                         replayed: !reading.replay.is_empty(),
                         crossed_segments: reading.history.crossed_segments,
@@ -1289,6 +1296,7 @@ impl Parted for Database {
                     };
                 }
             }
+            Action::Checkpoint(_, CheckpointStep::Publish) => ghost.published |= bit(after.lock.checkpoint),
             Action::Recover(RecoveryStep::Open) => {
                 ghost.seen = after.lock.committed;
                 ghost.found = Found::default();
@@ -1521,6 +1529,29 @@ pub mod holds {
         state.system.checkpointers.iter().all(Option::is_some)
     }
 
+    /// The journal has a checkpoint record after one whose commit is later: the order records lie in is not the
+    /// order of the checkpoints they are of.
+    pub fn a_checkpoint_record_lies_after_a_newer_one(state: &State) -> bool {
+        let mut newest: Option<u8> = None;
+        for segment in &state.system.segments {
+            for slot in &segment.cache {
+                if let Slot::Whole(Record { kind: Kind::Checkpoint(id), .. }) = slot {
+                    let number = state.system.born(*id).seq.number;
+                    if newest.is_some_and(|newest| number < newest) {
+                        return true;
+                    }
+                    newest = newest.max(Some(number));
+                }
+            }
+        }
+        false
+    }
+
+    /// A recovery started from, or kept as the one before, a checkpoint whose record no checkpointer published.
+    pub fn a_recovery_leans_on_an_unpublished_checkpoint(state: &State) -> bool {
+        state.ghost.recovered_by_an_unpublished_checkpoint
+    }
+
     /// A commit that was published is gone after a power loss, and the database is open again.
     pub fn a_power_loss_loses_a_commit(state: &State) -> bool {
         state.system.recovery.is_none()
@@ -1734,6 +1765,11 @@ mod tests {
         let database = Database { checkpointers: 2, ..design(bounds) };
         let report = check(&database)
             .sometimes("two checkpoints overlap", holds::two_checkpoints_overlap)
+            .sometimes("a checkpoint record lies after a newer one", holds::a_checkpoint_record_lies_after_a_newer_one)
+            .sometimes(
+                "a recovery leans on an unpublished checkpoint",
+                holds::a_recovery_leans_on_an_unpublished_checkpoint,
+            )
             .sometimes("pages become reusable", holds::pages_become_reusable)
             .run();
         held("two checkpointers", report);
