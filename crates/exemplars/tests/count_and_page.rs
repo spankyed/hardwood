@@ -2,8 +2,9 @@
 //! offset, and the page after a cursor, each asked of one snapshot by a seek the door names (`count_in`, `rank`,
 //! `select`, and `scan` from the cursor with a limit), never by reading the rows before.
 //!
-//! That each is a seek, and not a walk the door hides, is not yet seen from here: the door says nothing of what a
-//! read reads. Until it does this holds the answers, and not the claim.
+//! That each is a seek is seen by what it reads (`Snap::pages_read`): as many pages as the tree is high or a few
+//! more, the same for a table of a thousand rows as for one of twenty thousand, where reading every row reads
+//! every leaf.
 
 #![cfg(unix)]
 
@@ -50,6 +51,7 @@ fn key(n: u64) -> Vec<u8> {
     format!("item-{n:06}").into_bytes()
 }
 
+// holds: use.count-and-page
 #[test]
 fn a_view_counts_pages_and_jumps_by_seeks_and_answers_as_the_rows_are() {
     let place = Place::new("pages");
@@ -99,4 +101,49 @@ fn a_view_counts_pages_and_jumps_by_seeks_and_answers_as_the_rows_are() {
         Ok::<_, Error>(())
     })
     .expect("it reads");
+}
+
+/// The most pages one seek is to read here: a tree of twenty thousand rows is three levels high, and a page of rows
+/// after a cursor may cross into a second leaf.
+const SEEK: u64 = 8;
+
+/// What one read of a fresh snapshot reads, and what it answers.
+fn reading<T>(db: &Db, read: impl FnOnce(&mut Snap<'_>) -> Result<T, Error>) -> (T, u64) {
+    let ((answer, pages), _) = db.read(|snap| read(snap).map(|answer| (answer, snap.pages_read()))).expect("it reads");
+    (answer, pages)
+}
+
+// holds: use.count-and-page
+#[test]
+fn a_count_an_offset_and_the_page_after_a_cursor_each_read_a_few_pages_however_many_rows_there_are() {
+    for rows in [1_000_u64, 20_000] {
+        let place = Place::new(&format!("seeks-{rows}"));
+        let db = Db::open(place.path()).expect("it opens");
+        db.write(|tx| {
+            for n in 0..rows {
+                tx.put(b"items", &key(n * 3), &n.to_le_bytes())?;
+            }
+            Ok::<_, Error>(())
+        })
+        .expect("it commits");
+        let middle = rows / 2;
+        let range = (Bound::Included(key(3)), Bound::Excluded(key(middle * 3)));
+        let (counted, count) = reading(&db, |snap| snap.count_in(b"items", &range));
+        assert_eq!(counted, middle - 1);
+        let (ranked, rank) = reading(&db, |snap| snap.rank(b"items", &key((rows - 7) * 3)));
+        assert_eq!(ranked, rows - 7);
+        let (selected, select) = reading(&db, |snap| snap.select(b"items", middle));
+        assert_eq!(selected.map(|(at, _)| at), Some(key(middle * 3)));
+        let (page, paged) = reading(&db, |snap| page_after(snap, b"items", Some(&key(middle * 3))));
+        assert_eq!(page.rows.first().map(|(at, _)| at.clone()), Some(key((middle + 1) * 3)));
+        for (what, pages) in [("a count", count), ("an offset", rank), ("the row at an offset", select)] {
+            assert!(pages <= SEEK, "{what} of {rows} rows read {pages} pages");
+        }
+        assert!(paged <= 2 * SEEK, "the page after a cursor, with its count and its number, read {paged} pages");
+        // Every row, read: every leaf is.
+        let (all, walked) =
+            reading(&db, |snap| snap.scan(b"items", &(Bound::Unbounded, Bound::Unbounded), false, usize::MAX));
+        assert_eq!(all.len() as u64, rows);
+        assert!(walked > 4 * SEEK || rows < 5_000, "a walk of {rows} rows read only {walked} pages");
+    }
 }

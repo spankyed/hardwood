@@ -97,7 +97,7 @@ Stage 2 is in progress.
 | `use.step` | An apack-state step, three units nested and undone by an error, is one write with savepoints. | an exemplar | nothing yet, only where `unix`: on every system by stage 2's gate |
 | `use.output-gate` | What a step says is held until `durable(seq)` and released by it, with no mode chosen at open. | an exemplar | nothing yet, only where `unix`: on every system by stage 2's gate |
 | `use.several-processes` | A writer, readers and a backup in separate processes share one database, and each hears the others' commits without polling. | an exemplar | nothing yet, only where `unix`: on every system by stage 2's gate |
-| `use.count-and-page` | A count, an offset and the page after a cursor are each a seek. | an exemplar | nothing yet |
+| `use.count-and-page` | A count, an offset and the page after a cursor are each a seek. | an exemplar | nothing yet, only where `unix`: on every system by stage 2's gate |
 
 ## Stage 3 · Reads that know what they read
 

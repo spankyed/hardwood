@@ -20,7 +20,7 @@ struct Helper {
 }
 
 impl Helper {
-    /// Start `hardwood-exemplar` with `args`, and wait for it to say it has the database open.
+    /// Start `hardwood-exemplar` with `args`.
     fn start(name: &str, args: &[&str]) -> Helper {
         let mut child = Command::new(env!("CARGO_BIN_EXE_hardwood-exemplar"))
             .args(args)
@@ -38,9 +38,13 @@ impl Helper {
                 }
             }
         });
-        let helper = Helper { name: name.to_owned(), child, input, lines };
-        assert_eq!(helper.lines.recv().as_deref(), Ok("ready"), "{name} opens the database");
-        helper
+        Helper { name: name.to_owned(), child, input, lines }
+    }
+
+    /// Once it says it has the database open.
+    fn ready(self) -> Helper {
+        assert_eq!(self.lines.recv().as_deref(), Ok("ready"), "{} opens the database", self.name);
+        self
     }
 
     fn begin(&mut self) {
@@ -88,14 +92,14 @@ fn a_writer_readers_and_a_backup_in_processes_of_their_own_each_hear_the_others_
     let dir = place.path().to_str().expect("a path that is text");
     let copy = place.path().with_extension("backup");
     let n = EVENTS.to_string();
-    // Each is started once the one before has the database open: two processes opening it together is not yet
-    // something the door does (hardwood#122, a process's own file).
-    let mut helpers = vec![
+    // All four are started at once, and open the database together: the first to come makes it.
+    let started = vec![
         Helper::start("backup", &["backup", dir, &n, copy.to_str().expect("text")]),
         Helper::start("reader one", &["reader", dir, &n]),
         Helper::start("reader two", &["reader", dir, &n]),
         Helper::start("writer", &["writer", dir, &n]),
     ];
+    let mut helpers: Vec<Helper> = started.into_iter().map(Helper::ready).collect();
     for helper in &mut helpers {
         helper.begin();
     }
