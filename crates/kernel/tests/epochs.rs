@@ -1,0 +1,118 @@
+//! A session's epoch and whether a number is durable: a new database begins its first epoch with an epoch record
+//! and an epoch commit; a number of the session's epoch is durable once the durable number reaches it; and a
+//! number of an earlier epoch is answered by where its epoch ended, believed once the epoch commit that says so
+//! is durable, and lost if a believed epoch commit of a later epoch says nothing of its epoch.
+
+use hardwood_format::journal::{Kind, Op};
+use hardwood_format::seq::Seq;
+use hardwood_kernel::commit::{Durability, Hold};
+use hardwood_kernel::journal::{Journal, LEAST};
+use hardwood_kernel::tree::{At, Db, Done, EPOCHS};
+use hardwood_sim::Sim;
+use hardwood_sim::machine::{Machine, Process};
+
+const WHICH: [u8; 16] = *b"a database's own";
+const PAGE: u32 = 4096;
+
+/// Every record the journal holds, as its kind and operations, read from its files.
+fn records(machine: &Machine) -> Vec<(Kind, Vec<String>)> {
+    let mut process = machine.process();
+    let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    let mut reading = journal.read();
+    let mut all = Vec::new();
+    while let Some((_, record)) = reading.next(&mut process).expect("the system answers") {
+        all.push((record.kind, record.ops().map(|op| format!("{op:?}")).collect()));
+    }
+    all
+}
+
+fn made() -> (Machine, Hold<Process>) {
+    let machine = Machine::new();
+    let hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    (machine, hold)
+}
+
+#[test]
+fn a_new_database_begins_its_first_epoch_with_its_record_and_its_commit() {
+    let (machine, mut hold) = made();
+    assert_eq!(hold.lock_file().epoch(), Some((1, false)));
+    assert_eq!(hold.lock_file().committed(), Seq::new(1, 1));
+    assert_eq!(hold.tree().ends(At::Newest), Ok(Vec::new()));
+    let all = records(&machine);
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(all[0].0, Kind::Epoch);
+    assert!(matches!(all[1].0, Kind::Commit { seq, .. } if seq == Seq::new(1, 1)), "{all:?}");
+    assert!(all[1].1.is_empty(), "the first epoch ends none before it");
+    // The epoch record is on the medium before anything is committed in the epoch.
+    machine.restart(1);
+    assert_eq!(records(&machine).first().map(|record| record.0), Some(Kind::Epoch));
+}
+
+#[test]
+fn a_number_of_the_session_s_epoch_is_durable_once_the_durable_number_reaches_it() {
+    let (_machine, mut hold) = made();
+    let (seq, _) = hold.transact(|db| db.put(b"t", b"k", b"v")).expect("it is committed");
+    assert_eq!(seq, Seq::new(1, 2));
+    assert_eq!(hold.durable(seq), Ok(Durability::NotYet));
+    assert_eq!(hold.sync(), Ok(seq));
+    assert_eq!(hold.durable(seq), Ok(Durability::Durable));
+    assert_eq!(hold.durable(Seq::new(1, 1)), Ok(Durability::Durable));
+    // A number not yet made is not yet durable, whatever it is compared with.
+    assert_eq!(hold.durable(Seq::new(1, 3)), Ok(Durability::NotYet));
+}
+
+/// Epoch 1 kept commits up to its second place, and lost the third: the epoch commit of epoch 2 says so. Until
+/// that commit is durable nothing of epoch 1 is answered by it; once it is, the second is durable and the third is
+/// lost, whatever the durable number of epoch 2 is.
+#[test]
+fn a_number_of_an_earlier_epoch_is_answered_by_where_its_epoch_ended_once_that_is_durable() {
+    let (machine, mut hold) = made();
+    hold.transact(|db| db.put(b"t", b"kept", b"v")).expect("it is committed");
+    hold.transact(|db| db.put(b"t", b"lost", b"v")).expect("it is committed");
+    let seq = hold.begin_epoch(2, Some((1, 2))).expect("it begins");
+    assert_eq!((seq, hold.lock_file().epoch()), (Seq::new(2, 1), Some((2, false))));
+    for (held, before) in [(Seq::new(1, 2), Durability::NotYet), (Seq::new(1, 3), Durability::NotYet)] {
+        assert_eq!(hold.durable(held), Ok(before), "{held:?}: the epoch commit is not durable yet");
+    }
+    assert_eq!(hold.sync(), Ok(Seq::new(2, 1)));
+    assert_eq!(hold.durable(Seq::new(1, 1)), Ok(Durability::Durable));
+    assert_eq!(hold.durable(Seq::new(1, 2)), Ok(Durability::Durable));
+    assert_eq!(hold.durable(Seq::new(1, 3)), Ok(Durability::Lost));
+    assert_eq!(hold.durable(Seq::new(1, 9)), Ok(Durability::Lost));
+    assert_eq!(hold.durable(Seq::new(2, 1)), Ok(Durability::Durable));
+    assert_eq!(hold.durable(Seq::new(2, 2)), Ok(Durability::NotYet));
+    assert_eq!(hold.tree().ends(At::Newest), Ok(vec![(1, 2, 2)]));
+    // The epoch commit carries the end as an operation, and its epoch record is before it.
+    let all = records(&machine);
+    let at = all.iter().position(|(kind, _)| matches!(kind, Kind::Commit { seq, .. } if *seq == Seq::new(2, 1)));
+    let at = at.expect("the epoch commit is there");
+    assert_eq!(all[at - 1].0, Kind::Epoch);
+    assert_eq!(all[at].1, vec![format!("{:?}", Op::Ended { epoch: 1, place: 2 })]);
+}
+
+/// Epoch 2 began and its epoch commit was never part of the history; epoch 3's says where epoch 1 ended. So a
+/// number of epoch 2 is lost, once that commit is durable, and nothing will say otherwise.
+#[test]
+fn a_number_of_an_epoch_that_never_reached_the_history_is_lost_once_a_later_epoch_commit_is_durable() {
+    let (_machine, mut hold) = made();
+    hold.transact(|db| db.put(b"t", b"k", b"v")).expect("it is committed");
+    let three = hold.begin_epoch(3, Some((1, 2))).expect("it begins");
+    assert_eq!(three, Seq::new(3, 1));
+    assert_eq!(hold.durable(Seq::new(2, 1)), Ok(Durability::NotYet));
+    assert_eq!(hold.sync(), Ok(three));
+    assert_eq!(hold.durable(Seq::new(2, 1)), Ok(Durability::Lost));
+    assert_eq!(hold.durable(Seq::new(1, 2)), Ok(Durability::Durable));
+}
+
+/// An epoch commit done again from its record says the same end: replay puts it into the epochs tree.
+#[test]
+fn an_epoch_s_end_is_done_again_from_its_record() {
+    let mut db = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
+    db.begin_as(Seq::new(4, 1)).expect("no write is open");
+    db.apply(&Op::Ended { epoch: 3, place: 77 }).expect("it is done again");
+    assert_eq!(db.done(), Ok(&[Done::Ended { epoch: 3, place: 77 }][..]));
+    assert_eq!(Done::of(&Op::Ended { epoch: 3, place: 77 }), Some(Done::Ended { epoch: 3, place: 77 }));
+    db.commit().expect("it is committed");
+    assert_eq!(db.ends(At::Newest), Ok(vec![(3, 77, 4)]));
+    assert_eq!(db.get(At::Newest, EPOCHS, &3u32.to_be_bytes()), Ok(Some([0, 0, 0, 77, 0, 0, 0, 4].to_vec())));
+}

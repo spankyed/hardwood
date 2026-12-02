@@ -12,7 +12,8 @@ cannot yet be opened again once it is let go. The journal's records and a segmen
 tail, sealed into the next segment, read from the newest run. The lock file's memory is laid out (`kernel::lockfile`).
 A commit by any process is made through them (`kernel::commit`): the writer lock, the in-progress word, the record
 as the commit point, the commit published by a switch, and a dead writer's commit mended; and a sync publishes as durable
-what its process vouches for, appending again what it cannot. [Stage 1](#stage-1) says what was built, what it found and what it
+what its process vouches for, appending again what it cannot. A new database begins its first epoch with an
+epoch record and an epoch commit, and a number is answered durable, lost or not yet by its own epoch. [Stage 1](#stage-1) says what was built, what it found and what it
 changed. Beside it are the repository itself (the ledger of claims, the rules for what each crate may see, one
 command that checks all of it: [repository.md](repository.md)), the protocol models of stage 0, its probes, which
 pass on Linux, macOS and Windows (`crates/probes`), and its nine readings in `records/`:
@@ -429,6 +430,10 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 - **A value too large for one record cannot be committed.** A record is at most 1 MiB and a put is never cut
   between records (`format::journal`), so a value that does not fit in one is staged, and staging is stage 4's.
   Until then such a put is refused. Stage 4, with big values.
+- **An epoch whose places run out.** design.md has a session that makes more commits than a place holds begin a
+  new epoch where it stands. The commit that would take the last place stops the process instead
+  (`kernel::commit`): beginning an epoch inside a commit that holds the writer lock is not written, and four
+  thousand million commits in one session is not near. Stage 2, before its gate.
 - **What a commit says of the space is written whole.** Its free extents, what waits and the subtrees not yet
   read are one run of pages each commit writes again in full (`format::space`), however little of it changed:
   a file broken into many extents pays for every one of them at every commit. Stage 5, where what a commit

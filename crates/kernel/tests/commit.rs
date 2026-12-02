@@ -22,16 +22,16 @@ fn each_process_builds_on_the_commits_of_the_others() {
     let machine = Machine::new();
     let mut one = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
     let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
-    assert_eq!(one.transact(|db| db.put(b"t", b"a", b"1")).map(|(seq, _)| seq), Ok(Seq::new(1, 1)));
-    assert_eq!(other.transact(|db| db.put(b"t", b"b", b"2")).map(|(seq, _)| seq), Ok(Seq::new(1, 2)));
-    assert_eq!(one.transact(|db| db.delete(b"t", b"b")), Ok((Seq::new(1, 3), true)));
-    assert_eq!(other.catch_up(), Ok(Seq::new(1, 3)));
+    assert_eq!(one.transact(|db| db.put(b"t", b"a", b"1")).map(|(seq, _)| seq), Ok(Seq::new(1, 2)));
+    assert_eq!(other.transact(|db| db.put(b"t", b"b", b"2")).map(|(seq, _)| seq), Ok(Seq::new(1, 3)));
+    assert_eq!(one.transact(|db| db.delete(b"t", b"b")), Ok((Seq::new(1, 4), true)));
+    assert_eq!(other.catch_up(), Ok(Seq::new(1, 4)));
     assert_eq!((get(&mut other, b"a"), get(&mut other, b"b")), (Some(b"1".to_vec()), None));
     // A write refused commits nothing, and the next is the number after the last that was made.
     let refused = other.transact(|db| db.rename(b"absent", b"x"));
     assert!(matches!(refused, Err(Error::Tree(_))), "{refused:?}");
-    assert_eq!(other.transact(|db| db.put(b"t", b"c", b"3")).map(|(seq, _)| seq), Ok(Seq::new(1, 4)));
-    assert_eq!(one.catch_up(), Ok(Seq::new(1, 4)));
+    assert_eq!(other.transact(|db| db.put(b"t", b"c", b"3")).map(|(seq, _)| seq), Ok(Seq::new(1, 5)));
+    assert_eq!(one.catch_up(), Ok(Seq::new(1, 5)));
     assert_eq!(get(&mut one, b"c"), Some(b"3".to_vec()));
     assert!(!one.lock_file().state().in_progress);
 }
@@ -66,12 +66,12 @@ fn dies_at(call: Option<u64>) -> (Ended, Seq, Option<Vec<u8>>) {
         machine.let_go(lock, process);
     }
     // A record that is whole is a commit, and one that is not is nothing.
-    let whole = recorded(&machine, Seq::new(1, 2));
+    let whole = recorded(&machine, Seq::new(1, 3));
     let mut next = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
     let committed = next.catch_up().expect("the next writer goes on");
     let x = get(&mut next, b"x");
     assert_eq!(get(&mut next, b"before"), Some(b"it".to_vec()), "{call:?}");
-    assert_eq!(committed == Seq::new(1, 2), whole, "{call:?}: the commit is made exactly when its record is whole");
+    assert_eq!(committed == Seq::new(1, 3), whole, "{call:?}: the commit is made exactly when its record is whole");
     // And readers are told it: the root word and the committed number are the copy in use's.
     let lock = next.lock_file();
     let copy = lock.words(lock.state().in_use);
@@ -91,16 +91,16 @@ fn dies_at(call: Option<u64>) -> (Ended, Seq, Option<Vec<u8>>) {
 #[test]
 fn a_writer_that_dies_at_any_call_leaves_its_commit_whole_or_not_at_all() {
     let (ended, committed, x) = dies_at(None);
-    assert_eq!((ended, committed, x.as_deref()), (Ended::Finished, Seq::new(1, 2), Some(&[7; 300][..])));
+    assert_eq!((ended, committed, x.as_deref()), (Ended::Finished, Seq::new(1, 3), Some(&[7; 300][..])));
     let (mut lost, mut kept, mut made) = (0, 0, false);
     for call in 0.. {
         let (ended, committed, x) = dies_at(Some(call));
         match (committed, x) {
-            (seq, None) if seq == Seq::new(1, 1) => {
+            (seq, None) if seq == Seq::new(1, 2) => {
                 assert!(!made, "call {call}: the commit was found made by an earlier death and not by this one");
                 lost += 1;
             }
-            (seq, Some(value)) if seq == Seq::new(1, 2) => {
+            (seq, Some(value)) if seq == Seq::new(1, 3) => {
                 assert_eq!(value, [7; 300], "call {call}");
                 made = true;
                 kept += 1;
@@ -132,10 +132,10 @@ fn a_record_at_the_tail_that_is_not_the_next_commit_is_written_over() {
     journal.append(&mut process, kind, 1, Seq::NONE, &put).expect("it is appended");
     maker.lock_file().begin();
     let mut next = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
-    assert_eq!(next.catch_up(), Ok(Seq::new(1, 1)));
+    assert_eq!(next.catch_up(), Ok(Seq::new(1, 2)));
     assert_eq!(get(&mut next, b"x"), None);
     assert!(!next.lock_file().state().in_progress);
-    assert_eq!(next.transact(|db| db.put(b"t", b"z", b"1")).map(|(seq, _)| seq), Ok(Seq::new(1, 2)));
+    assert_eq!(next.transact(|db| db.put(b"t", b"z", b"1")).map(|(seq, _)| seq), Ok(Seq::new(1, 3)));
     assert!(!recorded(&machine, Seq::new(1, 5)), "it is written over");
 }
 
@@ -150,7 +150,7 @@ fn a_write_more_than_a_record_holds_is_refused_and_one_that_fits_exactly_is_made
     let refused = hold.transact(|db| db.put(b"t", b"k", &vec![1; fits + 1]));
     assert_eq!(refused.map(|(seq, _)| seq), Err(Error::TooLarge));
     assert!(!hold.lock_file().state().in_progress);
-    assert_eq!(hold.transact(|db| db.put(b"t", b"k", &vec![2; fits])).map(|(seq, _)| seq), Ok(Seq::new(1, 1)));
+    assert_eq!(hold.transact(|db| db.put(b"t", b"k", &vec![2; fits])).map(|(seq, _)| seq), Ok(Seq::new(1, 2)));
     assert_eq!(get(&mut hold, b"k").map(|value| value.len()), Some(fits));
 }
 

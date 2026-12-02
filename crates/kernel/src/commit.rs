@@ -20,9 +20,13 @@
 //! journal from that copy's tail. A whole record there that follows is a commit, and is replayed through the
 //! write path, held to the content hash it carries, and published. Anything else there is written over.
 //!
-//! What is not here yet: a sync and the durable number (K4c), the epoch commit and `durable`'s answers (K4d),
-//! a transaction too large for one record (K9), readers by the root word (K7), and opening and recovery (K6). A
-//! hold is made with the database, or joins one whose lock file is laid out and whose session is live.
+//! **A sync** notes under the writer lock and syncs outside it (design.md, Durability): it publishes as durable
+//! what its process vouches for, and appends again what it cannot. **An epoch** begins with its record, synced,
+//! and its epoch commit; and a number is answered durable, lost or not yet by its own epoch.
+//!
+//! What is not here yet: a transaction too large for one record (K9), readers by the root word (K7), opening
+//! and recovery (K6), and an epoch whose places run out (owed). A hold is made with the database, or joins one
+//! whose lock file is laid out and whose session is live.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -99,6 +103,18 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
+/// Whether a commit is durable, as a caller that holds its sequence number is answered (`docs/design.md`, A
+/// number is answered by its own epoch).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Durability {
+    /// Its commit is on the medium, and a loss of power does not take it.
+    Durable,
+    /// Its commit was lost, and never will be durable.
+    Lost,
+    /// Neither is known yet.
+    NotYet,
+}
+
 /// One process's hold on a database for writing: its system, the lock file, its journal and its tree.
 pub struct Hold<S: System> {
     system: S,
@@ -136,7 +152,70 @@ impl<S: System> Hold<S> {
             space: None,
         };
         lock.write_words(0, &none);
-        Ok(Hold { system, lock, journal, tree, epoch })
+        let mut hold = Hold { system, lock, journal, tree, epoch };
+        hold.begin_epoch(epoch, None)?;
+        Ok(hold)
+    }
+
+    /// Begin the session's epoch: its epoch record, appended and synced before anything is committed in it, and
+    /// then its epoch commit, which says where the epoch before it in the history ended, if one did, and puts that
+    /// into the epochs tree. A recovery begins a new epoch so (K6, K8); a new database begins the first.
+    ///
+    /// # Errors
+    ///
+    /// What the system and the journal refuse, and what [`Hold::transact`] answers.
+    pub fn begin_epoch(&mut self, epoch: u32, ended: Option<(u32, u32)>) -> Result<Seq, Error> {
+        self.epoch = epoch;
+        self.locked(|hold| {
+            let copy = hold.ready()?;
+            hold.lock.begin();
+            let durable = hold.lock.durable();
+            if let Err(refused) = hold.journal.append(&mut hold.system, Kind::Epoch, epoch, durable, &[]) {
+                hold.lock.poison();
+                return Err(refused.into());
+            }
+            if hold.journal.sync().is_err() {
+                hold.lock.poison();
+                return Err(Error::Poisoned);
+            }
+            // The tail is past the epoch record, which numbers nothing: the copy in use is as it was but for that.
+            let words = Words { tail: hold.journal.tail(), chain: hold.journal.chain(), ..copy };
+            hold.lock.write_words(1 - hold.lock.state().in_use, &words);
+            hold.lock.switch();
+            hold.lock.store_epoch(epoch, false);
+            hold.lock.clear();
+            Ok(())
+        })?;
+        let (seq, ()) = self.transact(|db| ended.map_or(Ok(()), |(epoch, place)| db.ended(epoch, place)))?;
+        Ok(seq)
+    }
+
+    /// Whether the commit of `held` is durable: within the session's epoch, once the durable number is not before
+    /// it; of an earlier epoch, by where its epoch ended, believed once the epoch commit that says so is durable.
+    /// A number of another epoch is never compared with the durable number.
+    ///
+    /// # Errors
+    ///
+    /// As [`Hold::catch_up`], and what reading the epochs tree can answer.
+    pub fn durable(&mut self, held: Seq) -> Result<Durability, Error> {
+        self.catch_up()?;
+        let durable = self.lock.durable();
+        if held.epoch() >= self.epoch {
+            return Ok(if held <= durable { Durability::Durable } else { Durability::NotYet });
+        }
+        let ends: Vec<(u32, u32, u32)> =
+            self.tree.ends(At::Newest)?.into_iter().filter(|(_, _, by)| Seq::new(*by, 1) <= durable).collect();
+        let believed: Vec<(u32, u32)> = ends.iter().map(|(epoch, place, _)| (*epoch, *place)).collect();
+        let believed_by: Vec<u32> = ends.iter().map(|(_, _, by)| *by).collect();
+        if let Some((_, end)) = believed.iter().find(|(epoch, _)| *epoch == held.epoch()) {
+            return Ok(if held.place() <= *end { Durability::Durable } else { Durability::Lost });
+        }
+        // A believed epoch commit of a later epoch that says nothing of this one: each says where the epoch before
+        // it in the history ended, so this one did not reach the history, and no later one will say otherwise.
+        if believed_by.iter().any(|by| *by > held.epoch()) {
+            return Ok(Durability::Lost);
+        }
+        Ok(Durability::NotYet)
     }
 
     /// Join a database whose lock file is laid out and whose session is live.
@@ -151,6 +230,8 @@ impl<S: System> Hold<S> {
         }
         let tree = Db::open(system.data()?)?;
         let mut journal = Journal::open(&mut system, database, segment)?;
+        // The session's epoch is the lock file's, once its epoch record is there.
+        let epoch = lock.epoch().map_or(epoch, |(epoch, _)| epoch);
         // Outside the writer lock a record of the commit after the committed number may be written already.
         journal.since(lock.committed().next().unwrap_or(lock.committed()));
         Ok(Hold { system, lock, journal, tree, epoch })
@@ -293,7 +374,9 @@ impl<S: System> Hold<S> {
     /// The number of the commit after `committed`: the next of the session's epoch.
     fn next(&self, committed: Seq) -> Seq {
         match committed.epoch() == self.epoch {
-            true => committed.next().expect("an epoch whose numbers ran out is followed by a new one (K4d)"),
+            true => {
+                committed.next().expect("an epoch whose places run out begins another where it stands: owed, plan.md")
+            }
             false => Seq::new(self.epoch, 1),
         }
     }
