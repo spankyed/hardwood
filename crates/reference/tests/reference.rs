@@ -586,3 +586,85 @@ fn every_kind_is_listed_once_and_a_read_is_what_is_given_somewhere_to_read() {
         assert_eq!(op.kind().reads(), given_somewhere_to_read, "{op:?}");
     }
 }
+
+/// Commits 1, 2 and 3, each putting its own key, with commit 1 acknowledged durable.
+fn three_commits_one_acknowledged() -> Reference {
+    let mut reference = fresh();
+    for (number, key) in [(1, b"a"), (2, b"b"), (3, b"c")] {
+        assert_eq!(reference.ask(&Op::Begin), Answer::Done);
+        assert_eq!(reference.ask(&put(key, b"v")), Answer::Was(false));
+        assert_eq!(reference.ask(&Op::Commit), Answer::Committed(number));
+    }
+    reference.acknowledged(1);
+    reference
+}
+
+/// A crash may take every commit after the newest acknowledged durable and no more, and leaves the state of one
+/// commit whole: each of those, and only those.
+#[test]
+fn a_crash_may_open_to_any_commit_from_the_newest_acknowledged_on() {
+    let reference = three_commits_one_acknowledged();
+    assert_eq!(reference.durable(), 1);
+    assert_eq!(reference.may_open_to(), 1..=3);
+    let keys = |number| {
+        let state = reference.state(number).expect("a commit a crash may open to");
+        state.iter().flat_map(|(_, _, rows)| rows.iter().map(|(key, _)| key.clone())).collect::<Vec<_>>()
+    };
+    assert_eq!(keys(1), vec![b"a".to_vec()]);
+    assert_eq!(keys(2), vec![b"a".to_vec(), b"b".to_vec()]);
+    assert_eq!(keys(3), vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+    assert!(reference.state(0).is_none(), "before the acknowledged commit is no state a crash may open to");
+    assert_eq!(fresh().state(0).map(|state| state.len()), Some(0), "the empty database is a commit too");
+}
+
+/// Recovered to a commit, the reference is as that commit left it: what came after it is gone, the next commit
+/// takes the number after it, every hold and write went with the processes that had them, and a later crash
+/// can open to nothing before it.
+#[test]
+fn a_recovery_goes_on_from_the_commit_it_opened_to() {
+    let mut reference = three_commits_one_acknowledged();
+    let handle = match reference.ask(&Op::Hold) {
+        Answer::Held(handle) => handle,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(reference.ask(&Op::Begin), Answer::Done);
+    reference.recovered_to(2);
+    assert_eq!(reference.newest(), 2);
+    assert_eq!(reference.ask(&get(At::Newest, b"c")), Answer::Value(None));
+    assert_eq!(reference.ask(&get(At::Newest, b"b")), Answer::Value(Some(b"v".to_vec())));
+    assert_eq!(reference.ask(&get(At::Held(handle), b"a")), Answer::Refused(Refusal::NoSuchHold));
+    assert_eq!(reference.ask(&Op::Commit), Answer::Refused(Refusal::NoWrite));
+    assert_eq!(reference.ask(&Op::Begin), Answer::Done);
+    assert_eq!(reference.ask(&Op::Commit), Answer::Committed(3));
+    // The recovery made nothing durable: a crash may still go back to the acknowledged commit, and no further.
+    assert_eq!(reference.may_open_to(), 1..=3);
+    assert!(reference.state(1).is_some() && reference.state(0).is_none());
+    assert_eq!(reference.state(3).map(|state| state[0].2.len()), Some(2), "the new commit 3 is not the lost one");
+    // Once the kernel says commit 2 is durable, or a loss of power showed it on the medium, nothing before it.
+    reference.acknowledged(2);
+    assert_eq!(reference.may_open_to(), 2..=3);
+    assert!(reference.state(1).is_none());
+}
+
+/// A recovery that read the page cache opened to commits no sync covered; a loss of power after it may take the
+/// database back below them, to the acknowledged commit, and that is a crash the contract allows.
+#[test]
+fn a_crash_after_a_recovery_from_the_page_cache_may_go_back_to_the_acknowledged_commit() {
+    let mut reference = three_commits_one_acknowledged();
+    reference.recovered_to(3);
+    reference.recovered_to(1);
+    assert_eq!(reference.newest(), 1);
+    assert_eq!(reference.ask(&get(At::Newest, b"b")), Answer::Value(None));
+}
+
+#[test]
+#[should_panic(expected = "outside")]
+fn a_recovery_to_a_commit_before_the_newest_acknowledged_is_refused() {
+    three_commits_one_acknowledged().recovered_to(0);
+}
+
+#[test]
+#[should_panic(expected = "the newest is")]
+fn a_commit_not_yet_made_cannot_be_acknowledged() {
+    three_commits_one_acknowledged().acknowledged(4);
+}
