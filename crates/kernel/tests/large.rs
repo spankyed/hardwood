@@ -6,7 +6,7 @@ use hardwood_format::journal::{Kind, Record};
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold};
 use hardwood_kernel::journal::{Journal, LEAST};
-use hardwood_kernel::system::System;
+use hardwood_kernel::system::{File as _, System};
 use hardwood_kernel::tree::At;
 use hardwood_sim::machine::{Machine, Process};
 use hardwood_sim::schedule::{self, Deaths, Ended, Part};
@@ -141,4 +141,52 @@ fn a_writer_that_dies_at_any_call_of_a_large_transaction_leaves_all_of_it_or_non
         }
     }
     assert!(none > 0 && all > 0, "{none} left nothing, {all} left all of it");
+}
+
+/// A writer that dies with its parts written and its commit not, those parts made durable, and then a loss of
+/// power: recovery finds the parts with nothing after them and begins an epoch after them, and the commit after
+/// that, replayed by the next recovery, is its own operations and none of theirs.
+#[test]
+fn parts_a_dead_writer_left_are_not_replayed_with_the_commit_after_a_recovery() {
+    let mut kept = 0;
+    for call in 0.. {
+        let machine = Machine::new();
+        let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        maker.transact(|db| db.put(b"t", b"before", b"it")).expect("it is committed");
+        maker.sync().expect("it syncs");
+        let part: Part = Box::new(|process: &mut Process| {
+            let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+            let _ = large(&mut hold, 5, 400 << 10);
+        });
+        let outcome = schedule::run(&machine, 1, Deaths::At { nth: 0, call }, vec![part]);
+        if *outcome.ended.values().next().expect("it ran") == Ended::Finished {
+            break;
+        }
+        for (lock, process) in machine.held_by_the_dead() {
+            machine.let_go(lock, process);
+        }
+        drop(maker);
+        // What the dead writer appended is made durable, as a sync of the segment by anyone may.
+        let mut process = machine.process();
+        for number in process.segments().expect("they are listed") {
+            let mut file = process.segment(number, false).expect("it opens").expect("it is there");
+            file.sync().expect("it syncs");
+        }
+        process.sync_directory().expect("it syncs");
+        drop(process);
+        machine.restart(0);
+        let whole =
+            kinds(&machine).iter().any(|kind| matches!(kind, Kind::Commit { seq, .. } if *seq == Seq::new(1, 3)));
+        kept += usize::from(!whole && kinds(&machine).contains(&Kind::Part));
+        let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+        opened.transact(|db| db.put(b"t", b"after", b"too").map(|_| ())).expect("it is committed");
+        let after = rows(&mut opened);
+        opened.sync().expect("it syncs");
+        drop(opened);
+        machine.restart(0);
+        let reopened = Hold::open(machine.process(), WHICH, LEAST);
+        let mut reopened = reopened.unwrap_or_else(|error| panic!("call {call}: {error:?}"));
+        assert_eq!(rows(&mut reopened), after, "call {call}");
+    }
+    assert!(kept > 10, "only {kept} runs left parts with no commit for recovery to find");
 }
