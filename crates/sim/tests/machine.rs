@@ -232,3 +232,30 @@ fn a_descriptor_keeps_the_contract_of_a_file() {
         hardwood_sim::contract::holds_for(segment, seed, 300);
     }
 }
+
+/// A failed sync, as Linux has one, marks some of what was dirty clean without writing it. Once the system lets
+/// go of it, every descriptor reads those bytes as the medium has them; what was written stays.
+#[test]
+fn what_a_failed_sync_gave_up_on_is_read_as_the_medium_has_it_once_evicted() {
+    let machine = Machine::new();
+    machine.sync_as(Syncing::AsLinux);
+    let (mut one, mut two) = (machine.process(), machine.process());
+    let mut data = one.data().expect("made");
+    data.grow(8 * 512).expect("grown");
+    data.sync().expect("synced");
+    for sector in 0..8_u64 {
+        data.write(sector * 512, &[9; 512]).expect("written");
+    }
+    machine.refuse_next_sync(Name::Data);
+    assert!(data.sync().is_err());
+    let other = two.data().expect("there");
+    let mut before = vec![0; 8 * 512];
+    other.copy_out(0, &mut before).expect("read");
+    assert!(before.iter().all(|byte| *byte == 9), "until it is let go, read as written");
+    machine.evict(Name::Data);
+    let mut after = vec![0; 8 * 512];
+    other.copy_out(0, &mut after).expect("read");
+    assert_eq!(Some(after.clone()), machine.synced(Name::Data), "read as the medium has it");
+    assert!(after.chunks(512).any(|sector| sector[0] == 0), "no sector was given up on");
+    assert!(after.chunks(512).any(|sector| sector[0] == 9), "no sector was written");
+}
