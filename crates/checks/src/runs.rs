@@ -186,7 +186,9 @@ pub fn space_placed(end_before: u64, free_after: &[(u64, u64)], space: (u64, u64
     let smaller =
         others.filter(|(_, held)| *held >= pages).find(|(at, held)| (*held, *at) < (taken_from.1, taken_from.0));
     if first >= end_before {
-        // Past the end: only if nothing free held it.
+        // Past the end: only if nothing free held it. A commit's pages taken past the end and not written are
+        // given back as free there, and the space may rightly go into them; that would read here as past the
+        // end with an extent free. It would fail this, loudly, and has not in any run.
         return match free_after.iter().find(|(_, held)| *held >= pages) {
             Some((at, held)) => Err(format!(
                 "the commit's space of {pages} pages went past the end, at page {first}, with {held} free at {at}"

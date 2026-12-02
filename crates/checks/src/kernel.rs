@@ -136,7 +136,8 @@ impl Kernel {
                 (self.db.store().end(), space.free().collect(), space.queued().collect(), self.db.dropped().collect())
             }
         };
-        // What the kernel goes on with is what it wrote.
+        // What the kernel goes on with is what it wrote. That holds right after a commit, which is where this is
+        // asked: a hold let go releases what waits without a commit, and the two would then differ.
         if written.is_some() {
             let space = self.db.space();
             let mut memory: Vec<(u64, (u64, u64))> = space.queued().collect();
