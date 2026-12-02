@@ -14,6 +14,7 @@ extern crate alloc;
 pub mod commit;
 pub mod journal;
 pub mod lockfile;
+pub mod readers;
 pub mod space;
 pub mod store;
 pub mod system;

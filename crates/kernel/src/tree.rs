@@ -1652,6 +1652,34 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
+    /// Have the newest commit be the one a reader finds by the root word, and say which commit that is: the
+    /// catalog's root page and how many levels it has, the page held to its own checksum, since nothing holds a
+    /// copy of it. Its stamp is the commit it is of, which is the commit the reader reads. With no root, it is
+    /// `held`, the number the reader holds, which wrote no tree. Nothing of the space is had: a database followed
+    /// so is one to read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WriteOpen`] if a write is open, and what reading the page refuses. Nothing is then changed.
+    pub fn follow_root(&mut self, held: Seq, root: Option<(PageNumber, u8)>) -> Result<Seq, Error> {
+        if self.write.is_some() {
+            return Err(Error::WriteOpen);
+        }
+        let Some((page, height)) = root else {
+            self.commits.push(Commit { seq: held, catalog: None, height: 0, space: None });
+            return Ok(held);
+        };
+        let bytes = self.store.page(&mut self.kept, page, None)?;
+        let seq = page::Header::read(&bytes)?.stamp;
+        let checksum = page::checksum(&bytes)?;
+        let child = Child { page, checksum, stamp: seq, interval: seq, count: 0, hash: [0; 16] };
+        // What a parent would say of it, but for the count and the hash, which are of what is under it.
+        let node = self.load(&child, height)?;
+        let child = Child { count: Self::count_of(&node), hash: Self::hash_of(&node).to_le_bytes(), ..child };
+        self.commits.push(Commit { seq, catalog: Some(Under::new(child, &[])), height, space: None });
+        Ok(seq)
+    }
+
     /// Set a mark, and say its number: one more than the marks there are.
     ///
     /// A mark is what the write's trees are, each of which shares its nodes with the write until the write

@@ -40,7 +40,8 @@ use hardwood_format::seq::Seq;
 
 use crate::journal::{self, Journal, Place};
 use crate::lockfile::{LockFile, WAKE, Words};
-use crate::system::{Fault, How, Lock, System};
+use crate::readers::{self, Started};
+use crate::system::{Fault, How, Lock, Shared, System};
 use crate::tree::{self, At, Db};
 
 /// Why a commit was not made, or was made and not known to be.
@@ -68,6 +69,9 @@ pub enum Error {
     },
     /// Neither the newest checkpoint the journal records nor the one before it verifies: the database is refused.
     NoCheckpoint,
+    /// A reader's snapshot was marked expired, or the session it attached under is over: what it read may not
+    /// have been its snapshot's, and is not answered.
+    Expired,
 }
 
 impl From<Fault> for Error {
@@ -103,6 +107,7 @@ impl fmt::Display for Error {
             Error::NotLaidOut => write!(f, "the lock file is not laid out for this database"),
             Error::Replayed { seq } => write!(f, "commit {seq:?} replayed is not what its record says"),
             Error::NoCheckpoint => write!(f, "neither the newest checkpoint nor the one before it verifies"),
+            Error::Expired => write!(f, "the snapshot expired"),
         }
     }
 }
@@ -149,7 +154,15 @@ pub struct Hold<S: System> {
     tree: Db<S::File>,
     /// The session's epoch, whose numbers this process's commits take.
     epoch: u32,
+    /// How long a reader's snapshot is held from when it was taken, or a slot's from when a writer gave it, in the
+    /// system's milliseconds; after that a writer of this process that looks marks it expired.
+    lease: u64,
+    /// How many blocks of reader slots this process has made.
+    blocks: u32,
 }
+
+/// How long a reader's lease is unless it is set: thirty seconds.
+pub const LEASE: u64 = 30_000;
 
 impl<S: System> fmt::Debug for Hold<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -172,7 +185,7 @@ impl<S: System> Hold<S> {
         let _ = system.unlock(Lock::Recovery);
         let (lock, journal, tree, epoch) = made?;
         own.transpose()?;
-        let mut hold = Hold { system, lock, journal, tree, epoch };
+        let mut hold = Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0 };
         hold.begin_epoch(epoch, None)?;
         Ok(hold)
     }
@@ -323,7 +336,7 @@ impl<S: System> Hold<S> {
         let unlocked = system.unlock(Lock::Recovery);
         own?;
         unlocked?;
-        Ok(Hold { system, lock, journal, tree, epoch })
+        Ok(Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0 })
     }
 
     /// Whether any other process has the database open: one whose own lock, tried shared and without waiting, is
@@ -350,7 +363,7 @@ impl<S: System> Hold<S> {
     pub fn join(mut system: S, database: Database, segment: u64, epoch: u32) -> Result<Hold<S>, Error> {
         let (lock, journal, tree, epoch) = Self::joined(&mut system, database, segment, epoch)?;
         system.lock(Lock::Own, How::Exclusive, true)?;
-        Ok(Hold { system, lock, journal, tree, epoch })
+        Ok(Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0 })
     }
 
     /// What a process that joins has: the lock file, the journal and the tree, and the session's epoch.
@@ -572,8 +585,60 @@ impl<S: System> Hold<S> {
         self.follow(&copy)?;
         // Under the lock, with nothing in progress, every record written is of a commit the copy names or before.
         self.journal.since(copy.committed);
-        self.tree.hold_back(held_checkpoint(self.lock.checkpoints()));
+        // The holders: the checkpoint a recovery may start from, and every reader, looked at once.
+        let now = self.system.now();
+        let looked = readers::look(&mut self.system, self.blocks, copy.committed, now, self.lease)?;
+        let floor = [held_checkpoint(self.lock.checkpoints()), looked.oldest].into_iter().flatten().min();
+        self.tree.hold_back(floor);
         Ok(copy)
+    }
+
+    /// Set how long a reader's lease is, in the system's milliseconds: what this process's writes give a reader
+    /// before they mark it expired.
+    pub fn set_lease(&mut self, lease: u64) {
+        self.lease = lease;
+    }
+
+    /// Begin a read: a slot of this process's own, and the snapshot it comes to hold (`readers::start`), whose tree
+    /// is the one the root word names once the slot holds a number. Nothing is waited for and nothing is locked.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Poisoned`] if the session is to be recovered, [`Error::Expired`] if the snapshot was marked
+    /// expired before its root was read, and what the system and the tree refuse.
+    pub fn read(&mut self) -> Result<Reader<S>, Error> {
+        let generation = self.lock.generation();
+        if generation.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let me = self.system.me();
+        let (slots, at) = 'found: {
+            for block in 0.. {
+                let slots = self.system.slots(me, block, readers::WORDS)?.expect("a process's own block is made");
+                self.blocks = self.blocks.max(block + 1);
+                if let Some(at) = (0..readers::SLOTS).find(|at| slots.load(2 * at) == 0) {
+                    break 'found (slots, at);
+                }
+            }
+            unreachable!("there is a block past every one in use")
+        };
+        let held = loop {
+            if let Started::Holding(held) = readers::start(&slots, at, self.system.now(), || self.lock.committed()) {
+                break held;
+            }
+        };
+        let lock = LockFile::new(self.system.shared(LockFile::<S::Shared>::WORDS)?);
+        let root = self.lock.root();
+        let mut reader = Reader { slots, at, lock, generation: generation.number, held, seq: held, db: None };
+        let db = Db::open(self.system.data()?).and_then(|mut db| db.follow_root(held, root).map(|seq| (db, seq)));
+        match db {
+            Ok((db, seq)) => {
+                reader.db = Some(db);
+                reader.seq = seq;
+                reader.check().map(|()| reader)
+            }
+            Err(refused) => Err(reader.check().err().unwrap_or(Error::Tree(refused))),
+        }
     }
 
     /// Take a checkpoint of the newest commit, and say which commit it is of: none if a checkpoint as new is
@@ -820,5 +885,71 @@ impl<S: System> Hold<S> {
         self.journal.at(end, chain);
         self.publish(seq, content);
         Ok(())
+    }
+}
+
+/// A read of one snapshot, by a slot of its process's own: what it reads is held to that snapshot, and each read
+/// ends by checking that the slot still holds it and the session is the one it attached under. It ends when it is
+/// dropped, which empties the slot.
+pub struct Reader<S: System> {
+    slots: S::Shared,
+    at: usize,
+    lock: LockFile<S::Shared>,
+    generation: u64,
+    /// What the slot holds.
+    held: Seq,
+    /// The commit the root it read is of, which is no older than what the slot holds.
+    seq: Seq,
+    db: Option<Db<S::File>>,
+}
+
+impl<S: System> fmt::Debug for Reader<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reader").field("held", &self.held).field("seq", &self.seq).finish_non_exhaustive()
+    }
+}
+
+impl<S: System> Reader<S> {
+    /// The commit the snapshot is of: the stamp of the root it read. What it lets out it lets out once this is
+    /// durable ([`Hold::durable`]), not once the number its slot holds is, which may be older.
+    #[must_use]
+    pub fn seq(&self) -> Seq {
+        self.seq
+    }
+
+    /// The number its slot holds, which keeps the snapshot from being reused.
+    #[must_use]
+    pub fn held(&self) -> Seq {
+        self.held
+    }
+
+    /// Read the snapshot: `read` is given its tree at [`At::Newest`], and what it answers is answered once the slot
+    /// is found still holding the snapshot and the session unchanged. A refusal is answered as expiry if the slot
+    /// says so, since a reader whose pages were reused may find anything in them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Expired`], and what `read` refuses.
+    pub fn read<T>(&mut self, read: impl FnOnce(&mut Db<S::File>) -> Result<T, tree::Error>) -> Result<T, Error> {
+        let db = self.db.as_mut().expect("a reader is handed out with its tree");
+        let answer = read(db);
+        self.check()?;
+        Ok(answer?)
+    }
+
+    /// Whether the slot holds the snapshot still, and the session is the one it attached under.
+    fn check(&self) -> Result<(), Error> {
+        let generation = self.lock.generation();
+        let holding = self.slots.load(2 * self.at) == readers::Slot::Holding(self.held).word();
+        match holding && !generation.poisoned && generation.number == self.generation {
+            true => Ok(()),
+            false => Err(Error::Expired),
+        }
+    }
+}
+
+impl<S: System> Drop for Reader<S> {
+    fn drop(&mut self) {
+        self.slots.store(2 * self.at, readers::Slot::Empty.word());
     }
 }
