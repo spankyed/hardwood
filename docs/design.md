@@ -239,7 +239,7 @@ Every cross-process wait is on a lock the kernel releases at death, or on a word
 - **On Windows a lock is taken past the data.** A `LockFileEx` lock refuses `ReadFile` and `WriteFile` of the bytes it covers to every other handle, and a process's own lock file is also where its reader slots are. So every lock there is one byte far past anything the file holds, which a lock may cover and nothing reads.
 - **Nobody takes a lock in order to ask.** The first design had one liveness lock that every process held shared, and asked by trying to take it exclusively. An opener that found nobody then held it, and if it died there, the next opener was refused by a dead process's lock and could not tell that from a live process's shared one: it joined a database nobody had recovered. A try for a lock shared leaves nothing behind that refuses another asker. It also leaves no step from exclusive to shared, which `flock` makes by dropping the lock first.
 - **An opener asks under the recovery lock, and keeps it until it holds its own.** One that finds nobody recovers; one that is refused joins; each then takes its own lock, and only then lets the recovery lock go. Asked without the recovery lock, two openers each find nobody and one recovers under the other. Let go early, an opener holds nothing that says it is there, and the next finds nobody and recovers under it. And an opener takes its own lock last: two that held theirs from the start would each be what the other found. Every open takes the recovery lock, briefly.
-- **One environment per file per process.** A process-wide registry keyed by device and inode hands every opener the same environment. A second open in the same process, or from a worker thread, just works. The app's planned code index wants exactly that.
+- **One environment per file per process.** A process-wide registry keyed by device and inode hands every opener the same environment. A second open in the same process, or from a worker thread, just works. The app's planned code index wants exactly that. At stage 2 it is one per thread (plan.md, Owed).
 
 **Readers**
 
@@ -424,6 +424,15 @@ let (page, reads) = db.read_tracked(|tx| tx.range(&notes, lo..hi).take(20).colle
 db.changed_since(&reads, page_seq)?;           // did anything this read touched change?
 db.changes(cursor)?;                           // the journal, from a cursor
 ```
+
+**The door as stage 2 has it** (`crates/hardwood`), for what stage 2's exemplars need: a step, an output gate, several processes, and a count, an offset and a page each a seek. Tracked reads, `changed_since` and the feed are stage 3's.
+
+- **`Db::open(path)`** opens the database in a directory, made if it is not there, through the real system. It joins the session somebody has open or recovers it. A second open of the same directory in the same process is handed the same database (One environment per file per process).
+- **`db.write(|tx| ..)`** is one commit of whatever the closure did, answered with what it answered and the commit's number; an error from the closure gives the write up. **`tx.unit(|tx| ..)`** is a nested unit, a savepoint gone back to if the unit fails and released if it does not, nested as deep as the caller nests. A tree is made by the first write into it; a name that begins with a zero byte is refused, being the kernel's own.
+- **`db.read(|snap| ..)`** reads one snapshot, and answers with the number of the commit it read: what its output is let out at. **`db.durable(seq)`** answers durable, lost or not yet; **`db.wait_durable(seq)`** syncs and answers durable or lost. Nothing is chosen at open.
+- **`db.wait_for_commit(after)`** sleeps until a commit after `after` is published by any process, on the wake word.
+- **A session told it is poisoned is recovered by the door**, before the call is made again; a call refused because its process is expired attaches again first. Each is done only where nothing of the caller's has run: the check that refuses comes before the closure.
+- **A database is one thread's.** The kernel's tree shares nodes by reference counts that are not atomic, so the door's database is not sent between threads; a second thread opens its own, which the registry does not share across threads.
 
 **Errors a caller can never get**, because nothing in the design produces them: map full, readers full, bad reader slot, map resized, too many trees, transaction full, key too long, a comparator mismatch, a stale reader holding the file open.
 

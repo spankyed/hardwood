@@ -1,0 +1,476 @@
+//! The door: a database in a directory, written in commits of nested units, read by snapshots, and durable when a
+//! caller asks. `docs/design.md` (The door as stage 2 has it) says what it is for; this is the code.
+//!
+//! ```no_run
+//! # fn main() -> Result<(), hardwood::Error> {
+//! let db = hardwood::Db::open("a-database")?;
+//! let ((), commit) = db.write(|tx| {
+//!     tx.put(b"notes", b"a", b"first")?;
+//!     // A nested unit: undone if it fails, and the write goes on.
+//!     let _ = tx.unit(|tx| -> Result<(), hardwood::Error> {
+//!         tx.put(b"notes", b"b", b"second")?;
+//!         Err(hardwood::Error::Reserved)
+//!     });
+//!     Ok::<_, hardwood::Error>(())
+//! })?;
+//! let (notes, seq) = db.read(|snap| snap.count(b"notes"))?;
+//! assert_eq!(notes, 1);
+//! // Let out what was read once what it read is durable.
+//! db.wait_durable(seq)?;
+//! # let _ = commit;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! A database is one thread's (`docs/plan.md`, Owed).
+
+#![cfg(unix)]
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt;
+use std::ops::Bound;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+
+use hardwood_format::file::{Database, Header};
+pub use hardwood_format::seq::Seq;
+pub use hardwood_kernel::commit::Durability;
+use hardwood_kernel::commit::{self, Hold};
+use hardwood_kernel::journal::LEAST;
+use hardwood_kernel::tree::{self, At, Db as Tree};
+use hardwood_sys::{Directory, Handle};
+
+/// Why something was not done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A tree's name begins with a zero byte, which is the kernel's own.
+    Reserved,
+    /// What the tree refused, or could not read.
+    Tree(tree::Error),
+    /// What the kernel refused: a commit whose outcome is unknown, a value too large, a database that does not
+    /// verify, a session that could not be recovered.
+    Kernel(commit::Error),
+    /// The system refused, as its error says.
+    Io(std::io::ErrorKind),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Reserved => write!(f, "a tree's name begins with a zero byte, which is the kernel's own"),
+            Error::Tree(error) => write!(f, "{error:?}"),
+            Error::Kernel(error) => write!(f, "{error}"),
+            Error::Io(kind) => write!(f, "{kind}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<tree::Error> for Error {
+    fn from(error: tree::Error) -> Error {
+        Error::Tree(error)
+    }
+}
+
+impl From<commit::Error> for Error {
+    fn from(error: commit::Error) -> Error {
+        Error::Kernel(error)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Error {
+        Error::Io(error.kind())
+    }
+}
+
+/// A commit, by its number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Commit {
+    /// Its sequence number.
+    pub seq: Seq,
+}
+
+/// A key and the value under it.
+pub type Row = (Vec<u8>, Vec<u8>);
+
+/// Every range of keys there is.
+const ALL: (Bound<Vec<u8>>, Bound<Vec<u8>>) = (Bound::Unbounded, Bound::Unbounded);
+
+fn named(tree: &[u8]) -> Result<(), Error> {
+    if tree.first() == Some(&0) { Err(Error::Reserved) } else { Ok(()) }
+}
+
+/// The write that is open, as the closure given to [`Db::write`] has it.
+pub struct Tx<'w> {
+    tree: &'w mut Tree<Handle>,
+}
+
+impl Tx<'_> {
+    /// Put `value` under `key` in `tree`, made if it is not there, and say whether a value was there.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Reserved`], and what the tree refuses.
+    pub fn put(&mut self, tree: &[u8], key: &[u8], value: &[u8]) -> Result<bool, Error> {
+        named(tree)?;
+        Ok(self.tree.put(tree, key, value)?)
+    }
+
+    /// Take away what is under `key` in `tree`, and say whether something was.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn delete(&mut self, tree: &[u8], key: &[u8]) -> Result<bool, Error> {
+        named(tree)?;
+        Ok(self.tree.delete(tree, key)?)
+    }
+
+    /// Take away every key of `tree` in `range`, and say how many there were.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn delete_range(&mut self, tree: &[u8], range: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> Result<u64, Error> {
+        named(tree)?;
+        Ok(self.tree.delete_range(tree, range)?)
+    }
+
+    /// What is under `key` in `tree`, as the write has it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn get(&mut self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        named(tree)?;
+        match self.tree.get(At::Writing, tree, key) {
+            Err(tree::Error::NoSuchTree) => Ok(None),
+            got => Ok(got?),
+        }
+    }
+
+    /// A nested unit: what `unit` does is kept if it answers `Ok`, and undone if it answers `Err`, and the write
+    /// goes on either way. Units nest as deep as the caller nests them.
+    ///
+    /// # Errors
+    ///
+    /// What `unit` answered, its work undone; and what setting or going back to the mark refuses.
+    pub fn unit<T, E: From<Error>>(&mut self, unit: impl FnOnce(&mut Tx<'_>) -> Result<T, E>) -> Result<T, E> {
+        let mark = self.tree.savepoint().map_err(|error| E::from(error.into()))?;
+        match unit(self) {
+            Ok(answer) => {
+                self.tree.release(mark).map_err(|error| E::from(error.into()))?;
+                Ok(answer)
+            }
+            Err(failed) => {
+                self.tree.rollback(mark).map_err(|error| E::from(error.into()))?;
+                Err(failed)
+            }
+        }
+    }
+}
+
+/// One snapshot, as the closure given to [`Db::read`] has it.
+pub struct Snap<'r> {
+    tree: &'r mut Tree<Handle>,
+}
+
+impl Snap<'_> {
+    /// What is under `key` in `tree`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Reserved`], and what the tree refuses.
+    pub fn get(&mut self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        named(tree)?;
+        match self.tree.get(At::Newest, tree, key) {
+            Err(tree::Error::NoSuchTree) => Ok(None),
+            got => Ok(got?),
+        }
+    }
+
+    /// The rows of `tree` in `range`, in order or the reverse, at most `limit` of them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Snap::get`].
+    pub fn scan(
+        &mut self,
+        tree: &[u8],
+        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Vec<Row>, Error> {
+        named(tree)?;
+        match self.tree.scan(At::Newest, tree, range, reverse, limit) {
+            Err(tree::Error::NoSuchTree) => Ok(Vec::new()),
+            rows => Ok(rows?),
+        }
+    }
+
+    /// How many keys `tree` has: a seek, not a walk.
+    ///
+    /// # Errors
+    ///
+    /// As [`Snap::get`].
+    pub fn count(&mut self, tree: &[u8]) -> Result<u64, Error> {
+        self.count_in(tree, &ALL)
+    }
+
+    /// How many keys of `tree` are in `range`: a seek at each end.
+    ///
+    /// # Errors
+    ///
+    /// As [`Snap::get`].
+    pub fn count_in(&mut self, tree: &[u8], range: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> Result<u64, Error> {
+        named(tree)?;
+        match self.tree.count(At::Newest, tree, range) {
+            Err(tree::Error::NoSuchTree) => Ok(0),
+            count => Ok(count?),
+        }
+    }
+
+    /// How many keys of `tree` are before `key`: its offset.
+    ///
+    /// # Errors
+    ///
+    /// As [`Snap::get`].
+    pub fn rank(&mut self, tree: &[u8], key: &[u8]) -> Result<u64, Error> {
+        named(tree)?;
+        match self.tree.rank(At::Newest, tree, key) {
+            Err(tree::Error::NoSuchTree) => Ok(0),
+            rank => Ok(rank?),
+        }
+    }
+
+    /// The row of `tree` with `n` before it: the row at an offset.
+    ///
+    /// # Errors
+    ///
+    /// As [`Snap::get`].
+    pub fn select(&mut self, tree: &[u8], n: u64) -> Result<Option<Row>, Error> {
+        named(tree)?;
+        match self.tree.select(At::Newest, tree, n) {
+            Err(tree::Error::NoSuchTree) => Ok(None),
+            row => Ok(row?),
+        }
+    }
+}
+
+/// A database, as this thread has it open.
+#[derive(Clone)]
+pub struct Db {
+    inner: Rc<Inner>,
+}
+
+impl fmt::Debug for Db {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Db").field("dir", &self.inner.dir).finish_non_exhaustive()
+    }
+}
+
+struct Inner {
+    dir: PathBuf,
+    hold: RefCell<Hold<Directory>>,
+}
+
+thread_local! {
+    /// Each database this thread has open, by the device and inode of its directory.
+    static OPEN: RefCell<HashMap<(u64, u64), Weak<Inner>>> = RefCell::new(HashMap::new());
+}
+
+/// Sixteen bytes no other database has: the clock, the process and an address, mixed.
+fn drawn() -> Database {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_nanos());
+    let here = &raw const now as usize as u128;
+    let mut x = now ^ (u128::from(std::process::id()) << 64) ^ here.rotate_left(41);
+    for _ in 0..2 {
+        x ^= x >> 67;
+        x = x.wrapping_mul(0x2360_ed05_1fc6_5da4_4385_df64_9fcc_f645);
+    }
+    x.to_le_bytes()
+}
+
+/// This process attached to the database in `dir`: made if there is none, joined or recovered if there is.
+fn attach(dir: &Path) -> Result<Hold<Directory>, Error> {
+    let header = |dir: &Path| -> Option<Header> {
+        let bytes = std::fs::read(dir.join("data")).ok()?;
+        Header::from_bytes(bytes.get(..Header::BYTES)?).ok()
+    };
+    if let Some(header) = header(dir) {
+        return Ok(Hold::open(Directory::open(dir)?, header.database(), LEAST)?);
+    }
+    match Hold::make(Directory::open(dir)?, Header::PAGE, drawn(), LEAST, 1) {
+        Ok(hold) => Ok(hold),
+        // Another process made it first: open what it made.
+        Err(commit::Error::Tree(tree::Error::Store(_))) if header(dir).is_some() => {
+            let header = header(dir).expect("it is there");
+            Ok(Hold::open(Directory::open(dir)?, header.database(), LEAST)?)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// How many times a call is made again after its session was recovered or its process attached again.
+const AGAIN: usize = 3;
+
+impl Db {
+    /// Open the database in the directory `path`, made if it is not there. A database this thread has open
+    /// already is the same one.
+    ///
+    /// # Errors
+    ///
+    /// What the system refuses, and what recovering the database refuses.
+    pub fn open(path: impl AsRef<Path>) -> Result<Db, Error> {
+        let dir = path.as_ref();
+        std::fs::create_dir_all(dir)?;
+        let metadata = std::fs::metadata(dir)?;
+        let key = (metadata.dev(), metadata.ino());
+        if let Some(inner) = OPEN.with(|open| open.borrow().get(&key).and_then(Weak::upgrade)) {
+            return Ok(Db { inner });
+        }
+        let inner = Rc::new(Inner { dir: dir.to_path_buf(), hold: RefCell::new(attach(dir)?) });
+        OPEN.with(|open| open.borrow_mut().insert(key, Rc::downgrade(&inner)));
+        Ok(Db { inner })
+    }
+
+    /// What the kernel refused before anything of the caller's ran, dealt with: a poisoned session recovered, an
+    /// expired process attached again. Anything else is the caller's.
+    fn mend(&self, refused: &commit::Error) -> Result<(), Error> {
+        let mut hold = self.inner.hold.borrow_mut();
+        match refused {
+            commit::Error::Poisoned => match hold.recover() {
+                Ok(_) => Ok(()),
+                Err(commit::Error::Expired) => {
+                    *hold = attach(&self.inner.dir)?;
+                    Ok(())
+                }
+                Err(error) => Err(error.into()),
+            },
+            commit::Error::Expired => {
+                *hold = attach(&self.inner.dir)?;
+                Ok(())
+            }
+            other => Err(Error::Kernel(*other)),
+        }
+    }
+
+    /// One commit of what `write` does, answered with what it answered. An error from `write` gives the write
+    /// up, and is answered as it is.
+    ///
+    /// # Errors
+    ///
+    /// What `write` answered; and what the kernel refused, after recovering a poisoned session and attaching
+    /// again an expired process.
+    pub fn write<T, E: From<Error>>(&self, write: impl FnOnce(&mut Tx<'_>) -> Result<T, E>) -> Result<(T, Commit), E> {
+        let mut write = Some(write);
+        for _ in 0..AGAIN {
+            let mut failed = None;
+            let made = self.inner.hold.borrow_mut().transact(|tree| {
+                let write = write.take().expect("the write runs once");
+                write(&mut Tx { tree }).map_err(|error| {
+                    failed = Some(error);
+                    // The kernel is told only that the write is given up; what the caller said is kept here.
+                    tree::Error::NoWrite
+                })
+            });
+            match made {
+                Ok((seq, answer)) => return Ok((answer, Commit { seq })),
+                Err(_) if failed.is_some() => return Err(failed.expect("it failed")),
+                Err(refused) if write.is_some() => self.mend(&refused).map_err(E::from)?,
+                Err(refused) => return Err(E::from(refused.into())),
+            }
+        }
+        Err(E::from(Error::Kernel(commit::Error::Poisoned)))
+    }
+
+    /// Read one snapshot, and answer with what `read` answered and the number of the commit it read: what is let
+    /// out of it is let out once that number is durable.
+    ///
+    /// # Errors
+    ///
+    /// What `read` answered; [`commit::Error::Expired`] as [`Error::Kernel`] if the snapshot expired under it; and
+    /// what the kernel refused, after recovering and attaching again.
+    pub fn read<T, E: From<Error>>(&self, read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>) -> Result<(T, Seq), E> {
+        let mut reader = None;
+        for _ in 0..AGAIN {
+            let started = self.inner.hold.borrow_mut().read();
+            match started {
+                Ok(started) => {
+                    reader = Some(started);
+                    break;
+                }
+                Err(refused) => self.mend(&refused).map_err(E::from)?,
+            }
+        }
+        let Some(mut reader) = reader else { return Err(E::from(Error::Kernel(commit::Error::Poisoned))) };
+        let mut failed = None;
+        let answer = reader.read(|tree| {
+            read(&mut Snap { tree }).map_err(|error| {
+                failed = Some(error);
+                tree::Error::NoWrite
+            })
+        });
+        match answer {
+            Ok(answer) => Ok((answer, reader.seq())),
+            Err(refused) => Err(failed.unwrap_or_else(|| E::from(refused.into()))),
+        }
+    }
+
+    /// Whether the commit of `seq` is durable, lost, or not yet either.
+    ///
+    /// # Errors
+    ///
+    /// What the kernel refused.
+    pub fn durable(&self, seq: Seq) -> Result<Durability, Error> {
+        Ok(self.inner.hold.borrow_mut().durable(seq)?)
+    }
+
+    /// Sync until the commit of `seq` is durable or lost, and say which.
+    ///
+    /// # Errors
+    ///
+    /// What the kernel refused: a sync that fails poisons the session, and the commit is answered by the
+    /// recovery that follows.
+    pub fn wait_durable(&self, seq: Seq) -> Result<Durability, Error> {
+        for _ in 0..AGAIN {
+            match self.durable(seq) {
+                Ok(Durability::NotYet) => {}
+                Ok(answer) => return Ok(answer),
+                Err(Error::Kernel(refused)) => self.mend(&refused)?,
+                Err(other) => return Err(other),
+            }
+            let synced = self.inner.hold.borrow_mut().sync();
+            if let Err(refused) = synced {
+                self.mend(&refused)?;
+            }
+        }
+        self.durable(seq)
+    }
+
+    /// The newest commit published.
+    #[must_use]
+    pub fn committed(&self) -> Seq {
+        self.inner.hold.borrow().lock_file().committed()
+    }
+
+    /// Sleep until a commit after `after` is published, by any process, and say the newest then.
+    ///
+    /// # Errors
+    ///
+    /// What the kernel refused, after recovering and attaching again.
+    pub fn wait_for_commit(&self, after: Seq) -> Result<Seq, Error> {
+        for _ in 0..AGAIN {
+            let waited = self.inner.hold.borrow_mut().wait_for(after);
+            match waited {
+                Ok(seq) => return Ok(seq),
+                Err(refused) => self.mend(&refused)?,
+            }
+        }
+        Err(Error::Kernel(commit::Error::Poisoned))
+    }
+}
