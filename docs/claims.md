@@ -4,7 +4,7 @@
 
 What the design says holds, by the stage whose gate needs it, and what in the tree holds each so far. [repository.md](repository.md) says how a claim comes to be held; [plan.md](plan.md) says what each stage builds.
 
-Stage 1 is in progress.
+Stage 2 is in progress.
 
 ## Stage 0 · Measure and model
 
