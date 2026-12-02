@@ -303,8 +303,9 @@ impl<S: System> Hold<S> {
         let mut anybody = false;
         for other in system.others()? {
             if system.lock(Lock::Of(other), How::Shared, false)? {
-                system.unlock(Lock::Of(other))?;
+                // Its file is deleted while its lock is held, as the system asks, and the lock let go after.
                 system.forget(other)?;
+                system.unlock(Lock::Of(other))?;
             } else {
                 anybody = true;
             }

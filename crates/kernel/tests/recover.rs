@@ -1,0 +1,151 @@
+//! Opening a database over the simulated machine: one nobody has open is recovered to a commit no older than the
+//! durable number and no newer than the last, with exactly that commit's rows; one somebody has open is joined;
+//! recovery starts from the newest checkpoint whose tree verifies, falls back to the one before, and refuses the
+//! database if neither does; and the next write begins the session's epoch where the history ended.
+
+use std::collections::BTreeMap;
+
+use hardwood_format::seq::Seq;
+use hardwood_kernel::commit::{Durability, Error, Hold};
+use hardwood_kernel::journal::LEAST;
+use hardwood_kernel::system::{File, System};
+use hardwood_kernel::tree::At;
+use hardwood_sim::machine::{Machine, Process};
+
+const WHICH: [u8; 16] = *b"a database's own";
+const PAGE: u32 = 4096;
+const ALL: (std::ops::Bound<Vec<u8>>, std::ops::Bound<Vec<u8>>) =
+    (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+
+type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn rows(hold: &mut Hold<Process>) -> Rows {
+    match hold.tree().scan(At::Newest, b"t", &ALL, false, usize::MAX) {
+        Err(hardwood_kernel::tree::Error::NoSuchTree) => Vec::new(),
+        rows => rows.expect("it is read"),
+    }
+}
+
+/// A database with `commits` commits of a row each, synced after `synced` of them: what each commit's rows are.
+fn committed(machine: &Machine, commits: u8, synced: u8) -> (Hold<Process>, BTreeMap<Seq, Rows>) {
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let mut each = BTreeMap::from([(Seq::new(1, 1), Vec::new())]);
+    for n in 0..commits {
+        let (seq, ()) = hold.transact(|db| db.put(b"t", &[n], &[n; 300]).map(|_| ())).expect("it is committed");
+        each.insert(seq, rows(&mut hold));
+        if n + 1 == synced {
+            hold.sync().expect("it syncs");
+        }
+    }
+    (hold, each)
+}
+
+#[test]
+fn a_database_nobody_has_open_is_recovered_to_a_commit_no_older_than_the_durable_one() {
+    let (mut recovered_to_last, mut recovered_to_less) = (0, 0);
+    for seed in 0..24 {
+        let machine = Machine::new();
+        let (hold, each) = committed(&machine, 8, 4);
+        let (durable, last) = (hold.lock_file().durable(), *each.keys().last().expect("there are commits"));
+        assert_eq!(durable, Seq::new(1, 5));
+        machine.restart(seed);
+        let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+        let lock = opened.lock_file();
+        let at = lock.committed();
+        assert!(durable <= at && at <= last, "seed {seed}: recovered to {at:?}");
+        assert_eq!(lock.durable(), durable, "seed {seed}: what is published durable is what was");
+        assert_eq!((lock.pending_epoch(), lock.epoch()), (Some(2), None));
+        assert_eq!(lock.generation().number, 1);
+        assert_eq!(rows(&mut opened), each[&at], "seed {seed}: the commit's rows, and no part of another's");
+        if at == last {
+            recovered_to_last += 1;
+        } else {
+            recovered_to_less += 1;
+        }
+        // The next write begins epoch 2, whose commit says epoch 1 ended where recovery came to.
+        let (first, ()) = opened.transact(|db| db.put(b"t", b"after", b"it").map(|_| ())).expect("it is committed");
+        assert_eq!(first, Seq::new(2, 2));
+        assert_eq!(opened.tree().ends(At::Newest), Ok(vec![(1, at.place(), 2)]));
+        opened.sync().expect("it syncs");
+        assert_eq!(opened.durable(at), Ok(Durability::Durable), "seed {seed}");
+        assert_eq!(opened.durable(Seq::new(1, at.place() + 1)), Ok(Durability::Lost), "seed {seed}");
+    }
+    assert!(
+        recovered_to_last > 0 && recovered_to_less > 0,
+        "{recovered_to_last} to the last, {recovered_to_less} to less"
+    );
+}
+
+#[test]
+fn a_database_somebody_has_open_is_joined_and_not_recovered() {
+    let machine = Machine::new();
+    let (mut first, each) = committed(&machine, 3, 0);
+    let mut second = Hold::open(machine.process(), WHICH, LEAST).expect("it is joined");
+    // Joined: the lock file is as the first left it, nothing laid out again, no epoch pending.
+    assert_eq!(second.lock_file().generation().number, 0);
+    assert_eq!(second.lock_file().epoch(), Some((1, false)));
+    assert_eq!(second.catch_up(), Ok(*each.keys().last().expect("there are commits")));
+    assert_eq!(rows(&mut second), rows(&mut first));
+}
+
+#[test]
+fn recovery_starts_from_the_newest_checkpoint_and_replays_after_it() {
+    for seed in 0..12 {
+        let machine = Machine::new();
+        let (mut hold, mut each) = committed(&machine, 4, 0);
+        let checkpoint = hold.checkpoint().expect("it is taken").expect("there is something newer");
+        for n in 10..14u8 {
+            let (seq, ()) = hold.transact(|db| db.put(b"t", &[n], &[n; 300]).map(|_| ())).expect("it is committed");
+            each.insert(seq, rows(&mut hold));
+        }
+        machine.restart(seed);
+        let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+        let at = opened.lock_file().committed();
+        assert!(at >= checkpoint, "seed {seed}");
+        assert_eq!(rows(&mut opened), each[&at], "seed {seed}");
+        assert_eq!(opened.lock_file().checkpoints(), (checkpoint, Seq::NONE));
+    }
+}
+
+/// A page the newest checkpoint's tree has that is not what its parent says: recovery takes the one before and
+/// replays further, and holds that one; with both damaged, the database is refused.
+#[test]
+fn a_newest_checkpoint_that_does_not_verify_is_passed_over_for_the_one_before() {
+    let machine = Machine::new();
+    let (mut hold, mut each) = committed(&machine, 3, 0);
+    let first = hold.checkpoint().expect("it is taken").expect("there is something newer");
+    for n in 10..13u8 {
+        let (seq, ()) = hold.transact(|db| db.put(b"t", &[n], &[n; 300]).map(|_| ())).expect("it is committed");
+        each.insert(seq, rows(&mut hold));
+    }
+    let second = hold.checkpoint().expect("it is taken").expect("there is something newer");
+    let last = *each.keys().last().expect("there are commits");
+    // The newest checkpoint's catalog root, written over: what its sync was to put there is not there.
+    let root = hold.lock_file().words(hold.lock_file().state().in_use).catalog.expect("it has trees").0;
+    let mut data = machine.process().data().expect("it is there");
+    data.write(root.page.get() * u64::from(PAGE) + 100, &[0xEE; 8]).expect("it is written");
+    drop(hold);
+    machine.restart(0);
+    let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it falls back");
+    assert_eq!(opened.lock_file().committed(), last);
+    assert_eq!(rows(&mut opened), each[&last]);
+    // The one it started from is held; the newest stays the newest the journal records.
+    assert_eq!(opened.lock_file().checkpoints(), (second, first));
+}
+
+#[test]
+fn a_database_whose_checkpoints_do_not_verify_is_refused() {
+    let machine = Machine::new();
+    let (mut hold, _) = committed(&machine, 2, 0);
+    hold.checkpoint().expect("it is taken");
+    hold.transact(|db| db.put(b"t", b"x", &[1; 300]).map(|_| ())).expect("it is committed");
+    hold.checkpoint().expect("it is taken");
+    // Every page a commit wrote, written over: no checkpoint's tree is what it says.
+    let mut data = machine.process().data().expect("it is there");
+    for page in 1..data.len() / u64::from(PAGE) {
+        data.write(page * u64::from(PAGE) + 100, &[0xEE; 8]).expect("it is written");
+    }
+    drop(hold);
+    machine.restart(0);
+    assert_eq!(Hold::open(machine.process(), WHICH, LEAST).map(|_| ()), Err(Error::NoCheckpoint));
+}
