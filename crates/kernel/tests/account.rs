@@ -671,8 +671,16 @@ fn rows_put_in_order_fill_their_leaves() {
                 // two or three rows, so that it is small and would be joined to the one before if any was.
                 if each == 1 && n % 500 == 477 {
                     let stamped = |stamp: &Seq| *stamp == Seq::new(1, number as u32);
-                    let wrote = reached(&db, At::Newest, "").into_values().filter(stamped).count();
+                    let reached = reached(&db, At::Newest, "");
+                    let wrote = reached.values().filter(|stamp| stamped(stamp)).count();
                     assert!(wrote <= 4, "row {n} put at the end wrote {wrote} pages");
+                    // What each commit stops using is given out again: the file is its tree and a few pages.
+                    let end = db.store().end();
+                    assert!(
+                        end <= 2 * reached.len() as u64 + 64,
+                        "row {n}: a file of {end} for a tree of {}",
+                        reached.len()
+                    );
                 }
             }
         }
