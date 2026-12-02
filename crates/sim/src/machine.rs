@@ -114,9 +114,10 @@ struct State {
     /// Each name changed since that sync, and each way it has been since, in order: a file, or none.
     changed: BTreeMap<Name, Vec<Option<usize>>>,
     shared: Option<Vec<u64>>,
-    /// Each process's reader slots, by its number and the block: the words, and whether its own lock file is
-    /// still there. A block of a process that is forgotten is kept for whoever was handed it, and found by no one.
-    blocks: BTreeMap<(u64, u32), (Vec<u64>, bool)>,
+    /// Each process's reader slots, by its number and the block. They are memory of its own lock file: found
+    /// only while that file is named, kept for whoever was handed one after it is forgotten, and back with it if a
+    /// restart brings the file back.
+    blocks: BTreeMap<(u64, u32), Vec<u64>>,
     /// How many times each word has been woken.
     woken: BTreeMap<usize, u64>,
     /// Who holds each lock, and how. A dead process holds what it held until the system lets it go.
@@ -300,9 +301,17 @@ impl Machine {
             }
         }
         // Reader slots are memory of the own lock files, which outlast a restart as the files do: each word zero
-        // or what it held. A forgotten process's go, with nobody left to reach them.
-        state.blocks.retain(|_, (_, there)| *there);
-        for (words, _) in state.blocks.values_mut() {
+        // or what it held. A process whose file the restart did not keep has none.
+        let named: Vec<u64> = state
+            .names
+            .keys()
+            .filter_map(|name| match name {
+                Name::Own(number) => Some(*number),
+                Name::Data | Name::Segment(_) => None,
+            })
+            .collect();
+        state.blocks.retain(|(owner, _), _| named.contains(owner));
+        for words in state.blocks.values_mut() {
             for word in words.iter_mut() {
                 if below(2) == 0 {
                     *word = 0;
@@ -511,14 +520,14 @@ impl System for Process {
             return Ok(None);
         }
         match state.blocks.get(&(of, block)) {
-            Some((there, true)) if there.len() != words => {
+            Some(there) if there.len() != words => {
                 return Err(Fault::Words { asked: words as u64, has: there.len() as u64 });
             }
-            Some((_, true)) => {}
-            Some((_, false)) | None if of == self.number => {
-                state.blocks.insert((of, block), (vec![0; words], true));
+            Some(_) => {}
+            None if of == self.number => {
+                state.blocks.insert((of, block), vec![0; words]);
             }
-            Some((_, false)) | None => return Ok(None),
+            None => return Ok(None),
         }
         Ok(Some(Words { machine: self.machine.clone(), process: self.number, of: Memory::Slots(of, block) }))
     }
@@ -550,11 +559,6 @@ impl System for Process {
             self.number
         );
         state.name(Name::Own(other), None);
-        for ((owner, _), (_, there)) in &mut state.blocks {
-            if *owner == other {
-                *there = false;
-            }
-        }
         Ok(())
     }
 
@@ -746,7 +750,7 @@ impl Words {
         let mut state = self.machine.state();
         let words = match self.of {
             Memory::Lock => state.shared.as_mut().expect("the memory was made when it was handed out"),
-            Memory::Slots(of, block) => &mut state.blocks.get_mut(&(of, block)).expect("a block handed out is kept").0,
+            Memory::Slots(of, block) => state.blocks.get_mut(&(of, block)).expect("a block handed out is kept"),
         };
         let held = words.len();
         then(words.get_mut(word).unwrap_or_else(|| panic!("word {word} of {held} is asked for")))
@@ -762,7 +766,7 @@ impl Shared for Words {
         let state = self.machine.state();
         match self.of {
             Memory::Lock => state.shared.as_ref().map_or(0, Vec::len),
-            Memory::Slots(of, block) => state.blocks.get(&(of, block)).map_or(0, |(words, _)| words.len()),
+            Memory::Slots(of, block) => state.blocks.get(&(of, block)).map_or(0, Vec::len),
         }
     }
 
