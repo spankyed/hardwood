@@ -1431,7 +1431,7 @@ impl<F: File> Db<F> {
             .trees
             .iter()
             .filter(|(_, tree)| {
-                tree.as_ref().is_some_and(|tree| tree.root.as_ref().is_some_and(|root| in_memory(root) > 0))
+                tree.as_ref().is_some_and(|tree| tree.root.as_ref().is_some_and(|root| !matches!(root, Node::Page(_))))
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -2685,5 +2685,32 @@ impl<F: File> Db<F> {
         }
         let (root, height, _) = self.write_tree(&catalog, height, seq, Layout::default())?;
         Ok((root, height, catalog))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A node in memory counts itself and every node in memory under it, and a page counts nothing.
+    #[test]
+    fn what_is_in_memory_is_every_node_but_a_page() {
+        let child = Child {
+            page: PageNumber::new(7).expect("a page"),
+            checksum: 0,
+            stamp: Seq::NONE,
+            interval: Seq::NONE,
+            count: 0,
+            hash: [0; 16],
+        };
+        let page = Node::Page(Under::new(child, &[]));
+        let leaf = || Node::Leaf(Rc::default(), Vec::new());
+        assert_eq!(in_memory(&page), 0);
+        assert_eq!(in_memory(&leaf()), 1);
+        let branch =
+            Node::Branch(Rc::new(vec![(Vec::new(), leaf()), (vec![1], page.clone()), (vec![2], leaf())]), Vec::new());
+        assert_eq!(in_memory(&branch), 3);
+        let above = Node::Branch(Rc::new(vec![(Vec::new(), branch), (vec![3], page)]), Vec::new());
+        assert_eq!(in_memory(&above), 4);
     }
 }

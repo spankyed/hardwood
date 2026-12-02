@@ -399,7 +399,11 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
             db.commit().expect("it is committed");
         }
         accounted(&db, &BTreeMap::new(), &format!("seed {seed}, at the end"));
-        assert_eq!(spilled_commits > 0, seed % 2 == 1, "seed {seed}: {spilled_commits} commits of a write that spilled");
+        assert_eq!(
+            spilled_commits > 0,
+            seed % 2 == 1,
+            "seed {seed}: {spilled_commits} commits of a write that spilled"
+        );
         let newest = u64::from_le_bytes(db.seq(At::Newest).expect("it is there").to_bytes());
         let waiting: Vec<_> = db.space().queued().collect();
         assert!(waiting.iter().all(|(commit, _)| *commit == newest), "seed {seed}: something still waits");
