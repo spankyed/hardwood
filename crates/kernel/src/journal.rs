@@ -107,6 +107,11 @@ pub enum Error {
     TooLarge,
     /// A seal was asked to be appended: the journal appends its own.
     NotASeal,
+    /// The records to be appended again cannot be read whole and in order beyond this place.
+    Unreadable {
+        /// Where reading stopped.
+        at: Place,
+    },
 }
 
 impl From<Fault> for Error {
@@ -127,6 +132,7 @@ impl fmt::Display for Error {
             Error::Missing(number) => write!(f, "journal segment {number} is not there"),
             Error::TooLarge => write!(f, "a record is larger than a record may be"),
             Error::NotASeal => write!(f, "the journal appends its own seals"),
+            Error::Unreadable { at } => write!(f, "the journal cannot be read past {at:?} to be appended again"),
         }
     }
 }
@@ -149,9 +155,17 @@ pub struct Journal<F: File> {
     ready: Option<u64>,
     /// Each segment written since it was last synced.
     unsynced: BTreeSet<u64>,
+    /// For each segment this process has a descriptor of, the newest commit whose record may have been written
+    /// before it opened it: what a failed write-back of may not be told to it. It vouches for later ones.
+    opened_after: BTreeMap<u64, Seq>,
+    /// What a descriptor opened now is opened after, as the process last learned it.
+    opening: Seq,
     /// Where a record is put together before it is written.
     buffer: Vec<u8>,
 }
+
+/// Opened after every commit there could be: a descriptor that vouches for nothing.
+const NOTHING: Seq = Seq::from_bytes([0xFF; 8]);
 
 impl<F: File> fmt::Debug for Journal<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -204,6 +218,8 @@ impl<F: File> Journal<F> {
         let file = make(system, database, 0, size)?;
         let mut journal = Journal::new(database, size);
         journal.segments.insert(0, Some(file));
+        // Made by this process, before any record was written into it.
+        journal.opened_after.insert(0, Seq::NONE);
         Ok(journal)
     }
 
@@ -237,6 +253,7 @@ impl<F: File> Journal<F> {
                 }
                 Ok(_) => {
                     journal.segments.insert(number, Some(file));
+                    journal.opened_after.insert(number, NOTHING);
                 }
                 // A segment whose making was cut short: nothing was written into it.
                 Err(Ok(_)) if number == highest => {}
@@ -258,6 +275,8 @@ impl<F: File> Journal<F> {
             chain: None,
             ready: None,
             unsynced: BTreeSet::new(),
+            opened_after: BTreeMap::new(),
+            opening: NOTHING,
             buffer: vec![0; Record::MOST],
         }
     }
@@ -293,6 +312,7 @@ impl<F: File> Journal<F> {
         let held = self.segments.entry(number).or_insert(None);
         if held.is_none() {
             *held = Some(system.segment(number, false)?.ok_or(Error::Missing(number))?);
+            self.opened_after.insert(number, self.opening);
         }
         Ok(held.as_mut().expect("it was just opened"))
     }
@@ -307,6 +327,8 @@ impl<F: File> Journal<F> {
         if self.ready != Some(next) {
             let file = make(system, self.database, next, self.size)?;
             self.segments.insert(next, Some(file));
+            // Made by this process, before any record was written into it.
+            self.opened_after.insert(next, Seq::NONE);
             self.ready = Some(next);
         }
         Ok(())
@@ -388,6 +410,94 @@ impl<F: File> Journal<F> {
         Ok(())
     }
 
+    /// Say what this process knows of the commits made before now: no record written before now is of a commit
+    /// after `after`. A descriptor opened from now is opened after it, and one opened before without knowing is
+    /// opened after it too.
+    pub fn since(&mut self, after: Seq) {
+        self.opening = after;
+        for mark in self.opened_after.values_mut().filter(|mark| **mark == NOTHING) {
+            *mark = after;
+        }
+    }
+
+    /// Open a descriptor of every segment from `from` to `to`, both in, that this process has none of.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Missing`] for one that is not there, and what the system refused.
+    pub fn open_through<S: System<File = F>>(&mut self, system: &mut S, from: u64, to: u64) -> Result<(), Error> {
+        for number in from..=to {
+            self.file(system, number)?;
+        }
+        Ok(())
+    }
+
+    /// Whether this process vouches for every record of a commit after `durable` in the segments from `from` to
+    /// `to`: its descriptor of each was opened before any of them was written.
+    #[must_use]
+    pub fn vouches(&self, from: u64, to: u64, durable: Seq) -> bool {
+        (from..=to).all(|number| self.opened_after.get(&number).is_some_and(|after| *after <= durable))
+    }
+
+    /// Append again, through this process's own descriptors, every record from `from` up to `to`: each is written
+    /// again where it is, as it was. A record written so is one this process's sync is told of, so it vouches for
+    /// it from then on, and for every record of a commit after `durable` in those segments.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unreadable`] if the records cannot be read whole and in order as far as `to`: what was there is
+    /// not there to write again. What the system refused.
+    pub fn append_again<S: System<File = F>>(
+        &mut self,
+        system: &mut S,
+        from: Place,
+        to: Place,
+        durable: Seq,
+    ) -> Result<(), Error> {
+        let (tail, chain) = (self.tail, self.chain);
+        self.at(from, None);
+        let mut found = Vec::new();
+        let mut reading = self.read();
+        let mut end = from;
+        while end < to {
+            let Some((place, record)) = reading.next(system)? else { break };
+            found.push((place, record.bytes()));
+            end = reading.end().0;
+        }
+        self.at(tail, chain);
+        if end != to {
+            return Err(Error::Unreadable { at: end });
+        }
+        let mut bytes = vec![0; Record::MOST];
+        for (place, len) in found {
+            let file = self.file(system, place.segment)?;
+            file.copy_out(place.at, &mut bytes[..len])?;
+            file.write(place.at, &bytes[..len])?;
+            self.unsynced.insert(place.segment);
+        }
+        for number in from.segment..=to.segment {
+            if let Some(after) = self.opened_after.get_mut(&number) {
+                *after = (*after).min(durable);
+            }
+        }
+        Ok(())
+    }
+
+    /// Put on the medium what this process's descriptors of the segments from `from` to `to` have, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Missing`] for a segment it has no descriptor of, and what the system refused: what is on the
+    /// medium is then unknown.
+    pub fn sync_through(&mut self, from: u64, to: u64) -> Result<(), Error> {
+        for number in from..=to {
+            let file = self.segments.get_mut(&number).and_then(Option::as_mut).ok_or(Error::Missing(number))?;
+            file.sync()?;
+            self.unsynced.remove(&number);
+        }
+        Ok(())
+    }
+
     /// Delete every segment numbered below `below`, oldest first.
     ///
     /// # Panics
@@ -403,6 +513,7 @@ impl<F: File> Journal<F> {
         for number in numbers.into_iter().filter(|number| *number < below) {
             self.segments.remove(&number);
             self.unsynced.remove(&number);
+            self.opened_after.remove(&number);
             system.delete_segment(number)?;
         }
         Ok(())

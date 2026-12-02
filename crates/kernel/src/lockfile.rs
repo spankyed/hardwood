@@ -19,6 +19,7 @@
 //! | 45 | the one before it |
 //! | 46 | the session's epoch in its low 32 bits, and above them whether its epoch commit is known synced; zero before it has one |
 //! | 47 | the wake word |
+//! | 48 | where the durable number's record ends, as the journal's tail was when that number was noted: the segment in the top 24 bits and how far into it in the low 40; zero for the head of segment 0 |
 //!
 //! A copy of the writer's words, from its first:
 //!
@@ -63,6 +64,9 @@ const PREVIOUS: usize = 45;
 const EPOCH: usize = 46;
 /// The wake word, by its place: what a process waits on and wakes.
 pub const WAKE: usize = 47;
+const DURABLE_AT: usize = 48;
+/// How many of a place's word's bits are how far into its segment it is.
+const AT_BITS: u32 = 40;
 
 /// How many words a copy of the writer's words is.
 const COPY: usize = 18;
@@ -122,7 +126,7 @@ pub struct LockFile<S: Shared> {
 
 impl<S: Shared> LockFile<S> {
     /// How many words it is.
-    pub const WORDS: usize = 48;
+    pub const WORDS: usize = 49;
 
     /// The memory a system handed out for [`LockFile::WORDS`] words.
     ///
@@ -344,6 +348,25 @@ impl<S: Shared> LockFile<S> {
     /// the durable number it found.
     pub fn store_durable(&self, seq: Seq) {
         self.shared.store(DURABLE, u64::from_le_bytes(seq.to_bytes()));
+    }
+
+    /// Where the durable number's record ends: where to vouch from. It is stored after the number has risen, by
+    /// whoever raised it, so it may be behind the number and is never ahead of it.
+    pub fn durable_at(&self) -> Place {
+        match self.shared.load(DURABLE_AT) {
+            0 => Place::head(0),
+            word => Place { segment: word >> AT_BITS, at: word & ((1 << AT_BITS) - 1) },
+        }
+    }
+
+    /// Store where the durable number's record ends.
+    ///
+    /// # Panics
+    ///
+    /// If the segment is past 24 bits or the place past 40.
+    pub fn store_durable_at(&self, at: Place) {
+        assert!(at.segment < 1 << (64 - AT_BITS) && at.at < 1 << AT_BITS, "a place is a word");
+        self.shared.store(DURABLE_AT, (at.segment << AT_BITS) + at.at);
     }
 
     /// The newest checkpoint's sequence number and the one before it.
