@@ -73,8 +73,9 @@ pub enum Error {
     },
     /// Neither the newest checkpoint the journal records nor the one before it verifies: the database is refused.
     NoCheckpoint,
-    /// A reader's snapshot was marked expired, or the session it attached under is over: what it read may not
-    /// have been its snapshot's, and is not answered.
+    /// A reader's snapshot was marked expired, or the generation its process attached under is over: what it read
+    /// may not have been its snapshot's, and is not answered; a process whose generation is over neither reads nor
+    /// writes, and attaches again.
     Expired,
 }
 
@@ -163,6 +164,9 @@ pub struct Hold<S: System> {
     lease: u64,
     /// How many blocks of reader slots this process has made.
     blocks: u32,
+    /// The generation this process attached under. Once the lock file's has moved, a recovery has run with this
+    /// process attached, and it is expired: it neither reads nor writes, and attaches again.
+    attached: u64,
 }
 
 /// How long a reader's lease is unless it is set: thirty seconds.
@@ -189,7 +193,8 @@ impl<S: System> Hold<S> {
         let _ = system.unlock(Lock::Recovery);
         let (lock, journal, tree, epoch) = made?;
         own.transpose()?;
-        let mut hold = Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0 };
+        let attached = lock.generation().number;
+        let mut hold = Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, attached };
         hold.begin_epoch(epoch, None)?;
         Ok(hold)
     }
@@ -340,7 +345,8 @@ impl<S: System> Hold<S> {
         let unlocked = system.unlock(Lock::Recovery);
         own?;
         unlocked?;
-        Ok(Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0 })
+        let attached = lock.generation().number;
+        Ok(Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, attached })
     }
 
     /// Whether any other process has the database open: one whose own lock, tried shared and without waiting, is
@@ -367,7 +373,8 @@ impl<S: System> Hold<S> {
     pub fn join(mut system: S, database: Database, segment: u64, epoch: u32) -> Result<Hold<S>, Error> {
         let (lock, journal, tree, epoch) = Self::joined(&mut system, database, segment, epoch)?;
         system.lock(Lock::Own, How::Exclusive, true)?;
-        Ok(Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0 })
+        let attached = lock.generation().number;
+        Ok(Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, attached })
     }
 
     /// What a process that joins has: the lock file, the journal and the tree, and the session's epoch.
@@ -575,8 +582,12 @@ impl<S: System> Hold<S> {
     /// Under the writer lock: refuse a poisoned session, mend what a dead writer left, and follow the commit the
     /// copy in use names. Say what that copy says.
     fn ready(&mut self) -> Result<Words, Error> {
-        if self.lock.generation().poisoned {
+        let generation = self.lock.generation();
+        if generation.poisoned {
             return Err(Error::Poisoned);
+        }
+        if generation.number != self.attached {
+            return Err(Error::Expired);
         }
         // The session's epoch, as whoever began it says: what mend numbers the next commit in.
         if let Some((epoch, _)) = self.lock.epoch() {
@@ -615,6 +626,9 @@ impl<S: System> Hold<S> {
         if generation.poisoned {
             return Err(Error::Poisoned);
         }
+        if generation.number != self.attached {
+            return Err(Error::Expired);
+        }
         let me = self.system.me();
         let (slots, at) = 'found: {
             for block in 0.. {
@@ -633,7 +647,7 @@ impl<S: System> Hold<S> {
         };
         let lock = LockFile::new(self.system.shared(LockFile::<S::Shared>::WORDS)?);
         let root = self.lock.root();
-        let mut reader = Reader { slots, at, lock, generation: generation.number, held, seq: held, db: None };
+        let mut reader = Reader { slots, at, lock, generation: self.attached, held, seq: held, db: None };
         let db = Db::open(self.system.data()?).and_then(|mut db| db.follow_root(held, root).map(|seq| (db, seq)));
         match db {
             Ok((db, seq)) => {

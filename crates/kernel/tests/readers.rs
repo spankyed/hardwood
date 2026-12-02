@@ -101,15 +101,28 @@ fn a_reader_behind_the_newest_whose_lease_has_run_out_is_expired_and_reads_nothi
     assert_eq!(newest.read(scan), Ok(rows_of(4)));
 }
 
+/// A session poisoned, or a recovery run with the process attached (its generation moved): its readers are
+/// expired, and it neither starts a read nor writes, being expired itself.
 #[test]
 fn a_reader_of_an_ended_session_is_expired() {
     let machine = Machine::new();
     let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
     rewrite(&mut hold, 1);
     let mut reader = hold.read().expect("it starts");
+    let generation = hold.lock_file().generation();
     hold.lock_file().poison();
     assert_eq!(reader.read(scan), Err(Error::Expired));
     assert_eq!(hold.read().map(|_| ()), Err(Error::Poisoned));
+    // Recovered by another, the generation one more: this process attached under the one before.
+    hold.lock_file().recovered(generation);
+    assert_eq!(reader.read(scan), Err(Error::Expired));
+    assert_eq!(hold.read().map(|_| ()), Err(Error::Expired));
+    assert_eq!(hold.transact(|db| db.put(b"t", b"k", b"v")).map(|_| ()), Err(Error::Expired));
+    // A process that attaches now reads and writes.
+    drop((reader, hold));
+    let mut again = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    assert!(again.read().is_ok());
+    rewrite(&mut again, 2);
 }
 
 /// A slot a writer finds pending it gives the newest commit, and the reader takes it; a slot given whose reader
