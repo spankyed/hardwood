@@ -54,6 +54,7 @@ use hardwood_format::seq::Seq;
 use crate::journal::{self, Journal, Place};
 use crate::lockfile::{LockFile, WAKE, Words};
 use crate::readers::{self, Started};
+use crate::store;
 use crate::system::{Fault, How, Lock, Shared, System};
 use crate::tree::{self, At, Db};
 
@@ -256,12 +257,18 @@ impl<S: System> Hold<S> {
 
     /// The files of a new database, and its lock file laid out with nothing committed.
     fn made(system: &mut S, page_size: u32, database: Database, segment: u64, epoch: u32) -> Result<Parts<S>, Error> {
+        // The journal first, synced with the directory, and the data file's header last: a database is made once
+        // its data file has a header, and a maker that dies before that leaves a file of zeros or none, which the
+        // next maker writes over, with a segment it makes again. Nothing is committed before the header is on the
+        // medium, since the epoch commit comes after this returns.
+        // Under the recovery lock, so a second maker waits; and nothing is touched if a maker before has finished.
+        if Db::open(system.data()?).is_ok() {
+            return Err(Error::Tree(tree::Error::Store(store::Error::NotEmpty)));
+        }
+        let journal = Journal::make(system, database, segment)?;
         let mut tree = Db::create(system.data()?, page_size, database)?;
-        // The data file's header, and its being there, are on the medium before any journal is: a journal whose
-        // data file a loss of power can take back to nothing would name roots in a file that is not there.
         tree.store_mut().sync().map_err(tree::Error::from)?;
         system.sync_directory()?;
-        let journal = Journal::make(system, database, segment)?;
         let lock = LockFile::new(system.shared(LockFile::<S::Shared>::WORDS)?);
         lock.lay_out(database);
         let none = Words {
