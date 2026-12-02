@@ -57,6 +57,9 @@ fn a_reader_reads_its_snapshot_whole_whatever_is_committed_after_it() {
     let first = rewrite(&mut hold, 1);
     let mut reader = hold.read().expect("it starts");
     assert_eq!((reader.held(), reader.seq()), (first, first));
+    // The root it follows is the root as its parent would say it, found from the root word and the page alone.
+    let root = hold.tree().root(At::Newest);
+    assert_eq!(reader.read(|db| db.root(At::Newest)), Ok(root.expect("it is read")));
     for n in 2..12 {
         rewrite(&mut hold, n);
         assert_eq!(reader.read(scan), Ok(rows_of(1)), "after commit {n}");
@@ -78,6 +81,8 @@ fn a_reader_behind_the_newest_whose_lease_has_run_out_is_expired_and_reads_nothi
     let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
     hold.set_lease(1_000);
     rewrite(&mut hold, 1);
+    // Well after the clock's start, so that a lease timed from anything but the reader's start is seen.
+    machine.advance(5_000);
     let mut reader = hold.read().expect("it starts");
     // Within its lease it is held, behind the newest or not.
     rewrite(&mut hold, 2);
@@ -123,8 +128,6 @@ fn a_writer_gives_a_starting_reader_the_newest_commit() {
     slots.store(0, Slot::Pending.word());
     let second = rewrite(&mut hold, 2);
     assert_eq!(Slot::read(slots.load(0), second), Slot::Given(first), "given what was newest at the look");
-    // Its own swap is refused, and it takes what it was given.
-    assert_eq!(readers::start(&slots, 0, 0, || second), readers::Started::Holding(second));
     slots.store(0, Slot::Pending.word());
     slots.store(1, 0);
     rewrite(&mut hold, 3);
@@ -132,6 +135,49 @@ fn a_writer_gives_a_starting_reader_the_newest_commit() {
     machine.advance(1_000);
     rewrite(&mut hold, 4);
     assert_eq!(Slot::read(slots.load(0), second), Slot::Expired);
+}
+
+/// A reader whose slot a writer gives a snapshot between its mark and its swap has its own swap refused, and takes
+/// what it was given, timing its lease from then; one whose slot the writer marks expired before it takes it begins
+/// again. The writer's steps are made here inside the reader's load of the committed number.
+#[test]
+fn a_reader_takes_what_it_was_given_or_begins_again() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let me = process.me();
+    let slots = process.slots(me, 0, readers::WORDS).expect("asked").expect("made");
+    let (loaded, given) = (Seq::new(1, 3), Seq::new(1, 4));
+    let give = |slots: &dyn Shared| {
+        let _ = slots.swap(0, Slot::Pending.word(), Slot::Given(given).word());
+        loaded
+    };
+    assert_eq!(readers::start(&slots, 0, 7, || give(&slots)), readers::Started::Holding(given));
+    assert_eq!((Slot::read(slots.load(0), given), slots.load(1)), (Slot::Holding(given), 7));
+    let expire = |slots: &dyn Shared| {
+        let _ = give(slots);
+        slots.store(0, Slot::Expired.word());
+        loaded
+    };
+    assert_eq!(readers::start(&slots, 0, 9, || expire(&slots)), readers::Started::Again);
+    // Left alone, it holds what it loaded.
+    assert_eq!(readers::start(&slots, 0, 11, || loaded), readers::Started::Holding(loaded));
+    assert_eq!((Slot::read(slots.load(0), given), slots.load(1)), (Slot::Holding(loaded), 11));
+}
+
+/// A process's readers each have a slot of their own, and each reads its own snapshot.
+#[test]
+fn a_process_s_readers_each_hold_their_own_snapshot() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    rewrite(&mut hold, 1);
+    let mut older = hold.read().expect("it starts");
+    rewrite(&mut hold, 2);
+    let mut newer = hold.read().expect("it starts");
+    for n in 3..8 {
+        rewrite(&mut hold, n);
+        assert_eq!((older.read(scan), newer.read(scan)), (Ok(rows_of(1)), Ok(rows_of(2))), "after commit {n}");
+    }
+    assert!(format!("{older:?}").contains("held"));
 }
 
 /// Readers and a writer in processes of their own, in every order a seed draws: each read is of exactly the rows of

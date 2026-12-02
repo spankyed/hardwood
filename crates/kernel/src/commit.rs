@@ -591,8 +591,8 @@ impl<S: System> Hold<S> {
         self.journal.since(copy.committed);
         // The holders: the checkpoint a recovery may start from, and every reader, looked at once.
         let now = self.system.now();
-        let looked = readers::look(&mut self.system, self.blocks, copy.committed, now, self.lease)?;
-        let floor = [held_checkpoint(self.lock.checkpoints()), looked.oldest].into_iter().flatten().min();
+        let readers = readers::look(&mut self.system, self.blocks, copy.committed, now, self.lease)?;
+        let floor = [held_checkpoint(self.lock.checkpoints()), readers].into_iter().flatten().min();
         self.tree.hold_back(floor);
         Ok(copy)
     }

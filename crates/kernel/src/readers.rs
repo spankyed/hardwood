@@ -104,21 +104,10 @@ impl Slot {
     }
 }
 
-/// How a writer's look went: the oldest snapshot a reader holds, and what it did to the slots.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Looked {
-    /// The oldest snapshot a slot holds or was given, if any does.
-    pub oldest: Option<Seq>,
-    /// How many readers it gave the newest commit.
-    pub given: u64,
-    /// How many it marked expired.
-    pub expired: u64,
-}
-
 /// The writer's look at every reader's slots, every other process's a block at a time from the first until there
 /// is none, and this process's `own` blocks, a slot at a time, once in a transaction and under the writer lock. A slot it finds pending
 /// it gives `newest`; one holding a snapshot behind `newest`, or given one, whose lease of `lease` milliseconds has
-/// run out by `now`, it marks expired; and it says the oldest snapshot the rest hold.
+/// run out by `now`, it marks expired; and it says the oldest snapshot the rest hold, or was given.
 ///
 /// A block made while it looks is all zero, and a slot marked in it after the look is a reader that loads a
 /// number no older than `newest` ([`System::slots`]).
@@ -126,8 +115,8 @@ pub struct Looked {
 /// # Errors
 ///
 /// What the system refused. Nothing is then known of the readers, and nothing is to be reused on the look.
-pub fn look<S: System>(system: &mut S, own: u32, newest: Seq, now: u64, lease: u64) -> Result<Looked, Fault> {
-    let mut looked = Looked::default();
+pub fn look<S: System>(system: &mut S, own: u32, newest: Seq, now: u64, lease: u64) -> Result<Option<Seq>, Fault> {
+    let mut oldest = None;
     let me = system.me();
     let mut processes: Vec<u64> = system.others()?;
     processes.push(me);
@@ -139,43 +128,38 @@ pub fn look<S: System>(system: &mut S, own: u32, newest: Seq, now: u64, lease: u
             }
             let Some(slots) = system.slots(process, block, WORDS)? else { break };
             for at in 0..SLOTS {
-                look_at(&slots, at, newest, now, lease, &mut looked);
+                if let Some(held) = look_at(&slots, at, newest, now, lease) {
+                    oldest = Some(held.min(oldest.unwrap_or(held)));
+                }
             }
         }
     }
-    Ok(looked)
+    Ok(oldest)
 }
 
-fn look_at<W: Shared>(slots: &W, at: usize, newest: Seq, now: u64, lease: u64, looked: &mut Looked) {
+/// One slot looked at: what it holds once looked at, if anything.
+fn look_at<W: Shared>(slots: &W, at: usize, newest: Seq, now: u64, lease: u64) -> Option<Seq> {
     let (state, began) = (2 * at, 2 * at + 1);
     let word = slots.load(state);
-    let held = match Slot::read(word, newest) {
-        Slot::Empty | Slot::Expired => return,
+    match Slot::read(word, newest) {
+        Slot::Empty | Slot::Expired => None,
         Slot::Pending => {
             slots.store(began, now);
-            match slots.swap(state, word, Slot::Given(newest).word()) {
-                Ok(_) => {
-                    looked.given += 1;
-                    newest
-                }
-                // The reader's own swap went first: it holds what it loaded, which is no older than `newest`, or it
-                // has ended. Either way it holds nothing older.
-                Err(_) => return,
-            }
+            // Refused, the reader's own swap went first: it holds what it loaded, which is no older than `newest`,
+            // or it has ended. Either way it holds nothing older.
+            slots.swap(state, word, Slot::Given(newest).word()).ok().map(|_| newest)
         }
         slot @ (Slot::Given(seq) | Slot::Holding(seq)) => {
             // A given slot's lease is from when it was given, whatever it was given; a holder's is from when it
             // took its snapshot, and only one behind the newest is marked.
             let gone = now.saturating_sub(slots.load(began)) >= lease;
             let markable = matches!(slot, Slot::Given(_)) || seq < newest;
-            if gone && markable && slots.swap(state, word, Slot::Expired.word()).is_ok() {
-                looked.expired += 1;
-                return;
+            match gone && markable && slots.swap(state, word, Slot::Expired.word()).is_ok() {
+                true => None,
+                false => Some(seq),
             }
-            seq
         }
-    };
-    looked.oldest = Some(looked.oldest.map_or(held, |oldest| oldest.min(held)));
+    }
 }
 
 /// A reader's start in a slot of its own, `committed` the lock file's committed number: mark, load, swap, and take
