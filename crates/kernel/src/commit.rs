@@ -32,8 +32,10 @@
 //! through a tree of its own; a writer looks at every slot once a transaction, under the writer lock, before it
 //! reuses anything, and holds back what the oldest reader reads.
 //!
-//! What is not here yet: a transaction too large for one record (K9), recovery with processes attached after a
-//! failed sync (K8), and an epoch whose places run out (owed).
+//! **A sync that fails** poisons the session, and a process recovers it with every other attached
+//! ([`Hold::recover`]): the generation it raises expires them.
+//!
+//! What is not here yet: a transaction too large for one record (K9), and an epoch whose places run out (owed).
 
 use alloc::vec::Vec;
 use core::fmt;
