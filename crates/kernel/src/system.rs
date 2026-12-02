@@ -505,3 +505,65 @@ pub trait System {
     /// The time, in milliseconds from some moment the system chooses. Only the difference of two is anything.
     fn now(&self) -> u64;
 }
+
+/// A system that is lent is a system: whoever lends it has it again when the borrower is done, or has died.
+impl<S: System + ?Sized> System for &mut S {
+    type File = S::File;
+    type Shared = S::Shared;
+
+    fn data(&mut self) -> Result<Self::File, Fault> {
+        (**self).data()
+    }
+
+    fn segments(&self) -> Result<alloc::vec::Vec<u64>, Fault> {
+        (**self).segments()
+    }
+
+    fn segment(&mut self, number: u64, make: bool) -> Result<Option<Self::File>, Fault> {
+        (**self).segment(number, make)
+    }
+
+    fn delete_segment(&mut self, number: u64) -> Result<(), Fault> {
+        (**self).delete_segment(number)
+    }
+
+    fn sync_directory(&mut self) -> Result<(), Fault> {
+        (**self).sync_directory()
+    }
+
+    fn shared(&mut self, words: usize) -> Result<Self::Shared, Fault> {
+        (**self).shared(words)
+    }
+
+    fn me(&self) -> u64 {
+        (**self).me()
+    }
+
+    fn others(&self) -> Result<alloc::vec::Vec<u64>, Fault> {
+        (**self).others()
+    }
+
+    fn forget(&mut self, other: u64) -> Result<(), Fault> {
+        (**self).forget(other)
+    }
+
+    fn lock(&mut self, which: Lock, how: How, wait: bool) -> Result<bool, Fault> {
+        (**self).lock(which, how, wait)
+    }
+
+    fn unlock(&mut self, which: Lock) -> Result<(), Fault> {
+        (**self).unlock(which)
+    }
+
+    fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
+        (**self).wait(word, while_it_holds)
+    }
+
+    fn wake(&self, word: usize) -> Result<(), Fault> {
+        (**self).wake(word)
+    }
+
+    fn now(&self) -> u64 {
+        (**self).now()
+    }
+}
