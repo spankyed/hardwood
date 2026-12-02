@@ -400,6 +400,9 @@ pub fn check(root: &Path, ledger: &Ledger) -> Outcome {
     if let Some(passed) = ledger.working_on.checked_sub(1) {
         elsewhere(ledger, &found, passed).iter().for_each(|line| println!("{line}"));
     }
+    // The record of the mutants is held to itself whenever it is there, and must be there once a gate that
+    // needs it is passed.
+    problems.extend(crate::mutants::check(root, ledger.working_on > 1).err().into_iter().flatten());
     if problems.is_empty() { Ok(()) } else { Err(problems) }
 }
 
@@ -462,7 +465,11 @@ pub fn gate(root: &Path, ledger: &Ledger, stage: u8) -> Outcome {
         return Err(vec![format!("there is no stage {stage}")]);
     }
     let found = read(root)?;
-    let open = open(ledger, &found, stage);
+    let mut open = open(ledger, &found, stage);
+    // From stage 1 on a gate is more than its claims: no mutant is missed that is not written down with why.
+    if stage >= 1 {
+        open.extend(crate::mutants::check(root, true).err().into_iter().flatten());
+    }
     if open.is_empty() {
         let elsewhere = elsewhere(ledger, &found, stage);
         elsewhere.iter().for_each(|line| println!("{line}"));

@@ -46,8 +46,9 @@ crates/format/src/lib.rs: replace | with ^ in u64_at
     why: The high word is shifted past the low one, so they share no bit and `|` and `^` are one number.
 
 crates/kernel/src/store.rs: replace / with * in Store<F>::bit
-    why: A cost. The word looked for is then past the end for every page but the first, so no page is ever believed
-    and each is held to its checksum at every read from the file. Nothing is believed that should not be.
+    why: A cost. Page n's bit is then looked for in word 64n, which is one to one, so no page is believed on
+    another's bit. The few pages whose word is within what there is are believed each in a place of its own, and
+    the rest never, so those are held to their checksum at every read from the file.
 
 crates/kernel/src/store.rs: replace < with <= in Store<F>::create
     why: Equivalent. A file that is exactly as long as a new database begins is then grown to the length it has.
