@@ -308,11 +308,11 @@ Every read goes through one door that never creates a Rust reference into the ma
 
 | Answer | Where it comes from | Cost | Who uses it |
 | --- | --- | --- | --- |
-| Dirty ranges | Each journal record lists the exact keys written and the full range of any range delete, drop or root swap | Free at commit | Watch fan-out, in this process and in others tailing the journal |
+| Dirty ranges | Each journal record lists the exact keys written, the full range of any range delete, and the whole of any tree it makes, drops, names again or swaps: both names of a rename, and both trees of a swap. It also lists, as names of the catalog, the name of any tree it makes or drops and both names of a rename | Free at commit | Watch fan-out, in this process and in others tailing the journal |
 | Stamps | `changed_since(range, seq)` on the tree itself | O(log n) when nothing changed | A process that just opened or fell behind the journal; incremental backup; the proof that fan-out missed nothing |
 | Records | The journal's key-level operations | Sequential read | Sync cursors, replication, derived-index maintenance, point-in-time restore |
 
-**Tracked reads.** A read transaction opened as tracked records every key range it touches: gets, seeks, scans, counts and summary lookups, merged as they accumulate. A missing key records the gap it fell in, so inserts are caught. A scan that stops early records only what it read, so a top-k or limited query gets the right watermark without any watermark code. Planner probes run in an untracked scope, so asking how many rows a plan would touch doesn't make a watch depend on them.
+**Tracked reads.** A read transaction opened as tracked records every key range it touches: gets, seeks, scans, counts and summary lookups, merged as they accumulate. A missing key records the gap it fell in, so inserts are caught. A scan that stops early records only what it read, so a top-k or limited query gets the right watermark without any watermark code. A read of a tree that is not there records what it asked of that name all the same, so the tree's making is caught: a tree made holds nothing and writes no key, and a read of it answers otherwise than one of no tree, which is why a tree made or named again is dirty whole. A drop is dirty whole for the same reason. A listing of the trees is a read of the catalog's names and of no tree's keys: it records the range of names it lists, whether a tree has the name or not, and a make, a drop or a rename is dirty in the catalog at the name or names it changes, so a put leaves a listing alone. A range delete and a swap leave every tree they touch there, so the keys they take away or move would be enough; their full range is listed because it is short, where those keys are as many as the trees hold. Planner probes run in an untracked scope, so asking how many rows a plan would touch doesn't make a watch depend on them.
 
 The read set of a query is then a fact the kernel reports, not something each operator must remember to record. A watch is that read set plus the snapshot's sequence number.
 
@@ -364,14 +364,14 @@ Precedent: Lucene and Tantivy segments for text; FreshDiskANN and LanceDB for ve
 
 ## Verification
 
-Every guarantee has a check that fails if the guarantee breaks, and the protocol models are written before the code they model. The models of the journal (commit, checkpoint and recovery), of staged values, of opening, of recovery after a failed sync and of what such a sync leaves unwritten, of reclamation and of stamps are in `crates/models`, and each rule above that a model was run without is a test there.
+Every guarantee has a check that fails if the guarantee breaks, and the protocol models are written before the code they model. The models of the journal (commit, checkpoint and recovery), of staged values, of opening, of recovery after a failed sync and of what such a sync leaves unwritten, of reclamation, of stamps and of tracked reads are in `crates/models`, and each rule above that a model was run without is a test there.
 
 | Guarantee | Held by |
 | --- | --- |
 | Any crash opens to a committed prefix no older than the last durable acknowledgement | A simulator that models page and journal writes one by one. Between syncs it enumerates which unsynced writes survive and where one tears: exhaustively for small windows, seeded beyond, and a failure names its seed |
 | Replay equals live | After every test sequence, and for every checkpoint position in it, recovering from checkpoint plus journal gives the same keys and values as the live state. In the field, every recovery checks it against each record's content hash |
 | A stamp never hides a change | Property: if `changed_since(range, S)` says no, the range's contents equal snapshot S. Removed leaves, range deletes and root swaps are the hard cases, and interval stamps exist for them. ZFS shipped send bugs in its equivalent (hole birth times) |
-| Tracked reads miss nothing | Property: if re-running a tracked read after a commit gives a different result, its ranges intersect that commit's dirty ranges. Proven once in the kernel, not once per query operator |
+| Tracked reads miss nothing | Property: if re-running a tracked read after a commit gives a different result, its ranges intersect that commit's dirty ranges. Proven once in the kernel, not once per query operator: a model of the tree's calls and every commit, every state of it visited (`crates/models`) |
 | Counts and summaries are exact | Compared against a plain scan after random operations; associativity of each built-in summary is property-tested |
 | No page is reused while a holder can read it | A model of the reclamation rule with readers, leases, checkpoints and retained roots, every state of it visited (`crates/models`). In tests, page accounting: every page is exactly one of meta, reachable from a held root, queued, or free |
 | An expired reader never returns reused bytes | loom and shuttle over the slot protocol and the end-of-operation check |
