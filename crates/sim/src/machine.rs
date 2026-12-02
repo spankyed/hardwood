@@ -114,6 +114,9 @@ struct State {
     /// Each name changed since that sync, and each way it has been since, in order: a file, or none.
     changed: BTreeMap<Name, Vec<Option<usize>>>,
     shared: Option<Vec<u64>>,
+    /// Each process's reader slots, by its number and the block: the words, and whether its own lock file is
+    /// still there. A block of a process that is forgotten is kept for whoever was handed it, and found by no one.
+    blocks: BTreeMap<(u64, u32), (Vec<u64>, bool)>,
     /// How many times each word has been woken.
     woken: BTreeMap<usize, u64>,
     /// Who holds each lock, and how. A dead process holds what it held until the system lets it go.
@@ -156,6 +159,7 @@ impl Machine {
             durable: BTreeMap::new(),
             changed: BTreeMap::new(),
             shared: None,
+            blocks: BTreeMap::new(),
             woken: BTreeMap::new(),
             locks: BTreeMap::new(),
             processes: BTreeMap::new(),
@@ -289,6 +293,16 @@ impl Machine {
         state.names = kept;
         state.changed.clear();
         if let Some(words) = state.shared.as_mut() {
+            for word in words.iter_mut() {
+                if below(2) == 0 {
+                    *word = 0;
+                }
+            }
+        }
+        // Reader slots are memory of the own lock files, which outlast a restart as the files do: each word zero
+        // or what it held. A forgotten process's go, with nobody left to reach them.
+        state.blocks.retain(|_, (_, there)| *there);
+        for (words, _) in state.blocks.values_mut() {
             for word in words.iter_mut() {
                 if below(2) == 0 {
                     *word = 0;
@@ -485,7 +499,28 @@ impl System for Process {
             Some(_) => {}
             None => state.shared = Some(vec![0; words]),
         }
-        Ok(Words { machine: self.machine.clone(), process: self.number })
+        Ok(Words { machine: self.machine.clone(), process: self.number, of: Memory::Lock })
+    }
+
+    fn slots(&mut self, of: u64, block: u32, words: usize) -> Result<Option<Words>, Fault> {
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
+        let mut state = self.machine.state();
+        if !state.names.contains_key(&Name::Own(of)) {
+            return Ok(None);
+        }
+        match state.blocks.get(&(of, block)) {
+            Some((there, true)) if there.len() != words => {
+                return Err(Fault::Words { asked: words as u64, has: there.len() as u64 });
+            }
+            Some((_, true)) => {}
+            Some((_, false)) | None if of == self.number => {
+                state.blocks.insert((of, block), (vec![0; words], true));
+            }
+            Some((_, false)) | None => return Ok(None),
+        }
+        Ok(Some(Words { machine: self.machine.clone(), process: self.number, of: Memory::Slots(of, block) }))
     }
 
     fn me(&self) -> u64 {
@@ -515,6 +550,11 @@ impl System for Process {
             self.number
         );
         state.name(Name::Own(other), None);
+        for ((owner, _), (_, there)) in &mut state.blocks {
+            if *owner == other {
+                *there = false;
+            }
+        }
         Ok(())
     }
 
@@ -680,10 +720,20 @@ impl File for Descriptor {
     }
 }
 
-/// A process's way to the lock file's memory.
+/// Which memory a [`Words`] reaches.
+#[derive(Clone, Copy, Debug)]
+enum Memory {
+    /// The lock file's.
+    Lock,
+    /// A block of a process's reader slots.
+    Slots(u64, u32),
+}
+
+/// A process's way to the lock file's memory, or to a block of reader slots.
 pub struct Words {
     machine: Machine,
     process: u64,
+    of: Memory,
 }
 
 impl Words {
@@ -694,7 +744,10 @@ impl Words {
             return dead;
         }
         let mut state = self.machine.state();
-        let words = state.shared.as_mut().expect("the memory was made when it was handed out");
+        let words = match self.of {
+            Memory::Lock => state.shared.as_mut().expect("the memory was made when it was handed out"),
+            Memory::Slots(of, block) => &mut state.blocks.get_mut(&(of, block)).expect("a block handed out is kept").0,
+        };
         let held = words.len();
         then(words.get_mut(word).unwrap_or_else(|| panic!("word {word} of {held} is asked for")))
     }
@@ -706,7 +759,11 @@ impl Shared for Words {
         if !self.machine.is_alive(self.process) {
             return 0;
         }
-        self.machine.state().shared.as_ref().map_or(0, Vec::len)
+        let state = self.machine.state();
+        match self.of {
+            Memory::Lock => state.shared.as_ref().map_or(0, Vec::len),
+            Memory::Slots(of, block) => state.blocks.get(&(of, block)).map_or(0, |(words, _)| words.len()),
+        }
     }
 
     fn load(&self, word: usize) -> u64 {

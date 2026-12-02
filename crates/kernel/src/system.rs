@@ -443,6 +443,25 @@ pub trait System {
     /// [`Fault::Words`] if it is there with another number of words, and what the system could not do.
     fn shared(&mut self, words: usize) -> Result<Self::Shared, Fault>;
 
+    /// Process `of`'s reader slots: block `block` of its own lock file's memory, of `words` words. Made, all
+    /// zero, for this process ([`System::me`]) if it is not there; for another process, nothing if its own lock
+    /// file or that block is not there. A process makes block `n + 1` when every slot of the blocks it has is in
+    /// use, and a writer reads blocks from 0 until there is none.
+    ///
+    /// A block made while a writer reads them is all zero, so a writer that read past the last before it was made
+    /// saw only what an empty slot shows: the reader start (`docs/design.md`, Readers) covers a slot marked after
+    /// the writer looked at it. So making a block needs no lock.
+    ///
+    /// A process's blocks are gone with its own lock file when it is [forgotten](System::forget), but one already
+    /// handed out goes on reaching them, as a mapping of a file deleted under it does. After a restart a block
+    /// holds anything, as [`System::shared`]'s memory does. A dead process's blocks are there to be read until it
+    /// is forgotten.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Words`] if the block is there with another number of words, and what the system could not do.
+    fn slots(&mut self, of: u64, block: u32, words: usize) -> Result<Option<Self::Shared>, Fault>;
+
     /// This process's number.
     fn me(&self) -> u64;
 
