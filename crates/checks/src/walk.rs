@@ -379,6 +379,9 @@ pub struct Said {
     /// The pages the kernel says wait to be free: those in its queue, and those under subtrees it has yet to
     /// take apart.
     pub waiting: BTreeSet<u64>,
+    /// The pages the newest commit's free space is written in, as an extent, which that commit reaches as it
+    /// reaches its trees: none before anything is committed.
+    pub space: Option<(u64, u64)>,
 }
 
 /// Hold the file to `space.every-page-accounted`: every page before the end is exactly one of the file's own,
@@ -399,6 +402,9 @@ pub fn accounted(newest: &Walked, held: &[Walked], said: &Said) -> Result<(), St
     }
     for page in &said.waiting {
         account(*page, "waiting")?;
+    }
+    for page in said.space.iter().flat_map(|(first, pages)| *first..first + pages) {
+        account(page, "the newest commit's space")?;
     }
     let mut free = BTreeSet::new();
     for (first, pages) in &said.free {
