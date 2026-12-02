@@ -41,8 +41,7 @@
 //! A write that has more nodes in memory than a bound spills them to pages of its own (`tree`, design.md, A
 //! spill).
 //!
-//! What is not here yet: a value too large for any record, which is staged (stage 4); and an epoch whose places
-//! run out (owed).
+//! What is not here yet: a value too large for any record, which is staged (stage 4).
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -295,6 +294,9 @@ impl<S: System> Hold<S> {
         let epoch = match self.lock.pending_epoch() {
             Some(epoch) => epoch,
             None if committed.epoch() < self.epoch => self.epoch,
+            // The session's epoch has no place left: the next begins where it stands (design.md, Sessions and
+            // epochs). Every epoch the journal holds is this one or before it.
+            None if committed.next().is_none() => self.epoch + 1,
             None => return Ok(copy),
         };
         let ended = (committed != Seq::NONE).then(|| (committed.epoch(), committed.place()));
@@ -734,7 +736,7 @@ impl<S: System> Hold<S> {
         self.locked(|hold| {
             let copy = hold.ready()?;
             let copy = hold.begun(copy)?;
-            let seq = hold.next(copy.committed);
+            let seq = hold.next(copy.committed).expect("an epoch with no place left was followed by another");
             hold.lock.begin();
             match hold.write(seq, write) {
                 Ok(answer) => Ok((seq, answer)),
@@ -957,12 +959,10 @@ impl<S: System> Hold<S> {
     }
 
     /// The number of the commit after `committed`: the next of the session's epoch.
-    fn next(&self, committed: Seq) -> Seq {
+    fn next(&self, committed: Seq) -> Option<Seq> {
         match committed.epoch() == self.epoch {
-            true => {
-                committed.next().expect("an epoch whose places run out begins another where it stands: owed, plan.md")
-            }
-            false => Seq::new(self.epoch, 1),
+            true => committed.next(),
+            false => Some(Seq::new(self.epoch, 1)),
         }
     }
 
@@ -1054,7 +1054,12 @@ impl<S: System> Hold<S> {
         self.lock.store_root(copy.catalog.map(|(child, height)| (child.page, height)));
         self.lock.store_committed(copy.committed);
         self.follow(&copy)?;
-        let seq = self.next(copy.committed);
+        // With no place left in its epoch, the next commit is the next epoch's, which this process does not know
+        // to be begun: nothing at the tail is a commit, and it is written over.
+        let Some(seq) = self.next(copy.committed) else {
+            self.lock.clear();
+            return Ok(());
+        };
         // Whole records at the tail that follow the one before, parts and then the next commit, are a commit. Parts
         // with no commit after them are a transaction whose writer died first, and are written over.
         let mut reading = self.journal.read();
