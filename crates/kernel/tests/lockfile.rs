@@ -18,11 +18,13 @@ const WHICH: [u8; 16] = *b"a database's own";
 struct Recorded {
     words: RefCell<Vec<u64>>,
     stores: RefCell<Vec<usize>>,
+    /// Another process's store, made just before this one's next swap of that word.
+    between: RefCell<Option<(usize, u64)>>,
 }
 
 impl Recorded {
     fn new() -> Recorded {
-        Recorded { words: RefCell::new(vec![0; 40]), stores: RefCell::new(Vec::new()) }
+        Recorded { words: RefCell::new(vec![0; 40]), stores: RefCell::new(Vec::new()), between: RefCell::new(None) }
     }
 }
 
@@ -41,6 +43,10 @@ impl Shared for Recorded {
     }
 
     fn swap(&self, word: usize, current: u64, new: u64) -> Result<u64, u64> {
+        let between = self.between.borrow_mut().take_if(|(at, _)| *at == word);
+        if let Some((at, value)) = between {
+            self.words.borrow_mut()[at] = value;
+        }
         let held = self.words.borrow()[word];
         if held == current {
             self.store(word, new);
@@ -217,7 +223,19 @@ fn the_durable_number_only_rises_and_a_recovery_sets_it_where_it_is() {
     assert_eq!(lock.raise_durable(Seq::new(1, 3)), Seq::new(1, 5));
     assert_eq!(lock.durable(), Seq::new(1, 5));
     assert_eq!(lock.raise_durable(Seq::new(2, 0)), Seq::new(2, 0));
-    // Another raised it between this one's load and its swap: the swap is refused and it looks again.
+    // Raised to where it is, it is left there.
+    assert_eq!(lock.raise_durable(Seq::new(2, 0)), Seq::new(2, 0));
+    // Another raised it between this one's load and its swap, further: the swap is refused, and it looks again
+    // and leaves it.
+    let word = |seq: Seq| u64::from_le_bytes(seq.to_bytes());
+    *lock.shared().between.borrow_mut() = Some((35, word(Seq::new(2, 9))));
+    assert_eq!(lock.raise_durable(Seq::new(2, 4)), Seq::new(2, 9));
+    assert_eq!(lock.durable(), Seq::new(2, 9));
+    // Not as far: the swap is refused, and it raises it from there.
+    *lock.shared().between.borrow_mut() = Some((35, word(Seq::new(3, 1))));
+    assert_eq!(lock.raise_durable(Seq::new(3, 5)), Seq::new(3, 5));
+    assert_eq!(lock.durable(), Seq::new(3, 5));
+    // A recovery sets it where it is, lower as well.
     lock.store_durable(Seq::new(1, 1));
     assert_eq!(lock.durable(), Seq::new(1, 1));
 }
@@ -237,6 +255,7 @@ fn poison_is_a_bit_of_the_generation_and_a_recovery_raises_it_and_clears_the_bit
     assert_eq!((all(&lock)[3], lock.generation()), (1 << 63, Generation { number: 0, poisoned: true }));
     // Poisoned again, it stays so.
     assert_eq!(lock.poison(), Generation { number: 0, poisoned: true });
+    assert_eq!((all(&lock)[3], lock.generation()), (1 << 63, Generation { number: 0, poisoned: true }));
     lock.shared().stores.borrow_mut().clear();
     lock.recovered(lock.generation());
     assert_eq!(*lock.shared().stores.borrow(), [3]);
@@ -244,6 +263,10 @@ fn poison_is_a_bit_of_the_generation_and_a_recovery_raises_it_and_clears_the_bit
     lock.poison();
     lock.recovered(lock.generation());
     assert_eq!(lock.generation(), Generation { number: 2, poisoned: false });
+    // A recovery ended between this one's load and its swap: it poisons the generation there is now.
+    *lock.shared().between.borrow_mut() = Some((3, 3));
+    assert_eq!(lock.poison(), Generation { number: 3, poisoned: true });
+    assert_eq!(all(&lock)[3], 3 | 1 << 63);
 }
 
 #[test]

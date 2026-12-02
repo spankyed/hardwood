@@ -189,14 +189,14 @@ impl<S: Shared> LockFile<S> {
     /// Say a commit is in progress, the copy in use as it is.
     pub fn begin(&self) {
         let in_use = self.shared.load(STATE) & IN_USE;
-        self.shared.store(STATE, in_use | IN_PROGRESS);
+        self.shared.store(STATE, in_use + IN_PROGRESS);
     }
 
     /// Make the other copy the one in use, the commit still in progress: the one store that publishes the
     /// writer's words.
     pub fn switch(&self) {
         let in_use = self.shared.load(STATE) & IN_USE;
-        self.shared.store(STATE, (in_use ^ IN_USE) | IN_PROGRESS);
+        self.shared.store(STATE, (in_use ^ IN_USE) + IN_PROGRESS);
     }
 
     /// Say no commit is in progress, the copy in use as it is.
@@ -250,7 +250,7 @@ impl<S: Shared> LockFile<S> {
         (all[3], all[4]) = halves(words.chain.unwrap_or_default());
         if let Some((child, height)) = words.catalog {
             assert!(height > 0, "a catalog with a root has at least one level");
-            all[5] = child.page.get() | u64::from(height) << 48;
+            all[5] = child.page.get() + (u64::from(height) << 48);
             all[6] = u64::from(child.checksum);
             all[7] = u64::from_le_bytes(child.stamp.to_bytes());
             all[8] = u64::from_le_bytes(child.interval.to_bytes());
@@ -279,7 +279,7 @@ impl<S: Shared> LockFile<S> {
     pub fn store_root(&self, root: Option<(PageNumber, u8)>) {
         let word = root.map_or(0, |(page, height)| {
             assert!(height > 0, "a catalog with a root has at least one level");
-            page.get() | u64::from(height) << 48
+            page.get() + (u64::from(height) << 48)
         });
         self.shared.store(ROOT, word);
     }
@@ -304,13 +304,16 @@ impl<S: Shared> LockFile<S> {
     pub fn raise_durable(&self, seq: Seq) -> Seq {
         let to = u64::from_le_bytes(seq.to_bytes());
         let mut word = self.shared.load(DURABLE);
-        while word < to {
-            match self.shared.swap(DURABLE, word, to) {
-                Ok(_) => word = to,
+        loop {
+            let raised = word.max(to);
+            if raised == word {
+                return Seq::from_bytes(word.to_le_bytes());
+            }
+            match self.shared.swap(DURABLE, word, raised) {
+                Ok(_) => return Seq::from_bytes(raised.to_le_bytes()),
                 Err(now) => word = now,
             }
         }
-        Seq::from_bytes(word.to_le_bytes())
     }
 
     /// Set the durable sequence number where it is, down as well as up: what a recovery does, which publishes
@@ -348,7 +351,7 @@ impl<S: Shared> LockFile<S> {
     /// If the epoch is 0: the first is 1, since a session's is one more than any the journal holds.
     pub fn store_epoch(&self, epoch: u32, synced: bool) {
         assert!(epoch > 0, "epoch 0 is no session's");
-        self.shared.store(EPOCH, u64::from(epoch) | if synced { SYNCED } else { 0 });
+        self.shared.store(EPOCH, u64::from(epoch) + if synced { SYNCED } else { 0 });
     }
 
     /// The wake word.
