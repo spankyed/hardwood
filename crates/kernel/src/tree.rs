@@ -277,6 +277,8 @@ impl Tree {
 /// A write that is open.
 #[derive(Clone, Debug)]
 struct Write {
+    /// The sequence number it is to be committed as, which is every page it writes's stamp.
+    seq: Seq,
     /// The trees it has touched, and those it has taken away, which are `None`. The rest are as the commit it
     /// began from has them.
     trees: BTreeMap<Bytes, Option<Tree>>,
@@ -288,6 +290,8 @@ struct Write {
 /// says of the file's space is. Its number is its place among the commits.
 #[derive(Clone, Copy, Debug)]
 struct Commit {
+    /// Its sequence number.
+    seq: Seq,
     catalog: Option<Under>,
     height: u8,
     /// The file's space as of the commit, written whole after its trees: none for the database before anything
@@ -357,6 +361,11 @@ struct Plan {
 struct Left {
     freed: Vec<Extent>,
     dropped: Vec<(Child, u8)>,
+}
+
+/// A sequence number as the key of what waits for the commit it is: one number, ordered as the numbers are.
+fn key(seq: Seq) -> u64 {
+    u64::from_le_bytes(seq.to_bytes())
 }
 
 /// What is answered when the file can hold no more pages.
@@ -453,7 +462,7 @@ impl<F: File> Db<F> {
     /// What [`Store::create`] refuses.
     pub fn create(file: F, page_size: u32, database: Database) -> Result<Db<F>, Error> {
         let store = Store::create(file, page_size, database)?;
-        let none = Commit { catalog: None, height: 0, space: None };
+        let none = Commit { seq: Seq::NONE, catalog: None, height: 0, space: None };
         Ok(Db {
             store,
             kept: Kept::new(KEEPS),
@@ -530,11 +539,33 @@ impl<F: File> Db<F> {
     ///
     /// [`Error::WriteOpen`] if one is open.
     pub fn begin(&mut self) -> Result<(), Error> {
+        self.begin_as(Seq::new(EPOCH, self.commits.len() as u32))
+    }
+
+    /// Begin a write that is to be committed as `seq`: the number the lock file says is next, where commits
+    /// come from more than one process.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WriteOpen`] if one is open.
+    pub fn begin_as(&mut self, seq: Seq) -> Result<(), Error> {
         if self.write.is_some() {
             return Err(Error::WriteOpen);
         }
-        self.write = Some(Write { trees: BTreeMap::new(), marks: Vec::new() });
+        self.write = Some(Write { seq, trees: BTreeMap::new(), marks: Vec::new() });
         Ok(())
+    }
+
+    /// The sequence number of a commit: what the write that is open is to be committed as, asked of it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`] and [`Error::NoSuchHold`].
+    pub fn seq(&self, at: At) -> Result<Seq, Error> {
+        match (at, &self.write) {
+            (At::Writing, Some(write)) => Ok(write.seq),
+            _ => Ok(self.commit_at(at)?.seq),
+        }
     }
 
     /// Hold the newest commit, so that what it left can be read after later ones, and say the handle that holds
@@ -558,15 +589,15 @@ impl<F: File> Db<F> {
 
     /// Make free what no commit that is held can read.
     fn reclaim(&mut self) {
-        self.reclaim_before(self.newest());
+        self.reclaim_before(self.commits[self.commits.len() - 1].seq);
     }
 
     /// Make free what no commit that is held can read, `newest` being the newest commit: one being made counts,
     /// since what it stops using is what it is made without.
-    fn reclaim_before(&mut self, newest: u64) {
+    fn reclaim_before(&mut self, newest: Seq) {
         // Nothing is held that is newer than the newest commit, so the oldest held is the oldest there is.
-        let oldest = self.held.values().copied().min().map_or(newest, |held| held as u64);
-        self.space.release(oldest);
+        let held = self.held.values().map(|at| self.commits[*at].seq).min();
+        self.space.release(key(held.unwrap_or(newest)));
     }
 
     /// Give up the write that is open, and everything it did.
@@ -1136,8 +1167,9 @@ impl<F: File> Db<F> {
         answered.map(Some)
     }
 
+    /// The sequence number the write that is open is to be committed as.
     fn making(&self) -> Seq {
-        Seq::new(EPOCH, self.commits.len() as u32)
+        self.write.as_ref().map_or(Seq::NONE, |write| write.seq)
     }
 
     /// Make a tree that carries the summaries of `layout`.
@@ -1961,7 +1993,7 @@ impl<F: File> Db<F> {
                 return Err(refused);
             }
         };
-        let number = self.commits.len() as u64;
+        let number = key(write.seq);
         let before = self.commits[self.commits.len() - 1];
         plan.runs.into_iter().chain(plan.kept).chain(plan.unused).for_each(|run| self.space.give(run));
         freed.into_iter().chain(plan.passed).for_each(|run| self.space.queue(number, run));
@@ -1972,7 +2004,7 @@ impl<F: File> Db<F> {
             self.space.queue(number, (was.page.get(), was.len.div_ceil(size)));
         }
         self.walk_dropped();
-        self.reclaim_before(number);
+        self.reclaim_before(write.seq);
         let written = match self.write_space() {
             Ok(written) => written,
             Err(refused) => {
@@ -1984,7 +2016,7 @@ impl<F: File> Db<F> {
                 return Err(refused);
             }
         };
-        self.commits.push(Commit { catalog, height, space: Some(written) });
+        self.commits.push(Commit { seq: write.seq, catalog, height, space: Some(written) });
         Ok(self.newest())
     }
 
@@ -2044,7 +2076,7 @@ impl<F: File> Db<F> {
     /// it has, and the catalog as it was in memory before it was written.
     fn build(&mut self, write: &Write) -> Result<(Option<Under>, u8, Node), Error> {
         let before = self.commits[self.commits.len() - 1];
-        let seq = self.making();
+        let seq = write.seq;
         let mut catalog = before.catalog.map(Node::Page).unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
         let height = before.height.max(1);
         for (name, tree) in &write.trees {

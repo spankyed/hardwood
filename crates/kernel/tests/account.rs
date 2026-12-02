@@ -149,7 +149,10 @@ fn accounted(db: &Db<Sim>, holds: &BTreeMap<u64, u64>, said: &str) -> BTreeMap<u
     for (first, pages) in db.space().free() {
         (first..first + pages).for_each(|page| own(page, "free"));
     }
-    let oldest = holds.values().copied().min().unwrap_or(db.newest()).min(db.newest());
+    // What waits is under the sequence number of the commit that stopped using it, as numbers are ordered.
+    let key = |at: At| u64::from_le_bytes(db.seq(at).expect("it is held").to_bytes());
+    let newest_key = key(At::Newest);
+    let oldest = holds.keys().map(|handle| key(At::Held(*handle))).min().unwrap_or(newest_key).min(newest_key);
     for (commit, (first, pages)) in db.space().queued() {
         assert!(
             commit > oldest,
@@ -158,7 +161,7 @@ fn accounted(db: &Db<Sim>, holds: &BTreeMap<u64, u64>, said: &str) -> BTreeMap<u
         (first..first + pages).for_each(|page| own(page, "waiting in the queue"));
     }
     for (commit, child, level) in db.dropped() {
-        assert!(commit <= db.newest(), "{said}");
+        assert!(commit <= newest_key, "{said}");
         let mut pages = Vec::new();
         under(db.store().file().bytes(), (child.page, child.checksum), level, false, &mut pages);
         pages.into_iter().for_each(|(page, _)| own(page, "waiting under a subtree that was dropped"));
