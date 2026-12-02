@@ -33,7 +33,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - run: cargo test --workspace -- --ignored
+      # One test at a time: each says in its mark what it takes, and the model runs take gigabytes each, more than
+      # a runner holds if several run at once.
+      - run: cargo test --workspace -- --ignored --test-threads=1
 
   # `file.any-bytes-safe`, by the fuzzer: twenty minutes a night from the corpus the nights before left, with no
   # one allocation over 16 MB. An input that fails is kept as an artifact, and is then a seed in
