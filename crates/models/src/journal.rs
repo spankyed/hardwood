@@ -75,7 +75,7 @@ enum Kind {
     Commit(Id),
     /// The data file, synced, holds the tree as of this commit. It carries that commit's sequence number and roots.
     Checkpoint(Id),
-    /// A session starts.
+    /// A session starts. It numbers nothing: the epoch is durable before anything of it is numbered.
     Epoch,
     /// The journal goes on in the next segment. Whatever this segment holds after it is not read.
     Seal,
@@ -87,6 +87,8 @@ struct Record {
     follows: Serial,
     /// The epoch of the session that appended it.
     epoch: u8,
+    /// The durable sequence number published when it was appended.
+    durable: Id,
     kind: Kind,
 }
 
@@ -142,6 +144,15 @@ pub struct Protocol {
     pub read_from_the_newest_run: bool,
     /// A segment is made only once the creation of every segment before it is synced.
     pub segments_made_one_at_a_time: bool,
+    /// Recovery publishes as durable the later of the checkpoint's commit and the durable number the last record
+    /// it read carries. Without this it publishes the checkpoint's commit, and the session's first sync finds the
+    /// rest.
+    pub durable_from_the_last_record: bool,
+    /// A session's epoch commit, which says where the epoch before it ended (`epochs.rs`), is its first commit
+    /// once its epoch record is synced, numbered in an epoch that is durable. Here that is the writer's first
+    /// commit of the session, as any other: nothing else distinguishes it in this model. Without the rule it is
+    /// appended with the record and numbered before the epoch is durable.
+    pub numbered_once_the_epoch_is_durable: bool,
     /// Recovery tries checkpoints newest commit first. Without this it tries them in the order their records
     /// lie, the last first, and a record can lie after one of a later commit.
     pub checkpoints_tried_by_commit: bool,
@@ -166,6 +177,8 @@ impl Protocol {
         segment_sealed_before_roll: true,
         read_from_the_newest_run: true,
         segments_made_one_at_a_time: true,
+        durable_from_the_last_record: true,
+        numbered_once_the_epoch_is_durable: true,
         checkpoints_tried_by_commit: true,
         checkpoint_tree_verified: true,
     };
@@ -297,6 +310,8 @@ struct Recovering {
     epoch: u8,
     /// It started from a checkpoint that is not the newest the journal records.
     fell_back: bool,
+    /// The durable number the last record read carries.
+    durable: Id,
 }
 
 /// One thing that can happen.
@@ -376,6 +391,9 @@ pub struct System {
     /// The two rules reading the journal depends on, here because a property reads it too.
     seals: bool,
     newest_run: bool,
+    /// Whether records carry the durable number: only when recovery reads it, since otherwise it only tells
+    /// states apart that the run cannot.
+    carries_durable: bool,
     // The data file: the commits whose pages are all there, a bit each, in the cache and on disk.
     pages: u8,
     pages_disk: u8,
@@ -421,6 +439,10 @@ pub struct Ghost {
     left_a_whole_checkpoint: bool,
     /// The power went while a checkpointer had part of its record in the journal.
     power_lost_mid_checkpoint_record: bool,
+    /// No sync of the journal has returned since the last recovery opened.
+    unsynced_since_recovery: bool,
+    /// A reader let out what it read past the checkpoint recovery started from, with no sync since.
+    released_past_the_checkpoint_before_a_sync: bool,
     /// The commits a checkpoint of was ever published, a bit each.
     published: u8,
     /// A recovery started from, or kept as the one before, a checkpoint no checkpointer published.
@@ -454,6 +476,8 @@ struct History {
     checkpoints: Vec<Id>,
     /// The newest epoch of any record read.
     epoch: u8,
+    /// The durable sequence number the last record read carries.
+    durable: Id,
     /// Where reading stopped, which is where the next record goes, and the last record read.
     end: (usize, usize),
     head: Serial,
@@ -517,6 +541,11 @@ impl System {
     }
 
     /// Where the record of `kind` is in the live journal, before the tail.
+    /// Where the record of a commit is: a commit record, or an epoch commit's.
+    fn find_commit(&self, commit: Id) -> Option<(usize, usize)> {
+        self.find(Kind::Commit(commit))
+    }
+
     fn find(&self, kind: Kind) -> Option<(usize, usize)> {
         let (tail, end) = self.lock.tail;
         self.segments.iter().enumerate().take(tail + 1).rev().find_map(|(segment, held)| {
@@ -535,6 +564,7 @@ impl System {
             parts: Vec::new(),
             checkpoints: Vec::new(),
             epoch: 0,
+            durable: 0,
             end: (0, 0),
             head: 0,
             crossed_segments: false,
@@ -585,6 +615,7 @@ impl System {
                 history.epoch = history.epoch.max(record.epoch);
                 history.end = (index, position + 1);
                 history.head = record.serial;
+                history.durable = record.durable;
                 match record.kind {
                     Kind::Part => {
                         open = Some(open.map_or((1, (index, position), record.follows), |(parts, at, follows)| {
@@ -671,7 +702,8 @@ impl System {
     fn append(&mut self, kind: Kind) {
         self.serials += 1;
         let epoch = self.lock.epoch.expect("the session has started");
-        self.write(Slot::Whole(Record { serial: self.serials, follows: self.lock.head, epoch, kind }));
+        let durable = if self.carries_durable { self.lock.journal_durable } else { 0 };
+        self.write(Slot::Whole(Record { serial: self.serials, follows: self.lock.head, epoch, durable, kind }));
         self.lock.tail.1 += 1;
         self.lock.head = self.serials;
     }
@@ -681,7 +713,7 @@ impl System {
         if self.within(self.lock.pin, commit) {
             self.lock.pin = commit;
         }
-        if let Some((segment, _)) = self.find(Kind::Commit(commit)) {
+        if let Some((segment, _)) = self.find_commit(commit) {
             self.deleted.extend(self.segments.drain(..segment));
             self.lock.tail.0 -= segment;
         }
@@ -836,6 +868,7 @@ impl Database {
                     head: reading.history.head,
                     epoch: reading.history.epoch,
                     fell_back: reading.fell_back,
+                    durable: reading.history.durable,
                 });
             }
             RecoveryStep::Open => {
@@ -845,13 +878,22 @@ impl Database {
                 // run before had the checkpoint that did not verify as its newest (`staging.rs` is where giving
                 // out less than before breaks).
                 let reusable = if at.fell_back { at.from } else { at.older };
+                // What is published as durable is the checkpoint's commit, or the durable number the last record
+                // read carries if that is later: that number was published once a sync had returned, so its
+                // commit is on the disk whatever has happened since.
+                let carried = at.durable;
+                let durable = if self.protocol.durable_from_the_last_record && system.within(at.from, carried) {
+                    carried
+                } else {
+                    at.from
+                };
                 system.lock = Lock {
                     in_progress: false,
                     tail: at.end,
                     head: at.head,
                     began: (at.end, at.head),
                     committed: at.reached,
-                    journal_durable: at.from,
+                    journal_durable: durable,
                     checkpoint: at.from,
                     previous: reusable,
                     pin: reusable,
@@ -872,6 +914,17 @@ impl Database {
                 if self.protocol.epoch_per_session {
                     system.lock.epoch = Some(newest + 1);
                     system.append(Kind::Epoch);
+                    // Without the rule, the epoch commit is appended with the record, numbered in an epoch that is
+                    // not yet durable, and published.
+                    if !self.protocol.numbered_once_the_epoch_is_durable {
+                        let prev = system.lock.committed;
+                        let seq = Seq { epoch: newest + 1, number: system.born(prev).seq.number + 1 };
+                        system.commits.push(Born { seq, prev });
+                        let id = system.commits.len() as Id;
+                        system.append(Kind::Commit(id));
+                        system.pages |= bit(id);
+                        system.lock.committed = id;
+                    }
                     system.lock.ready = !self.protocol.epoch_synced_before_first_commit;
                 } else {
                     system.lock.epoch = Some(newest);
@@ -879,7 +932,9 @@ impl Database {
                 }
             }
             Some(_) => {
-                let at = system.find(Kind::Epoch).expect("the session's record was appended");
+                // Through the epoch record, and the commit it publishes if that is after it (without the rule).
+                let record = system.find(Kind::Epoch).expect("the session's record was appended");
+                let at = system.find_commit(system.lock.committed).map_or(record, |commit| commit.max(record));
                 system.sync_through(at);
                 // Everything recovery replayed is before that record, so the sync covers it.
                 if system.within(system.lock.journal_durable, system.lock.committed) {
@@ -973,6 +1028,7 @@ impl Database {
             head: 0,
             epoch: 0,
             fell_back: false,
+            durable: 0,
         });
     }
 }
@@ -1000,7 +1056,7 @@ impl Parted for Database {
     fn initial(&self) -> Vec<State> {
         // The session that made the database: its epoch is the first, and the journal's first record is the
         // checkpoint of the empty database.
-        let genesis = Slot::Whole(Record { serial: 1, follows: 0, epoch: 0, kind: Kind::Checkpoint(0) });
+        let genesis = Slot::Whole(Record { serial: 1, follows: 0, epoch: 0, durable: 0, kind: Kind::Checkpoint(0) });
         let system = System {
             commits: Vec::new(),
             refused: false,
@@ -1010,6 +1066,7 @@ impl Parted for Database {
             deleted: Vec::new(),
             seals: self.protocol.segment_sealed_before_roll,
             newest_run: self.protocol.read_from_the_newest_run,
+            carries_durable: self.protocol.durable_from_the_last_record,
             pages: 0,
             pages_disk: 0,
             lock: Lock { tail: (0, 1), head: 1, epoch: Some(0), ready: true, ..CLOSED },
@@ -1196,7 +1253,7 @@ impl Parted for Database {
             Action::SyncEnd => {
                 let noted = system.syncer.take().expect("a sync is running");
                 // Everything written before the sync began is on disk. What was appended since may be or not.
-                if let Some(at) = system.find(Kind::Commit(noted)) {
+                if let Some(at) = system.find_commit(noted) {
                     system.sync_through(at);
                 }
                 let publish = if self.protocol.sync_publishes_what_it_noted { noted } else { system.lock.committed };
@@ -1274,10 +1331,28 @@ impl Parted for Database {
                 }
             }
             // Each of these is a sync of the journal returning, with what it covers published as durable.
-            Action::Start if before.lock.epoch.is_some() => ghost.acknowledge(after),
-            Action::SyncEnd | Action::Checkpoint(_, CheckpointStep::SyncJournal) => ghost.acknowledge(after),
+            Action::Start if before.lock.epoch.is_some() => {
+                ghost.unsynced_since_recovery = false;
+                ghost.acknowledge(after);
+            }
+            // Without the rule, an epoch commit appended with the record: no records before it, and published.
+            Action::Start if after.commits.len() > before.commits.len() => {
+                ghost.parts.push(0);
+                ghost.seen = after.lock.committed;
+            }
+
+            Action::SyncEnd | Action::Checkpoint(_, CheckpointStep::SyncJournal) => {
+                ghost.unsynced_since_recovery = false;
+                ghost.acknowledge(after);
+            }
             Action::Roll => ghost.crossed_a_seal |= matches!(before.writer, Writer::Paged(_)),
-            Action::Release => ghost.released = before.lock.committed,
+            Action::Release => {
+                ghost.released = before.lock.committed;
+                let lock = &before.lock;
+                ghost.released_past_the_checkpoint_before_a_sync |= ghost.unsynced_since_recovery
+                    && lock.committed != lock.checkpoint
+                    && before.within(lock.checkpoint, lock.committed);
+            }
             Action::AllDie => ghost.found = Found::default(),
             Action::PowerLoss { back, made, .. } => {
                 let steps = self.checkpoint_steps();
@@ -1313,6 +1388,7 @@ impl Parted for Database {
             }
             Action::Checkpoint(_, CheckpointStep::Publish) => ghost.published |= bit(after.lock.checkpoint),
             Action::Recover(RecoveryStep::Open) => {
+                ghost.unsynced_since_recovery = true;
                 ghost.seen = after.lock.committed;
                 ghost.found = Found::default();
             }
@@ -1474,6 +1550,12 @@ pub mod holds {
     /// The power went while a checkpointer had part of its record in the journal.
     pub fn the_power_goes_mid_checkpoint_record(state: &State) -> bool {
         state.ghost.power_lost_mid_checkpoint_record
+    }
+
+    /// A recovery published as durable a commit after the checkpoint it started from, by the number the last
+    /// record carried, and a reader let out what it read there with no sync since.
+    pub fn a_reader_releases_past_the_checkpoint_before_the_first_sync(state: &State) -> bool {
+        state.ghost.released_past_the_checkpoint_before_a_sync
     }
 
     /// Recovery replayed a transaction of more than one record.
@@ -1686,6 +1768,21 @@ mod tests {
         Database { protocol: Protocol::DESIGN, bounds, checkpointers: 1 }
     }
 
+    /// The design, but recovery publishes the checkpoint's commit as durable and no record carries the durable
+    /// number. The runs that are about something else take it, since what records carry makes the largest runs
+    /// three times as large, 9.5 million states and 4.8 GB. Each of them is also run with the design whole, marked
+    /// `#[ignore]` with its states and memory, by the nightly's long job: what records carry is where it meets the
+    /// rules those runs are about. The runs of deaths, power losses and every process dying take the design whole
+    /// on every push.
+    fn carrying_nothing(database: Database) -> Database {
+        Database { protocol: Protocol { durable_from_the_last_record: false, ..database.protocol }, ..database }
+    }
+
+    /// The design whole, for a run of the nightly's long job, or carrying nothing, for every push.
+    fn whole_or_not(whole: bool, database: Database) -> Database {
+        if whole { database } else { carrying_nothing(database) }
+    }
+
     /// The run held, and how much it visited is said where `--nocapture` shows it.
     fn held(name: &str, report: Report<Database>) {
         report.assert_holds();
@@ -1723,8 +1820,9 @@ mod tests {
         }
     }
 
+    /// The design without a rule, and carrying nothing (`carrying_nothing`), unless the rule asks for it.
     fn without(rule: fn(&mut Protocol), bounds: Bounds) -> Database {
-        let mut protocol = Protocol::DESIGN;
+        let mut protocol = Protocol { durable_from_the_last_record: false, ..Protocol::DESIGN };
         rule(&mut protocol);
         Database { protocol, bounds, checkpointers: 1 }
     }
@@ -1766,6 +1864,10 @@ mod tests {
             .sometimes("a commit follows a recovery", holds::a_commit_follows_a_recovery)
             .sometimes("a writer died mid-record", a_writer_died::mid_record)
             .sometimes("the power goes mid-checkpoint-record", holds::the_power_goes_mid_checkpoint_record)
+            .sometimes(
+                "a reader releases past the checkpoint before the first sync",
+                holds::a_reader_releases_past_the_checkpoint_before_the_first_sync,
+            )
             .sometimes("pages become reusable", holds::pages_become_reusable)
             .sometimes("a dead record lies past the tail", holds::a_dead_record_lies_past_the_tail)
             .sometimes("a reader releases", holds::a_reader_releases)
@@ -1791,8 +1893,19 @@ mod tests {
     // holds: checkpoint.stalled-blocks-none
     #[test]
     fn two_checkpointers_need_no_protocol_between_them() {
+        two_checkpointers_need_no_protocol_between_them_run(false);
+    }
+
+    /// The same, with the design whole: records carry the durable number and recovery publishes it.
+    #[test]
+    #[ignore = "6.5 million states, 3.3 GB: the nightly's long job runs it"]
+    fn two_checkpointers_need_no_protocol_between_them_with_the_design_whole() {
+        two_checkpointers_need_no_protocol_between_them_run(true);
+    }
+
+    fn two_checkpointers_need_no_protocol_between_them_run(full: bool) {
         let bounds = Bounds { commits: 3, checkpoints: 2, deaths: 1, power_losses: 1, ..NONE };
-        let database = Database { checkpointers: 2, ..design(bounds) };
+        let database = whole_or_not(full, Database { checkpointers: 2, ..design(bounds) });
         let report = check(&database)
             .sometimes("two checkpoints overlap", holds::two_checkpoints_overlap)
             .sometimes("a checkpoint record lies after a newer one", holds::a_checkpoint_record_lies_after_a_newer_one)
@@ -1843,8 +1956,19 @@ mod tests {
     // holds: commit.unfinished-never-replayed
     #[test]
     fn a_transaction_of_several_records_is_replayed_whole_or_not_at_all() {
+        a_transaction_of_several_records_is_replayed_whole_or_not_at_all_run(false);
+    }
+
+    /// The same, with the design whole: records carry the durable number and recovery publishes it.
+    #[test]
+    #[ignore = "4.6 million states, 2.3 GB: the nightly's long job runs it"]
+    fn a_transaction_of_several_records_is_replayed_whole_or_not_at_all_with_the_design_whole() {
+        a_transaction_of_several_records_is_replayed_whole_or_not_at_all_run(true);
+    }
+
+    fn a_transaction_of_several_records_is_replayed_whole_or_not_at_all_run(full: bool) {
         let bounds = Bounds { commits: 2, parts: 2, deaths: 1, die_alls: 1, power_losses: 1, segments: 1, ..NONE };
-        let report = check(&design(bounds))
+        let report = check(&whole_or_not(full, design(bounds)))
             .sometimes(
                 "a transaction of several records is replayed",
                 holds::a_transaction_of_several_records_is_replayed,
@@ -1873,8 +1997,19 @@ mod tests {
     // holds: commit.durable-after-sync
     #[test]
     fn two_checkpoints_cut_short_by_every_process_dying_publish_nothing_that_is_not_on_disk() {
+        two_checkpoints_cut_short_by_every_process_dying_publish_nothing_that_is_not_on_disk_run(false);
+    }
+
+    /// The same, with the design whole: records carry the durable number and recovery publishes it.
+    #[test]
+    #[ignore = "9.3 million states, 4.7 GB: the nightly's long job runs it"]
+    fn two_checkpoints_cut_short_by_every_process_dying_publish_nothing_that_is_not_on_disk_with_the_design_whole() {
+        two_checkpoints_cut_short_by_every_process_dying_publish_nothing_that_is_not_on_disk_run(true);
+    }
+
+    fn two_checkpoints_cut_short_by_every_process_dying_publish_nothing_that_is_not_on_disk_run(full: bool) {
         let bounds = Bounds { commits: 3, checkpoints: 2, die_alls: 1, power_losses: 1, ..NONE };
-        let database = Database { checkpointers: 2, ..design(bounds) };
+        let database = whole_or_not(full, Database { checkpointers: 2, ..design(bounds) });
         let report = check(&database)
             .sometimes("two checkpoints overlap", holds::two_checkpoints_overlap)
             .sometimes(
@@ -1909,8 +2044,21 @@ mod tests {
     // holds: commit.durable-prefix
     #[test]
     fn a_sync_of_the_data_file_that_lies_costs_a_longer_replay() {
+        a_sync_of_the_data_file_that_lies_costs_a_longer_replay_run(false);
+    }
+
+    /// The same, with the design whole: records carry the durable number and recovery publishes it.
+    #[test]
+    #[ignore = "9.5 million states, 4.8 GB: the nightly's long job runs it"]
+    fn a_sync_of_the_data_file_that_lies_costs_a_longer_replay_with_the_design_whole() {
+        a_sync_of_the_data_file_that_lies_costs_a_longer_replay_run(true);
+    }
+
+    fn a_sync_of_the_data_file_that_lies_costs_a_longer_replay_run(full: bool) {
         let bounds = Bounds { commits: 3, checkpoints: 3, deaths: 1, power_losses: 1, lying_syncs: 1, ..NONE };
-        let report = check(&design(bounds)).sometimes("recovery falls back", holds::recovery_falls_back).run();
+        let report = check(&whole_or_not(full, design(bounds)))
+            .sometimes("recovery falls back", holds::recovery_falls_back)
+            .run();
         held("a lying sync of the data file", report);
     }
 
@@ -2050,5 +2198,29 @@ mod tests {
             let database = Database { checkpointers: 2, ..without(one, bounds) };
             held("with one of the two", check(&database).run());
         }
+    }
+
+    /// Without the durable number the last record carries, recovery publishes only its checkpoint's commit, and
+    /// a session that only reads never lets out what it read past it: what was durable before the crash is held
+    /// back for as long as nobody writes.
+    #[test]
+    fn without_the_number_records_carry_a_session_that_only_reads_lets_out_nothing_past_its_checkpoint() {
+        let bounds = Bounds { commits: 3, checkpoints: 1, deaths: 1, power_losses: 1, ..NONE };
+        let report = check(&without(|_| {}, bounds))
+            .sometimes(
+                "a reader releases past the checkpoint before the first sync",
+                holds::a_reader_releases_past_the_checkpoint_before_the_first_sync,
+            )
+            .run();
+        assert!(matches!(report.finding, Finding::Unreached { .. }), "{report}");
+    }
+
+    /// An epoch commit numbered before its epoch is durable is a number a loss of power can take, and the next
+    /// session, finding no record of that epoch, begins it again and gives the number to another commit.
+    #[test]
+    fn an_epoch_commit_numbered_before_its_epoch_is_durable_is_a_number_issued_twice() {
+        let bounds = Bounds { commits: 2, power_losses: 2, ..NONE };
+        let database = without(|rules| rules.numbered_once_the_epoch_is_durable = false, bounds);
+        assert_eq!(broken(check(&database).run()), "no sequence number is issued twice");
     }
 }
