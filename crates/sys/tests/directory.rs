@@ -83,6 +83,9 @@ fn a_process_s_own_lock_says_it_is_there_and_its_slots_are_read_by_another() {
     let mut one = Directory::open(&dir).expect("it is there");
     let mut two = Directory::open(&dir).expect("it is there");
     assert_ne!(one.me(), two.me());
+    // A process is listed only once it holds its own lock: until then nobody takes its file for a gone one's.
+    assert_eq!((one.others(), two.others()), (Ok(vec![]), Ok(vec![])));
+    assert_eq!(two.lock(Lock::Own, How::Exclusive, false), Ok(true));
     assert_eq!(one.others(), Ok(vec![two.me()]));
     assert_eq!(one.lock(Lock::Own, How::Exclusive, false), Ok(true));
     // Held, it is refused to another asking shared; let go, it is given.
@@ -98,6 +101,7 @@ fn a_process_s_own_lock_says_it_is_there_and_its_slots_are_read_by_another() {
     two.unlock(Lock::Of(one.me())).expect("it is let go");
     assert_eq!(two.others(), Ok(vec![]));
     assert!(two.slots(one.me(), 0, 64).expect("asked").is_none());
+    assert_eq!(one.others(), Ok(vec![two.me()]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -135,5 +139,27 @@ fn a_poisoned_session_is_recovered_with_the_other_attached() {
     other.recover().expect("it recovers");
     assert_eq!(rows(&mut other), before);
     assert_eq!(one.transact(|db| db.put(b"t", b"x", b"y")).map(|_| ()), Err(Error::Expired));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An opener that asks whether anybody is there while another process is still starting does not find it, and so
+/// does not forget its file: the starter goes on to hold its lock and open.
+#[test]
+fn a_process_still_starting_is_not_forgotten_by_an_opener_that_asks() {
+    let dir = fresh("starting");
+    let made = Hold::make(Directory::open(&dir).expect("there"), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let starting = Directory::open(&dir).expect("there");
+    // Another opener asks, as `Hold::open` does: every process listed, its lock tried shared, forgotten if given.
+    let mut asker = Directory::open(&dir).expect("there");
+    for other in asker.others().expect("listed") {
+        if asker.lock(Lock::Of(other), How::Shared, false).expect("asked") {
+            asker.forget(other).expect("forgotten");
+            asker.unlock(Lock::Of(other)).expect("let go");
+        }
+    }
+    // The starter joins and reads as any process.
+    let mut joined = Hold::open(starting, WHICH, LEAST).expect("it joins");
+    assert!(joined.read().is_ok());
+    drop((made, joined));
     let _ = std::fs::remove_dir_all(&dir);
 }

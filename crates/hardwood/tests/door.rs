@@ -146,3 +146,61 @@ fn an_opener_hears_another_s_commit() {
     assert_eq!(value, Ok(Some(b"2".to_vec())));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A count, an offset and the row at an offset each read as many pages as the tree is high, or fewer, however many
+/// rows it has; a scan reads every page it passes.
+#[test]
+fn a_seek_reads_a_few_pages_and_a_walk_reads_them_all() {
+    let dir = fresh("seek");
+    let db = Db::open(&dir).expect("it opens");
+    db.write(|tx| {
+        for n in 0..20_000u32 {
+            tx.put(b"t", format!("k{n:06}").as_bytes(), &[7; 40])?;
+        }
+        Ok::<_, Error>(())
+    })
+    .expect("it is committed");
+    let ((seeks, walk), _) = db
+        .read(|snap| {
+            let mut seeks = Vec::new();
+            let range = (Bound::Included(b"k005000".to_vec()), Bound::Excluded(b"k015000".to_vec()));
+            assert_eq!(snap.count_in(b"t", &range)?, 10_000);
+            seeks.push(snap.pages_read());
+            assert_eq!(snap.rank(b"t", b"k012345")?, 12_345);
+            seeks.push(snap.pages_read());
+            assert_eq!(snap.select(b"t", 17_000)?.map(|(key, _)| key), Some(b"k017000".to_vec()));
+            seeks.push(snap.pages_read());
+            let before = snap.pages_read();
+            assert_eq!(snap.scan(b"t", &(Bound::Unbounded, Bound::Unbounded), false, usize::MAX)?.len(), 20_000);
+            Ok::<_, Error>((seeks, snap.pages_read() - before))
+        })
+        .expect("read");
+    // Each seek reads a path from the root to a leaf, at each end of a range: a handful of pages, not hundreds.
+    let each: Vec<u64> = seeks.iter().scan(0, |was, now| Some(now - std::mem::replace(was, *now))).collect();
+    assert!(each.iter().all(|pages| *pages <= 8), "{each:?} pages read by a count, a rank and a select");
+    assert!(walk > 100, "a scan of 20,000 rows read {walk} pages");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A snapshot that expires under a read is answered as expired, whatever the caller's closure answered: what it
+/// made of pages that may have been used again is not answered.
+#[test]
+fn a_read_whose_snapshot_expires_is_answered_expired_over_the_caller_s_error() {
+    use hardwood_kernel::lockfile::LockFile;
+    use hardwood_kernel::system::System;
+    let dir = fresh("expired");
+    let db = Db::open(&dir).expect("it opens");
+    db.write(|tx| tx.put(b"t", b"k", b"v")).expect("it is committed");
+    let answer = db.read(|snap| {
+        snap.get(b"t", b"k")?;
+        // The session is poisoned while the read is under way, as a failed sync elsewhere would.
+        let mut other = hardwood_sys::Directory::open(&dir).expect("there");
+        let shared = other.shared(LockFile::<hardwood_sys::Words>::WORDS).expect("the lock file's memory");
+        LockFile::new(shared).poison();
+        Err::<(), _>(Failed::Refused)
+    });
+    assert_eq!(answer, Err(Failed::Door(Error::Kernel(hardwood_kernel::commit::Error::Expired))));
+    // The next call recovers the session and goes on.
+    assert!(db.write(|tx| tx.put(b"t", b"after", b"it")).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
