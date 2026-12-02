@@ -7,6 +7,7 @@ use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold};
 use hardwood_kernel::journal::{Journal, LEAST};
 use hardwood_kernel::system::{File, System};
+use hardwood_sim::Syncing;
 use hardwood_sim::machine::{Machine, Name, Process};
 
 const WHICH: [u8; 16] = *b"a database's own";
@@ -71,7 +72,9 @@ fn a_process_that_had_the_journal_open_before_another_s_commits_makes_them_durab
 fn a_stretch_whose_failed_write_back_was_told_to_nobody_living_is_appended_again_and_made_durable() {
     for seed in 0..12 {
         let (machine, _maker, _writer) = made(2);
-        // The writer's own sync of it fails, and the writer is gone before it can poison anything.
+        // The writer's own sync of it fails, as Linux fails it: some of what was dirty is written and the rest
+        // marked clean without being written. The writer is gone before it can poison anything.
+        machine.sync_as(Syncing::AsLinux);
         let mut gone = machine.process();
         let mut segment = gone.segment(0, false).expect("the system answers").expect("it is there");
         machine.refuse_next_sync(Name::Segment(0));
@@ -103,6 +106,7 @@ fn a_sync_that_fails_poisons_the_session() {
 #[test]
 fn a_late_opener_s_sync_of_what_it_appended_again_is_told_of_its_failure() {
     let (machine, _maker, _writer) = made(2);
+    machine.sync_as(Syncing::AsLinux);
     let mut late = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
     machine.refuse_next_sync(Name::Segment(0));
     assert_eq!(late.sync(), Err(Error::Poisoned));
