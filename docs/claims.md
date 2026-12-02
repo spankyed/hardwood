@@ -47,7 +47,7 @@ Stage 2 is in progress.
 
 ## Stage 1 · Tree and page store
 
-20 of 20 held.
+21 of 21 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -69,12 +69,13 @@ Stage 2 is in progress.
 | `hash.official-vectors` | BLAKE3 and CRC32C as the kernel has them give what their official test vectors give, at every length the vectors have. | a simulation | `crates/checks/tests/hashes.rs` |
 | `file.any-bytes-safe` | No file contents cause a panic, undefined behaviour or an allocation the file's size does not bound. | a fuzz target | `fuzz/fuzz_targets/any_bytes.rs` |
 | `format.golden` | Every on-disk encoding has golden bytes, and a changed byte without a version change fails. | a simulation | `crates/checks/tests/golden.rs` |
+| `durable.answered-by-its-epoch` | A sequence number held through any number of recoveries is answered durable if and only if its commit is in the history: a number a recovery lost is never answered durable, nor a kept one lost. | a model | `crates/models/src/epochs.rs` |
 | `reader.starts` | A reader that starts and is not stopped for a lease's time has its snapshot at some time, however long commits and expiries go on, if it and the writer are each run while they have a step to take. | a model | `crates/models/src/reclaim.rs` |
 | `reader.lease-bounds-what-is-held` | No reader holds a snapshot back past its lease: a slot behind the newest commit whose lease has run out may be marked expired, one given to a reader that was starting and has not seen it among them. | a model | `crates/models/src/reclaim.rs` |
 
 ## Stage 2 · Commit protocol
 
-0 of 18 held.
+0 of 19 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -89,6 +90,7 @@ Stage 2 is in progress.
 | `poison.recovers-with-processes-attached` | After a sync fails, recovery runs with every process still attached: no read is given that it had its hands on, no commit is made by a process attached before it or to a state it is part-way through, and it waits for no process that is idle. | a simulation | nothing yet |
 | `sync.failed-is-not-believed` | Nothing is acknowledged durable on the strength of a sync of bytes an earlier sync failed on: after a failed sync, every page since the last checkpoint and the journal's unsynced stretch are written again before a sync of them counts. | a simulation | nothing yet |
 | `replay.equals-live` | Recovering from any checkpoint and the journal after it gives the keys and values of the live state. | a simulation | nothing yet |
+| `durable.answered-by-its-epoch` | A sequence number held through any number of recoveries is answered durable if and only if its commit is in the history: a number a recovery lost is never answered durable, nor a kept one lost. | a simulation | nothing yet |
 | `reader.expired-reads-nothing-reused` | A reader whose lease has expired never returns bytes of a page that was reused. | a simulation | nothing yet |
 | `death.leaves-nothing` | A process killed at any step of commit, checkpoint or recovery, with others waiting, leaves nothing a person must clear, on Linux, macOS and Windows. | a run on the system | nothing yet |
 | `tracked.misses-nothing` | If running a tracked read again after a commit gives a different result, its ranges meet that commit's dirty ranges. | a model | nothing yet |
