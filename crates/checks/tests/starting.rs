@@ -23,7 +23,10 @@ fn a_process_that_started_before_another_opened_is_seen_once_it_joins() {
     let mut joined = Hold::join(starting, WHICH, LEAST, 1).expect("it joins");
     let others = opener.system().others().expect("they are listed");
     assert!(others.contains(&number), "process {number} joined, and the opener sees only {others:?}");
-    joined.read().expect("it reads").read(|db| db.get(hardwood_kernel::tree::At::Newest, b"t", b"k")).ok();
+    // And it reads what the opener committed, by a slot the opener's writer can see.
+    opener.transact(|db| db.put(b"t", b"k", b"v")).expect("it is committed");
+    let read = joined.read().expect("it reads").read(|db| db.get(hardwood_kernel::tree::At::Newest, b"t", b"k"));
+    assert_eq!(read, Ok(Some(b"v".to_vec())));
 }
 
 /// One process joins and reads while another opens and commits, in every order a seed draws: neither is refused,
