@@ -341,6 +341,22 @@ In the checks, each of which would have hidden something:
   somewhere now holds only what the ledger says it may.
 - `docs/claims.md`, which is generated, was once merged as text into a table that was wrong.
 
+By the mutants, once every one of the format's and the kernel's was run against the checks (1,358 of them):
+
+- **Code that did nothing.** A flag for the leftmost page in count, summary and the range cut, a level handed
+  down the writers and never read, a drop before a keep that replaces, a line of the hash that fed only output
+  the kernel does not have. Each was a place a mutant changed and no answer did. They are gone.
+- **A join to nothing.** A branch whose leaves had all been emptied still counted as small, so the branch beside
+  it was read and written again to be joined to it. It had also turned the test of a page that gives way into a
+  test of something else, which is how a mutant that frees such a page under a held commit got through.
+- **What the checks did not ask.** That a read reads the pages it needs and no others; that a page number used
+  again for a torn page is damage and not taken on its header's word; that one page believed does not make
+  another believed; that a row exactly at a cell's limits is packed as it is; that a root at page 0 is not
+  written. Each is asked now.
+
+What is left stands in `mutants/let-stand.txt`, each with why: loops that never end, equivalents, costs, and
+two that change a field nothing reads until stage 3.
+
 A check is not evidence until a planted fault has failed it. The walk, the check of runs, the fuzz body and LMDB
 as a subject were each run on a copy with a fault put in before they were believed, and the implementer's own
 tests of space and of joining were held the same way, by hand.
