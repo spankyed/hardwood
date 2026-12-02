@@ -439,7 +439,9 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 
 - **The bound on a write's nodes in memory is chosen, not measured.** A write spills its nodes once it has more in
   memory than 16 MiB of pages would hold (`tree::BOUND`), and how often it looks is fixed. What a spill costs
-  against what it saves has not been read. Stage 5, where what a commit costs is read.
+  against what it saves has not been read. A commit reads back every page it spilled that it still reaches, to find
+  what it stops using under them, so a bulk load of the trace's 141 MB is read once more to commit. Stage 5, where
+  what a commit costs is read.
 - **A value too large for one record cannot be committed.** A record is at most 1 MiB and a put is never cut
   between records (`format::journal`), so a value that does not fit in one is staged, and staging is stage 4's.
   Until then such a put is refused. Stage 4, with big values.
