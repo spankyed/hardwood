@@ -166,6 +166,35 @@ pub fn in_runs(taken: &Taken) -> Result<(), String> {
     Ok(())
 }
 
+/// Hold where a commit put its space to the rule for it: written last, in as many pages as the space then
+/// needed, at the head of the smallest extent free once the commit's other pages were placed (the lowest of
+/// those as small), or past the end of the file if none was large enough.
+///
+/// # Errors
+///
+/// Where it was put, if the rule put it elsewhere.
+pub fn space_placed(taken: &Taken, space: (u64, u64)) -> Result<(), String> {
+    let (first, pages) = space;
+    let written: BTreeSet<u64> = taken.writes.iter().flat_map(|(first, pages)| *first..first + pages).collect();
+    let free: BTreeSet<u64> = taken
+        .free
+        .iter()
+        .flat_map(|(first, pages)| *first..first + pages)
+        .filter(|page| !written.contains(page))
+        .collect();
+    let holds = extents(&free).into_iter().filter(|(_, held)| *held >= pages).min_by_key(|(at, held)| (*held, *at));
+    match holds {
+        Some((at, held)) if first != at => Err(format!(
+            "the commit's space of {pages} pages is at page {first}, and the smallest extent that held it was {held} at {at}"
+        )),
+        Some(_) => Ok(()),
+        None if first < taken.end && !free.contains(&first) => Err(format!(
+            "the commit's space is at page {first}, which was not free, and no extent held its {pages} pages"
+        )),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Taken, in_runs};
