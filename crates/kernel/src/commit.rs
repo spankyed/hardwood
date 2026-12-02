@@ -55,6 +55,7 @@ use crate::journal::{self, Journal, Place};
 use crate::lockfile::{LockFile, WAKE, Words};
 use crate::readers::{self, Started};
 use crate::system::{Fault, How, Lock, Shared, System};
+use crate::tracked;
 use crate::tree::{self, At, Db};
 
 /// Why a commit was not made, or was made and not known to be.
@@ -707,6 +708,51 @@ impl<S: System> Hold<S> {
     /// The system.
     pub fn system(&mut self) -> &mut S {
         &mut self.system
+    }
+
+    /// Each commit published after `after`, in order, and what it says it changed (`tracked::dirty`), as the
+    /// journal has them: what a process that keeps watches reads to know which went stale, its own commits and every
+    /// other process's alike. Nothing if the journal no longer holds every commit after `after`, its segments trimmed
+    /// past them: a process that fell that far behind asks the stamps instead.
+    ///
+    /// It reads the journal from the head of its newest run each time it is asked, and stops at the committed
+    /// number: a record past it is not published, and may yet be written over.
+    ///
+    /// # Errors
+    ///
+    /// What reading the journal refuses.
+    pub fn changes(&mut self, after: Seq) -> Result<Option<Vec<(Seq, tracked::Ranges)>>, Error> {
+        let committed = self.lock.committed();
+        let (database, size) = (self.journal.database(), self.journal.size());
+        let mut journal = Journal::open(&mut self.system, database, size)?;
+        let mut reading = journal.read();
+        let (mut changes, mut parts, mut first) = (Vec::new(), Vec::new(), None);
+        while let Some((_, record)) = reading.next(&mut self.system)? {
+            let done: Vec<tree::Done> = record.ops().filter_map(|op| tree::Done::of(&op)).collect();
+            match record.kind {
+                Kind::Part => parts.extend(done),
+                Kind::Seal { .. } => {}
+                Kind::Commit { seq, .. } if seq <= committed => {
+                    first.get_or_insert(seq);
+                    parts.extend(done);
+                    let all = core::mem::take(&mut parts);
+                    if seq > after {
+                        changes.push((seq, tracked::dirty(&all)));
+                    }
+                }
+                Kind::Commit { .. } => break,
+                _ => parts.clear(),
+            }
+        }
+        // Every commit after `after` is there if the first read is no later than the one after it: the same
+        // commit, an earlier one, the next place of its epoch, or the database's first. Where that cannot be told,
+        // across the end of an epoch, it is answered as not there: the stamps answer instead, which costs more and
+        // misses nothing.
+        let held = match first {
+            None => committed <= after,
+            Some(first) => first <= after || Some(first) == after.next() || first == Seq::new(1, 1),
+        };
+        Ok(held.then_some(changes))
     }
 
     /// Follow the newest commit, as a writer does: under the writer lock, mending first what a dead writer left.

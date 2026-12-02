@@ -135,3 +135,52 @@ fn a_read_a_commit_changes_recorded_a_range_the_commit_says_it_changed() {
     }
     assert!(changed > 1000 && kept > 1000, "{changed} reads a commit changed, {kept} it did not");
 }
+
+/// Another process's commits, read from the journal with what each changed, after a number it has seen: a tracked
+/// read it made before is met by the commit that changed what it read, and by no other. Once checkpoints have
+/// trimmed the journal past a number, the commits after it are not all there, and it is told so.
+#[test]
+fn a_process_reads_the_commits_after_one_it_has_seen_with_what_each_changed() {
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    use hardwood_sim::machine::Machine;
+    let machine = Machine::new();
+    let mut writer = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
+    let (seen, ()) = writer.transact(|db| db.put(b"notes", b"a", b"1").map(|_| ())).expect("it is committed");
+    let mut watcher = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    watcher.catch_up().expect("it follows");
+    // What a watch read: the note `a`, and the notes from `m` on.
+    watcher.tree().track();
+    watcher.tree().get(At::Newest, b"notes", b"a").expect("read");
+    watcher
+        .tree()
+        .scan(At::Newest, b"notes", &(Bound::Included(b"m".to_vec()), Bound::Unbounded), false, 10)
+        .expect("read");
+    let read = watcher.tree().tracked().expect("tracked");
+    let (other, ()) = writer.transact(|db| db.put(b"notes", b"b", b"2").map(|_| ())).expect("it is committed");
+    let (touching, ()) = writer.transact(|db| db.put(b"notes", b"n", b"3").map(|_| ())).expect("it is committed");
+    // One larger than a record, of a tree a put makes.
+    let (large, ()) = writer
+        .transact(|db| {
+            for n in 0..3u8 {
+                db.put(b"blobs", &[n], &vec![n; 600 << 10])?;
+            }
+            Ok(())
+        })
+        .expect("it is committed");
+    let changes = watcher.changes(seen).expect("read").expect("every commit after it is there");
+    let numbers: Vec<_> = changes.iter().map(|(seq, _)| *seq).collect();
+    assert_eq!(numbers, vec![other, touching, large]);
+    let stale: Vec<_> = changes.iter().filter(|(_, changed)| changed.meets(&read)).map(|(seq, _)| *seq).collect();
+    assert_eq!(stale, vec![touching], "only the commit that put into what was read");
+    let mut names = Ranges::new();
+    names.names((Bound::Unbounded, Bound::Unbounded));
+    assert!(changes[2].1.meets(&names), "a tree made by a put is a name in the catalog");
+    assert_eq!(watcher.changes(large).expect("read"), Some(Vec::new()));
+    // Checkpoints trim the journal to the commit of the one before the newest: what came before is gone.
+    for n in 0..3u8 {
+        writer.transact(|db| db.put(b"notes", &[b'z', n], b"4").map(|_| ())).expect("it is committed");
+        writer.checkpoint().expect("it is taken");
+    }
+    assert_eq!(watcher.changes(seen).expect("read"), None, "the journal no longer holds every commit after it");
+}
