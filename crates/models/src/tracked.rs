@@ -13,7 +13,8 @@
 //! - a get of one key;
 //! - a seek from a key, forward or back, to the first key there: a scan is a seek and then seeks from just past
 //!   each key it read, so a scan that stops early has read and recorded only what it went through;
-//! - a summary of a range: how many keys and the sum of their values, as a count and a sum are kept.
+//! - a summary of a range: how many keys and the sum of their values, as a count and a sum are kept;
+//! - a listing of the trees there are, which is a read of the catalog's names and of no tree's keys.
 //!
 //! Each call may be any of them with any argument, so every read a caller can write is a run of the model: one
 //! that chooses its next call from what the last answered asks one of these. Then commits are made, each any one
@@ -47,6 +48,11 @@ pub struct Protocol {
     pub renames_dirty_both_trees: bool,
     /// Swapping two trees says both whole trees changed.
     pub swaps_dirty_both_trees: bool,
+    /// A listing of the trees records every name it covers in the catalog, there or not, and not only the names
+    /// it found.
+    pub listings_record_every_name: bool,
+    /// Making, dropping or renaming a tree says its name changed in the catalog, both names for a rename.
+    pub tree_changes_dirty_their_names: bool,
 }
 
 impl Protocol {
@@ -61,12 +67,18 @@ impl Protocol {
         drops_dirty_the_tree: true,
         renames_dirty_both_trees: true,
         swaps_dirty_both_trees: true,
+        listings_record_every_name: true,
+        tree_changes_dirty_their_names: true,
     };
 
     /// What `docs/design.md` said before this model: the full range of a range delete, a drop or a root swap, and
-    /// of nothing else.
-    pub const AS_IT_WAS: Protocol =
-        Protocol { makes_dirty_the_tree: false, renames_dirty_both_trees: false, ..Protocol::DESIGN };
+    /// of nothing else, and nothing of the catalog's names.
+    pub const AS_IT_WAS: Protocol = Protocol {
+        makes_dirty_the_tree: false,
+        renames_dirty_both_trees: false,
+        tree_changes_dirty_their_names: false,
+        ..Protocol::DESIGN
+    };
 }
 
 /// The most trees, and the most keys a tree.
@@ -127,6 +139,8 @@ pub enum Call {
         /// Its greatest.
         high: u8,
     },
+    /// Which trees there are.
+    Trees,
 }
 
 /// What a call answered.
@@ -140,6 +154,8 @@ pub enum Answer {
     Found(Option<(u8, u8)>),
     /// How many keys, and the sum of their values.
     Summary(u8, u16),
+    /// The trees there are, a bit each.
+    Trees(u8),
 }
 
 /// One commit.
@@ -201,6 +217,9 @@ pub struct System {
     trees: [Option<Tree>; TREES],
     recorded: [Places; TREES],
     dirty: [Places; TREES],
+    /// The catalog's names a listing recorded, and those the commits said changed: a bit each.
+    recorded_names: u8,
+    dirty_names: u8,
 }
 
 /// What the checks keep: each call the read made, with what it answered.
@@ -235,10 +254,22 @@ impl Tracked {
         (1..=self.keys).filter(|key| tree[usize::from(key - 1)] != 0).fold(0, |places, key| places | 1 << key)
     }
 
-    /// What `call` answers of `trees`, and the places it records.
+    /// The names there are, a bit each.
+    fn names(trees: &[Option<Tree>; TREES]) -> u8 {
+        (0..TREES).filter(|at| trees[*at].is_some()).fold(0, |names, at| names | 1 << at)
+    }
+
+    /// The names a listing records.
+    fn listed(&self, trees: &[Option<Tree>; TREES]) -> u8 {
+        if self.protocol.listings_record_every_name { (1 << self.trees) - 1 } else { Self::names(trees) }
+    }
+
+    /// What `call` answers of `trees`, and the places it records in the tree it reads. A listing reads no tree's
+    /// keys: what it records is names ([`Tracked::listed`]).
     fn call(&self, trees: &[Option<Tree>; TREES], call: Call) -> (Answer, Places) {
         let rules = &self.protocol;
         match call {
+            Call::Trees => (Answer::Trees(Self::names(trees)), 0),
             Call::Get { tree, key } => {
                 let value = trees[usize::from(tree)].map_or(0, |held| held[usize::from(key - 1)]);
                 let answer = if trees[usize::from(tree)].is_some() { Answer::Value(value) } else { Answer::NoTree };
@@ -291,14 +322,16 @@ impl Tracked {
 
     /// Every call there is.
     fn calls(&self) -> impl Iterator<Item = Call> + '_ {
-        (0..self.trees).flat_map(move |tree| {
-            let gets = (1..=self.keys).map(move |key| Call::Get { tree, key });
-            let seeks =
-                (1..=self.keys).flat_map(move |from| [true, false].map(|forward| Call::Seek { tree, from, forward }));
-            let summaries = (1..=self.keys)
-                .flat_map(move |low| (low..=self.keys).map(move |high| Call::Summary { tree, low, high }));
-            gets.chain(seeks).chain(summaries)
-        })
+        (0..self.trees)
+            .flat_map(move |tree| {
+                let gets = (1..=self.keys).map(move |key| Call::Get { tree, key });
+                let seeks = (1..=self.keys)
+                    .flat_map(move |from| [true, false].map(|forward| Call::Seek { tree, from, forward }));
+                let summaries = (1..=self.keys)
+                    .flat_map(move |low| (low..=self.keys).map(move |high| Call::Summary { tree, low, high }));
+                gets.chain(seeks).chain(summaries)
+            })
+            .chain([Call::Trees])
     }
 
     /// Every commit the database allows: a put or a delete to a tree that is there, a range delete that takes
@@ -343,6 +376,19 @@ impl Tracked {
             commits.push(Commit::Swap);
         }
         commits
+    }
+
+    /// The names a commit says changed in the catalog.
+    fn renamed(&self, commit: Commit) -> u8 {
+        if !self.protocol.tree_changes_dirty_their_names {
+            return 0;
+        }
+        match commit {
+            Commit::Make(tree) | Commit::Drop(tree) => 1 << tree,
+            Commit::Rename { from, to } => 1 << from | 1 << to,
+            // A swap leaves the same names, each with what the other held.
+            Commit::Swap | Commit::Put { .. } | Commit::Delete { .. } | Commit::DeleteRange { .. } => 0,
+        }
     }
 
     /// The database a commit leaves, and the places of each tree it says it changed.
@@ -435,7 +481,7 @@ impl Parted for Tracked {
         self.databases()
             .into_iter()
             .map(|trees| Whole {
-                system: System { trees, recorded: [0; TREES], dirty: [0; TREES] },
+                system: System { trees, recorded: [0; TREES], dirty: [0; TREES], recorded_names: 0, dirty_names: 0 },
                 ghost: Ghost { asked: Vec::new() },
                 spent: Spent::default(),
             })
@@ -460,14 +506,17 @@ impl Parted for Tracked {
         match *action {
             Action::Read(call) => {
                 let (_, places) = self.call(&system.trees, call);
-                let tree = match call {
-                    Call::Get { tree, .. } | Call::Seek { tree, .. } | Call::Summary { tree, .. } => tree,
-                };
-                after.recorded[usize::from(tree)] |= places;
+                match call {
+                    Call::Get { tree, .. } | Call::Seek { tree, .. } | Call::Summary { tree, .. } => {
+                        after.recorded[usize::from(tree)] |= places;
+                    }
+                    Call::Trees => after.recorded_names |= self.listed(&system.trees),
+                }
             }
             Action::Commit(commit) => {
                 let (trees, dirty) = self.commit(&system.trees, commit);
                 after.trees = trees;
+                after.dirty_names |= self.renamed(commit);
                 for (all, more) in after.dirty.iter_mut().zip(dirty) {
                     *all |= more;
                 }
@@ -501,9 +550,12 @@ pub mod holds {
         state.ghost.asked.iter().any(|(call, answer)| model.call(&state.system.trees, *call).0 != *answer)
     }
 
-    /// Whether a range the commits said they changed meets a range the read recorded.
+    /// Whether a range the commits said they changed meets a range the read recorded, of a tree's keys or of the
+    /// catalog's names.
     fn the_ranges_meet(state: &State) -> bool {
-        state.system.recorded.iter().zip(state.system.dirty).any(|(recorded, dirty)| recorded & dirty != 0)
+        let system = &state.system;
+        system.recorded.iter().zip(system.dirty).any(|(recorded, dirty)| recorded & dirty != 0)
+            || system.recorded_names & system.dirty_names != 0
     }
 
     /// If any call of the read answers otherwise after the commits, a range it recorded meets one they said they
@@ -522,6 +574,12 @@ pub mod holds {
         state.system.dirty.iter().any(|dirty| *dirty != 0)
             && state.system.recorded.iter().any(|recorded| *recorded != 0)
             && !the_ranges_meet(state)
+    }
+
+    /// A listing of the trees is left alone by a commit that changes a tree's keys.
+    pub fn a_listing_is_left_alone_by_a_put(state: &State) -> bool {
+        let system = &state.system;
+        system.recorded_names != 0 && system.dirty.iter().any(|dirty| *dirty != 0) && !the_ranges_meet(state)
     }
 }
 
@@ -583,7 +641,23 @@ mod tests {
     // holds: tracked.misses-nothing
     #[test]
     fn a_read_misses_no_tree_made_dropped_renamed_or_swapped() {
-        holds_with_both_reached(&Tracked { calls: 2, commits: 2, ..TWO }, "two trees, two calls, two commits");
+        let model = Tracked { calls: 2, commits: 2, ..TWO };
+        holds_with_both_reached(&model, "two trees, two calls, two commits");
+        let report =
+            check(&model).sometimes("a listing is left alone by a put", holds::a_listing_is_left_alone_by_a_put).run();
+        report.assert_holds();
+    }
+
+    #[test]
+    fn without_every_name_recorded_a_listing_misses_a_tree_made_beside_what_it_found() {
+        let protocol = Protocol { listings_record_every_name: false, ..Protocol::DESIGN };
+        assert!(misses_a_change(&Tracked { protocol, ..TWO }));
+    }
+
+    #[test]
+    fn without_tree_changes_dirtying_their_names_a_listing_misses_a_tree_made() {
+        let protocol = Protocol { tree_changes_dirty_their_names: false, ..Protocol::DESIGN };
+        assert!(misses_a_change(&Tracked { protocol, ..TWO }));
     }
 
     #[test]
