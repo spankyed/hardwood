@@ -214,6 +214,20 @@ mod tests {
     }
 
     #[test]
+    fn several_of_each_are_read_back_in_order() {
+        let free = [(1, 1), (3, 2), (8, 4)];
+        // A commit's waiting extents may lie one after another: what waits is not joined.
+        let waiting = [(2, (6, 1)), (2, (7, 1)), (3, (13, 2)), (9, (16, 1))];
+        let dropped = [(4, child(17), 1), (6, child(18), 3), (6, child(19), 2)];
+        let mut into = [0; bytes(3, 4, 3)];
+        write(&mut into, 20, &free, &waiting, &dropped);
+        let space = read(&into).expect("it is a space");
+        assert!(space.free().eq(free));
+        assert!(space.waiting().eq(waiting));
+        assert!(space.dropped().eq(dropped));
+    }
+
+    #[test]
     fn a_file_with_nothing_free_waiting_or_dropped_is_its_end_alone() {
         let mut into = [0; bytes(0, 0, 0)];
         write(&mut into, 1, &[], &[], &[]);
