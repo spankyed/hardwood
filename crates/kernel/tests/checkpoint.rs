@@ -88,7 +88,8 @@ fn the_newest_checkpoint_and_the_one_before_are_published_and_the_journal_is_kep
 }
 
 /// What the checkpoint before the newest reads is not given out again: what waits is under a commit after it,
-/// and the newest checkpoint's tree is whole however much is committed after it.
+/// and the newest checkpoint's tree is whole however much is committed after it. Before there is one before it, the
+/// newest is held, so that it is whole when it becomes the one before.
 #[test]
 fn what_the_checkpoint_before_the_newest_reads_is_held() {
     let (_machine, mut hold) = made();
@@ -109,4 +110,21 @@ fn what_the_checkpoint_before_the_newest_reads_is_held() {
     // And what commits after it and before the newest stopped using waits too: held back by it alone, since
     // nothing else in this process holds anything.
     assert!(waiting.iter().any(|commit| *commit < newest), "{waiting:?}: nothing is held back by {previous:?}");
+}
+
+#[test]
+fn with_one_checkpoint_it_is_held_itself() {
+    let (_machine, mut hold) = made();
+    for n in 0..20u8 {
+        hold.transact(|db| db.put(b"t", &[n], &[0; 900])).expect("it is committed");
+    }
+    let only = hold.checkpoint().expect("it is taken").expect("there is something newer");
+    for n in 0..40u8 {
+        hold.transact(|db| db.put(b"t", &[n % 20], &[n; 900])).expect("it is committed");
+    }
+    let key = |seq: Seq| u64::from_le_bytes(seq.to_bytes());
+    let newest = key(hold.lock_file().committed());
+    let waiting: Vec<_> = hold.tree().space().queued().map(|(commit, _)| commit).collect();
+    assert!(waiting.iter().all(|commit| *commit > key(only)), "{waiting:?} with {only:?} held");
+    assert!(waiting.iter().any(|commit| *commit < newest), "{waiting:?}: nothing is held back by {only:?}");
 }

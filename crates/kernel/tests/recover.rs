@@ -26,12 +26,13 @@ fn rows(hold: &mut Hold<Process>) -> Rows {
     }
 }
 
-/// A database with `commits` commits of a row each, synced after `synced` of them: what each commit's rows are.
-fn committed(machine: &Machine, commits: u8, synced: u8) -> (Hold<Process>, BTreeMap<Seq, Rows>) {
+/// A database with `commits` commits of a row each, of `len` bytes, synced after `synced` of them: what each
+/// commit's rows are.
+fn committed(machine: &Machine, commits: u8, synced: u8, len: usize) -> (Hold<Process>, BTreeMap<Seq, Rows>) {
     let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
     let mut each = BTreeMap::from([(Seq::new(1, 1), Vec::new())]);
     for n in 0..commits {
-        let (seq, ()) = hold.transact(|db| db.put(b"t", &[n], &[n; 300]).map(|_| ())).expect("it is committed");
+        let (seq, ()) = hold.transact(|db| db.put(b"t", &[n], &vec![n; len]).map(|_| ())).expect("it is committed");
         each.insert(seq, rows(&mut hold));
         if n + 1 == synced {
             hold.sync().expect("it syncs");
@@ -42,10 +43,11 @@ fn committed(machine: &Machine, commits: u8, synced: u8) -> (Hold<Process>, BTre
 
 #[test]
 fn a_database_nobody_has_open_is_recovered_to_a_commit_no_older_than_the_durable_one() {
-    let (mut recovered_to_last, mut recovered_to_less) = (0, 0);
-    for seed in 0..24 {
+    let (mut beyond, mut at_durable) = (0, 0);
+    for seed in 0..48 {
         let machine = Machine::new();
-        let (hold, each) = committed(&machine, 8, 4);
+        // Small rows: several records to a sector, so that a crash keeps some unsynced ones whole and loses others.
+        let (hold, each) = committed(&machine, 8, 4, 8);
         let (durable, last) = (hold.lock_file().durable(), *each.keys().last().expect("there are commits"));
         assert_eq!(durable, Seq::new(1, 5));
         machine.restart(seed);
@@ -53,14 +55,21 @@ fn a_database_nobody_has_open_is_recovered_to_a_commit_no_older_than_the_durable
         let lock = opened.lock_file();
         let at = lock.committed();
         assert!(durable <= at && at <= last, "seed {seed}: recovered to {at:?}");
-        assert_eq!(lock.durable(), durable, "seed {seed}: what is published durable is what was");
+        // What is published durable is no more than was, and no more than recovery came to. It may be less: a record
+        // carries the durable number known when it was appended, and the last one read may be from before the
+        // sync. The session's first sync finds the rest.
+        assert!(
+            lock.durable() <= durable && lock.durable() <= at,
+            "seed {seed}: {:?} published durable",
+            lock.durable()
+        );
         assert_eq!((lock.pending_epoch(), lock.epoch()), (Some(2), None));
         assert_eq!(lock.generation().number, 1);
         assert_eq!(rows(&mut opened), each[&at], "seed {seed}: the commit's rows, and no part of another's");
-        if at == last {
-            recovered_to_last += 1;
+        if at > durable {
+            beyond += 1;
         } else {
-            recovered_to_less += 1;
+            at_durable += 1;
         }
         // The next write begins epoch 2, whose commit says epoch 1 ended where recovery came to.
         let (first, ()) = opened.transact(|db| db.put(b"t", b"after", b"it").map(|_| ())).expect("it is committed");
@@ -70,16 +79,14 @@ fn a_database_nobody_has_open_is_recovered_to_a_commit_no_older_than_the_durable
         assert_eq!(opened.durable(at), Ok(Durability::Durable), "seed {seed}");
         assert_eq!(opened.durable(Seq::new(1, at.place() + 1)), Ok(Durability::Lost), "seed {seed}");
     }
-    assert!(
-        recovered_to_last > 0 && recovered_to_less > 0,
-        "{recovered_to_last} to the last, {recovered_to_less} to less"
-    );
+    // A crash keeps some commits no sync covered, and loses them all, each now and then.
+    assert!(beyond > 0 && at_durable > 0, "{beyond} beyond the durable number, {at_durable} at it");
 }
 
 #[test]
 fn a_database_somebody_has_open_is_joined_and_not_recovered() {
     let machine = Machine::new();
-    let (mut first, each) = committed(&machine, 3, 0);
+    let (mut first, each) = committed(&machine, 3, 0, 300);
     let mut second = Hold::open(machine.process(), WHICH, LEAST).expect("it is joined");
     // Joined: the lock file is as the first left it, nothing laid out again, no epoch pending.
     assert_eq!(second.lock_file().generation().number, 0);
@@ -92,7 +99,7 @@ fn a_database_somebody_has_open_is_joined_and_not_recovered() {
 fn recovery_starts_from_the_newest_checkpoint_and_replays_after_it() {
     for seed in 0..12 {
         let machine = Machine::new();
-        let (mut hold, mut each) = committed(&machine, 4, 0);
+        let (mut hold, mut each) = committed(&machine, 4, 0, 300);
         let checkpoint = hold.checkpoint().expect("it is taken").expect("there is something newer");
         for n in 10..14u8 {
             let (seq, ()) = hold.transact(|db| db.put(b"t", &[n], &[n; 300]).map(|_| ())).expect("it is committed");
@@ -112,7 +119,7 @@ fn recovery_starts_from_the_newest_checkpoint_and_replays_after_it() {
 #[test]
 fn a_newest_checkpoint_that_does_not_verify_is_passed_over_for_the_one_before() {
     let machine = Machine::new();
-    let (mut hold, mut each) = committed(&machine, 3, 0);
+    let (mut hold, mut each) = committed(&machine, 3, 0, 300);
     let first = hold.checkpoint().expect("it is taken").expect("there is something newer");
     for n in 10..13u8 {
         let (seq, ()) = hold.transact(|db| db.put(b"t", &[n], &[n; 300]).map(|_| ())).expect("it is committed");
@@ -136,7 +143,7 @@ fn a_newest_checkpoint_that_does_not_verify_is_passed_over_for_the_one_before() 
 #[test]
 fn a_database_whose_checkpoints_do_not_verify_is_refused() {
     let machine = Machine::new();
-    let (mut hold, _) = committed(&machine, 2, 0);
+    let (mut hold, _) = committed(&machine, 2, 0, 300);
     hold.checkpoint().expect("it is taken");
     hold.transact(|db| db.put(b"t", b"x", &[1; 300]).map(|_| ())).expect("it is committed");
     hold.checkpoint().expect("it is taken");

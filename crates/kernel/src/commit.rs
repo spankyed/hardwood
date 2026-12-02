@@ -130,6 +130,14 @@ struct Read {
 /// What opening makes of a system: the lock file, the journal and the tree, and the session's epoch.
 type Parts<S> = (LockFile<<S as System>::Shared>, Journal<<S as System>::File>, Db<<S as System>::File>, u32);
 
+/// The checkpoint whose tree is held: the one before the newest, which a recovery whose newest does not verify
+/// starts from. With no checkpoint before the newest, the newest itself, which becomes the one before when the next
+/// is taken, and by then the journal is trimmed up to its commit: so it is kept from when it is taken. With no
+/// checkpoint at all, none, since a recovery then replays from the empty database, which reads no page.
+fn held_checkpoint((newest, previous): (Seq, Seq)) -> Option<Seq> {
+    [previous, newest].into_iter().find(|seq| *seq != Seq::NONE)
+}
+
 /// One process's hold on a database for writing: its system, the lock file, its journal and its tree.
 pub struct Hold<S: System> {
     system: S,
@@ -168,7 +176,11 @@ impl<S: System> Hold<S> {
 
     /// The files of a new database, and its lock file laid out with nothing committed.
     fn made(system: &mut S, page_size: u32, database: Database, segment: u64, epoch: u32) -> Result<Parts<S>, Error> {
-        let tree = Db::create(system.data()?, page_size, database)?;
+        let mut tree = Db::create(system.data()?, page_size, database)?;
+        // The data file's header, and its being there, are on the medium before any journal is: a journal whose
+        // data file a loss of power can take back to nothing would name roots in a file that is not there.
+        tree.store_mut().sync().map_err(tree::Error::from)?;
+        system.sync_directory()?;
         let journal = Journal::make(system, database, segment)?;
         let lock = LockFile::new(system.shared(LockFile::<S::Shared>::WORDS)?);
         lock.lay_out(database);
@@ -275,7 +287,8 @@ impl<S: System> Hold<S> {
     ///
     /// # Errors
     ///
-    /// What [`Hold::recover`] and [`Hold::join`] answer, and what the system refuses.
+    /// [`Error::NoCheckpoint`] if a recovery finds no checkpoint to start from; [`Error::Replayed`] if a record
+    /// replayed is not what it says; what [`Hold::join`] answers; and what the system refuses.
     pub fn open(mut system: S, database: Database, segment: u64) -> Result<Hold<S>, Error> {
         system.lock(Lock::Recovery, How::Exclusive, true)?;
         let parts = Self::anybody(&mut system).and_then(|anybody| match anybody {
@@ -411,7 +424,7 @@ impl<S: System> Hold<S> {
         // Pages are reusable up to where they were before the crash: the checkpoint before the newest, which
         // after a fall back is the one recovery started from.
         let previous = if fell_back { from } else { before.unwrap_or(Seq::NONE) };
-        tree.hold_back((previous != Seq::NONE).then_some(previous));
+        tree.hold_back(held_checkpoint((newest.unwrap_or(Seq::NONE), previous)));
         let mut committed = from;
         for record in &read {
             let Kind::Commit { seq, content } = record.kind else { continue };
@@ -545,10 +558,7 @@ impl<S: System> Hold<S> {
         self.follow(&copy)?;
         // Under the lock, with nothing in progress, every record written is of a commit the copy names or before.
         self.journal.since(copy.committed);
-        // The checkpoint before the newest is held: a recovery whose newest does not verify starts from it. With
-        // none, such a recovery starts from the empty database, which holds nothing.
-        let (_, previous) = self.lock.checkpoints();
-        self.tree.hold_back((previous != Seq::NONE).then_some(previous));
+        self.tree.hold_back(held_checkpoint(self.lock.checkpoints()));
         Ok(copy)
     }
 
