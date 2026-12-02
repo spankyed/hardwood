@@ -286,6 +286,8 @@ fn after_a_restart_reader_slots_hold_zeros_or_what_they_held() {
         }
     }
     assert!(zeroed && kept);
+}
+
 /// A failed sync, as Linux has one, marks some of what was dirty clean without writing it. Once the system lets
 /// go of it, every descriptor reads those bytes as the medium has them; what was written stays.
 #[test]

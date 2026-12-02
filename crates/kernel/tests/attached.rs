@@ -166,3 +166,51 @@ fn a_recovery_that_dies_at_any_step_leaves_the_flag_set_and_the_next_finishes_it
     }
     assert!(died > 0 && finished == 1, "{died} died, {finished} finished");
 }
+
+/// What the system gave up on, and has since evicted, is gone: recovery's reading of the journal stops at the
+/// first record it no longer has, and every commit from there is lost. The commits before are kept and durable,
+/// each answered so once the new epoch's commit is; the lost ones are answered lost, and the rows are those of
+/// the last commit kept.
+#[test]
+fn what_a_failed_sync_gave_up_on_and_the_system_evicted_is_lost_and_answered_so() {
+    let (mut lost, mut kept) = (0, 0);
+    for commits in 1..10u8 {
+        let machine = Machine::new();
+        let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        let synced = maker.transact(|db| db.put(b"t", b"a", &[1; 300])).expect("it is committed").0;
+        maker.sync().expect("it syncs");
+        let mut writer = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+        let mut each = vec![(synced, rows(&mut writer))];
+        for n in 0..commits {
+            let (seq, _) = writer.transact(|db| db.put(b"t", &[b'b' + n], &[n; 300])).expect("it is committed");
+            each.push((seq, rows(&mut writer)));
+        }
+        machine.sync_as(Syncing::AsLinux);
+        machine.refuse_next_sync(Name::Segment(0));
+        assert_eq!(writer.sync(), Err(Error::Poisoned));
+        machine.sync_as(Syncing::Refused);
+        // The system lets go of what it gave up on: from now on the medium's bytes are what is read.
+        machine.evict(Name::Segment(0));
+        maker.recover().expect("it recovers");
+        let last = *each
+            .iter()
+            .map(|(seq, _)| seq)
+            .filter(|seq| maker.durable(**seq) == Ok(Durability::Durable))
+            .max()
+            .expect("the synced commit is");
+        for (seq, _) in &each {
+            let answer = maker.durable(*seq);
+            let wanted = if *seq <= last { Durability::Durable } else { Durability::Lost };
+            assert_eq!(answer, Ok(wanted), "{commits} commits: {seq:?}");
+        }
+        assert!(last >= synced, "{commits} commits: what was synced is kept");
+        let rows_kept = &each.iter().find(|(seq, _)| *seq == last).expect("it is one of them").1;
+        assert_eq!(&rows(&mut maker), rows_kept, "{commits} commits");
+        lost += each.iter().filter(|(seq, _)| *seq > last).count();
+        kept += each.iter().filter(|(seq, _)| *seq > synced && *seq <= last).count();
+    }
+    // Eviction takes the commits no sync covered. Which sectors a failed sync writes the simulator draws for each
+    // file from the same start, and it gives up on the first: the stretch is lost from its first record every time,
+    // and what it wrote before it gave up is not reached here (`kept` is 0) until the draw has a seed of its own.
+    assert!(lost > 0, "{lost} lost, {kept} kept past the synced commit");
+}
