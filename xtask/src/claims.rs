@@ -323,6 +323,12 @@ const CLAIMS: &[Claim] = &[
         &[by(2, Sim)],
     ),
     claim(
+        "durable.answered-by-its-epoch",
+        "A sequence number held through any number of recoveries is answered durable if and only if its commit \
+         is in the history: a number a recovery lost is never answered durable, nor a kept one lost.",
+        &[by(1, Model), by(2, Sim)],
+    ),
+    claim(
         "reader.starts",
         "A reader that starts and is not stopped for a lease's time has its snapshot at some time, however long \
          commits and expiries go on, if it and the writer are each run while they have a step to take.",

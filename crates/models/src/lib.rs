@@ -19,6 +19,7 @@
 //! rule is needed. A test that holds a claim of `xtask/src/claims.rs` says so with a `// holds: <claim>` line above
 //! it, which is how the claim comes to have a model (`docs/repository.md`).
 
+pub mod epochs;
 pub mod explore;
 pub mod failed_sync;
 pub mod journal;

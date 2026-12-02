@@ -118,6 +118,14 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 
 **Sessions and epochs.** A session is the processes that have the database open, from the first that found no other alive until the last is gone. A session's first record is an epoch record, one more than any the journal holds, and it is synced before the session's first commit begins. Sequence numbers carry the epoch, so no sequence number or stamp is ever issued twice, even when unsynced commits were lost. A sequence number is 64 bits, the epoch in its upper half and the commit's place in the epoch in its lower, so it orders as the two do and a stamp is eight bytes. A session that makes more commits than half of that holds begins a new epoch where it stands, with a record as any epoch begins. A session that only reads appends nothing.
 
+**A number is answered by its own epoch.** Whether a sequence number is durable is a comparison with the durable number only within one epoch. A recovery after a failed sync runs with processes attached, and one of them may hold the number of a commit the recovery lost: a commit it made and is waiting on, or a snapshot whose output it has not let out. Every number of the new epoch is after every number of the old one, so by comparison that number is durable, and it is not. So the answer has three values, durable, lost, and not yet, and goes by the number's own epoch:
+
+- **Each epoch begins with an epoch commit**, the first commit of the epoch, which says where the epoch before it in the history ended, the place of its last commit, and puts that end into a tree of the kernel's own, the epochs tree. Replay applies it as any commit. It is the session's epoch record, and the sync before the session's first commit makes it durable.
+- **A recovery with processes attached appends it and syncs it**, since what they hold is answered by it. A session begun by a recovery that found nobody there appends it at its first write, as before, since nobody holds a number from before; a session that only reads appends nothing.
+- **A number of the current epoch** is durable once the durable number is not before it.
+- **A number of an earlier epoch** is answered by an end only once the epoch commit that says it is durable. Until then a recovery may have kept commits it could read and the system never wrote, and a loss of power can still take them, and the end with them. Then the number is durable if its place is not past its epoch's end, and lost if it is, or if a durable epoch commit of a later epoch follows its epoch and says nothing of it: its epoch did not reach the history. It is never compared with a number of another epoch.
+- The epochs tree outlives the lock file and the journal's trimming, so a process that held a number while it was expired, let the database go and attached again is answered rightly, whoever was there meanwhile. It grows by one entry a session.
+
 **Anything big is staged**, so its bytes never enter the journal and never hold the writer lock:
 
 1. Lease the extents: mark them in the lock file, under the writer lock. Nothing is journaled.
@@ -389,6 +397,7 @@ let commit = db.write(|tx| {
     Ok(())
 })?;                                           // -> Commit { seq, durable }
 commit.durable.wait()?;                        // or don't: that is the whole durability setting
+                                               // -> Durable, or Lost: a recovery after a failed sync lost it
 
 let (page, reads) = db.read_tracked(|tx| tx.range(&notes, lo..hi).take(20).collect())?;
 db.changed_since(&reads, page_seq)?;           // did anything this read touched change?
