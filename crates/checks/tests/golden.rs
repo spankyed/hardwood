@@ -281,3 +281,216 @@ fn the_bytes_of_a_catalog_entry() {
     assert_eq!(none.write(&mut written), Ok(66));
     assert_eq!(written, empty);
 }
+
+// The journal: a segment's header and each kind of record, written byte by byte from the description in
+// `hardwood_format::journal`, and held both ways as the page layouts above are.
+
+mod journal {
+    use core::ops::Bound;
+
+    use hardwood_format::branch::Child;
+    use hardwood_format::catalog::{Field, Layout};
+    use hardwood_format::journal::{Kind, MAGIC, Op, Record, Segment, Writer};
+    use hardwood_format::seq::Seq;
+
+    use super::{crc32c, page_number, put};
+
+    // holds: format.golden
+    #[test]
+    fn the_bytes_of_a_segments_header() {
+        let mut bytes = [0_u8; 44];
+        put(&mut bytes, 0, b"hwjournl");
+        put(&mut bytes, 8, &[1, 0, 0, 0]); // version 1
+        // 12..16 zero
+        put(&mut bytes, 16, &[0x5A; 16]); // the database
+        put(&mut bytes, 32, &[7, 0, 0, 0, 0, 0, 0, 0]); // segment 7
+        let sum = crc32c(&bytes[..40]);
+        put(&mut bytes, 40, &sum.to_le_bytes());
+        assert_eq!(MAGIC, *b"hwjournl");
+        let segment = Segment { database: [0x5A; 16], number: 7 };
+        assert_eq!(Segment::from_bytes(&bytes), Ok(segment));
+        assert_eq!(segment.to_bytes(), bytes);
+    }
+
+    /// A record's header: its length, its checksum with those four bytes as zero, its kind, three zero bytes,
+    /// the epoch, the durable number carried and the chain hash of the record before.
+    fn header(record: &mut [u8], kind: u8, epoch: u32, durable: [u8; 8], follows: [u8; 16]) {
+        let len = record.len() as u32;
+        put(record, 0, &len.to_le_bytes());
+        record[8] = kind;
+        put(record, 12, &epoch.to_le_bytes());
+        put(record, 16, &durable);
+        put(record, 24, &follows);
+    }
+
+    fn seal(record: &mut [u8]) {
+        put(record, 4, &[0; 4]);
+        let sum = crc32c(record);
+        put(record, 4, &sum.to_le_bytes());
+    }
+
+    /// A byte string as an operation carries it: its length as four bytes, then it.
+    fn string(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+
+    /// Hold a record written by hand: read, it is what it was written from, with these operations; and written
+    /// by the writer from those, it is these bytes.
+    fn held(bytes: &[u8], kind: Kind, epoch: u32, durable: Seq, follows: [u8; 16], ops: &[Op<'_>]) {
+        let record = Record::read(bytes).expect("a record written by hand from the description");
+        assert_eq!((record.kind, record.epoch, record.durable, record.follows), (kind, epoch, durable, follows));
+        assert_eq!(record.bytes(), bytes.len());
+        assert_eq!(record.ops().collect::<Vec<_>>(), ops);
+        let mut written = vec![0xEE_u8; bytes.len() + 64];
+        let mut writer = Writer::new(&mut written, kind, epoch, durable, follows).expect("room");
+        for op in ops {
+            writer.push(op).expect("room for the operation");
+        }
+        let len = writer.finish();
+        assert_eq!(&written[..len], bytes, "the writer writes other bytes than the description says");
+    }
+
+    // holds: format.golden
+    #[test]
+    fn the_bytes_of_a_commit_record_with_every_kind_of_operation() {
+        let mut ops = Vec::new();
+        ops.push(1); // put
+        string(&mut ops, b"t");
+        string(&mut ops, b"key");
+        string(&mut ops, b"value");
+        ops.push(2); // delete
+        string(&mut ops, b"t");
+        string(&mut ops, b"gone");
+        ops.push(3); // delete a range: from "a" with it, to "m" without it
+        string(&mut ops, b"t");
+        ops.push(1);
+        string(&mut ops, b"a");
+        ops.push(2);
+        string(&mut ops, b"m");
+        ops.push(3); // and one with no bounds
+        string(&mut ops, b"u");
+        ops.extend_from_slice(&[0, 0]);
+        ops.push(4); // make a tree that keeps a sum of the two bytes at 3, and the least and greatest of one at 0
+        string(&mut ops, b"new");
+        ops.extend_from_slice(&[0b11, 3, 0, 2, 0, 0, 1]);
+        ops.push(5); // drop
+        string(&mut ops, b"old");
+        ops.push(6); // name again
+        string(&mut ops, b"x");
+        string(&mut ops, b"y");
+        ops.push(7); // swap
+        string(&mut ops, b"p");
+        string(&mut ops, b"q");
+        ops.push(8); // where epoch 3 ended: at place 41
+        ops.extend_from_slice(&[3, 0, 0, 0, 41, 0, 0, 0]);
+
+        let mut record = vec![0_u8; 40 + 24 + ops.len()];
+        header(&mut record, 2, 4, [9, 0, 0, 0, 4, 0, 0, 0], [0x11; 16]);
+        put(&mut record, 40, &[10, 0, 0, 0, 4, 0, 0, 0]); // the commit: place 10 of epoch 4
+        put(&mut record, 48, &[0x22; 16]); // its content hash
+        put(&mut record, 64, &ops);
+        seal(&mut record);
+
+        let layout =
+            Layout { sum: Some(Field { at: 3, width: 2 }), least_and_greatest: Some(Field { at: 0, width: 1 }) };
+        let ops = [
+            Op::Put { tree: b"t", key: b"key", value: b"value" },
+            Op::Delete { tree: b"t", key: b"gone" },
+            Op::DeleteRange { tree: b"t", start: Bound::Included(b"a"), end: Bound::Excluded(b"m") },
+            Op::DeleteRange { tree: b"u", start: Bound::Unbounded, end: Bound::Unbounded },
+            Op::Create { tree: b"new", layout },
+            Op::Drop { tree: b"old" },
+            Op::Rename { from: b"x", to: b"y" },
+            Op::Swap { one: b"p", other: b"q" },
+            Op::Ended { epoch: 3, place: 41 },
+        ];
+        let kind = Kind::Commit { seq: Seq::new(4, 10), content: [0x22; 16] };
+        held(&record, kind, 4, Seq::new(4, 9), [0x11; 16], &ops);
+    }
+
+    // holds: format.golden
+    #[test]
+    fn the_bytes_of_a_part_record() {
+        let mut ops = vec![5];
+        string(&mut ops, b"t");
+        let mut record = vec![0_u8; 40 + ops.len()];
+        header(&mut record, 1, 2, [0; 8], [0x33; 16]);
+        put(&mut record, 40, &ops);
+        seal(&mut record);
+        held(&record, Kind::Part, 2, Seq::NONE, [0x33; 16], &[Op::Drop { tree: b"t" }]);
+    }
+
+    // holds: format.golden
+    #[test]
+    fn the_bytes_of_a_checkpoint_record_with_a_catalog_and_without() {
+        let mut record = vec![0_u8; 40 + 76];
+        header(&mut record, 3, 5, [7, 0, 0, 0, 5, 0, 0, 0], [0x44; 16]);
+        put(&mut record, 40, &[6, 0, 0, 0, 5, 0, 0, 0]); // of commit 6 of epoch 5
+        put(&mut record, 48, &[0x55; 16]); // its content hash
+        record[64] = 1; // a catalog
+        // Its root, as a branch entry has a child: page, checksum, stamp, interval, count, hash.
+        put(&mut record, 65, &[12, 0, 0, 0, 0, 0]);
+        put(&mut record, 71, &[0xDD, 0xCC, 0xBB, 0xAA]);
+        put(&mut record, 75, &[6, 0, 0, 0, 5, 0, 0, 0]);
+        put(&mut record, 83, &[2, 0, 0, 0, 5, 0, 0, 0]);
+        put(&mut record, 91, &[3, 0, 0, 0, 0, 0, 0, 0]);
+        put(&mut record, 99, &[0x66; 16]);
+        record[115] = 2; // two levels
+        seal(&mut record);
+        let child = Child {
+            page: page_number(12),
+            checksum: 0xAABB_CCDD,
+            stamp: Seq::new(5, 6),
+            interval: Seq::new(5, 2),
+            count: 3,
+            hash: [0x66; 16],
+        };
+        let kind = Kind::Checkpoint { seq: Seq::new(5, 6), content: [0x55; 16], root: Some((child, 2)) };
+        held(&record, kind, 5, Seq::new(5, 7), [0x44; 16], &[]);
+
+        // With no catalog: the flag and the 51 bytes after it all zero.
+        let mut empty = vec![0_u8; 40 + 76];
+        header(&mut empty, 3, 1, [0; 8], [0; 16]);
+        seal(&mut empty);
+        let kind = Kind::Checkpoint { seq: Seq::NONE, content: [0; 16], root: None };
+        held(&empty, kind, 1, Seq::NONE, [0; 16], &[]);
+    }
+
+    // holds: format.golden
+    #[test]
+    fn the_bytes_of_an_epoch_record_and_a_seal() {
+        let mut epoch = vec![0_u8; 40];
+        header(&mut epoch, 4, 9, [3, 0, 0, 0, 8, 0, 0, 0], [0x77; 16]);
+        seal(&mut epoch);
+        held(&epoch, Kind::Epoch, 9, Seq::new(8, 3), [0x77; 16], &[]);
+
+        let mut sealed = vec![0_u8; 48];
+        header(&mut sealed, 5, 9, [0; 8], [0x88; 16]);
+        put(&mut sealed, 40, &[8, 0, 0, 0, 0, 0, 0, 0]); // the journal goes on in segment 8
+        seal(&mut sealed);
+        held(&sealed, Kind::Seal { next: 8 }, 9, Seq::NONE, [0x88; 16], &[]);
+    }
+
+    /// A record written by hand with a byte changed reads as no record: the checksum, a byte kept zero, a kind
+    /// there is not, a length past what it has.
+    #[test]
+    fn a_record_with_a_byte_changed_is_not_read() {
+        let mut epoch = vec![0_u8; 40];
+        header(&mut epoch, 4, 1, [0; 8], [0; 16]);
+        seal(&mut epoch);
+        for at in 0..epoch.len() {
+            let mut changed = epoch.clone();
+            changed[at] ^= 0x10;
+            assert!(Record::read(&changed).is_err(), "byte {at} changed, and the record still reads");
+        }
+        let mut zero_kept = epoch.clone();
+        zero_kept[10] = 1;
+        seal(&mut zero_kept);
+        assert!(Record::read(&zero_kept).is_err(), "a byte kept zero that is not");
+        let mut unknown = epoch.clone();
+        unknown[8] = 9;
+        seal(&mut unknown);
+        assert!(Record::read(&unknown).is_err(), "a kind there is not");
+    }
+}
