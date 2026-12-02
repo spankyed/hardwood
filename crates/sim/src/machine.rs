@@ -487,21 +487,22 @@ impl System for Process {
             let state = self.machine.state();
             assert!(state.holds(lock, self.number).is_none(), "process {} asks again for {which:?}", self.number);
         }
-        if wait {
-            let ready = move |machine: &Machine| machine.state().may(lock, how);
-            loop {
-                if ready(&self.machine) {
-                    break;
+        // Taken under the one hold of the state that found it free, so that a schedule that runs another
+        // process at the sleep cannot turn a wait into a try: a waiting call returns only once it is given.
+        let ready = move |machine: &Machine| machine.state().may(lock, how);
+        loop {
+            {
+                let mut state = self.machine.state();
+                if state.may(lock, how) {
+                    state.locks.entry(lock).or_default().push((self.number, how));
+                    return Ok(true);
                 }
-                self.machine.turns.sleep(&self.machine, self.number, &ready);
+                if !wait {
+                    return Ok(false);
+                }
             }
+            self.machine.turns.sleep(&self.machine, self.number, &ready);
         }
-        let mut state = self.machine.state();
-        if !state.may(lock, how) {
-            return Ok(false);
-        }
-        state.locks.entry(lock).or_default().push((self.number, how));
-        Ok(true)
     }
 
     fn unlock(&mut self, which: Lock) -> Result<(), Fault> {
