@@ -115,6 +115,14 @@ pub enum Durability {
     NotYet,
 }
 
+/// The checkpoint whose tree is held: the one before the newest, which a recovery whose newest does not verify
+/// starts from. With no checkpoint before the newest, the newest itself, which becomes the one before when the next
+/// is taken, and by then the journal is trimmed up to its commit: so it is kept from when it is taken. With no
+/// checkpoint at all, none, since a recovery then replays from the empty database, which reads no page.
+fn held_checkpoint((newest, previous): (Seq, Seq)) -> Option<Seq> {
+    [previous, newest].into_iter().find(|seq| *seq != Seq::NONE)
+}
+
 /// One process's hold on a database for writing: its system, the lock file, its journal and its tree.
 pub struct Hold<S: System> {
     system: S,
@@ -168,13 +176,22 @@ impl<S: System> Hold<S> {
         self.epoch = epoch;
         self.locked(|hold| {
             let copy = hold.ready()?;
+            // The record is on the medium only once every record before it is, since a reading stops at the first
+            // that is not: what this process cannot vouch for it appends again first, as a sync does.
+            let (durable, from) = (hold.lock.durable(), hold.lock.durable_at());
+            if !hold.journal.vouches(from.segment, copy.tail.segment, durable)
+                && let Err(refused) = hold.journal.append_again(&mut hold.system, from, copy.tail, durable)
+            {
+                hold.lock.poison();
+                return Err(refused.into());
+            }
             hold.lock.begin();
-            let durable = hold.lock.durable();
             if let Err(refused) = hold.journal.append(&mut hold.system, Kind::Epoch, epoch, durable, &[]) {
                 hold.lock.poison();
                 return Err(refused.into());
             }
-            if hold.journal.sync().is_err() {
+            let tail = hold.journal.tail();
+            if hold.journal.sync_through(&mut hold.system, from.segment, tail.segment).is_err() {
                 hold.lock.poison();
                 return Err(Error::Poisoned);
             }
@@ -315,10 +332,7 @@ impl<S: System> Hold<S> {
         self.follow(&copy)?;
         // Under the lock, with nothing in progress, every record written is of a commit the copy names or before.
         self.journal.since(copy.committed);
-        // The checkpoint before the newest is held: a recovery whose newest does not verify starts from it. With
-        // none, such a recovery starts from the empty database, which holds nothing.
-        let (_, previous) = self.lock.checkpoints();
-        self.tree.hold_back((previous != Seq::NONE).then_some(previous));
+        self.tree.hold_back(held_checkpoint(self.lock.checkpoints()));
         Ok(copy)
     }
 
