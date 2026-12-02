@@ -181,3 +181,50 @@ fn every_read_is_of_its_snapshot_or_refused_and_never_of_a_page_reused() {
     assert!(newer > 0 && expired > 0, "{newer} reads of a root newer than the slot held, {expired} expired");
     assert!(deaths > 0, "no process died");
 }
+
+/// A snapshot held while another process rewrites every key, again and again, through many checkpoints: its
+/// pages are freed many times over, and only its slot keeps them. Read whole afterwards, it is as it was. With a
+/// lease that has run out it is refused instead, and never read from pages given out again.
+// holds: reader.expired-reads-nothing-reused
+#[test]
+fn a_snapshot_held_through_every_key_rewritten_is_read_as_it_was_or_refused() {
+    use hardwood_kernel::tree::At;
+    for expire in [false, true] {
+        let machine = Machine::new();
+        let mut writer = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        writer.set_lease(if expire { 1 } else { u64::MAX / 4 });
+        let fill = |hold: &mut Hold<Process>, byte: u8| {
+            hold.transact(|db| {
+                for n in 0..KEYS {
+                    db.put(TREE, &key(n), &[byte; 60])?;
+                }
+                Ok(())
+            })
+            .expect("committed")
+        };
+        fill(&mut writer, b'a');
+        let mut reading = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+        let mut snapshot = reading.read().expect("a snapshot");
+        // One read, so that the snapshot's tree has its root and nothing more in memory.
+        let first = snapshot.read(|db| db.get(At::Newest, TREE, &key(0))).expect("read");
+        assert_eq!(first, Some(vec![b'a'; 60]));
+        for round in 0..12_u8 {
+            fill(&mut writer, b'b' + round);
+            writer.checkpoint().expect("a checkpoint");
+            machine.advance(60_000);
+        }
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        match snapshot.read(|db| db.scan(At::Newest, TREE, &all, false, usize::MAX)) {
+            Ok(rows) => {
+                assert!(!expire, "a snapshot whose lease ran out while its pages were wanted was read");
+                assert_eq!(rows.len(), KEYS as usize);
+                assert!(
+                    rows.iter().all(|(_, value)| **value == [b'a'; 60]),
+                    "the snapshot read bytes of another commit"
+                );
+            }
+            Err(Error::Expired) => assert!(expire, "a snapshot within its lease was refused"),
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+}
