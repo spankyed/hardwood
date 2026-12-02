@@ -10,7 +10,7 @@ use hardwood_kernel::commit::{Durability, Error, Hold};
 use hardwood_kernel::journal::LEAST;
 use hardwood_kernel::system::{File, System};
 use hardwood_kernel::tree::At;
-use hardwood_sim::machine::{Machine, Process};
+use hardwood_sim::machine::{Machine, Name, Process};
 
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
@@ -101,6 +101,7 @@ fn recovery_starts_from_the_newest_checkpoint_and_replays_after_it() {
         let machine = Machine::new();
         let (mut hold, mut each) = committed(&machine, 4, 0, 300);
         let checkpoint = hold.checkpoint().expect("it is taken").expect("there is something newer");
+        let places = hold.lock_file().checkpoint_places();
         for n in 10..14u8 {
             let (seq, ()) = hold.transact(|db| db.put(b"t", &[n], &[n; 300]).map(|_| ())).expect("it is committed");
             each.insert(seq, rows(&mut hold));
@@ -111,6 +112,8 @@ fn recovery_starts_from_the_newest_checkpoint_and_replays_after_it() {
         assert!(at >= checkpoint, "seed {seed}");
         assert_eq!(rows(&mut opened), each[&at], "seed {seed}");
         assert_eq!(opened.lock_file().checkpoints(), (checkpoint, Seq::NONE));
+        // Where the checkpoint's commit's record ends, as the run before published it.
+        assert_eq!(opened.lock_file().checkpoint_places(), places, "seed {seed}");
     }
 }
 
@@ -126,6 +129,7 @@ fn a_newest_checkpoint_that_does_not_verify_is_passed_over_for_the_one_before() 
         each.insert(seq, rows(&mut hold));
     }
     let second = hold.checkpoint().expect("it is taken").expect("there is something newer");
+    let places = hold.lock_file().checkpoint_places();
     let last = *each.keys().last().expect("there are commits");
     // The newest checkpoint's catalog root, written over: what its sync was to put there is not there.
     let root = hold.lock_file().words(hold.lock_file().state().in_use).catalog.expect("it has trees").0;
@@ -138,6 +142,72 @@ fn a_newest_checkpoint_that_does_not_verify_is_passed_over_for_the_one_before() 
     assert_eq!(rows(&mut opened), each[&last]);
     // The one it started from is held; the newest stays the newest the journal records.
     assert_eq!(opened.lock_file().checkpoints(), (second, first));
+    assert_eq!(opened.lock_file().checkpoint_places(), places);
+}
+
+/// Each page's number, from the first, that differs between two copies of the file.
+fn written_between(before: &[u8], after: &[u8]) -> Vec<u64> {
+    let page = PAGE as usize;
+    (1..after.len() / page)
+        .filter(|n| before.get(n * page..(n + 1) * page) != Some(&after[n * page..(n + 1) * page]))
+        .map(|n| n as u64)
+        .collect()
+}
+
+/// The newest checkpoint's catalog and space are whole, and a page under them written since the checkpoint before
+/// is not what its parent says: only walking the tree finds it, and recovery falls back and replays.
+#[test]
+fn a_newest_checkpoint_damaged_only_below_its_root_is_passed_over() {
+    let machine = Machine::new();
+    let (mut hold, mut each) = committed(&machine, 3, 0, 300);
+    hold.checkpoint().expect("it is taken").expect("there is something newer");
+    let at_first = machine.bytes(Name::Data).expect("it is there");
+    for n in 10..13u8 {
+        let (seq, ()) = hold.transact(|db| db.put(b"t", &[n], &[n; 300]).map(|_| ())).expect("it is committed");
+        each.insert(seq, rows(&mut hold));
+    }
+    hold.checkpoint().expect("it is taken").expect("there is something newer");
+    let last = *each.keys().last().expect("there are commits");
+    let copy = hold.lock_file().words(hold.lock_file().state().in_use);
+    let catalog = copy.catalog.expect("it has trees").0.page.get();
+    let space = copy.space.map(|spill| {
+        let first = spill.page.get();
+        first..first + spill.len.div_ceil(u64::from(PAGE))
+    });
+    let under: Vec<u64> = written_between(&at_first, &machine.bytes(Name::Data).expect("it is there"))
+        .into_iter()
+        .filter(|page| *page != catalog && !space.as_ref().is_some_and(|space| space.contains(page)))
+        .collect();
+    assert!(!under.is_empty());
+    let mut data = machine.process().data().expect("it is there");
+    for page in &under {
+        data.write(page * u64::from(PAGE) + 100, &[0xEE; 8]).expect("it is written");
+    }
+    data.sync().expect("it syncs");
+    drop(hold);
+    machine.restart(0);
+    let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it falls back");
+    assert_eq!(opened.lock_file().committed(), last);
+    assert_eq!(rows(&mut opened), each[&last]);
+}
+
+/// What is published durable is the durable number the last record read carries when that is later than the
+/// checkpoint's commit, with where its record ends; here every record is on the medium, and the last carries the
+/// commit before it.
+#[test]
+fn what_recovery_publishes_durable_is_what_the_last_record_carries() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let (first, ()) = hold.transact(|db| db.put(b"t", b"a", b"1").map(|_| ())).expect("it is committed");
+    assert_eq!(hold.sync(), Ok(first));
+    let at = hold.lock_file().durable_at();
+    let (second, ()) = hold.transact(|db| db.put(b"t", b"b", b"2").map(|_| ())).expect("it is committed");
+    assert_eq!(hold.sync(), Ok(second));
+    drop(hold);
+    machine.restart(0);
+    let opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+    let lock = opened.lock_file();
+    assert_eq!((lock.committed(), lock.durable(), lock.durable_at()), (second, first, at));
 }
 
 #[test]

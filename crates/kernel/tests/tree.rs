@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
+use hardwood_format::seq::Seq;
 use hardwood_kernel::store;
 use hardwood_kernel::system::Fault;
 use hardwood_kernel::tree::{At, Db, Error, Field, Layout, Range, lift};
@@ -801,4 +802,58 @@ fn the_root_of_the_open_write_is_asked_only_while_a_write_is_open() {
     db.commit().expect("it is committed");
     assert_eq!(db.root(At::Writing).err(), Some(Error::NoWrite));
     assert!(db.root(At::Newest).expect("it is asked").is_some());
+}
+
+/// Each page's bytes, from the first: one page that differs between two copies of the file is a page written
+/// between them.
+fn written_between(before: &[u8], after: &[u8], page: usize) -> Vec<u64> {
+    (1..after.len() / page)
+        .filter(|n| before.get(n * page..(n + 1) * page) != Some(&after[n * page..(n + 1) * page]))
+        .map(|n| n as u64)
+        .collect()
+}
+
+/// A tree is verified from its root down, each page against what its parent holds, through branches to leaves; and
+/// only the pages stamped after `since` are read, so that damage to an older page is not found, and to a newer one
+/// is.
+#[test]
+fn verifying_reads_every_page_stamped_since_and_no_other() {
+    use hardwood_kernel::system::File;
+    let page = 4096;
+    let mut db = made(Sim::new());
+    db.begin().expect("no write is open");
+    for n in 0..200u32 {
+        db.put(b"t", &n.to_be_bytes(), &[n as u8; 100]).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    let first = db.seq(At::Newest).expect("it is there");
+    let after_first = db.store().file().bytes().to_vec();
+    db.begin().expect("no write is open");
+    db.put(b"t", &7u32.to_be_bytes(), b"again").expect("it is put");
+    db.commit().expect("it is committed");
+    let catalog = db.root(At::Newest).expect("it is there").expect("it has trees").child.page.get();
+    let newer = written_between(&after_first, db.store().file().bytes(), page);
+    let older: Vec<u64> = written_between(&made(Sim::new()).store().file().bytes().to_vec(), &after_first, page)
+        .into_iter()
+        .filter(|n| !newer.contains(n))
+        .collect();
+    assert!(newer.len() >= 2 && older.len() >= 2, "{newer:?} written since the first commit, {older:?} before");
+    // Whole, it verifies from any commit: a branch's children are the level below it.
+    db.forget();
+    assert_eq!(db.verify(Seq::NONE), Ok(()));
+    assert_eq!(db.verify(first), Ok(()));
+    let damage = |db: &mut Db<Sim>, pages: &[u64]| {
+        for n in pages {
+            db.store_mut().file_mut().write(n * page as u64 + 100, &[0xEE; 8]).expect("it is written");
+        }
+        db.forget();
+    };
+    // Pages only the first commit wrote are stamped at it: not read from it, read from before it.
+    damage(&mut db, &older);
+    assert_eq!(db.verify(first), Ok(()));
+    assert!(db.verify(Seq::NONE).is_err());
+    // A page written since, under the catalog's root, is read.
+    let under: Vec<u64> = newer.into_iter().filter(|n| *n != catalog).collect();
+    damage(&mut db, &under);
+    assert!(db.verify(first).is_err());
 }
