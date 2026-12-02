@@ -10,6 +10,7 @@ use hardwood_kernel::journal::{Journal, LEAST};
 use hardwood_kernel::tree::{At, Db, Done, EPOCHS};
 use hardwood_sim::Sim;
 use hardwood_sim::machine::{Machine, Process};
+use hardwood_sim::schedule::{self, Deaths, Ended, Part};
 
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
@@ -130,4 +131,72 @@ fn a_number_of_an_epoch_whose_end_is_not_believed_yet_is_not_yet_answered() {
     assert_eq!(hold.durable(two), Ok(Durability::NotYet));
     assert_eq!(hold.sync(), Ok(Seq::new(3, 1)));
     assert_eq!(hold.durable(two), Ok(Durability::Durable));
+}
+
+/// A database with commit 2 made, and a process beginning epoch 2 dying at its call numbered `call`. Say whether it
+/// died, the journal's records right after, and what the next writer's first commit is, with the journal's records
+/// once it is made.
+fn dies_beginning_at(call: u64) -> (Ended, Vec<(Kind, Vec<String>)>, Seq, Vec<(Kind, Vec<String>)>) {
+    let (machine, mut maker) = made();
+    maker.transact(|db| db.put(b"t", b"before", b"it")).expect("it is committed");
+    let part: Part = Box::new(|process: &mut Process| {
+        let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+        let _ = hold.begin_epoch(2, Some((1, 2)));
+    });
+    let outcome = schedule::run(&machine, 1, Deaths::At { nth: 0, call }, vec![part]);
+    assert_eq!(outcome.finding, None);
+    let ended = *outcome.ended.values().next().expect("it ran");
+    for (lock, process) in machine.held_by_the_dead() {
+        machine.let_go(lock, process);
+    }
+    let after_death = records(&machine);
+    let mut next = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    let (seq, _) = next.transact(|db| db.put(b"t", b"after", b"too")).expect("it is committed");
+    assert!(!next.lock_file().state().in_progress, "call {call}");
+    (ended, after_death, seq, records(&machine))
+}
+
+fn commit_of(kind: &Kind) -> Option<Seq> {
+    match kind {
+        Kind::Commit { seq, .. } => Some(*seq),
+        _ => None,
+    }
+}
+
+/// A writer that dies beginning an epoch leaves it begun whole, its epoch commit the epoch's first, after its record,
+/// and saying where the epoch before ended; or not begun at all, an epoch record nothing was switched past being
+/// written over as any record at the tail is. Either way the next writer's commit follows the record before it.
+#[test]
+fn a_writer_that_dies_beginning_an_epoch_leaves_it_begun_whole_or_not_at_all() {
+    let (mut begun, mut not, mut recorded_only) = (0, 0, 0);
+    for call in 0.. {
+        let (ended, after_death, seq, all) = dies_beginning_at(call);
+        // The next writer's commit follows the record before it: the journal is read through it.
+        assert!(
+            all.iter().any(|(kind, _)| commit_of(kind) == Some(seq)),
+            "call {call}: the next commit {seq:?} is not read: {all:?}"
+        );
+        let commits: Vec<Seq> = all.iter().filter_map(|(kind, _)| commit_of(kind)).collect();
+        if seq == Seq::new(1, 3) {
+            // Not begun: the epoch is never 2's.
+            assert!(commits.iter().all(|seq| seq.epoch() == 1), "call {call}: {all:?}");
+            not += 1;
+        } else {
+            assert_eq!(seq, Seq::new(2, 2), "call {call}");
+            let first = all.iter().position(|(kind, _)| commit_of(kind) == Some(Seq::new(2, 1)));
+            let first = first.unwrap_or_else(|| panic!("call {call}: no epoch commit: {all:?}"));
+            assert_eq!(all[first].1, vec![format!("{:?}", Op::Ended { epoch: 1, place: 2 })], "call {call}");
+            assert_eq!(all[first - 1].0, Kind::Epoch, "call {call}: {all:?}");
+            if after_death.iter().any(|(kind, _)| commit_of(kind) == Some(Seq::new(2, 1))) {
+                begun += 1;
+            } else {
+                recorded_only += 1;
+            }
+        }
+        if ended == Ended::Finished {
+            break;
+        }
+    }
+    // Deaths before the epoch record, between it and the epoch commit, and after: each is reached.
+    assert!(not > 0 && recorded_only > 0 && begun > 0, "{not} not begun, {recorded_only} recorded only, {begun} begun");
 }

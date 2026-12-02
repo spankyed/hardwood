@@ -207,15 +207,19 @@ impl<S: System> Hold<S> {
         self.locked(|hold| hold.epoch_begun(epoch, ended))
     }
 
-    /// Begin the epoch the lock file says is pending, at the session's first write, if another process has not
-    /// begun it by the time this one holds the writer lock. It ended where the newest commit is.
-    fn begin_pending(&mut self) -> Result<(), Error> {
-        self.locked(|hold| {
-            let Some(epoch) = hold.lock.pending_epoch() else { return Ok(()) };
-            let committed = hold.lock.committed();
-            let ended = (committed != Seq::NONE).then(|| (committed.epoch(), committed.place()));
-            hold.epoch_begun(epoch, ended).map(|_| ())
-        })
+    /// Under the writer lock, before a write: begin the epoch the lock file says is pending, or the one it says
+    /// is begun whose epoch commit is not the newest commit's epoch, because its writer died between its record
+    /// and its commit. The epoch before it ended where the newest commit is. Say the copy in use after.
+    fn begun(&mut self, copy: Words) -> Result<Words, Error> {
+        let committed = copy.committed;
+        let epoch = match self.lock.pending_epoch() {
+            Some(epoch) => epoch,
+            None if committed.epoch() < self.epoch => self.epoch,
+            None => return Ok(copy),
+        };
+        let ended = (committed != Seq::NONE).then(|| (committed.epoch(), committed.place()));
+        self.epoch_begun(epoch, ended)?;
+        Ok(self.lock.words(self.lock.state().in_use))
     }
 
     /// Under the writer lock: the epoch record, synced, and the epoch commit, with nothing between them, so that
@@ -411,19 +415,19 @@ impl<S: System> Hold<S> {
         for (at, checkpoint) in tried.into_iter().enumerate() {
             let mut tree = Db::open(system.data()?)?;
             let Some((seq, Kind::Checkpoint { root, space, .. })) = checkpoint else {
-                taken = Some((tree, Seq::NONE, at > 0));
+                taken = Some((tree, Seq::NONE));
                 break;
             };
             let since = checkpoints.get(at + 1).map_or(Seq::NONE, |(seq, _)| *seq);
             if tree.follow(seq, root, space).is_ok() && tree.verify(since).is_ok() {
-                taken = Some((tree, seq, at > 0));
+                taken = Some((tree, seq));
                 break;
             }
         }
-        let Some((mut tree, from, fell_back)) = taken else { return Err(Error::NoCheckpoint) };
+        let Some((mut tree, from)) = taken else { return Err(Error::NoCheckpoint) };
         // Pages are reusable up to where they were before the crash: the checkpoint before the newest, which
         // after a fall back is the one recovery started from.
-        let previous = if fell_back { from } else { before.unwrap_or(Seq::NONE) };
+        let previous = before.unwrap_or(Seq::NONE);
         tree.hold_back(held_checkpoint((newest.unwrap_or(Seq::NONE), previous)));
         let mut committed = from;
         for record in &read {
@@ -445,7 +449,7 @@ impl<S: System> Hold<S> {
             committed = seq;
         }
         let carried = read.last().map_or(Seq::NONE, |record| record.durable);
-        let durable = if fell_back || from >= carried { from } else { carried };
+        let durable = from.max(carried);
         let lock = LockFile::new(system.shared(LockFile::<S::Shared>::WORDS)?);
         lock.lay_out(database);
         let root = tree.root(At::Newest)?;
@@ -515,11 +519,9 @@ impl<S: System> Hold<S> {
         &mut self,
         write: impl FnOnce(&mut Db<S::File>) -> Result<T, tree::Error>,
     ) -> Result<(Seq, T), Error> {
-        if self.lock.pending_epoch().is_some() {
-            self.begin_pending()?;
-        }
         self.locked(|hold| {
             let copy = hold.ready()?;
+            let copy = hold.begun(copy)?;
             let seq = hold.next(copy.committed);
             hold.lock.begin();
             match hold.write(seq, write) {
@@ -547,12 +549,12 @@ impl<S: System> Hold<S> {
         if self.lock.generation().poisoned {
             return Err(Error::Poisoned);
         }
-        if self.lock.state().in_progress {
-            self.mend()?;
-        }
-        // The session's epoch, as whoever began it says.
+        // The session's epoch, as whoever began it says: what mend numbers the next commit in.
         if let Some((epoch, _)) = self.lock.epoch() {
             self.epoch = epoch;
+        }
+        if self.lock.state().in_progress {
+            self.mend()?;
         }
         let copy = self.lock.words(self.lock.state().in_use);
         self.follow(&copy)?;
