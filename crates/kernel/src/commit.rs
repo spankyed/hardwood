@@ -150,13 +150,20 @@ impl<S: System> Hold<S> {
             return Err(Error::NotLaidOut);
         }
         let tree = Db::open(system.data()?)?;
-        let journal = Journal::open(&mut system, database, segment)?;
+        let mut journal = Journal::open(&mut system, database, segment)?;
+        // Outside the writer lock a record of the commit after the committed number may be written already.
+        journal.since(lock.committed().next().unwrap_or(lock.committed()));
         Ok(Hold { system, lock, journal, tree, epoch })
     }
 
     /// The tree, as this process last followed it.
     pub fn tree(&mut self) -> &mut Db<S::File> {
         &mut self.tree
+    }
+
+    /// The journal, as this process has it.
+    pub fn journal(&self) -> &Journal<S::File> {
+        &self.journal
     }
 
     /// The lock file.
@@ -225,7 +232,53 @@ impl<S: System> Hold<S> {
         }
         let copy = self.lock.words(self.lock.state().in_use);
         self.follow(&copy)?;
+        // Under the lock, with nothing in progress, every record written is of a commit the copy names or before.
+        self.journal.since(copy.committed);
         Ok(copy)
+    }
+
+    /// Make every commit made so far durable, as far as this process vouches for it, and say the durable number
+    /// after.
+    ///
+    /// Under the writer lock, for as long as it takes to note them: the committed number and where its record
+    /// ends, and where the durable number's ends. Every segment between is opened, and if this process cannot
+    /// vouch for a record there, because its descriptor was opened after the record was written, every record from
+    /// the durable number on is appended again through its own descriptors. Then, outside the lock, the segments
+    /// are synced, and the number noted is published durable. A sync that fails poisons the session.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Poisoned`] if the session is or if the sync failed, and what the system and the journal refuse.
+    pub fn sync(&mut self) -> Result<Seq, Error> {
+        let (noted, to, from) = self.locked(|hold| {
+            let copy = hold.ready()?;
+            let (durable, from) = (hold.lock.durable(), hold.lock.durable_at());
+            if durable >= copy.committed {
+                return Ok((copy.committed, copy.tail, None));
+            }
+            // What this process cannot vouch for it appends again; what is not there to append again is gone with
+            // what the system gave up on.
+            if !hold.journal.vouches(from.segment, copy.tail.segment, durable)
+                && let Err(refused) = hold.journal.append_again(&mut hold.system, from, copy.tail, durable)
+            {
+                hold.lock.poison();
+                return Err(refused.into());
+            }
+            Ok((copy.committed, copy.tail, Some(from)))
+        })?;
+        let Some(from) = from else { return Ok(self.lock.durable()) };
+        if self.journal.sync_through(&mut self.system, from.segment, to.segment).is_err() {
+            self.lock.poison();
+            return Err(Error::Poisoned);
+        }
+        if self.lock.generation().poisoned {
+            return Err(Error::Poisoned);
+        }
+        let durable = self.lock.raise_durable(noted);
+        if durable == noted {
+            self.lock.store_durable_at(to);
+        }
+        Ok(durable)
     }
 
     /// Have the tree and the journal be as the copy says, if this process did not make that commit.
