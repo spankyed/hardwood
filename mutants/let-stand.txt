@@ -45,6 +45,11 @@ crates/format/src/leaf.rs: replace | with ^ in Writer<'p>::push
 crates/format/src/lib.rs: replace | with ^ in u64_at
     why: The high word is shifted past the low one, so they share no bit and `|` and `^` are one number.
 
+crates/kernel/src/commit.rs: replace match guard ends(seq).is_some() with true in Hold<S>::recovered
+    why: Recovery tries only the newest two checkpoints, and a checkpoint trims the journal from the record of the
+    commit of the one before the newest, so both of theirs are always read. A checkpoint whose commit's record was
+    trimmed is older than both and never tried. The guard is replay's precondition, held by the trim.
+
 crates/kernel/src/store.rs: replace / with * in Store<F>::bit
     why: A cost. Page n's bit is then looked for in word 64n, which is one to one, so no page is believed on
     another's bit. The few pages whose word is within what there is are believed each in a place of its own, and

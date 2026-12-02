@@ -108,6 +108,28 @@ fn a_stretch_whose_failed_write_back_was_told_to_nobody_living_is_appended_again
     }
 }
 
+/// An epoch record is on the medium only with every record before it: one begun by a process that cannot vouch
+/// for the stretch before it appends that stretch again first, and after a loss of power every commit before the
+/// record is there.
+#[test]
+fn an_epoch_begun_by_a_process_that_cannot_vouch_for_what_is_before_it_keeps_all_of_it() {
+    for seed in 0..12 {
+        // Enough commits that what the system gives up on is pages the epoch record does not lie in.
+        let (machine, _maker, _writer) = made(12);
+        machine.sync_as(Syncing::AsLinux);
+        let mut gone = machine.process();
+        let mut segment = gone.segment(0, false).expect("the system answers").expect("it is there");
+        machine.refuse_next_sync(Name::Segment(0));
+        assert!(segment.sync().is_err());
+        let mut late = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+        late.begin_epoch(2, Some((1, 13))).expect("it begins");
+        assert_eq!(late.journal().appended_again(), 1);
+        let found = after_a_loss_of_power(&machine, seed);
+        let before: Vec<Seq> = (1..=13).map(|place| Seq::new(1, place)).collect();
+        assert!(found.starts_with(&before), "seed {seed}: {found:?}");
+    }
+}
+
 /// A sync that fails is told to the process that wrote, which poisons the session: nothing more is committed or
 /// synced, and the durable number does not move.
 #[test]

@@ -225,18 +225,27 @@ impl<S: System> Hold<S> {
         Ok(self.lock.words(self.lock.state().in_use))
     }
 
-    /// Under the writer lock: the epoch record, synced, and the epoch commit, with nothing between them, so that
-    /// the epoch commit is the epoch's first commit whoever else is writing.
+    /// Under the writer lock: the epoch record, made durable with every record before it, and the epoch commit,
+    /// with nothing between them, so that the epoch commit is the epoch's first commit whoever else is writing.
     fn epoch_begun(&mut self, epoch: u32, ended: Option<(u32, u32)>) -> Result<Seq, Error> {
         let hold = self;
         let copy = hold.ready()?;
+        // The record is on the medium only once every record before it is, since a reading stops at the first that
+        // is not: what this process cannot vouch for it appends again first, as a sync does.
+        let (durable, from) = (hold.lock.durable(), hold.lock.durable_at());
+        if !hold.journal.vouches(from.segment, copy.tail.segment, durable)
+            && let Err(refused) = hold.journal.append_again(&mut hold.system, from, copy.tail, durable)
+        {
+            hold.lock.poison();
+            return Err(refused.into());
+        }
         hold.lock.begin();
-        let durable = hold.lock.durable();
         if let Err(refused) = hold.journal.append(&mut hold.system, Kind::Epoch, epoch, durable, &[]) {
             hold.lock.poison();
             return Err(refused.into());
         }
-        if hold.journal.sync().is_err() {
+        let tail = hold.journal.tail();
+        if hold.journal.sync_through(&mut hold.system, from.segment, tail.segment).is_err() {
             hold.lock.poison();
             return Err(Error::Poisoned);
         }
