@@ -438,6 +438,9 @@ pub struct Db<F: File> {
     plan: Plan,
     /// How many times a read of what was dropped was put off.
     put_off: u64,
+    /// The oldest commit held from outside this process, if any is: the checkpoint before the newest, which a
+    /// recovery may have to start from.
+    floor: Option<Seq>,
 }
 
 /// Where a commit's pages go. They are counted first, since the smallest free extent that holds them all is
@@ -583,6 +586,7 @@ impl<F: File> Db<F> {
             dropped: Vec::new(),
             plan: Plan::default(),
             put_off: 0,
+            floor: None,
         })
     }
 
@@ -606,6 +610,7 @@ impl<F: File> Db<F> {
             dropped: Vec::new(),
             plan: Plan::default(),
             put_off: 0,
+            floor: None,
         })
     }
 
@@ -729,7 +734,14 @@ impl<F: File> Db<F> {
     fn reclaim_before(&mut self, newest: Seq) {
         // Nothing is held that is newer than the newest commit, so the oldest held is the oldest there is.
         let held = self.held.values().map(|at| self.commits[*at].seq).min();
-        self.space.release(key(held.unwrap_or(newest)));
+        let oldest = [held, self.floor, Some(newest)].into_iter().flatten().min().unwrap_or(newest);
+        self.space.release(key(oldest));
+    }
+
+    /// Hold back, from outside this process, every commit from `floor` on: what it reads is not freed. The
+    /// checkpoint before the newest, which a recovery may start from, is held so. None holds nothing back.
+    pub fn hold_back(&mut self, floor: Option<Seq>) {
+        self.floor = floor;
     }
 
     /// Give up the write that is open, and everything it did.

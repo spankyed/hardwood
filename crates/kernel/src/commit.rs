@@ -115,6 +115,14 @@ pub enum Durability {
     NotYet,
 }
 
+/// The checkpoint whose tree is held: the one before the newest, which a recovery whose newest does not verify
+/// starts from. With no checkpoint before the newest, the newest itself, which becomes the one before when the next
+/// is taken, and by then the journal is trimmed up to its commit: so it is kept from when it is taken. With no
+/// checkpoint at all, none, since a recovery then replays from the empty database, which reads no page.
+fn held_checkpoint((newest, previous): (Seq, Seq)) -> Option<Seq> {
+    [previous, newest].into_iter().find(|seq| *seq != Seq::NONE)
+}
+
 /// One process's hold on a database for writing: its system, the lock file, its journal and its tree.
 pub struct Hold<S: System> {
     system: S,
@@ -324,7 +332,76 @@ impl<S: System> Hold<S> {
         self.follow(&copy)?;
         // Under the lock, with nothing in progress, every record written is of a commit the copy names or before.
         self.journal.since(copy.committed);
+        self.tree.hold_back(held_checkpoint(self.lock.checkpoints()));
         Ok(copy)
+    }
+
+    /// Take a checkpoint of the newest commit, and say which commit it is of: none if a checkpoint as new is
+    /// published already.
+    ///
+    /// In design.md's steps: note the commit and its words under the writer lock; sync the data file; once the
+    /// commit is durable, under the writer lock and the in-progress word, append its checkpoint record; sync the
+    /// journal through it, and publish it, if it is newer than the one published; and delete every segment wholly
+    /// before the record of the commit of the checkpoint before it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Poisoned`] if a sync fails, which poisons; [`Error::Unknown`] if the append is refused; and what
+    /// the system and the journal refuse.
+    pub fn checkpoint(&mut self) -> Result<Option<Seq>, Error> {
+        let noted = self.locked(Self::ready)?;
+        let seq = noted.committed;
+        if self.tree.store_mut().sync().is_err() {
+            self.lock.poison();
+            return Err(Error::Poisoned);
+        }
+        // A checkpoint record is of a durable commit. A sync with nothing to do does nothing.
+        self.sync()?;
+        let appended = self.locked(|hold| {
+            let copy = hold.ready()?;
+            if hold.lock.checkpoints().0 >= seq {
+                return Ok(false);
+            }
+            hold.lock.begin();
+            let kind = Kind::Checkpoint { seq, content: noted.content, root: noted.catalog, space: noted.space };
+            let durable = hold.lock.durable();
+            if hold.journal.append(&mut hold.system, kind, hold.epoch, durable, &[]).is_err() {
+                hold.lock.poison();
+                return Err(Error::Unknown);
+            }
+            // The tail is past the record, which publishes nothing by being there: the copy in use is as it was
+            // but for that.
+            let words = Words { tail: hold.journal.tail(), chain: hold.journal.chain(), ..copy };
+            hold.lock.write_words(1 - hold.lock.state().in_use, &words);
+            hold.lock.switch();
+            hold.lock.clear();
+            Ok(true)
+        })?;
+        if !appended {
+            return Ok(None);
+        }
+        if self.journal.sync().is_err() {
+            self.lock.poison();
+            return Err(Error::Poisoned);
+        }
+        let below = self.locked(|hold| {
+            let (newest, _) = hold.lock.checkpoints();
+            let (newest_at, _) = hold.lock.checkpoint_places();
+            if seq <= newest {
+                return Ok(None);
+            }
+            hold.lock.store_checkpoints(seq, newest);
+            hold.lock.store_checkpoint_places(noted.tail, newest_at);
+            // The journal is kept from the record of the commit of the checkpoint before the newest.
+            Ok((newest != Seq::NONE).then_some(newest_at.segment))
+        })?;
+        if let Some(below) = below {
+            self.locked(|hold| {
+                hold.ready()?;
+                Ok(hold.journal.trim(&mut hold.system, below)?)
+            })?;
+        }
+        Ok(Some(seq))
     }
 
     /// Make every commit made so far durable, as far as this process vouches for it, and say the durable number

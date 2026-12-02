@@ -25,7 +25,7 @@ struct Recorded {
 
 impl Recorded {
     fn new() -> Recorded {
-        Recorded { words: RefCell::new(vec![0; 49]), stores: RefCell::new(Vec::new()), between: RefCell::new(None) }
+        Recorded { words: RefCell::new(vec![0; 51]), stores: RefCell::new(Vec::new()), between: RefCell::new(None) }
     }
 }
 
@@ -111,7 +111,7 @@ fn memory_is_laid_out_zero_but_for_the_database_and_the_layout_which_is_stored_l
     let lock = LockFile::new(Recorded::new());
     assert!(!lock.is_laid_out_for(WHICH));
     // Whatever it held before a restart.
-    for word in 0..49 {
+    for word in 0..51 {
         lock.shared().store(word, 0x5A5A_5A5A_5A5A_5A5A ^ word as u64);
     }
     lock.shared().stores.borrow_mut().clear();
@@ -127,8 +127,8 @@ fn memory_is_laid_out_zero_but_for_the_database_and_the_layout_which_is_stored_l
     // The layout word is cleared first and stored last, so memory laid out part-way is not taken as laid out.
     let stores = lock.shared().stores.borrow();
     assert_eq!((stores.first(), stores.last()), (Some(&0), Some(&0)));
-    // Word 0 cleared, the 48 others zeroed, the database's two, and the layout.
-    assert_eq!(stores.len(), 1 + 48 + 2 + 1);
+    // Word 0 cleared, the 50 others zeroed, the database's two, and the layout.
+    assert_eq!(stores.len(), 1 + 50 + 2 + 1);
 }
 
 #[test]
@@ -224,6 +224,17 @@ fn where_the_durable_number_s_record_ends_is_one_word() {
     assert_eq!((all(&lock)[48], lock.durable_at()), (u64::MAX, at));
     lock.store_durable_at(Place { segment: 3, at: 4096 });
     assert_eq!((all(&lock)[48], lock.durable_at()), (3 << 40 | 4096, Place { segment: 3, at: 4096 }));
+}
+
+#[test]
+fn where_the_checkpoints_commits_records_end_are_a_word_each_the_one_before_stored_first() {
+    let lock = laid_out();
+    assert_eq!(lock.checkpoint_places(), (Place::head(0), Place::head(0)));
+    let (newest, previous) = (Place { segment: 4, at: 900 }, Place { segment: 2, at: 64 });
+    assert_eq!(changed(&lock, |lock| lock.store_checkpoint_places(newest, previous)), [49, 50]);
+    assert_eq!(*lock.shared().stores.borrow(), [50, 49]);
+    assert_eq!(lock.checkpoint_places(), (newest, previous));
+    assert_eq!((all(&lock)[49], all(&lock)[50]), (4 << 40 | 900, 2 << 40 | 64));
 }
 
 #[test]
