@@ -60,6 +60,26 @@ fn a_write_across_two_sectors_can_be_torn_at_the_edge() {
     assert!(torn && other, "the two halves are not kept apart");
 }
 
+/// A record appended by one write that spans sectors can be left with its first sector new and its second old,
+/// or the other way round: a torn record, which a reader of the journal must take as not whole.
+#[test]
+fn one_write_over_several_sectors_can_be_left_with_any_of_them_and_not_the_rest() {
+    let mut file = grown(3 * SECTOR);
+    let record: Vec<u8> = (0..2 * SECTOR + 100).map(|at| (at % 251) as u8 + 1).collect();
+    file.write(200, &record).expect("written");
+    let every = crash::every(&file, LIMIT).expect("eight");
+    assert_eq!(every.len(), 8, "three sectors, each kept or not");
+    let kept =
+        |bytes: &Vec<u8>, sector: usize| bytes[sector * SECTOR..(sector + 1) * SECTOR].iter().any(|byte| *byte != 0);
+    for pattern in 0..8_usize {
+        let wanted = [pattern & 1 != 0, pattern & 2 != 0, pattern & 4 != 0];
+        assert!(
+            every.iter().any(|bytes| (0..3).map(|sector| kept(bytes, sector)).eq(wanted)),
+            "no crash keeps exactly the sectors {wanted:?}"
+        );
+    }
+}
+
 /// A grow not synced may be kept or not; what was written in it only where it is.
 #[test]
 fn a_grow_since_the_sync_may_be_lost_with_what_was_written_in_it() {
