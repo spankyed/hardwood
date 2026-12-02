@@ -14,9 +14,18 @@
 //! holds `unsafe` and that no simulation runs. A system may put its own in an answer's place for speed, on a
 //! reading that asks for it, and it is then held to this one on offsets, lengths and bytes drawn at random.
 //!
-//! **It is what stage 1 needs, and each stage adds to it.** A tree and a page store need one file that is read,
-//! written, grown and synced. Locks, a second file, shared memory, a clock and a wake are stage 2's, and are not
-//! here until the code that asks for them is.
+//! **It is what each stage needs.** A tree and a page store need one file that is read, written, grown and
+//! synced: that is [`File`], and stage 1's. Stage 2 has more than one process and more than one file, and asks
+//! for them through [`System`]: the files of a database by what each is, the directory they are in, the lock
+//! file's memory ([`Shared`]), locks, a wait and a wake, and a clock. Those are here before the code that asks
+//! for them, which is the one place the seam runs ahead: two things are built to it at once, the kernel over
+//! it and the simulated system under it, by two hands, and neither can be begun without it.
+//!
+//! **Every call of [`System`], [`Shared`] and [`File`] is a place a process can be stopped,** and the only
+//! places. A process that dies is one whose call does not return: no line of the kernel runs after it, no error
+//! is handed back to be handled, nothing is let go. So the kernel is never told that it is dead, and what it
+//! leaves behind is whatever it had done by the call before. That is why shared memory is reached by calls and
+//! not through a reference: between a load and a swap another process may run, and must be able to.
 //!
 //! **What every system must do, and a check may rely on:**
 //!
@@ -288,4 +297,167 @@ mod tests {
         assert_eq!(file.compare(2, 2, &[]), Err(past));
         assert_eq!(file.compare(4, 0, &[]), Err(Fault::PastTheEnd { at: 4, len: 0, file: 3 }));
     }
+}
+
+/// Which lock.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Lock {
+    /// The writer lock: held by the one process that appends to the journal.
+    Writer,
+    /// The recovery lock: held by an opener while it asks whether anyone is there, and while it recovers.
+    Recovery,
+    /// This process's own lock, which it holds exclusively for as long as it has the database open.
+    Own,
+    /// The own lock of the process of this number. It is only ever tried, shared and without waiting, to ask
+    /// whether that process is there.
+    Of(u64),
+}
+
+/// How a lock is held.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum How {
+    /// With any number of others that hold it so.
+    Shared,
+    /// Alone.
+    Exclusive,
+}
+
+/// The lock file's memory: words that every process with the database open reads and writes, and nothing else.
+///
+/// A word is reached only by these calls, each of which is whole: no other process's call falls inside one.
+/// Between two of them any number of other processes' calls may fall, which is the point of there being a
+/// [`Shared::swap`].
+///
+/// **What every system must do:**
+///
+/// - The memory is one for all the processes that have the database open on one machine, for as long as any of
+///   them does. A process that dies leaves it as it was at that process's last call.
+/// - After every process is gone and the machine has restarted, it holds anything: zeros, or what some of it
+///   was at some time. The kernel does not read it then before it has written it (`docs/design.md`, Opening).
+/// - A word that does not exist is a fault of the kernel's, not of the system's: it panics.
+pub trait Shared {
+    /// How many words there are.
+    fn words(&self) -> usize;
+    /// What a word holds.
+    fn load(&self, word: usize) -> u64;
+    /// Make a word hold `value`.
+    fn store(&self, word: usize, value: u64);
+    /// Make a word hold `new` if it holds `current`, and say what it held: `Ok` if that was `current` and the
+    /// word was changed, `Err` if it was something else and the word is as it was.
+    ///
+    /// # Errors
+    ///
+    /// What the word held, when that was not `current`.
+    fn swap(&self, word: usize, current: u64, new: u64) -> Result<u64, u64>;
+    /// Add to a word, wrapping, and say what it held before.
+    fn add(&self, word: usize, more: u64) -> u64;
+}
+
+/// One process's hold on one database: its files, the directory they are in, the lock file, locks, a wait and a
+/// clock.
+///
+/// The database is a directory the system knows and the kernel does not. The kernel asks for a file by what it
+/// is, the data file or a journal segment by its number, and is never given a path.
+///
+/// **What every system must do, and a check may rely on:**
+///
+/// - **A file handed out is this process's descriptor of a file every process shares.** What one process
+///   writes another reads. A sync that fails is told to each descriptor that was open when what it could not
+///   write was written, once, and to none opened after: that is what Linux does, and the design's rule for
+///   whose sync is believed rests on it.
+/// - **A segment exists once it is made, and is gone once it is deleted, for every process at once.** Neither
+///   outlasts a loss of power until [`System::sync_directory`] has returned: before that a segment made may be
+///   gone and one deleted may be back, each on its own.
+/// - **A lock is held from the call that gave it until it is unlocked or its process is gone.** A dead
+///   process's locks are let go by the system at some later time, each on its own, in no order.
+/// - **A lock that is waited for is given to each that waits**, at some time, however often others take it and
+///   let it go in between. No system promises this in writing; the design assumes it and says so.
+/// - **[`System::wait`] may return for no reason.** Whoever waits looks at the word again.
+/// - **[`System::now`] never goes back**, and is the same clock for every process on the machine.
+pub trait System {
+    /// A descriptor of a file.
+    type File: File;
+    /// The lock file's memory.
+    type Shared: Shared;
+
+    /// The data file, made if it is not there.
+    ///
+    /// # Errors
+    ///
+    /// What the system could not do.
+    fn data(&mut self) -> Result<Self::File, Fault>;
+
+    /// The numbers of the journal segments there are, in order.
+    ///
+    /// # Errors
+    ///
+    /// What the system could not do.
+    fn segments(&self) -> Result<alloc::vec::Vec<u64>, Fault>;
+
+    /// The journal segment of a number: made, with no bytes, if `make` and it is not there. Nothing, if it is
+    /// not there and is not to be made.
+    ///
+    /// # Errors
+    ///
+    /// What the system could not do.
+    fn segment(&mut self, number: u64, make: bool) -> Result<Option<Self::File>, Fault>;
+
+    /// Delete a journal segment. One that is not there is no fault.
+    ///
+    /// # Errors
+    ///
+    /// What the system could not do.
+    fn delete_segment(&mut self, number: u64) -> Result<(), Fault>;
+
+    /// Make every segment made stay made and every segment deleted stay gone, across a loss of power.
+    ///
+    /// # Errors
+    ///
+    /// What the system could not do. The directory is then as a failed [`File::sync`] leaves a file: nothing
+    /// is known of what stayed.
+    fn sync_directory(&mut self) -> Result<(), Fault>;
+
+    /// The lock file's memory.
+    ///
+    /// # Errors
+    ///
+    /// What the system could not do.
+    fn shared(&mut self) -> Result<Self::Shared, Fault>;
+
+    /// Take a lock, and say whether it was given. With `wait`, the call returns only once it is given: the
+    /// process sleeps until then, and is not run. Without, it returns at once, and `false` is that another
+    /// holds it in a way that refuses this.
+    ///
+    /// A lock this process holds is not taken twice: asking again for one it holds, in the way it holds it, is
+    /// given and changes nothing, and asking for it the other way changes how it is held or is refused.
+    ///
+    /// # Errors
+    ///
+    /// What the system could not do.
+    fn lock(&mut self, which: Lock, how: How, wait: bool) -> Result<bool, Fault>;
+
+    /// Let a lock go. One that is not held is no fault.
+    ///
+    /// # Errors
+    ///
+    /// What the system could not do.
+    fn unlock(&mut self, which: Lock) -> Result<(), Fault>;
+
+    /// Sleep while a word of the lock file's memory holds `while_it_holds`: return once it holds something
+    /// else, or has been [woken](System::wake), or for no reason.
+    ///
+    /// # Errors
+    ///
+    /// What the system could not do.
+    fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault>;
+
+    /// Wake every process that waits on a word.
+    ///
+    /// # Errors
+    ///
+    /// What the system could not do.
+    fn wake(&self, word: usize) -> Result<(), Fault>;
+
+    /// The time, in milliseconds from some moment the system chooses. Only the difference of two is anything.
+    fn now(&self) -> u64;
 }
