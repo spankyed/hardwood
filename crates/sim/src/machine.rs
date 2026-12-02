@@ -50,6 +50,14 @@ pub trait Turns: Send + Sync {
     /// The process cannot go on until `ready` says it can. A schedule runs others until it does, or never comes
     /// back. It may also come back before, as a wait may for no reason: whoever sleeps looks again.
     fn sleep(&self, machine: &Machine, process: u64, ready: &dyn Fn(&Machine) -> bool);
+
+    /// The process is about to write `sectors` sectors' worth. If it dies in that write, how many of them the
+    /// system had taken when it did: the write is then torn where the process left it, and the process's next turn
+    /// is its death. Nothing, for a write that is whole.
+    fn dies_writing(&self, machine: &Machine, process: u64, sectors: usize) -> Option<usize> {
+        let _ = (machine, process, sectors);
+        None
+    }
 }
 
 /// No schedule: one process at a time, run by whoever called it.
@@ -57,7 +65,12 @@ struct AtOnce;
 
 impl Turns for AtOnce {
     fn turn(&self, machine: &Machine, process: u64) {
-        assert!(machine.is_alive(process), "process {process} is dead, and a call of it was run");
+        // A dead process's code runs again only as its thread is unwound after a run, and then each call does
+        // nothing: see `Process`.
+        assert!(
+            machine.is_alive(process) || std::thread::panicking(),
+            "process {process} is dead, and a call of it was run"
+        );
     }
 
     fn sleep(&self, machine: &Machine, process: u64, ready: &dyn Fn(&Machine) -> bool) {
@@ -152,6 +165,12 @@ impl Machine {
             restarts: 0,
         };
         Machine { state: Arc::new(Mutex::new(state)), turns }
+    }
+
+    /// The same machine, its processes from here run as `turns` says.
+    #[must_use]
+    pub fn with_turns(&self, turns: Arc<dyn Turns>) -> Machine {
+        Machine { state: Arc::clone(&self.state), turns }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -357,9 +376,12 @@ impl Process {
         &self.machine
     }
 
-    /// Its turn to make a call.
-    fn turn(&self) {
+    /// Its turn to make a call, and whether it lives to make it. A dead process's thread is unwound once a run is
+    /// over, and what that runs of the kernel (a `Drop`) must change nothing: each call of a dead process does
+    /// nothing and answers a fault.
+    fn turn(&self) -> bool {
         self.machine.turns.turn(&self.machine, self.number);
+        self.machine.is_alive(self.number)
     }
 
     fn held(&self, which: Lock) -> Held {
@@ -383,7 +405,9 @@ impl System for Process {
     type Shared = Words;
 
     fn data(&mut self) -> Result<Descriptor, Fault> {
-        self.turn();
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
         let at = {
             let mut state = self.machine.state();
             match state.names.get(&Name::Data).copied() {
@@ -400,7 +424,9 @@ impl System for Process {
     }
 
     fn segments(&self) -> Result<Vec<u64>, Fault> {
-        self.turn();
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
         let state = self.machine.state();
         let numbers = state.names.keys().filter_map(|name| match name {
             Name::Segment(number) => Some(*number),
@@ -410,7 +436,9 @@ impl System for Process {
     }
 
     fn segment(&mut self, number: u64, make: bool) -> Result<Option<Descriptor>, Fault> {
-        self.turn();
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
         let at = {
             let mut state = self.machine.state();
             match state.names.get(&Name::Segment(number)).copied() {
@@ -428,13 +456,17 @@ impl System for Process {
     }
 
     fn delete_segment(&mut self, number: u64) -> Result<(), Fault> {
-        self.turn();
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
         self.machine.state().name(Name::Segment(number), None);
         Ok(())
     }
 
     fn sync_directory(&mut self) -> Result<(), Fault> {
-        self.turn();
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
         let mut state = self.machine.state();
         state.durable = state.names.clone();
         state.changed.clear();
@@ -442,7 +474,9 @@ impl System for Process {
     }
 
     fn shared(&mut self, words: usize) -> Result<Words, Fault> {
-        self.turn();
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
         let mut state = self.machine.state();
         match &state.shared {
             Some(there) if there.len() != words => {
@@ -459,7 +493,9 @@ impl System for Process {
     }
 
     fn others(&self) -> Result<Vec<u64>, Fault> {
-        self.turn();
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
         let state = self.machine.state();
         let numbers = state.names.keys().filter_map(|name| match name {
             Name::Own(number) if *number != self.number => Some(*number),
@@ -469,7 +505,9 @@ impl System for Process {
     }
 
     fn forget(&mut self, other: u64) -> Result<(), Fault> {
-        self.turn();
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
         let mut state = self.machine.state();
         assert!(
             state.holds(Held::Own(other), self.number).is_some(),
@@ -481,7 +519,9 @@ impl System for Process {
     }
 
     fn lock(&mut self, which: Lock, how: How, wait: bool) -> Result<bool, Fault> {
-        self.turn();
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
         let lock = self.held(which);
         {
             let state = self.machine.state();
@@ -502,11 +542,16 @@ impl System for Process {
                 }
             }
             self.machine.turns.sleep(&self.machine, self.number, &ready);
+            if !self.machine.is_alive(self.number) {
+                return Err(Fault::Io(EIO));
+            }
         }
     }
 
     fn unlock(&mut self, which: Lock) -> Result<(), Fault> {
-        self.turn();
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
         let lock = self.held(which);
         if let Some(holders) = self.machine.state().locks.get_mut(&lock) {
             holders.retain(|(holder, _)| *holder != self.number);
@@ -515,7 +560,9 @@ impl System for Process {
     }
 
     fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
-        self.turn();
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
         let woken = self.machine.state().woken.get(&word).copied().unwrap_or(0);
         let ready = move |machine: &Machine| {
             let state = machine.state();
@@ -529,13 +576,15 @@ impl System for Process {
     }
 
     fn wake(&self, word: usize) -> Result<(), Fault> {
-        self.turn();
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
         *self.machine.state().woken.entry(word).or_default() += 1;
         Ok(())
     }
 
     fn now(&self) -> u64 {
-        self.turn();
+        let _ = self.turn();
         self.machine.state().clock
     }
 }
@@ -550,36 +599,70 @@ pub struct Descriptor {
 }
 
 impl Descriptor {
-    fn turn(&self) {
+    /// As [`Process`]'s: whether its process lives to make the call.
+    fn turn(&self) -> bool {
         self.machine.turns.turn(&self.machine, self.process);
+        self.machine.is_alive(self.process)
     }
 }
 
 impl File for Descriptor {
     fn len(&self) -> u64 {
-        self.turn();
+        if !self.turn() {
+            return 0;
+        }
         self.machine.state().file(self.at).file.len()
     }
 
     fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
-        self.turn();
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
         self.machine.state().file(self.at).file.copy_out(at, into)
     }
 
+    /// A process that dies in a write leaves it torn where it was: the sectors the system had taken are written,
+    /// and the rest are not.
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
-        self.turn();
-        self.machine.state().file(self.at).file.write(at, bytes)
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
+        let sector = crate::SECTOR as u64;
+        let sectors =
+            if bytes.is_empty() { 0 } else { ((at + bytes.len() as u64 - 1) / sector - at / sector + 1) as usize };
+        let taken =
+            if sectors > 1 { self.machine.turns.dies_writing(&self.machine, self.process, sectors) } else { None };
+        let Some(taken) = taken else {
+            return self.machine.state().file(self.at).file.write(at, bytes);
+        };
+        // What lies in the first `taken` sectors the write reaches is written; the process then dies.
+        let end = ((at / sector + taken as u64) * sector).min(at + bytes.len() as u64);
+        let kept = (end - at) as usize;
+        {
+            let mut state = self.machine.state();
+            let file = &mut state.file(self.at).file;
+            if Fault::past_the_end(at, bytes.len(), file.len()).is_none() && kept > 0 {
+                let _ = file.write(at, &bytes[..kept]);
+            }
+        }
+        self.machine.kill(self.process);
+        let _ = self.turn();
+        Err(Fault::Io(EIO))
     }
 
     fn grow(&mut self, len: u64) -> Result<(), Fault> {
-        self.turn();
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
         self.machine.state().file(self.at).file.grow(len)
     }
 
     /// A sync that fails is told to the descriptor that asked and to every other open then, each once: a
     /// descriptor that syncs after a failure it has not been told of is told of it, whatever its own sync did.
     fn sync(&mut self) -> Result<(), Fault> {
-        self.turn();
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
         let mut state = self.machine.state();
         let stored = state.file(self.at);
         match stored.file.sync() {
@@ -604,8 +687,12 @@ pub struct Words {
 }
 
 impl Words {
-    fn with<T>(&self, word: usize, then: impl FnOnce(&mut u64) -> T) -> T {
+    /// A call on a word, or what a dead process is answered.
+    fn with<T>(&self, word: usize, dead: T, then: impl FnOnce(&mut u64) -> T) -> T {
         self.machine.turns.turn(&self.machine, self.process);
+        if !self.machine.is_alive(self.process) {
+            return dead;
+        }
         let mut state = self.machine.state();
         let words = state.shared.as_mut().expect("the memory was made when it was handed out");
         let held = words.len();
@@ -616,19 +703,22 @@ impl Words {
 impl Shared for Words {
     fn words(&self) -> usize {
         self.machine.turns.turn(&self.machine, self.process);
+        if !self.machine.is_alive(self.process) {
+            return 0;
+        }
         self.machine.state().shared.as_ref().map_or(0, Vec::len)
     }
 
     fn load(&self, word: usize) -> u64 {
-        self.with(word, |held| *held)
+        self.with(word, 0, |held| *held)
     }
 
     fn store(&self, word: usize, value: u64) {
-        self.with(word, |held| *held = value);
+        self.with(word, (), |held| *held = value);
     }
 
     fn swap(&self, word: usize, current: u64, new: u64) -> Result<u64, u64> {
-        self.with(word, |held| {
+        self.with(word, Err(0), |held| {
             if *held == current {
                 *held = new;
                 Ok(current)
@@ -639,7 +729,7 @@ impl Shared for Words {
     }
 
     fn add(&self, word: usize, more: u64) -> u64 {
-        self.with(word, |held| {
+        self.with(word, 0, |held| {
             let was = *held;
             *held = was.wrapping_add(more);
             was
