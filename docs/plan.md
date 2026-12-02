@@ -14,9 +14,10 @@ pass on Linux, macOS and Windows (`crates/probes`), and its nine readings in `re
 [what the readings found](#what-the-readings-found).
 
 Nothing of the kernel has been benchmarked: it is written to be right before it is fast, and what that leaves is
-in [Owed](#owed). Every speed claim for it is still a consequence of the design. What stage 0 has replaced with numbers is the other side of each: what LMDB costs as elmdb v2 uses it.
+in [Owed](#owed). Every speed claim for it is still a consequence of the design. What stage 0 has replaced with
+numbers is the other side of each: what LMDB costs as elmdb v2 uses it.
 
-The design has had one independent adversarial review and no implementation. That review found the first draft
+The design has had one independent adversarial review, and of its implementation the first stage. That review found the first draft
 unsound in six places: large commits, big values under replay, stamps under structural change, reissued sequence
 numbers, index trees across a recovery, and the text tail as a read set. Each was fixed in the design.
 
@@ -271,7 +272,7 @@ content hash is a check made at run time, not an ordering, so no model has it.
 ## Stage 1
 
 The gate: the tree matches an ordered-map reference and LMDB on random operations; the load-level fuzzer and the
-mutation gate are clean. Its seventeen claims are in [claims.md](claims.md), each with what holds it.
+mutation gate are clean. Its twenty claims are in [claims.md](claims.md), each with what holds it.
 
 ### What was built
 
@@ -357,9 +358,11 @@ By the mutants, once every one of the format's and the kernel's was run against 
 What is left stands in `mutants/let-stand.txt`, each with why: loops that never end, equivalents, costs, and
 two that change a field nothing reads until stage 3.
 
-A check is not evidence until a planted fault has failed it. The walk, the check of runs, the fuzz body and LMDB
-as a subject were each run on a copy with a fault put in before they were believed, and the implementer's own
-tests of space and of joining were held the same way, by hand.
+A check is not evidence until a planted fault has failed it. Each of these failed by a fault put in before it
+was believed: the harness, the oldest of them, by eight wrong subjects that each had to be found and shrunk;
+the walk by a test that damages the file it walks; LMDB as a subject by a kernel made wrong in the test; the
+check of runs and the fuzz body on copies with a fault planted; and the implementer's own tests of space and
+of joining by mutants applied by hand and taken back.
 
 What agreed without a finding, which is also a result: every encoder with bytes written by hand from its
 description; CRC32C with RFC 3720's vectors and with one written a bit at a time, at every length to three pages;
