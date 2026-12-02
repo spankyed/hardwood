@@ -23,11 +23,15 @@ const PAGE: u32 = 4096;
 const TREE: &[u8] = b"t";
 
 type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
+/// What a run gives: each read with the number its slot held and the commit it was of, what each commit left,
+/// and how each process ended.
+type Ran = (Vec<(Seq, Seq, Asked)>, BTreeMap<Seq, Rows>, Vec<Ended>);
 
 /// What one read asked and was answered.
 enum Asked {
     Get(Vec<u8>, Result<Option<Vec<u8>>, Error>),
-    Scan(Vec<u8>, Result<Vec<(Vec<u8>, Vec<u8>)>, Error>),
+    Scan(Vec<u8>, Result<Pairs, Error>),
 }
 
 fn key(n: u64) -> Vec<u8> {
@@ -36,7 +40,7 @@ fn key(n: u64) -> Vec<u8> {
 
 /// Run one seed: what each read answered, with the commit it was of and the number its slot held, and what each
 /// commit left.
-fn run(seed: u64) -> (Vec<(Seq, Seq, Asked)>, BTreeMap<Seq, Rows>, Vec<Ended>) {
+fn run(seed: u64) -> Ran {
     let machine = Machine::new();
     let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
     let mut rows = Rows::new();
