@@ -64,8 +64,10 @@ fn run(seed: u64) -> Ran {
         let mut drawn = Drawn::new(seed ^ 0x5717);
         let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
         hold.set_lease(1);
-        for _ in 0..60 {
-            if drawn.once_in(4) {
+        for _ in 0..120 {
+            // Checkpoints often: until two have passed it, a snapshot is held back by the checkpoint before
+            // the newest anyway, and only the readers' slots keep its pages after that.
+            if drawn.once_in(2) {
                 let _ = hold.checkpoint();
                 continue;
             }
@@ -108,10 +110,10 @@ fn run(seed: u64) -> Ran {
         parts.push(Box::new(move |process: &mut Process| {
             let mut drawn = Drawn::new(seed.wrapping_mul(31) ^ reader);
             let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
-            for _ in 0..8 {
+            for _ in 0..4 {
                 let Ok(mut snapshot) = hold.read() else { continue };
                 // Held for many reads, so that commits, checkpoints and the clock pass while it is.
-                for _ in 0..4 + drawn.below(12) {
+                for _ in 0..10 + drawn.below(40) {
                     let asked = if drawn.once_in(3) {
                         let from = key(drawn.below(30));
                         let range = (Bound::Included(from.clone()), Bound::Unbounded);
