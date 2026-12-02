@@ -26,8 +26,11 @@ fn lift(key: &[u8], value: &[u8]) -> u128 {
     u128::from_le_bytes(hardwood_format::hash::Blake3::of(&[key, value].concat()))
 }
 
+/// Each tree's name and its rows in order.
+type Trees = Vec<(Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>)>;
+
 /// Every tree the hold's newest commit has, and its rows in order.
-fn state_of(hold: &mut Hold<Process>) -> Vec<(Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>)> {
+fn state_of(hold: &mut Hold<Process>) -> Trees {
     let db = hold.tree();
     let names = db.trees(At::Newest).expect("the trees are listed");
     // A name that begins with a zero byte is the kernel's own (the epochs tree), which the door does not show.
@@ -43,7 +46,7 @@ fn state_of(hold: &mut Hold<Process>) -> Vec<(Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>)>
 }
 
 /// What the reference says commit `number` left, in the same form.
-fn reference_state(reference: &Reference, number: u64) -> Vec<(Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>)> {
+fn reference_state(reference: &Reference, number: u64) -> Trees {
     let state = reference.state(number).expect("a commit a crash may open to");
     state.into_iter().map(|(name, _, rows)| (name, rows)).collect()
 }
