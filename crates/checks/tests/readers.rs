@@ -67,7 +67,7 @@ fn run(seed: u64) -> Ran {
         let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
         // Half the seeds with a lease no reader outlives, so that only the readers' slots keep their pages; half
         // with one every reader does, so that readers are expired.
-        hold.set_lease(if seed % 2 == 0 { u64::MAX / 4 } else { 1 });
+        hold.set_lease(if seed.is_multiple_of(2) { u64::MAX / 4 } else { 1 });
         for _ in 0..120 {
             // Checkpoints often: until two have passed it, a snapshot is held back by the checkpoint before
             // the newest anyway, and only the readers' slots keep its pages after that.
