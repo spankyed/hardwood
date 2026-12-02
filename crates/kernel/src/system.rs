@@ -173,6 +173,14 @@ pub enum Fault {
     },
     /// The system has no room for the file to grow.
     Full,
+    /// The lock file's memory is there with `has` words, and `asked` were asked for: it was made by a kernel that
+    /// lays it out otherwise.
+    Words {
+        /// How many were asked for.
+        asked: u64,
+        /// How many it has.
+        has: u64,
+    },
     /// The system failed, and this is its own code for how: an `errno`, or what `GetLastError` gave. The kernel
     /// reports it and decides nothing by it.
     Io(i32),
@@ -198,6 +206,9 @@ impl fmt::Display for Fault {
             Fault::PastTheEnd { at, len, file } => write!(f, "{len} bytes at {at} are not within a file of {file}"),
             Fault::Shrinks { len, file } => write!(f, "a file of {file} bytes cannot be made {len}"),
             Fault::Full => write!(f, "the system has no room"),
+            Fault::Words { asked, has } => {
+                write!(f, "the lock file's memory has {has} words, and {asked} were asked for")
+            }
             Fault::Io(code) => write!(f, "the system failed with {code}"),
         }
     }
@@ -335,6 +346,8 @@ pub enum How {
 /// - After every process is gone and the machine has restarted, it holds anything: zeros, or what some of it
 ///   was at some time. The kernel does not read it then before it has written it (`docs/design.md`, Opening).
 /// - A word that does not exist is a fault of the kernel's, not of the system's: it panics.
+/// - It is of use to the process it was handed to and to no other, and to that one only while it lives: a call
+///   through one whose process is gone does nothing and answers nothing that means anything.
 pub trait Shared {
     /// How many words there are.
     fn words(&self) -> usize;
@@ -365,11 +378,16 @@ pub trait Shared {
 ///   writes another reads. A sync that fails is told to each descriptor that was open when what it could not
 ///   write was written, once, and to none opened after: that is what Linux does, and the design's rule for
 ///   whose sync is believed rests on it.
-/// - **A segment exists once it is made, and is gone once it is deleted, for every process at once.** Neither
-///   outlasts a loss of power until [`System::sync_directory`] has returned: before that a segment made may be
-///   gone and one deleted may be back, each on its own.
+/// - **A file exists once it is made, and is gone once it is deleted, for every process at once.** Neither
+///   outlasts a loss of power until [`System::sync_directory`] has returned: before that a file made, the data
+///   file as much as a segment, may be gone, and a segment deleted may be back, each on its own.
+/// - **A segment deleted while a process has it open is still read through the descriptors open then**, as it
+///   was when it was deleted, and is not there for any call of [`System::segment`] after.
 /// - **A lock is held from the call that gave it until it is unlocked or its process is gone.** A dead
 ///   process's locks are let go by the system at some later time, each on its own, in no order.
+/// - **Each process has a number, [`System::me`], that no other process of this database has or ever had**: it
+///   is not the system's own number for the process, which is used again. Its own lock is a file of that number,
+///   which is what [`System::others`] finds and [`Lock::Of`] tries.
 /// - **A lock that is waited for is given to each that waits**, at some time, however often others take it and
 ///   let it go in between. No system promises this in writing; the design assumes it and says so.
 /// - **[`System::wait`] may return for no reason.** Whoever waits looks at the word again.
@@ -380,7 +398,8 @@ pub trait System {
     /// The lock file's memory.
     type Shared: Shared;
 
-    /// The data file, made if it is not there.
+    /// The data file, made if it is not there. Made, it stays across a loss of power only once
+    /// [`System::sync_directory`] has returned.
     ///
     /// # Errors
     ///
@@ -417,19 +436,44 @@ pub trait System {
     /// is known of what stayed.
     fn sync_directory(&mut self) -> Result<(), Fault>;
 
-    /// The lock file's memory.
+    /// The lock file's memory, of `words` words: made, all zero, if it is not there.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Words`] if it is there with another number of words, and what the system could not do.
+    fn shared(&mut self, words: usize) -> Result<Self::Shared, Fault>;
+
+    /// This process's number.
+    fn me(&self) -> u64;
+
+    /// The numbers of the processes whose own lock files are there, this one's not among them, in order. A
+    /// process that is gone is among them until its file is [forgotten](System::forget).
     ///
     /// # Errors
     ///
     /// What the system could not do.
-    fn shared(&mut self) -> Result<Self::Shared, Fault>;
+    fn others(&self) -> Result<alloc::vec::Vec<u64>, Fault>;
+
+    /// Delete the own lock file of a process that is gone: one whose lock [`Lock::Of`] was given to this
+    /// process, which holds it still. One that is not there is no fault.
+    ///
+    /// # Errors
+    ///
+    /// What the system could not do.
+    fn forget(&mut self, other: u64) -> Result<(), Fault>;
 
     /// Take a lock, and say whether it was given. With `wait`, the call returns only once it is given: the
     /// process sleeps until then, and is not run. Without, it returns at once, and `false` is that another
     /// holds it in a way that refuses this.
     ///
-    /// A lock this process holds is not taken twice: asking again for one it holds, in the way it holds it, is
-    /// given and changes nothing, and asking for it the other way changes how it is held or is refused.
+    /// A lock this process holds is not asked for again, in the way it is held or the other: the systems the
+    /// kernel runs on each do something else with that, one lets go and asks again, one changes it where it is,
+    /// one cannot, and two processes that each wait to hold alone what both hold shared wait for ever. The
+    /// design never needs it, so asking is a fault of the kernel's.
+    ///
+    /// # Panics
+    ///
+    /// If this process holds the lock.
     ///
     /// # Errors
     ///
