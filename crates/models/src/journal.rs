@@ -75,7 +75,7 @@ enum Kind {
     Commit(Id),
     /// The data file, synced, holds the tree as of this commit. It carries that commit's sequence number and roots.
     Checkpoint(Id),
-    /// A session starts.
+    /// A session starts. It numbers nothing: the epoch is durable before anything of it is numbered.
     Epoch,
     /// The journal goes on in the next segment. Whatever this segment holds after it is not read.
     Seal,
@@ -148,6 +148,11 @@ pub struct Protocol {
     /// it read carries. Without this it publishes the checkpoint's commit, and the session's first sync finds the
     /// rest.
     pub durable_from_the_last_record: bool,
+    /// A session's epoch commit, which says where the epoch before it ended (`epochs.rs`), is its first commit
+    /// once its epoch record is synced, numbered in an epoch that is durable. Here that is the writer's first
+    /// commit of the session, as any other: nothing else distinguishes it in this model. Without the rule it is
+    /// appended with the record and numbered before the epoch is durable.
+    pub numbered_once_the_epoch_is_durable: bool,
     /// Recovery tries checkpoints newest commit first. Without this it tries them in the order their records
     /// lie, the last first, and a record can lie after one of a later commit.
     pub checkpoints_tried_by_commit: bool,
@@ -173,6 +178,7 @@ impl Protocol {
         read_from_the_newest_run: true,
         segments_made_one_at_a_time: true,
         durable_from_the_last_record: true,
+        numbered_once_the_epoch_is_durable: true,
         checkpoints_tried_by_commit: true,
         checkpoint_tree_verified: true,
     };
@@ -535,6 +541,11 @@ impl System {
     }
 
     /// Where the record of `kind` is in the live journal, before the tail.
+    /// Where the record of a commit is: a commit record, or an epoch commit's.
+    fn find_commit(&self, commit: Id) -> Option<(usize, usize)> {
+        self.find(Kind::Commit(commit))
+    }
+
     fn find(&self, kind: Kind) -> Option<(usize, usize)> {
         let (tail, end) = self.lock.tail;
         self.segments.iter().enumerate().take(tail + 1).rev().find_map(|(segment, held)| {
@@ -702,7 +713,7 @@ impl System {
         if self.within(self.lock.pin, commit) {
             self.lock.pin = commit;
         }
-        if let Some((segment, _)) = self.find(Kind::Commit(commit)) {
+        if let Some((segment, _)) = self.find_commit(commit) {
             self.deleted.extend(self.segments.drain(..segment));
             self.lock.tail.0 -= segment;
         }
@@ -903,6 +914,17 @@ impl Database {
                 if self.protocol.epoch_per_session {
                     system.lock.epoch = Some(newest + 1);
                     system.append(Kind::Epoch);
+                    // Without the rule, the epoch commit is appended with the record, numbered in an epoch that is
+                    // not yet durable, and published.
+                    if !self.protocol.numbered_once_the_epoch_is_durable {
+                        let prev = system.lock.committed;
+                        let seq = Seq { epoch: newest + 1, number: system.born(prev).seq.number + 1 };
+                        system.commits.push(Born { seq, prev });
+                        let id = system.commits.len() as Id;
+                        system.append(Kind::Commit(id));
+                        system.pages |= bit(id);
+                        system.lock.committed = id;
+                    }
                     system.lock.ready = !self.protocol.epoch_synced_before_first_commit;
                 } else {
                     system.lock.epoch = Some(newest);
@@ -910,7 +932,9 @@ impl Database {
                 }
             }
             Some(_) => {
-                let at = system.find(Kind::Epoch).expect("the session's record was appended");
+                // Through the epoch record, and the commit it publishes if that is after it (without the rule).
+                let record = system.find(Kind::Epoch).expect("the session's record was appended");
+                let at = system.find_commit(system.lock.committed).map_or(record, |commit| commit.max(record));
                 system.sync_through(at);
                 // Everything recovery replayed is before that record, so the sync covers it.
                 if system.within(system.lock.journal_durable, system.lock.committed) {
@@ -1229,7 +1253,7 @@ impl Parted for Database {
             Action::SyncEnd => {
                 let noted = system.syncer.take().expect("a sync is running");
                 // Everything written before the sync began is on disk. What was appended since may be or not.
-                if let Some(at) = system.find(Kind::Commit(noted)) {
+                if let Some(at) = system.find_commit(noted) {
                     system.sync_through(at);
                 }
                 let publish = if self.protocol.sync_publishes_what_it_noted { noted } else { system.lock.committed };
@@ -1311,6 +1335,12 @@ impl Parted for Database {
                 ghost.unsynced_since_recovery = false;
                 ghost.acknowledge(after);
             }
+            // Without the rule, an epoch commit appended with the record: no records before it, and published.
+            Action::Start if after.commits.len() > before.commits.len() => {
+                ghost.parts.push(0);
+                ghost.seen = after.lock.committed;
+            }
+
             Action::SyncEnd | Action::Checkpoint(_, CheckpointStep::SyncJournal) => {
                 ghost.unsynced_since_recovery = false;
                 ghost.acknowledge(after);
@@ -2183,5 +2213,14 @@ mod tests {
             )
             .run();
         assert!(matches!(report.finding, Finding::Unreached { .. }), "{report}");
+    }
+
+    /// An epoch commit numbered before its epoch is durable is a number a loss of power can take, and the next
+    /// session, finding no record of that epoch, begins it again and gives the number to another commit.
+    #[test]
+    fn an_epoch_commit_numbered_before_its_epoch_is_durable_is_a_number_issued_twice() {
+        let bounds = Bounds { commits: 2, power_losses: 2, ..NONE };
+        let database = without(|rules| rules.numbered_once_the_epoch_is_durable = false, bounds);
+        assert_eq!(broken(check(&database).run()), "no sequence number is issued twice");
     }
 }
