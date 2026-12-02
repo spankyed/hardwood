@@ -28,8 +28,12 @@
 //! **Opening** (design.md, Recovery) joins a session somebody has open, or recovers a database nobody has: from
 //! the newest checkpoint whose tree verifies or the one before, replaying the journal after it.
 //!
-//! What is not here yet: a transaction too large for one record (K9), readers by the root word (K7), recovery
-//! with processes attached after a failed sync (K8), and an epoch whose places run out (owed).
+//! **A reader** holds a snapshot by a slot of its own (`readers`), and reads the commit the root word names
+//! through a tree of its own; a writer looks at every slot once a transaction, under the writer lock, before it
+//! reuses anything, and holds back what the oldest reader reads.
+//!
+//! What is not here yet: a transaction too large for one record (K9), recovery with processes attached after a
+//! failed sync (K8), and an epoch whose places run out (owed).
 
 use alloc::vec::Vec;
 use core::fmt;
