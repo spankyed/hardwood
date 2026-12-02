@@ -13,8 +13,9 @@ use windows_sys::Win32::Foundation::{
     ERROR_IO_PENDING, ERROR_LOCK_VIOLATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, UnlockFileEx,
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FlushFileBuffers, GetFileInformationByHandle, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    UnlockFileEx,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Memory::{
@@ -63,6 +64,29 @@ pub(crate) fn write_at(file: &File, mut bytes: &[u8], mut at: u64) -> io::Result
         }
     }
     Ok(())
+}
+
+/// Which file an open is of: its volume and its index on it, as the system has them.
+fn identity(file: &File) -> io::Result<(u32, u32, u32)> {
+    // SAFETY: all zeroes is a `BY_HANDLE_FILE_INFORMATION`, which the call only writes.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for as long as `file` is borrowed, and `info` outlives the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+}
+
+/// Whether `path` names the file `file` is an open of: the same volume and file index. A file deleted while open may
+/// keep its name until its last handle closes, and cannot be opened again under it, which is no name for it.
+pub(crate) fn same(file: &File, path: &Path) -> io::Result<bool> {
+    let named = match options().read(true).open(path) {
+        Ok(named) => named,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.raw_os_error().map(|code| code as u32) == Some(ERROR_ACCESS_DENIED) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(identity(&named)? == identity(file)?)
 }
 
 /// Flush the directory's own entries, where the file system allows a directory to be flushed: on NTFS a file made or

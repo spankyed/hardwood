@@ -35,7 +35,9 @@
 //! one: an own file is made only if its name is new, so two processes never have one number while both are there,
 //! and a number used before is drawn again only by chance of one in 2^64. The file is made as `own-<n>.new`, which
 //! nobody lists, and is given its own name, by a link, once its lock is first held: found under it, it is always
-//! locked by a live process or left by a gone one, and never there unlocked while its process is starting.
+//! locked by a live process or left by a gone one, and never there unlocked while its process is starting. The
+//! `.new` is locked from when it is made; one another opener can lock is a dead starter's, and it removes it,
+//! while holding its lock, so that a starter that locks after finds the name gone and draws again.
 
 #![cfg(any(unix, windows))]
 
@@ -216,17 +218,25 @@ impl Directory {
         fs::create_dir_all(dir)?;
         // Made under a name nobody lists, and given its own once its lock is held (`lock`): under its own name
         // unlocked, it would be a gone process's to anyone who asked, and forgotten.
+        // Locked as soon as it is made, so that a `.new` that another can lock is a dead starter's. A tidier that
+        // locked it first removes it before it lets go, so the starter, once it holds the lock, finds whether the
+        // name is still its file's, and draws again if not.
         let (me, file) = loop {
             let number = drawn();
             if dir.join(own(number)).exists() {
                 continue;
             }
-            match os::options().read(true).write(true).create_new(true).open(dir.join(unnamed(number))) {
-                Ok(file) => break (number, file),
+            let path = dir.join(unnamed(number));
+            let file = match os::options().read(true).write(true).create_new(true).open(&path) {
+                Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
+            };
+            if os::take(&file, false, false)? && os::same(&file, &path)? {
+                break (number, file);
             }
         };
+        tidy(dir, me)?;
         let opens = HashMap::from([(Lock::Own, file)]);
         Ok(Directory { dir: dir.to_path_buf(), me, named: false, opens, held: HashSet::new(), lock: None })
     }
@@ -265,6 +275,39 @@ impl Directory {
         }
         Ok(self.opens.get(&which))
     }
+}
+
+/// Remove every own file still unnamed that is not this process's and whose lock is free: its starter died
+/// before it took its own lock. It is removed while its lock is held, so that a starter that locks it after finds
+/// its name gone and draws again.
+fn tidy(dir: &Path, me: u64) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let Some(number) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("own-")?.strip_suffix(".new").map(str::to_owned))
+            .and_then(|hex| u64::from_str_radix(&hex, 16).ok())
+        else {
+            continue;
+        };
+        if number == me {
+            continue;
+        }
+        let path = dir.join(unnamed(number));
+        let file = match os::options().read(true).write(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if os::take(&file, true, false)? {
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+            os::unlock(&file)?;
+        }
+    }
+    Ok(())
 }
 
 fn own(number: u64) -> String {
@@ -410,11 +453,13 @@ impl System for Directory {
 
     fn lock(&mut self, which: Lock, how: How, wait: bool) -> Result<bool, Fault> {
         assert!(!self.held.contains(&which), "{which:?} is asked for by the process that holds it");
+        // Its own file is locked from when it was made: taking its lock gives it its name, and asks nothing more.
+        let made_locked = which == Lock::Own && !self.named;
         let Some(file) = self.open_of(which).map_err(|error| fault(&error))? else {
             // An own file listed and gone when it is opened belonged to a process that has closed: free.
             return Ok(true);
         };
-        let taken = os::take(file, how == How::Shared, wait).map_err(|error| fault(&error))?;
+        let taken = made_locked || os::take(file, how == How::Shared, wait).map_err(|error| fault(&error))?;
         if taken {
             self.held.insert(which);
             if which == Lock::Own && !self.named {
