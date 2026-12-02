@@ -1042,7 +1042,6 @@ impl<F: File> Db<F> {
         range: &Range,
         low: &[u8],
         high: Option<&[u8]>,
-        leftmost: bool,
     ) -> Result<u64, Error> {
         if let Node::Page(child) = node {
             *node = self.load(child, level)?;
@@ -1058,25 +1057,21 @@ impl<F: File> Db<F> {
             Node::Branch(entries, _) => {
                 let entries = Rc::make_mut(entries);
                 let (mut gone, mut at) = (0, 0);
-                // The first entry stays the first while it is there, so what is leftmost is found again each time.
-                let mut is_first = leftmost;
                 while at < entries.len() {
                     let below = if at == 0 { low.to_vec() } else { entries[at].0.clone() };
                     let above =
                         entries.get(at + 1).map(|(separator, _)| separator.clone()).or(high.map(<[u8]>::to_vec));
-                    let first = is_first && at == 0;
-                    let all =
-                        covers(range, &below, above.as_deref()) && (!first || matches!(range.0, Bound::Unbounded));
+                    // What the first entry's keys lie above is what was handed down, which for the leftmost of a
+                    // tree is no key at all: so nothing more is asked of the leftmost than of the rest.
+                    let all = covers(range, &below, above.as_deref());
                     match &entries[at].1 {
                         Node::Page(child) if all => {
                             gone += child.count;
                             entries.remove(at);
-                            // What comes after is no longer the leftmost of anything, and neither is its page.
-                            is_first = false;
                             continue;
                         }
-                        _ if !first && misses(range, &below, above.as_deref()) => {}
-                        _ => gone += self.cut(&mut entries[at].1, level - 1, range, &below, above.as_deref(), first)?,
+                        _ if misses(range, &below, above.as_deref()) => {}
+                        _ => gone += self.cut(&mut entries[at].1, level - 1, range, &below, above.as_deref())?,
                     }
                     at += 1;
                 }
@@ -1286,7 +1281,7 @@ impl<F: File> Db<F> {
                     // A cut takes pages out as it goes and reads others. It is made of a copy, which shares
                     // every node it does not change and is the tree only once the cut is whole.
                     let mut cut = root.clone();
-                    let gone = db.cut(&mut cut, height, range, &[], None, true)?;
+                    let gone = db.cut(&mut cut, height, range, &[], None)?;
                     *root = cut;
                     Ok(gone)
                 }
