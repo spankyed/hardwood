@@ -1,0 +1,342 @@
+//! The journal over the simulated machine: what is appended is read back in order across seals, what was
+//! synced is there after a crash and what is read is a prefix of what was appended, nothing past the tail is
+//! read, and reading starts at the newest run of segments.
+use hardwood_format::file::Database;
+use hardwood_format::journal::{Kind, Op, Record, Segment};
+use hardwood_format::seq::Seq;
+use hardwood_sim::machine::{Machine, Name, Process};
+
+use hardwood_kernel::journal::{Error, Journal, LEAST, Place, SEAL};
+use hardwood_kernel::system::{File, System};
+
+const WHICH: Database = [7; 16];
+const OTHER: Database = [8; 16];
+
+/// A value that fills about a fifth of a segment, so a few records move the journal on.
+const FIFTH: usize = (LEAST / 5) as usize;
+
+fn put(value: &[u8]) -> [Op<'_>; 1] {
+    [Op::Put { tree: b"t", key: b"k", value }]
+}
+
+fn commit(n: u32) -> Kind {
+    Kind::Commit { seq: Seq::new(1, n), content: [n as u8; 16] }
+}
+
+/// What reading the journal from where it is gives: each record's kind, place and first value's length.
+fn read_all(journal: &mut Journal<<Process as System>::File>, process: &mut Process) -> Vec<(Place, Kind, usize)> {
+    let mut reading = journal.read();
+    let mut read = Vec::new();
+    while let Some((place, record)) = reading.next(process).expect("the system answers") {
+        let len = match record.ops().next() {
+            Some(Op::Put { value, .. }) => value.len(),
+            _ => 0,
+        };
+        read.push((place, record.kind, len));
+    }
+    let (tail, chain) = reading.end();
+    journal.at(tail, chain);
+    read
+}
+
+/// The commits among what was read, by their number.
+fn commits(read: &[(Place, Kind, usize)]) -> Vec<u32> {
+    read.iter()
+        .filter_map(|(_, kind, _)| match kind {
+            Kind::Commit { seq, .. } => Some(seq.place()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_new_journal_is_one_segment_made_and_synced_with_nothing_in_it() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    assert_eq!((journal.tail(), journal.chain()), (Place::head(0), None));
+    let synced = machine.synced(Name::Segment(0)).expect("it is there");
+    assert_eq!(synced.len() as u64, LEAST);
+    assert_eq!(Segment::from_bytes(&synced), Ok(Segment { database: WHICH, number: 0 }));
+    machine.restart(1);
+    let mut process = machine.process();
+    let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    assert!(read_all(&mut journal, &mut process).is_empty());
+    assert_eq!((journal.tail(), journal.chain()), (Place::head(0), None));
+}
+
+#[test]
+fn records_are_read_back_in_order_across_seals_and_the_tail_is_where_reading_ends() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    let value = vec![3; FIFTH];
+    let mut places = Vec::new();
+    for n in 1..=12 {
+        places.push(journal.append(&mut process, commit(n), 1, Seq::NONE, &put(&value)).expect("it is appended"));
+    }
+    let (tail, chain) = (journal.tail(), journal.chain());
+    // Four records a segment, the fifth leaving no room for a seal.
+    assert_eq!(places.iter().map(|place| place.segment).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2]);
+    assert_eq!(places[4], Place::head(1));
+    let mut process = machine.process();
+    let mut again = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    let read = read_all(&mut again, &mut process);
+    assert_eq!(commits(&read), (1..=12).collect::<Vec<_>>());
+    let seals: Vec<_> = read.iter().filter(|(_, kind, _)| matches!(kind, Kind::Seal { .. })).collect();
+    assert_eq!(
+        seals.iter().map(|(_, kind, _)| *kind).collect::<Vec<_>>(),
+        [Kind::Seal { next: 1 }, Kind::Seal { next: 2 }]
+    );
+    let at: Vec<Place> =
+        read.iter().filter(|(_, kind, _)| matches!(kind, Kind::Commit { .. })).map(|(place, ..)| *place).collect();
+    assert_eq!(at, places);
+    assert!(read.iter().all(|(_, kind, len)| *len == FIFTH || matches!(kind, Kind::Seal { .. })));
+    assert_eq!((again.tail(), again.chain()), (tail, chain));
+    // Appended after, by this process, it is read after.
+    again.append(&mut process, commit(13), 1, Seq::NONE, &put(b"v")).expect("it is appended");
+    let mut process = machine.process();
+    let mut third = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    assert_eq!(commits(&read_all(&mut third, &mut process)), (1..=13).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_seal_is_appended_only_where_the_next_record_would_leave_no_room_for_one() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    // A record that leaves exactly a seal's room stays; one byte more goes on.
+    let header = Segment::BYTES as u64;
+    let fits = usize::try_from(LEAST - header - SEAL).expect("it fits") - 40 - 24 - 1 - 4 - 1 - 4 - 1 - 4;
+    let value = vec![1; fits];
+    assert_eq!(journal.append(&mut process, commit(1), 1, Seq::NONE, &put(&value)), Ok(Place::head(0)));
+    assert_eq!(journal.tail(), Place { segment: 0, at: LEAST - SEAL });
+    assert_eq!(journal.append(&mut process, commit(2), 1, Seq::NONE, &[]), Ok(Place::head(1)));
+    let mut process = machine.process();
+    let mut again = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    let read = read_all(&mut again, &mut process);
+    assert_eq!(read[1], (Place { segment: 0, at: LEAST - SEAL }, Kind::Seal { next: 1 }, 0));
+    assert_eq!(commits(&read), [1, 2]);
+}
+
+#[test]
+fn after_a_crash_what_was_synced_is_there_and_what_is_read_is_a_prefix_of_what_was_appended() {
+    // Large records move the journal across seals; a record smaller than a sector can outlive a crash without
+    // a sync, as a large one all but never does.
+    let (large, small) = (vec![5; FIFTH / 3], vec![5; 8]);
+    let (mut lost, mut kept) = (0, 0);
+    for seed in 0..80 {
+        let value = if seed % 2 == 0 { &large } else { &small };
+        let machine = Machine::new();
+        let mut process = machine.process();
+        let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+        let synced_through = 1 + (seed % 17) as u32;
+        for n in 1..=20 {
+            journal.append(&mut process, commit(n), 1, Seq::NONE, &put(value)).expect("it is appended");
+            if n == synced_through {
+                journal.sync().expect("it syncs");
+            }
+        }
+        machine.restart(seed);
+        let mut process = machine.process();
+        let mut again = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+        let read = commits(&read_all(&mut again, &mut process));
+        assert!(read.len() >= synced_through as usize, "seed {seed}: {read:?}");
+        assert_eq!(read, (1..=read.len() as u32).collect::<Vec<_>>(), "seed {seed}");
+        if read.len() < 20 {
+            lost += 1;
+        }
+        if read.len() > synced_through as usize {
+            kept += 1;
+        }
+        // Appending goes on from there, and reading after reads it after what survived.
+        again.append(&mut process, commit(99), 1, Seq::NONE, &put(b"v")).expect("it is appended");
+        let mut process = machine.process();
+        let mut third = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+        let mut expected = read.clone();
+        expected.push(99);
+        assert_eq!(commits(&read_all(&mut third, &mut process)), expected, "seed {seed}");
+    }
+    // A crash loses what was not synced, and keeps some of it too.
+    assert!(lost > 0 && kept > 0, "{lost} lost something, and {kept} kept something not synced");
+}
+
+#[test]
+fn what_is_past_the_tail_is_dead_and_written_over() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    journal.append(&mut process, commit(1), 1, Seq::NONE, &put(b"one")).expect("it is appended");
+    let (tail, chain) = (journal.tail(), journal.chain());
+    // A transaction of three records whose writer died before its commit: what a part follows is whole.
+    for _ in 0..3 {
+        journal.append(&mut process, Kind::Part, 1, Seq::NONE, &put(&[9; 64])).expect("it is appended");
+    }
+    // A writer that finds them reads them from the tail, and finds no commit.
+    journal.at(tail, chain);
+    let read = read_all(&mut journal, &mut process);
+    assert_eq!(read.iter().map(|(_, kind, _)| *kind).collect::<Vec<_>>(), [Kind::Part; 3]);
+    // So it goes back, and writes over them with something shorter.
+    journal.at(tail, chain);
+    journal.append(&mut process, commit(2), 1, Seq::NONE, &put(b"two")).expect("it is appended");
+    let mut process = machine.process();
+    let mut again = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    let read = read_all(&mut again, &mut process);
+    assert_eq!(commits(&read), [1, 2]);
+    assert_eq!(read.len(), 2, "the parts after the shorter commit are whole and follow nothing read");
+}
+
+#[test]
+fn a_transaction_gone_over_across_a_seal_leaves_nothing_read_in_the_segment_after() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    let value = vec![2; FIFTH];
+    for n in 1..=3 {
+        journal.append(&mut process, commit(n), 1, Seq::NONE, &put(&value)).expect("it is appended");
+    }
+    let (tail, chain) = (journal.tail(), journal.chain());
+    // Parts that seal the segment and go on into the next, then a death before the commit.
+    for _ in 0..3 {
+        journal.append(&mut process, Kind::Part, 1, Seq::NONE, &put(&value)).expect("it is appended");
+    }
+    assert_eq!(journal.tail().segment, 1);
+    journal.at(tail, chain);
+    journal.append(&mut process, commit(4), 1, Seq::NONE, &put(b"four")).expect("it is appended");
+    let mut process = machine.process();
+    let mut again = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    let read = read_all(&mut again, &mut process);
+    assert_eq!(commits(&read), [1, 2, 3, 4]);
+    assert_eq!(read.len(), 4);
+    assert_eq!(again.tail().segment, 0);
+    // The next to leave the segment seals it again and writes over the dead head of the one after.
+    for n in 5..=7 {
+        again.append(&mut process, commit(n), 1, Seq::NONE, &put(&value)).expect("it is appended");
+    }
+    let mut process = machine.process();
+    let mut third = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    assert_eq!(commits(&read_all(&mut third, &mut process)), (1..=7).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_segment_whose_making_was_cut_short_is_not_read_and_is_made_again() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    journal.append(&mut process, commit(1), 1, Seq::NONE, &put(b"one")).expect("it is appended");
+    // The next segment made, and nothing more: its header never written.
+    let made = process.segment(1, true).expect("the system answers").expect("it is made");
+    assert_eq!(made.len(), 0);
+    let mut process = machine.process();
+    let mut again = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    assert_eq!(commits(&read_all(&mut again, &mut process)), [1]);
+    let value = vec![4; FIFTH];
+    for n in 2..=6 {
+        again.append(&mut process, commit(n), 1, Seq::NONE, &put(&value)).expect("it is appended");
+    }
+    assert_eq!(again.tail().segment, 1);
+    assert_eq!(
+        Segment::from_bytes(&machine.synced(Name::Segment(1)).expect("it is there")),
+        Ok(Segment { database: WHICH, number: 1 })
+    );
+    let mut process = machine.process();
+    let mut third = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    assert_eq!(commits(&read_all(&mut third, &mut process)), (1..=6).collect::<Vec<_>>());
+}
+
+#[test]
+fn reading_starts_at_the_newest_run_and_a_segment_back_across_a_gap_is_no_part_of_it() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    let value = vec![6; FIFTH];
+    for n in 1..=12 {
+        journal.append(&mut process, commit(n), 1, Seq::NONE, &put(&value)).expect("it is appended");
+    }
+    // Segment 1 deleted and segment 0 not, as a loss of power can leave a trim.
+    process.delete_segment(1).expect("the system answers");
+    let mut process = machine.process();
+    let mut again = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    assert_eq!(again.tail(), Place::head(2));
+    // The first record of the run is taken on its own checksum.
+    assert_eq!(commits(&read_all(&mut again, &mut process)), [9, 10, 11, 12]);
+}
+
+#[test]
+fn trimming_deletes_every_segment_before_and_reading_begins_after_them() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    let value = vec![6; FIFTH];
+    for n in 1..=10 {
+        journal.append(&mut process, commit(n), 1, Seq::NONE, &put(&value)).expect("it is appended");
+    }
+    journal.trim(&mut process, 2).expect("it trims");
+    assert_eq!(process.segments(), Ok(vec![2]));
+    journal.append(&mut process, commit(11), 1, Seq::NONE, &put(&value)).expect("it is appended");
+    let mut process = machine.process();
+    let mut again = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    assert_eq!(commits(&read_all(&mut again, &mut process)), [9, 10, 11]);
+}
+
+#[test]
+fn a_journal_whose_segments_are_not_its_own_or_not_whole_is_refused() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    assert_eq!(Journal::open(&mut process, WHICH, LEAST).map(|_| ()), Err(Error::NoJournal));
+    let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    assert_eq!(
+        Journal::open(&mut process, OTHER, LEAST).map(|_| ()),
+        Err(Error::OtherDatabase { number: 0, database: WHICH })
+    );
+    let value = vec![6; FIFTH];
+    for n in 1..=10 {
+        journal.append(&mut process, commit(n), 1, Seq::NONE, &put(&value)).expect("it is appended");
+    }
+    // A segment of the run that is not the highest, its header damaged.
+    let mut middle = process.segment(1, false).expect("the system answers").expect("it is there");
+    middle.write(3, &[0]).expect("it is written");
+    assert!(matches!(Journal::open(&mut process, WHICH, LEAST), Err(Error::Segment { number: 1, .. })));
+    // Its header saying another number.
+    middle.write(0, &Segment { database: WHICH, number: 5 }.to_bytes()).expect("it is written");
+    assert_eq!(Journal::open(&mut process, WHICH, LEAST).map(|_| ()), Err(Error::Misnumbered { number: 1, says: 5 }));
+    // A segment whose header is only cut short is not read when it is the only one, nor any record in it.
+    let machine = Machine::new();
+    let mut process = machine.process();
+    process.segment(0, true).expect("the system answers").expect("it is made");
+    assert_eq!(Journal::open(&mut process, WHICH, LEAST).map(|_| ()), Err(Error::NoJournal));
+}
+
+#[test]
+fn a_seal_or_a_record_too_large_is_refused_and_nothing_is_written() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    let seal = journal.append(&mut process, Kind::Seal { next: 1 }, 1, Seq::NONE, &[]);
+    assert_eq!(seal, Err(Error::NotASeal));
+    let epoch = journal.append(&mut process, Kind::Epoch, 1, Seq::NONE, &put(b"v"));
+    assert_eq!(epoch, Err(Error::NotASeal));
+    let large = vec![0; Record::MOST];
+    assert_eq!(journal.append(&mut process, commit(1), 1, Seq::NONE, &put(&large)), Err(Error::TooLarge));
+    assert_eq!((journal.tail(), journal.chain()), (Place::head(0), None));
+    let mut process = machine.process();
+    let mut again = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    assert!(read_all(&mut again, &mut process).is_empty());
+}
+
+#[test]
+#[should_panic(expected = "no room for the largest record")]
+fn a_segment_too_small_for_the_largest_record_is_refused() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let _ = Journal::make(&mut process, WHICH, LEAST - 1);
+}
+
+#[test]
+fn a_seal_is_the_bytes_it_is_said_to_be() {
+    let mut bytes = [0; 64];
+    let len = hardwood_format::journal::Writer::new(&mut bytes, Kind::Seal { next: 1 }, 1, Seq::NONE, [0; 16])
+        .expect("there is room")
+        .finish();
+    assert_eq!(len as u64, SEAL);
+}
