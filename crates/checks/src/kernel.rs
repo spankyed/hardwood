@@ -137,12 +137,14 @@ impl Kernel {
             true => Ok(()),
             false => Err(format!("page {page} waits twice: the second time {why}")),
         };
-        // Nothing waits that nothing holds. What a commit stopped using is wanted by the commits before it, so
-        // it waits only while one of those is held: its commit's number is past the oldest commit held, or the
-        // newest if none is.
-        let oldest = self.held.values().copied().min().unwrap_or(self.db.newest());
+        // Nothing waits that nothing holds, but what the newest commit stopped using, which the next commit
+        // frees. What a commit stopped using is wanted by the commits before it, so it waits only while one of
+        // those is held: its commit's number is past the oldest commit held, or the newest if none is.
+        let oldest = self.oldest_held();
+        let newest_seq = u64::from_le_bytes(self.db.seq(tree::At::Newest).expect("it is there").to_bytes());
         for (commit, (first, pages)) in space.queued() {
-            if commit <= oldest {
+            // What the newest commit stopped using waits for the next, which frees it.
+            if commit <= oldest && commit != newest_seq {
                 return Err(format!(
                     "pages {first} to {} wait for commit {commit}, and the oldest commit held is {oldest}",
                     first + pages
@@ -166,11 +168,18 @@ impl Kernel {
     /// for a commit nothing holds any longer, which a commit frees as it begins; and the end of the file.
     pub fn free_for_a_commit(&self) -> Taken {
         let space = self.db.space();
-        let oldest = self.held.values().copied().min().unwrap_or(self.db.newest());
+        let oldest = self.oldest_held();
         let waiting = space.queued().filter(|(commit, _)| *commit <= oldest).map(|(_, extent)| extent);
         let pages: BTreeSet<u64> =
             space.free().chain(waiting).flat_map(|(first, pages)| first..first + pages).collect();
         Taken { free: runs::extents(&pages), end: self.db.store().end(), ..Taken::default() }
+    }
+
+    /// The oldest commit anything holds, the newest if nothing is, as what waits is keyed: by the commit's
+    /// sequence number, one number ordered as the numbers are.
+    fn oldest_held(&self) -> u64 {
+        let key = |at| u64::from_le_bytes(self.db.seq(at).expect("it is held").to_bytes());
+        self.held.keys().map(|handle| key(tree::At::Held(*handle))).min().unwrap_or(key(tree::At::Newest))
     }
 
     /// The pages the newest commit's free space is written in, as an extent.
