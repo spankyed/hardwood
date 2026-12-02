@@ -90,7 +90,7 @@ impl Slot {
             let mut epoch = (newest & !(EPOCH as u32)) | low;
             if epoch > newest {
                 // Of the run of 2^30 epochs before; one of an epoch before the first is of no reader there is.
-                epoch = epoch.checked_sub(1 << 30).unwrap_or(0);
+                epoch = epoch.saturating_sub(1 << 30);
             }
             Seq::new(epoch, word as u32)
         };
@@ -213,4 +213,37 @@ pub enum Started {
     Holding(Seq),
     /// A writer marked its slot expired before it took what it was given: it begins again.
     Again,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every state is the word it was, and a held number's epoch is the newest with its low bits that is not past
+    /// the newest commit's.
+    #[test]
+    fn a_slot_is_read_as_it_was_written() {
+        let newest = Seq::new(5, 9);
+        for slot in
+            [Slot::Empty, Slot::Pending, Slot::Expired, Slot::Given(Seq::new(5, 7)), Slot::Holding(Seq::new(4, 1))]
+        {
+            assert_eq!(Slot::read(slot.word(), newest), slot);
+        }
+        assert_eq!(Slot::Empty.word(), 0, "a block made all zero is all empty slots");
+        // The epoch past 2^30 is told by the newest commit's.
+        let far = Seq::new((1 << 30) + 3, 2);
+        assert_eq!(
+            Slot::read(Slot::Holding(Seq::new((1 << 30) + 2, 8)).word(), far),
+            Slot::Holding(Seq::new((1 << 30) + 2, 8))
+        );
+        assert_eq!(
+            Slot::read(Slot::Holding(Seq::new((1 << 30) - 1, 8)).word(), far),
+            Slot::Holding(Seq::new((1 << 30) - 1, 8))
+        );
+        // One whose low bits are past the newest's, below 2^30, is of no reader there can be: the oldest.
+        assert_eq!(Slot::read(Slot::Holding(Seq::new(7, 1)).word(), newest), Slot::Holding(Seq::new(0, 1)));
+        // A word that is no state is expired.
+        assert_eq!(Slot::read(3, newest), Slot::Expired);
+        assert_eq!(Slot::read(0b01 << 62, newest), Slot::Expired);
+    }
 }
