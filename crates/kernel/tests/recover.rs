@@ -226,3 +226,45 @@ fn a_database_whose_checkpoints_do_not_verify_is_refused() {
     machine.restart(0);
     assert_eq!(Hold::open(machine.process(), WHICH, LEAST).map(|_| ()), Err(Error::NoCheckpoint));
 }
+
+/// A maker that dies at any of its calls leaves either a database that opens, if its data file came to have a
+/// header, or one the next maker makes, over whatever it left: nothing a person must clear. A second maker that
+/// waits for the first does not make over it.
+#[test]
+fn a_maker_that_dies_at_any_call_leaves_a_database_that_opens_or_is_made_again() {
+    use hardwood_sim::schedule::{self, Deaths, Ended, Part};
+    let (mut made, mut not) = (0, 0);
+    for call in 0.. {
+        let machine = Machine::new();
+        let part: Part = Box::new(|process: &mut Process| {
+            let _ = Hold::make(process, PAGE, WHICH, LEAST, 1);
+        });
+        let outcome = schedule::run(&machine, 1, Deaths::At { nth: 0, call }, vec![part]);
+        let ended = *outcome.ended.values().next().expect("it ran");
+        for (lock, process) in machine.held_by_the_dead() {
+            machine.let_go(lock, process);
+        }
+        let header = machine.process().data().is_ok_and(|data| {
+            let mut first = [0; 8];
+            data.copy_out(0, &mut first).is_ok() && first != [0; 8]
+        });
+        let mut hold = match Hold::make(machine.process(), PAGE, WHICH, LEAST, 1) {
+            Ok(hold) => {
+                assert!(!header, "call {call}: made over a database that was made");
+                not += 1;
+                hold
+            }
+            Err(Error::Tree(hardwood_kernel::tree::Error::Store(hardwood_kernel::store::Error::NotEmpty))) => {
+                assert!(header, "call {call}: refused to make where nothing was made");
+                made += 1;
+                Hold::open(machine.process(), WHICH, LEAST).unwrap_or_else(|error| panic!("call {call}: {error:?}"))
+            }
+            Err(other) => panic!("call {call}: {other:?}"),
+        };
+        hold.transact(|db| db.put(b"t", b"k", b"v")).unwrap_or_else(|error| panic!("call {call}: {error:?}"));
+        if ended == Ended::Finished {
+            break;
+        }
+    }
+    assert!(made > 0 && not > 0, "{made} made, {not} made again");
+}
