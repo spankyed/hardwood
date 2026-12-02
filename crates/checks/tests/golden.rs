@@ -424,7 +424,7 @@ mod journal {
     // holds: format.golden
     #[test]
     fn the_bytes_of_a_checkpoint_record_with_a_catalog_and_without() {
-        let mut record = vec![0_u8; 40 + 76];
+        let mut record = vec![0_u8; 40 + 106];
         header(&mut record, 3, 5, [7, 0, 0, 0, 5, 0, 0, 0], [0x44; 16]);
         put(&mut record, 40, &[6, 0, 0, 0, 5, 0, 0, 0]); // of commit 6 of epoch 5
         put(&mut record, 48, &[0x55; 16]); // its content hash
@@ -446,14 +446,15 @@ mod journal {
             count: 3,
             hash: [0x66; 16],
         };
-        let kind = Kind::Checkpoint { seq: Seq::new(5, 6), content: [0x55; 16], root: Some((child, 2)) };
+        // No space named: the 30 bytes after the levels are zero.
+        let kind = Kind::Checkpoint { seq: Seq::new(5, 6), content: [0x55; 16], root: Some((child, 2)), space: None };
         held(&record, kind, 5, Seq::new(5, 7), [0x44; 16], &[]);
 
-        // With no catalog: the flag and the 51 bytes after it all zero.
-        let mut empty = vec![0_u8; 40 + 76];
+        // With no catalog and no space: the flag and the 81 bytes after it all zero.
+        let mut empty = vec![0_u8; 40 + 106];
         header(&mut empty, 3, 1, [0; 8], [0; 16]);
         seal(&mut empty);
-        let kind = Kind::Checkpoint { seq: Seq::NONE, content: [0; 16], root: None };
+        let kind = Kind::Checkpoint { seq: Seq::NONE, content: [0; 16], root: None, space: None };
         held(&empty, kind, 1, Seq::NONE, [0; 16], &[]);
     }
 
