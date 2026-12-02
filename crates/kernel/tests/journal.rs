@@ -6,8 +6,9 @@ use hardwood_format::journal::{Kind, Op, Record, Segment};
 use hardwood_format::seq::Seq;
 use hardwood_sim::machine::{Machine, Name, Process};
 
+use hardwood_format::Malformed;
 use hardwood_kernel::journal::{Error, Journal, LEAST, Place, SEAL};
-use hardwood_kernel::system::{File, System};
+use hardwood_kernel::system::{Fault, File, System};
 
 const WHICH: Database = [7; 16];
 const OTHER: Database = [8; 16];
@@ -105,12 +106,13 @@ fn a_seal_is_appended_only_where_the_next_record_would_leave_no_room_for_one() {
     let machine = Machine::new();
     let mut process = machine.process();
     let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
-    // A record that leaves exactly a seal's room stays; one byte more goes on.
-    let header = Segment::BYTES as u64;
-    let fits = usize::try_from(LEAST - header - SEAL).expect("it fits") - 40 - 24 - 1 - 4 - 1 - 4 - 1 - 4;
-    let value = vec![1; fits];
+    // The largest record there is fits in a segment of the least size, and leaves exactly a seal's room: a
+    // header of 40, a commit's 24, and a put of one tree, one key and the value.
+    assert_eq!((LEAST, SEAL), (Segment::BYTES as u64 + Record::MOST as u64 + 48, 48));
+    let value = vec![1; Record::MOST - 40 - 24 - (1 + 5 + 5 + 4)];
     assert_eq!(journal.append(&mut process, commit(1), 1, Seq::NONE, &put(&value)), Ok(Place::head(0)));
-    assert_eq!(journal.tail(), Place { segment: 0, at: LEAST - SEAL });
+    assert_eq!(journal.tail(), Place { segment: 0, at: Segment::BYTES as u64 + Record::MOST as u64 });
+    // So anything after it goes on.
     assert_eq!(journal.append(&mut process, commit(2), 1, Seq::NONE, &[]), Ok(Place::head(1)));
     let mut process = machine.process();
     let mut again = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
@@ -351,6 +353,30 @@ fn a_seal_or_a_record_too_large_is_refused_and_nothing_is_written() {
     let mut process = machine.process();
     let mut again = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
     assert!(read_all(&mut again, &mut process).is_empty());
+}
+
+#[test]
+fn what_the_journal_says_of_itself() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    let said = format!("{journal:?}");
+    assert!(said.contains("tail: Place { segment: 0, at: 44 }") && said.contains("segments: [0]"), "{said}");
+    let errors = [
+        (Error::NoJournal, "there is no journal segment whose header is whole"),
+        (Error::Misnumbered { number: 1, says: 5 }, "journal segment 1 says it is 5"),
+        (Error::OtherDatabase { number: 2, database: OTHER }, "journal segment 2 is of another database"),
+        (Error::Seal { number: 3, next: 7 }, "a seal in journal segment 3 names segment 7"),
+        (Error::Missing(4), "journal segment 4 is not there"),
+        (Error::TooLarge, "a record is larger than a record may be"),
+        (Error::NotASeal, "the journal appends its own seals"),
+        (Error::System(Fault::Full), "the system has no room"),
+        (Error::Segment { number: 6, why: Malformed::NotAJournal }, "journal segment 6: not a segment of a journal"),
+    ];
+    for (error, says) in errors {
+        assert_eq!(error.to_string(), says);
+    }
+    assert_eq!(Error::from(Fault::Full), Error::System(Fault::Full));
 }
 
 #[test]
