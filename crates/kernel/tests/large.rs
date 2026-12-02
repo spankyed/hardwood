@@ -190,3 +190,57 @@ fn parts_a_dead_writer_left_are_not_replayed_with_the_commit_after_a_recovery() 
     }
     assert!(kept > 10, "only {kept} runs left parts with no commit for recovery to find");
 }
+
+/// A transaction of three records whose writer is refused at each of its calls to the journal's segments in turn,
+/// those it makes as it goes among them: what is committed is all of it or none, by the writer's own word; the writer, recovered if it is poisoned,
+/// commits after it; another process follows; and recovery after a loss of power comes to the same.
+#[test]
+fn a_large_transaction_refused_at_any_call_to_the_journal_is_all_or_none_and_the_writer_goes_on() {
+    use hardwood_sim::machine::Name;
+
+    let (mut none, mut all) = (0, 0);
+    for after in 0.. {
+        let machine = Machine::new();
+        let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        hold.transact(|db| db.put(b"t", b"before", b"it")).expect("it is committed");
+        machine.refuse_after(|name| matches!(name, Name::Segment(_)), Some(after));
+        let said = large(&mut hold, 5, 400 << 10);
+        // A transaction that made no more calls than this is not refused, and the run is the last.
+        let last = machine.is_to_refuse();
+        machine.refuse_after(|_| false, None);
+        assert!(!last || said.is_ok(), "after {after}: {said:?}");
+        let mut next = hold.transact(|db| db.put(b"t", b"after", b"too").map(|_| ()));
+        if next == Err(Error::Poisoned) {
+            hold.recover().unwrap_or_else(|error| panic!("after {after}: {error:?}"));
+            next = hold.transact(|db| db.put(b"t", b"after", b"too").map(|_| ()));
+        }
+        let (seq, ()) = next.unwrap_or_else(|error| panic!("after {after}, {said:?}: {error:?}"));
+        let rows_now = rows(&mut hold);
+        match rows_now.len() {
+            2 => {
+                assert!(
+                    matches!(said, Err(Error::System(_) | Error::Unknown | Error::Poisoned)),
+                    "after {after}: {said:?}"
+                );
+                none += 1;
+            }
+            7 => {
+                assert!(matches!(said, Ok(_) | Err(Error::Unknown | Error::Poisoned)), "after {after}: {said:?}");
+                all += 1;
+            }
+            other => panic!("after {after}: {other} rows, part of a transaction"),
+        }
+        let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+        assert_eq!(other.catch_up(), Ok(seq), "after {after}");
+        assert_eq!(rows(&mut other), rows_now, "after {after}");
+        hold.sync().unwrap_or_else(|error| panic!("after {after}: {error:?}"));
+        drop((hold, other));
+        machine.restart(0);
+        let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+        assert_eq!(rows(&mut opened), rows_now, "after {after}");
+        if last {
+            break;
+        }
+    }
+    assert!(none > 0 && all > 0, "{none} left none, {all} all");
+}

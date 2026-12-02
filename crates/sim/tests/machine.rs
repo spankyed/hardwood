@@ -287,3 +287,31 @@ fn after_a_restart_reader_slots_hold_zeros_or_what_they_held() {
     }
     assert!(zeroed && kept);
 }
+
+/// A refusal asked for over a kind of file is of the call with that many such calls before it, to any file of the
+/// kind, one made after the asking included; calls to other files are not counted; the call refused does nothing;
+/// and one refusal is all, or none once taken back.
+#[test]
+fn a_refusal_over_a_kind_of_file_is_of_the_nth_call_to_any_of_them() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut data = process.data().expect("made");
+    let mut first = process.segment(0, true).expect("asked").expect("made");
+    machine.refuse_after(|name| matches!(name, Name::Segment(_)), Some(3));
+    first.grow(1024).expect("grown");
+    data.grow(1024).expect("another kind of file is not counted");
+    data.write(0, &[1; 8]).expect("nor written to");
+    first.write(0, &[2; 8]).expect("written");
+    let mut second = process.segment(1, true).expect("asked").expect("made");
+    second.grow(1024).expect("grown");
+    assert!(machine.is_to_refuse());
+    assert!(second.write(0, &[3; 8]).is_err(), "the fourth call to a segment is refused");
+    assert!(!machine.is_to_refuse());
+    let mut bytes = [9; 8];
+    second.copy_out(0, &mut bytes).expect("read");
+    assert_eq!(bytes, [0; 8], "and did nothing");
+    second.write(0, &[3; 8]).expect("one refusal is all");
+    machine.refuse_after(|name| matches!(name, Name::Segment(_)), Some(0));
+    machine.refuse_after(|_| false, None);
+    first.sync().expect("taken back, nothing is refused");
+}
