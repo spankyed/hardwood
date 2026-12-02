@@ -428,11 +428,6 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   earlier commits dropped whole; a read the system refuses there is put off and not lost, since the subtree
   stays among those dropped and the next commit reads it. The kernel counts each (`Db::put_off`), and nothing
   tells a caller. Stage 5, with `stat`.
-- **The journal model appends a checkpoint's record in one step.** The design has that append under the
-  in-progress word, torn like any other and mended by the next holder of the lock, and the model of progress
-  has it so (`progress.rs`). `journal.rs` takes the record as appended whole or not at all, so a checkpoint's
-  record torn by a death is a crash ordering it does not visit. Stage 2's gate, before the code that appends
-  one.
 - **A value in pages of its own is written again whenever its leaf is.** A leaf read into memory holds its
   values whole, and written again it spills each of them again, changed or not: a put beside a large value
   costs that value's pages. Stage 4, with big values, where a value's pages are named and left where they lie.

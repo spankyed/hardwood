@@ -21,6 +21,10 @@
 //! - **The processes**: one writer at a time (the writer lock), a syncer, one or two checkpointers, readers that
 //!   release output, and recovery.
 //!
+//! A checkpointer appends its record as a writer appends a commit's: it takes the writer lock, sets the
+//! in-progress word, and its record can be torn by a death or a loss of power like any. The next holder of the
+//! lock writes over a torn one and leaves a whole one, which publishes nothing by being there.
+//!
 //! What it leaves out: what a commit holds (a commit is its place in a history), page reuse (`reclaim.rs`), staged
 //! values (`staging.rs`), a failed write, a sync of the journal that lies, and damage to the medium. A sync of the
 //! data file that lies is in: it is the fault the previous checkpoint is kept for.
@@ -138,6 +142,12 @@ pub struct Protocol {
     pub read_from_the_newest_run: bool,
     /// A segment is made only once the creation of every segment before it is synced.
     pub segments_made_one_at_a_time: bool,
+    /// Recovery tries checkpoints newest commit first. Without this it tries them in the order their records
+    /// lie, the last first, and a record can lie after one of a later commit.
+    pub checkpoints_tried_by_commit: bool,
+    /// Recovery starts only from a checkpoint whose tree verifies: no writer has reused its pages. In the kernel
+    /// that is every page held to the checksum its parent has.
+    pub checkpoint_tree_verified: bool,
 }
 
 impl Protocol {
@@ -156,6 +166,8 @@ impl Protocol {
         segment_sealed_before_roll: true,
         read_from_the_newest_run: true,
         segments_made_one_at_a_time: true,
+        checkpoints_tried_by_commit: true,
+        checkpoint_tree_verified: true,
     };
 }
 
@@ -246,8 +258,15 @@ enum Writer {
 pub enum CheckpointStep {
     /// Sync the data file.
     SyncData,
-    /// Under the writer lock, append the checkpoint's record, unless a checkpoint as new is already published.
-    Append,
+    /// Take the writer lock and set the in-progress word, as a writer does, unless a checkpoint as new is
+    /// already published, which ends the checkpoint.
+    Lock,
+    /// Part of the checkpoint's record is in the journal.
+    AppendStart,
+    /// The rest of it is.
+    AppendFinish,
+    /// Clear the word and let the lock go.
+    Unlock,
     /// Sync the journal through that record.
     SyncJournal,
     /// Publish the checkpoint.
@@ -393,6 +412,21 @@ pub struct Ghost {
     stayed: bool,
     /// A writer has replayed a dead writer's record.
     mended: bool,
+    /// A checkpointer died holding the writer lock, its record torn (`Some(false)`) or whole (`Some(true)`), and
+    /// the next holder of the lock has not yet mended what it left.
+    checkpointer_left: Option<bool>,
+    /// The next holder of the lock mended what a dead checkpointer left: a torn record, written over; and a whole
+    /// one, left.
+    mended_a_torn_checkpoint: bool,
+    left_a_whole_checkpoint: bool,
+    /// The power went while a checkpointer had part of its record in the journal.
+    power_lost_mid_checkpoint_record: bool,
+    /// The commits a checkpoint of was ever published, a bit each.
+    published: u8,
+    /// A recovery started from, or kept as the one before, a checkpoint no checkpointer published.
+    recovered_by_an_unpublished_checkpoint: bool,
+    /// A recovery started from a checkpoint whose pages a writer had reused: a tree that is not whole.
+    started_from_a_reused_tree: bool,
     /// What the recovery under way found as it read.
     found: Found,
 }
@@ -688,25 +722,41 @@ impl Ghost {
 impl Database {
     /// The steps of a checkpoint after it has noted its commit, in order.
     pub fn checkpoint_steps(&self) -> Vec<CheckpointStep> {
-        use CheckpointStep::{Append, Publish, SyncData, SyncJournal, Trim};
+        use CheckpointStep::{AppendFinish, AppendStart, Lock, Publish, SyncData, SyncJournal, Trim, Unlock};
         if self.protocol.data_synced_before_checkpoint_record {
-            vec![SyncData, Append, SyncJournal, Publish, Trim]
+            vec![SyncData, Lock, AppendStart, AppendFinish, Unlock, SyncJournal, Publish, Trim]
         } else {
-            vec![Append, SyncJournal, Publish, Trim, SyncData]
+            vec![Lock, AppendStart, AppendFinish, Unlock, SyncJournal, Publish, Trim, SyncData]
         }
+    }
+
+    /// Whether a checkpointer holds the writer lock: it has taken it and not yet let it go.
+    fn a_checkpointer_holds_the_lock(&self, system: &System) -> bool {
+        let steps = self.checkpoint_steps();
+        system.checkpointers.iter().flatten().any(|(_, done)| {
+            matches!(
+                steps[usize::from(*done)],
+                CheckpointStep::AppendStart | CheckpointStep::AppendFinish | CheckpointStep::Unlock
+            )
+        })
     }
 
     /// Do `step` of a checkpoint of `noted`. Whether the checkpoint goes on.
     fn checkpoint(&self, system: &mut System, noted: Id, step: CheckpointStep) -> bool {
         match step {
             CheckpointStep::SyncData => system.pages_disk |= system.pages,
-            CheckpointStep::Append => {
+            CheckpointStep::Lock => {
                 // A checkpoint of this commit or a later one is already published: there is nothing to add.
                 if system.within(noted, system.lock.checkpoint) {
                     return false;
                 }
-                system.append(Kind::Checkpoint(noted));
+                // The append is under the word as a writer's is, since it can be torn as any can.
+                system.lock.in_progress = self.protocol.in_progress_word;
+                system.lock.began = (system.lock.tail, system.lock.head);
             }
+            CheckpointStep::AppendStart => system.write(Slot::Torn),
+            CheckpointStep::AppendFinish => system.append(Kind::Checkpoint(noted)),
+            CheckpointStep::Unlock => system.lock.in_progress = false,
             CheckpointStep::SyncJournal => {
                 if let Some(at) = system.find(Kind::Checkpoint(noted)) {
                     system.sync_through(at);
@@ -738,7 +788,7 @@ impl Database {
         // and its tree verifies: no writer has reused its pages, and every commit in its history has its pages in
         // the file. The empty database has no record, and its checkpoint is the journal's first.
         let usable = |checkpoint: Id| {
-            let mut whole = system.within(system.reused, checkpoint);
+            let mut whole = !self.protocol.checkpoint_tree_verified || system.within(system.reused, checkpoint);
             let mut commit = checkpoint;
             while commit != 0 {
                 whole &= system.pages & bit(commit) != 0;
@@ -747,7 +797,11 @@ impl Database {
             whole && (checkpoint == 0 || history.commits.contains(&checkpoint))
         };
         let mut checkpoints = history.checkpoints.clone();
-        checkpoints.sort_by_key(|checkpoint| std::cmp::Reverse(system.born(*checkpoint).seq.number));
+        if self.protocol.checkpoints_tried_by_commit {
+            checkpoints.sort_by_key(|checkpoint| std::cmp::Reverse(system.born(*checkpoint).seq.number));
+        } else {
+            checkpoints.reverse();
+        }
         checkpoints.dedup();
         let chosen = checkpoints.iter().position(|checkpoint| usable(*checkpoint))?;
         let from = checkpoints[chosen];
@@ -840,9 +894,10 @@ impl Database {
     fn mending(&self, system: &System) -> Mending {
         let lock = system.lock;
         // Whether the dead writer's transaction got as far as its commit record.
+        // A dead checkpointer's whole record is finished as well, and is left: it publishes nothing by being there.
         let committed = lock.tail.1.checked_sub(1).is_some_and(|before| {
             let last = system.segments[lock.tail.0].cache.get(before);
-            matches!(last, Some(Slot::Whole(Record { kind: Kind::Commit(_), .. })))
+            matches!(last, Some(Slot::Whole(Record { kind: Kind::Commit(_) | Kind::Checkpoint(_), .. })))
         });
         if let Some(orphan) = system.orphan() {
             Mending::Replays(orphan)
@@ -1010,11 +1065,14 @@ impl Parted for Database {
             return actions;
         }
 
-        let writer_lock_free = system.writer == Writer::Idle && !lock.in_progress;
+        let writer_lock_free =
+            system.writer == Writer::Idle && !lock.in_progress && !self.a_checkpointer_holds_the_lock(system);
         if !lock.ready && writer_lock_free {
             actions.push(Action::Start);
         }
         match system.writer {
+            // A checkpointer that holds the lock is waited for; one that died holding it left the word to mend.
+            Writer::Idle if self.a_checkpointer_holds_the_lock(system) => {}
             Writer::Idle if lock.in_progress => actions.push(Action::Mend),
             Writer::Idle if lock.ready && spent.commits < bounds.commits => actions.push(Action::Begin),
             Writer::Idle => {}
@@ -1046,7 +1104,7 @@ impl Parted for Database {
                     // commit it is of is durable, which is any process's sync to make so.
                     let durable = !self.protocol.checkpoint_record_of_a_durable_commit
                         || system.within(noted, lock.journal_durable);
-                    if step != CheckpointStep::Append || (writer_lock_free && lock.ready && durable) {
+                    if step != CheckpointStep::Lock || (writer_lock_free && lock.ready && durable) {
                         actions.push(Action::Checkpoint(who, step));
                     }
                     if step == CheckpointStep::SyncData && spent.lying_syncs < bounds.lying_syncs {
@@ -1195,11 +1253,26 @@ impl Parted for Database {
                 ghost.parts.push(parts);
             }
             Action::Publish => ghost.seen = after.lock.committed,
-            Action::Mend => match self.mending(before) {
-                Mending::Replays(_) => ghost.mended = true,
-                Mending::GoesBack => ghost.wrote_over_unfinished = true,
-                Mending::StepsOver | Mending::Clears => {}
-            },
+            Action::Mend => {
+                match self.mending(before) {
+                    Mending::Replays(_) => ghost.mended = true,
+                    Mending::GoesBack => ghost.wrote_over_unfinished = true,
+                    Mending::StepsOver | Mending::Clears => {}
+                }
+                match ghost.checkpointer_left.take() {
+                    Some(false) => ghost.mended_a_torn_checkpoint = true,
+                    Some(true) => ghost.left_a_whole_checkpoint = true,
+                    None => {}
+                }
+            }
+            Action::CheckpointerDies(who) => {
+                let steps = self.checkpoint_steps();
+                match before.checkpointers[who].map(|(_, done)| steps[usize::from(done)]) {
+                    Some(CheckpointStep::AppendFinish) => ghost.checkpointer_left = Some(false),
+                    Some(CheckpointStep::Unlock) => ghost.checkpointer_left = Some(true),
+                    _ => {}
+                }
+            }
             // Each of these is a sync of the journal returning, with what it covers published as durable.
             Action::Start if before.lock.epoch.is_some() => ghost.acknowledge(after),
             Action::SyncEnd | Action::Checkpoint(_, CheckpointStep::SyncJournal) => ghost.acknowledge(after),
@@ -1207,6 +1280,12 @@ impl Parted for Database {
             Action::Release => ghost.released = before.lock.committed,
             Action::AllDie => ghost.found = Found::default(),
             Action::PowerLoss { back, made, .. } => {
+                let steps = self.checkpoint_steps();
+                ghost.power_lost_mid_checkpoint_record |= before
+                    .checkpointers
+                    .iter()
+                    .flatten()
+                    .any(|(_, done)| steps[usize::from(*done)] == CheckpointStep::AppendFinish);
                 ghost.came_back |= back != 0;
                 ghost.stayed |= made != 0;
                 ghost.seen = 0;
@@ -1219,6 +1298,10 @@ impl Parted for Database {
                     let corrupt = reading.replay.iter().any(|&(id, read)| read != wrote(id));
                     let replayed_parts = reading.replay.iter().any(|&(id, _)| wrote(id) > 0);
                     ghost.corrupt |= corrupt;
+                    ghost.started_from_a_reused_tree |= !before.within(before.reused, reading.from);
+                    let unpublished = |id: Id| id != 0 && ghost.published & bit(id) == 0;
+                    ghost.recovered_by_an_unpublished_checkpoint |=
+                        unpublished(reading.older) || (reading.fell_back && unpublished(reading.from));
                     ghost.found = Found {
                         replayed: !reading.replay.is_empty(),
                         crossed_segments: reading.history.crossed_segments,
@@ -1228,6 +1311,7 @@ impl Parted for Database {
                     };
                 }
             }
+            Action::Checkpoint(_, CheckpointStep::Publish) => ghost.published |= bit(after.lock.checkpoint),
             Action::Recover(RecoveryStep::Open) => {
                 ghost.seen = after.lock.committed;
                 ghost.found = Found::default();
@@ -1244,8 +1328,7 @@ impl Parted for Database {
             | Action::DataSyncLies(_)
             | Action::MakeSegment
             | Action::SyncDirectory
-            | Action::WriterDies
-            | Action::CheckpointerDies(_) => {}
+            | Action::WriterDies => {}
         }
         ghost
     }
@@ -1373,6 +1456,26 @@ pub mod holds {
         }
     }
 
+    /// Recovery starts from a tree whose pages no writer has reused.
+    pub fn recovery_starts_from_a_whole_tree(state: &State) -> bool {
+        !state.ghost.started_from_a_reused_tree
+    }
+
+    /// The next holder of the writer lock wrote over the torn record of a checkpointer that died appending it.
+    pub fn a_dead_checkpointers_torn_record_is_written_over(state: &State) -> bool {
+        state.ghost.mended_a_torn_checkpoint
+    }
+
+    /// The next holder of the writer lock left the whole record of a checkpointer that died before letting go.
+    pub fn a_dead_checkpointers_whole_record_is_left(state: &State) -> bool {
+        state.ghost.left_a_whole_checkpoint
+    }
+
+    /// The power went while a checkpointer had part of its record in the journal.
+    pub fn the_power_goes_mid_checkpoint_record(state: &State) -> bool {
+        state.ghost.power_lost_mid_checkpoint_record
+    }
+
     /// Recovery replayed a transaction of more than one record.
     pub fn a_transaction_of_several_records_is_replayed(state: &State) -> bool {
         state.ghost.found.replayed_parts
@@ -1444,6 +1547,38 @@ pub mod holds {
     /// Two checkpoints are under way at once.
     pub fn two_checkpoints_overlap(state: &State) -> bool {
         state.system.checkpointers.iter().all(Option::is_some)
+    }
+
+    /// The journal has a checkpoint record after one whose commit is later: the order records lie in is not the
+    /// order of the checkpoints they are of.
+    pub fn a_checkpoint_record_lies_after_a_newer_one(state: &State) -> bool {
+        let mut newest: Option<u8> = None;
+        for segment in &state.system.segments {
+            for slot in &segment.cache {
+                if let Slot::Whole(Record { kind: Kind::Checkpoint(id), .. }) = slot {
+                    let number = state.system.born(*id).seq.number;
+                    if newest.is_some_and(|newest| number < newest) {
+                        return true;
+                    }
+                    newest = newest.max(Some(number));
+                }
+            }
+        }
+        false
+    }
+
+    /// The journal holds a whole checkpoint record whose pages have been reused: one recovery must not start from,
+    /// and is kept from only by checking that a checkpoint's pages are there.
+    pub fn a_checkpoint_record_lies_whose_pages_were_reused(state: &State) -> bool {
+        let system = &state.system;
+        system.segments.iter().flat_map(|segment| &segment.cache).any(|slot| {
+            matches!(slot, Slot::Whole(Record { kind: Kind::Checkpoint(id), .. }) if !system.within(system.reused, *id))
+        })
+    }
+
+    /// A recovery started from, or kept as the one before, a checkpoint whose record no checkpointer published.
+    pub fn a_recovery_leans_on_an_unpublished_checkpoint(state: &State) -> bool {
+        state.ghost.recovered_by_an_unpublished_checkpoint
     }
 
     /// A commit that was published is gone after a power loss, and the database is open again.
@@ -1522,7 +1657,8 @@ mod tests {
     type OfStep = fn(&State, &Action, &State) -> bool;
 
     /// What is true of every state, each with its name, written here and nowhere else.
-    const ALWAYS: [(&str, OfState); 5] = [
+    const ALWAYS: [(&str, OfState); 6] = [
+        ("recovery starts from a whole tree", holds::recovery_starts_from_a_whole_tree),
         ("every crash opens", holds::every_crash_opens),
         ("what opens is whole transactions", holds::what_opens_is_whole_transactions),
         ("no sequence number is issued twice", holds::no_sequence_number_is_issued_twice),
@@ -1604,6 +1740,11 @@ mod tests {
             .sometimes("a writer died mid-record", a_writer_died::mid_record)
             .sometimes("a writer died before publishing", a_writer_died::before_publishing)
             .sometimes("a dead writer's record is replayed", holds::a_dead_writers_record_is_replayed)
+            .sometimes(
+                "a dead checkpointer's torn record is written over",
+                holds::a_dead_checkpointers_torn_record_is_written_over,
+            )
+            .sometimes("a dead checkpointer's whole record is left", holds::a_dead_checkpointers_whole_record_is_left)
             .sometimes("recovery replays after a checkpoint", holds::recovery_replays_after_a_checkpoint)
             .sometimes("recovery finds nothing to do", holds::recovery_finds_nothing_to_do)
             .sometimes("a session is open and not started", holds::a_session_is_open_and_not_started)
@@ -1624,6 +1765,7 @@ mod tests {
             .sometimes("a power loss loses a commit", holds::a_power_loss_loses_a_commit)
             .sometimes("a commit follows a recovery", holds::a_commit_follows_a_recovery)
             .sometimes("a writer died mid-record", a_writer_died::mid_record)
+            .sometimes("the power goes mid-checkpoint-record", holds::the_power_goes_mid_checkpoint_record)
             .sometimes("pages become reusable", holds::pages_become_reusable)
             .sometimes("a dead record lies past the tail", holds::a_dead_record_lies_past_the_tail)
             .sometimes("a reader releases", holds::a_reader_releases)
@@ -1653,6 +1795,15 @@ mod tests {
         let database = Database { checkpointers: 2, ..design(bounds) };
         let report = check(&database)
             .sometimes("two checkpoints overlap", holds::two_checkpoints_overlap)
+            .sometimes("a checkpoint record lies after a newer one", holds::a_checkpoint_record_lies_after_a_newer_one)
+            .sometimes(
+                "a recovery leans on an unpublished checkpoint",
+                holds::a_recovery_leans_on_an_unpublished_checkpoint,
+            )
+            .sometimes(
+                "a checkpoint record lies whose pages were reused",
+                holds::a_checkpoint_record_lies_whose_pages_were_reused,
+            )
             .sometimes("pages become reusable", holds::pages_become_reusable)
             .run();
         held("two checkpointers", report);
@@ -1876,5 +2027,28 @@ mod tests {
         let database = without(|rules| rules.output_gate = false, Bounds { commits: 1, power_losses: 1, ..NONE });
         let property = "nothing released is lost";
         assert_eq!(alone(&database, property), property);
+    }
+
+    /// Two things keep recovery from a checkpoint whose pages were reused, and either alone is enough in every run
+    /// here: trying checkpoints newest commit first, and starting only from one whose tree verifies. A dead
+    /// checkpointer's record can lie after one of a later commit, and its pages be reused under it. Tried in the
+    /// order records lie, with no tree verified, recovery starts from it.
+    #[test]
+    fn a_recovery_that_neither_tries_by_commit_nor_verifies_starts_from_a_tree_that_is_not_whole() {
+        let bounds = Bounds { commits: 3, checkpoints: 2, die_alls: 1, power_losses: 1, ..NONE };
+        let neither = |rules: &mut Protocol| {
+            rules.checkpoints_tried_by_commit = false;
+            rules.checkpoint_tree_verified = false;
+        };
+        let database = Database { checkpointers: 2, ..without(neither, bounds) };
+        assert_eq!(broken(check(&database).run()), "recovery starts from a whole tree");
+        // And with either one, it holds.
+        for one in [
+            (|rules: &mut Protocol| rules.checkpoints_tried_by_commit = false) as fn(&mut Protocol),
+            |rules: &mut Protocol| rules.checkpoint_tree_verified = false,
+        ] {
+            let database = Database { checkpointers: 2, ..without(one, bounds) };
+            held("with one of the two", check(&database).run());
+        }
     }
 }
