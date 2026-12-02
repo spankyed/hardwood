@@ -177,9 +177,19 @@ impl Tx<'_> {
 /// One snapshot, as the closure given to [`Db::read`] has it.
 pub struct Snap<'r> {
     tree: &'r mut Tree<Handle>,
+    /// How many pages its tree had read from the file when the closure was given it.
+    from: u64,
 }
 
 impl Snap<'_> {
+    /// How many pages this snapshot has read from the file since the closure was given it: a page it had in memory
+    /// already is not one. A count, an offset and the row at an offset each read as many as the tree is high, or
+    /// fewer; a scan reads every page it passes.
+    #[must_use]
+    pub fn pages_read(&self) -> u64 {
+        self.tree.store().pages_read() - self.from
+    }
+
     /// What is under `key` in `tree`.
     ///
     /// # Errors
@@ -410,13 +420,17 @@ impl Db {
         let Some(mut reader) = reader else { return Err(E::from(Error::Kernel(commit::Error::Poisoned))) };
         let mut failed = None;
         let answer = reader.read(|tree| {
-            read(&mut Snap { tree }).map_err(|error| {
+            let from = tree.store().pages_read();
+            read(&mut Snap { tree, from }).map_err(|error| {
                 failed = Some(error);
                 tree::Error::NoWrite
             })
         });
         match answer {
             Ok(answer) => Ok((answer, reader.seq())),
+            // Expired, the snapshot's pages may have been used again under it, and what the caller made of them,
+            // its own error included, is not answered.
+            Err(commit::Error::Expired) => Err(E::from(Error::Kernel(commit::Error::Expired))),
             Err(refused) => Err(failed.unwrap_or_else(|| E::from(refused.into()))),
         }
     }
