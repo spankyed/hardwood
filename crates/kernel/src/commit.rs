@@ -293,14 +293,15 @@ impl<S: System> Hold<S> {
     /// Publish the tree's newest commit: its words into the copy not in use, the switch, the root word and the
     /// committed number, the word cleared, and the wake.
     fn publish(&mut self, seq: Seq, content: hardwood_format::hash::Hash128) {
-        let root = self.tree.root(At::Newest).ok().flatten();
+        // Both are of the newest commit, which is there: asked of it they cannot be refused.
+        let root = self.tree.root(At::Newest).expect("the newest commit is there");
         let words = Words {
             committed: seq,
             tail: self.journal.tail(),
             chain: self.journal.chain(),
             catalog: root.map(|root| (root.child, root.height)),
             content,
-            space: self.tree.space_of(At::Newest).ok().flatten(),
+            space: self.tree.space_of(At::Newest).expect("the newest commit is there"),
         };
         let other = 1 - self.lock.state().in_use;
         self.lock.write_words(other, &words);
