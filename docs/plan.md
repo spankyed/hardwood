@@ -9,7 +9,8 @@ Stages 0 and 1 have passed their gates and stage 2 is in progress. The kernel is
 counts and summaries, savepoints, and free space: one writer, no journal, no second process, and a database that
 cannot yet be opened again once it is let go. The journal's records and a segment's header are laid out
 (`format::journal`), and the journal is written and read over the system (`kernel::journal`): appended at its
-tail, sealed into the next segment, read from the newest run. Nothing commits through it yet. [Stage 1](#stage-1) says what was built, what it found and what it
+tail, sealed into the next segment, read from the newest run. The lock file's memory is laid out (`kernel::lockfile`):
+where each word is and how a value is packed into it. Nothing commits through either yet. [Stage 1](#stage-1) says what was built, what it found and what it
 changed. Beside it are the repository itself (the ledger of claims, the rules for what each crate may see, one
 command that checks all of it: [repository.md](repository.md)), the protocol models of stage 0, its probes, which
 pass on Linux, macOS and Windows (`crates/probes`), and its nine readings in `records/`:
