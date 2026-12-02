@@ -18,6 +18,16 @@
 //!   the run ends there with that as its finding.
 //! - **It moves the clock**, by a lease's length at a turn now and then, so that a stall is one step.
 //!
+//! **What it does not do yet:**
+//!
+//! - **Kill a process while it sleeps in a lock wait.** One that is woken takes the lock inside the same call,
+//!   and its death comes at its next turn, holding the lock, which then lingers until the system lets it go. A
+//!   real process killed while blocked never holds the lock. The run here is the harsher of the two, and misses
+//!   only who is given the lock next when the dead waiter was first in line, which the design assumes nothing of.
+//! - **Choose against one process.** A sleeper is woken by any change, and the choice among those ready is drawn
+//!   from the seed, which is fair in practice and not in proof. A check of `open.every-opener-opens` that wants
+//!   the adversary, a waiter always passed over, needs a schedule that chooses against it; [`Turns`] allows one.
+//!
 //! When a run is over the dead are unwound, with a payload of their own, and what that runs of them changes
 //! nothing: a dead process's calls do nothing (`machine`).
 
