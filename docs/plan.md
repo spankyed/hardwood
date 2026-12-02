@@ -116,7 +116,24 @@ A protocol has a model before its stage starts: the ledger asks for the model by
 one that builds it. The first design passed an adversarial review and then failed its models in eight places, so no
 review stands in for one.
 
-A check too large for a hosted runner is marked `#[ignore]` with its states and its memory said, and is run by hand at each gate (`cargo test -- --ignored`), its result put on the pull request that passes the gate, until the nightly tier runs it.
+A check too long for every push is marked `#[ignore]` with what it takes said in the mark, and is run every night
+on master by the nightly tier (`.github/workflows/nightly.yml`), which also runs the fuzz target for twenty
+minutes from the corpus the nights before left, Miri over the format, the simulated file and the
+kernel, the crates that hold `unsafe` under AddressSanitizer, and every mutant of the format and the kernel
+against their tests and the harness's. A gate's pull request names the night it stands on.
+
+**What a night without failure is.** Today a mutant that is missed or times out is printed and does not fail the
+night. The goal's seven nights without failure are counted from the night the list of mutants let stand is in
+the repository and a miss outside it fails: nights before that say less than they sound, and are not counted.
+
+**What ever failed is kept.** A fuzz input that fails is kept as the night's artifact and becomes a case in
+`crates/checks/tests/bytes.rs`; a seed of the harness that fails becomes a case, with the operations it shrank
+to, in the test file of the claim it failed (`crates/checks/tests/`). Both are then run on every push, and so
+every night.
+
+**What is not in the tier yet.** The replay of a crash at the level of blocks, on Linux, and the simulator's
+long seeds for the commit protocol: stage 2, with the journal. Miri runs the kernel's own tests and not those
+in `crates/kernel/tests`, which are hours under it.
 
 From stage 1 on, mutation testing over the kernel is part of every gate: a surviving mutant is killed by a check or
 listed with its reason. The nightly tier runs every mutant of the format and the kernel. What its last whole run
@@ -372,6 +389,7 @@ Not claims yet: each needs a decision before it can be one.
 - How damage to the medium is handled at all. Every record carries the durable sequence number known when it was
   appended, reserved for this: a whole record past the point reading stopped, saying the missing one was durable,
   shows damage where today the session writes over the evidence. Nothing reads the field yet.
+- Whether a file lock that is waited for is given to each that waits, on each system. The design assumes it ([design.md](design.md), Concurrency), the model of opening shows what happens without it (an opener kept from the recovery lock for ever by two that open and close in turn), and no system documents an order among waiters. A probe can show that starving one is hard or easy to do; it cannot show it never happens. So it is a record and not a pass, read at stage 2 with the lock call the kernel uses: two processes take and let go with no gap, a third blocks once, and its wait is read over many trials with the two holding for nothing, for a few microseconds, and for about an open's time. What would walk the design back to a queue of its own in shared memory is written into the record before the reading: a waiter kept out longer than an open may take, at a rate a real program reaches.
 - Tail-merge exactness: that BM25 statistics and vector recall are the same with a tail as without.
 - Whether Electron's Crashpad pre-empts the fault handler on macOS. It can only be answered inside Electron, so its
   check will live with elmdb's Node binding.
@@ -391,6 +409,11 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   earlier commits dropped whole; a read the system refuses there is put off and not lost, since the subtree
   stays among those dropped and the next commit reads it. The kernel counts each (`Db::put_off`), and nothing
   tells a caller. Stage 5, with `stat`.
+- **The journal model appends a checkpoint's record in one step.** The design has that append under the
+  in-progress word, torn like any other and mended by the next holder of the lock, and the model of progress
+  has it so (`progress.rs`). `journal.rs` takes the record as appended whole or not at all, so a checkpoint's
+  record torn by a death is a crash ordering it does not visit. Stage 2's gate, before the code that appends
+  one.
 - **A value in pages of its own is written again whenever its leaf is.** A leaf read into memory holds its
   values whole, and written again it spills each of them again, changed or not: a put beside a large value
   costs that value's pages. Stage 4, with big values, where a value's pages are named and left where they lie.
@@ -437,6 +460,7 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 | What a commit stops using is found when it is made, from the pages its nodes in memory were read from, and nothing is noted as the write goes | A note made as the write goes has to be undone by a mark gone back to and by a change stopped part-way, and each is a place to lose a page or free one twice. Found at the commit, a write that is given up has freed nothing because nothing was written down | A commit whose changed part is so large that walking it twice, once to find what it leaves, is what the commit costs |
 | A page that overflows is cut in halves, a page under half full is joined to the one before it, and the end of a tree is filled and left alone (2026-12-01) | A tree written over and over grew without end when each page was filled before the next was begun and nothing was joined: 280 pages at 150 commits, 870 at 600, with the keys all there by 150. Four rules were read on 12,000 keys written over at random for 6,000 commits of 40: halves and joining under a half held 9,600 rows in 260 pages and wrote 45 pages a commit; halves and joining under a quarter, 309 and 46; filling each page, with either, 340 to 430 and 48 to 51. At the end of a tree halves would leave rows put in order in pages half full, 1,563 pages for rows that need 783 | A workload whose rows are put in order somewhere other than the end of a tree, which halves leave half full |
 | A slot a writer gave a snapshot has a lease of its own, counted from when it was given (2026-12-01) | The reclaim model, run with commits for ever and asked whether a reader that starts is started: with a given slot expired as soon as a commit put it behind there is a round of 21 steps, fair to both readers and the writer, in which the writer gives the first reader a snapshot, commits, expires that slot, and the reader's swap finds it expired and begins again, for ever, without the reader ever being stopped. The first cure, never expiring a given slot until its reader had seen it, held the model and broke the line before it in the design: a reader stopped between its mark and its swap would hold a snapshot back for ever (found in review). With a lease from when it was given, a reader not stopped for a lease is started, one that is begins again, and nothing is held past a lease. The same run shows what load, store and check again does: a commit inside each try, for ever | A lease so short beside a reader's three steps that readers on a loaded machine begin again often; then the default lease is what moves, not the rule |
+| Deleting segments is the checkpointer's last step of a checkpoint, not a step anyone may take when there is something to delete (2026-12-01) | The model of progress first had trimming possible between checkpoints, to whoever got to it. Asked whether the journal's oldest segment is deleted at some time, it answered never: a checkpointer that always notes the next commit first is run fairly and never trims, because trimming is then possible only now and then. As the step after publishing it cannot be passed over, and a death there leaves it to the next checkpoint | A checkpoint so slow to delete segments that it holds up the next one's noting; then deleting is a process of its own with nothing else to do |
 | Replay is logical and checked by a content hash, not bit for bit | Bit-exact replay would make page layout part of the format, every fix to the tree a format change, and a crash followed by an update unopenable | None foreseen |
 | A staged value's extents are leased in the lock file | A reservation that is durable outlives its writer and has to be found and freed. One that is not durable cannot | A writer that must survive its own process, which nothing needs |
 | An open syncs nothing | Every cold open paid several flushes, including the ones that found nothing wrong | None foreseen |

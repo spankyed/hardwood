@@ -555,9 +555,9 @@ impl<F: File> Db<F> {
 
     /// Make free what no commit that is held can read.
     fn reclaim(&mut self) {
-        let newest = self.commits.len() - 1;
-        let oldest = self.held.values().copied().min().map_or(newest, |held| held.min(newest));
-        self.space.release(oldest as u64);
+        // Nothing is held that is newer than the newest commit, so the oldest held is the oldest there is.
+        let oldest = self.held.values().copied().min().map_or(self.newest(), |held| held as u64);
+        self.space.release(oldest);
     }
 
     /// Give up the write that is open, and everything it did.
@@ -698,16 +698,16 @@ impl<F: File> Db<F> {
         range: &Range,
         low: &[u8],
         high: Option<&[u8]>,
-        leftmost: bool,
     ) -> Result<u64, Error> {
-        // A page all of whose keys are in the range is counted by what its parent says of it, and not read. The
-        // leftmost may hold keys below its separator, so it is counted so only from no lower end.
-        let all = covers(range, low, high) && (!leftmost || matches!(range.0, Bound::Unbounded));
+        // A page all of whose keys are in the range is counted by what its parent says of it, and not read. What
+        // a page's keys lie between is what was handed down: no key at all for the leftmost, whatever separator
+        // it has, so nothing is asked of the leftmost that is not asked of the rest.
+        let all = covers(range, low, high);
         match node {
             Node::Page(child) if all => Ok(child.count),
             Node::Page(child) => {
                 let node = self.load(child, level)?;
-                self.count_in(&node, level, range, low, high, leftmost)
+                self.count_in(&node, level, range, low, high)
             }
             Node::Leaf(rows, _) => {
                 Ok(rows.iter().filter(|(key, _)| after_start(range, key) && before_end(range, key)).count() as u64)
@@ -717,11 +717,10 @@ impl<F: File> Db<F> {
                 for (at, (separator, child)) in entries.iter().enumerate() {
                     let below = if at == 0 { low } else { separator.as_slice() };
                     let above = entries.get(at + 1).map(|(separator, _)| separator.as_slice()).or(high);
-                    let first = leftmost && at == 0;
-                    if !first && misses(range, below, above) {
+                    if misses(range, below, above) {
                         continue;
                     }
-                    count += self.count_in(child, level - 1, range, below, above, first)?;
+                    count += self.count_in(child, level - 1, range, below, above)?;
                 }
                 Ok(count)
             }
@@ -844,7 +843,7 @@ impl<F: File> Db<F> {
     pub fn count(&mut self, at: At, tree: &[u8], range: &Range) -> Result<u64, Error> {
         self.reading(at, tree, |db, tree| {
             match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
-                Some((root, height)) => db.count_in(root, height, range, &[], None, true),
+                Some((root, height)) => db.count_in(root, height, range, &[], None),
                 None => Ok(0),
             }
         })
@@ -903,14 +902,13 @@ impl<F: File> Db<F> {
         range: &Range,
         low: &[u8],
         high: Option<&[u8]>,
-        leftmost: bool,
     ) -> Result<Summary, Error> {
-        let all = covers(range, low, high) && (!leftmost || matches!(range.0, Bound::Unbounded));
+        let all = covers(range, low, high);
         match node {
             Node::Page(under) if all => Ok(Summary::read(layout, &under.summary)),
             Node::Page(under) => {
                 let node = self.load(under, level)?;
-                self.summary_in(&node, level, layout, range, low, high, leftmost)
+                self.summary_in(&node, level, layout, range, low, high)
             }
             Node::Leaf(rows, _) => {
                 let within = rows.iter().filter(|(key, _)| after_start(range, key) && before_end(range, key));
@@ -921,11 +919,10 @@ impl<F: File> Db<F> {
                 for (at, (separator, child)) in entries.iter().enumerate() {
                     let below = if at == 0 { low } else { separator.as_slice() };
                     let above = entries.get(at + 1).map(|(separator, _)| separator.as_slice()).or(high);
-                    let first = leftmost && at == 0;
-                    if !first && misses(range, below, above) {
+                    if misses(range, below, above) {
                         continue;
                     }
-                    summary = summary.with(self.summary_in(child, level - 1, layout, range, below, above, first)?);
+                    summary = summary.with(self.summary_in(child, level - 1, layout, range, below, above)?);
                 }
                 Ok(summary)
             }
@@ -940,7 +937,7 @@ impl<F: File> Db<F> {
                 return Err(Error::NoSuchSummary);
             }
             match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
-                Some((root, height)) => db.summary_in(root, height, layout, range, &[], None, true),
+                Some((root, height)) => db.summary_in(root, height, layout, range, &[], None),
                 None => Ok(Summary::NONE),
             }
         })
@@ -1045,7 +1042,6 @@ impl<F: File> Db<F> {
         range: &Range,
         low: &[u8],
         high: Option<&[u8]>,
-        leftmost: bool,
     ) -> Result<u64, Error> {
         if let Node::Page(child) = node {
             *node = self.load(child, level)?;
@@ -1061,25 +1057,21 @@ impl<F: File> Db<F> {
             Node::Branch(entries, _) => {
                 let entries = Rc::make_mut(entries);
                 let (mut gone, mut at) = (0, 0);
-                // The first entry stays the first while it is there, so what is leftmost is found again each time.
-                let mut is_first = leftmost;
                 while at < entries.len() {
                     let below = if at == 0 { low.to_vec() } else { entries[at].0.clone() };
                     let above =
                         entries.get(at + 1).map(|(separator, _)| separator.clone()).or(high.map(<[u8]>::to_vec));
-                    let first = is_first && at == 0;
-                    let all =
-                        covers(range, &below, above.as_deref()) && (!first || matches!(range.0, Bound::Unbounded));
+                    // What the first entry's keys lie above is what was handed down, which for the leftmost of a
+                    // tree is no key at all: so nothing more is asked of the leftmost than of the rest.
+                    let all = covers(range, &below, above.as_deref());
                     match &entries[at].1 {
                         Node::Page(child) if all => {
                             gone += child.count;
                             entries.remove(at);
-                            // What comes after is no longer the leftmost of anything, and neither is its page.
-                            is_first = false;
                             continue;
                         }
-                        _ if !first && misses(range, &below, above.as_deref()) => {}
-                        _ => gone += self.cut(&mut entries[at].1, level - 1, range, &below, above.as_deref(), first)?,
+                        _ if misses(range, &below, above.as_deref()) => {}
+                        _ => gone += self.cut(&mut entries[at].1, level - 1, range, &below, above.as_deref())?,
                     }
                     at += 1;
                 }
@@ -1289,7 +1281,7 @@ impl<F: File> Db<F> {
                     // A cut takes pages out as it goes and reads others. It is made of a copy, which shares
                     // every node it does not change and is the tree only once the cut is whole.
                     let mut cut = root.clone();
-                    let gone = db.cut(&mut cut, height, range, &[], None, true)?;
+                    let gone = db.cut(&mut cut, height, range, &[], None)?;
                     *root = cut;
                     Ok(gone)
                 }
@@ -1366,7 +1358,8 @@ impl<F: File> Db<F> {
             }
             return PageNumber::new(1).ok_or(FULL);
         }
-        let kept = self.plan.kept.iter().position(|(_, held)| *held == pages).filter(|_| pages > 1);
+        // No run is kept of one page: a page that goes alone goes with the rest.
+        let kept = self.plan.kept.iter().position(|(_, held)| *held == pages);
         let first = if let Some(kept) = kept {
             self.plan.kept.swap_remove(kept).0
         } else if let Some(run) = self.plan.runs.iter_mut().find(|(_, room)| *room >= pages) {
@@ -1443,9 +1436,8 @@ impl<F: File> Db<F> {
             runs.push((first, took));
             rest -= took;
         }
-        if rest > 0 {
-            runs.push((self.store.take(rest)?.get(), rest));
-        }
+        // What the free extents do not hold goes past the end of the file, where each page is given its place as
+        // it is written: one after another, since nothing else is placed there in between.
         Ok(())
     }
 
@@ -1712,7 +1704,6 @@ impl<F: File> Db<F> {
     fn write_below(
         &mut self,
         entries: &[(Bytes, Node)],
-        level: u8,
         fence: &[u8],
         seq: Seq,
         layout: Layout,
@@ -1724,7 +1715,7 @@ impl<F: File> Db<F> {
             // hold nothing now.
             let fence = if below.is_empty() { fence } else { separator.as_slice() };
             let last = last && at + 1 == entries.len();
-            below.extend(self.write_out(child, level - 1, fence, seq, layout, last)?);
+            below.extend(self.write_out(child, fence, seq, layout, last)?);
         }
         Ok(below)
     }
@@ -1740,7 +1731,6 @@ impl<F: File> Db<F> {
     fn write_out(
         &mut self,
         node: &Node,
-        level: u8,
         fence: &[u8],
         seq: Seq,
         layout: Layout,
@@ -1750,7 +1740,7 @@ impl<F: File> Db<F> {
             Node::Page(child) => Ok(vec![(fence.to_vec(), *child)]),
             Node::Leaf(rows, _) => self.write_leaves(rows, fence, seq, layout, last),
             Node::Branch(entries, _) => {
-                let below = self.write_below(entries, level, fence, seq, layout, last)?;
+                let below = self.write_below(entries, fence, seq, layout, last)?;
                 if below.is_empty() { Ok(below) } else { self.write_branches(&below, seq, layout, last) }
             }
         }
@@ -1766,6 +1756,15 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
+    /// Whether a node in memory holds no row: a leaf with none, or a branch of such nodes. A page holds some.
+    fn holds_nothing(node: &Node) -> bool {
+        match node {
+            Node::Page(_) => false,
+            Node::Leaf(rows, _) => rows.is_empty(),
+            Node::Branch(entries, _) => entries.iter().all(|(_, child)| Self::holds_nothing(child)),
+        }
+    }
+
     /// How many bytes of a page a node in memory would take if it were one page, by what it holds itself.
     fn weight(&self, node: &Node, wide: usize) -> usize {
         let limits = Limits::of(self.store.page_size());
@@ -1779,10 +1778,13 @@ impl<F: File> Db<F> {
                 18 + prefix + rows.iter().map(cell).sum::<usize>()
             }
             Node::Branch(entries, _) => {
-                let (Some(first), Some(last)) = (entries.first(), entries.last()) else { return 0 };
+                // An entry whose node holds nothing is not written, so a branch of such entries is nothing: it
+                // is not small, and nothing beside it is read to be joined to it.
+                let written = || entries.iter().filter(|(_, child)| !Self::holds_nothing(child));
+                let (Some(first), Some(last)) = (written().next(), written().next_back()) else { return 0 };
                 let prefix = shared(&first.0, &last.0);
                 let entry = |(key, _): &(Bytes, Node)| 5 + Child::BYTES + wide + Self::sizes(key, None, prefix, limits);
-                20 + prefix + entries.iter().map(entry).sum::<usize>()
+                20 + prefix + written().map(entry).sum::<usize>()
             }
         }
     }
@@ -1867,8 +1869,8 @@ impl<F: File> Db<F> {
         // A root that is a branch is written as what is under it, so that one left with a single child gives way
         // to the child, and that one to its own, down to a root with more than one or to a leaf.
         let (mut top, mut level) = match root {
-            Node::Branch(entries, _) => (self.write_below(entries, height, &[], seq, layout, true)?, height - 1),
-            root => (self.write_out(root, height, &[], seq, layout, true)?, height),
+            Node::Branch(entries, _) => (self.write_below(entries, &[], seq, layout, true)?, height - 1),
+            root => (self.write_out(root, &[], seq, layout, true)?, height),
         };
         let mut gave_way = false;
         // Counting, nothing was written to be read, and what gives way was counted: no page is written here.

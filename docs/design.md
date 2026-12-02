@@ -148,9 +148,9 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 
 1. Note the committed sequence number C and its roots.
 2. Sync the data file.
-3. Once C is published durable, and under the writer lock, append a checkpoint record for C, unless a checkpoint as new is already published.
+3. Once C is published durable, and under the writer lock, append a checkpoint record for C, unless a checkpoint as new is already published. The append is under the in-progress word as a writer's is, since it can be torn as any can: a checkpointer that dies in it leaves the word set, and the next to take the lock writes over a record that is not whole and leaves one that is, which publishes nothing by being there. The wait is for the durable number to reach C, which only rises, so it ends however fast commits come; waiting instead for a moment when nothing committed is undurable would be waiting for something that comes and goes, and a writer that commits after every sync could keep a checkpoint from ever being taken and the journal from ever being trimmed.
 4. Sync the journal through that record, and publish the checkpoint.
-5. Pages become reusable up to the commit of the *previous* checkpoint, and segments wholly before that commit's record become deletable. The trim point is the commit's record, not the checkpoint's: commits made while the data file was syncing lie between the two, and replay needs them.
+5. Pages become reusable up to the commit of the *previous* checkpoint, and segments wholly before that commit's record become deletable. The checkpointer deletes them, as the last step of the checkpoint that made them so; one that dies first leaves them to the next checkpoint. A feed's cursor that has not read a segment holds it back from this up to the retention cap and no further: a consumer that falls behind the cap is told so and rebuilds from the tree, so no consumer keeps the journal's old end for ever. The trim point is the commit's record, not the checkpoint's: commits made while the data file was syncing lie between the two, and replay needs them.
 
 - **A checkpoint can't be ahead of its journal.** Its record follows C's own, so the sync that makes it durable has made C durable.
 - **A checkpoint record is of a durable commit.** It is not appended until C is published durable, by a sync like any other, which the checkpointer issues if nobody has. This is for the open after every process has died with the machine still up. Recovery then reads the journal from the page cache, where a checkpoint record may be one that no sync ever covered, and it publishes the checkpoint's commit as durable without syncing anything. Appended only after C's own record is on disk, a checkpoint record tells the truth about C whether it has reached the disk itself or not. In strict mode C is durable before its caller returns, and the rule costs nothing.
@@ -204,6 +204,8 @@ Precedent: WiredTiger pairs no-overwrite checkpoints with a journal replayed fro
 ## Concurrency
 
 Every cross-process wait is on a lock the kernel releases at death, or on a word in shared memory. There are no named semaphores.
+
+**What is assumed of a lock that is waited for.** That one who waits for it is given it at some time, however often others take it and let it go in between. With that, every process that begins to open is open, or dead, at some time, once deaths and restarts stop. While they go on it need not be: each death in the middle of opening is a recovery for the next opener, under the recovery lock, so a process that crashes every time it opens can keep another behind recovery after recovery whatever the locks promise. Without it, two processes that open and close in turn can keep a third from the recovery lock for ever: it is free now and then, and never when the third looks. No system the kernel runs on promises an order among those waiting for a file lock, so this is an assumption and is written as one; a wait that is a blocking call and not a loop of tries is what makes it as good as the system's own queue.
 
 **Locks**
 

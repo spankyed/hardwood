@@ -589,6 +589,16 @@ pub fn shrunk<S: Subject>(
     }
 }
 
+/// Whether a list that differs is made small before it is reported: it is, unless `HARDWOOD_NO_SHRINK` is set.
+///
+/// Making a list small asks it of a fresh subject hundreds of times, which is minutes where the subject is wrong
+/// everywhere, as a mutant of the kernel is. A run of mutants only needs to know that a check fails, and sets
+/// this so that it fails at once.
+#[must_use]
+pub fn shrinks() -> bool {
+    std::env::var_os("HARDWOOD_NO_SHRINK").is_none()
+}
+
 /// Hold a subject to the reference over operations drawn from each of `seeds`.
 ///
 /// # Panics
@@ -604,9 +614,8 @@ pub fn hold<S: Subject>(
 ) {
     for seed in seeds {
         let ops = draw(seed, steps, drawing, lift);
-        if differs(&make, &ops, drawing, lift).is_none() {
-            continue;
-        }
+        let Some(found) = differs(&make, &ops, drawing, lift) else { continue };
+        assert!(shrinks(), "seed {seed}: the subject is not the reference, and the list was not made small.\n{found}");
         let small = shrunk(&make, &ops, drawing, lift);
         let each = Drawing { sweep_every: 1, ..drawing.clone() };
         let difference = differs(&make, &small, &each, lift).expect("what it shrank to still differs");
