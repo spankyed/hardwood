@@ -17,8 +17,8 @@ Nothing of the kernel has been benchmarked: it is written to be right before it 
 in [Owed](#owed). Every speed claim for it is still a consequence of the design. What stage 0 has replaced with
 numbers is the other side of each: what LMDB costs as elmdb v2 uses it.
 
-The design has had one independent adversarial review, and of its implementation the first stage. That review found the first draft
-unsound in six places: large commits, big values under replay, stamps under structural change, reissued sequence
+The design has had one independent adversarial review, and of its implementation the first stage. That review
+found the first draft unsound in six places: large commits, big values under replay, stamps under structural change, reissued sequence
 numbers, index trees across a recovery, and the text tail as a read set. Each was fixed in the design.
 
 The models then found the design wrong or silent in eight more places, and those eight had two causes. The commit
