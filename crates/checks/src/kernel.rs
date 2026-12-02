@@ -84,6 +84,14 @@ impl Kernel {
         Kernel { db, again: 0, stops: 1, held: BTreeMap::new() }
     }
 
+    /// A kernel whose writes spill what they have in memory once they have more than `bound` nodes there: so
+    /// that what a write spilled is read, kept, freed and accounted for in every run that uses it.
+    pub fn bounded(page_size: u32, bound: usize) -> Kernel {
+        let mut kernel = Kernel::new(page_size);
+        kernel.db.set_bound(bound);
+        kernel
+    }
+
     /// The same, over a file that refuses calls as `refusing` says from here on. The database is made first, so
     /// that every run begins from the same file.
     pub fn refusing(page_size: u32, refusing: Refusing) -> Kernel {
@@ -159,6 +167,10 @@ impl Kernel {
             for page in under.map_err(|what| format!("a subtree commit {commit} stopped using: {what}"))? {
                 wait(page, "under a subtree yet to be taken apart")?;
             }
+        }
+        // What the write that is open has spilled is its own, and of nothing committed.
+        for page in self.db.spilled_pages().to_vec() {
+            wait(page, "spilled by the write that is open")?;
         }
         walk::accounted(&newest, &held, &said)?;
         Ok(newest)
