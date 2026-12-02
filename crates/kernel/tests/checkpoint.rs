@@ -60,7 +60,7 @@ fn a_checkpoint_record_names_its_commit_s_roots_content_and_space_and_is_of_a_du
 
 #[test]
 fn the_newest_checkpoint_and_the_one_before_are_published_and_the_journal_is_kept_from_the_one_before() {
-    let (_machine, mut hold) = made();
+    let (machine, mut hold) = made();
     let value = fifth();
     let mut seqs = Vec::new();
     for round in 0..3u8 {
@@ -70,6 +70,15 @@ fn the_newest_checkpoint_and_the_one_before_are_published_and_the_journal_is_kep
         seqs.push(hold.checkpoint().expect("it is taken").expect("there is something newer"));
     }
     assert_eq!(hold.lock_file().checkpoints(), (seqs[2], seqs[1]));
+    // Each record is in the journal still, commits after it having been appended after it and not over it.
+    let found: Vec<Seq> = checkpoints(&machine)
+        .into_iter()
+        .filter_map(|kind| match kind {
+            Kind::Checkpoint { seq, .. } => Some(seq),
+            _ => None,
+        })
+        .collect();
+    assert!(found.ends_with(&seqs[1..]), "{found:?}");
     let (newest_at, previous_at) = hold.lock_file().checkpoint_places();
     assert!(previous_at < newest_at);
     // Every segment wholly before the record of the commit of the one before is deleted, and no other.

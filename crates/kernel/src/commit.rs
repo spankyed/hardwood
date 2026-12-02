@@ -337,17 +337,12 @@ impl<S: System> Hold<S> {
     pub fn checkpoint(&mut self) -> Result<Option<Seq>, Error> {
         let noted = self.locked(Self::ready)?;
         let seq = noted.committed;
-        if seq == Seq::NONE || self.lock.checkpoints().0 >= seq {
-            return Ok(None);
-        }
         if self.tree.store_mut().sync().is_err() {
             self.lock.poison();
             return Err(Error::Poisoned);
         }
-        // A checkpoint record is of a durable commit.
-        if self.lock.durable() < seq {
-            self.sync()?;
-        }
+        // A checkpoint record is of a durable commit. A sync with nothing to do does nothing.
+        self.sync()?;
         let appended = self.locked(|hold| {
             let copy = hold.ready()?;
             if hold.lock.checkpoints().0 >= seq {
