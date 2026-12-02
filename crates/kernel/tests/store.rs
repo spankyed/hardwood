@@ -456,15 +456,21 @@ fn a_file_is_empty_when_it_has_no_bytes_and_a_fault_says_what_it_is() {
     assert!(file.is_empty() && file.len() == 0);
     file.grow(1).expect("it grows");
     assert!(!file.is_empty());
-    let faults =
-        [Fault::PastTheEnd { at: 5, len: 4, file: 8 }, Fault::Shrinks { len: 1, file: 8 }, Fault::Full, Fault::Io(5)];
+    let faults = [
+        Fault::PastTheEnd { at: 5, len: 4, file: 8 },
+        Fault::Shrinks { len: 1, file: 8 },
+        Fault::Full,
+        Fault::Io(5),
+        Fault::Words { asked: 64, has: 32 },
+    ];
     let said: Vec<String> = faults.iter().map(ToString::to_string).collect();
     assert!(said.iter().all(|said| said.len() > 10), "{said:?}");
     assert!(
         said[0].contains('5') && said[0].contains('4') && said[0].contains('8') && said[3].contains('5'),
         "{said:?}"
     );
-    assert_eq!(said.iter().collect::<std::collections::BTreeSet<_>>().len(), 4, "{said:?}");
+    assert!(said[4].contains("64") && said[4].contains("32"), "{said:?}");
+    assert_eq!(said.iter().collect::<std::collections::BTreeSet<_>>().len(), 5, "{said:?}");
 }
 
 /// A file that is lent is the lender's file in every call, a sync among them.
