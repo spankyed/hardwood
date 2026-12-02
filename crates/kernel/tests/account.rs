@@ -129,7 +129,7 @@ fn reached(db: &Db<Sim>, at: At, said: &str) -> BTreeMap<u64, Seq> {
 }
 
 /// Every page of the file is the first, which is the file's own, or exactly one of: reached from the newest
-/// commit, waiting, or free. A page waits in the queue or under a subtree that was dropped whole. No page a
+/// commit, the newest commit's space, waiting, or free. A page waits in the queue or under a subtree that was dropped whole. No page a
 /// held commit reaches is free, and nothing waits that no held commit could read.
 fn accounted(db: &Db<Sim>, holds: &BTreeMap<u64, u64>, said: &str) -> BTreeMap<u64, Seq> {
     let newest = reached(db, At::Newest, said);
@@ -141,6 +141,11 @@ fn accounted(db: &Db<Sim>, holds: &BTreeMap<u64, u64>, said: &str) -> BTreeMap<u
         }
     };
     newest.keys().for_each(|&page| own(page, "reached from the newest commit"));
+    // What the newest commit says of the space is written in pages of its own, which it reaches.
+    if let Some(space) = db.space_of(At::Newest).expect("the newest commit is there") {
+        let pages = space.len.div_ceil(db.store().page_size() as u64);
+        (space.page.get()..space.page.get() + pages).for_each(|page| own(page, "the newest commit's space"));
+    }
     for (first, pages) in db.space().free() {
         (first..first + pages).for_each(|page| own(page, "free"));
     }
@@ -512,9 +517,10 @@ fn a_page_that_gives_way_is_accounted_for_whoever_wrote_it() {
         let holds = BTreeMap::from([(handle, 2)]);
         accounted(&db, &holds, said);
         // Left as it was, the last branch is not read to be joined to a branch that holds nothing, and not
-        // written again to give way at once: the commit writes the catalog's page and no other.
+        // written again to give way at once: the commit writes the catalog's page and what it says of the space,
+        // and no other.
         let wrote = db.store().file().asked(hardwood_sim::Call::Write).0 - written;
-        assert!(touched || wrote == 1, "{said}: the commit wrote {wrote} pages");
+        assert!(touched || wrote == 2, "{said}: the commit wrote {wrote} pages");
         let last = if touched { b"another".to_vec() } else { vec![29_999u32 as u8; 200] };
         assert_eq!(
             db.scan(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded), false, 9),
@@ -621,6 +627,13 @@ fn a_tree_written_over_and_over_stays_the_size_it_was() {
             let needed = lens.iter().map(|(key, len)| 7 + key.len() - 4 + len).sum::<usize>().div_ceil(PAGE - 30);
             let pages = reached(&db, At::Newest, "").len();
             assert!(pages <= needed + needed / 2 + 4, "commit {commit}: {pages} pages for rows that need {needed}");
+            // And the file is not much more than its tree: what commits stop using is given out again, from
+            // early on, and not only after the tree has stopped growing.
+            let end = db.store().end();
+            assert!(
+                commit < 100 || end <= 2 * pages as u64 + 64,
+                "commit {commit}: a file of {end} for a tree of {pages}"
+            );
         }
         if commit == 1000 {
             (early, early_end) = (reached(&db, At::Newest, "").len(), db.store().end());
@@ -658,8 +671,16 @@ fn rows_put_in_order_fill_their_leaves() {
                 // two or three rows, so that it is small and would be joined to the one before if any was.
                 if each == 1 && n % 500 == 477 {
                     let stamped = |stamp: &Seq| *stamp == Seq::new(1, number as u32);
-                    let wrote = reached(&db, At::Newest, "").into_values().filter(stamped).count();
+                    let reached = reached(&db, At::Newest, "");
+                    let wrote = reached.values().filter(|stamp| stamped(stamp)).count();
                     assert!(wrote <= 4, "row {n} put at the end wrote {wrote} pages");
+                    // What each commit stops using is given out again: the file is its tree and a few pages.
+                    let end = db.store().end();
+                    assert!(
+                        end <= 2 * reached.len() as u64 + 64,
+                        "row {n}: a file of {end} for a tree of {}",
+                        reached.len()
+                    );
                 }
             }
         }
@@ -706,7 +727,8 @@ fn a_tree_thinned_all_through_is_written_as_what_is_left_needs() {
             pages <= needed * 2 + 4,
             "in one write {in_one_write}: {pages} pages for rows that need {needed}, of {full}"
         );
-        assert_eq!(db.space().free_pages() + pages as u64 + 1, db.store().end(), "in one write {in_one_write}");
+        let space = db.space_of(At::Newest).expect("it is there").map_or(0, |space| space.len.div_ceil(PAGE as u64));
+        assert_eq!(db.space().free_pages() + pages as u64 + space + 1, db.store().end(), "in one write {in_one_write}");
         eprintln!(
             "account: thinned, in one write {in_one_write}: {pages} pages of {full}, for rows that need {needed}"
         );

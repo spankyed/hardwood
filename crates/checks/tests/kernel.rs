@@ -293,7 +293,7 @@ fn the_walk_finds_a_file_that_is_not_as_it_should_be() {
     let end = kernel.db().store().end();
     let reached = *whole.reached.iter().next().expect("a page is reached");
     let rest: Vec<(u64, u64)> = (1..end).filter(|page| !whole.reached.contains(page)).map(|page| (page, 1)).collect();
-    let said = |free: Vec<(u64, u64)>| Said { end, free, waiting: Default::default() };
+    let said = |free: Vec<(u64, u64)>| Said { end, free, waiting: Default::default(), space: None };
     assert_eq!(accounted(&whole, &[], &said(rest.clone())), Ok(()));
     let both = [rest.clone(), vec![(reached, 1)]].concat();
     assert!(accounted(&whole, &[], &said(both)).unwrap_err().contains("reached from the newest commit and is free"));

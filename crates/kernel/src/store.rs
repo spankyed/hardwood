@@ -344,6 +344,27 @@ impl<F: File> Store<F> {
         Ok(first)
     }
 
+    /// Have pages given out up to `end`, as what a commit wrote of the file's space says: the file is made to
+    /// have room for them if it has not.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::System`] if the file cannot be made that long, and [`Fault::Full`] past what a page number holds.
+    pub fn given_out(&mut self, end: u64) -> Result<(), Error> {
+        self.live()?;
+        if end > 1 << 48 {
+            return Err(Error::System(Fault::Full));
+        }
+        if end > self.room {
+            let room = end.div_ceil(GROWS_BY) * GROWS_BY;
+            self.file.grow(room * self.page_size() as u64)?;
+            self.room = room;
+            self.believed.resize_with(room.div_ceil(64) as usize, || AtomicU64::new(0));
+        }
+        self.next = end;
+        Ok(())
+    }
+
     /// Write a page that was given out. It is sealed already: the store writes what it is given. What a reader
     /// kept of that number is the reader's to find out is no longer the page, which it does by what the page's
     /// parent says.
