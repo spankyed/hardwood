@@ -26,6 +26,25 @@ pub(crate) fn write_at(file: &File, bytes: &[u8], at: u64) -> io::Result<()> {
     file.write_all_at(bytes, at)
 }
 
+/// What a wait sleeps on: on Unix the word's own address, so nothing more.
+pub(crate) struct Waker;
+
+impl Waker {
+    pub(crate) fn new(_: &Path) -> Waker {
+        Waker
+    }
+
+    pub(crate) fn wait(&self, _: usize, word: &AtomicU64, while_it_holds: u64) -> io::Result<()> {
+        wait(word, while_it_holds);
+        Ok(())
+    }
+
+    pub(crate) fn wake(&self, _: usize, word: &AtomicU64) -> io::Result<()> {
+        wake(word);
+        Ok(())
+    }
+}
+
 /// Whether `path` names the file `file` is an open of: the same device and inode.
 pub(crate) fn same(file: &File, path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
@@ -139,7 +158,7 @@ fn low(word: &AtomicU64) -> *const u32 {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn wait(word: &AtomicU64, while_it_holds: u64) {
+fn wait(word: &AtomicU64, while_it_holds: u64) {
     use std::sync::atomic::Ordering;
     if word.load(Ordering::SeqCst) != while_it_holds {
         return;
@@ -162,7 +181,7 @@ pub(crate) fn wait(word: &AtomicU64, while_it_holds: u64) {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn wake(word: &AtomicU64) {
+fn wake(word: &AtomicU64) {
     // SAFETY: as in `wait`; waking reads nothing but the address.
     unsafe {
         libc::syscall(
@@ -212,7 +231,7 @@ mod address {
 /// Sleep while the word holds `while_it_holds`, on macOS's wait on an address where it has one, and for a moment
 /// where it has not: the waiter looks again either way.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn wait(word: &AtomicU64, while_it_holds: u64) {
+fn wait(word: &AtomicU64, while_it_holds: u64) {
     use std::sync::atomic::Ordering;
     if word.load(Ordering::SeqCst) != while_it_holds {
         return;
@@ -238,7 +257,7 @@ pub(crate) fn wait(word: &AtomicU64, while_it_holds: u64) {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn wake(word: &AtomicU64) {
+fn wake(word: &AtomicU64) {
     #[cfg(target_os = "macos")]
     if let Some((_, wake)) = address::calls() {
         // SAFETY: as in `wait`; waking reads nothing but the address. One that nobody waits on answers so, which is

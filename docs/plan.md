@@ -437,11 +437,10 @@ Not claims yet: each needs a decision before it can be one.
 
 What a stage left for a later one on purpose, each with the stage whose gate it is paid by.
 
-- **The real system does not yet wake on Windows, nor on macOS before 14.4.** A wait sleeps on a futex on Linux
-  and on macOS's wait on an address from 14.4. On Windows, and on an older macOS, it sleeps a millisecond and
-  returns, which the contract allows and costs a commit's waiters that much, and polls where
-  `use.several-processes` says without polling: Windows's named events and the mailbox before macOS 14.4 are to
-  come. Stage 2, before its gate.
+- **The real system does not wake on macOS before 14.4.** A wait sleeps on a futex on Linux, on the wait on an
+  address on macOS from 14.4, and on a named event on Windows. On an older macOS it sleeps a millisecond and
+  returns, which the contract allows and costs a commit's waiters that much: design.md's mailbox for it is to
+  come. Stage 5, where what a wait costs is read. Every system the gates run on wakes.
 - **A door database is not shared across threads.** design.md's one environment per file per process is one per
   thread for now: the tree's nodes are shared by `Rc`. Stage 5, with the code index's worker thread.
 - **The bound on a write's nodes in memory is chosen, not measured.** A write spills its nodes once it has more in

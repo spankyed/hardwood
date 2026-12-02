@@ -184,9 +184,8 @@ fn a_dead_starter_s_file_is_tidied_and_a_living_one_s_is_not() {
 }
 
 /// A wait sleeps on the word until another process changes it and wakes it, and not by looking again every moment:
-/// unwoken it sleeps until its timeout, and woken it returns soon after. On Linux it is a futex and on macOS from
-/// 14.4 its wait on an address; Windows's named events are owed (plan.md), and it looks again every moment there.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// unwoken it sleeps until its timeout, and woken it returns soon after: a futex on Linux, the wait on an address on
+/// macOS from 14.4, and a named event on Windows.
 #[test]
 fn a_wait_sleeps_until_another_process_wakes_it() {
     use std::time::{Duration, Instant};
