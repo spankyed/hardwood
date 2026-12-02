@@ -16,7 +16,7 @@ The kernel keeps what LMDB gets right: a copy-on-write B+tree, read through `mma
 | Stamped, summarized trees | Every page records the commit that wrote it. Every branch entry carries its subtree's entry count, and optionally a registered summary (min, max, exact integer sum, block-max) | Selectivity guesses in the planner, O(n) counts and offsets, the in-memory invalidation tiers, hand-rolled covering sums |
 | Tracked reads | A read transaction that records every key range it touched | Per-operator `ReadSet` capture in the query engine, top-k watermarks, the proof burden that no read path forgot to record |
 | Big immutable values | Values of any size, streamed in, stored in contiguous extents, read in place | The 4 KiB blob spill, posting-list bucketing, the sub-DB slot pool, a separate segment-file format |
-| Output gate | Every commit returns a sequence number and `durable(seq)` | Strict versus grouped as a mode the caller must choose correctly |
+| Output gate | Every commit returns a sequence number and `durable(seq)`, which answers durable, or lost when a recovery after a failed sync lost the commit; a gate drops or makes again what it held for a lost one | Strict versus grouped as a mode the caller must choose correctly |
 
 On top of those, elmdb's heavy indexes (text, trigram, vector, rank) stop doing their expensive work inside every commit. A commit adds a few small keys to the index's delta tree, a background maintainer folds deltas into immutable segments, and reads merge the two, so text results stay exact at every snapshot.
 
@@ -94,7 +94,7 @@ Each elmdb layer gets smaller, and its hot path changes shape. This is a sketch 
 | `elmdb` facade | `transact`, `durable(seq)`, incremental backup, restore and reset as commits. Optimistic transactions, if it wants them, are elmdb's to build from a tracked read and compare-and-put | Load builds trees bottom-up at full fill |
 | `elmdb-node` | Binary results; wake built in | One copy per result. No semaphore cleanup at exit |
 | `@elmdb/ears` | One watch pump per handle, owned by the binding | Two engines on one handle can't unregister each other's watches |
-| apack-state | `transact` unchanged | It can hold what a step says until `durable(seq)`, which is the output gate its plan defers. Outbox rows and kept state cost one journal append |
+| apack-state | `transact` unchanged | It can hold what a step says until `durable(seq)`, which is the output gate its plan defers, and drops what it held for a step `durable` answers lost, as a step that never ran. Outbox rows and kept state cost one journal append |
 
 Two effects on size: prefix compression, full-fill loads and the end of bucket overhead attack v2's 905 bytes per note; hole punching and the vacuum let the file shrink.
 
