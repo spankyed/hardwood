@@ -10,15 +10,15 @@
 //! | 1, 2 | which database this is, as the data file's header and every segment's say it |
 //! | 3 | the generation, its top bit the poison flag |
 //! | 4 | bit 0: which copy of the writer's words is in use. Bit 1: a commit is in progress. The rest zero |
-//! | 5 ..= 18 | the first copy of the writer's words |
-//! | 19 ..= 32 | the second |
-//! | 33 | the root word: the catalog's root page in its low 48 bits and its height above them, or zero for none |
-//! | 34 | the committed sequence number |
-//! | 35 | the durable sequence number |
-//! | 36 | the newest checkpoint's sequence number |
-//! | 37 | the one before it |
-//! | 38 | the session's epoch in its low 32 bits, and above them whether its epoch commit is known synced; zero before it has one |
-//! | 39 | the wake word |
+//! | 5 ..= 22 | the first copy of the writer's words |
+//! | 23 ..= 40 | the second |
+//! | 41 | the root word: the catalog's root page in its low 48 bits and its height above them, or zero for none |
+//! | 42 | the committed sequence number |
+//! | 43 | the durable sequence number |
+//! | 44 | the newest checkpoint's sequence number |
+//! | 45 | the one before it |
+//! | 46 | the session's epoch in its low 32 bits, and above them whether its epoch commit is known synced; zero before it has one |
+//! | 47 | the wake word |
 //!
 //! A copy of the writer's words, from its first:
 //!
@@ -29,6 +29,7 @@
 //! | 3, 4 | the chain hash of the record before the tail, or zero for none |
 //! | 5 ..= 11 | the catalog's root as a branch entry holds a child: its page in the low 48 bits of the first word and its height above them, then its checksum, stamp, interval, count and the two halves of its hash; zero for none |
 //! | 12, 13 | the content hash as of the commit |
+//! | 14 ..= 17 | where what the commit says of the file's space is written: its first page, how many bytes, and the two halves of their hash; zero for none |
 //!
 //! Every number is a word or a part of one, and a hash is two words, its first eight bytes in the first, least
 //! significant byte first. After a restart the memory may hold anything, and nothing here is read before it has
@@ -41,6 +42,7 @@ use hardwood_format::PageNumber;
 use hardwood_format::branch::Child;
 use hardwood_format::file::Database;
 use hardwood_format::hash::Hash128;
+use hardwood_format::leaf::Spill;
 use hardwood_format::seq::Seq;
 
 use crate::journal::Place;
@@ -52,18 +54,18 @@ pub const LAYOUT: u64 = u64::from_le_bytes(*b"hwlock\x01\x00");
 const DATABASE: usize = 1;
 const GENERATION: usize = 3;
 const STATE: usize = 4;
-const COPIES: [usize; 2] = [5, 19];
-const ROOT: usize = 33;
-const COMMITTED: usize = 34;
-const DURABLE: usize = 35;
-const CHECKPOINT: usize = 36;
-const PREVIOUS: usize = 37;
-const EPOCH: usize = 38;
+const COPIES: [usize; 2] = [5, 23];
+const ROOT: usize = 41;
+const COMMITTED: usize = 42;
+const DURABLE: usize = 43;
+const CHECKPOINT: usize = 44;
+const PREVIOUS: usize = 45;
+const EPOCH: usize = 46;
 /// The wake word, by its place: what a process waits on and wakes.
-pub const WAKE: usize = 39;
+pub const WAKE: usize = 47;
 
 /// How many words a copy of the writer's words is.
-const COPY: usize = 14;
+const COPY: usize = 18;
 
 /// The poison flag, a bit of the generation's word.
 const POISONED: u64 = 1 << 63;
@@ -108,6 +110,8 @@ pub struct Words {
     pub catalog: Option<(Child, u8)>,
     /// The content hash as of the commit.
     pub content: Hash128,
+    /// Where what the commit says of the file's space is written: none before anything is committed.
+    pub space: Option<Spill>,
 }
 
 /// The lock file's memory, laid out.
@@ -118,7 +122,7 @@ pub struct LockFile<S: Shared> {
 
 impl<S: Shared> LockFile<S> {
     /// How many words it is.
-    pub const WORDS: usize = 40;
+    pub const WORDS: usize = 48;
 
     /// The memory a system handed out for [`LockFile::WORDS`] words.
     ///
@@ -230,12 +234,21 @@ impl<S: Shared> LockFile<S> {
                 Some((child, (first >> 48) as u8))
             }
         };
+        let space = match word(14) {
+            0 => None,
+            page => Some(Spill {
+                page: PageNumber::new(page & PAGE).expect("48 bits are a page number"),
+                len: word(15),
+                hash: whole(word(16), word(17)),
+            }),
+        };
         Words {
             committed: Seq::from_bytes(word(0).to_le_bytes()),
             tail: Place { segment: word(1), at: word(2) },
             chain: (chain != [0; 16]).then_some(chain),
             catalog,
             content: whole(word(12), word(13)),
+            space,
         }
     }
 
@@ -244,7 +257,8 @@ impl<S: Shared> LockFile<S> {
     ///
     /// # Panics
     ///
-    /// If `which` is neither 0 nor 1, or the catalog's height is 0: a catalog has a root only if it has a level.
+    /// If `which` is neither 0 nor 1, the catalog's height is 0 (a catalog has a root only if it has a level), or
+    /// the space is said to be in page 0.
     pub fn write_words(&self, which: usize, words: &Words) {
         let at = COPIES[which];
         let mut all = [0; COPY];
@@ -262,6 +276,12 @@ impl<S: Shared> LockFile<S> {
             (all[10], all[11]) = halves(child.hash);
         }
         (all[12], all[13]) = halves(words.content);
+        if let Some(space) = words.space {
+            assert!(space.page.get() > 0, "page 0 is the file's own");
+            all[14] = space.page.get();
+            all[15] = space.len;
+            (all[16], all[17]) = halves(space.hash);
+        }
         for (offset, value) in all.into_iter().enumerate() {
             self.shared.store(at + offset, value);
         }

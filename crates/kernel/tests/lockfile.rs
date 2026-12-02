@@ -6,6 +6,7 @@ use std::cell::RefCell;
 
 use hardwood_format::PageNumber;
 use hardwood_format::branch::Child;
+use hardwood_format::leaf::Spill;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::journal::Place;
 use hardwood_kernel::lockfile::{Generation, LAYOUT, LockFile, State, WAKE, Words};
@@ -24,7 +25,7 @@ struct Recorded {
 
 impl Recorded {
     fn new() -> Recorded {
-        Recorded { words: RefCell::new(vec![0; 40]), stores: RefCell::new(Vec::new()), between: RefCell::new(None) }
+        Recorded { words: RefCell::new(vec![0; 48]), stores: RefCell::new(Vec::new()), between: RefCell::new(None) }
     }
 }
 
@@ -101,6 +102,7 @@ fn words() -> Words {
         chain: Some(*b"the chain before"),
         catalog: Some((child(), 255)),
         content: *b"content as of it",
+        space: Some(Spill { page: PageNumber::new(77).expect("it is a page"), len: 8192, hash: *b"the space's hash" }),
     }
 }
 
@@ -109,7 +111,7 @@ fn memory_is_laid_out_zero_but_for_the_database_and_the_layout_which_is_stored_l
     let lock = LockFile::new(Recorded::new());
     assert!(!lock.is_laid_out_for(WHICH));
     // Whatever it held before a restart.
-    for word in 0..40 {
+    for word in 0..48 {
         lock.shared().store(word, 0x5A5A_5A5A_5A5A_5A5A ^ word as u64);
     }
     lock.shared().stores.borrow_mut().clear();
@@ -125,15 +127,15 @@ fn memory_is_laid_out_zero_but_for_the_database_and_the_layout_which_is_stored_l
     // The layout word is cleared first and stored last, so memory laid out part-way is not taken as laid out.
     let stores = lock.shared().stores.borrow();
     assert_eq!((stores.first(), stores.last()), (Some(&0), Some(&0)));
-    // Word 0 cleared, the 39 others zeroed, the database's two, and the layout.
-    assert_eq!(stores.len(), 1 + 39 + 2 + 1);
+    // Word 0 cleared, the 47 others zeroed, the database's two, and the layout.
+    assert_eq!(stores.len(), 1 + 47 + 2 + 1);
 }
 
 #[test]
-fn a_copy_of_the_writer_s_words_is_its_fourteen_words_and_comes_back_as_it_went_in() {
+fn a_copy_of_the_writer_s_words_is_its_eighteen_words_and_comes_back_as_it_went_in() {
     let lock = laid_out();
-    assert_eq!(changed(&lock, |lock| lock.write_words(0, &words())), (5..=18).collect::<Vec<_>>());
-    assert_eq!(changed(&lock, |lock| lock.write_words(1, &words())), (19..=32).collect::<Vec<_>>());
+    assert_eq!(changed(&lock, |lock| lock.write_words(0, &words())), (5..=22).collect::<Vec<_>>());
+    assert_eq!(changed(&lock, |lock| lock.write_words(1, &words())), (23..=40).collect::<Vec<_>>());
     assert_eq!((lock.words(0), lock.words(1)), (words(), words()));
     let w = all(&lock);
     assert_eq!(w[5], u64::from_le_bytes(Seq::new(7, 9).to_bytes()));
@@ -148,11 +150,14 @@ fn a_copy_of_the_writer_s_words_is_its_fourteen_words_and_comes_back_as_it_went_
     assert_eq!(w[14], u64::MAX);
     assert_eq!((w[15], w[16]), (u64::from_le_bytes(*b"the cata"), u64::from_le_bytes(*b"log hash")));
     assert_eq!((w[17], w[18]), (u64::from_le_bytes(*b"content "), u64::from_le_bytes(*b"as of it")));
-    // No chain and no catalog are zero, and come back as none.
-    let none = Words { chain: None, catalog: None, ..words() };
+    assert_eq!((w[19], w[20]), (77, 8192));
+    assert_eq!((w[21], w[22]), (u64::from_le_bytes(*b"the spac"), u64::from_le_bytes(*b"e's hash")));
+    // No chain, no catalog and no space are zero, and come back as none.
+    let none = Words { chain: None, catalog: None, space: None, ..words() };
     lock.write_words(1, &none);
     assert_eq!(lock.words(1), none);
-    assert!(all(&lock)[22..=30].iter().all(|word| *word == 0));
+    let w = all(&lock);
+    assert!(w[26..=34].iter().chain(&w[37..=40]).all(|word| *word == 0));
     // Writing one copy leaves the other as it was.
     assert_eq!(lock.words(0), words());
 }
@@ -182,32 +187,32 @@ fn the_root_word_is_a_page_and_its_height_in_one_word() {
     let lock = laid_out();
     assert_eq!(lock.root(), None);
     let far = PageNumber::new((1 << 48) - 1).expect("it is a page");
-    assert_eq!(changed(&lock, |lock| lock.store_root(Some((far, 255)))), [33]);
+    assert_eq!(changed(&lock, |lock| lock.store_root(Some((far, 255)))), [41]);
     // The page in the low 48 bits, the height in the 8 above, and the top 8 zero.
-    assert_eq!(all(&lock)[33], (1 << 56) - 1);
+    assert_eq!(all(&lock)[41], (1 << 56) - 1);
     assert_eq!(lock.root(), Some((far, 255)));
     let near = PageNumber::new(1).expect("it is a page");
     lock.store_root(Some((near, 1)));
-    assert_eq!((all(&lock)[33], lock.root()), (1 | 1 << 48, Some((near, 1))));
+    assert_eq!((all(&lock)[41], lock.root()), (1 | 1 << 48, Some((near, 1))));
     lock.store_root(None);
-    assert_eq!((all(&lock)[33], lock.root()), (0, None));
+    assert_eq!((all(&lock)[41], lock.root()), (0, None));
 }
 
 #[test]
 fn each_number_is_its_word() {
     let lock = laid_out();
-    assert_eq!(changed(&lock, |lock| lock.store_committed(Seq::new(2, 3))), [34]);
+    assert_eq!(changed(&lock, |lock| lock.store_committed(Seq::new(2, 3))), [42]);
     assert_eq!(lock.committed(), Seq::new(2, 3));
-    assert_eq!(changed(&lock, |lock| lock.store_durable(Seq::new(2, 1))), [35]);
+    assert_eq!(changed(&lock, |lock| lock.store_durable(Seq::new(2, 1))), [43]);
     assert_eq!(lock.durable(), Seq::new(2, 1));
-    assert_eq!(changed(&lock, |lock| lock.store_checkpoints(Seq::new(2, 1), Seq::new(1, 9))), [36, 37]);
+    assert_eq!(changed(&lock, |lock| lock.store_checkpoints(Seq::new(2, 1), Seq::new(1, 9))), [44, 45]);
     assert_eq!(lock.checkpoints(), (Seq::new(2, 1), Seq::new(1, 9)));
-    assert_eq!(changed(&lock, |lock| lock.store_epoch(2, true)), [38]);
-    assert_eq!((lock.epoch(), all(&lock)[38]), (Some((2, true)), 2 | 1 << 32));
+    assert_eq!(changed(&lock, |lock| lock.store_epoch(2, true)), [46]);
+    assert_eq!((lock.epoch(), all(&lock)[46]), (Some((2, true)), 2 | 1 << 32));
     lock.store_epoch(u32::MAX, false);
     assert_eq!(lock.epoch(), Some((u32::MAX, false)));
     assert_eq!(changed(&lock, |lock| assert_eq!(lock.bump_wake(), 0)), [WAKE]);
-    assert_eq!((WAKE, lock.wake(), lock.bump_wake(), lock.wake()), (39, 1, 1, 2));
+    assert_eq!((WAKE, lock.wake(), lock.bump_wake(), lock.wake()), (47, 1, 1, 2));
 }
 
 #[test]
@@ -228,11 +233,11 @@ fn the_durable_number_only_rises_and_a_recovery_sets_it_where_it_is() {
     // Another raised it between this one's load and its swap, further: the swap is refused, and it looks again
     // and leaves it.
     let word = |seq: Seq| u64::from_le_bytes(seq.to_bytes());
-    *lock.shared().between.borrow_mut() = Some((35, word(Seq::new(2, 9))));
+    *lock.shared().between.borrow_mut() = Some((43, word(Seq::new(2, 9))));
     assert_eq!(lock.raise_durable(Seq::new(2, 4)), Seq::new(2, 9));
     assert_eq!(lock.durable(), Seq::new(2, 9));
     // Not as far: the swap is refused, and it raises it from there.
-    *lock.shared().between.borrow_mut() = Some((35, word(Seq::new(3, 1))));
+    *lock.shared().between.borrow_mut() = Some((43, word(Seq::new(3, 1))));
     assert_eq!(lock.raise_durable(Seq::new(3, 5)), Seq::new(3, 5));
     assert_eq!(lock.durable(), Seq::new(3, 5));
     // A recovery sets it where it is, lower as well.
@@ -244,7 +249,7 @@ fn the_durable_number_only_rises_and_a_recovery_sets_it_where_it_is() {
 fn the_checkpoint_before_the_newest_is_stored_first() {
     let lock = laid_out();
     lock.store_checkpoints(Seq::new(3, 1), Seq::new(2, 7));
-    assert_eq!(*lock.shared().stores.borrow(), [37, 36]);
+    assert_eq!(*lock.shared().stores.borrow(), [45, 44]);
 }
 
 #[test]
@@ -307,6 +312,13 @@ fn a_root_word_of_no_level_is_refused() {
 #[should_panic(expected = "at least one level")]
 fn a_catalog_of_no_level_is_refused() {
     laid_out().write_words(0, &Words { catalog: Some((child(), 0)), ..words() });
+}
+
+#[test]
+#[should_panic(expected = "the file's own")]
+fn a_space_in_page_zero_is_refused() {
+    let space = Spill { page: PageNumber::new(0).expect("it is a page number"), len: 1, hash: [0; 16] };
+    laid_out().write_words(0, &Words { space: Some(space), ..words() });
 }
 
 #[test]
