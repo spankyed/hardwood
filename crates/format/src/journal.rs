@@ -33,7 +33,7 @@
 //!
 //! - **part** (1): operations. A record of a transaction that is not its last; it commits nothing alone.
 //! - **commit** (2): its sequence number (8), the content hash as of it (16), then operations. A transaction's
-//!   last record, and the only one of a small transaction.
+//!   last record, and the only one of a small transaction. Its number is of the epoch the record was appended in.
 //! - **checkpoint** (3): the sequence number of the commit it is of (8), that commit's content hash (16), whether
 //!   there is a catalog (1), the catalog's root as a branch entry has a child (50), and how many levels the
 //!   catalog has (1). With no catalog the 51 bytes after the flag are zero.
@@ -133,7 +133,7 @@ pub enum Kind {
     Part,
     /// A transaction's last record: the commit.
     Commit {
-        /// Its sequence number.
+        /// Its sequence number, of the epoch the record says it was appended in.
         seq: Seq,
         /// The content hash of every tree as of it.
         content: Hash128,
@@ -519,8 +519,8 @@ impl<'r> Record<'r> {
     /// In this order: too few bytes for a header; a length less than a header ([`Malformed::Reserved`]) or more
     /// than [`Record::MOST`] ([`Malformed::OverLimit`]); too few bytes for that length; a checksum that is not the
     /// bytes'; a kind there is not, or what the kind carries not being what it can be; a byte kept zero that is
-    /// not; bytes after it, for a kind that carries no operations; and any operation that is not one. So a record
-    /// that is read is one a writer writes.
+    /// not; a commit numbered in another epoch than the record's own; bytes after it, for a kind that carries no
+    /// operations; and any operation that is not one. So a record that is read is one a writer writes.
     pub fn read(from: &'r [u8]) -> Result<Record<'r>, Malformed> {
         let header = first::<HEADER>(from)?;
         let len = u32_at(header, 0) as usize;
@@ -538,6 +538,10 @@ impl<'r> Record<'r> {
         }
         let (kind, fixed) = Kind::read(bytes[8], &bytes[HEADER..])?;
         if bytes[9..12] != [0; 3] {
+            return Err(Malformed::Reserved);
+        }
+        // A commit is numbered in the session that appends it. A checkpoint's commit may be of any epoch before.
+        if matches!(kind, Kind::Commit { seq, .. } if seq.epoch() != u32_at(bytes, 12)) {
             return Err(Malformed::Reserved);
         }
         let ops = &bytes[HEADER + fixed..];
@@ -1026,6 +1030,24 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_is_numbered_in_the_epoch_that_appended_it_and_a_checkpoint_s_commit_in_any() {
+        let record = |kind: Kind, epoch: u32| {
+            let mut into = [0; 256];
+            let len = Writer::new(&mut into, kind, epoch, Seq::NONE, FOLLOWS).expect("there is room").finish();
+            Record::read(&into[..len]).map(|record| record.kind)
+        };
+        let commit = Kind::Commit { seq: Seq::new(3, 1), content: CONTENT };
+        assert_eq!(record(commit, 3), Ok(commit));
+        for epoch in [0, 2, 4, u32::MAX] {
+            assert_eq!(record(commit, epoch), Err(Malformed::Reserved), "epoch {epoch}");
+        }
+        let checkpoint = Kind::Checkpoint { seq: Seq::new(3, 1), content: CONTENT, root: None };
+        for epoch in [3, 4, 9] {
+            assert_eq!(record(checkpoint, epoch), Ok(checkpoint), "epoch {epoch}");
+        }
+    }
+
+    #[test]
     fn what_a_kind_carries_is_whole_and_nothing_follows_it_unless_it_is_operations() {
         let as_kind = |tag: u8, after: &[u8]| {
             let mut into = [0; 256];
@@ -1042,7 +1064,9 @@ mod tests {
         assert_eq!(as_kind(3, &[0; 77]), Err(Malformed::Reserved));
         assert_eq!(as_kind(3, &[0; 76]), Ok(Kind::Checkpoint { seq: Seq::NONE, content: [0; 16], root: None }));
         // A commit and a part are followed by operations.
-        assert_eq!(as_kind(2, &[0; 25]), Err(Malformed::OpKind(0)));
+        let mut commit = [0; 25];
+        commit[4] = 1; // numbered in epoch 1, as the record is
+        assert_eq!(as_kind(2, &commit), Err(Malformed::OpKind(0)));
         assert_eq!(as_kind(1, &[5, 0, 0, 0, 0]), Ok(Kind::Part));
 
         let checkpoint = |change: &dyn Fn(&mut [u8; 76])| {
