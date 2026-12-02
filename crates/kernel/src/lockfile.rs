@@ -142,6 +142,10 @@ impl<S: Shared> LockFile<S> {
 
     /// Lay the memory out for `database`, as it is when nothing has been committed: every word zero but the
     /// database's, and the layout's last.
+    ///
+    /// The generation is zero again with the rest. design.md has it raised at every recovery and never set back,
+    /// which is of processes attached across a recovery; memory is laid out only by an opener that has found, by
+    /// their locks, that nobody is there, so no process holds an older generation to compare with.
     pub fn lay_out(&self, database: Database) {
         self.shared.store(0, 0);
         for word in 1..Self::WORDS {
