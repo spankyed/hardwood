@@ -627,6 +627,13 @@ fn a_tree_written_over_and_over_stays_the_size_it_was() {
             let needed = lens.iter().map(|(key, len)| 7 + key.len() - 4 + len).sum::<usize>().div_ceil(PAGE - 30);
             let pages = reached(&db, At::Newest, "").len();
             assert!(pages <= needed + needed / 2 + 4, "commit {commit}: {pages} pages for rows that need {needed}");
+            // And the file is not much more than its tree: what commits stop using is given out again, from
+            // early on, and not only after the tree has stopped growing.
+            let end = db.store().end();
+            assert!(
+                commit < 100 || end <= 2 * pages as u64 + 64,
+                "commit {commit}: a file of {end} for a tree of {pages}"
+            );
         }
         if commit == 1000 {
             (early, early_end) = (reached(&db, At::Newest, "").len(), db.store().end());
