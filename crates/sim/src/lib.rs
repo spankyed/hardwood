@@ -11,7 +11,9 @@
 //! **Crashing** ([`crash`]). What a crash leaves of a file is what was synced, and of everything written since, any
 //! part a sector at a time: each sector is as the last sync left it or as any write since left it, and the file is
 //! as long as the last sync left it or as any grow since made it. That is what a system promises and no more, and
-//! [`Sim::crashed`] gives each such file, every one of them where they are few enough, or one drawn from a seed.
+//! [`crash::every`] gives each such file where they are few enough, and [`crash::drawn`] one from a seed. A file
+//! keeps what a crash needs only once told to ([`Sim::keep_crashes`]), so a long run that never syncs keeps nothing
+//! more than it did.
 //!
 //! **Syncs that fail and syncs that lie** ([`Syncing`]). A sync refused here writes nothing, unless the file is
 //! told to fail as Linux does: then it writes some of what was dirty, marks the rest clean without writing it, and
