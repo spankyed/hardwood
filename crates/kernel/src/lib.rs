@@ -4,7 +4,7 @@
 //! none of them. What it needs of a system it asks through [`system`], which the real system and the simulated
 //! one both answer, so every run of it can be made again from a seed.
 //!
-//! So far it is that seam, the journal over it ([`journal`]), the page store over it ([`store`]), which of its pages are free ([`space`]), the tree
+//! So far it is that seam, the journal over it ([`journal`]), the lock file's memory ([`lockfile`]), the page store over it ([`store`]), which of its pages are free ([`space`]), the tree
 //! over both ([`tree`]), and the two functions it tells bytes apart by ([`hash`], which is `format`'s). `docs/plan.md` has what each stage adds.
 
 #![no_std]
@@ -12,6 +12,7 @@
 extern crate alloc;
 
 pub mod journal;
+pub mod lockfile;
 pub mod space;
 pub mod store;
 pub mod system;
