@@ -1,0 +1,648 @@
+//! A simulated machine: the files of one database, the directory they are in, the lock file's memory, locks, a
+//! clock, and the processes that use them, each through its own [`Process`].
+//!
+//! Every process's calls reach one state, so what one writes another reads, a lock one holds another is refused,
+//! and a word one stores another loads. What a check does to the machine from outside is what the world does:
+//! [`Machine::kill`] a process, [`Machine::let_go`] of a lock the dead held, [`Machine::advance`] the clock, and
+//! [`Machine::restart`], after which every file is one of what a crash may leave of it, the directory one of what
+//! a crash may leave of it, and the lock file's memory anything.
+//!
+//! **Who runs, and when, is not decided here.** Every call of a process first asks [`Turns::turn`], and a call
+//! that must sleep asks [`Turns::sleep`]: a schedule over several processes answers those, running one at a time.
+//! With none, every call runs at once, a call of a process that is dead panics, and a sleep that nothing could
+//! end panics, since with one process running nothing else ever would.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use hardwood_kernel::system::{Fault, File, How, Lock, Shared, System};
+
+use crate::{EIO, Sim, Syncing, crash};
+
+/// What a file of the database is.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Name {
+    /// The data file.
+    Data,
+    /// A journal segment, by its number.
+    Segment(u64),
+    /// A process's own lock file, by the process's number.
+    Own(u64),
+}
+
+/// Where a lock is.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Held {
+    /// The writer lock.
+    Writer,
+    /// The recovery lock.
+    Recovery,
+    /// The own lock of the process of this number.
+    Own(u64),
+}
+
+/// What a schedule decides: who runs at each call, and how a sleep ends.
+pub trait Turns: Send + Sync {
+    /// The process is about to make a call. A schedule may run others first, or never come back: that is the
+    /// process dying at this call, with nothing of it run after.
+    fn turn(&self, machine: &Machine, process: u64);
+
+    /// The process cannot go on until `ready` says it can. A schedule runs others until it does, or never comes
+    /// back. It may also come back before, as a wait may for no reason: whoever sleeps looks again.
+    fn sleep(&self, machine: &Machine, process: u64, ready: &dyn Fn(&Machine) -> bool);
+}
+
+/// No schedule: one process at a time, run by whoever called it.
+struct AtOnce;
+
+impl Turns for AtOnce {
+    fn turn(&self, machine: &Machine, process: u64) {
+        assert!(machine.is_alive(process), "process {process} is dead, and a call of it was run");
+    }
+
+    fn sleep(&self, machine: &Machine, process: u64, ready: &dyn Fn(&Machine) -> bool) {
+        assert!(ready(machine), "process {process} sleeps, and with nothing else running nothing would wake it");
+    }
+}
+
+/// One file's bytes, which every descriptor of it shares, and how many of its syncs have failed.
+struct Stored {
+    file: Sim,
+    failures: u64,
+}
+
+impl Stored {
+    fn new(syncing: Syncing) -> Stored {
+        let mut file = Sim::new();
+        file.keep_crashes();
+        file.sync_as(syncing);
+        Stored { file, failures: 0 }
+    }
+
+    /// A file that holds `bytes`, all of them on the medium.
+    fn holding(bytes: &[u8], syncing: Syncing) -> Stored {
+        let mut stored = Stored::new(Syncing::Refused);
+        stored.file.grow(bytes.len() as u64).expect("a file in memory grows");
+        stored.file.write(0, bytes).expect("a file in memory is written");
+        stored.file.sync().expect("a file in memory syncs");
+        stored.file.forget_log();
+        stored.file.sync_as(syncing);
+        stored
+    }
+}
+
+struct State {
+    /// Every file there is or was and is still open, by where it is kept.
+    stored: Vec<Option<Stored>>,
+    /// The directory as it is: each name and the file it names.
+    names: BTreeMap<Name, usize>,
+    /// The directory as the last sync of it left it.
+    durable: BTreeMap<Name, usize>,
+    /// Each name changed since that sync, and each way it has been since, in order: a file, or none.
+    changed: BTreeMap<Name, Vec<Option<usize>>>,
+    shared: Option<Vec<u64>>,
+    /// How many times each word has been woken.
+    woken: BTreeMap<usize, u64>,
+    /// Who holds each lock, and how. A dead process holds what it held until the system lets it go.
+    locks: BTreeMap<Held, Vec<(u64, How)>>,
+    /// Each process there has been since the last restart, and whether it lives.
+    processes: BTreeMap<u64, bool>,
+    /// The number the next process is given.
+    next: u64,
+    clock: u64,
+    syncing: Syncing,
+    restarts: u64,
+}
+
+/// The machine. Cloned, it is the same machine.
+#[derive(Clone)]
+pub struct Machine {
+    state: Arc<Mutex<State>>,
+    turns: Arc<dyn Turns>,
+}
+
+impl Default for Machine {
+    fn default() -> Machine {
+        Machine::new()
+    }
+}
+
+impl Machine {
+    /// A machine with an empty directory, no process, and no schedule.
+    #[must_use]
+    pub fn new() -> Machine {
+        Machine::scheduled(Arc::new(AtOnce))
+    }
+
+    /// A machine whose processes run as `turns` says.
+    #[must_use]
+    pub fn scheduled(turns: Arc<dyn Turns>) -> Machine {
+        let state = State {
+            stored: Vec::new(),
+            names: BTreeMap::new(),
+            durable: BTreeMap::new(),
+            changed: BTreeMap::new(),
+            shared: None,
+            woken: BTreeMap::new(),
+            locks: BTreeMap::new(),
+            processes: BTreeMap::new(),
+            next: 1,
+            clock: 0,
+            syncing: Syncing::Refused,
+            restarts: 0,
+        };
+        Machine { state: Arc::new(Mutex::new(state)), turns }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        // A process that panicked while it held this is a check that failed; what it left is still worth reading.
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A process starts: it is given a number no process of this database has had, and its own lock file is made.
+    #[must_use]
+    pub fn process(&self) -> Process {
+        let mut state = self.state();
+        let number = state.next;
+        state.next += 1;
+        state.processes.insert(number, true);
+        let syncing = state.syncing;
+        let at = state.keep(Stored::new(syncing));
+        state.name(Name::Own(number), Some(at));
+        Process { machine: self.clone(), number }
+    }
+
+    /// How a sync that fails fails, for every file from here.
+    pub fn sync_as(&self, syncing: Syncing) {
+        let mut state = self.state();
+        state.syncing = syncing;
+        for stored in state.stored.iter_mut().flatten() {
+            stored.file.sync_as(syncing);
+        }
+    }
+
+    /// Refuse the next sync of the file of this name, as the system would refuse it.
+    pub fn refuse_next_sync(&self, name: Name) {
+        let mut state = self.state();
+        let at = state.names[&name];
+        state.stored[at].as_mut().expect("named files are kept").file.refuse_next(crate::Call::Sync);
+    }
+
+    /// Whether a process lives.
+    #[must_use]
+    pub fn is_alive(&self, process: u64) -> bool {
+        self.state().processes.get(&process).copied().unwrap_or(false)
+    }
+
+    /// A process dies. What it held it holds until each lock is [let go](Machine::let_go).
+    pub fn kill(&self, process: u64) {
+        self.state().processes.insert(process, false);
+    }
+
+    /// Each lock a dead process holds.
+    #[must_use]
+    pub fn held_by_the_dead(&self) -> Vec<(Held, u64)> {
+        let state = self.state();
+        let dead = |process: &u64| !state.processes.get(process).copied().unwrap_or(false);
+        let mut held = Vec::new();
+        for (lock, holders) in &state.locks {
+            held.extend(holders.iter().filter(|(process, _)| dead(process)).map(|(process, _)| (*lock, *process)));
+        }
+        held
+    }
+
+    /// The system lets go of a lock a dead process held.
+    ///
+    /// # Panics
+    ///
+    /// If that process lives: a living process's locks are its own to let go.
+    pub fn let_go(&self, lock: Held, process: u64) {
+        let mut state = self.state();
+        assert!(!state.processes.get(&process).copied().unwrap_or(false), "process {process} lives");
+        if let Some(holders) = state.locks.get_mut(&lock) {
+            holders.retain(|(holder, _)| *holder != process);
+        }
+    }
+
+    /// Time passes.
+    pub fn advance(&self, milliseconds: u64) {
+        self.state().clock += milliseconds;
+    }
+
+    /// The machine loses power and starts again, as `seed` says: every process is gone and every lock with it,
+    /// each file is one of what a crash may leave of it, the directory one of what a crash may leave of it, and
+    /// the lock file's memory is zeros or what it held, word by word.
+    pub fn restart(&self, seed: u64) {
+        let mut state = self.state();
+        let mut drawn = seed;
+        let mut below = |bound: u64| {
+            drawn = drawn.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut mixed = drawn;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (mixed ^ (mixed >> 31)) % bound
+        };
+        // Each name is as the last sync of the directory left it or as any change since did.
+        let mut names = BTreeMap::new();
+        let every: Vec<Name> = state.durable.keys().chain(state.changed.keys()).copied().collect();
+        for name in every {
+            if names.contains_key(&name) {
+                continue;
+            }
+            let mut ways = vec![state.durable.get(&name).copied()];
+            ways.extend(state.changed.get(&name).into_iter().flatten().copied());
+            let way = ways[below(ways.len() as u64) as usize];
+            names.insert(name, way);
+        }
+        // Each file that is named is one of what a crash leaves of it; the rest are gone.
+        let syncing = state.syncing;
+        let mut stored = Vec::new();
+        let mut kept = BTreeMap::new();
+        for (name, way) in names {
+            let Some(at) = way else { continue };
+            let file = &state.stored[at].as_ref().expect("a file a name had is kept until a restart").file;
+            let left = crash::drawn(file, below(u64::MAX));
+            stored.push(Some(Stored::holding(&left, syncing)));
+            kept.insert(name, stored.len() - 1);
+        }
+        state.stored = stored;
+        state.durable.clone_from(&kept);
+        state.names = kept;
+        state.changed.clear();
+        if let Some(words) = state.shared.as_mut() {
+            for word in words.iter_mut() {
+                if below(2) == 0 {
+                    *word = 0;
+                }
+            }
+        }
+        state.woken.clear();
+        state.locks.clear();
+        for alive in state.processes.values_mut() {
+            *alive = false;
+        }
+        state.restarts += 1;
+    }
+
+    /// The names the directory has.
+    #[must_use]
+    pub fn names(&self) -> Vec<Name> {
+        self.state().names.keys().copied().collect()
+    }
+
+    /// The bytes of the file of this name as a process would read them, if there is one.
+    #[must_use]
+    pub fn bytes(&self, name: Name) -> Option<Vec<u8>> {
+        let state = self.state();
+        let at = *state.names.get(&name)?;
+        Some(state.stored[at].as_ref()?.file.bytes().to_vec())
+    }
+
+    /// The bytes of the file of this name that are surely on the medium, if there is one.
+    #[must_use]
+    pub fn synced(&self, name: Name) -> Option<Vec<u8>> {
+        let state = self.state();
+        let at = *state.names.get(&name)?;
+        Some(state.stored[at].as_ref()?.file.synced().to_vec())
+    }
+}
+
+impl State {
+    fn keep(&mut self, stored: Stored) -> usize {
+        self.stored.push(Some(stored));
+        self.stored.len() - 1
+    }
+
+    /// Name a file, or take a name away.
+    fn name(&mut self, name: Name, file: Option<usize>) {
+        if self.names.get(&name).copied() == file {
+            return;
+        }
+        match file {
+            Some(at) => self.names.insert(name, at),
+            None => self.names.remove(&name),
+        };
+        self.changed.entry(name).or_default().push(file);
+    }
+
+    fn file(&mut self, at: usize) -> &mut Stored {
+        self.stored[at].as_mut().expect("an open file is kept")
+    }
+
+    fn holds(&self, lock: Held, process: u64) -> Option<How> {
+        let holders = self.locks.get(&lock)?;
+        holders.iter().find(|(holder, _)| *holder == process).map(|(_, how)| *how)
+    }
+
+    /// Whether `process` may be given a lock as `how` now.
+    fn may(&self, lock: Held, how: How) -> bool {
+        let holders = self.locks.get(&lock).map_or(&[][..], Vec::as_slice);
+        match how {
+            How::Exclusive => holders.is_empty(),
+            How::Shared => holders.iter().all(|(_, held)| *held == How::Shared),
+        }
+    }
+}
+
+/// One process of the machine: what it asks of the system.
+pub struct Process {
+    machine: Machine,
+    number: u64,
+}
+
+impl Process {
+    /// The machine it runs on.
+    #[must_use]
+    pub fn machine(&self) -> &Machine {
+        &self.machine
+    }
+
+    /// Its turn to make a call.
+    fn turn(&self) {
+        self.machine.turns.turn(&self.machine, self.number);
+    }
+
+    fn held(&self, which: Lock) -> Held {
+        match which {
+            Lock::Writer => Held::Writer,
+            Lock::Recovery => Held::Recovery,
+            Lock::Own => Held::Own(self.number),
+            Lock::Of(other) => Held::Own(other),
+        }
+    }
+
+    fn descriptor(&self, at: usize) -> Descriptor {
+        let mut state = self.machine.state();
+        let failures = state.file(at).failures;
+        Descriptor { machine: self.machine.clone(), process: self.number, at, reported: failures }
+    }
+}
+
+impl System for Process {
+    type File = Descriptor;
+    type Shared = Words;
+
+    fn data(&mut self) -> Result<Descriptor, Fault> {
+        self.turn();
+        let at = {
+            let mut state = self.machine.state();
+            match state.names.get(&Name::Data).copied() {
+                Some(at) => at,
+                None => {
+                    let syncing = state.syncing;
+                    let at = state.keep(Stored::new(syncing));
+                    state.name(Name::Data, Some(at));
+                    at
+                }
+            }
+        };
+        Ok(self.descriptor(at))
+    }
+
+    fn segments(&self) -> Result<Vec<u64>, Fault> {
+        self.turn();
+        let state = self.machine.state();
+        let numbers = state.names.keys().filter_map(|name| match name {
+            Name::Segment(number) => Some(*number),
+            Name::Data | Name::Own(_) => None,
+        });
+        Ok(numbers.collect())
+    }
+
+    fn segment(&mut self, number: u64, make: bool) -> Result<Option<Descriptor>, Fault> {
+        self.turn();
+        let at = {
+            let mut state = self.machine.state();
+            match state.names.get(&Name::Segment(number)).copied() {
+                Some(at) => Some(at),
+                None if make => {
+                    let syncing = state.syncing;
+                    let at = state.keep(Stored::new(syncing));
+                    state.name(Name::Segment(number), Some(at));
+                    Some(at)
+                }
+                None => None,
+            }
+        };
+        Ok(at.map(|at| self.descriptor(at)))
+    }
+
+    fn delete_segment(&mut self, number: u64) -> Result<(), Fault> {
+        self.turn();
+        self.machine.state().name(Name::Segment(number), None);
+        Ok(())
+    }
+
+    fn sync_directory(&mut self) -> Result<(), Fault> {
+        self.turn();
+        let mut state = self.machine.state();
+        state.durable = state.names.clone();
+        state.changed.clear();
+        Ok(())
+    }
+
+    fn shared(&mut self, words: usize) -> Result<Words, Fault> {
+        self.turn();
+        let mut state = self.machine.state();
+        match &state.shared {
+            Some(there) if there.len() != words => {
+                return Err(Fault::Words { asked: words as u64, has: there.len() as u64 });
+            }
+            Some(_) => {}
+            None => state.shared = Some(vec![0; words]),
+        }
+        Ok(Words { machine: self.machine.clone(), process: self.number })
+    }
+
+    fn me(&self) -> u64 {
+        self.number
+    }
+
+    fn others(&self) -> Result<Vec<u64>, Fault> {
+        self.turn();
+        let state = self.machine.state();
+        let numbers = state.names.keys().filter_map(|name| match name {
+            Name::Own(number) if *number != self.number => Some(*number),
+            Name::Data | Name::Segment(_) | Name::Own(_) => None,
+        });
+        Ok(numbers.collect())
+    }
+
+    fn forget(&mut self, other: u64) -> Result<(), Fault> {
+        self.turn();
+        let mut state = self.machine.state();
+        assert!(
+            state.holds(Held::Own(other), self.number).is_some(),
+            "process {} forgets process {other}, whose lock it does not hold",
+            self.number
+        );
+        state.name(Name::Own(other), None);
+        Ok(())
+    }
+
+    fn lock(&mut self, which: Lock, how: How, wait: bool) -> Result<bool, Fault> {
+        self.turn();
+        let lock = self.held(which);
+        {
+            let state = self.machine.state();
+            assert!(state.holds(lock, self.number).is_none(), "process {} asks again for {which:?}", self.number);
+        }
+        // Taken under the one hold of the state that found it free, so that a schedule that runs another
+        // process at the sleep cannot turn a wait into a try: a waiting call returns only once it is given.
+        let ready = move |machine: &Machine| machine.state().may(lock, how);
+        loop {
+            {
+                let mut state = self.machine.state();
+                if state.may(lock, how) {
+                    state.locks.entry(lock).or_default().push((self.number, how));
+                    return Ok(true);
+                }
+                if !wait {
+                    return Ok(false);
+                }
+            }
+            self.machine.turns.sleep(&self.machine, self.number, &ready);
+        }
+    }
+
+    fn unlock(&mut self, which: Lock) -> Result<(), Fault> {
+        self.turn();
+        let lock = self.held(which);
+        if let Some(holders) = self.machine.state().locks.get_mut(&lock) {
+            holders.retain(|(holder, _)| *holder != self.number);
+        }
+        Ok(())
+    }
+
+    fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
+        self.turn();
+        let woken = self.machine.state().woken.get(&word).copied().unwrap_or(0);
+        let ready = move |machine: &Machine| {
+            let state = machine.state();
+            let holds = state.shared.as_ref().map_or(0, |words| words[word]);
+            holds != while_it_holds || state.woken.get(&word).copied().unwrap_or(0) != woken
+        };
+        if !ready(&self.machine) {
+            self.machine.turns.sleep(&self.machine, self.number, &ready);
+        }
+        Ok(())
+    }
+
+    fn wake(&self, word: usize) -> Result<(), Fault> {
+        self.turn();
+        *self.machine.state().woken.entry(word).or_default() += 1;
+        Ok(())
+    }
+
+    fn now(&self) -> u64 {
+        self.turn();
+        self.machine.state().clock
+    }
+}
+
+/// A process's descriptor of a file every process shares.
+pub struct Descriptor {
+    machine: Machine,
+    process: u64,
+    at: usize,
+    /// How many of the file's failed syncs this descriptor has been told of, or opened after.
+    reported: u64,
+}
+
+impl Descriptor {
+    fn turn(&self) {
+        self.machine.turns.turn(&self.machine, self.process);
+    }
+}
+
+impl File for Descriptor {
+    fn len(&self) -> u64 {
+        self.turn();
+        self.machine.state().file(self.at).file.len()
+    }
+
+    fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+        self.turn();
+        self.machine.state().file(self.at).file.copy_out(at, into)
+    }
+
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+        self.turn();
+        self.machine.state().file(self.at).file.write(at, bytes)
+    }
+
+    fn grow(&mut self, len: u64) -> Result<(), Fault> {
+        self.turn();
+        self.machine.state().file(self.at).file.grow(len)
+    }
+
+    /// A sync that fails is told to the descriptor that asked and to every other open then, each once: a
+    /// descriptor that syncs after a failure it has not been told of is told of it, whatever its own sync did.
+    fn sync(&mut self) -> Result<(), Fault> {
+        self.turn();
+        let mut state = self.machine.state();
+        let stored = state.file(self.at);
+        match stored.file.sync() {
+            Err(fault) => {
+                stored.failures += 1;
+                self.reported = stored.failures;
+                Err(fault)
+            }
+            Ok(()) if self.reported < stored.failures => {
+                self.reported = stored.failures;
+                Err(Fault::Io(EIO))
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+}
+
+/// A process's way to the lock file's memory.
+pub struct Words {
+    machine: Machine,
+    process: u64,
+}
+
+impl Words {
+    fn with<T>(&self, word: usize, then: impl FnOnce(&mut u64) -> T) -> T {
+        self.machine.turns.turn(&self.machine, self.process);
+        let mut state = self.machine.state();
+        let words = state.shared.as_mut().expect("the memory was made when it was handed out");
+        let held = words.len();
+        then(words.get_mut(word).unwrap_or_else(|| panic!("word {word} of {held} is asked for")))
+    }
+}
+
+impl Shared for Words {
+    fn words(&self) -> usize {
+        self.machine.turns.turn(&self.machine, self.process);
+        self.machine.state().shared.as_ref().map_or(0, Vec::len)
+    }
+
+    fn load(&self, word: usize) -> u64 {
+        self.with(word, |held| *held)
+    }
+
+    fn store(&self, word: usize, value: u64) {
+        self.with(word, |held| *held = value);
+    }
+
+    fn swap(&self, word: usize, current: u64, new: u64) -> Result<u64, u64> {
+        self.with(word, |held| {
+            if *held == current {
+                *held = new;
+                Ok(current)
+            } else {
+                Err(*held)
+            }
+        })
+    }
+
+    fn add(&self, word: usize, more: u64) -> u64 {
+        self.with(word, |held| {
+            let was = *held;
+            *held = was.wrapping_add(more);
+            was
+        })
+    }
+}

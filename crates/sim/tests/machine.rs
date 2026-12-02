@@ -1,0 +1,234 @@
+//! The simulated machine held to the seam's contract for a system (`hardwood_kernel::system::System`): what
+//! every system must do, and what a check may rely on.
+
+use hardwood_kernel::system::{Fault, File, How, Lock, Shared, System};
+use hardwood_sim::Syncing;
+use hardwood_sim::machine::{Held, Machine, Name};
+
+#[test]
+fn a_file_is_one_for_every_process() {
+    let machine = Machine::new();
+    let (mut one, mut two) = (machine.process(), machine.process());
+    let mut written = one.data().expect("made");
+    written.grow(8).expect("grown");
+    written.write(0, b"together").expect("written");
+    let read = two.data().expect("there");
+    let mut bytes = [0; 8];
+    read.copy_out(0, &mut bytes).expect("read");
+    assert_eq!(&bytes, b"together");
+    assert!(two.segment(3, false).expect("asked").is_none(), "a segment not made is not there");
+    one.segment(3, true).expect("asked").expect("made");
+    assert_eq!(two.segments(), Ok(vec![3]));
+}
+
+/// A file made, or deleted, stays so across a loss of power only once the directory is synced; before, each
+/// may be undone, and some restart does.
+#[test]
+fn a_file_made_or_deleted_outlasts_a_restart_only_once_the_directory_is_synced() {
+    let (mut lost, mut back) = (false, false);
+    for seed in 0..64 {
+        let machine = Machine::new();
+        let mut process = machine.process();
+        process.segment(1, true).expect("asked");
+        process.sync_directory().expect("synced");
+        process.delete_segment(1).expect("deleted");
+        process.data().expect("made");
+        machine.restart(seed);
+        let names = machine.names();
+        lost |= !names.contains(&Name::Data);
+        back |= names.contains(&Name::Segment(1));
+    }
+    assert!(lost && back, "no restart undid a make ({lost}) or a delete ({back})");
+    for seed in 0..64 {
+        let machine = Machine::new();
+        let mut process = machine.process();
+        process.data().expect("made");
+        process.segment(1, true).expect("asked");
+        process.sync_directory().expect("synced");
+        process.delete_segment(1).expect("deleted");
+        process.sync_directory().expect("synced");
+        machine.restart(seed);
+        assert!(machine.names().contains(&Name::Data) && !machine.names().contains(&Name::Segment(1)), "seed {seed}");
+    }
+}
+
+/// What a sync covered outlasts a restart; what was written since may or may not.
+#[test]
+fn a_file_after_a_restart_has_what_was_synced_and_perhaps_more() {
+    let (mut kept, mut lost) = (false, false);
+    for seed in 0..64 {
+        let machine = Machine::new();
+        let mut process = machine.process();
+        let mut data = process.data().expect("made");
+        process.sync_directory().expect("synced");
+        data.grow(1024).expect("grown");
+        data.write(0, b"synced").expect("written");
+        data.sync().expect("synced");
+        data.write(600, b"not yet").expect("written");
+        machine.restart(seed);
+        let bytes = machine.bytes(Name::Data).expect("there");
+        assert_eq!(&bytes[..6], b"synced", "seed {seed}");
+        kept |= &bytes[600..607] == b"not yet";
+        lost |= bytes[600..607] == [0; 7];
+    }
+    assert!(kept && lost);
+}
+
+#[test]
+fn a_segment_deleted_while_open_is_read_through_what_was_open_and_by_nothing_after() {
+    let machine = Machine::new();
+    let (mut one, mut two) = (machine.process(), machine.process());
+    let mut open = one.segment(5, true).expect("asked").expect("made");
+    open.grow(4).expect("grown");
+    open.write(0, b"tail").expect("written");
+    two.delete_segment(5).expect("deleted");
+    let mut bytes = [0; 4];
+    open.copy_out(0, &mut bytes).expect("still read");
+    assert_eq!(&bytes, b"tail");
+    assert!(two.segment(5, false).expect("asked").is_none());
+    assert_eq!(one.segments(), Ok(vec![]));
+}
+
+/// A failed sync is told to every descriptor open then, once each, and to none opened after.
+#[test]
+fn a_failed_sync_is_told_once_to_each_descriptor_open_then_and_to_none_after() {
+    let machine = Machine::new();
+    machine.sync_as(Syncing::AsLinux);
+    let (mut one, mut two) = (machine.process(), machine.process());
+    let mut first = one.data().expect("made");
+    let mut second = two.data().expect("there");
+    first.grow(4096).expect("grown");
+    first.write(0, &[7; 4096]).expect("written");
+    machine.refuse_next_sync(Name::Data);
+    assert!(first.sync().is_err(), "the sync fails");
+    let mut later = two.data().expect("there");
+    assert_eq!(later.sync(), Ok(()), "a descriptor opened after is told nothing");
+    assert_eq!(second.sync(), Err(Fault::Io(hardwood_sim::EIO)), "one open then is told");
+    assert_eq!(second.sync(), Ok(()), "once");
+    assert_eq!(first.sync(), Ok(()), "and the one that asked was told when it asked");
+}
+
+#[test]
+fn a_lock_held_alone_refuses_every_other_and_shared_refuses_only_alone() {
+    let machine = Machine::new();
+    let (mut one, mut two, mut three) = (machine.process(), machine.process(), machine.process());
+    assert_eq!(one.lock(Lock::Writer, How::Exclusive, false), Ok(true));
+    assert_eq!(two.lock(Lock::Writer, How::Exclusive, false), Ok(false));
+    assert_eq!(two.lock(Lock::Writer, How::Shared, false), Ok(false));
+    one.unlock(Lock::Writer).expect("let go");
+    assert_eq!(two.lock(Lock::Writer, How::Shared, false), Ok(true));
+    assert_eq!(three.lock(Lock::Writer, How::Shared, false), Ok(true));
+    assert_eq!(one.lock(Lock::Writer, How::Exclusive, false), Ok(false));
+    one.unlock(Lock::Recovery).expect("one not held is no fault");
+}
+
+#[test]
+#[should_panic(expected = "asks again")]
+fn asking_again_for_a_lock_held_is_a_fault_of_the_kernel() {
+    let machine = Machine::new();
+    let mut one = machine.process();
+    assert_eq!(one.lock(Lock::Recovery, How::Shared, false), Ok(true));
+    let _ = one.lock(Lock::Recovery, How::Exclusive, false);
+}
+
+/// A process's own lock: tried by another, refused while it lives and holds it, and after it dies until the
+/// system lets it go; then given, and its file forgotten.
+#[test]
+fn a_dead_process_is_found_by_its_own_lock_once_the_system_lets_it_go() {
+    let machine = Machine::new();
+    let (mut gone, mut asker) = (machine.process(), machine.process());
+    let number = gone.me();
+    assert_ne!(number, asker.me());
+    assert_eq!(gone.lock(Lock::Own, How::Exclusive, false), Ok(true));
+    assert_eq!(asker.others(), Ok(vec![number]));
+    assert_eq!(asker.lock(Lock::Of(number), How::Shared, false), Ok(false));
+    machine.kill(number);
+    assert_eq!(asker.lock(Lock::Of(number), How::Shared, false), Ok(false), "a dead process's lock lingers");
+    assert_eq!(machine.held_by_the_dead(), vec![(Held::Own(number), number)]);
+    machine.let_go(Held::Own(number), number);
+    assert_eq!(asker.lock(Lock::Of(number), How::Shared, false), Ok(true));
+    asker.forget(number).expect("forgotten");
+    assert_eq!(asker.others(), Ok(vec![]));
+    assert!(machine.process().me() > asker.me(), "a number is never given twice");
+}
+
+#[test]
+#[should_panic(expected = "is dead")]
+fn a_call_of_a_dead_process_is_never_run() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    machine.kill(process.me());
+    let _ = process.data();
+}
+
+#[test]
+fn the_lock_files_memory_is_one_for_every_process_and_reached_only_by_calls() {
+    let machine = Machine::new();
+    let (mut one, mut two) = (machine.process(), machine.process());
+    let mine = one.shared(4).expect("made");
+    let theirs = two.shared(4).expect("there");
+    assert_eq!(mine.words(), 4);
+    mine.store(2, 41);
+    assert_eq!(theirs.add(2, 1), 41);
+    assert_eq!(mine.swap(2, 42, 7), Ok(42));
+    assert_eq!(theirs.swap(2, 42, 9), Err(7));
+    assert_eq!(theirs.load(2), 7);
+    let mut three = machine.process();
+    assert!(matches!(three.shared(5), Err(Fault::Words { asked: 5, has: 4 })));
+}
+
+/// After a restart the memory holds anything: zeros, or what it held.
+#[test]
+fn after_a_restart_the_lock_files_memory_holds_zeros_or_what_it_held() {
+    let (mut zeroed, mut kept) = (false, false);
+    for seed in 0..32 {
+        let machine = Machine::new();
+        let mut process = machine.process();
+        let words = process.shared(8).expect("made");
+        for word in 0..8 {
+            words.store(word, 99);
+        }
+        machine.restart(seed);
+        let words = machine.process().shared(8).expect("there");
+        for word in 0..8 {
+            let held = words.load(word);
+            assert!(held == 0 || held == 99, "seed {seed}: {held}");
+            zeroed |= held == 0;
+            kept |= held == 99;
+        }
+    }
+    assert!(zeroed && kept);
+}
+
+#[test]
+fn a_wait_returns_once_the_word_has_changed_or_been_woken() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let words = process.shared(2).expect("made");
+    words.store(0, 3);
+    assert_eq!(process.wait(0, 5), Ok(()), "it holds something else: no sleep");
+    let before = process.now();
+    machine.advance(30_000);
+    assert_eq!(process.now(), before + 30_000);
+}
+
+#[test]
+#[should_panic(expected = "nothing would wake it")]
+fn a_wait_that_nothing_could_end_is_a_finding() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let words = process.shared(1).expect("made");
+    words.store(0, 1);
+    let _ = process.wait(0, 1);
+}
+
+/// Every descriptor is still held to the contract of a file.
+#[test]
+fn a_descriptor_keeps_the_contract_of_a_file() {
+    for seed in 0..20 {
+        let machine = Machine::new();
+        let mut process = machine.process();
+        let segment = process.segment(seed, true).expect("asked").expect("made");
+        hardwood_sim::contract::holds_for(segment, seed, 300);
+    }
+}

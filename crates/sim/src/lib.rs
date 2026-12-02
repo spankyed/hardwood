@@ -22,6 +22,7 @@
 
 pub mod contract;
 pub mod crash;
+pub mod machine;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
