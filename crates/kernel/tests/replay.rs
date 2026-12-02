@@ -98,11 +98,14 @@ fn what_a_write_did_is_what_it_says_and_a_mark_gone_back_to_takes_it_back() {
     assert_eq!(db.delete(b"t", b"k"), Ok(true));
     let inner = db.savepoint().expect("a write is open");
     db.rename(b"t", b"u").expect("it is there");
-    assert_eq!(db.done().map(<[Done]>::len), Ok(4));
+    // The first put made the tree, which is done before the put.
+    assert_eq!(db.done().map(<[Done]>::len), Ok(5));
     db.release(inner).expect("it is set");
-    assert_eq!(db.done().map(<[Done]>::len), Ok(4), "a mark let go keeps what was done");
+    assert_eq!(db.done().map(<[Done]>::len), Ok(5), "a mark let go keeps what was done");
     db.rollback(mark).expect("it is set");
-    assert_eq!(db.done(), Ok(&[Done::Put { tree: b"t".to_vec(), key: b"k".to_vec(), value: b"v".to_vec() }][..]));
+    let made = Done::Create { tree: b"t".to_vec(), layout: Default::default() };
+    let put = Done::Put { tree: b"t".to_vec(), key: b"k".to_vec(), value: b"v".to_vec() };
+    assert_eq!(db.done(), Ok(&[made, put][..]));
     db.commit().expect("it is committed");
     assert!(db.done().is_err(), "no write is open");
 }

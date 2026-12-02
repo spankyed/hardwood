@@ -18,6 +18,7 @@ pub mod readers;
 pub mod space;
 pub mod store;
 pub mod system;
+pub mod tracked;
 pub mod tree;
 
 pub use hardwood_format::hash;

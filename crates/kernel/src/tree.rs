@@ -73,6 +73,7 @@ use hardwood_format::{Malformed, PageNumber};
 use crate::space::{Extent, Space};
 use crate::store::{self, Kept, Store};
 use crate::system::File;
+use crate::tracked::Ranges;
 
 /// Bytes: a key, a value or a tree's name.
 pub type Bytes = Vec<u8>;
@@ -468,6 +469,8 @@ pub struct Db<F: File> {
     floor: Option<Seq>,
     /// How many nodes a write has in memory before it spills them.
     bound: usize,
+    /// What reads have touched, if they are being tracked.
+    tracking: Option<Ranges>,
 }
 
 /// Where a commit's pages go. They are counted first, since the smallest free extent that holds them all is
@@ -626,6 +629,7 @@ impl<F: File> Db<F> {
             put_off: 0,
             floor: None,
             bound: BOUND,
+            tracking: None,
         })
     }
 
@@ -651,6 +655,7 @@ impl<F: File> Db<F> {
             put_off: 0,
             floor: None,
             bound: BOUND,
+            tracking: None,
         })
     }
 
@@ -1025,6 +1030,7 @@ impl<F: File> Db<F> {
     ///
     /// [`Error::NoWrite`], [`Error::NoSuchHold`], and what reading a page can answer.
     pub fn trees(&mut self, at: At) -> Result<Vec<Bytes>, Error> {
+        self.record(|read| read.names((Bound::Unbounded, Bound::Unbounded)));
         let commit = self.commit_at(at)?;
         let mut names: Vec<Bytes> = Vec::new();
         if let Some(catalog) = commit.catalog {
@@ -1048,6 +1054,7 @@ impl<F: File> Db<F> {
     ///
     /// As [`Db::trees`].
     pub fn get(&mut self, at: At, tree: &[u8], key: &[u8]) -> Result<Option<Bytes>, Error> {
+        self.record(|read| read.key(tree, key));
         self.reading(at, tree, |db, tree| {
             match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
                 Some((root, height)) => db.get_in(root, height, key),
@@ -1081,6 +1088,18 @@ impl<F: File> Db<F> {
             }
             Ok(rows)
         })
+        .inspect(|rows| {
+            // What it passed over: to the last key it read if it stopped there, and the whole range if it did not.
+            if limit == 0 {
+                return;
+            }
+            let read = match (rows.len() < limit, rows.last(), backward) {
+                (false, Some((last, _)), false) => (range.0.clone(), Bound::Included(last.clone())),
+                (false, Some((last, _)), true) => (Bound::Included(last.clone()), range.1.clone()),
+                _ => range.clone(),
+            };
+            self.record(|ranges| ranges.range(tree, read));
+        })
     }
 
     /// How many keys a range holds.
@@ -1089,6 +1108,7 @@ impl<F: File> Db<F> {
     ///
     /// As [`Db::trees`].
     pub fn count(&mut self, at: At, tree: &[u8], range: &Range) -> Result<u64, Error> {
+        self.record(|read| read.range(tree, range.clone()));
         self.reading(at, tree, |db, tree| {
             match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
                 Some((root, height)) => db.count_in(root, height, range, &[], None),
@@ -1197,6 +1217,7 @@ impl<F: File> Db<F> {
     ///
     /// [`Error::NoSuchSummary`] if the tree keeps no sum, and as [`Db::trees`].
     pub fn sum(&mut self, at: At, tree: &[u8], range: &Range) -> Result<u128, Error> {
+        self.record(|read| read.range(tree, range.clone()));
         Ok(self.summary(at, tree, range, |layout| layout.sum.is_some())?.sum)
     }
 
@@ -1206,6 +1227,7 @@ impl<F: File> Db<F> {
     ///
     /// [`Error::NoSuchSummary`] if the tree keeps neither, and as [`Db::trees`].
     pub fn least_and_greatest(&mut self, at: At, tree: &[u8], range: &Range) -> Result<Option<(u128, u128)>, Error> {
+        self.record(|read| read.range(tree, range.clone()));
         let summary = self.summary(at, tree, range, |layout| layout.least_and_greatest.is_some())?;
         Ok((summary.least <= summary.greatest).then_some((summary.least, summary.greatest)))
     }
@@ -1216,6 +1238,7 @@ impl<F: File> Db<F> {
     ///
     /// As [`Db::trees`].
     pub fn content_hash(&mut self, at: At, tree: &[u8]) -> Result<u128, Error> {
+        self.record(|read| read.tree(tree));
         self.reading(at, tree, |_, tree| Ok(tree.and_then(|tree| tree.root.as_ref()).map_or(0, Self::hash_of)))
     }
 
@@ -1240,6 +1263,30 @@ impl<F: File> Db<F> {
                 None => Ok(None),
             }
         })
+        .inspect(|found| {
+            // Every key up to the one found, whose count before it is what found it; the whole tree if none was.
+            let read = match found {
+                Some((key, _)) => (Bound::Unbounded, Bound::Included(key.clone())),
+                None => (Bound::Unbounded, Bound::Unbounded),
+            };
+            self.record(|ranges| ranges.range(tree, read));
+        })
+    }
+
+    /// Record from here on what every read touches ([`crate::tracked`]), forgetting what was recorded before.
+    pub fn track(&mut self) {
+        self.tracking = Some(Ranges::new());
+    }
+
+    /// What has been recorded since [`Db::track`], and stop recording: nothing if it was not asked.
+    pub fn tracked(&mut self) -> Option<Ranges> {
+        self.tracking.take()
+    }
+
+    fn record(&mut self, what: impl FnOnce(&mut Ranges)) {
+        if let Some(ranges) = self.tracking.as_mut() {
+            what(ranges);
+        }
     }
 
     /// A node of `level` levels that holds nothing.
@@ -1365,12 +1412,18 @@ impl<F: File> Db<F> {
                 (self.committed(newest, name)?, false)
             }
         };
+        let made = held.is_none() && make;
         let Some(mut held) = held.or_else(|| make.then(|| Tree::new(self.making(), Layout::default()))) else {
             return Ok(None);
         };
         let answered = change(self, &mut held);
         if was_the_writes || answered.is_ok() {
             self.set(name, Some(held));
+        }
+        // A tree made by what is put into it is made, as the record says and replay does: the name is new to the
+        // catalog, which a listing of the trees reads.
+        if made && answered.is_ok() {
+            self.did(Done::Create { tree: name.to_vec(), layout: Layout::default() });
         }
         answered.map(Some)
     }
