@@ -12,10 +12,14 @@
 //! | `own-<n>` | the own lock of the process numbered `n`, and its reader slots |
 //!
 //! **Locks** are taken as `docs/design.md` (Locks) says and the probes hold: an open-file-description lock on Linux
-//! and `flock` on the other Unix systems, each of a whole file, held by the open and let go by unlocking it. Every
-//! file is opened close-on-exec, which the standard library does on every Unix system.
+//! and `flock` on the other Unix systems, each of a whole file, and on Windows a `LockFileEx` lock of one byte far
+//! past anything a file holds, since such a lock also refuses reads and writes of what it covers. Each is held by
+//! the open and let go by unlocking it. No file is inherited by a process this one starts: the standard library
+//! opens every one close-on-exec on Unix and not inheritable on Windows. On Windows every file is opened sharing
+//! deletion, without which another process's own file could not be removed while it is open.
 //!
-//! **The lock file's memory** is the `lock` file mapped shared, a word an [`AtomicU64`]: every process that maps the
+//! **The lock file's memory** is the `lock` file mapped shared (a view of a file mapping on Windows), a word an
+//! [`AtomicU64`]: every process that maps the
 //! file reaches the same memory, and after the machine restarts it is what the file was last written as, which the
 //! kernel never reads before it has laid it out. **Reader slots** are the same in a process's own file: a header word
 //! that says how many words a block is, and the blocks after it.
@@ -24,21 +28,18 @@
 //! wait sleeps a moment and returns, which the contract allows (a wait may return for no reason), and a wake does
 //! nothing: what macOS's own wait on an address and Windows's named events give is owed (`docs/plan.md`).
 //!
-//! **The clock** is the system's monotonic clock, which is one clock for every process on the machine.
+//! **The clock** is the system's monotonic clock (`GetTickCount64` on Windows), which is one clock for every process
+//! on the machine.
 //!
 //! **A process's number** is drawn at random once its own file is made with that name and no other process has
 //! one: an own file is made only if its name is new, so two processes never have one number while both are there,
 //! and a number used before is drawn again only by chance of one in 2^64.
-//!
-//! Windows is not here yet: on it this crate has nothing.
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,9 +49,9 @@ use hardwood_kernel::system::{self, Fault, How, Lock, Shared, System};
 /// What the system's error is, as the kernel is told it.
 fn fault(error: &io::Error) -> Fault {
     match error.raw_os_error() {
-        Some(libc::ENOSPC | libc::EDQUOT) => Fault::Full,
+        Some(code) if os::is_full(code) => Fault::Full,
         Some(code) => Fault::Io(code),
-        None => Fault::Io(libc::EIO),
+        None => Fault::Io(-1),
     }
 }
 
@@ -70,7 +71,7 @@ impl system::File for Handle {
         if let Some(past) = Fault::past_the_end(at, into.len(), file) {
             return Err(past);
         }
-        match self.file.read_exact_at(into, at) {
+        match os::read_at(&self.file, into, at) {
             Ok(()) => Ok(()),
             // Shortened by another process since the length was read: as past the end then.
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
@@ -84,7 +85,7 @@ impl system::File for Handle {
         if let Some(past) = Fault::past_the_end(at, bytes.len(), self.len()) {
             return Err(past);
         }
-        self.file.write_all_at(bytes, at).map_err(|error| fault(&error))
+        os::write_at(&self.file, bytes, at).map_err(|error| fault(&error))
     }
 
     fn grow(&mut self, len: u64) -> Result<(), Fault> {
@@ -148,7 +149,7 @@ impl Shared for Words {
 
 /// A file mapped shared, readable and writable, from its first byte.
 struct Map {
-    at: *mut libc::c_void,
+    at: *mut std::ffi::c_void,
     len: usize,
 }
 
@@ -161,19 +162,7 @@ unsafe impl Sync for Map {}
 impl Map {
     /// Map the first `len` bytes of `file`, which it has.
     fn of(file: &File, len: usize) -> Result<Map, Fault> {
-        // SAFETY: the system chooses the address; the descriptor is open for the call; a mapping that fails is
-        // reported and not used. A shared mapping outlives the descriptor, so `file` may close after.
-        let at = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if at == libc::MAP_FAILED { Err(fault(&io::Error::last_os_error())) } else { Ok(Map { at, len }) }
+        os::map(file, len).map(|at| Map { at, len }).map_err(|error| fault(&error))
     }
 
     fn word(&self, word: usize) -> &AtomicU64 {
@@ -186,8 +175,7 @@ impl Map {
 
 impl Drop for Map {
     fn drop(&mut self) {
-        // SAFETY: the range is the one `mmap` gave, and no `Words` that reaches it is left: each holds the `Arc`.
-        unsafe { libc::munmap(self.at, self.len) };
+        os::unmap(self.at, self.len);
     }
 }
 
@@ -224,7 +212,7 @@ impl Directory {
         fs::create_dir_all(dir)?;
         let me = loop {
             let number = drawn();
-            match OpenOptions::new().read(true).write(true).create_new(true).open(dir.join(own(number))) {
+            match os::options().read(true).write(true).create_new(true).open(dir.join(own(number))) {
                 Ok(_) => break number,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
@@ -238,7 +226,7 @@ impl Directory {
     }
 
     fn file(&self, name: &str, make: bool) -> io::Result<File> {
-        OpenOptions::new().read(true).write(true).create(make).open(self.path(name))
+        os::options().read(true).write(true).create(make).open(self.path(name))
     }
 
     /// The open whose lock `which` is, opened if this process has none. Nothing for another process's own file
@@ -324,7 +312,7 @@ impl System for Directory {
     }
 
     fn sync_directory(&mut self) -> Result<(), Fault> {
-        File::open(&self.dir).and_then(|dir| dir.sync_all()).map_err(|error| fault(&error))
+        os::sync_directory(&self.dir).map_err(|error| fault(&error))
     }
 
     fn shared(&mut self, words: usize) -> Result<Words, Fault> {
@@ -355,7 +343,7 @@ impl System for Directory {
         let end = (HEADER + (u64::from(block) + 1) * words as u64) * 8;
         if has >= HEADER * 8 {
             let mut header = [0; 8];
-            file.read_exact_at(&mut header, 0).map_err(|error| fault(&error))?;
+            os::read_at(&file, &mut header, 0).map_err(|error| fault(&error))?;
             let said = u64::from_le_bytes(header);
             if said != 0 && said != words as u64 {
                 return Err(Fault::Words { asked: words as u64, has: said });
@@ -366,7 +354,7 @@ impl System for Directory {
                 return Ok(None);
             }
             file.set_len(end).map_err(|error| fault(&error))?;
-            file.write_all_at(&(words as u64).to_le_bytes(), 0).map_err(|error| fault(&error))?;
+            os::write_at(&file, &(words as u64).to_le_bytes(), 0).map_err(|error| fault(&error))?;
         }
         let map = Arc::new(Map::of(&file, end as usize)?);
         Ok(Some(Words { map, first: (HEADER as usize) + block as usize * words, words }))
@@ -405,7 +393,7 @@ impl System for Directory {
             // An own file listed and gone when it is opened belonged to a process that has closed: free.
             return Ok(true);
         };
-        let taken = lock::take(file, how == How::Shared, wait).map_err(|error| fault(&error))?;
+        let taken = os::take(file, how == How::Shared, wait).map_err(|error| fault(&error))?;
         if taken {
             self.held.insert(which);
         }
@@ -415,7 +403,7 @@ impl System for Directory {
     fn unlock(&mut self, which: Lock) -> Result<(), Fault> {
         self.held.remove(&which);
         let Some(file) = self.opens.get(&which) else { return Ok(()) };
-        lock::unlock(file).map_err(|error| fault(&error))?;
+        os::unlock(file).map_err(|error| fault(&error))?;
         // Another process's file is opened only to ask, and closed once asked.
         if let Lock::Of(_) = which {
             self.opens.remove(&which);
@@ -425,155 +413,26 @@ impl System for Directory {
 
     fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
         let Some(map) = &self.lock else { return Ok(()) };
-        wake::wait(map.word(word), while_it_holds);
+        os::wait(map.word(word), while_it_holds);
         Ok(())
     }
 
     fn wake(&self, word: usize) -> Result<(), Fault> {
         if let Some(map) = &self.lock {
-            wake::wake(map.word(word));
+            os::wake(map.word(word));
         }
         Ok(())
     }
 
     fn now(&self) -> u64 {
-        // SAFETY: all zeroes is a `timespec`, and the call only writes it.
-        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
-        // SAFETY: `now` is a valid `timespec` the call writes, and the monotonic clock is always there.
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
-        (now.tv_sec as u64) * 1000 + (now.tv_nsec as u64) / 1_000_000
+        os::now()
     }
 }
 
-#[cfg(target_os = "linux")]
-mod lock {
-    use std::fs::File;
-    use std::io;
-    use std::os::fd::AsRawFd;
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod os;
 
-    fn set(file: &File, kind: libc::c_int, wait: bool) -> io::Result<bool> {
-        // SAFETY: `flock` is a struct of integers, for which all zeroes is a value. Zero is also what an
-        // open-file-description lock requires of `l_pid`, and with `l_start` and `l_len` zero the lock covers the file.
-        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-        lock.l_type = kind as libc::c_short;
-        lock.l_whence = libc::SEEK_SET as libc::c_short;
-        let command = if wait { libc::F_OFD_SETLKW } else { libc::F_OFD_SETLK };
-        loop {
-            // SAFETY: the descriptor is open for as long as `file` is borrowed, and `lock` is a valid `flock` that the
-            // call only reads.
-            let done = unsafe { libc::fcntl(file.as_raw_fd(), command, &raw const lock) };
-            if done == 0 {
-                return Ok(true);
-            }
-            let error = io::Error::last_os_error();
-            match error.raw_os_error() {
-                Some(libc::EINTR) => {}
-                Some(libc::EAGAIN | libc::EACCES) if !wait => return Ok(false),
-                _ => return Err(error),
-            }
-        }
-    }
-
-    pub(crate) fn take(file: &File, shared: bool, wait: bool) -> io::Result<bool> {
-        set(file, if shared { libc::F_RDLCK } else { libc::F_WRLCK }, wait)
-    }
-
-    pub(crate) fn unlock(file: &File) -> io::Result<()> {
-        set(file, libc::F_UNLCK, false).map(|_| ())
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-mod lock {
-    use std::fs::File;
-    use std::io;
-    use std::os::fd::AsRawFd;
-
-    fn flock(file: &File, operation: libc::c_int) -> io::Result<bool> {
-        loop {
-            // SAFETY: the descriptor is open for as long as `file` is borrowed, and `flock` takes nothing else.
-            let done = unsafe { libc::flock(file.as_raw_fd(), operation) };
-            if done == 0 {
-                return Ok(true);
-            }
-            let error = io::Error::last_os_error();
-            match error.raw_os_error() {
-                Some(libc::EINTR) => {}
-                Some(libc::EWOULDBLOCK) if operation & libc::LOCK_NB != 0 => return Ok(false),
-                _ => return Err(error),
-            }
-        }
-    }
-
-    pub(crate) fn take(file: &File, shared: bool, wait: bool) -> io::Result<bool> {
-        let kind = if shared { libc::LOCK_SH } else { libc::LOCK_EX };
-        flock(file, if wait { kind } else { kind | libc::LOCK_NB })
-    }
-
-    pub(crate) fn unlock(file: &File) -> io::Result<()> {
-        flock(file, libc::LOCK_UN).map(|_| ())
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod wake {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    /// The futex is the word's low half, which is where a value that changes changes on a little-endian machine,
-    /// and every change of the word is a store of the whole word, so a waiter that compares the half and sleeps
-    /// misses no change that a wake follows.
-    fn low(word: &AtomicU64) -> *const u32 {
-        let at = word.as_ptr().cast::<u32>();
-        if cfg!(target_endian = "little") { at } else { at.wrapping_add(1) }
-    }
-
-    pub(crate) fn wait(word: &AtomicU64, while_it_holds: u64) {
-        if word.load(Ordering::SeqCst) != while_it_holds {
-            return;
-        }
-        // A wait comes back after a while whatever happens, since a wake can be lost: the numbers are the truth.
-        let timeout = libc::timespec { tv_sec: 0, tv_nsec: 100_000_000 };
-        // SAFETY: the address is of a word of a shared mapping that outlives the call, aligned to four; the futex
-        // is not private, since other processes wait on it; the timeout outlives the call.
-        unsafe {
-            libc::syscall(
-                libc::SYS_futex,
-                low(word),
-                libc::FUTEX_WAIT,
-                while_it_holds as u32,
-                &raw const timeout,
-                std::ptr::null::<u32>(),
-                0,
-            )
-        };
-    }
-
-    pub(crate) fn wake(word: &AtomicU64) {
-        // SAFETY: as in `wait`; waking reads nothing but the address.
-        unsafe {
-            libc::syscall(
-                libc::SYS_futex,
-                low(word),
-                libc::FUTEX_WAKE,
-                i32::MAX,
-                std::ptr::null::<u32>(),
-                std::ptr::null::<u32>(),
-                0,
-            )
-        };
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-mod wake {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    /// A moment's sleep and back, unless the word has already changed: the waiter looks again.
-    pub(crate) fn wait(word: &AtomicU64, while_it_holds: u64) {
-        if word.load(Ordering::SeqCst) == while_it_holds {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    }
-
-    pub(crate) fn wake(_: &AtomicU64) {}
-}
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod os;

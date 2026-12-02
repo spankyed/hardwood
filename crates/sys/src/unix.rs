@@ -1,0 +1,179 @@
+//! The calls of the real system on Linux, macOS and the other Unix systems.
+
+use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::atomic::AtomicU64;
+
+/// Whether an error code is the system having no room.
+pub(crate) fn is_full(code: i32) -> bool {
+    matches!(code, libc::ENOSPC | libc::EDQUOT)
+}
+
+/// How a file of the database is opened: close-on-exec, which the standard library does on every Unix system.
+pub(crate) fn options() -> OpenOptions {
+    OpenOptions::new()
+}
+
+pub(crate) fn read_at(file: &File, into: &mut [u8], at: u64) -> io::Result<()> {
+    file.read_exact_at(into, at)
+}
+
+pub(crate) fn write_at(file: &File, bytes: &[u8], at: u64) -> io::Result<()> {
+    file.write_all_at(bytes, at)
+}
+
+pub(crate) fn sync_directory(dir: &Path) -> io::Result<()> {
+    File::open(dir).and_then(|dir| dir.sync_all())
+}
+
+/// Map the first `len` bytes of `file` shared, readable and writable.
+pub(crate) fn map(file: &File, len: usize) -> io::Result<*mut c_void> {
+    // SAFETY: the system chooses the address; the descriptor is open for the call; a mapping that fails is reported
+    // and not used. A shared mapping outlives the descriptor, so `file` may close after.
+    let at = unsafe {
+        libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, file.as_raw_fd(), 0)
+    };
+    if at == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(at) }
+}
+
+pub(crate) fn unmap(at: *mut c_void, len: usize) {
+    // SAFETY: the range is one `map` gave, and nothing reaches it after: every word of it is reached through the
+    // mapping's owner, which is what is dropping it.
+    unsafe { libc::munmap(at, len) };
+}
+
+pub(crate) fn now() -> u64 {
+    // SAFETY: all zeroes is a `timespec`, and the call only writes it.
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: `now` is a valid `timespec` the call writes, and the monotonic clock is always there.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
+    (now.tv_sec as u64) * 1000 + (now.tv_nsec as u64) / 1_000_000
+}
+
+#[cfg(target_os = "linux")]
+fn set(file: &File, kind: libc::c_int, wait: bool) -> io::Result<bool> {
+    // SAFETY: `flock` is a struct of integers, for which all zeroes is a value. Zero is also what an
+    // open-file-description lock requires of `l_pid`, and with `l_start` and `l_len` zero the lock covers the file.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = kind as libc::c_short;
+    lock.l_whence = libc::SEEK_SET as libc::c_short;
+    let command = if wait { libc::F_OFD_SETLKW } else { libc::F_OFD_SETLK };
+    loop {
+        // SAFETY: the descriptor is open for as long as `file` is borrowed, and `lock` is a valid `flock` that the
+        // call only reads.
+        let done = unsafe { libc::fcntl(file.as_raw_fd(), command, &raw const lock) };
+        if done == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::EAGAIN | libc::EACCES) if !wait => return Ok(false),
+            _ => return Err(error),
+        }
+    }
+}
+
+/// Take the lock of a whole file: an open-file-description lock.
+#[cfg(target_os = "linux")]
+pub(crate) fn take(file: &File, shared: bool, wait: bool) -> io::Result<bool> {
+    set(file, if shared { libc::F_RDLCK } else { libc::F_WRLCK }, wait)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn unlock(file: &File) -> io::Result<()> {
+    set(file, libc::F_UNLCK, false).map(|_| ())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn flock(file: &File, operation: libc::c_int) -> io::Result<bool> {
+    loop {
+        // SAFETY: the descriptor is open for as long as `file` is borrowed, and `flock` takes nothing else.
+        let done = unsafe { libc::flock(file.as_raw_fd(), operation) };
+        if done == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::EWOULDBLOCK) if operation & libc::LOCK_NB != 0 => return Ok(false),
+            _ => return Err(error),
+        }
+    }
+}
+
+/// Take the lock of a whole file: `flock`.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn take(file: &File, shared: bool, wait: bool) -> io::Result<bool> {
+    let kind = if shared { libc::LOCK_SH } else { libc::LOCK_EX };
+    flock(file, if wait { kind } else { kind | libc::LOCK_NB })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn unlock(file: &File) -> io::Result<()> {
+    flock(file, libc::LOCK_UN).map(|_| ())
+}
+
+/// The futex is the word's low half, which is where a value that changes changes on a little-endian machine, and
+/// every change of the word is a store of the whole word, so a waiter that compares the half and sleeps misses no
+/// change that a wake follows.
+#[cfg(target_os = "linux")]
+fn low(word: &AtomicU64) -> *const u32 {
+    let at = word.as_ptr().cast::<u32>();
+    if cfg!(target_endian = "little") { at } else { at.wrapping_add(1) }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn wait(word: &AtomicU64, while_it_holds: u64) {
+    use std::sync::atomic::Ordering;
+    if word.load(Ordering::SeqCst) != while_it_holds {
+        return;
+    }
+    // A wait comes back after a while whatever happens, since a wake can be lost: the numbers are the truth.
+    let timeout = libc::timespec { tv_sec: 0, tv_nsec: 100_000_000 };
+    // SAFETY: the address is of a word of a shared mapping that outlives the call, aligned to four; the futex is not
+    // private, since other processes wait on it; the timeout outlives the call.
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            low(word),
+            libc::FUTEX_WAIT,
+            while_it_holds as u32,
+            &raw const timeout,
+            std::ptr::null::<u32>(),
+            0,
+        )
+    };
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn wake(word: &AtomicU64) {
+    // SAFETY: as in `wait`; waking reads nothing but the address.
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            low(word),
+            libc::FUTEX_WAKE,
+            i32::MAX,
+            std::ptr::null::<u32>(),
+            std::ptr::null::<u32>(),
+            0,
+        )
+    };
+}
+
+/// A moment's sleep and back, unless the word has already changed: the waiter looks again.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn wait(word: &AtomicU64, while_it_holds: u64) {
+    use std::sync::atomic::Ordering;
+    if word.load(Ordering::SeqCst) == while_it_holds {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn wake(_: &AtomicU64) {}

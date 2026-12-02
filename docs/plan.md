@@ -437,11 +437,11 @@ Not claims yet: each needs a decision before it can be one.
 
 What a stage left for a later one on purpose, each with the stage whose gate it is paid by.
 
-- **The real system is Unix's alone, and wakes by futex on Linux only.** `crates/sys` has a database's files,
-  locks, shared memory, reader slots and clock on Linux and macOS. On Windows it has nothing yet. On macOS a wait
-  sleeps a millisecond and returns, which the contract allows and costs a commit's waiters that much: the wait
-  on an address of macOS 14.4 and the mailbox before it are to come. Stage 2, before its gate, which is of three
-  systems.
+- **The real system wakes by futex on Linux only.** `crates/sys` has a database's files, locks, shared memory,
+  reader slots and clock on Linux, macOS and Windows. On macOS and Windows a wait sleeps a millisecond and
+  returns, which the contract allows and costs a commit's waiters that much, and polls where `use.several-processes`
+  says without polling: the wait on an address of macOS 14.4, the mailbox before it, and Windows's named events
+  are to come. Stage 2, before its gate.
 - **A door database is not shared across threads.** design.md's one environment per file per process is one per
   thread for now: the tree's nodes are shared by `Rc`. Stage 5, with the code index's worker thread.
 - **The bound on a write's nodes in memory is chosen, not measured.** A write spills its nodes once it has more in
