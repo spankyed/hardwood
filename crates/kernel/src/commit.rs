@@ -21,12 +21,15 @@
 //! write path, held to the content hash it carries, and published. Anything else there is written over.
 //!
 //! **A sync** notes under the writer lock and syncs outside it (design.md, Durability): it publishes as durable
-//! what its process vouches for, and appends again what it cannot. **An epoch** begins with its record, synced,
-//! and its epoch commit; and a number is answered durable, lost or not yet by its own epoch.
+//! what its process vouches for, and appends again what it cannot. **An epoch** begins under the writer lock with
+//! its record, synced, and its epoch commit, before the session's first write; a writer that died between them
+//! leaves the next to begin it again. A number is answered durable, lost or not yet by its own epoch.
 //!
-//! What is not here yet: a transaction too large for one record (K9), readers by the root word (K7), opening
-//! and recovery (K6), and an epoch whose places run out (owed). A hold is made with the database, or joins one
-//! whose lock file is laid out and whose session is live.
+//! **Opening** (design.md, Recovery) joins a session somebody has open, or recovers a database nobody has: from
+//! the newest checkpoint whose tree verifies or the one before, replaying the journal after it.
+//!
+//! What is not here yet: a transaction too large for one record (K9), readers by the root word (K7), recovery
+//! with processes attached after a failed sync (K8), and an epoch whose places run out (owed).
 
 use alloc::vec::Vec;
 use core::fmt;
