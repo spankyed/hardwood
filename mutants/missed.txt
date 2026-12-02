@@ -1,0 +1,40 @@
+commit: d9fdd34258da3b9d98e4884c8f5ada2965481427
+run: https://github.com/spankyed/hardwood/actions/runs/46784980754
+crates/format/src/branch.rs: replace << with >>
+crates/format/src/catalog.rs: replace << with >>
+crates/format/src/catalog.rs: replace | with ^ in Entry<'s>::read
+crates/format/src/hash.rs: delete ! in Blake3::update
+crates/format/src/hash.rs: replace << with >>
+crates/format/src/hash.rs: replace > with >= in compress
+crates/format/src/hash.rs: replace >> with << in compress
+crates/format/src/hash.rs: replace | with ^ in Chunk::node
+crates/format/src/hash.rs: replace | with ^ in Node::root
+crates/format/src/leaf.rs: replace << with >>
+crates/format/src/leaf.rs: replace | with ^ in Leaf<'p>::cell
+crates/format/src/leaf.rs: replace | with ^ in Writer<'p>::push
+crates/format/src/lib.rs: replace | with ^ in u64_at
+crates/kernel/src/store.rs: replace / with * in Store<F>::bit
+crates/kernel/src/store.rs: replace < with <= in Store<F>::create
+crates/kernel/src/store.rs: replace << with >> in Store<F>::bit
+crates/kernel/src/store.rs: replace Store<F>::believe with ()
+crates/kernel/src/store.rs: replace Store<F>::bit -> Option<(&AtomicU64, u64)> with None
+crates/kernel/src/store.rs: replace Store<F>::is_believed -> bool with false
+crates/kernel/src/system.rs: replace += with *= in File::compare
+crates/kernel/src/system.rs: replace < with <= in File::compare
+crates/kernel/src/system.rs: replace < with == in File::compare
+crates/kernel/src/tree.rs: replace != with == in Db<F>::write_tree
+crates/kernel/src/tree.rs: replace && with || in Db<F>::settle
+crates/kernel/src/tree.rs: replace && with || in Db<F>::write_tree
+crates/kernel/src/tree.rs: replace + with * in Db<F>::settle
+crates/kernel/src/tree.rs: replace + with * in Db<F>::weight (x3)
+crates/kernel/src/tree.rs: replace + with * in Db<F>::write_branches (x2)
+crates/kernel/src/tree.rs: replace + with * in Db<F>::write_leaves (x2)
+crates/kernel/src/tree.rs: replace + with * in evened
+crates/kernel/src/tree.rs: replace + with - in Db<F>::weight
+crates/kernel/src/tree.rs: replace += with *= in Db<F>::cut
+crates/kernel/src/tree.rs: replace += with *= in Db<F>::settle
+crates/kernel/src/tree.rs: replace -= with += in Db<F>::runs_apart
+crates/kernel/src/tree.rs: replace < with <= in evened
+crates/kernel/src/tree.rs: replace > with >= in Db<F>::settle
+crates/kernel/src/tree.rs: replace > with >= in Db<F>::write_tree
+crates/kernel/src/tree.rs: replace | with ^ in Summary::field
