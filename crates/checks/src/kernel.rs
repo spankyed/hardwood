@@ -127,7 +127,12 @@ impl Kernel {
             held.push(walked.map_err(|what| format!("the commit handle {handle} holds: {what}"))?);
         }
         let space = self.db.space();
-        let mut said = Said { end: self.db.store().end(), free: space.free().collect(), waiting: BTreeSet::new() };
+        let mut said = Said {
+            end: self.db.store().end(),
+            free: space.free().collect(),
+            waiting: BTreeSet::new(),
+            space: self.newest_space(),
+        };
         let mut wait = |page: u64, why: &str| match said.waiting.insert(page) {
             true => Ok(()),
             false => Err(format!("page {page} waits twice: the second time {why}")),
@@ -168,15 +173,24 @@ impl Kernel {
         Taken { free: runs::extents(&pages), end: self.db.store().end(), ..Taken::default() }
     }
 
+    /// The pages the newest commit's free space is written in, as an extent.
+    fn newest_space(&self) -> Option<(u64, u64)> {
+        let page = self.db.store().page_size() as u64;
+        let space = self.db.space_of(tree::At::Newest).expect("the newest commit is there");
+        space.map(|space| (space.page.get(), space.len.div_ceil(page)))
+    }
+
     /// The pages the file was asked to write since its log was last forgotten, as each write's first page and
-    /// how many: what a commit took, to go with what was free for it.
+    /// how many: what a commit took, to go with what was free for it. What the newest commit says of the space
+    /// is not among them: it is written after the commit's pages, where its own rule puts it.
     pub fn written(&self) -> Vec<(u64, u64)> {
         let page = self.db.store().page_size() as u64;
         let writes = self.db.store().file().log().into_iter().filter_map(|(asked, did)| match (asked, did) {
             (Asked::Write { at, bytes }, Ok(())) => Some((at / page, (bytes.len() as u64).div_ceil(page))),
             _ => None,
         });
-        writes.collect()
+        let space = self.newest_space();
+        writes.filter(|(first, _)| space.is_none_or(|(at, _)| at != *first)).collect()
     }
 
     /// The database, for a check to say what its file refuses next.

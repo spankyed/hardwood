@@ -1,139 +1,89 @@
-//! Free extents and the queue, held to a set of page numbers that knows nothing of extents.
+//! What a commit says of the file's space: a writer that loads it has the space the commit left, whatever the
+//! commit did, and bytes that are not what their hash says are refused.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use hardwood_kernel::space::{Extent, Space};
+use hardwood_format::Malformed;
+use hardwood_format::branch::Child;
+use hardwood_format::leaf::Spill;
+use hardwood_kernel::system::File;
+use hardwood_kernel::tree::{At, Db, Error};
+use hardwood_sim::Sim;
 
-struct Drawn(u64);
+const WHICH: [u8; 16] = *b"a database's own";
+const PAGE: u32 = 4096;
 
-impl Drawn {
-    fn below(&mut self, bound: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 11) % bound
-    }
+/// Everything the space says: the end, the free extents, what waits, and what was dropped and not yet read.
+type Said = (u64, Vec<(u64, u64)>, Vec<(u64, (u64, u64))>, Vec<(u64, Child, u8)>);
+
+fn said(db: &Db<Sim>) -> Said {
+    let mut waiting: Vec<_> = db.space().queued().collect();
+    waiting.sort_unstable();
+    (db.store().end(), db.space().free().collect(), waiting, db.dropped().collect())
 }
 
-/// The runs a set of pages lies in, each as long as it can be.
-fn runs(pages: &BTreeSet<u64>) -> Vec<Extent> {
-    let mut runs: Vec<Extent> = Vec::new();
-    for &page in pages {
-        match runs.last_mut() {
-            Some((first, held)) if *first + *held == page => *held += 1,
-            _ => runs.push((page, 1)),
-        }
-    }
-    runs
-}
-
-/// Pages given, taken, queued and released from a seed. After each step the free extents are the longest runs
-/// the free pages lie in, so no two touch; a take is from the smallest extent that holds it, the lowest of
-/// those, and is refused only when none does; and what waits is free exactly when nothing holds a commit before
-/// the one that stopped using it.
-#[test]
-fn what_is_free_is_the_longest_runs_and_a_take_is_from_the_smallest_that_holds_it() {
-    for seed in 1..=40u64 {
-        let mut drawn = Drawn(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        let pages = [60, 400, 3000][(seed % 3) as usize];
-        let mut space = Space::new();
-        // Every page is in use, free, or waiting under a commit.
-        let mut free: BTreeSet<u64> = BTreeSet::new();
-        let mut waiting: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-        let mut used: BTreeSet<u64> = (0..pages).collect();
-        let (mut commit, mut oldest) = (1u64, 0u64);
-        let (mut taken, mut refused, mut joined, mut largest) = (0, 0, 0, 0);
-        for step in 0..4000 {
-            let said = format!("seed {seed}, step {step}");
-            // A run of pages in use, from a page drawn: what a give or a queue is of.
-            let run = |drawn: &mut Drawn, used: &BTreeSet<u64>| {
-                let from = drawn.below(pages);
-                let first = *used.range(from..).next()?;
-                let most = 1 + drawn.below(6);
-                let len = (first..first + most).take_while(|page| used.contains(page)).count() as u64;
-                Some((first, len))
-            };
-            match drawn.below(10) {
-                0..=2 => {
-                    let Some((first, len)) = run(&mut drawn, &used) else { continue };
-                    let before = space.free().count();
-                    space.give((first, len));
-                    for page in first..first + len {
-                        assert!(used.remove(&page) && free.insert(page));
-                    }
-                    joined += usize::from(space.free().count() <= before);
-                }
-                3 | 4 => {
-                    let Some((first, len)) = run(&mut drawn, &used) else { continue };
-                    space.queue(commit, (first, len));
-                    for page in first..first + len {
-                        assert!(used.remove(&page) && waiting.entry(commit).or_default().insert(page));
-                    }
-                }
-                5 => commit += 1 + drawn.below(2),
-                6 => {
-                    // A holder lets go, or none does: the oldest held never goes back.
-                    oldest = (oldest + drawn.below(3)).min(commit);
-                    space.release(oldest);
-                    while let Some(entry) = waiting.first_entry().filter(|entry| *entry.key() <= oldest) {
-                        free.extend(entry.remove());
-                    }
-                }
-                7 if drawn.below(4) == 0 => {
-                    let expected = runs(&free).into_iter().max_by_key(|&(first, len)| (len, std::cmp::Reverse(first)));
-                    let took = space.take_largest();
-                    assert_eq!(took, expected, "{said}: the largest");
-                    if let Some((first, len)) = took {
-                        (first..first + len).for_each(|page| assert!(free.remove(&page) && used.insert(page)));
-                        largest += 1;
-                    }
-                }
-                _ => {
-                    let most = [3, 8, 40][drawn.below(3) as usize];
-                    let want = 1 + drawn.below(most);
-                    let expected = runs(&free)
-                        .into_iter()
-                        .filter(|&(_, len)| len >= want)
-                        .min_by_key(|&(first, len)| (len, first));
-                    let took = space.take(want);
-                    assert_eq!(took, expected.map(|(first, _)| first), "{said}: {want} pages taken");
-                    match took {
-                        Some(first) => {
-                            (first..first + want).for_each(|page| assert!(free.remove(&page) && used.insert(page)));
-                            taken += 1;
-                        }
-                        None => refused += 1,
-                    }
-                }
-            }
-            assert_eq!(space.free().collect::<Vec<_>>(), runs(&free), "{said}: what is free");
-            assert_eq!(space.free_pages(), free.len() as u64, "{said}");
-            let mut queued: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-            for (commit, (first, len)) in space.queued() {
-                assert!(len > 0, "{said}");
-                (first..first + len).for_each(|page| assert!(queued.entry(commit).or_default().insert(page), "{said}"));
-            }
-            assert_eq!(queued, waiting, "{said}: what is waiting");
-        }
-        assert!(
-            taken > 100 && refused > 20 && joined > 30 && largest > 5,
-            "seed {seed}: {taken} {refused} {joined} {largest}"
-        );
-    }
+/// Have the space be what the newest commit says of it, and say what that is.
+fn loaded(db: &mut Db<Sim>) -> Said {
+    let space = db.space_of(At::Newest).expect("it is there").expect("a commit says what the space is");
+    db.adopt_space(space).expect("it is what the commit wrote");
+    said(db)
 }
 
 #[test]
-fn nothing_given_or_queued_is_nothing() {
-    let mut space = Space::new();
-    space.give((7, 0));
-    space.queue(1, (7, 0));
-    // Nothing waits, before anything is released as after.
-    assert_eq!(space.queued().count(), 0);
-    space.release(9);
-    assert_eq!(space.free().count() + space.queued().count(), 0);
-    assert_eq!((space.take(1), space.take_largest()), (None, None));
-    // Nothing is taken of nothing but nothing.
-    space.give((3, 2));
-    assert_eq!(space.take(0), Some(3));
-    assert_eq!(space.free().collect::<Vec<_>>(), vec![(3, 2)]);
+fn what_a_commit_says_of_the_space_is_the_space_it_leaves() {
+    let mut db = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
+    assert_eq!(db.space_of(At::Newest), Ok(None));
+    let row = |n: u32| format!("row/{n:08}").into_bytes();
+    let mut held = BTreeMap::new();
+    let (mut waited, mut dropped, mut freed) = (false, false, false);
+    for commit in 0..60u32 {
+        db.begin().expect("no write is open");
+        let range = (std::ops::Bound::Unbounded, std::ops::Bound::Excluded(row(commit * 20)));
+        match commit % 6 {
+            0 => (0..2_000)
+                .for_each(|n| _ = db.put(b"t", &row(n + commit), &[commit as u8; 120]).expect("a write is open")),
+            // Hundreds of pages, more than a commit reads of what was dropped, and a value in pages of its own.
+            1 => {
+                (0..5_000).for_each(|n| _ = db.put(b"big", &row(n), &[commit as u8; 200]).expect("a write is open"));
+                db.put(b"big", b"spilled", &vec![commit as u8; 30_000]).expect("a write is open");
+            }
+            2 => _ = db.delete_range(b"t", &range).expect("a write is open"),
+            3 => assert_eq!(db.drop_tree(b"big"), Ok(true)),
+            4 => (0..500).for_each(|n| _ = db.delete(b"t", &row(n * 3 + commit)).expect("a write is open")),
+            _ => _ = db.put(b"other", b"k", b"v").expect("a write is open"),
+        }
+        db.commit().expect("it is committed");
+        // Commits are held and let go, so that pages wait and then are free.
+        if commit % 4 == 0 {
+            held.insert(commit, db.hold());
+        }
+        if let Some(handle) = held.remove(&commit.wrapping_sub(8)) {
+            db.let_go(handle).expect("it is held");
+        }
+        let left = said(&db);
+        waited |= !left.2.is_empty();
+        dropped |= !left.3.is_empty();
+        freed |= !left.1.is_empty();
+        // What the commit wrote of the space was so when it was written; a let go since frees more.
+        if commit % 4 != 0 && held.len() < 3 {
+            assert_eq!(loaded(&mut db), left, "commit {commit}");
+        }
+    }
+    assert!(waited && dropped && freed, "something waited, was dropped and was free");
+}
+
+#[test]
+fn what_a_commit_wrote_of_the_space_is_refused_when_it_is_not_what_its_hash_says() {
+    let mut db = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
+    db.begin().expect("no write is open");
+    db.put(b"t", b"k", b"v").expect("a write is open");
+    db.commit().expect("it is committed");
+    let space: Spill = db.space_of(At::Newest).expect("it is there").expect("it is written");
+    let before = said(&db);
+    let at = space.page.get() * u64::from(PAGE);
+    let mut byte = [0];
+    db.store().file().copy_out(at, &mut byte).expect("it is read");
+    db.store_mut().file_mut().write(at, &[byte[0] ^ 1]).expect("it is written");
+    assert_eq!(db.adopt_space(space), Err(Error::NotTheTree(Malformed::Reserved)));
+    assert_eq!(said(&db), before, "the space is as it was");
 }
