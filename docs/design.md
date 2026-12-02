@@ -159,7 +159,7 @@ Replay is logical, not bit for bit: it is free to lay pages out and allocate dif
 
 **Checkpoint**, in the background:
 
-1. Note the committed sequence number C and its roots.
+1. Under the writer lock, for as long as it takes to read them, note the committed commit C and its words from the copy in use: its number, its roots, its content hash, and where its free space is written. Unlocked, the copy can be written again under it by the commit after next, which writes the other copy and switches back; and at step 3 it is no longer C's, since commits come while the data file syncs.
 2. Sync the data file.
 3. Once C is published durable, and under the writer lock, append a checkpoint record for C, unless a checkpoint as new is already published. The append is under the in-progress word as a writer's is, since it can be torn as any can: a checkpointer that dies in it leaves the word set, and the next to take the lock writes over a record that is not whole and leaves one that is, which publishes nothing by being there. The wait is for the durable number to reach C, which only rises, so it ends however fast commits come; waiting instead for a moment when nothing committed is undurable would be waiting for something that comes and goes, and a writer that commits after every sync could keep a checkpoint from ever being taken and the journal from ever being trimmed.
 4. Sync the journal through that record, and publish the checkpoint.
