@@ -567,16 +567,10 @@ impl<'r> Record<'r> {
         Ops { rest: self.ops }
     }
 
-    /// How many bytes it is.
+    /// How many bytes it is: where the next record begins.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         self.bytes.len()
-    }
-
-    /// Whether it is no bytes, which no record is.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
     }
 
     /// Its chain hash: what the record after it carries as the one it follows.
@@ -805,7 +799,7 @@ mod tests {
         let record = Record::read(&into).expect("it is whole");
         assert_eq!(record.kind, Kind::Commit { seq: Seq::new(2, 5), content: CONTENT });
         assert_eq!((record.epoch, record.durable, record.follows), (2, Seq::new(2, 3), FOLLOWS));
-        assert_eq!((record.len(), record.is_empty()), (92, false));
+        assert_eq!(record.bytes(), 92);
         let mut ops = record.ops();
         assert_eq!((ops.next(), ops.next(), ops.next()), (Some(PUT), Some(DELETE), None));
     }
@@ -977,7 +971,7 @@ mod tests {
         assert_eq!(writer.room(), 0);
         assert_eq!(writer.push(&Op::Drop { tree: b"" }), Err(Refused::Full));
         assert_eq!(writer.finish(), Record::MOST);
-        assert!(Record::read(&into).is_ok_and(|record| record.len() == Record::MOST));
+        assert!(Record::read(&into).is_ok_and(|record| record.bytes() == Record::MOST));
         // One byte more is a length no record has, said before anything else is looked at.
         into[..4].copy_from_slice(&u32::try_from(Record::MOST + 1).expect("it fits").to_le_bytes());
         assert_eq!(Record::read(&into), Err(Malformed::OverLimit));
