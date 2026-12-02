@@ -387,7 +387,8 @@ pub trait Shared {
 ///   process's locks are let go by the system at some later time, each on its own, in no order.
 /// - **Each process has a number, [`System::me`], that no other process of this database has or ever had**: it
 ///   is not the system's own number for the process, which is used again. Its own lock is a file of that number,
-///   which is what [`System::others`] finds and [`Lock::Of`] tries.
+///   which is what [`System::others`] finds and [`Lock::Of`] tries. It is found only once its process has held its
+///   lock: a file found unlocked is a gone process's, and is forgotten.
 /// - **A lock that is waited for is given to each that waits**, at some time, however often others take it and
 ///   let it go in between. No system promises this in writing; the design assumes it and says so.
 /// - **[`System::wait`] may return for no reason.** Whoever waits looks at the word again.

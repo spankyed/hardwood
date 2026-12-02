@@ -33,7 +33,9 @@
 //!
 //! **A process's number** is drawn at random once its own file is made with that name and no other process has
 //! one: an own file is made only if its name is new, so two processes never have one number while both are there,
-//! and a number used before is drawn again only by chance of one in 2^64.
+//! and a number used before is drawn again only by chance of one in 2^64. The file is made as `own-<n>.new`, which
+//! nobody lists, and is given its own name, by a link, once its lock is first held: found under it, it is always
+//! locked by a live process or left by a gone one, and never there unlocked while its process is starting.
 
 #![cfg(any(unix, windows))]
 
@@ -190,6 +192,8 @@ pub struct Directory {
     held: HashSet<Lock>,
     /// The lock file's memory once it has been asked for: what a wait and a wake are on.
     lock: Option<Arc<Map>>,
+    /// Whether its own file has its own name yet: it has once its lock has first been held.
+    named: bool,
 }
 
 impl std::fmt::Debug for Directory {
@@ -210,19 +214,30 @@ impl Directory {
     /// What the system could not do.
     pub fn open(dir: &Path) -> io::Result<Directory> {
         fs::create_dir_all(dir)?;
-        let me = loop {
+        // Made under a name nobody lists, and given its own once its lock is held (`lock`): under its own name
+        // unlocked, it would be a gone process's to anyone who asked, and forgotten.
+        let (me, file) = loop {
             let number = drawn();
-            match os::options().read(true).write(true).create_new(true).open(dir.join(own(number))) {
-                Ok(_) => break number,
+            if dir.join(own(number)).exists() {
+                continue;
+            }
+            match os::options().read(true).write(true).create_new(true).open(dir.join(unnamed(number))) {
+                Ok(file) => break (number, file),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
         };
-        Ok(Directory { dir: dir.to_path_buf(), me, opens: HashMap::new(), held: HashSet::new(), lock: None })
+        let opens = HashMap::from([(Lock::Own, file)]);
+        Ok(Directory { dir: dir.to_path_buf(), me, named: false, opens, held: HashSet::new(), lock: None })
     }
 
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
+    }
+
+    /// What this process's own file is called now.
+    fn own_name(&self) -> String {
+        if self.named { own(self.me) } else { unnamed(self.me) }
     }
 
     fn file(&self, name: &str, make: bool) -> io::Result<File> {
@@ -236,7 +251,7 @@ impl Directory {
             let opened = match which {
                 Lock::Writer => Some(self.file("writer", true)?),
                 Lock::Recovery => Some(self.file("recovery", true)?),
-                Lock::Own => Some(self.file(&own(self.me), false)?),
+                Lock::Own => Some(self.file(&self.own_name(), false)?),
                 Lock::Of(other) => match self.file(&own(other), false) {
                     Ok(file) => Some(file),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -254,6 +269,11 @@ impl Directory {
 
 fn own(number: u64) -> String {
     format!("own-{number:016x}")
+}
+
+/// What a process's own file is called until its lock is held: a name `others` does not list.
+fn unnamed(number: u64) -> String {
+    format!("own-{number:016x}.new")
 }
 
 fn segment_name(number: u64) -> String {
@@ -334,7 +354,8 @@ impl System for Directory {
 
     fn slots(&mut self, of: u64, block: u32, words: usize) -> Result<Option<Words>, Fault> {
         let mine = of == self.me;
-        let file = match self.file(&own(of), false) {
+        let name = if mine { self.own_name() } else { own(of) };
+        let file = match self.file(&name, false) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(fault(&error)),
@@ -396,6 +417,12 @@ impl System for Directory {
         let taken = os::take(file, how == How::Shared, wait).map_err(|error| fault(&error))?;
         if taken {
             self.held.insert(which);
+            if which == Lock::Own && !self.named {
+                // Held, it is given its own name, where others look: it is found only ever locked.
+                fs::hard_link(self.path(&unnamed(self.me)), self.path(&own(self.me))).map_err(|error| fault(&error))?;
+                fs::remove_file(self.path(&unnamed(self.me))).map_err(|error| fault(&error))?;
+                self.named = true;
+            }
         }
         Ok(taken)
     }
