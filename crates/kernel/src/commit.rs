@@ -35,7 +35,11 @@
 //! **A sync that fails** poisons the session, and a process recovers it with every other attached
 //! ([`Hold::recover`]): the generation it raises expires them.
 //!
-//! What is not here yet: a transaction too large for one record (K9), and an epoch whose places run out (owed).
+//! **A transaction larger than a record** is a series of records, parts and then its commit, each of whole
+//! operations; the parts are appended before anything is committed, and are dead without their commit.
+//!
+//! What is not here yet: a value too large for any record, which is staged (stage 4); the bound on a write's
+//! changed pages in memory (K9b); and an epoch whose places run out (owed).
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -140,6 +144,35 @@ struct Read {
     epoch: u32,
     durable: Seq,
     ops: Vec<tree::Done>,
+}
+
+/// How many bytes a record's header is.
+const HEADER: usize = 40;
+
+/// How many bytes a commit record's own fields are: its sequence number and its content hash.
+const COMMIT: usize = 8 + 16;
+
+/// A transaction's operations cut into records, each as many whole operations as a commit record holds, in order:
+/// where each record's operations end. Every record but the last is a part and the last is the commit, and a part
+/// holds at least as much as a commit, so each fits. Nothing, if one operation alone is more than a record holds:
+/// an operation is never cut between two (`format::journal`).
+fn cut(ops: &[Op<'_>]) -> Option<Vec<usize>> {
+    let room = Record::MOST - HEADER - COMMIT;
+    let mut ends = Vec::new();
+    let mut used = 0;
+    for (at, op) in ops.iter().enumerate() {
+        let bytes = op.bytes();
+        if bytes > room {
+            return None;
+        }
+        if used + bytes > room {
+            ends.push(at);
+            used = 0;
+        }
+        used += bytes;
+    }
+    ends.push(ops.len());
+    Some(ends)
 }
 
 /// What recovery read and replayed: the journal at its tail, the tree, and what the lock file is to say of them.
@@ -596,13 +629,28 @@ impl<S: System> Hold<S> {
         let previous = before.unwrap_or(Seq::NONE);
         tree.hold_back(held_checkpoint((newest.unwrap_or(Seq::NONE), previous)));
         let mut committed = from;
+        // A transaction's parts, read before its commit record: its operations are theirs and then the commit's.
+        let mut parts: Vec<tree::Done> = Vec::new();
         for record in &read {
-            let Kind::Commit { seq, content } = record.kind else { continue };
+            let (seq, content) = match record.kind {
+                Kind::Part => {
+                    parts.extend(record.ops.iter().cloned());
+                    continue;
+                }
+                Kind::Commit { seq, content } => (seq, content),
+                // A transaction's records may lie in more than one segment, with a seal between them.
+                Kind::Seal { .. } => continue,
+                _ => {
+                    parts.clear();
+                    continue;
+                }
+            };
+            let before = core::mem::take(&mut parts);
             if seq <= from {
                 continue;
             }
             tree.begin_as(seq)?;
-            for done in &record.ops {
+            for done in before.iter().chain(&record.ops) {
                 if let Err(refused) = tree.apply(&done.op()) {
                     tree.abort()?;
                     return Err(Error::Tree(refused));
@@ -931,17 +979,30 @@ impl<S: System> Hold<S> {
         };
         let done: Vec<_> = self.tree.done()?.to_vec();
         let ops: Vec<Op<'_>> = done.iter().map(tree::Done::op).collect();
-        // What does not fit in a record is refused before anything is written: a series of records is K9's.
-        let bytes = 40 + 24 + ops.iter().map(Op::bytes).sum::<usize>();
-        if bytes > Record::MOST {
+        let Some(ends) = cut(&ops) else {
+            // An operation no record holds is a value to be staged, which is stage 4's.
             self.tree.abort()?;
             return Err(Error::TooLarge);
+        };
+        // Every record but the last is a part, appended before anything is committed: one refused leaves the
+        // transaction with no commit record, so nothing is committed, and what was appended is written over from
+        // where the transaction began, which is where the next follow puts the tail.
+        let mut from = 0;
+        for &end in &ends[..ends.len() - 1] {
+            let durable = self.lock.durable();
+            if let Err(refused) =
+                self.journal.append(&mut self.system, Kind::Part, self.epoch, durable, &ops[from..end])
+            {
+                self.tree.abort()?;
+                return Err(refused.into());
+            }
+            from = end;
         }
         if let Err(refused) = self.tree.commit() {
             self.tree.abort()?;
             return Err(Error::Tree(refused));
         }
-        self.commit(seq, &ops)?;
+        self.commit(seq, &ops[from..])?;
         Ok(answer)
     }
 
@@ -991,21 +1052,26 @@ impl<S: System> Hold<S> {
         self.lock.store_committed(copy.committed);
         self.follow(&copy)?;
         let seq = self.next(copy.committed);
-        // A whole record at the tail that follows the one before it, and is the next commit, is a commit.
+        // Whole records at the tail that follow the one before, parts and then the next commit, are a commit. Parts
+        // with no commit after them are a transaction whose writer died first, and are written over.
         let mut reading = self.journal.read();
-        let found = match reading.next(&mut self.system)? {
-            Some((_, record)) => match record.kind {
+        let mut ops: Vec<tree::Done> = Vec::new();
+        let found = loop {
+            let Some((_, record)) = reading.next(&mut self.system)? else { break None };
+            // An epoch's end is no write's to do: an epoch commit is replayed as the epoch's (K4d).
+            let done: Option<Vec<tree::Done>> = record.ops().map(|op| tree::Done::of(&op)).collect();
+            match record.kind {
+                Kind::Part => ops.extend(done.ok_or(Error::Replayed { seq })?),
+                Kind::Seal { .. } => {}
                 Kind::Commit { seq: said, content } if said == seq => {
-                    // An epoch's end is no write's to do: an epoch commit is replayed as the epoch's (K4d).
-                    let ops: Option<Vec<tree::Done>> = record.ops().map(|op| tree::Done::of(&op)).collect();
-                    Some((content, ops.ok_or(Error::Replayed { seq })?))
+                    ops.extend(done.ok_or(Error::Replayed { seq })?);
+                    break Some(content);
                 }
-                _ => None,
-            },
-            None => None,
+                _ => break None,
+            }
         };
         let (end, chain) = reading.end();
-        let Some((content, ops)) = found else {
+        let Some(content) = found else {
             // Nothing whole is there: what is, is written over by the next append.
             self.lock.clear();
             return Ok(());
