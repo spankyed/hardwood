@@ -293,7 +293,7 @@ fn the_walk_finds_a_file_that_is_not_as_it_should_be() {
     let end = kernel.db().store().end();
     let reached = *whole.reached.iter().next().expect("a page is reached");
     let rest: Vec<(u64, u64)> = (1..end).filter(|page| !whole.reached.contains(page)).map(|page| (page, 1)).collect();
-    let said = |free: Vec<(u64, u64)>| Said { end, free, waiting: Default::default() };
+    let said = |free: Vec<(u64, u64)>| Said { end, free, waiting: Default::default(), space: None };
     assert_eq!(accounted(&whole, &[], &said(rest.clone())), Ok(()));
     let both = [rest.clone(), vec![(reached, 1)]].concat();
     assert!(accounted(&whole, &[], &said(both)).unwrap_err().contains("reached from the newest commit and is free"));
@@ -409,6 +409,7 @@ fn every_commit_takes_its_pages_in_runs() {
     use hardwood_reference::{Answer, Op};
 
     let (mut commits, mut in_one_extent, mut over_several, mut grew, mut apart) = (0, 0, 0, 0, 0);
+    let mut spaces = 0;
     for (drawing, seeds, steps) in [
         (Drawing::of(&KINDS), 1..=20_u64, 500),
         (Drawing::of(&KINDS), 21..=24, 4_000),
@@ -429,6 +430,12 @@ fn every_commit_takes_its_pages_in_runs() {
                 let written: Vec<u64> = taken.writes.iter().map(|(first, _)| *first).collect();
                 let valued = taken.values.iter().any(|(first, pages)| *pages > 1 && written.contains(first));
                 in_runs(&taken).unwrap_or_else(|what| panic!("seed {seed}, step {step}: {what}\n{taken:?}"));
+                if let Some(space) = kernel.newest_space() {
+                    let free = kernel.newest_free().expect("the space reads").expect("there is one");
+                    hardwood_checks::runs::space_placed(taken.end, &free, space)
+                        .unwrap_or_else(|what| panic!("seed {seed}, step {step}: {what}\n{taken:?}"));
+                    spaces += 1;
+                }
                 let wrote: u64 = taken.writes.iter().map(|(_, pages)| pages).sum();
                 let held_them = taken.free.iter().any(|(_, pages)| *pages >= wrote + 2);
                 commits += 1;
@@ -442,6 +449,7 @@ fn every_commit_takes_its_pages_in_runs() {
     }
     // Commits of each kind were held: those a free extent held whole, those none held, and of those the ones
     // with a value of several pages to place apart from the rest and more than one free extent to choose from.
+    assert!(spaces > 300, "{spaces} commits' spaces held to where they go");
     assert!(
         commits > 300 && in_one_extent > 50 && over_several > 20 && grew > 50 && apart > 20,
         "{commits} commits: {in_one_extent} in one extent, {over_several} over several, {apart} of them with values \

@@ -1,0 +1,607 @@
+//! The journal over a system: records appended at a tail, in numbered segments, and read back in order.
+//!
+//! `docs/design.md` (Commit, durability and recovery, "The journal's files") says what the journal is; this is
+//! that, and nothing about what records mean. What a commit, a checkpoint or a recovery does with the journal is
+//! theirs. The bytes of a segment's header and of a record are `format::journal`'s.
+//!
+//! - **It is written only at its tail.** [`Journal::append`] writes a record where the tail is and moves the
+//!   tail past it. Whatever was past the tail is dead, and is written over, never stepped past. A record carries
+//!   the chain hash of the one before it, so nothing dead is read as part of the history: a reader takes a record
+//!   only if it follows the one before.
+//! - **The chain leaves a segment by a seal.** A record that would leave a segment too little room for a seal
+//!   goes into the next segment, and a seal naming that one is appended before it. A record never spans
+//!   segments.
+//! - **A segment is used only once it is made, its header is written and synced, and its creation is synced into
+//!   the directory.** Segments are made one at a time: [`Journal::ready`] makes the one after the tail's, and
+//!   the journal makes it itself if it moves into one that is not ready.
+//! - **Reading starts at the head of the run of consecutive segments that ends at the highest.** A segment that
+//!   is back the other side of a gap is no part of the journal. The highest segment may be one whose making a
+//!   crash cut short, with no header or part of one: nothing was ever written into it, and it is not read. Any
+//!   other segment of the run whose header is not whole is damage, and is refused.
+//! - **The first record read is taken on its own checksum,** and every one after it must follow the one before.
+//!   Reading stops at the first that is not whole or does not follow, and that is where the tail is.
+//!
+//! A [`Reading`] is how the journal is read: from the head of the run when it is opened, and from the tail when a
+//! writer finds that one before it died while appending.
+//!
+//! **What [`Journal::sync`] says is of this process's descriptors.** A segment's descriptor is opened the first
+//! time this process touches it, and a failed write-back is told only to descriptors that were open when it
+//! happened (`System`'s contract, held by #89 on the simulated machine). So a sync through a descriptor opened
+//! after another process appended a record says nothing of that record. Whose sync acknowledges a commit durable
+//! is the commit's to decide, by when each descriptor was opened; a sync returning here is not that alone.
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+use hardwood_format::Malformed;
+use hardwood_format::file::Database;
+use hardwood_format::hash::Hash128;
+use hardwood_format::journal::{Kind, Op, Record, Refused, Segment, Writer, chain};
+use hardwood_format::seq::Seq;
+
+use crate::system::{Fault, File, System};
+
+/// Where a record begins: a segment, and how many bytes into it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Place {
+    /// The segment's number.
+    pub segment: u64,
+    /// How many bytes into it.
+    pub at: u64,
+}
+
+impl Place {
+    /// The head of a segment: where its first record begins.
+    #[must_use]
+    pub const fn head(segment: u64) -> Place {
+        Place { segment, at: Segment::BYTES as u64 }
+    }
+}
+
+/// How many bytes a seal is.
+pub const SEAL: u64 = 48;
+
+/// The fewest bytes a segment is: a header, the largest record, and the seal after it.
+pub const LEAST: u64 = Segment::BYTES as u64 + Record::MOST as u64 + SEAL;
+
+/// Why the journal could not do what it was asked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    /// The system refused.
+    System(Fault),
+    /// There is no segment whose header is whole: the journal was never made, or its making was cut short.
+    NoJournal,
+    /// A segment of the run, not the highest, has a header that is not one.
+    Segment {
+        /// Its number.
+        number: u64,
+        /// Why.
+        why: Malformed,
+    },
+    /// A segment's header says another number than the one it is named by.
+    Misnumbered {
+        /// The number it is named by.
+        number: u64,
+        /// The number its header says.
+        says: u64,
+    },
+    /// A segment is of another database.
+    OtherDatabase {
+        /// Its number.
+        number: u64,
+        /// The database it says it is of.
+        database: Database,
+    },
+    /// A seal, whole and following the record before it, names a segment that is not the next.
+    Seal {
+        /// The segment it is in.
+        number: u64,
+        /// The segment it names.
+        next: u64,
+    },
+    /// A segment the journal is to read or write is not there.
+    Missing(u64),
+    /// The record is more than a record may be.
+    TooLarge,
+    /// A seal was asked to be appended: the journal appends its own.
+    NotASeal,
+    /// The records to be appended again cannot be read whole and in order beyond this place.
+    Unreadable {
+        /// Where reading stopped.
+        at: Place,
+    },
+}
+
+impl From<Fault> for Error {
+    fn from(fault: Fault) -> Error {
+        Error::System(fault)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Error::System(fault) => write!(f, "{fault}"),
+            Error::NoJournal => write!(f, "there is no journal segment whose header is whole"),
+            Error::Segment { number, why } => write!(f, "journal segment {number}: {why}"),
+            Error::Misnumbered { number, says } => write!(f, "journal segment {number} says it is {says}"),
+            Error::OtherDatabase { number, .. } => write!(f, "journal segment {number} is of another database"),
+            Error::Seal { number, next } => write!(f, "a seal in journal segment {number} names segment {next}"),
+            Error::Missing(number) => write!(f, "journal segment {number} is not there"),
+            Error::TooLarge => write!(f, "a record is larger than a record may be"),
+            Error::NotASeal => write!(f, "the journal appends its own seals"),
+            Error::Unreadable { at } => write!(f, "the journal cannot be read past {at:?} to be appended again"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
+/// One process's hold on the journal: a descriptor of each segment it has used, where the tail is, and the
+/// chain hash of the record before it.
+pub struct Journal<F: File> {
+    database: Database,
+    /// How many bytes a segment it makes is.
+    size: u64,
+    /// Every segment it knows to be whole from its header, with this process's descriptor of it once it has one.
+    segments: BTreeMap<u64, Option<F>>,
+    tail: Place,
+    /// The chain hash of the record before the tail, if any is known.
+    chain: Option<Hash128>,
+    /// The segment this process last made ready. Made ready, a segment stays so: it is deleted only once the
+    /// tail is past it, and the tail never goes back into a segment it has left but by a reading of it.
+    ready: Option<u64>,
+    /// Each segment written since it was last synced.
+    unsynced: BTreeSet<u64>,
+    /// For each segment this process has a descriptor of, the newest commit whose record may have been written
+    /// before it opened it: what a failed write-back of may not be told to it. It vouches for later ones.
+    opened_after: BTreeMap<u64, Seq>,
+    /// What a descriptor opened now is opened after, as the process last learned it.
+    opening: Seq,
+    /// How many stretches this process has appended again.
+    appended_again: u64,
+    /// Where a record is put together before it is written.
+    buffer: Vec<u8>,
+}
+
+/// Opened after every commit there could be: a descriptor that vouches for nothing.
+const NOTHING: Seq = Seq::from_bytes([0xFF; 8]);
+
+impl<F: File> fmt::Debug for Journal<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Journal")
+            .field("segments", &self.segments.keys().collect::<Vec<_>>())
+            .field("tail", &self.tail)
+            .field("ready", &self.ready)
+            .field("unsynced", &self.unsynced)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Make a segment, or make again one whose making may have been cut short: as long as `size`, its header
+/// written and synced, and its creation synced into the directory. What it holds past its header is dead.
+fn make<S: System>(system: &mut S, database: Database, number: u64, size: u64) -> Result<S::File, Error> {
+    let mut file = system.segment(number, true)?.ok_or(Error::Missing(number))?;
+    let len = file.len().max(size);
+    file.grow(len)?;
+    file.write(0, &Segment { database, number }.to_bytes())?;
+    file.sync()?;
+    system.sync_directory()?;
+    Ok(file)
+}
+
+/// What a segment's header says, or why it is not one.
+fn header<F: File>(file: &F) -> Result<Segment, Result<Malformed, Fault>> {
+    let mut bytes = [0; Segment::BYTES];
+    match file.copy_out(0, &mut bytes) {
+        Ok(()) => Segment::from_bytes(&bytes).map_err(Ok),
+        Err(Fault::PastTheEnd { .. }) => {
+            let has = usize::try_from(file.len()).unwrap_or(usize::MAX);
+            Err(Ok(Malformed::TooShort { needs: Segment::BYTES, has }))
+        }
+        Err(fault) => Err(Err(fault)),
+    }
+}
+
+impl<F: File> Journal<F> {
+    /// Make the journal of a new database: its first segment, numbered zero, ready, with nothing in it.
+    ///
+    /// # Panics
+    ///
+    /// If `size` is less than [`LEAST`].
+    ///
+    /// # Errors
+    ///
+    /// What the system refused.
+    pub fn make<S: System<File = F>>(system: &mut S, database: Database, size: u64) -> Result<Journal<F>, Error> {
+        assert!(size >= LEAST, "a segment of {size} bytes has no room for the largest record and a seal");
+        let file = make(system, database, 0, size)?;
+        let mut journal = Journal::new(database, size);
+        journal.segments.insert(0, Some(file));
+        // Made by this process, before any record was written into it.
+        journal.opened_after.insert(0, Seq::NONE);
+        Ok(journal)
+    }
+
+    /// The journal as it is found: the newest run of segments, its tail at the head of the first, before any
+    /// record has been read. [`Journal::read`] reads it from there, and where that reading ends is the tail.
+    ///
+    /// # Panics
+    ///
+    /// If `size` is less than [`LEAST`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoJournal`] if no segment has a whole header, [`Error::Segment`] for one of the run other than
+    /// the highest whose header is not whole, [`Error::Misnumbered`] and [`Error::OtherDatabase`] for one whose
+    /// header says what it should not, and what the system refused.
+    pub fn open<S: System<File = F>>(system: &mut S, database: Database, size: u64) -> Result<Journal<F>, Error> {
+        assert!(size >= LEAST, "a segment of {size} bytes has no room for the largest record and a seal");
+        let numbers = system.segments()?;
+        let Some(&highest) = numbers.last() else { return Err(Error::NoJournal) };
+        let first = numbers.iter().rev().zip(0..).take_while(|(number, back)| **number + back == highest).count();
+        let run = &numbers[numbers.len() - first..];
+        let mut journal = Journal::new(database, size);
+        for &number in run {
+            let file = system.segment(number, false)?.ok_or(Error::Missing(number))?;
+            match header(&file) {
+                Ok(segment) if segment.number != number => {
+                    return Err(Error::Misnumbered { number, says: segment.number });
+                }
+                Ok(segment) if segment.database != database => {
+                    return Err(Error::OtherDatabase { number, database: segment.database });
+                }
+                Ok(_) => {
+                    journal.segments.insert(number, Some(file));
+                    journal.opened_after.insert(number, NOTHING);
+                }
+                // A segment whose making was cut short: nothing was written into it.
+                Err(Ok(_)) if number == highest => {}
+                Err(Ok(why)) => return Err(Error::Segment { number, why }),
+                Err(Err(fault)) => return Err(Error::System(fault)),
+            }
+        }
+        let Some(&first) = journal.segments.keys().next() else { return Err(Error::NoJournal) };
+        journal.tail = Place::head(first);
+        Ok(journal)
+    }
+
+    fn new(database: Database, size: u64) -> Journal<F> {
+        Journal {
+            database,
+            size,
+            segments: BTreeMap::new(),
+            tail: Place::head(0),
+            chain: None,
+            ready: None,
+            unsynced: BTreeSet::new(),
+            opened_after: BTreeMap::new(),
+            opening: NOTHING,
+            appended_again: 0,
+            buffer: vec![0; Record::MOST],
+        }
+    }
+
+    /// Where the next record goes.
+    #[must_use]
+    pub fn tail(&self) -> Place {
+        self.tail
+    }
+
+    /// The chain hash of the record before the tail, if one is known: none before the first record of the
+    /// journal, and none at the head of a run before it has been read.
+    #[must_use]
+    pub fn chain(&self) -> Option<Hash128> {
+        self.chain
+    }
+
+    /// Put the tail where it is: where a reading ended, or where another process left it.
+    pub fn at(&mut self, tail: Place, chain: Option<Hash128>) {
+        self.tail = tail;
+        self.chain = chain;
+    }
+
+    /// Read from the tail, following the chain from the record before it, or taking the first record on its own
+    /// checksum if no chain is known.
+    pub fn read(&mut self) -> Reading<'_, F> {
+        let (at, follows) = (self.tail, self.chain);
+        Reading { journal: self, at, follows, done: false }
+    }
+
+    /// This process's descriptor of a segment, opened if it has none.
+    fn file<S: System<File = F>>(&mut self, system: &mut S, number: u64) -> Result<&mut F, Error> {
+        let held = self.segments.entry(number).or_insert(None);
+        if held.is_none() {
+            *held = Some(system.segment(number, false)?.ok_or(Error::Missing(number))?);
+            self.opened_after.insert(number, self.opening);
+        }
+        Ok(held.as_mut().expect("it was just opened"))
+    }
+
+    /// Make the segment after the tail's ready to be moved into, if this process has not.
+    ///
+    /// # Errors
+    ///
+    /// What the system refused. Nothing is then ready, and it is made again when it is next asked for.
+    pub fn ready<S: System<File = F>>(&mut self, system: &mut S) -> Result<(), Error> {
+        let next = self.tail.segment + 1;
+        if self.ready != Some(next) {
+            let file = make(system, self.database, next, self.size)?;
+            self.segments.insert(next, Some(file));
+            // Made by this process, before any record was written into it.
+            self.opened_after.insert(next, Seq::NONE);
+            self.ready = Some(next);
+        }
+        Ok(())
+    }
+
+    /// Append a record at the tail, and say where it begins. A record that would leave its segment no room for
+    /// a seal goes into the next segment, made ready if it is not, after a seal naming it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotASeal`] for a seal, [`Error::TooLarge`] for more operations than a record holds, and what the
+    /// system refused. A write the system refused leaves the tail where it was, with what was written past it
+    /// dead.
+    pub fn append<S: System<File = F>>(
+        &mut self,
+        system: &mut S,
+        kind: Kind,
+        epoch: u32,
+        durable: Seq,
+        ops: &[Op<'_>],
+    ) -> Result<Place, Error> {
+        if matches!(kind, Kind::Seal { .. }) {
+            return Err(Error::NotASeal);
+        }
+        let len = self.build(kind, epoch, durable, ops)?;
+        let room = self.file(system, self.tail.segment)?.len();
+        if self.tail.at + len + SEAL > room {
+            let next = self.tail.segment + 1;
+            if self.ready != Some(next) {
+                self.ready(system)?;
+            }
+            let seal = self.build(Kind::Seal { next }, epoch, durable, &[])?;
+            let (_, chain) = self.write(seal)?;
+            self.at(Place::head(next), Some(chain));
+            self.build(kind, epoch, durable, ops)?;
+        }
+        let place = self.tail;
+        let (tail, chain) = self.write(len)?;
+        self.at(tail, Some(chain));
+        Ok(place)
+    }
+
+    /// Put a record together in the buffer, following the record before the tail, and say how long it is.
+    fn build(&mut self, kind: Kind, epoch: u32, durable: Seq, ops: &[Op<'_>]) -> Result<u64, Error> {
+        let follows = self.chain.unwrap_or_default();
+        let mut writer = Writer::new(&mut self.buffer, kind, epoch, durable, follows).map_err(|_| Error::TooLarge)?;
+        for op in ops {
+            writer.push(op).map_err(|refused| match refused {
+                Refused::Full => Error::TooLarge,
+                Refused::NoOps => Error::NotASeal,
+            })?;
+        }
+        Ok(writer.finish() as u64)
+    }
+
+    /// Write the record in the buffer at the tail: where the tail is after it, and its chain hash.
+    fn write(&mut self, len: u64) -> Result<(Place, Hash128), Error> {
+        let Place { segment, at } = self.tail;
+        let record = &self.buffer[..usize::try_from(len).expect("a record is at most a MiB")];
+        let chain = chain(record);
+        let file = self.segments.get_mut(&segment).and_then(Option::as_mut).ok_or(Error::Missing(segment))?;
+        self.unsynced.insert(segment);
+        file.write(at, record)?;
+        Ok((Place { segment, at: at + len }, chain))
+    }
+
+    /// Put on the medium everything this process has appended, oldest segment first.
+    ///
+    /// # Errors
+    ///
+    /// What the system refused: what is on the medium is then unknown, as `docs/design.md` says of a sync that
+    /// fails.
+    pub fn sync(&mut self) -> Result<(), Error> {
+        while let Some(&number) = self.unsynced.first() {
+            let file = self.segments.get_mut(&number).and_then(Option::as_mut).ok_or(Error::Missing(number))?;
+            file.sync()?;
+            self.unsynced.remove(&number);
+        }
+        Ok(())
+    }
+
+    /// Say what this process knows of the commits made before now: no record in the history written before now is
+    /// of a commit after `after`. A descriptor opened from now is opened after it, and so is every one opened
+    /// before, since a record of a later commit is written after now. Under the writer lock with nothing in
+    /// progress, `after` is the commit the copy in use names; outside it, one more, since a writer may be
+    /// appending.
+    pub fn since(&mut self, after: Seq) {
+        self.opening = after;
+        for mark in self.opened_after.values_mut() {
+            *mark = (*mark).min(after);
+        }
+    }
+
+    /// Whether this process vouches for every record of a commit after `durable` in the segments from `from` to
+    /// `to`: its descriptor of each was opened before any of them was written. One it has no descriptor of it
+    /// would open now, after them.
+    #[must_use]
+    pub fn vouches(&self, from: u64, to: u64, durable: Seq) -> bool {
+        (from..=to).all(|number| self.opened_after.get(&number).is_some_and(|after| *after <= durable))
+    }
+
+    /// Append again, through this process's own descriptors, every record from `from` up to `to`: each is written
+    /// again where it is, as it was. A record written so is one this process's sync is told of, so it vouches for
+    /// it from then on, and for every record of a commit after `durable` in those segments.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unreadable`] if the records cannot be read whole and in order as far as `to`: what was there is
+    /// not there to write again. What the system refused.
+    pub fn append_again<S: System<File = F>>(
+        &mut self,
+        system: &mut S,
+        from: Place,
+        to: Place,
+        durable: Seq,
+    ) -> Result<(), Error> {
+        let (tail, chain) = (self.tail, self.chain);
+        self.at(from, None);
+        let mut found = Vec::new();
+        let mut reading = self.read();
+        let mut end = from;
+        while end != to {
+            let Some((place, record)) = reading.next(system)? else { break };
+            found.push((place, record.bytes()));
+            end = reading.end().0;
+        }
+        self.at(tail, chain);
+        if end != to {
+            return Err(Error::Unreadable { at: end });
+        }
+        let mut bytes = vec![0; Record::MOST];
+        for (place, len) in found {
+            let file = self.file(system, place.segment)?;
+            file.copy_out(place.at, &mut bytes[..len])?;
+            file.write(place.at, &bytes[..len])?;
+            self.unsynced.insert(place.segment);
+        }
+        for number in from.segment..=to.segment {
+            if let Some(after) = self.opened_after.get_mut(&number) {
+                *after = (*after).min(durable);
+            }
+        }
+        self.appended_again += 1;
+        Ok(())
+    }
+
+    /// How many stretches this process has appended again: what it could not vouch for.
+    #[must_use]
+    pub fn appended_again(&self) -> u64 {
+        self.appended_again
+    }
+
+    /// Put on the medium what this process's descriptors of the segments from `from` to `to` have, oldest first,
+    /// opening one it has not: the segment the tail is at the head of has nothing in it yet.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Missing`] for a segment that is not there, and what the system refused: what is on the medium is
+    /// then unknown.
+    pub fn sync_through<S: System<File = F>>(&mut self, system: &mut S, from: u64, to: u64) -> Result<(), Error> {
+        for number in from..=to {
+            self.file(system, number)?.sync()?;
+            self.unsynced.remove(&number);
+        }
+        Ok(())
+    }
+
+    /// Delete every segment numbered below `below`, oldest first.
+    ///
+    /// # Panics
+    ///
+    /// If the tail is in one of them.
+    ///
+    /// # Errors
+    ///
+    /// What the system refused. The segments before the one it refused are deleted.
+    pub fn trim<S: System<File = F>>(&mut self, system: &mut S, below: u64) -> Result<(), Error> {
+        assert!(below <= self.tail.segment, "the tail is in segment {}, which is not to be deleted", self.tail.segment);
+        let numbers = system.segments()?;
+        for number in numbers.into_iter().filter(|number| *number < below) {
+            self.segments.remove(&number);
+            self.unsynced.remove(&number);
+            self.opened_after.remove(&number);
+            system.delete_segment(number)?;
+        }
+        Ok(())
+    }
+}
+
+/// The journal being read, one record at a time, from where its tail was.
+pub struct Reading<'j, F: File> {
+    journal: &'j mut Journal<F>,
+    at: Place,
+    follows: Option<Hash128>,
+    done: bool,
+}
+
+impl<F: File> fmt::Debug for Reading<'_, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reading").field("at", &self.at).field("done", &self.done).finish_non_exhaustive()
+    }
+}
+
+impl<F: File> Reading<'_, F> {
+    /// The next record, and where it begins: nothing once a record is not whole or does not follow the one
+    /// before, or there is none. After a seal it goes on at the head of the segment the seal names.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Seal`] for a seal that names a segment other than the next, and what the system refused other
+    /// than a read past a segment's end, which is the end of the reading.
+    pub fn next<S: System<File = F>>(&mut self, system: &mut S) -> Result<Option<(Place, Record<'_>)>, Error> {
+        if self.done {
+            return Ok(None);
+        }
+        let place = self.at;
+        let Some(len) = self.whole(system)? else {
+            self.done = true;
+            return Ok(None);
+        };
+        let journal = &*self.journal;
+        let record = Record::read(&journal.buffer[..len]).expect("it was read whole");
+        self.follows = Some(record.chain());
+        self.at = match record.kind {
+            Kind::Seal { next } if next != place.segment + 1 => {
+                self.done = true;
+                return Err(Error::Seal { number: place.segment, next });
+            }
+            Kind::Seal { next } => Place::head(next),
+            _ => Place { segment: place.segment, at: place.at + len as u64 },
+        };
+        Ok(Some((place, record)))
+    }
+
+    /// Read the record at `self.at` into the buffer, if it is whole and follows: how long it is.
+    fn whole<S: System<File = F>>(&mut self, system: &mut S) -> Result<Option<usize>, Error> {
+        let Place { segment, at } = self.at;
+        // A seal names a segment that was made ready before it was appended; one that is not of the run was
+        // never written into, or not past its head.
+        if !self.journal.segments.contains_key(&segment) {
+            return Ok(None);
+        }
+        let journal = &mut *self.journal;
+        journal.file(system, segment)?;
+        let file = journal.segments.get(&segment).and_then(Option::as_ref).expect("it was just opened");
+        let mut head = [0; 4];
+        let len = match file.copy_out(at, &mut head) {
+            Ok(()) => u32::from_le_bytes(head) as usize,
+            Err(Fault::PastTheEnd { .. }) => return Ok(None),
+            Err(fault) => return Err(Error::System(fault)),
+        };
+        if !(4..=Record::MOST).contains(&len) {
+            return Ok(None);
+        }
+        match file.copy_out(at, &mut journal.buffer[..len]) {
+            Ok(()) => {}
+            Err(Fault::PastTheEnd { .. }) => return Ok(None),
+            Err(fault) => return Err(Error::System(fault)),
+        }
+        let follows = match Record::read(&journal.buffer[..len]) {
+            Ok(record) => record.follows,
+            Err(_) => return Ok(None),
+        };
+        Ok(if self.follows.is_none_or(|before| before == follows) { Some(len) } else { None })
+    }
+
+    /// Where the reading is: where the next record would begin, and the chain hash of the one before it. Once
+    /// the reading has ended, that is the tail.
+    #[must_use]
+    pub fn end(&self) -> (Place, Option<Hash128>) {
+        (self.at, self.follows)
+    }
+}

@@ -1,0 +1,415 @@
+//! A commit, by any process: the writer lock, the in-progress word, the pages and the space, the record, and the
+//! commit published in the lock file.
+//!
+//! `docs/design.md` (Commit) is the protocol, and the models are its proof: `journal.rs` of the record as the
+//! commit point and of a writer that finds another's dead one, `publish.rs` of the two copies of the writer's
+//! words and the root word stored after the switch. Here it is done over a [`System`], in this order, under the
+//! writer lock:
+//!
+//! 1. If the in-progress word is set, a writer died part-way: mend first, as below.
+//! 2. Follow the commit the copy in use names, if another process made it.
+//! 3. Set the in-progress word, and run the write.
+//! 4. Write its pages and what it says of the space (`tree`), with no sync.
+//! 5. Append its record. That is the commit point. A refused append leaves the outcome unknown, so it poisons
+//!    the session (design.md, A sync that fails; K8 recovers).
+//! 6. Publish: the commit's words into the copy not in use, the switch, the root word and the committed number
+//!    from that copy, then clear the word, bump the wake word, wake, and let the lock go.
+//!
+//! **A writer that finds the word set** stores the root word and the committed number again from the copy in
+//! use, since one that died after its switch published to the next writer and not yet to readers. It reads the
+//! journal from that copy's tail. A whole record there that follows is a commit, and is replayed through the
+//! write path, held to the content hash it carries, and published. Anything else there is written over.
+//!
+//! What is not here yet: a sync and the durable number (K4c), the epoch commit and `durable`'s answers (K4d),
+//! a transaction too large for one record (K9), readers by the root word (K7), and opening and recovery (K6). A
+//! hold is made with the database, or joins one whose lock file is laid out and whose session is live.
+
+use alloc::vec::Vec;
+use core::fmt;
+
+use hardwood_format::file::Database;
+use hardwood_format::journal::{Kind, Op, Record};
+use hardwood_format::seq::Seq;
+
+use crate::journal::{self, Journal, Place};
+use crate::lockfile::{LockFile, WAKE, Words};
+use crate::system::{Fault, How, Lock, System};
+use crate::tree::{self, At, Db};
+
+/// Why a commit was not made, or was made and not known to be.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    /// The system refused, before the commit point: nothing was committed.
+    System(Fault),
+    /// The tree refused the write, or could not be read: nothing was committed.
+    Tree(tree::Error),
+    /// The journal could not be read or written as it is.
+    Journal(journal::Error),
+    /// The write did more than one record holds.
+    TooLarge,
+    /// The record's append was refused part-way: it may be whole on the medium, and then it is a commit. The
+    /// session is poisoned.
+    Unknown,
+    /// The session is poisoned: a sync or an append has failed, and it is to be recovered.
+    Poisoned,
+    /// The lock file is not laid out for this database.
+    NotLaidOut,
+    /// A dead writer's record, replayed, does not come to the content hash it carries: a kernel's fault.
+    Replayed {
+        /// The commit it is of.
+        seq: Seq,
+    },
+}
+
+impl From<Fault> for Error {
+    fn from(fault: Fault) -> Error {
+        Error::System(fault)
+    }
+}
+
+impl From<tree::Error> for Error {
+    fn from(error: tree::Error) -> Error {
+        Error::Tree(error)
+    }
+}
+
+impl From<journal::Error> for Error {
+    fn from(error: journal::Error) -> Error {
+        match error {
+            journal::Error::System(fault) => Error::System(fault),
+            other => Error::Journal(other),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::System(fault) => write!(f, "{fault}"),
+            Error::Tree(error) => write!(f, "{error:?}"),
+            Error::Journal(error) => write!(f, "{error}"),
+            Error::TooLarge => write!(f, "a write did more than a record holds"),
+            Error::Unknown => write!(f, "the record's append failed: the commit may or may not be made"),
+            Error::Poisoned => write!(f, "the session is to be recovered"),
+            Error::NotLaidOut => write!(f, "the lock file is not laid out for this database"),
+            Error::Replayed { seq } => write!(f, "commit {seq:?} replayed is not what its record says"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
+/// One process's hold on a database for writing: its system, the lock file, its journal and its tree.
+pub struct Hold<S: System> {
+    system: S,
+    lock: LockFile<S::Shared>,
+    journal: Journal<S::File>,
+    tree: Db<S::File>,
+    /// The session's epoch, whose numbers this process's commits take.
+    epoch: u32,
+}
+
+impl<S: System> fmt::Debug for Hold<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hold").field("journal", &self.journal).field("epoch", &self.epoch).finish_non_exhaustive()
+    }
+}
+
+impl<S: System> Hold<S> {
+    /// Make a database: its data file, its journal's first segment, and its lock file laid out with nothing
+    /// committed.
+    ///
+    /// # Errors
+    ///
+    /// What the system and the tree refuse.
+    pub fn make(mut system: S, page_size: u32, database: Database, segment: u64, epoch: u32) -> Result<Hold<S>, Error> {
+        let tree = Db::create(system.data()?, page_size, database)?;
+        let journal = Journal::make(&mut system, database, segment)?;
+        let lock = LockFile::new(system.shared(LockFile::<S::Shared>::WORDS)?);
+        lock.lay_out(database);
+        let none = Words {
+            committed: Seq::NONE,
+            tail: Place::head(0),
+            chain: None,
+            catalog: None,
+            content: [0; 16],
+            space: None,
+        };
+        lock.write_words(0, &none);
+        Ok(Hold { system, lock, journal, tree, epoch })
+    }
+
+    /// Join a database whose lock file is laid out and whose session is live.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotLaidOut`], and what the system, the tree and the journal refuse.
+    pub fn join(mut system: S, database: Database, segment: u64, epoch: u32) -> Result<Hold<S>, Error> {
+        let lock = LockFile::new(system.shared(LockFile::<S::Shared>::WORDS)?);
+        if !lock.is_laid_out_for(database) {
+            return Err(Error::NotLaidOut);
+        }
+        let tree = Db::open(system.data()?)?;
+        let mut journal = Journal::open(&mut system, database, segment)?;
+        // Outside the writer lock a record of the commit after the committed number may be written already.
+        journal.since(lock.committed().next().unwrap_or(lock.committed()));
+        Ok(Hold { system, lock, journal, tree, epoch })
+    }
+
+    /// The tree, as this process last followed it.
+    pub fn tree(&mut self) -> &mut Db<S::File> {
+        &mut self.tree
+    }
+
+    /// The journal, as this process has it.
+    pub fn journal(&self) -> &Journal<S::File> {
+        &self.journal
+    }
+
+    /// The lock file.
+    pub fn lock_file(&self) -> &LockFile<S::Shared> {
+        &self.lock
+    }
+
+    /// The system.
+    pub fn system(&mut self) -> &mut S {
+        &mut self.system
+    }
+
+    /// Follow the newest commit, as a writer does: under the writer lock, mending first what a dead writer left.
+    ///
+    /// # Errors
+    ///
+    /// As [`Hold::transact`] before its write.
+    pub fn catch_up(&mut self) -> Result<Seq, Error> {
+        self.locked(|hold| {
+            hold.ready()?;
+            Ok(hold.tree.seq(At::Newest)?)
+        })
+    }
+
+    /// Make a commit of what `write` does, and say its sequence number and what `write` answered.
+    ///
+    /// # Errors
+    ///
+    /// What `write` answers, with nothing committed; [`Error::TooLarge`]; [`Error::Unknown`] if the append was
+    /// refused; [`Error::Poisoned`]; and what the system and the tree refuse before the commit point.
+    pub fn transact<T>(
+        &mut self,
+        write: impl FnOnce(&mut Db<S::File>) -> Result<T, tree::Error>,
+    ) -> Result<(Seq, T), Error> {
+        self.locked(|hold| {
+            let copy = hold.ready()?;
+            let seq = hold.next(copy.committed);
+            hold.lock.begin();
+            match hold.write(seq, write) {
+                Ok(answer) => Ok((seq, answer)),
+                Err(Error::Unknown) => Err(Error::Unknown),
+                Err(refused) => {
+                    hold.lock.clear();
+                    Err(refused)
+                }
+            }
+        })
+    }
+
+    /// Run `then` under the writer lock, and let it go whatever `then` answers: a process that lives lets go.
+    fn locked<T>(&mut self, then: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        self.system.lock(Lock::Writer, How::Exclusive, true)?;
+        let answer = then(self);
+        self.system.unlock(Lock::Writer)?;
+        answer
+    }
+
+    /// Under the writer lock: refuse a poisoned session, mend what a dead writer left, and follow the commit the
+    /// copy in use names. Say what that copy says.
+    fn ready(&mut self) -> Result<Words, Error> {
+        if self.lock.generation().poisoned {
+            return Err(Error::Poisoned);
+        }
+        if self.lock.state().in_progress {
+            self.mend()?;
+        }
+        let copy = self.lock.words(self.lock.state().in_use);
+        self.follow(&copy)?;
+        // Under the lock, with nothing in progress, every record written is of a commit the copy names or before.
+        self.journal.since(copy.committed);
+        Ok(copy)
+    }
+
+    /// Make every commit made so far durable, as far as this process vouches for it, and say the durable number
+    /// after.
+    ///
+    /// Under the writer lock, for as long as it takes to note them: the committed number and where its record
+    /// ends, and where the durable number's ends. Every segment between is opened, and if this process cannot
+    /// vouch for a record there, because its descriptor was opened after the record was written, every record from
+    /// the durable number on is appended again through its own descriptors. Then, outside the lock, the segments
+    /// are synced, and the number noted is published durable. A sync that fails poisons the session.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Poisoned`] if the session is or if the sync failed, and what the system and the journal refuse.
+    pub fn sync(&mut self) -> Result<Seq, Error> {
+        let (noted, to, from) = self.locked(|hold| {
+            let copy = hold.ready()?;
+            let (durable, from) = (hold.lock.durable(), hold.lock.durable_at());
+            if durable >= copy.committed {
+                return Ok((copy.committed, copy.tail, None));
+            }
+            // What this process cannot vouch for it appends again; what is not there to append again is gone with
+            // what the system gave up on.
+            if !hold.journal.vouches(from.segment, copy.tail.segment, durable)
+                && let Err(refused) = hold.journal.append_again(&mut hold.system, from, copy.tail, durable)
+            {
+                hold.lock.poison();
+                return Err(refused.into());
+            }
+            Ok((copy.committed, copy.tail, Some(from)))
+        })?;
+        let Some(from) = from else { return Ok(self.lock.durable()) };
+        if self.journal.sync_through(&mut self.system, from.segment, to.segment).is_err() {
+            self.lock.poison();
+            return Err(Error::Poisoned);
+        }
+        if self.lock.generation().poisoned {
+            return Err(Error::Poisoned);
+        }
+        let durable = self.lock.raise_durable(noted);
+        if durable == noted {
+            self.lock.store_durable_at(to);
+        }
+        Ok(durable)
+    }
+
+    /// Have the tree and the journal be as the copy says, if this process did not make that commit.
+    fn follow(&mut self, copy: &Words) -> Result<(), Error> {
+        if self.tree.seq(At::Newest)? != copy.committed {
+            self.tree.follow(copy.committed, copy.catalog, copy.space)?;
+        }
+        self.journal.at(copy.tail, copy.chain);
+        Ok(())
+    }
+
+    /// The number of the commit after `committed`: the next of the session's epoch.
+    fn next(&self, committed: Seq) -> Seq {
+        match committed.epoch() == self.epoch {
+            true => committed.next().expect("an epoch whose numbers ran out is followed by a new one (K4d)"),
+            false => Seq::new(self.epoch, 1),
+        }
+    }
+
+    /// Write, commit and publish as `seq`, the in-progress word set and the writer lock held.
+    fn write<T>(
+        &mut self,
+        seq: Seq,
+        write: impl FnOnce(&mut Db<S::File>) -> Result<T, tree::Error>,
+    ) -> Result<T, Error> {
+        self.tree.begin_as(seq)?;
+        let answer = match write(&mut self.tree) {
+            Ok(answer) => answer,
+            Err(refused) => {
+                self.tree.abort()?;
+                return Err(Error::Tree(refused));
+            }
+        };
+        let done: Vec<_> = self.tree.done()?.to_vec();
+        let ops: Vec<Op<'_>> = done.iter().map(tree::Done::op).collect();
+        // What does not fit in a record is refused before anything is written: a series of records is K9's.
+        let bytes = 40 + 24 + ops.iter().map(Op::bytes).sum::<usize>();
+        if bytes > Record::MOST {
+            self.tree.abort()?;
+            return Err(Error::TooLarge);
+        }
+        if let Err(refused) = self.tree.commit() {
+            self.tree.abort()?;
+            return Err(Error::Tree(refused));
+        }
+        self.commit(seq, &ops)?;
+        Ok(answer)
+    }
+
+    /// Append the record of the tree's newest commit, `seq`, and publish it.
+    fn commit(&mut self, seq: Seq, ops: &[Op<'_>]) -> Result<(), Error> {
+        let content = self.tree.content(At::Newest)?;
+        let kind = Kind::Commit { seq, content };
+        if let Err(refused) = self.journal.append(&mut self.system, kind, self.epoch, self.lock.durable(), ops) {
+            // The record may be whole on the medium, and then it is a commit: nothing may be built on the tree
+            // as this process has it until a recovery has said which.
+            self.lock.poison();
+            let _ = refused;
+            return Err(Error::Unknown);
+        }
+        self.publish(seq, content);
+        Ok(())
+    }
+
+    /// Publish the tree's newest commit: its words into the copy not in use, the switch, the root word and the
+    /// committed number, the word cleared, and the wake.
+    fn publish(&mut self, seq: Seq, content: hardwood_format::hash::Hash128) {
+        // Both are of the newest commit, which is there: asked of it they cannot be refused.
+        let root = self.tree.root(At::Newest).expect("the newest commit is there");
+        let words = Words {
+            committed: seq,
+            tail: self.journal.tail(),
+            chain: self.journal.chain(),
+            catalog: root.map(|root| (root.child, root.height)),
+            content,
+            space: self.tree.space_of(At::Newest).expect("the newest commit is there"),
+        };
+        let other = 1 - self.lock.state().in_use;
+        self.lock.write_words(other, &words);
+        self.lock.switch();
+        self.lock.store_root(root.map(|root| (root.child.page, root.height)));
+        self.lock.store_committed(seq);
+        self.lock.clear();
+        self.lock.bump_wake();
+        // A process that waits on the word is woken by the bump; one the system could not wake looks again.
+        let _ = self.system.wake(WAKE);
+    }
+
+    /// What a writer does that finds the in-progress word set.
+    fn mend(&mut self) -> Result<(), Error> {
+        let copy = self.lock.words(self.lock.state().in_use);
+        self.lock.store_root(copy.catalog.map(|(child, height)| (child.page, height)));
+        self.lock.store_committed(copy.committed);
+        self.follow(&copy)?;
+        let seq = self.next(copy.committed);
+        // A whole record at the tail that follows the one before it, and is the next commit, is a commit.
+        let mut reading = self.journal.read();
+        let found = match reading.next(&mut self.system)? {
+            Some((_, record)) => match record.kind {
+                Kind::Commit { seq: said, content } if said == seq => {
+                    // An epoch's end is no write's to do: an epoch commit is replayed as the epoch's (K4d).
+                    let ops: Option<Vec<tree::Done>> = record.ops().map(|op| tree::Done::of(&op)).collect();
+                    Some((content, ops.ok_or(Error::Replayed { seq })?))
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        let (end, chain) = reading.end();
+        let Some((content, ops)) = found else {
+            // Nothing whole is there: what is, is written over by the next append.
+            self.lock.clear();
+            return Ok(());
+        };
+        self.tree.begin_as(seq)?;
+        for done in &ops {
+            if let Err(refused) = self.tree.apply(&done.op()) {
+                self.tree.abort()?;
+                return Err(Error::Tree(refused));
+            }
+        }
+        if let Err(refused) = self.tree.commit() {
+            self.tree.abort()?;
+            return Err(Error::Tree(refused));
+        }
+        if self.tree.content(At::Newest)? != content {
+            self.lock.poison();
+            return Err(Error::Replayed { seq });
+        }
+        self.journal.at(end, chain);
+        self.publish(seq, content);
+        Ok(())
+    }
+}

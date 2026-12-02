@@ -129,7 +129,7 @@ fn reached(db: &Db<Sim>, at: At, said: &str) -> BTreeMap<u64, Seq> {
 }
 
 /// Every page of the file is the first, which is the file's own, or exactly one of: reached from the newest
-/// commit, waiting, or free. A page waits in the queue or under a subtree that was dropped whole. No page a
+/// commit, the newest commit's space, waiting, or free. A page waits in the queue or under a subtree that was dropped whole. No page a
 /// held commit reaches is free, and nothing waits that no held commit could read.
 fn accounted(db: &Db<Sim>, holds: &BTreeMap<u64, u64>, said: &str) -> BTreeMap<u64, Seq> {
     let newest = reached(db, At::Newest, said);
@@ -141,19 +141,29 @@ fn accounted(db: &Db<Sim>, holds: &BTreeMap<u64, u64>, said: &str) -> BTreeMap<u
         }
     };
     newest.keys().for_each(|&page| own(page, "reached from the newest commit"));
+    // What the newest commit says of the space is written in pages of its own, which it reaches.
+    if let Some(space) = db.space_of(At::Newest).expect("the newest commit is there") {
+        let pages = space.len.div_ceil(db.store().page_size() as u64);
+        (space.page.get()..space.page.get() + pages).for_each(|page| own(page, "the newest commit's space"));
+    }
     for (first, pages) in db.space().free() {
         (first..first + pages).for_each(|page| own(page, "free"));
     }
-    let oldest = holds.values().copied().min().unwrap_or(db.newest()).min(db.newest());
+    // What waits is under the sequence number of the commit that stopped using it, as numbers are ordered.
+    let key = |at: At| u64::from_le_bytes(db.seq(at).expect("it is held").to_bytes());
+    let newest_key = key(At::Newest);
+    let oldest = holds.keys().map(|handle| key(At::Held(*handle))).min().unwrap_or(newest_key).min(newest_key);
     for (commit, (first, pages)) in db.space().queued() {
+        // What the newest commit stopped using waits for the next, which frees it: a commit frees only what the
+        // commits before it stopped using, since until it is published they are what is read.
         assert!(
-            commit > oldest,
+            commit > oldest || commit == newest_key,
             "{said}: commit {commit} stopped using what still waits, and the oldest held is {oldest}"
         );
         (first..first + pages).for_each(|page| own(page, "waiting in the queue"));
     }
     for (commit, child, level) in db.dropped() {
-        assert!(commit <= db.newest(), "{said}");
+        assert!(commit <= newest_key, "{said}");
         let mut pages = Vec::new();
         under(db.store().file().bytes(), (child.page, child.checksum), level, false, &mut pages);
         pages.into_iter().for_each(|(page, _)| own(page, "waiting under a subtree that was dropped"));
@@ -289,7 +299,22 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
                     let_go += 1;
                 }
                 10..=13 => {
-                    let free: Vec<(u64, u64)> = db.space().free().collect();
+                    // What a commit takes its pages from: what is free, and what waits for a commit nothing holds
+                    // any longer, which it frees as it begins.
+                    let key = |at: At| u64::from_le_bytes(db.seq(at).expect("it is held").to_bytes());
+                    let oldest = holds.keys().map(|handle| key(At::Held(*handle))).min().unwrap_or(u64::MAX);
+                    let oldest = oldest.min(key(At::Newest));
+                    let releasable = db.space().queued().filter(|(commit, _)| *commit <= oldest).map(|(_, run)| run);
+                    // As extents, each run of pages one after another joined, as freeing them joins them.
+                    let pages: BTreeSet<u64> =
+                        db.space().free().chain(releasable).flat_map(|(first, pages)| first..first + pages).collect();
+                    let mut free: Vec<(u64, u64)> = Vec::new();
+                    for page in pages {
+                        match free.last_mut() {
+                            Some((first, pages)) if *first + *pages == page => *pages += 1,
+                            _ => free.push((page, 1)),
+                        }
+                    }
                     let end = db.store().end();
                     let number = asked(&mut db, &mut refusals, |db| db.commit()).expect("it is committed");
                     let newest = accounted(&db, &holds, &said);
@@ -351,7 +376,8 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
         for (&handle, trees) in &held {
             same(&mut db, At::Held(handle), trees, &mut refusals, &format!("seed {seed}, at the end"));
         }
-        // With every hold let go and nothing more dropped than a few commits read, nothing waits.
+        // With every hold let go and nothing more dropped than a few commits read, nothing waits but what the
+        // newest commit stopped using, which the next frees: the space the commit before it wrote.
         holds.keys().for_each(|&handle| db.let_go(handle).expect("it is held"));
         db.store_mut().file_mut().refuse_no_more();
         for _ in 0..200 {
@@ -359,7 +385,10 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
             db.commit().expect("it is committed");
         }
         accounted(&db, &BTreeMap::new(), &format!("seed {seed}, at the end"));
-        assert_eq!((db.space().queued().count(), db.dropped().count()), (0, 0), "seed {seed}: something still waits");
+        let newest = u64::from_le_bytes(db.seq(At::Newest).expect("it is there").to_bytes());
+        let waiting: Vec<_> = db.space().queued().collect();
+        assert!(waiting.iter().all(|(commit, _)| *commit == newest), "seed {seed}: something still waits");
+        assert_eq!((waiting.len(), db.dropped().count()), (1, 0), "seed {seed}: something still waits");
         assert!(!db.store().is_poisoned(), "seed {seed}");
         assert!(
             in_one > 20 && reused > 200 && let_go > 10,
@@ -512,9 +541,10 @@ fn a_page_that_gives_way_is_accounted_for_whoever_wrote_it() {
         let holds = BTreeMap::from([(handle, 2)]);
         accounted(&db, &holds, said);
         // Left as it was, the last branch is not read to be joined to a branch that holds nothing, and not
-        // written again to give way at once: the commit writes the catalog's page and no other.
+        // written again to give way at once: the commit writes the catalog's page and what it says of the space,
+        // and no other.
         let wrote = db.store().file().asked(hardwood_sim::Call::Write).0 - written;
-        assert!(touched || wrote == 1, "{said}: the commit wrote {wrote} pages");
+        assert!(touched || wrote == 2, "{said}: the commit wrote {wrote} pages");
         let last = if touched { b"another".to_vec() } else { vec![29_999u32 as u8; 200] };
         assert_eq!(
             db.scan(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded), false, 9),
@@ -529,7 +559,9 @@ fn a_page_that_gives_way_is_accounted_for_whoever_wrote_it() {
             db.commit().expect("it is committed");
         }
         accounted(&db, &BTreeMap::new(), said);
-        assert_eq!(db.space().queued().count(), 0, "{said}");
+        // Nothing waits but what the newest commit stopped using, which the next commit frees.
+        let newest = u64::from_le_bytes(db.seq(At::Newest).expect("it is there").to_bytes());
+        assert!(db.space().queued().all(|(commit, _)| commit == newest), "{said}");
     }
 }
 
@@ -621,6 +653,13 @@ fn a_tree_written_over_and_over_stays_the_size_it_was() {
             let needed = lens.iter().map(|(key, len)| 7 + key.len() - 4 + len).sum::<usize>().div_ceil(PAGE - 30);
             let pages = reached(&db, At::Newest, "").len();
             assert!(pages <= needed + needed / 2 + 4, "commit {commit}: {pages} pages for rows that need {needed}");
+            // And the file is not much more than its tree: what commits stop using is given out again, from
+            // early on, and not only after the tree has stopped growing.
+            let end = db.store().end();
+            assert!(
+                commit < 100 || end <= 2 * pages as u64 + 64,
+                "commit {commit}: a file of {end} for a tree of {pages}"
+            );
         }
         if commit == 1000 {
             (early, early_end) = (reached(&db, At::Newest, "").len(), db.store().end());
@@ -658,8 +697,16 @@ fn rows_put_in_order_fill_their_leaves() {
                 // two or three rows, so that it is small and would be joined to the one before if any was.
                 if each == 1 && n % 500 == 477 {
                     let stamped = |stamp: &Seq| *stamp == Seq::new(1, number as u32);
-                    let wrote = reached(&db, At::Newest, "").into_values().filter(stamped).count();
+                    let reached = reached(&db, At::Newest, "");
+                    let wrote = reached.values().filter(|stamp| stamped(stamp)).count();
                     assert!(wrote <= 4, "row {n} put at the end wrote {wrote} pages");
+                    // What each commit stops using is given out again: the file is its tree and a few pages.
+                    let end = db.store().end();
+                    assert!(
+                        end <= 2 * reached.len() as u64 + 64,
+                        "row {n}: a file of {end} for a tree of {}",
+                        reached.len()
+                    );
                 }
             }
         }
@@ -706,7 +753,16 @@ fn a_tree_thinned_all_through_is_written_as_what_is_left_needs() {
             pages <= needed * 2 + 4,
             "in one write {in_one_write}: {pages} pages for rows that need {needed}, of {full}"
         );
-        assert_eq!(db.space().free_pages() + pages as u64 + 1, db.store().end(), "in one write {in_one_write}");
+        let space = db.space_of(At::Newest).expect("it is there").map_or(0, |space| space.len.div_ceil(PAGE as u64));
+        // What the newest commit stopped using waits for the next, and nothing else waits.
+        let newest = u64::from_le_bytes(db.seq(At::Newest).expect("it is there").to_bytes());
+        assert!(db.space().queued().all(|(commit, _)| commit == newest), "in one write {in_one_write}");
+        let waiting: u64 = db.space().queued().map(|(_, (_, pages))| pages).sum();
+        assert_eq!(
+            db.space().free_pages() + waiting + pages as u64 + space + 1,
+            db.store().end(),
+            "in one write {in_one_write}"
+        );
         eprintln!(
             "account: thinned, in one write {in_one_write}: {pages} pages of {full}, for rows that need {needed}"
         );

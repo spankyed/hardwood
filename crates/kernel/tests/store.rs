@@ -126,6 +126,38 @@ fn pages_are_given_in_runs_from_the_end_and_read_as_they_were_written() {
     assert_eq!(store.file().len(), 2 * GROWS_BY * PAGE as u64);
 }
 
+/// A store is given out to the end another process's commit says it is: the end moves, and the file is grown a
+/// chunk at a time where it has no room for it, and not where it has.
+#[test]
+fn a_store_is_given_out_to_the_end_a_commit_says() {
+    let mut store = made();
+    let grows = |store: &Store<Sim>| store.file().asked(Call::Grow).0;
+    let (len, grown) = (store.file().len(), grows(&store));
+    assert_eq!(len, GROWS_BY * PAGE as u64);
+    assert_eq!(store.given_out(5), Ok(()));
+    assert_eq!((store.end(), store.file().len(), grows(&store)), (5, len, grown));
+    // As far as the room it has, and no grow is asked for.
+    assert_eq!(store.given_out(GROWS_BY), Ok(()));
+    assert_eq!((store.end(), store.file().len(), grows(&store)), (GROWS_BY, len, grown));
+    // A page past it, and the file is a chunk longer.
+    assert_eq!(store.given_out(GROWS_BY + 1), Ok(()));
+    assert_eq!((store.end(), store.file().len()), (GROWS_BY + 1, 2 * GROWS_BY * PAGE as u64));
+    assert_eq!(store.given_out(3 * GROWS_BY + 1), Ok(()));
+    assert_eq!(store.file().len(), 4 * GROWS_BY * PAGE as u64);
+    // Pages given out since are given out still: the end is what the commit says, lower too.
+    assert_eq!(store.given_out(7), Ok(()));
+    assert_eq!((store.end(), store.file().len()), (7, 4 * GROWS_BY * PAGE as u64));
+    // The last end a page number allows is asked of the system, which refuses it here; one past it is no page,
+    // and the store refuses it without asking.
+    let grown = grows(&store);
+    store.file_mut().refuse_next(Call::Grow);
+    assert_eq!(store.given_out(1 << 48), Err(Error::System(Fault::Full)));
+    assert_eq!(grows(&store), grown + 1);
+    assert_eq!(store.given_out((1 << 48) + 1), Err(Error::System(Fault::Full)));
+    assert_eq!(grows(&store), grown + 1);
+    assert_eq!(store.end(), 7);
+}
+
 /// Two readers of one store, each with what it has kept: a page a reader keeps is not read from the file again,
 /// and neither reader needs the store to itself.
 #[test]

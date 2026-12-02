@@ -126,18 +126,42 @@ impl Kernel {
             let walked = walk::walk(file, root(tree::At::Held(*handle))?);
             held.push(walked.map_err(|what| format!("the commit handle {handle} holds: {what}"))?);
         }
-        let space = self.db.space();
-        let mut said = Said { end: self.db.store().end(), free: space.free().collect(), waiting: BTreeSet::new() };
+        // What the file's space is, as the newest commit wrote it: read from the file and held to its hash, and
+        // not taken from the kernel's memory. Before anything is committed, there is nothing written to read.
+        let written = self.written_space(file)?;
+        let (end, free, mut queued, dropped) = match &written {
+            Some(read) => (read.end, read.free.clone(), read.waiting.clone(), read.dropped.clone()),
+            None => {
+                let space = self.db.space();
+                (self.db.store().end(), space.free().collect(), space.queued().collect(), self.db.dropped().collect())
+            }
+        };
+        // What the kernel goes on with is what it wrote. That holds right after a commit, which is where this is
+        // asked: a hold let go releases what waits without a commit, and the two would then differ.
+        if written.is_some() {
+            let space = self.db.space();
+            let mut memory: Vec<(u64, (u64, u64))> = space.queued().collect();
+            memory.sort_unstable();
+            queued.sort_unstable();
+            let kept: Vec<(u64, u64)> = space.free().collect();
+            let dropped_now: Vec<_> = self.db.dropped().collect();
+            if (self.db.store().end(), &kept, &memory, &dropped_now) != (end, &free, &queued, &dropped) {
+                return Err("the space the newest commit wrote is not the space the kernel goes on with".into());
+            }
+        }
+        let mut said = Said { end, free, waiting: BTreeSet::new(), space: self.newest_space() };
         let mut wait = |page: u64, why: &str| match said.waiting.insert(page) {
             true => Ok(()),
             false => Err(format!("page {page} waits twice: the second time {why}")),
         };
-        // Nothing waits that nothing holds. What a commit stopped using is wanted by the commits before it, so
-        // it waits only while one of those is held: its commit's number is past the oldest commit held, or the
-        // newest if none is.
-        let oldest = self.held.values().copied().min().unwrap_or(self.db.newest());
-        for (commit, (first, pages)) in space.queued() {
-            if commit <= oldest {
+        // Nothing waits that nothing holds, but what the newest commit stopped using, which the next commit
+        // frees. What a commit stopped using is wanted by the commits before it, so it waits only while one of
+        // those is held: its commit's number is past the oldest commit held, or the newest if none is.
+        let oldest = self.oldest_held();
+        let newest_seq = u64::from_le_bytes(self.db.seq(tree::At::Newest).expect("it is there").to_bytes());
+        for (commit, (first, pages)) in queued {
+            // What the newest commit stopped using waits for the next, which frees it.
+            if commit <= oldest && commit != newest_seq {
                 return Err(format!(
                     "pages {first} to {} wait for commit {commit}, and the oldest commit held is {oldest}",
                     first + pages
@@ -147,7 +171,7 @@ impl Kernel {
                 wait(page, "in the queue")?;
             }
         }
-        for (commit, child, levels) in self.db.dropped() {
+        for (commit, child, levels) in dropped {
             let under = walk::pages_under(file, &child, levels);
             for page in under.map_err(|what| format!("a subtree commit {commit} stopped using: {what}"))? {
                 wait(page, "under a subtree yet to be taken apart")?;
@@ -161,28 +185,85 @@ impl Kernel {
     /// for a commit nothing holds any longer, which a commit frees as it begins; and the end of the file.
     pub fn free_for_a_commit(&self) -> Taken {
         let space = self.db.space();
-        let oldest = self.held.values().copied().min().unwrap_or(self.db.newest());
+        let oldest = self.oldest_held();
         let waiting = space.queued().filter(|(commit, _)| *commit <= oldest).map(|(_, extent)| extent);
         let pages: BTreeSet<u64> =
             space.free().chain(waiting).flat_map(|(first, pages)| first..first + pages).collect();
         Taken { free: runs::extents(&pages), end: self.db.store().end(), ..Taken::default() }
     }
 
+    /// The oldest commit anything holds, the newest if nothing is, as what waits is keyed: by the commit's
+    /// sequence number, one number ordered as the numbers are.
+    fn oldest_held(&self) -> u64 {
+        let key = |at| u64::from_le_bytes(self.db.seq(at).expect("it is held").to_bytes());
+        self.held.keys().map(|handle| key(tree::At::Held(*handle))).min().unwrap_or(key(tree::At::Newest))
+    }
+
+    /// The newest commit's space, read from the file where the commit says it is and held to its hash: none
+    /// before anything is committed.
+    fn written_space(&self, file: &[u8]) -> Result<Option<WrittenSpace>, String> {
+        let Some(spill) = self.db.space_of(tree::At::Newest).map_err(|failed| format!("{failed:?}"))? else {
+            return Ok(None);
+        };
+        let page = self.db.store().page_size() as u64;
+        let start = spill.page.get() * page;
+        let bytes = file.get(start as usize..(start + spill.len) as usize).ok_or_else(|| {
+            format!("the newest commit's space, at page {}, is past the end of the file", spill.page.get())
+        })?;
+        if hardwood_format::hash::Blake3::of(bytes) != spill.hash {
+            return Err("the newest commit's space does not hash to what the commit says".into());
+        }
+        let read = hardwood_format::space::read(bytes).map_err(|why| format!("the newest commit's space: {why}"))?;
+        Ok(Some(WrittenSpace {
+            end: read.end,
+            free: read.free().collect(),
+            waiting: read.waiting().collect(),
+            dropped: read.dropped().collect(),
+        }))
+    }
+
+    /// The free extents the newest commit's space says there are, read from the file: none before anything
+    /// is committed.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with the space as written.
+    pub fn newest_free(&self) -> Result<Option<Vec<(u64, u64)>>, String> {
+        Ok(self.written_space(self.db.store().file().bytes())?.map(|read| read.free))
+    }
+
+    /// The pages the newest commit's free space is written in, as an extent.
+    pub fn newest_space(&self) -> Option<(u64, u64)> {
+        let page = self.db.store().page_size() as u64;
+        let space = self.db.space_of(tree::At::Newest).expect("the newest commit is there");
+        space.map(|space| (space.page.get(), space.len.div_ceil(page)))
+    }
+
     /// The pages the file was asked to write since its log was last forgotten, as each write's first page and
-    /// how many: what a commit took, to go with what was free for it.
+    /// how many: what a commit took, to go with what was free for it. What the newest commit says of the space
+    /// is not among them: it is written after the commit's pages, where its own rule puts it.
     pub fn written(&self) -> Vec<(u64, u64)> {
         let page = self.db.store().page_size() as u64;
         let writes = self.db.store().file().log().into_iter().filter_map(|(asked, did)| match (asked, did) {
             (Asked::Write { at, bytes }, Ok(())) => Some((at / page, (bytes.len() as u64).div_ceil(page))),
             _ => None,
         });
-        writes.collect()
+        let space = self.newest_space();
+        writes.filter(|(first, _)| space.is_none_or(|(at, _)| at != *first)).collect()
     }
 
     /// The database, for a check to say what its file refuses next.
     pub fn db_mut(&mut self) -> &mut Db<Sim> {
         &mut self.db
     }
+}
+
+/// A commit's space as it was written in the file.
+struct WrittenSpace {
+    end: u64,
+    free: Vec<(u64, u64)>,
+    waiting: Vec<(u64, (u64, u64))>,
+    dropped: Vec<(u64, hardwood_format::branch::Child, u8)>,
 }
 
 /// Where the kernel reads for a read of the contract's.
