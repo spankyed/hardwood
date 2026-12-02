@@ -161,6 +161,11 @@ impl<S: System> Hold<S> {
         &mut self.tree
     }
 
+    /// The journal, as this process has it.
+    pub fn journal(&self) -> &Journal<S::File> {
+        &self.journal
+    }
+
     /// The lock file.
     pub fn lock_file(&self) -> &LockFile<S::Shared> {
         &self.lock
@@ -251,7 +256,6 @@ impl<S: System> Hold<S> {
             if durable >= copy.committed {
                 return Ok((copy.committed, copy.tail, None));
             }
-            hold.journal.open_through(&mut hold.system, from.segment, copy.tail.segment)?;
             // What this process cannot vouch for it appends again; what is not there to append again is gone with
             // what the system gave up on.
             if !hold.journal.vouches(from.segment, copy.tail.segment, durable)
@@ -263,7 +267,7 @@ impl<S: System> Hold<S> {
             Ok((copy.committed, copy.tail, Some(from)))
         })?;
         let Some(from) = from else { return Ok(self.lock.durable()) };
-        if self.journal.sync_through(from.segment, to.segment).is_err() {
+        if self.journal.sync_through(&mut self.system, from.segment, to.segment).is_err() {
             self.lock.poison();
             return Err(Error::Poisoned);
         }

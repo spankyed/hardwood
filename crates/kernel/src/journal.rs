@@ -160,6 +160,8 @@ pub struct Journal<F: File> {
     opened_after: BTreeMap<u64, Seq>,
     /// What a descriptor opened now is opened after, as the process last learned it.
     opening: Seq,
+    /// How many stretches this process has appended again.
+    appended_again: u64,
     /// Where a record is put together before it is written.
     buffer: Vec<u8>,
 }
@@ -277,6 +279,7 @@ impl<F: File> Journal<F> {
             unsynced: BTreeSet::new(),
             opened_after: BTreeMap::new(),
             opening: NOTHING,
+            appended_again: 0,
             buffer: vec![0; Record::MOST],
         }
     }
@@ -410,30 +413,21 @@ impl<F: File> Journal<F> {
         Ok(())
     }
 
-    /// Say what this process knows of the commits made before now: no record written before now is of a commit
-    /// after `after`. A descriptor opened from now is opened after it, and one opened before without knowing is
-    /// opened after it too.
+    /// Say what this process knows of the commits made before now: no record in the history written before now is
+    /// of a commit after `after`. A descriptor opened from now is opened after it, and so is every one opened
+    /// before, since a record of a later commit is written after now. Under the writer lock with nothing in
+    /// progress, `after` is the commit the copy in use names; outside it, one more, since a writer may be
+    /// appending.
     pub fn since(&mut self, after: Seq) {
         self.opening = after;
-        for mark in self.opened_after.values_mut().filter(|mark| **mark == NOTHING) {
-            *mark = after;
+        for mark in self.opened_after.values_mut() {
+            *mark = (*mark).min(after);
         }
-    }
-
-    /// Open a descriptor of every segment from `from` to `to`, both in, that this process has none of.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Missing`] for one that is not there, and what the system refused.
-    pub fn open_through<S: System<File = F>>(&mut self, system: &mut S, from: u64, to: u64) -> Result<(), Error> {
-        for number in from..=to {
-            self.file(system, number)?;
-        }
-        Ok(())
     }
 
     /// Whether this process vouches for every record of a commit after `durable` in the segments from `from` to
-    /// `to`: its descriptor of each was opened before any of them was written.
+    /// `to`: its descriptor of each was opened before any of them was written. One it has no descriptor of it
+    /// would open now, after them.
     #[must_use]
     pub fn vouches(&self, from: u64, to: u64, durable: Seq) -> bool {
         (from..=to).all(|number| self.opened_after.get(&number).is_some_and(|after| *after <= durable))
@@ -459,7 +453,7 @@ impl<F: File> Journal<F> {
         let mut found = Vec::new();
         let mut reading = self.read();
         let mut end = from;
-        while end < to {
+        while end != to {
             let Some((place, record)) = reading.next(system)? else { break };
             found.push((place, record.bytes()));
             end = reading.end().0;
@@ -480,19 +474,26 @@ impl<F: File> Journal<F> {
                 *after = (*after).min(durable);
             }
         }
+        self.appended_again += 1;
         Ok(())
     }
 
-    /// Put on the medium what this process's descriptors of the segments from `from` to `to` have, oldest first.
+    /// How many stretches this process has appended again: what it could not vouch for.
+    #[must_use]
+    pub fn appended_again(&self) -> u64 {
+        self.appended_again
+    }
+
+    /// Put on the medium what this process's descriptors of the segments from `from` to `to` have, oldest first,
+    /// opening one it has not: the segment the tail is at the head of has nothing in it yet.
     ///
     /// # Errors
     ///
-    /// [`Error::Missing`] for a segment it has no descriptor of, and what the system refused: what is on the
-    /// medium is then unknown.
-    pub fn sync_through(&mut self, from: u64, to: u64) -> Result<(), Error> {
+    /// [`Error::Missing`] for a segment that is not there, and what the system refused: what is on the medium is
+    /// then unknown.
+    pub fn sync_through<S: System<File = F>>(&mut self, system: &mut S, from: u64, to: u64) -> Result<(), Error> {
         for number in from..=to {
-            let file = self.segments.get_mut(&number).and_then(Option::as_mut).ok_or(Error::Missing(number))?;
-            file.sync()?;
+            self.file(system, number)?.sync()?;
             self.unsynced.remove(&number);
         }
         Ok(())
