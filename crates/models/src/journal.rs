@@ -417,6 +417,8 @@ pub struct Ghost {
     published: u8,
     /// A recovery started from, or kept as the one before, a checkpoint no checkpointer published.
     recovered_by_an_unpublished_checkpoint: bool,
+    /// A recovery started from a checkpoint whose pages a writer had reused: a tree that is not whole.
+    started_from_a_reused_tree: bool,
     /// What the recovery under way found as it read.
     found: Found,
 }
@@ -1284,6 +1286,7 @@ impl Parted for Database {
                     let corrupt = reading.replay.iter().any(|&(id, read)| read != wrote(id));
                     let replayed_parts = reading.replay.iter().any(|&(id, _)| wrote(id) > 0);
                     ghost.corrupt |= corrupt;
+                    ghost.started_from_a_reused_tree |= !before.within(before.reused, reading.from);
                     let unpublished = |id: Id| id != 0 && ghost.published & bit(id) == 0;
                     ghost.recovered_by_an_unpublished_checkpoint |=
                         unpublished(reading.older) || (reading.fell_back && unpublished(reading.from));
@@ -1439,6 +1442,11 @@ pub mod holds {
         pub fn before_publishing(state: &State) -> bool {
             left(state) && state.system.orphan().is_some()
         }
+    }
+
+    /// Recovery starts from a tree whose pages no writer has reused.
+    pub fn recovery_starts_from_a_whole_tree(state: &State) -> bool {
+        !state.ghost.started_from_a_reused_tree
     }
 
     /// The next holder of the writer lock wrote over the torn record of a checkpointer that died appending it.
@@ -1637,7 +1645,8 @@ mod tests {
     type OfStep = fn(&State, &Action, &State) -> bool;
 
     /// What is true of every state, each with its name, written here and nowhere else.
-    const ALWAYS: [(&str, OfState); 5] = [
+    const ALWAYS: [(&str, OfState); 6] = [
+        ("recovery starts from a whole tree", holds::recovery_starts_from_a_whole_tree),
         ("every crash opens", holds::every_crash_opens),
         ("what opens is whole transactions", holds::what_opens_is_whole_transactions),
         ("no sequence number is issued twice", holds::no_sequence_number_is_issued_twice),
