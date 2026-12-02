@@ -142,6 +142,12 @@ pub struct Protocol {
     pub read_from_the_newest_run: bool,
     /// A segment is made only once the creation of every segment before it is synced.
     pub segments_made_one_at_a_time: bool,
+    /// Recovery tries checkpoints newest commit first. Without this it tries them in the order their records
+    /// lie, the last first, and a record can lie after one of a later commit.
+    pub checkpoints_tried_by_commit: bool,
+    /// Recovery starts only from a checkpoint whose tree verifies: no writer has reused its pages. In the kernel
+    /// that is every page held to the checksum its parent has.
+    pub checkpoint_tree_verified: bool,
 }
 
 impl Protocol {
@@ -160,6 +166,8 @@ impl Protocol {
         segment_sealed_before_roll: true,
         read_from_the_newest_run: true,
         segments_made_one_at_a_time: true,
+        checkpoints_tried_by_commit: true,
+        checkpoint_tree_verified: true,
     };
 }
 
@@ -780,7 +788,7 @@ impl Database {
         // and its tree verifies: no writer has reused its pages, and every commit in its history has its pages in
         // the file. The empty database has no record, and its checkpoint is the journal's first.
         let usable = |checkpoint: Id| {
-            let mut whole = system.within(system.reused, checkpoint);
+            let mut whole = !self.protocol.checkpoint_tree_verified || system.within(system.reused, checkpoint);
             let mut commit = checkpoint;
             while commit != 0 {
                 whole &= system.pages & bit(commit) != 0;
@@ -789,7 +797,11 @@ impl Database {
             whole && (checkpoint == 0 || history.commits.contains(&checkpoint))
         };
         let mut checkpoints = history.checkpoints.clone();
-        checkpoints.sort_by_key(|checkpoint| std::cmp::Reverse(system.born(*checkpoint).seq.number));
+        if self.protocol.checkpoints_tried_by_commit {
+            checkpoints.sort_by_key(|checkpoint| std::cmp::Reverse(system.born(*checkpoint).seq.number));
+        } else {
+            checkpoints.reverse();
+        }
         checkpoints.dedup();
         let chosen = checkpoints.iter().position(|checkpoint| usable(*checkpoint))?;
         let from = checkpoints[chosen];
@@ -2015,5 +2027,28 @@ mod tests {
         let database = without(|rules| rules.output_gate = false, Bounds { commits: 1, power_losses: 1, ..NONE });
         let property = "nothing released is lost";
         assert_eq!(alone(&database, property), property);
+    }
+
+    /// Two things keep recovery from a checkpoint whose pages were reused, and either alone is enough in every run
+    /// here: trying checkpoints newest commit first, and starting only from one whose tree verifies. A dead
+    /// checkpointer's record can lie after one of a later commit, and its pages be reused under it. Tried in the
+    /// order records lie, with no tree verified, recovery starts from it.
+    #[test]
+    fn a_recovery_that_neither_tries_by_commit_nor_verifies_starts_from_a_tree_that_is_not_whole() {
+        let bounds = Bounds { commits: 3, checkpoints: 2, die_alls: 1, power_losses: 1, ..NONE };
+        let neither = |rules: &mut Protocol| {
+            rules.checkpoints_tried_by_commit = false;
+            rules.checkpoint_tree_verified = false;
+        };
+        let database = Database { checkpointers: 2, ..without(neither, bounds) };
+        assert_eq!(broken(check(&database).run()), "recovery starts from a whole tree");
+        // And with either one, it holds.
+        for one in [
+            (|rules: &mut Protocol| rules.checkpoints_tried_by_commit = false) as fn(&mut Protocol),
+            |rules: &mut Protocol| rules.checkpoint_tree_verified = false,
+        ] {
+            let database = Database { checkpointers: 2, ..without(one, bounds) };
+            held("with one of the two", check(&database).run());
+        }
     }
 }
