@@ -179,9 +179,42 @@ fn a_lock_that_is_waited_for_is_given_and_held_alone() {
         let finished = outcome.ended.values().filter(|ended| **ended == Ended::Finished).count();
         let died = outcome.ended.values().filter(|ended| matches!(ended, Ended::Died(_))).count();
         assert_eq!(finished + died, 3, "seed {seed}: {:?}", outcome.ended);
-        died_holding |= died == 1 && total_of(&machine, 2) % 3 != 0;
+        died_holding |= died == 1 && !total_of(&machine, 2).is_multiple_of(3);
     }
     assert!(died_holding, "no process died part-way through what it held the lock for");
+}
+
+/// The system lets go of a dead process's lock at some turn while others run, not only once all else sleeps: a
+/// process that only tries the lock, and never sleeps, is given it in time.
+#[test]
+fn a_dead_processs_lock_is_let_go_while_others_run() {
+    let mut given = false;
+    for seed in 0..32 {
+        let machine = Machine::new();
+        // The first holds its own lock and says so, then dies at its next call.
+        let first: Part = Box::new(|process: &mut Process| {
+            assert_eq!(process.lock(Lock::Own, How::Exclusive, false), Ok(true));
+            process.shared(1).expect("made").store(0, 1);
+            let _ = process.data();
+        });
+        let asker: Part = Box::new(|process: &mut Process| {
+            let words = process.shared(1).expect("made");
+            while words.load(0) == 0 {
+                process.wait(0, 0).expect("waited");
+            }
+            let other = process.others().expect("listed")[0];
+            for _ in 0..60 {
+                if process.lock(Lock::Of(other), How::Shared, false) == Ok(true) {
+                    process.forget(other).expect("forgotten");
+                    return;
+                }
+            }
+        });
+        let outcome = schedule::run(&machine, seed, Deaths::At { nth: 0, call: 3 }, vec![first, asker]);
+        given |= !machine.names().iter().any(|name| matches!(name, Name::Own(1)));
+        assert!(outcome.finding.is_none(), "seed {seed}: {:?}", outcome.finding);
+    }
+    assert!(given, "no dead process's lock was let go while another tried it");
 }
 
 /// A wait ends once its word changes; the waiter is not run until then, but may be woken for nothing.
