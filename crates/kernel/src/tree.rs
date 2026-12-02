@@ -343,7 +343,18 @@ pub enum Done {
         /// The other.
         other: Bytes,
     },
+    /// Where an epoch ended, put into the epochs tree: what an epoch commit does.
+    Ended {
+        /// The epoch.
+        epoch: u32,
+        /// The place of its last commit in the history.
+        place: u32,
+    },
 }
+
+/// The name of the kernel's own tree of where each epoch ended. A name that begins with a zero byte is the
+/// kernel's, and the door refuses one from a caller.
+pub const EPOCHS: &[u8] = b"\x00epochs";
 
 impl Done {
     /// What a journal record's operation did, owned: none for an epoch's end, which is no write's.
@@ -361,7 +372,7 @@ impl Done {
             Op::Drop { tree } => Done::Drop { tree: owned(tree) },
             Op::Rename { from, to } => Done::Rename { from: owned(from), to: owned(to) },
             Op::Swap { one, other } => Done::Swap { one: owned(one), other: owned(other) },
-            Op::Ended { .. } => return None,
+            Op::Ended { epoch, place } => Done::Ended { epoch, place },
         })
     }
 
@@ -379,6 +390,7 @@ impl Done {
             Done::Drop { tree } => Op::Drop { tree },
             Done::Rename { from, to } => Op::Rename { from, to },
             Done::Swap { one, other } => Op::Swap { one, other },
+            Done::Ended { epoch, place } => Op::Ended { epoch: *epoch, place: *place },
         }
     }
 }
@@ -1497,8 +1509,50 @@ impl<F: File> Db<F> {
             Op::Drop { tree } => self.drop_tree(tree).map(|_| ()),
             Op::Rename { from, to } => self.rename(from, to),
             Op::Swap { one, other } => self.swap(one, other),
-            Op::Ended { .. } => Err(Error::NotTheTree(Malformed::Reserved)),
+            Op::Ended { epoch, place } => self.ended(epoch, place),
         }
+    }
+
+    /// Say where an epoch ended, in the epochs tree: the place of its last commit, and the epoch of the commit
+    /// that says so, which is this write's. What an epoch commit does, and nothing else.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::put`].
+    pub fn ended(&mut self, epoch: u32, place: u32) -> Result<(), Error> {
+        let mut value = [0; 8];
+        value[..4].copy_from_slice(&place.to_be_bytes());
+        value[4..].copy_from_slice(&self.making().epoch().to_be_bytes());
+        self.changing(EPOCHS, true, |db, held| {
+            let height = held.height.max(1);
+            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
+            let was = db.change(&mut root, height, &epoch.to_be_bytes(), Some(&value));
+            (held.root, held.height) = (Some(root), height);
+            was
+        })?;
+        self.did(Done::Ended { epoch, place });
+        Ok(())
+    }
+
+    /// Where each epoch ended, as a commit has it: the epoch, the place of its last commit, and the epoch of the
+    /// commit that says so. In order of epoch.
+    ///
+    /// # Errors
+    ///
+    /// What reading the tree can answer, and [`Error::NoWrite`] and [`Error::NoSuchHold`].
+    pub fn ends(&mut self, at: At) -> Result<Vec<(u32, u32, u32)>, Error> {
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        let rows = match self.scan(at, EPOCHS, &all, false, usize::MAX) {
+            Err(Error::NoSuchTree) => return Ok(Vec::new()),
+            rows => rows?,
+        };
+        let word = |bytes: &[u8]| bytes.first_chunk::<4>().map(|four| u32::from_be_bytes(*four));
+        rows.iter()
+            .map(|(key, value)| match (word(key), word(value), value.get(4..).and_then(word)) {
+                (Some(epoch), Some(place), Some(by)) if key.len() == 4 && value.len() == 8 => Ok((epoch, place, by)),
+                _ => Err(Error::NotTheTree(Malformed::Reserved)),
+            })
+            .collect()
     }
 
     /// The content hash of every tree as of a commit: the wrapping sum of each tree's, least significant byte

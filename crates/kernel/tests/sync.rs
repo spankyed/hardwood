@@ -42,16 +42,26 @@ fn made(commits: u32) -> (Machine, Hold<Process>, Hold<Process>) {
 #[test]
 fn what_a_process_syncs_of_its_own_is_on_the_medium() {
     for seed in 0..12 {
-        let (machine, _maker, mut writer) = made(3);
+        // The process that made the database, its epoch commit, and three commits of its own.
+        let machine = Machine::new();
+        let mut writer = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        for n in 0..3u8 {
+            writer.transact(|db| db.put(b"t", &[n], &[n; 400])).expect("it is committed");
+        }
         assert_eq!(writer.lock_file().durable(), Seq::NONE);
-        assert_eq!(writer.sync(), Ok(Seq::new(1, 3)));
+        assert_eq!(writer.sync(), Ok(Seq::new(1, 4)));
         let lock = writer.lock_file();
-        assert_eq!((lock.durable(), lock.durable_at()), (Seq::new(1, 3), lock.words(lock.state().in_use).tail));
+        assert_eq!((lock.durable(), lock.durable_at()), (Seq::new(1, 4), lock.words(lock.state().in_use).tail));
         // Nothing more to sync: it says so and does nothing. And what it vouched for it did not append again.
-        assert_eq!(writer.sync(), Ok(Seq::new(1, 3)));
+        assert_eq!(writer.sync(), Ok(Seq::new(1, 4)));
         assert_eq!(writer.journal().appended_again(), 0);
+        // A process that joined after the maker's epoch commit was written, and nobody synced it, could not vouch
+        // for it: that is the case appending again is for.
         let found = after_a_loss_of_power(&machine, seed);
-        assert!(found.starts_with(&[Seq::new(1, 1), Seq::new(1, 2), Seq::new(1, 3)]), "seed {seed}: {found:?}");
+        assert!(
+            found.starts_with(&[Seq::new(1, 1), Seq::new(1, 2), Seq::new(1, 3), Seq::new(1, 4)]),
+            "seed {seed}: {found:?}"
+        );
     }
 }
 
@@ -60,10 +70,13 @@ fn a_process_that_had_the_journal_open_before_another_s_commits_makes_them_durab
     for seed in 0..12 {
         // The maker had the journal open before the writer's commits were appended.
         let (machine, mut maker, _writer) = made(3);
-        assert_eq!(maker.sync(), Ok(Seq::new(1, 3)));
+        assert_eq!(maker.sync(), Ok(Seq::new(1, 4)));
         assert_eq!(maker.journal().appended_again(), 0, "it vouches for them, and appends nothing again");
         let found = after_a_loss_of_power(&machine, seed);
-        assert!(found.starts_with(&[Seq::new(1, 1), Seq::new(1, 2), Seq::new(1, 3)]), "seed {seed}: {found:?}");
+        assert!(
+            found.starts_with(&[Seq::new(1, 1), Seq::new(1, 2), Seq::new(1, 3), Seq::new(1, 4)]),
+            "seed {seed}: {found:?}"
+        );
     }
 }
 
@@ -84,14 +97,36 @@ fn a_stretch_whose_failed_write_back_was_told_to_nobody_living_is_appended_again
         // What the system gave up on is still in its cache, and not on the medium.
         let late = Hold::join(machine.process(), WHICH, LEAST, 1);
         let mut late = late.expect("it is laid out");
-        assert_eq!(late.sync(), Ok(Seq::new(1, 2)));
+        assert_eq!(late.sync(), Ok(Seq::new(1, 3)));
         assert_eq!(late.journal().appended_again(), 1);
         // Having appended them again, it vouches for them: a commit after is synced without appending again.
         late.transact(|db| db.put(b"t", b"after", b"it")).expect("it is committed");
-        assert_eq!(late.sync(), Ok(Seq::new(1, 3)));
+        assert_eq!(late.sync(), Ok(Seq::new(1, 4)));
         assert_eq!(late.journal().appended_again(), 1);
         let found = after_a_loss_of_power(&machine, seed);
-        assert!(found.starts_with(&[Seq::new(1, 1), Seq::new(1, 2)]), "seed {seed}: {found:?}");
+        assert!(found.starts_with(&[Seq::new(1, 1), Seq::new(1, 2), Seq::new(1, 3)]), "seed {seed}: {found:?}");
+    }
+}
+
+/// An epoch record is on the medium only with every record before it: one begun by a process that cannot vouch
+/// for the stretch before it appends that stretch again first, and after a loss of power every commit before the
+/// record is there.
+#[test]
+fn an_epoch_begun_by_a_process_that_cannot_vouch_for_what_is_before_it_keeps_all_of_it() {
+    for seed in 0..12 {
+        // Enough commits that what the system gives up on is pages the epoch record does not lie in.
+        let (machine, _maker, _writer) = made(12);
+        machine.sync_as(Syncing::AsLinux);
+        let mut gone = machine.process();
+        let mut segment = gone.segment(0, false).expect("the system answers").expect("it is there");
+        machine.refuse_next_sync(Name::Segment(0));
+        assert!(segment.sync().is_err());
+        let mut late = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+        late.begin_epoch(2, Some((1, 13))).expect("it begins");
+        assert_eq!(late.journal().appended_again(), 1);
+        let found = after_a_loss_of_power(&machine, seed);
+        let before: Vec<Seq> = (1..=13).map(|place| Seq::new(1, place)).collect();
+        assert!(found.starts_with(&before), "seed {seed}: {found:?}");
     }
 }
 
