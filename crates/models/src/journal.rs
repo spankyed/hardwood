@@ -1547,6 +1547,15 @@ pub mod holds {
         false
     }
 
+    /// The journal holds a whole checkpoint record whose pages have been reused: one recovery must not start from,
+    /// and is kept from only by checking that a checkpoint's pages are there.
+    pub fn a_checkpoint_record_lies_whose_pages_were_reused(state: &State) -> bool {
+        let system = &state.system;
+        system.segments.iter().flat_map(|segment| &segment.cache).any(|slot| {
+            matches!(slot, Slot::Whole(Record { kind: Kind::Checkpoint(id), .. }) if !system.within(system.reused, *id))
+        })
+    }
+
     /// A recovery started from, or kept as the one before, a checkpoint whose record no checkpointer published.
     pub fn a_recovery_leans_on_an_unpublished_checkpoint(state: &State) -> bool {
         state.ghost.recovered_by_an_unpublished_checkpoint
@@ -1769,6 +1778,10 @@ mod tests {
             .sometimes(
                 "a recovery leans on an unpublished checkpoint",
                 holds::a_recovery_leans_on_an_unpublished_checkpoint,
+            )
+            .sometimes(
+                "a checkpoint record lies whose pages were reused",
+                holds::a_checkpoint_record_lies_whose_pages_were_reused,
             )
             .sometimes("pages become reusable", holds::pages_become_reusable)
             .run();
