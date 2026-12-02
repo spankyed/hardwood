@@ -163,3 +163,22 @@ fn a_process_still_starting_is_not_forgotten_by_an_opener_that_asks() {
     drop((made, joined));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A starter that died before its own lock leaves a file under a name nobody lists; the next opener finds its lock
+/// free and removes it. One that is still starting holds that lock, and its file stays.
+#[test]
+fn a_dead_starter_s_file_is_tidied_and_a_living_one_s_is_not() {
+    let dir = fresh("tidy");
+    let made = Hold::make(Directory::open(&dir).expect("there"), PAGE, WHICH, LEAST, 1).expect("it is made");
+    // A starter that died: its file is there, and nothing holds its lock.
+    let dead = dir.join("own-00000000000000aa.new");
+    std::fs::write(&dead, b"").expect("written");
+    let starting = Directory::open(&dir).expect("there");
+    assert!(!dead.exists(), "a dead starter's file is tidied by the next opener");
+    // The one still starting is not tidied by another opener, and goes on to join and read.
+    let _another = Directory::open(&dir).expect("there");
+    let mut joined = Hold::open(starting, WHICH, LEAST).expect("it joins");
+    assert!(joined.read().is_ok());
+    drop((made, joined));
+    let _ = std::fs::remove_dir_all(&dir);
+}
