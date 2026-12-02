@@ -613,7 +613,8 @@ fn a_crash_may_open_to_any_commit_from_the_newest_acknowledged_on() {
     assert_eq!(keys(1), vec![b"a".to_vec()]);
     assert_eq!(keys(2), vec![b"a".to_vec(), b"b".to_vec()]);
     assert_eq!(keys(3), vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
-    assert_eq!(reference.state(0).map(|state| state.len()), Some(0), "the empty database is a commit too");
+    assert!(reference.state(0).is_none(), "before the acknowledged commit is no state a crash may open to");
+    assert_eq!(fresh().state(0).map(|state| state.len()), Some(0), "the empty database is a commit too");
 }
 
 /// Recovered to a commit, the reference is as that commit left it: what came after it is gone, the next commit
