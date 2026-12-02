@@ -284,12 +284,15 @@ struct Write {
     marks: Vec<BTreeMap<Bytes, Option<Tree>>>,
 }
 
-/// A commit: the root of its catalog, if it has any tree, and how many levels the catalog has. Its number is its
-/// place among the commits.
+/// A commit: the root of its catalog, if it has any tree, how many levels the catalog has, and where what it
+/// says of the file's space is. Its number is its place among the commits.
 #[derive(Clone, Copy, Debug)]
 struct Commit {
     catalog: Option<Under>,
     height: u8,
+    /// The file's space as of the commit, written whole after its trees: none for the database before anything
+    /// was committed, whose space is a file of its header page and nothing else.
+    space: Option<Spill>,
 }
 
 /// Where a commit begins in the file: the root of its catalog as a parent would say it, and how many levels the
@@ -450,7 +453,7 @@ impl<F: File> Db<F> {
     /// What [`Store::create`] refuses.
     pub fn create(file: F, page_size: u32, database: Database) -> Result<Db<F>, Error> {
         let store = Store::create(file, page_size, database)?;
-        let none = Commit { catalog: None, height: 0 };
+        let none = Commit { catalog: None, height: 0, space: None };
         Ok(Db {
             store,
             kept: Kept::new(KEEPS),
@@ -555,8 +558,14 @@ impl<F: File> Db<F> {
 
     /// Make free what no commit that is held can read.
     fn reclaim(&mut self) {
+        self.reclaim_before(self.newest());
+    }
+
+    /// Make free what no commit that is held can read, `newest` being the newest commit: one being made counts,
+    /// since what it stops using is what it is made without.
+    fn reclaim_before(&mut self, newest: u64) {
         // Nothing is held that is newer than the newest commit, so the oldest held is the oldest there is.
-        let oldest = self.held.values().copied().min().map_or(self.newest(), |held| held as u64);
+        let oldest = self.held.values().copied().min().map_or(newest, |held| held as u64);
         self.space.release(oldest);
     }
 
@@ -1933,6 +1942,8 @@ impl<F: File> Db<F> {
     /// writing that fails leaves every run it took free, which they were: nothing that is read has a page in
     /// them.
     fn commit_of(&mut self, write: &Write) -> Result<u64, Error> {
+        // As the space was, for a commit refused at its last step to leave as it found it.
+        let was = (self.space.clone(), self.dropped.clone(), self.store.end());
         self.plan = Plan { counting: true, ..Plan::default() };
         let counted = self.build(write);
         let Plan { count: singles, values, .. } = core::mem::take(&mut self.plan);
@@ -1951,13 +1962,82 @@ impl<F: File> Db<F> {
             }
         };
         let number = self.commits.len() as u64;
+        let before = self.commits[self.commits.len() - 1];
         plan.runs.into_iter().chain(plan.kept).chain(plan.unused).for_each(|run| self.space.give(run));
         freed.into_iter().chain(plan.passed).for_each(|run| self.space.queue(number, run));
         self.dropped.extend(dropped.into_iter().map(|(child, level)| (number, child, level)));
-        self.commits.push(Commit { catalog, height });
+        // What the commit before said of the space is no longer what is so: its pages wait as any it stopped using.
+        if let Some(was) = before.space {
+            let size = self.store.page_size() as u64;
+            self.space.queue(number, (was.page.get(), was.len.div_ceil(size)));
+        }
         self.walk_dropped();
-        self.reclaim();
+        self.reclaim_before(number);
+        let written = match self.write_space() {
+            Ok(written) => written,
+            Err(refused) => {
+                // Nothing the commit wrote is reached. The space is as it was before the commit took anything,
+                // and what it took from past the end of the file is free.
+                let end;
+                (self.space, self.dropped, end) = was;
+                self.space.give((end, self.store.end() - end));
+                return Err(refused);
+            }
+        };
+        self.commits.push(Commit { catalog, height, space: Some(written) });
         Ok(self.newest())
+    }
+
+    /// Write what is now so of the file's space, after everything else the commit wrote. It is given its pages
+    /// first, as many as it needs as the space is before it takes them, from the smallest free extent that holds
+    /// them or else the end of the file: taking them only shortens an extent or uses one up, so it then needs no
+    /// more, and what it says is so with its own pages taken. The rest of its last page is zeros.
+    fn write_space(&mut self) -> Result<Spill, Error> {
+        let size = self.store.page_size() as u64;
+        let most =
+            hardwood_format::space::bytes(self.space.free().count(), self.space.queued().count(), self.dropped.len());
+        let pages = (most as u64).div_ceil(size);
+        let first = match self.space.take(pages) {
+            Some(first) => first,
+            None => self.store.take(pages)?.get(),
+        };
+        let free: Vec<Extent> = self.space.free().collect();
+        let mut waiting: Vec<(u64, Extent)> = self.space.queued().collect();
+        waiting.sort_unstable();
+        let mut bytes = vec![0; (pages * size) as usize];
+        hardwood_format::space::write(&mut bytes, self.store.end(), &free, &waiting, &self.dropped);
+        let page = PageNumber::new(first).ok_or(FULL)?;
+        self.store.write_spilled(page, &bytes)?;
+        Ok(Spill { len: pages * size, page, hash: Blake3::of(&bytes) })
+    }
+
+    /// Where a commit's free space is written: none for the database before anything was committed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`] and [`Error::NoSuchHold`].
+    pub fn space_of(&self, at: At) -> Result<Option<Spill>, Error> {
+        Ok(self.commit_at(at)?.space)
+    }
+
+    /// Have the file's space be what a commit wrote of it: its free extents, what waits, what was dropped and
+    /// not yet read, and how far pages have been given out. What a writer that did not make that commit has
+    /// before it builds on it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotTheTree`] for bytes that are not what their hash says or not a file's space, and what the
+    /// page store refuses. The space is then as it was.
+    pub fn adopt_space(&mut self, spill: Spill) -> Result<(), Error> {
+        let bytes = self.spilled(&spill)?;
+        let read = hardwood_format::space::read(&bytes)?;
+        let mut space = Space::new();
+        read.free().for_each(|extent| space.give(extent));
+        read.waiting().for_each(|(commit, extent)| space.queue(commit, extent));
+        self.store.given_out(read.end)?;
+        self.space = space;
+        self.dropped = read.dropped().collect();
+        Ok(())
     }
 
     /// Write the trees of a write and the catalog that names them, and say the catalog's root, how many levels
