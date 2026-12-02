@@ -165,29 +165,50 @@ impl<S: System> Hold<S> {
     ///
     /// What the system and the journal refuse, and what [`Hold::transact`] answers.
     pub fn begin_epoch(&mut self, epoch: u32, ended: Option<(u32, u32)>) -> Result<Seq, Error> {
-        self.epoch = epoch;
+        self.locked(|hold| hold.epoch_begun(epoch, ended))
+    }
+
+    /// Begin the epoch the lock file says is pending, at the session's first write, if another process has not
+    /// begun it by the time this one holds the writer lock. It ended where the newest commit is.
+    fn begin_pending(&mut self) -> Result<(), Error> {
         self.locked(|hold| {
-            let copy = hold.ready()?;
-            hold.lock.begin();
-            let durable = hold.lock.durable();
-            if let Err(refused) = hold.journal.append(&mut hold.system, Kind::Epoch, epoch, durable, &[]) {
-                hold.lock.poison();
-                return Err(refused.into());
+            let Some(epoch) = hold.lock.pending_epoch() else { return Ok(()) };
+            let committed = hold.lock.committed();
+            let ended = (committed != Seq::NONE).then(|| (committed.epoch(), committed.place()));
+            hold.epoch_begun(epoch, ended).map(|_| ())
+        })
+    }
+
+    /// Under the writer lock: the epoch record, synced, and the epoch commit, with nothing between them, so that
+    /// the epoch commit is the epoch's first commit whoever else is writing.
+    fn epoch_begun(&mut self, epoch: u32, ended: Option<(u32, u32)>) -> Result<Seq, Error> {
+        let hold = self;
+        let copy = hold.ready()?;
+        hold.lock.begin();
+        let durable = hold.lock.durable();
+        if let Err(refused) = hold.journal.append(&mut hold.system, Kind::Epoch, epoch, durable, &[]) {
+            hold.lock.poison();
+            return Err(refused.into());
+        }
+        if hold.journal.sync().is_err() {
+            hold.lock.poison();
+            return Err(Error::Poisoned);
+        }
+        // The tail is past the epoch record, which numbers nothing: the copy in use is as it was but for that.
+        let words = Words { tail: hold.journal.tail(), chain: hold.journal.chain(), ..copy };
+        hold.lock.write_words(1 - hold.lock.state().in_use, &words);
+        hold.lock.switch();
+        hold.lock.store_epoch(epoch, false);
+        hold.epoch = epoch;
+        let seq = Seq::new(epoch, 1);
+        match hold.write(seq, |db| ended.map_or(Ok(()), |(epoch, place)| db.ended(epoch, place))) {
+            Ok(()) => Ok(seq),
+            Err(Error::Unknown) => Err(Error::Unknown),
+            Err(refused) => {
+                hold.lock.clear();
+                Err(refused)
             }
-            if hold.journal.sync().is_err() {
-                hold.lock.poison();
-                return Err(Error::Poisoned);
-            }
-            // The tail is past the epoch record, which numbers nothing: the copy in use is as it was but for that.
-            let words = Words { tail: hold.journal.tail(), chain: hold.journal.chain(), ..copy };
-            hold.lock.write_words(1 - hold.lock.state().in_use, &words);
-            hold.lock.switch();
-            hold.lock.store_epoch(epoch, false);
-            hold.lock.clear();
-            Ok(())
-        })?;
-        let (seq, ()) = self.transact(|db| ended.map_or(Ok(()), |(epoch, place)| db.ended(epoch, place)))?;
-        Ok(seq)
+        }
     }
 
     /// Whether the commit of `held` is durable: within the session's epoch, once the durable number is not before
@@ -279,6 +300,9 @@ impl<S: System> Hold<S> {
         &mut self,
         write: impl FnOnce(&mut Db<S::File>) -> Result<T, tree::Error>,
     ) -> Result<(Seq, T), Error> {
+        if self.lock.pending_epoch().is_some() {
+            self.begin_pending()?;
+        }
         self.locked(|hold| {
             let copy = hold.ready()?;
             let seq = hold.next(copy.committed);
@@ -310,6 +334,10 @@ impl<S: System> Hold<S> {
         }
         if self.lock.state().in_progress {
             self.mend()?;
+        }
+        // The session's epoch, as whoever began it says.
+        if let Some((epoch, _)) = self.lock.epoch() {
+            self.epoch = epoch;
         }
         let copy = self.lock.words(self.lock.state().in_use);
         self.follow(&copy)?;
