@@ -959,7 +959,8 @@ impl<S: System> Hold<S> {
 
     /// The segment below which a trim may delete, `below` being what the checkpoints allow, kept for the feed's
     /// consumers (`feed.rs`): from the segment of the first commit after the oldest cursor, as the newest commit
-    /// holds the cursors, but never more than the feed's cap of segments behind the tail.
+    /// holds the cursors, but never more than the feed's cap of segments behind the tail for them, and never less
+    /// than the checkpoints keep.
     fn kept_for_cursors(&mut self, below: u64) -> Result<u64, Error> {
         let Some(oldest) = self.tree.cursors(At::Newest)?.into_iter().map(|(_, seq)| seq).min() else {
             return Ok(below);
@@ -976,7 +977,9 @@ impl<S: System> Hold<S> {
                 break;
             }
         }
-        Ok(kept.max(self.journal.tail().segment.saturating_sub(self.feed_cap)))
+        // The cap shortens only what is kept for the cursors: never what the checkpoints keep, which a recovery
+        // that falls back starts from.
+        Ok(kept.max(self.journal.tail().segment.saturating_sub(self.feed_cap)).min(below))
     }
 
     /// Keep the journal for the feed's consumers no more than `segments` behind its tail.
