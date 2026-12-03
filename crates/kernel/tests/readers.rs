@@ -75,6 +75,20 @@ fn a_reader_reads_its_snapshot_whole_whatever_is_committed_after_it() {
     assert_eq!(machine.process().data().expect("it is there").len(), grown, "pages it held are used again");
 }
 
+/// A reader that reads nothing until many commits later reads its snapshot from the file, not from what it had
+/// read: what its slot holds is what keeps those pages from being used again.
+#[test]
+fn a_reader_that_first_reads_after_later_commits_reads_its_snapshot() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    rewrite(&mut hold, 1);
+    let mut reader = hold.read().expect("it starts");
+    for n in 2..16 {
+        rewrite(&mut hold, n);
+    }
+    assert_eq!(reader.read(scan), Ok(rows_of(1)));
+}
+
 #[test]
 fn a_reader_behind_the_newest_whose_lease_has_run_out_is_expired_and_reads_nothing() {
     let machine = Machine::new();
