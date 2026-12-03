@@ -9,6 +9,7 @@ mod claims;
 mod layers;
 mod ledger;
 mod mutants;
+mod rows;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,6 +21,7 @@ cargo xtask <task>
   layers           each crate is listed in xtask/src/layers.rs and sees and depends on only what it says
   claims           the ledger in xtask/src/claims.rs is sound, and docs/claims.md is what it and the tree give
   claims --write   write docs/claims.md
+  rows             no document has a row, a decision or an entry twice, nor a conflict's marks
   gate <stage>     what stage <stage>'s gate still needs";
 
 /// What a task found wrong: nothing, or each problem as a line.
@@ -34,6 +36,7 @@ fn main() -> ExitCode {
         ["layers"] => layers::check(&root, layers::LAYERS),
         ["claims"] => ledger::check(&root, &claims::LEDGER),
         ["claims", "--write"] => ledger::write(&root, &claims::LEDGER),
+        ["rows"] => rows::check(&root),
         ["gate", stage] => match stage.parse() {
             Ok(stage) => ledger::gate(&root, &claims::LEDGER, stage),
             Err(_) => Err(vec![format!("`{stage}` is not a stage number")]),
