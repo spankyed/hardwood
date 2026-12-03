@@ -12,6 +12,10 @@ crates/format/src/catalog.rs: replace << with >>
 crates/format/src/catalog.rs: replace | with ^ in Entry<'s>::read
     why: The two flags have no bit in common, so `|` and `^` of them are one number.
 
+crates/format/src/hash.rs: delete ! in Blake3::update
+    why: Timeout: with the `!` gone, an update of no bytes loops for ever, and the checks of the official vectors give
+    empty updates, so they hang. That is caught in effect; it is listed because a hang is not a failure.
+
 crates/format/src/hash.rs: replace << with >>
     why: `1 << 0` and `1 >> 0` are both 1: the flag's value is the same either way.
 
@@ -40,12 +44,6 @@ crates/format/src/leaf.rs: replace | with ^ in Writer<'p>::push
 
 crates/format/src/lib.rs: replace | with ^ in u64_at
     why: The high word is shifted past the low one, so they share no bit and `|` and `^` are one number.
-
-crates/kernel/src/readers.rs: replace | with ^ in Slot::read
-    why: The epoch's low bits are cleared before they are put in, so `|` and `^` of them are one number.
-
-crates/kernel/src/readers.rs: replace | with ^ in Slot::word (x3)
-    why: The tag, the epoch and the place are in bits of their own, so `|` and `^` of them are one number.
 
 crates/kernel/src/store.rs: replace / with * in Store<F>::bit
     why: A cost. Page n's bit is then looked for in word 64n, which is one to one, so no page is believed on
@@ -95,6 +93,11 @@ crates/kernel/src/tree.rs: replace + with * in Db<F>::settle
     why: A cost. A branch that had another joined to it is settled again as if it were not the end of the tree when
     it is, so the tree's last leaf may be joined to the one before it once: a leaf read and written again.
 
+crates/kernel/src/tree.rs: replace + with * in Db<F>::weight (x3)
+    why: A cost. A branch in memory then weighs more than it would take of a page, so it counts as small less often
+    and is joined to the one before it less often: a branch page more than there need be. No answer changes.
+    account.rs holds a tree thinned all through to the pages its rows need and half again, which this stays in.
+
 crates/kernel/src/tree.rs: replace + with * in Db<F>::write_branches (x2)
     why: As in write_leaves: one equivalent, a branch begun with no entry and given its first by the loop; one a
     timeout, the count of entries never rising.
@@ -107,6 +110,10 @@ crates/kernel/src/tree.rs: replace + with * in evened
     why: A cost. The cut between the last two pages falls one thing earlier, so one page is a row fuller and the
     other a row emptier, or the two are left as they were packed. account.rs holds how full pages are within a
     band this stays in.
+
+crates/kernel/src/tree.rs: replace + with - in Db<F>::weight
+    why: A cost. A branch in memory weighs less than it would take, so it counts as small a little more often and is
+    joined a little more often. No answer changes, and two that do not fit one page are cut in halves again.
 
 crates/kernel/src/tree.rs: replace += with *= in Db<F>::cut
     why: Timeout: the place in the branch does not move on, so the loop over its entries never ends.
