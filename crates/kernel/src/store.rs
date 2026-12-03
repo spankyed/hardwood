@@ -139,6 +139,8 @@ pub struct Store<F: File> {
     /// The pages that have been believed, a bit each.
     believed: Vec<AtomicU64>,
     poisoned: AtomicBool,
+    /// How many pages have been copied out of the file: a read that found the page kept in memory is not one.
+    read: AtomicU64,
 }
 
 /// Whether every byte is zero.
@@ -199,7 +201,7 @@ impl<F: File> Store<F> {
 
     fn over(file: F, header: file::Header, room: u64, next: u64) -> Store<F> {
         let believed = (0..room.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
-        Store { file, header, room, next, believed, poisoned: AtomicBool::new(false) }
+        Store { file, header, room, next, believed, poisoned: AtomicBool::new(false), read: AtomicU64::new(0) }
     }
 
     /// How many bytes a page is.
@@ -307,6 +309,7 @@ impl<F: File> Store<F> {
         }
         let mut bytes = vec![0; self.page_size()];
         self.file.copy_out(at, &mut bytes)?;
+        self.read.fetch_add(1, Ordering::Relaxed);
         let bytes: Rc<[u8]> = bytes.into();
         if !self.is_believed(number) {
             if let Err(why) = page::check(&bytes) {
@@ -323,6 +326,13 @@ impl<F: File> Store<F> {
         }
         kept.keep(number, Rc::clone(&bytes));
         Ok(bytes)
+    }
+
+    /// How many pages have been copied out of the file since the store was opened: what a read that seeks costs
+    /// against one that walks, which a page kept in memory does not count toward.
+    #[must_use]
+    pub fn pages_read(&self) -> u64 {
+        self.read.load(Ordering::Relaxed)
     }
 
     /// Give out `pages` pages one after another, and say which is the first. Nothing is written.

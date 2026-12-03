@@ -198,3 +198,34 @@ fn a_process_writes_after_another_has_grown_the_file() {
     assert!(machine.bytes(Name::Data).expect("there").len() as u64 >= grown);
     assert_eq!(get(&mut early, b"large"), Some(vec![7; 300 << 10]));
 }
+
+/// A process that waits for a commit after the one it has seen hears the next one, whoever makes it, in every
+/// order a seed draws: it sleeps on the wake word and misses no commit.
+#[test]
+fn a_process_waiting_for_a_commit_hears_the_next_one_made_by_another() {
+    use std::sync::{Arc, Mutex};
+    for seed in 0..32 {
+        let machine = Machine::new();
+        let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        let (seen, ()) = maker.transact(|db| db.put(b"t", b"a", b"1").map(|_| ())).expect("it is committed");
+        drop(maker);
+        let heard = Arc::new(Mutex::new(None));
+        let made = Arc::new(Mutex::new(None));
+        let (into, by) = (Arc::clone(&heard), Arc::clone(&made));
+        let parts: Vec<Part> = vec![
+            Box::new(move |process: &mut Process| {
+                let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+                *into.lock().expect("held") = Some(hold.wait_for(seen));
+            }),
+            Box::new(move |process: &mut Process| {
+                let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+                let (seq, ()) = hold.transact(|db| db.put(b"t", b"b", b"2").map(|_| ())).expect("it is committed");
+                *by.lock().expect("held") = Some(seq);
+            }),
+        ];
+        let outcome = schedule::run(&machine, seed, Deaths::None, parts);
+        assert_eq!(outcome.finding, None, "seed {seed}: a waiter that never woke");
+        let made = made.lock().expect("held").expect("it committed");
+        assert_eq!(*heard.lock().expect("held"), Some(Ok(made)), "seed {seed}");
+    }
+}

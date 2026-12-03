@@ -128,8 +128,16 @@ struct State {
     next: u64,
     clock: u64,
     syncing: Syncing,
+    /// What each file's draws begin from, mixed with where it is kept, once a check has said: `None` leaves each
+    /// file's draws as a file's begin.
+    seed: Option<u64>,
     restarts: u64,
+    /// A call to refuse: to a file whose name it says, after how many more such calls.
+    refusing: Option<(Which, u64)>,
 }
+
+/// Which files a call is counted over, by name.
+type Which = fn(Name) -> bool;
 
 /// The machine. Cloned, it is the same machine.
 #[derive(Clone)]
@@ -167,7 +175,9 @@ impl Machine {
             next: 1,
             clock: 0,
             syncing: Syncing::Refused,
+            seed: None,
             restarts: 0,
+            refusing: None,
         };
         Machine { state: Arc::new(Mutex::new(state)), turns }
     }
@@ -183,17 +193,29 @@ impl Machine {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A process starts: it is given a number no process of this database has had, and its own lock file is made.
+    /// A process starts: it is given a number no process of this database has had. Its own lock file is made when
+    /// it first takes its own lock, in the same step: a file there unlocked is a process gone, which another may
+    /// forget, so one must never be there for a process that has not yet taken its lock.
     #[must_use]
     pub fn process(&self) -> Process {
         let mut state = self.state();
         let number = state.next;
         state.next += 1;
         state.processes.insert(number, true);
-        let syncing = state.syncing;
-        let at = state.keep(Stored::new(syncing));
-        state.name(Name::Own(number), Some(at));
         Process { machine: self.clone(), number }
+    }
+
+    /// Draw from `seed` from here, for every file there is and every one made after: which sectors a sync that fails
+    /// as Linux does writes and which it drops (`Syncing::AsLinux`), each file drawing apart from the others. A
+    /// machine not told draws as one told nothing always has, and so the same for every run.
+    pub fn draw_from(&self, seed: u64) {
+        let mut state = self.state();
+        state.seed = Some(seed);
+        for (at, stored) in state.stored.iter_mut().enumerate() {
+            if let Some(stored) = stored {
+                stored.file.draw_from(mixed(seed, at as u64));
+            }
+        }
     }
 
     /// How a sync that fails fails, for every file from here.
@@ -220,6 +242,20 @@ impl Machine {
         let mut state = self.state();
         let at = state.names[&name];
         state.stored[at].as_mut().expect("named files are kept").file.refuse_next(crate::Call::Sync);
+    }
+
+    /// Refuse one call to a file whose name `of` says, of whatever kind the call is (a read, a write, a grow or a
+    /// sync): the one with `after` such calls before it, counted from now over every file `of` says, those made
+    /// later included. `None` takes that back, if it has not come yet. The file refuses it as it refuses any ([`Sim::refuse_next`](crate::Sim::refuse_next)). It
+    /// is how an operation is stopped at each of its calls in turn, when they reach files it makes as it goes.
+    pub fn refuse_after(&self, of: Which, after: Option<u64>) {
+        self.state().refusing = after.map(|after| (of, after));
+    }
+
+    /// Whether a call asked for by [`Machine::refuse_after`] is still to come.
+    #[must_use]
+    pub fn is_to_refuse(&self) -> bool {
+        self.state().refusing.is_some()
     }
 
     /// Whether a process lives.
@@ -360,9 +396,29 @@ impl Machine {
 }
 
 impl State {
-    fn keep(&mut self, stored: Stored) -> usize {
+    /// A call of this kind is made to the file kept at `at`: if it is the one [`Machine::refuse_after`] asked
+    /// for, the file is to refuse it.
+    fn counted(&mut self, at: usize, call: crate::Call) {
+        let Some((of, left)) = self.refusing else { return };
+        let Some(name) = self.names.iter().find(|(_, kept)| **kept == at).map(|(name, _)| *name) else { return };
+        if !of(name) {
+            return;
+        }
+        if left == 0 {
+            self.refusing = None;
+            self.file(at).file.refuse_next(call);
+        } else {
+            self.refusing = Some((of, left - 1));
+        }
+    }
+
+    fn keep(&mut self, mut stored: Stored) -> usize {
+        let at = self.stored.len();
+        if let Some(seed) = self.seed {
+            stored.file.draw_from(mixed(seed, at as u64));
+        }
         self.stored.push(Some(stored));
-        self.stored.len() - 1
+        at
     }
 
     /// Name a file, or take a name away.
@@ -589,6 +645,12 @@ impl System for Process {
                 let mut state = self.machine.state();
                 if state.may(lock, how) {
                     state.locks.entry(lock).or_default().push((self.number, how));
+                    // Its own file is made as its own lock is taken, and is never there unlocked before.
+                    if which == Lock::Own && !state.names.contains_key(&Name::Own(self.number)) {
+                        let syncing = state.syncing;
+                        let at = state.keep(Stored::new(syncing));
+                        state.name(Name::Own(self.number), Some(at));
+                    }
                     return Ok(true);
                 }
                 if !wait {
@@ -672,7 +734,9 @@ impl File for Descriptor {
         if !self.turn() {
             return Err(Fault::Io(EIO));
         }
-        self.machine.state().file(self.at).file.copy_out(at, into)
+        let mut state = self.machine.state();
+        state.counted(self.at, crate::Call::CopyOut);
+        state.file(self.at).file.copy_out(at, into)
     }
 
     /// A process that dies in a write leaves it torn where it was: the sectors the system had taken are written,
@@ -681,6 +745,7 @@ impl File for Descriptor {
         if !self.turn() {
             return Err(Fault::Io(EIO));
         }
+        self.machine.state().counted(self.at, crate::Call::Write);
         let sector = crate::SECTOR as u64;
         let sectors =
             if bytes.is_empty() { 0 } else { ((at + bytes.len() as u64 - 1) / sector - at / sector + 1) as usize };
@@ -708,7 +773,9 @@ impl File for Descriptor {
         if !self.turn() {
             return Err(Fault::Io(EIO));
         }
-        self.machine.state().file(self.at).file.grow(len)
+        let mut state = self.machine.state();
+        state.counted(self.at, crate::Call::Grow);
+        state.file(self.at).file.grow(len)
     }
 
     /// A sync that fails is told to the descriptor that asked and to every other open then, each once: a
@@ -718,6 +785,7 @@ impl File for Descriptor {
             return Err(Fault::Io(EIO));
         }
         let mut state = self.machine.state();
+        state.counted(self.at, crate::Call::Sync);
         let stored = state.file(self.at);
         match stored.file.sync() {
             Err(fault) => {
@@ -806,4 +874,12 @@ impl Shared for Words {
             was
         })
     }
+}
+
+/// A seed and a file's place, mixed: splitmix64, as every draw here.
+fn mixed(seed: u64, at: u64) -> u64 {
+    let mut x = seed ^ at.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }

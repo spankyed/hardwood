@@ -51,6 +51,11 @@ impl Space {
         if pages == 0 {
             return;
         }
+        debug_assert!(
+            self.free.range(..first + pages).next_back().is_none_or(|(&at, &held)| at + held <= first),
+            "pages {first}..{} are given, and some of them are free",
+            first + pages
+        );
         if let Some((&before, &held)) = self.free.range(..first).next_back()
             && before + held == first
         {

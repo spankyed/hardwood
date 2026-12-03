@@ -456,3 +456,33 @@ fn every_commit_takes_its_pages_in_runs() {
          to place apart, {grew} grew the file"
     );
 }
+
+/// Writes that spill what they have in memory once they hold four nodes, so that nearly every write of more than
+/// a leaf spills: answered as the reference answers, and every page accounted for after every operation, a
+/// write open or not, what the open write spilled being its own.
+// holds: tree.matches-reference
+// holds: space.every-page-accounted
+#[test]
+fn writes_that_spill_answer_as_the_reference_and_account_for_every_page_at_every_step() {
+    use hardwood_checks::{Subject, draw};
+
+    hold(|| Kernel::bounded(4096, 4), &Drawing::of(&KINDS), 1..=30, 400, lift);
+    hold(|| Kernel::bounded(4096, 4), &Drawing::nested(&KINDS), 1..=10, 400, lift);
+    hold(|| Kernel::bounded(4096, 4), &Drawing::deep(&KINDS), 1..=2, 4_000, lift);
+    let mut open = 0;
+    for (drawing, seeds, steps) in [
+        (Drawing::of(&KINDS), 1..=10_u64, 400),
+        (Drawing::deep(&KINDS), 1..=2, 3_000),
+        (Drawing::nested(&KINDS), 1..=4, 400),
+    ] {
+        for seed in seeds {
+            let mut kernel = Kernel::bounded(4096, 4);
+            for (step, op) in draw(seed, steps, &drawing, lift).iter().enumerate() {
+                kernel.ask(op).unwrap_or_else(|failed| panic!("seed {seed}, step {step}: {failed}"));
+                open += usize::from(!kernel.db().spilled_pages().is_empty());
+                kernel.account().unwrap_or_else(|what| panic!("seed {seed}, step {step}, {op:?}: {what}"));
+            }
+        }
+    }
+    assert!(open > 200, "only {open} steps had a write that had spilled");
+}
