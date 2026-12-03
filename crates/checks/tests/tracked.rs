@@ -404,7 +404,7 @@ fn on_hundreds_of_trees_the_catalog_s_changes_are_recorded_and_seen() {
     assert!(seen.changed > 100 && seen.unchanged > 100, "{seen:?}");
 }
 
-/// A range delete at every start a tree of a few leaves has, and of several lengths, so that some cut whole leaves
+/// A range delete at every start a tree of a few leaves, or of three levels, has, and of several lengths, so that some cut whole leaves
 /// and subtrees out exactly at their edges, leaving a neighbour that was not rewritten covering their keys: where
 /// the stamps say a range has not changed since the commit before, it has not.
 // holds: stamp.covers-change
@@ -414,13 +414,15 @@ fn a_range_delete_at_every_start_and_length_hides_nothing_from_the_stamps() {
     let key = |n: u64| format!("key/{n:05}").into_bytes();
     let rows = 600_u64;
     let (mut unchanged, mut cases) = (0, 0);
-    for length in [1_u64, 7, 40, 90, 200] {
-        for start in (0..rows - length).step_by(1) {
+    // Rows of 40 bytes make a tree of two levels; of 1,200 bytes, three to a leaf, one of three, whose inner branches
+    // each have a first child whose keys fall to the next when it goes.
+    for (length, value) in [1_u64, 7, 40, 90, 200].into_iter().flat_map(|length| [(length, 40), (length, 1_200)]) {
+        for start in 0..rows - length {
             let mut kernel = Kernel::new(4096);
             let db = kernel.db_mut();
             db.begin().expect("begun");
             for n in 0..rows {
-                db.put(b"t", &key(n), &[n as u8; 40]).expect("put");
+                db.put(b"t", &key(n), &vec![n as u8; value]).expect("put");
             }
             db.commit().expect("committed");
             let since = db.seq(TreeAt::Newest).expect("numbered");
@@ -453,5 +455,7 @@ fn a_range_delete_at_every_start_and_length_hides_nothing_from_the_stamps() {
             }
         }
     }
-    assert!(cases > 2_000 && unchanged > 1_000, "{cases} cases, {unchanged} said unchanged");
+    // An entry whose interval moved is one unit, and a cut moves its neighbours': most ranges near a cut may have
+    // changed. Some are still said not to, and each of those is held to the rows.
+    assert!(cases > 5_000 && unchanged > 100, "{cases} cases, {unchanged} said unchanged");
 }
