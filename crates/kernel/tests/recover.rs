@@ -234,6 +234,9 @@ fn a_database_whose_checkpoints_do_not_verify_is_replayed_whole_or_refused() {
         for page in 1..data.len() / u64::from(PAGE) {
             data.write(page * u64::from(PAGE) + 100, &[0xEE; 8]).expect("it is written");
         }
+        data.sync().expect("it is synced");
+        // A deletion that is not synced can be undone by the loss of power, and the journal is whole then.
+        machine.process().sync_directory().expect("it is synced");
         drop(hold);
         machine.restart(0);
         let opened = Hold::open(machine.process(), WHICH, LEAST);
