@@ -75,7 +75,7 @@ Stage 2 is in progress.
 
 ## Stage 2 · Commit protocol
 
-1 of 19 held.
+2 of 19 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
