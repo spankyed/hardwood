@@ -731,7 +731,6 @@ impl<S: System> Hold<S> {
     ///
     /// [`Error::Poisoned`] and [`Error::Expired`], as a read is refused, and what reading the journal refuses.
     pub fn changes(&mut self, after: Seq) -> Result<Option<Vec<(Seq, tracked::Ranges)>>, Error> {
-        self.in_session()?;
         let committed = self.lock.committed();
         let (database, size) = (self.journal.database(), self.journal.size());
         let mut journal = Journal::open(&mut self.system, database, size)?;
@@ -768,7 +767,7 @@ impl<S: System> Hold<S> {
             Some((first, _)) if first <= after => true,
             Some((first, whole)) => whole && (Some(first) == after.next() || first == Seq::new(1, 1)),
         };
-        // As a read ends: what was read under a flag set since, or a generation moved, is not given.
+        // As a read ends: what was read under a flag set, or a generation moved, is not given.
         self.in_session()?;
         Ok(held.then_some(changes))
     }
