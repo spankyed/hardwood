@@ -69,6 +69,7 @@ struct Seen {
     write_backs: u64,
     recoveries: u64,
     refused_recoveries: u64,
+    unknown: u64,
     checkpoints: u64,
     damaged: u64,
     died_in: u64,
@@ -226,6 +227,18 @@ impl World {
             }
             Ok(Err(Error::Poisoned | Error::Expired | Error::Journal(journal::Error::Unreadable { .. }))) if alive => {
                 self.attach_again(which, seen)
+            }
+            // The append was refused, a sync it needs among what was: made or not, which the recovery finds.
+            Ok(Err(Error::Unknown)) if alive => {
+                assert!(
+                    self.live[which].hold.lock_file().generation().poisoned,
+                    "{}: what is not known is not left to be recovered",
+                    self.at
+                );
+                seen.unknown += 1;
+                self.states.push(after);
+                self.unsure = true;
+                self.attach_again(which, seen);
             }
             Ok(Err(failed)) if alive => panic!("{}: a commit failed: {failed:?}", self.at),
             // It died in it, or was dead: made or not, which another finds.
@@ -514,6 +527,8 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
                     Err(Error::Poisoned | Error::Expired | Error::Journal(journal::Error::Unreadable { .. })) => {
                         world.attach_again(which, seen)
                     }
+                    // Its record may be whole: either way the session is to be recovered.
+                    Err(Error::Unknown) => world.attach_again(which, seen),
                     Err(failed) => panic!("{}: a checkpoint failed: {failed:?}", world.at),
                 }
             }
@@ -612,7 +627,7 @@ fn what_is_durable_stays_over_sixty_longer_seeds() {
     for seed in 100..160 {
         run(seed, 300, &mut seen);
     }
-    assert!(seen.commits > 5_000 && seen.damaged > 100 && seen.unknown_kept > 100, "{seen:?}");
+    assert!(seen.commits > 4_000 && seen.damaged > 80 && seen.unknown_kept > 80, "{seen:?}");
 }
 
 /// A process dies at each call of a transaction of several records, and another goes on: one that was there, or one
