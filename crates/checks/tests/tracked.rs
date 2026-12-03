@@ -404,58 +404,97 @@ fn on_hundreds_of_trees_the_catalog_s_changes_are_recorded_and_seen() {
     assert!(seen.changed > 100 && seen.unchanged > 100, "{seen:?}");
 }
 
+/// A tree of 600 rows, its values `value` bytes, some of its rows taken away in one write as `delete` says, and the
+/// stamps asked around what went. Where they say a range has not changed since the commit before, no row in it was
+/// taken away. Say how many ranges were said unchanged.
+fn swept(
+    value: usize,
+    start: u64,
+    length: u64,
+    delete: impl Fn(&mut tree::Db<hardwood_sim::Sim>, &dyn Fn(u64) -> Vec<u8>),
+) -> usize {
+    use hardwood_kernel::tree::At as TreeAt;
+    const ROWS: u64 = 600;
+    let key = |n: u64| format!("key/{n:05}").into_bytes();
+    let mut kernel = Kernel::new(4096);
+    let db = kernel.db_mut();
+    db.begin().expect("begun");
+    for n in 0..ROWS {
+        db.put(b"t", &key(n), &vec![n as u8; value]).expect("put");
+    }
+    db.commit().expect("committed");
+    let since = db.seq(TreeAt::Newest).expect("numbered");
+    db.begin().expect("begun");
+    delete(db, &key);
+    db.commit().expect("committed");
+    let mut unchanged = 0;
+    let cut = (Bound::Included(key(start)), Bound::Excluded(key(start + length)));
+    let around = [start.saturating_sub(1), start, start + length / 2, start + length - 1, start + length];
+    for n in around {
+        for range in [
+            (Bound::Included(key(n)), Bound::Included(key(n))),
+            (Bound::Excluded(key(n)), Bound::Unbounded),
+            (Bound::Unbounded, Bound::Included(key(n))),
+            cut.clone(),
+        ] {
+            let changed = db.changed_since(TreeAt::Newest, b"t", &range, since).expect("asked");
+            let deleted = (start..start + length).any(|m| within(&key(m), &range));
+            if !changed {
+                unchanged += 1;
+                assert!(!deleted, "taking {length} from {start} of {value}-byte rows: {range:?} is said unchanged");
+            }
+        }
+    }
+    unchanged
+}
+
 /// A range delete at every start of a tree of a few leaves, and of one of three levels, and of several lengths, so
 /// that some cut whole leaves and subtrees out exactly at their edges, leaving a neighbour that was not rewritten
 /// covering their keys: where the stamps say a range has not changed since the commit before, it has not.
 // holds: stamp.covers-change
 #[test]
 fn a_range_delete_at_every_start_and_length_hides_nothing_from_the_stamps() {
-    use hardwood_kernel::tree::At as TreeAt;
-    let key = |n: u64| format!("key/{n:05}").into_bytes();
-    let rows = 600_u64;
     let (mut unchanged, mut cases) = (0, 0);
     // Rows of 40 bytes make a tree of two levels. Rows of 1,200 bytes, three to a leaf, make one of three levels, whose
     // inner branches each have a first child whose keys fall to the next when it goes.
     for (length, value) in [1_u64, 7, 40, 90, 200].into_iter().flat_map(|length| [(length, 40), (length, 1_200)]) {
-        for start in 0..rows - length {
-            let mut kernel = Kernel::new(4096);
-            let db = kernel.db_mut();
-            db.begin().expect("begun");
-            for n in 0..rows {
-                db.put(b"t", &key(n), &vec![n as u8; value]).expect("put");
-            }
-            db.commit().expect("committed");
-            let since = db.seq(TreeAt::Newest).expect("numbered");
-            db.begin().expect("begun");
-            let cut = (Bound::Included(key(start)), Bound::Excluded(key(start + length)));
-            db.delete_range(b"t", &cut).expect("cut");
-            db.commit().expect("committed");
+        for start in 0..600 - length {
+            unchanged += swept(value, start, length, |db, key| {
+                let cut = (Bound::Included(key(start)), Bound::Excluded(key(start + length)));
+                db.delete_range(b"t", &cut).expect("cut");
+            });
             cases += 1;
-            let around = [start.saturating_sub(1), start, start + length / 2, start + length - 1, start + length];
-            for n in around {
-                let deleted = n >= start && n < start + length;
-                for range in [
-                    (Bound::Included(key(n)), Bound::Included(key(n))),
-                    (Bound::Excluded(key(n)), Bound::Unbounded),
-                    (Bound::Unbounded, Bound::Included(key(n))),
-                    cut.clone(),
-                ] {
-                    let changed = db.changed_since(TreeAt::Newest, b"t", &range, since).expect("asked");
-                    let held = |m: u64| within(&key(m), &range) && m >= start && m < start + length;
-                    let any_deleted = (0..rows).any(held);
-                    if !changed {
-                        unchanged += 1;
-                        assert!(
-                            !any_deleted,
-                            "deleting {length} from {start}: {range:?}, which held a key taken away ({deleted}), is \
-                             said not to have changed"
-                        );
-                    }
-                }
-            }
         }
     }
     // An entry whose interval moved is one unit, and a cut moves its neighbours': most ranges near a cut may have
     // changed. Some are still said not to, and each of those is held to the rows.
     assert!(cases > 5_000 && unchanged > 100, "{cases} cases, {unchanged} said unchanged");
+}
+
+/// The same, the rows taken away one key at a time, in the order of their keys, the reverse, and from both ends: a
+/// leaf emptied one row at a time goes when the last does, and what it leaves behind may be the branch's first child.
+// holds: stamp.covers-change
+#[test]
+fn deletes_one_key_at_a_time_from_either_end_hide_nothing_from_the_stamps() {
+    let (mut unchanged, mut cases) = (0, 0);
+    for (length, value) in [7_u64, 83, 90].into_iter().flat_map(|length| [(length, 40), (length, 1_200)]) {
+        let step = if value == 40 { 1 } else { 5 };
+        for start in (0..600 - length).step_by(step) {
+            for order in 0..3 {
+                unchanged += swept(value, start, length, |db, key| {
+                    for at in 0..length {
+                        let n = match order {
+                            0 => start + at,
+                            1 => start + length - 1 - at,
+                            _ if at % 2 == 0 => start + at / 2,
+                            _ => start + length - 1 - at / 2,
+                        };
+                        assert!(db.delete(b"t", &key(n)).expect("deleted"));
+                    }
+                });
+                cases += 1;
+            }
+        }
+    }
+    assert!(cases > 2_000 && unchanged > 100, "{cases} cases, {unchanged} said unchanged");
 }
