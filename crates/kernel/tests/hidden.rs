@@ -348,7 +348,7 @@ fn a_checkpoint_that_lied_is_passed_over_for_good_and_the_next_to_lie_is_covered
         assert_eq!(hold.lock_file().checkpoints(), (third, stands_on));
         let marks = marks(&machine);
         let of = |mark| marks.iter().rposition(|held| *held == mark);
-        assert!(of((true, second)) < of((true, third)), "{marks:?}");
+        assert_eq!(third == second, commits == 0, "taken again of the same commit where there is no other");
         // The first write's epoch record is of what was fallen back to.
         assert_eq!(of((true, second)) < of((false, stands_on)), commits > 0, "{marks:?}");
         let at = root(&hold);
@@ -842,13 +842,24 @@ fn what_was_fallen_back_to_stands_alone_until_the_next() {
 fn of_two_checkpoints_of_one_commit_the_last_counts() {
     let machine = Machine::new();
     let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
-    for round in 0..2 {
-        for n in 0..80 {
-            put(&mut hold, n, round);
-        }
-        hold.checkpoint().expect("a checkpoint").expect("there is something newer");
+    hold.set_lease(u64::MAX / 2);
+    for n in 0..80 {
+        put(&mut hold, n, 1);
     }
+    // A reader holds back what the replay will be given, so that it is laid out elsewhere.
+    let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+    let reader = other.read().expect("it begins");
+    for n in 0..80 {
+        put(&mut hold, n, 2);
+    }
+    hold.checkpoint().expect("a checkpoint").expect("there is something newer");
+    for n in 0..80 {
+        put(&mut hold, n, 3);
+    }
+    hold.checkpoint().expect("a checkpoint").expect("there is something newer");
     let (second, at) = (hold.lock_file().checkpoints().0, root(&hold));
+    drop(reader);
+    closed(&machine, other);
     closed(&machine, hold);
     machine.restart(0);
     lied(&machine, at);
@@ -932,11 +943,10 @@ fn a_checkpoint_is_published_over_what_its_record_says_is_before_it() {
                 Box::new(move |process: &mut Process| {
                     let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
                     for n in 0..4 {
-                        match who {
-                            0 => {
-                                drop(hold.transact(|db| db.put(b"t", &[40 + n], &[n; 100]).map(|_| ())).expect("made"))
-                            }
-                            _ => drop(hold.checkpoint().expect("no sync failed")),
+                        if who == 0 {
+                            hold.transact(|db| db.put(b"t", &[40 + n], &[n; 100]).map(|_| ())).expect("it is made");
+                        } else {
+                            hold.checkpoint().expect("no sync failed");
                         }
                     }
                 })
