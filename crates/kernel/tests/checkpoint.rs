@@ -194,3 +194,82 @@ fn what_passed_the_bound_is_due_two_checkpoints_and_what_a_reader_holds_none() {
         }
     }
 }
+
+/// A process joins, again and again, while another commits and checkpoints, which deletes segments, the two
+/// interleaved at every call in an order a seed draws: a segment found and then deleted before it is opened was
+/// trimmed, and a join is not refused for it. The journal found so is read through to every commit published
+/// before it was looked for: nothing trimmed is taken for its head.
+#[test]
+fn a_process_joins_while_another_trims_the_journal() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use hardwood_kernel::lockfile::LockFile;
+    use hardwood_kernel::system::Lock;
+    use hardwood_sim::machine::Words;
+    use hardwood_sim::schedule::{self, Deaths, Part};
+    let (mut joins, mut under) = (0, 0);
+    for seed in 0..16u64 {
+        let machine = Machine::new();
+        drop(Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made"));
+        let joined = Arc::new(Mutex::new(Vec::new()));
+        let (into, read_into) = (Arc::clone(&joined), Arc::clone(&joined));
+        let done = Arc::new(AtomicBool::new(false));
+        let (over, read_over) = (Arc::clone(&done), Arc::clone(&done));
+        let parts: Vec<Part> = vec![
+            Box::new(move |process: &mut Process| {
+                let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+                // Three commits of a segment each between checkpoints: a trim deletes several segments.
+                for round in 0..4u8 {
+                    for n in 0..3u8 {
+                        let key = [round, n];
+                        hold.transact(|db| db.put(b"t", &key, &[n; 600 << 10]).map(|_| ())).expect("it is committed");
+                    }
+                    hold.checkpoint().expect("it is taken");
+                }
+                done.store(true, Ordering::SeqCst);
+            }),
+            Box::new(move |process: &mut Process| {
+                while !over.load(Ordering::SeqCst) {
+                    let before = process.segments().expect("listed");
+                    let refused = Hold::join(&mut *process, WHICH, LEAST, 1).err();
+                    if refused.is_none() {
+                        // Its own lock let go, as a process that closes does, to join again.
+                        process.unlock(Lock::Own).expect("let go");
+                    }
+                    let after = process.segments().expect("listed");
+                    into.lock().expect("held").push((before.first() != after.first(), refused, true));
+                }
+            }),
+            // Another finds the journal itself and reads it through.
+            Box::new(move |process: &mut Process| {
+                while !read_over.load(Ordering::SeqCst) {
+                    let before = process.segments().expect("listed");
+                    // What is published as it looks for the journal is in it.
+                    let words = process.shared(LockFile::<Words>::WORDS).expect("it is there");
+                    let committed = LockFile::new(words).committed();
+                    let mut journal = Journal::open(&mut *process, WHICH, LEAST).expect("it is found");
+                    let mut reading = journal.read();
+                    let mut last = Seq::NONE;
+                    while let Some((_, record)) = reading.next(&mut *process).expect("the system answers") {
+                        if let Kind::Commit { seq, .. } = record.kind {
+                            last = last.max(seq);
+                        }
+                    }
+                    let after = process.segments().expect("listed");
+                    read_into.lock().expect("held").push((before.first() != after.first(), None, last >= committed));
+                }
+            }),
+        ];
+        let outcome = schedule::run(&machine, seed, Deaths::None, parts);
+        assert_eq!(outcome.finding, None, "seed {seed}");
+        for (trimmed, refused, through) in joined.lock().expect("held").iter() {
+            joins += 1;
+            under += usize::from(*trimmed);
+            assert_eq!(*refused, None, "seed {seed}: a join refused while the journal was trimmed");
+            assert!(*through, "seed {seed}: the journal found is read through to what was published before");
+        }
+    }
+    eprintln!("{joins} joins and readings, {under} with a trim inside");
+    assert!(under > 0);
+}

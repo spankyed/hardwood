@@ -355,6 +355,103 @@ fn a_change_at_the_end_or_the_start_of_a_range_is_seen() {
     assert!(said_no > 100, "only {said_no} ranges far from the change were said unchanged");
 }
 
+/// A range that ends before the first key of a leaf is not changed by a change of that key, the leaf being one the
+/// range does not reach.
+#[test]
+fn a_change_of_the_key_a_range_ends_before_is_not_in_it() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    let key = |n: u32| format!("k{n:04}").into_bytes();
+    db.begin().expect("no write is open");
+    for n in 0..600 {
+        db.put(b"t", &key(n), &[7; 40]).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    let mut said_no = 0;
+    for n in 10..600 {
+        let since = db.seq(At::Newest).expect("it is there");
+        db.begin().expect("no write is open");
+        db.put(b"t", &key(n), &[8; 40]).expect("it is put");
+        db.commit().expect("it is committed");
+        let before = (Bound::Included(key(n - 5)), Bound::Excluded(key(n)));
+        said_no += usize::from(db.changed_since(At::Newest, b"t", &before, since) == Ok(false));
+    }
+    // The keys that begin a leaf, all but those whose leaf's separator is shorter than they are.
+    assert!(said_no >= 4, "only {said_no} ranges that end where a changed leaf begins were said unchanged");
+}
+
+/// Keys deleted one by one, until leaves hold nothing and go: a range of what was there is changed, whichever entry
+/// their keys fall to, the next one's too where what went was a branch's first.
+#[test]
+fn keys_deleted_one_by_one_are_seen_by_the_stamps() {
+    let key = |n: u32| format!("k{n:05}").into_bytes();
+    // Every length at the front, one of which is of just the first leaf's rows, and runs in the middle.
+    let front = (1..140).map(|len| (600_u32, 0_u32, len));
+    let within = [(600, 1, 290), (600, 70, 75), (600, 300, 290), (9000, 0, 290), (9000, 2500, 290), (9000, 6000, 75)];
+    for (rows, start, len) in front.chain(within) {
+        let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+        db.begin().expect("no write is open");
+        for n in 0..rows {
+            db.put(b"t", &key(n), &[7; 40]).expect("it is put");
+        }
+        db.commit().expect("it is committed");
+        let since = db.seq(At::Newest).expect("it is there");
+        db.begin().expect("no write is open");
+        for n in start..start + len {
+            assert_eq!(db.delete(b"t", &key(n)), Ok(true));
+        }
+        db.commit().expect("it is committed");
+        for n in (start..start + len).step_by(5) {
+            let range = (Bound::Included(key(n)), Bound::Included(key(n)));
+            let changed = db.changed_since(At::Newest, b"t", &range, since);
+            assert_eq!(changed, Ok(true), "{rows} rows, {len} from {start}: the key {n} was there");
+        }
+    }
+}
+
+/// A writer killed at each call of a commit: what is read of the journal is of the commits published, and not one
+/// whose record is there and whose number is not.
+#[test]
+fn a_record_past_the_committed_number_is_not_read_as_a_commit() {
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    use hardwood_sim::machine::{Machine, Process};
+    use hardwood_sim::schedule::{self, Deaths, Ended, Part};
+    let (mut unpublished, mut published) = (0, 0);
+    for call in 0.. {
+        let machine = Machine::new();
+        let mut watcher = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
+        let (seen, ()) = watcher.transact(|db| db.put(b"t", b"a", b"1").map(|_| ())).expect("it is committed");
+        let part: Part = Box::new(|process: &mut Process| {
+            let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+            hold.transact(|db| db.put(b"t", b"b", b"2").map(|_| ())).expect("it is committed");
+        });
+        let outcome = schedule::run(&machine, 1, Deaths::At { nth: 0, call }, vec![part]);
+        let died = matches!(outcome.ended.values().next().expect("it ran"), Ended::Died(_));
+        let committed = watcher.lock_file().committed();
+        let whole = {
+            let mut process = machine.process();
+            let mut journal = hardwood_kernel::journal::Journal::open(&mut process, WHICH, LEAST).expect("found");
+            let mut reading = journal.read();
+            let mut newest = seen;
+            while let Some((_, record)) = reading.next(&mut process).expect("it is read") {
+                if let hardwood_format::journal::Kind::Commit { seq, .. } = record.kind {
+                    newest = newest.max(seq);
+                }
+            }
+            newest
+        };
+        let changes = watcher.changes(seen).expect("read").expect("every commit after it is there");
+        let newest = changes.last().map_or(seen, |(seq, _)| *seq);
+        assert_eq!(newest, committed, "killed at call {call}");
+        unpublished += usize::from(whole > committed);
+        published += usize::from(committed > seen);
+        if !died {
+            break;
+        }
+    }
+    assert!(unpublished > 0 && published > 0, "{unpublished} with a record unpublished, {published} published");
+}
+
 /// A tree made, or swapped in, by the commit asked about and left alone after is unchanged since it: what changed
 /// it is that commit, not one after.
 #[test]

@@ -11,7 +11,7 @@ use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Durability, Error, Hold};
 use hardwood_kernel::journal::LEAST;
 use hardwood_kernel::readers::{self, Slot};
-use hardwood_kernel::system::{File, Shared, System};
+use hardwood_kernel::system::{File, How, Lock, Shared, System};
 use hardwood_kernel::tree::At;
 use hardwood_sim::machine::{Machine, Process};
 use hardwood_sim::schedule::{self, Deaths, Part};
@@ -150,6 +150,8 @@ fn a_writer_gives_a_starting_reader_the_newest_commit() {
     // A reader in another process, stopped between its mark and its swap.
     let mut process = machine.process();
     let me = process.me();
+    // A process's own file is there once it holds its own lock, as every process that attaches does.
+    process.lock(Lock::Own, How::Exclusive, true).expect("it is taken");
     let slots = process.slots(me, 0, readers::WORDS).expect("asked").expect("made");
     slots.store(1, 0);
     slots.store(0, Slot::Pending.word());
@@ -172,6 +174,8 @@ fn a_reader_takes_what_it_was_given_or_begins_again() {
     let machine = Machine::new();
     let mut process = machine.process();
     let me = process.me();
+    // A process's own file is there once it holds its own lock, as every process that attaches does.
+    process.lock(Lock::Own, How::Exclusive, true).expect("it is taken");
     let slots = process.slots(me, 0, readers::WORDS).expect("asked").expect("made");
     let (loaded, given) = (Seq::new(1, 3), Seq::new(1, 4));
     let give = |slots: &dyn Shared| {

@@ -166,6 +166,45 @@ pub fn in_runs(taken: &Taken) -> Result<(), String> {
     Ok(())
 }
 
+/// Hold where a commit put its space to the rule for it: written last, in as many pages as the space then
+/// needed, at the head of the smallest free extent that held it (the lowest of those as small), or past the end
+/// of the file if none was large enough.
+///
+/// The space as it was then is not what was free when the commit began: a commit also frees, as it goes, what
+/// earlier commits dropped whole and it has now read. So it is taken from what the space says of itself, which
+/// the accounting holds to the file: its free extents, with its own pages given back to the one they came from.
+///
+/// # Errors
+///
+/// Where it was put, if the rule put it elsewhere.
+pub fn space_placed(end_before: u64, free_after: &[(u64, u64)], space: (u64, u64)) -> Result<(), String> {
+    let (first, pages) = space;
+    // The extent it was taken from: its own pages and what was left after them.
+    let rest = free_after.iter().find(|(at, _)| *at == first + pages).map_or(0, |(_, held)| *held);
+    let taken_from = (first, pages + rest);
+    let others = free_after.iter().copied().filter(|(at, _)| *at != first + pages);
+    let smaller =
+        others.filter(|(_, held)| *held >= pages).find(|(at, held)| (*held, *at) < (taken_from.1, taken_from.0));
+    if first >= end_before {
+        // Past the end: only if nothing free held it. A commit's pages taken past the end and not written are
+        // given back as free there, and the space may rightly go into them; that would read here as past the
+        // end with an extent free. It would fail this, loudly, and has not in any run.
+        return match free_after.iter().find(|(_, held)| *held >= pages) {
+            Some((at, held)) => Err(format!(
+                "the commit's space of {pages} pages went past the end, at page {first}, with {held} free at {at}"
+            )),
+            None => Ok(()),
+        };
+    }
+    match smaller {
+        Some((at, held)) => Err(format!(
+            "the commit's space of {pages} pages is at page {first}, in an extent of {}, and one of {held} at {at} held it",
+            taken_from.1
+        )),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Taken, in_runs};
