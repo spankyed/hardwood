@@ -736,7 +736,6 @@ impl<S: System> Hold<S> {
                 Kind::Seal { .. } => {}
                 Kind::Commit { seq, .. } if seq <= committed => {
                     first.get_or_insert((seq, ended));
-                    ended = true;
                     parts.extend(done);
                     let all = core::mem::take(&mut parts);
                     if seq > after {
