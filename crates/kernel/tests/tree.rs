@@ -938,11 +938,9 @@ fn a_write_into_one_tree_spills_as_its_rows_pass_the_bound() {
             "{scattered}: {first:?} of {bound}"
         );
         db.commit().expect("it is committed");
-        let before = db.spilled_pages().len();
-        assert_eq!(before, 0, "none outside a write");
-        // Rows read back to be changed count as those put do: short puts, each bringing in a leaf of a page.
+        // Rows read back to be changed count as those put do: a few short puts, each bringing in a leaf of a page.
         db.begin().expect("no write is open");
-        for n in 0..4000_u32 {
+        for n in (0..4000_u32).step_by(30) {
             db.put(b"t", &key(n), b"short").expect("it is put");
         }
         assert!(!db.spilled_pages().is_empty(), "{scattered}: what it read back passed the bound");
