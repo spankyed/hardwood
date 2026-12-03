@@ -62,7 +62,7 @@ fn the_journal_is_kept_for_the_oldest_cursor() {
             named = [(b"one", commits[4]), (b"two", commits[1])];
         }
         for (name, seq) in named {
-            hold.transact(|db| db.advance(name, seq)).expect("it is committed");
+            hold.transact(|db| db.advance(name, None, seq)).expect("it is committed");
         }
         let kept = segment_of(&machine, commits[1]);
         trims(&mut hold);
@@ -84,7 +84,7 @@ fn the_commit_at_the_cursor_is_not_itself_kept() {
                 db.put(b"t", &[n], &[n; 600 << 10])?;
             }
             let seq = db.seq(At::Writing)?;
-            db.advance(b"projection", seq)
+            db.advance(b"projection", None, seq)
         })
         .expect("it is committed");
     large(&mut hold, 1);
@@ -102,7 +102,7 @@ fn a_cursor_past_the_cap_is_kept_for_to_the_cap_and_no_further() {
         let (machine, mut hold) = made();
         hold.set_feed_cap(cap);
         let seq = large(&mut hold, 0);
-        hold.transact(|db| db.advance(b"projection", seq)).expect("it is committed");
+        hold.transact(|db| db.advance(b"projection", None, seq)).expect("it is committed");
         for n in 1..12u8 {
             large(&mut hold, n);
         }
@@ -130,7 +130,7 @@ fn a_cursor_registered_as_a_checkpoint_is_under_way_is_kept_for() {
             if call == Call::Locking(Lock::Writer) && counting.get() {
                 asked.set(asked.get() + 1);
                 if asked.get() == step {
-                    other.transact(|db| db.advance(b"late", early)).expect("it is committed");
+                    other.transact(|db| db.advance(b"late", None, early)).expect("it is committed");
                 }
             }
         });
@@ -154,7 +154,7 @@ fn a_cursor_registered_as_a_checkpoint_is_under_way_is_kept_for() {
 fn what_is_left_of_a_commit_the_journal_begins_inside_is_not_kept() {
     let (machine, mut hold) = made();
     let behind = large(&mut hold, 0);
-    hold.transact(|db| db.advance(b"behind", behind)).expect("it is committed");
+    hold.transact(|db| db.advance(b"behind", None, behind)).expect("it is committed");
     let (cut, ()) = hold
         .transact(|db| {
             for n in 10..18u8 {
@@ -173,7 +173,7 @@ fn what_is_left_of_a_commit_the_journal_begins_inside_is_not_kept() {
     assert!(begins < ends && hold.changes(behind).expect("read").is_none(), "it begins inside: {begins}, {ends}");
     // A consumer at that commit, and the cap out of the way: what it needs, and no more.
     hold.set_feed_cap(1000);
-    hold.transact(|db| db.advance(b"other", cut)).expect("it is committed");
+    hold.transact(|db| db.advance(b"other", None, cut)).expect("it is committed");
     large(&mut hold, 2);
     trims(&mut hold);
     assert_eq!(first_kept(&machine), ends);

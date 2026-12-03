@@ -494,7 +494,7 @@ fn a_registered_cursor_keeps_the_journal_after_it_up_to_the_cap() {
         }
         let (cursor, ()) = hold.transact(|db| db.put(b"t", b"first", b"v").map(|_| ())).expect("it is committed");
         if registered {
-            hold.transact(|db| db.advance(b"projection", cursor)).expect("it is committed");
+            hold.transact(|db| db.advance(b"projection", None, cursor)).expect("it is committed");
         }
         for n in 0..4u8 {
             hold.transact(|db| {
@@ -582,7 +582,7 @@ fn the_feed_cap_never_trims_what_the_checkpoints_keep() {
     let mut hold = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
     hold.set_feed_cap(0);
     let (first, ()) = hold.transact(|db| db.put(b"t", b"first", b"v").map(|_| ())).expect("it is committed");
-    hold.transact(|db| db.advance(b"projection", first)).expect("it is committed");
+    hold.transact(|db| db.advance(b"projection", None, first)).expect("it is committed");
     let mut last = first;
     for round in 0..2u8 {
         for n in 0..12u8 {
@@ -625,7 +625,7 @@ fn a_cursor_keeps_the_whole_of_the_commit_after_it() {
     let (cursor, ()) = hold
         .transact(|db| {
             let seq = db.seq(At::Writing)?;
-            db.advance(b"projection", seq)
+            db.advance(b"projection", None, seq)
         })
         .expect("it is committed");
     let (large, ()) = hold
@@ -665,7 +665,7 @@ fn a_cursor_keeps_nothing_before_the_commit_after_it() {
     let (cursor, ()) = hold
         .transact(|db| {
             let seq = db.seq(At::Writing)?;
-            db.advance(b"projection", seq)
+            db.advance(b"projection", None, seq)
         })
         .expect("it is committed");
     let head = *hold.system().segments().expect("listed").first().expect("there is one");
