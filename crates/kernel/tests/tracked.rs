@@ -424,3 +424,45 @@ fn a_range_delete_that_cuts_whole_leaves_is_seen_by_the_stamps() {
         }
     }
 }
+
+/// The feed's cap shortens only what is kept for the cursors, never what the checkpoints keep: with a cap of no
+/// segments, the previous checkpoint's segment and every commit after it are still there, and a recovery that falls
+/// back to it comes to the newest commit.
+#[test]
+fn the_feed_cap_never_trims_what_the_checkpoints_keep() {
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    use hardwood_kernel::system::System;
+    use hardwood_sim::machine::Machine;
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
+    hold.set_feed_cap(0);
+    let (first, ()) = hold.transact(|db| db.put(b"t", b"first", b"v").map(|_| ())).expect("it is committed");
+    hold.transact(|db| db.advance(b"projection", first)).expect("it is committed");
+    let mut last = first;
+    for round in 0..2u8 {
+        for n in 0..12u8 {
+            last = hold.transact(|db| db.put(b"t", &[round, n], &vec![n; 300 << 10]).map(|_| ())).expect("committed").0;
+        }
+        hold.checkpoint().expect("it is taken");
+    }
+    let (_, previous) = hold.lock_file().checkpoint_places();
+    let kept = hold.system().segments().expect("listed");
+    assert!(
+        kept.contains(&previous.segment),
+        "the previous checkpoint's segment {} is kept: {kept:?}",
+        previous.segment
+    );
+    // The newest checkpoint's tree, damaged: recovery falls back to the previous and replays to the newest commit.
+    let words = hold.lock_file().words(hold.lock_file().state().in_use);
+    let root = words.catalog.expect("it has trees").0.page.get();
+    let rows = hold.tree().scan(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded), false, usize::MAX);
+    let mut data = machine.process().data().expect("it is there");
+    hardwood_kernel::system::File::write(&mut data, root * 4096 + 100, &[0xEE; 8]).expect("it is written");
+    hardwood_kernel::system::File::sync(&mut data).expect("it syncs");
+    drop(hold);
+    machine.restart(0);
+    let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it falls back and recovers");
+    assert_eq!(opened.lock_file().committed(), last);
+    assert_eq!(opened.tree().scan(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded), false, usize::MAX), rows);
+}
