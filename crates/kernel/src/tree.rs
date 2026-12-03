@@ -1308,7 +1308,12 @@ impl<F: File> Db<F> {
             // In memory: written by the write that is open, after every commit.
             return Ok(true);
         };
-        if child.stamp <= since && child.interval <= since {
+        // The keys the entry covers changed: it is one unit, and what lies under it says nothing of the keys that
+        // came to it, which lie past what its pages cover.
+        if child.interval > since {
+            return Ok(true);
+        }
+        if child.stamp <= since {
             return Ok(false);
         }
         if level <= 1 {
@@ -2452,13 +2457,30 @@ impl<F: File> Db<F> {
         layout: Layout,
         last: bool,
     ) -> Result<Vec<(Bytes, Under)>, Error> {
-        let mut below = Vec::new();
+        let mut below: Vec<(Bytes, Under)> = Vec::new();
+        // Whether a child that held nothing came first: the keys it covered fall to the next written.
+        let mut emptied_first = false;
         for (at, (separator, child)) in entries.iter().enumerate() {
             // The first thing written is under the fence, whatever separator its entry had: what was first may
             // hold nothing now.
             let fence = if below.is_empty() { fence } else { separator.as_slice() };
             let last = last && at + 1 == entries.len();
-            below.extend(self.write_out(child, fence, seq, layout, last)?);
+            let written = self.write_out(child, fence, seq, layout, last)?;
+            if written.is_empty() {
+                // It holds nothing and goes: the keys it covered are the entry's before it now, or the next's if it
+                // was first, and that entry's interval moves, though its page may not be written.
+                match below.last_mut() {
+                    Some((_, under)) => under.child.interval = seq,
+                    None => emptied_first = true,
+                }
+                continue;
+            }
+            let from = below.len();
+            below.extend(written);
+            if emptied_first {
+                below[from].1.child.interval = seq;
+                emptied_first = false;
+            }
         }
         Ok(below)
     }
