@@ -1347,6 +1347,22 @@ impl<F: File> Db<F> {
         Ok(false)
     }
 
+    /// Whether commit `seq` is of the history the open write builds on, the write's own among it: not if a recovery
+    /// lost it, and not if it is not made yet. Of the write's epoch that is every commit up to the write, and of one
+    /// before it those up to where it ended.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`], and what reading where the epochs ended refuses.
+    pub fn holds(&mut self, seq: Seq) -> Result<bool, Error> {
+        let write = self.write.as_ref().ok_or(Error::NoWrite)?.seq;
+        if seq == Seq::NONE || seq.epoch() == write.epoch() {
+            return Ok(seq <= write);
+        }
+        let ended = |(epoch, place, _): &(u32, u32, u32)| *epoch == seq.epoch() && seq.place() <= *place;
+        Ok(self.ends(At::Writing)?.iter().any(ended))
+    }
+
     /// Move the cursor of the consumer `name` from `after`, where the consumer read it, none if it had none, to `seq`,
     /// in the write that is open: in the same commit as what the consumer derived from the commits up to it. Refused,
     /// the write is to be given up, with what was derived, and the consumer reads again from the cursor there is
@@ -1356,7 +1372,6 @@ impl<F: File> Db<F> {
     ///
     /// [`Error::CursorMoved`] and [`Error::NotInHistory`], and as [`Db::put`].
     pub fn advance(&mut self, name: &[u8], after: Option<Seq>, seq: Seq) -> Result<(), Error> {
-        let write = self.write.as_ref().ok_or(Error::NoWrite)?.seq;
         let held = self.get(At::Writing, CURSORS, name);
         let held = match held {
             Err(Error::NoSuchTree) => None,
@@ -1365,14 +1380,7 @@ impl<F: File> Db<F> {
         if held.as_deref() != after.map(Seq::to_bytes).as_ref().map(<[u8; 8]>::as_slice) {
             return Err(Error::CursorMoved);
         }
-        // Of this epoch, every commit up to the write is of its history; of one before, those up to where it ended.
-        let ended = |(epoch, place, _): &(u32, u32, u32)| *epoch == seq.epoch() && seq.place() <= *place;
-        let in_history = if seq.epoch() == write.epoch() {
-            seq <= write
-        } else {
-            seq == Seq::NONE || self.ends(At::Writing)?.iter().any(ended)
-        };
-        if !in_history {
+        if !self.holds(seq)? {
             return Err(Error::NotInHistory { seq });
         }
         self.put(CURSORS, name, &seq.to_bytes()).map(|_| ())

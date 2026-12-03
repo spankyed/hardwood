@@ -65,6 +65,8 @@ fn what_was_derived_from_a_lost_commit_is_not_kept() {
     assert_eq!(read.last().map(|(seq, _)| *seq), Some(lost), "the consumer read it");
     let mut maker = loses(&machine, maker, writer, lost);
     let mut consumer = joined(&machine);
+    let held = consumer.transact(|db| Ok((db.holds(synced)?, db.holds(lost)?))).expect("it is asked").1;
+    assert_eq!(held, (true, false), "a write can ask of what its caller read");
     let refused = Error::Tree(tree::Error::NotInHistory { seq: lost });
     assert_eq!(stores(&mut consumer, b"of the lost", None, lost), Err(refused));
     assert_eq!((cursor(&mut consumer), derived(&mut consumer)), (None, None), "the write is given up");
@@ -130,7 +132,14 @@ fn a_cursor_is_put_at_commits_of_the_write_s_history_and_at_no_other() {
     put(&mut hold, b"c");
     let epoch = hold.lock_file().committed().epoch();
     assert!(epoch > ended.epoch(), "another session");
-    let mut at = |seq: Seq| hold.transact(|db| db.advance(&seq.to_bytes(), None, seq)).map(|_| ());
+    // What a write holds is what it puts a cursor at.
+    let mut at = |seq: Seq| {
+        let moved = hold.transact(|db| db.advance(&seq.to_bytes(), None, seq)).map(|_| ());
+        let held = hold.transact(|db| db.holds(seq)).expect("it is asked").1;
+        assert_eq!(held, moved.is_ok(), "{seq:?}");
+        moved
+    };
+    assert_eq!(at(Seq::NONE), Ok(()), "before any commit");
     let refused = |seq| Err(Error::Tree(tree::Error::NotInHistory { seq }));
     assert_eq!(at(ended), Ok(()), "the last of the epoch before");
     assert_eq!(at(Seq::new(ended.epoch(), 1)), Ok(()));
