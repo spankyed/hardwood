@@ -128,6 +128,9 @@ struct State {
     next: u64,
     clock: u64,
     syncing: Syncing,
+    /// What each file's draws begin from, mixed with where it is kept, once a check has said: `None` leaves each
+    /// file's draws as a file's begin.
+    seed: Option<u64>,
     restarts: u64,
     /// A call to refuse: to a file whose name it says, after how many more such calls.
     refusing: Option<(Which, u64)>,
@@ -172,6 +175,7 @@ impl Machine {
             next: 1,
             clock: 0,
             syncing: Syncing::Refused,
+            seed: None,
             restarts: 0,
             refusing: None,
         };
@@ -189,17 +193,29 @@ impl Machine {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A process starts: it is given a number no process of this database has had, and its own lock file is made.
+    /// A process starts: it is given a number no process of this database has had. Its own lock file is made when
+    /// it first takes its own lock, in the same step: a file there unlocked is a process gone, which another may
+    /// forget, so one must never be there for a process that has not yet taken its lock.
     #[must_use]
     pub fn process(&self) -> Process {
         let mut state = self.state();
         let number = state.next;
         state.next += 1;
         state.processes.insert(number, true);
-        let syncing = state.syncing;
-        let at = state.keep(Stored::new(syncing));
-        state.name(Name::Own(number), Some(at));
         Process { machine: self.clone(), number }
+    }
+
+    /// Draw from `seed` from here, for every file there is and every one made after: which sectors a sync that fails
+    /// as Linux does writes and which it drops (`Syncing::AsLinux`), each file drawing apart from the others. A
+    /// machine not told draws as one told nothing always has, and so the same for every run.
+    pub fn draw_from(&self, seed: u64) {
+        let mut state = self.state();
+        state.seed = Some(seed);
+        for (at, stored) in state.stored.iter_mut().enumerate() {
+            if let Some(stored) = stored {
+                stored.file.draw_from(mixed(seed, at as u64));
+            }
+        }
     }
 
     /// How a sync that fails fails, for every file from here.
@@ -208,6 +224,16 @@ impl Machine {
         state.syncing = syncing;
         for stored in state.stored.iter_mut().flatten() {
             stored.file.sync_as(syncing);
+        }
+    }
+
+    /// The system lets go of what it held of the file of this name and had not written: a sector a failed sync
+    /// marked clean without writing it is read from here, through every descriptor, as the medium has it. What was
+    /// written and not given up on is as it was. Nothing, for a file that is not there.
+    pub fn evict(&self, name: Name) {
+        let mut state = self.state();
+        if let Some(at) = state.names.get(&name).copied() {
+            state.stored[at].as_mut().expect("named files are kept").file.evict();
         }
     }
 
@@ -386,9 +412,13 @@ impl State {
         }
     }
 
-    fn keep(&mut self, stored: Stored) -> usize {
+    fn keep(&mut self, mut stored: Stored) -> usize {
+        let at = self.stored.len();
+        if let Some(seed) = self.seed {
+            stored.file.draw_from(mixed(seed, at as u64));
+        }
         self.stored.push(Some(stored));
-        self.stored.len() - 1
+        at
     }
 
     /// Name a file, or take a name away.
@@ -615,6 +645,12 @@ impl System for Process {
                 let mut state = self.machine.state();
                 if state.may(lock, how) {
                     state.locks.entry(lock).or_default().push((self.number, how));
+                    // Its own file is made as its own lock is taken, and is never there unlocked before.
+                    if which == Lock::Own && !state.names.contains_key(&Name::Own(self.number)) {
+                        let syncing = state.syncing;
+                        let at = state.keep(Stored::new(syncing));
+                        state.name(Name::Own(self.number), Some(at));
+                    }
                     return Ok(true);
                 }
                 if !wait {
@@ -838,4 +874,12 @@ impl Shared for Words {
             was
         })
     }
+}
+
+/// A seed and a file's place, mixed: splitmix64, as every draw here.
+fn mixed(seed: u64, at: u64) -> u64 {
+    let mut x = seed ^ at.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
