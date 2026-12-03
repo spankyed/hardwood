@@ -913,3 +913,97 @@ fn a_spill_whose_branches_give_way_frees_what_it_wrote_for_them() {
     assert_eq!(db.verify(Seq::NONE), Ok(()));
     assert_eq!(db.count(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(10));
 }
+
+/// A write into one new tree holds it in memory as one leaf, however many rows it is: it is spilled as its rows pass
+/// the bound, in order or scattered, of puts or of rows read back to be changed, and no more than an eighth of the
+/// bound and one operation late.
+#[test]
+fn a_write_into_one_tree_spills_as_its_rows_pass_the_bound() {
+    const PAGES: usize = 64;
+    for scattered in [false, true] {
+        let mut db = made(Sim::new());
+        db.set_bound(PAGES);
+        db.begin().expect("no write is open");
+        let key = |n: u32| (if scattered { n.wrapping_mul(2_654_435_761) } else { n }).to_be_bytes();
+        let mut first = None;
+        for n in 0..4000_u32 {
+            db.put(b"t", &key(n), &[n as u8; 100]).expect("it is put");
+            if first.is_none() && !db.spilled_pages().is_empty() {
+                first = Some(n as usize * 104);
+            }
+        }
+        let (bound, late) = (PAGES * 4096, PAGES * 4096 / 8 + 104);
+        assert!(
+            first.is_some_and(|bytes| (bound..=bound + late).contains(&bytes)),
+            "{scattered}: {first:?} of {bound}"
+        );
+        db.commit().expect("it is committed");
+        // Rows read back to be changed count as those put do: a few short puts, each bringing in a leaf of a page.
+        db.set_bound(16);
+        db.begin().expect("no write is open");
+        for n in (0..4000_u32).step_by(30) {
+            db.put(b"t", &key(n), b"short").expect("it is put");
+        }
+        assert!(!db.spilled_pages().is_empty(), "{scattered}: what it read back passed the bound");
+        db.commit().expect("it is committed");
+        db.forget();
+        assert_eq!(db.verify(Seq::NONE), Ok(()));
+        assert_eq!(db.count(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(4000));
+    }
+}
+
+/// Tens of megabytes put in one write into one new tree, at the bound there is: it spills, and what it has in memory
+/// never passes the bound by more than an eighth and what one operation brings, whatever order the keys come in, of
+/// small values and of values near the most a record holds; and the rows read in the write and once committed are
+/// those put.
+#[test]
+fn a_write_of_tens_of_megabytes_keeps_to_the_bound_there_is() {
+    use hardwood_kernel::tree::BOUND;
+    for (count, size) in [(40_000_u32, 1000_usize), (60, 900 << 10)] {
+        for scattered in [false, true] {
+            let case = format!("{count} of {size}, scattered {scattered}");
+            let mut db = made(Sim::new());
+            db.begin().expect("no write is open");
+            let key = |n: u32| (if scattered { n.wrapping_mul(2_654_435_761) } else { n }).to_be_bytes();
+            let value = |n: u32| vec![(n % 251) as u8; size];
+            let (mut spilled, mut most) = (0, 0);
+            for n in 0..count {
+                db.put(b"t", &key(n), &value(n)).expect("it is put");
+                spilled = spilled.max(db.spilled_pages().len());
+                // Asking is a walk of every row: of the small ones it is asked now and then.
+                if size > 4096 || n % 32 == 0 {
+                    most = most.max(db.held_pages());
+                }
+            }
+            assert!(spilled > 0, "{case}: it spilled");
+            let late = BOUND / 8 + size / 4096 + 1;
+            assert!(most <= BOUND + late, "{case}: {most} pages in memory, of a bound of {BOUND}");
+            assert!(most > BOUND / 2, "{case}: {most} pages in memory, and no sooner than it need be");
+            let mut rows: Vec<_> = (0..count).map(|n| (key(n).to_vec(), value(n))).collect();
+            rows.sort();
+            let all = (Bound::Unbounded, Bound::Unbounded);
+            assert!(db.scan(At::Writing, b"t", &all, false, usize::MAX).as_ref() == Ok(&rows), "{case}: in the write");
+            db.commit().expect("it is committed");
+            db.forget();
+            assert!(db.scan(At::Newest, b"t", &all, false, usize::MAX).as_ref() == Ok(&rows), "{case}: committed");
+            assert_eq!(db.verify(Seq::NONE), Ok(()), "{case}");
+        }
+    }
+}
+
+/// A leaf past the bound is counted after the put that brings it past, whichever put of the write that is.
+#[test]
+fn what_passes_the_bound_is_counted_by_the_operation_that_passes_it() {
+    for before in 0..70_u32 {
+        let mut db = made(Sim::new());
+        db.set_bound(64);
+        db.begin().expect("no write is open");
+        for n in 0..before {
+            db.put(b"t", &n.to_be_bytes(), b"v").expect("it is put");
+        }
+        assert!(db.spilled_pages().is_empty());
+        db.put(b"t", b"large", &vec![1; 65 * 4096]).expect("it is put");
+        assert!(!db.spilled_pages().is_empty(), "after {before}");
+        assert_eq!(db.held_pages(), 0, "after {before}");
+    }
+}
