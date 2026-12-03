@@ -290,7 +290,7 @@ fn a_rebuild_in_a_write_names_the_commit_it_read() {
     // The rebuild: every note, read in the write that stores the cursor.
     let ((rebuilt, at), _) = db
         .write(|tx| {
-            let notes = [tx.get(b"notes", b"a")?, tx.get(b"notes", b"b")?].iter().flatten().count() as u64;
+            let notes = tx.scan(b"notes", &(Bound::Unbounded, Bound::Unbounded), false, usize::MAX)?.len() as u64;
             tx.put(b"derived", b"count", &notes.to_le_bytes())?;
             let at = tx.reads_from()?;
             tx.advance(b"counter", at)?;
@@ -304,5 +304,38 @@ fn a_rebuild_in_a_write_names_the_commit_it_read() {
     // From there the consumer is given its own commit and nothing it rebuilt.
     let changes = db.changes(made.seq).expect("read").expect("the journal holds them");
     assert_eq!(changes.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A write reads what it has written: a scan, a count, an offset and the row at an offset, as a snapshot has them,
+/// of the tree with the write's puts and deletes in it.
+#[test]
+fn a_write_reads_its_own_writes() {
+    let dir = fresh("tx-reads");
+    let db = Db::open(&dir).expect("it opens");
+    db.write(|tx| {
+        for key in [b"a", b"c", b"e"] {
+            tx.put(b"t", key, b"1")?;
+        }
+        Ok::<_, Error>(())
+    })
+    .expect("it is committed");
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    let ((rows, count, before, at, missing), _) = db
+        .write(|tx| {
+            tx.put(b"t", b"b", b"2")?;
+            tx.delete(b"t", b"e")?;
+            let rows = tx.scan(b"t", &all, false, usize::MAX)?;
+            let count = tx.count_in(b"t", &(Bound::Included(b"b".to_vec()), Bound::Unbounded))?;
+            Ok::<_, Error>((rows, count, tx.rank(b"t", b"c")?, tx.select(b"t", 1)?, tx.count(b"none")?))
+        })
+        .expect("it is committed");
+    let keys: Vec<_> = rows.iter().map(|(key, _)| key.clone()).collect();
+    assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+    assert_eq!((count, before, missing), (2, 2, 0));
+    assert_eq!(at, Some((b"b".to_vec(), b"2".to_vec())));
+    // What the write read is what it committed.
+    let (read, _) = db.read(|snap| snap.scan(b"t", &all, false, usize::MAX)).expect("read");
+    assert_eq!(read, rows);
     let _ = std::fs::remove_dir_all(&dir);
 }
