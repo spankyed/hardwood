@@ -267,3 +267,23 @@ fn a_reading_ends_at_a_seal_whose_next_segment_is_not_there() {
     }
     assert_eq!(newest_whole(&machine), first);
 }
+
+/// A commit whose append was refused is of an unknown outcome, and says so, though its session is to be recovered for
+/// it: only what was read is answered as what became of the session.
+#[test]
+fn a_commit_of_unknown_outcome_says_so_in_the_session_it_poisoned() {
+    let mut unknown = 0;
+    for after in 0..40 {
+        let machine = Machine::new();
+        let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        put(&mut hold, 1, 10);
+        machine.refuse_after(|name| matches!(name, Name::Segment(_)), Some(after));
+        let answer = hold.transact(|db| db.put(b"t", &[2], b"v").map(|_| ()));
+        machine.refuse_after(|_| false, None);
+        if hold.lock_file().generation().poisoned {
+            assert_eq!(answer.map(|_| ()), Err(Error::Unknown), "refused after {after}");
+            unknown += 1;
+        }
+    }
+    assert!(unknown > 0);
+}
