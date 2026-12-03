@@ -83,7 +83,11 @@ impl Watcher for Times {
         match call {
             Call::Read => self.pages.borrow_mut().push(now),
             Call::Store => self.stores.borrow_mut().push(now),
-            Call::Lock(Lock::Recovery, _) => self.recovery_lock.set(now),
+            // What a recovery has its hands on it has from when it took this, not from one another got to first.
+            Call::Lock(Lock::Recovery, _) => {
+                self.recovery_lock.set(now);
+                self.hands_on.set(0);
+            }
             _ => {}
         }
         if matches!(call, Call::Lock(Lock::Writer, _) | Call::Store | Call::Write) && self.hands_on.get() == 0 {
@@ -124,6 +128,12 @@ fn works(draws: u64, log: Arc<Mutex<Log>>, numbers: Arc<Mutex<u8>>, writes: bool
             Err(Error::Poisoned) => return,
             Err(failed) => panic!("process {me} does not open: {failed:?}"),
         };
+        // One that opened a poisoned session may have recovered it: nothing else it does as it opens stores a word.
+        let last = times.stores.borrow().last().copied();
+        if let Some(last) = last {
+            let recovery = (times.recovery_lock.get(), times.hands_on.get(), last);
+            log.lock().expect("held").recoveries.push(recovery);
+        }
         let attached = log.lock().expect("held").now;
         for _ in 0..14 {
             times.begin();
@@ -1205,4 +1215,59 @@ fn a_process_that_finishes_a_dead_writers_commit_vouches_for_nothing_written_bef
         }
     }
     assert!(durable + refused > 30 && mended > 10, "{durable} durable, {refused} refused, {mended} mended");
+}
+
+/// A process writes pages and dies before it syncs them; the system fails to write them back and tells nobody
+/// living, one idle process being there throughout. Another, which opened the data file since, commits and takes
+/// checkpoints, until the journal that had the pages is trimmed. What was answered durable is there after the pages
+/// are let go of and the power is lost, however many checkpoints were taken and whichever commits came between.
+// holds: checkpoint.vouches-for-its-pages
+#[test]
+fn a_checkpoint_rests_on_no_page_whose_write_back_failed_and_was_told_to_nobody_living() {
+    let mut taken = 0;
+    for seed in 0..60 {
+        let mut drawn = Drawn::new(seed);
+        let machine = Machine::new();
+        machine.draw_from(seed);
+        let mut writer = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        let idle = Hold::open(machine.process(), WHICH, LEAST).expect("it joins");
+        for n in 0..200_u8 {
+            let len = if drawn.once_in(12) { 9_000 } else { 1 + drawn.below(400) as usize };
+            writer.transact(|db| db.put(TREE, &[n], &vec![n; len])).expect("it is committed");
+            if drawn.once_in(60) {
+                writer.checkpoint().expect("a checkpoint");
+            }
+        }
+        writer.sync().expect("it is synced");
+        let mut wanted = rows_of(&mut writer);
+        let me = writer.system().me();
+        machine.write_back_fails(Name::Data);
+        machine.kill(me);
+        std::mem::forget(writer);
+        for (lock, of) in machine.held_by_the_dead() {
+            machine.let_go(lock, of);
+        }
+        let mut later = Hold::open(machine.process(), WHICH, LEAST).expect("it joins");
+        for round in 0..1 + drawn.below(4) as u8 {
+            for n in 0..1 + drawn.below(3) as u8 {
+                let key = [200 + round, n];
+                later.transact(|db| db.put(TREE, &key, b"more")).expect("it is committed");
+                wanted.insert(key.to_vec(), b"more".to_vec());
+            }
+            match later.checkpoint() {
+                Ok(checkpoint) => taken += u64::from(checkpoint.is_some()),
+                Err(Error::Poisoned) => {
+                    later.recover().expect("it is recovered");
+                }
+                Err(failed) => panic!("seed {seed}: {failed:?}"),
+            }
+        }
+        later.sync().expect("it is synced");
+        drop((later, idle));
+        machine.evict(Name::Data);
+        machine.restart(seed);
+        let mut after = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+        assert!(rows_of(&mut after) == wanted, "seed {seed}: what was answered durable is not there");
+    }
+    assert!(taken > 80, "{taken}");
 }

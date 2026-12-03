@@ -75,7 +75,7 @@ Stage 2 is in progress.
 
 ## Stage 2 · Commit protocol
 
-14 of 19 held.
+16 of 21 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -83,6 +83,8 @@ Stage 2 is in progress.
 | `commit.durable-after-sync` | No commit is acknowledged durable, or published as durable by a recovery, before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a simulation | `crates/checks/tests/attached.rs`, `crates/checks/tests/session.rs` |
 | `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a simulation | `crates/checks/tests/attached.rs` |
 | `checkpoint.stalled-blocks-none` | A checkpointer stalled or dead at any step keeps no other process from checkpointing. | a simulation | `crates/checks/tests/attached.rs` |
+| `checkpoint.vouches-for-its-pages` | A checkpoint rests on no page whose write-back failed and was told to nobody living: what was answered durable is there after the pages are let go of, whichever process took however many checkpoints since. | a model | `crates/models/src/pages.rs` |
+| `checkpoint.vouches-for-its-pages` | A checkpoint rests on no page whose write-back failed and was told to nobody living: what was answered durable is there after the pages are let go of, whichever process took however many checkpoints since. | a simulation | `crates/checks/tests/attached.rs` |
 | `open.syncs-nothing` | An open syncs nothing, and where it has nothing to replay it writes nothing. | a simulation | `crates/checks/tests/opening.rs` |
 | `commit.unfinished-never-replayed` | A transaction whose commit record is missing is never replayed, in whole or in part, and what it wrote to the journal is written over. | a simulation | `crates/checks/tests/session.rs` |
 | `sequence.never-reissued` | A sequence number is never issued twice, across any recovery. | a simulation | `crates/checks/tests/session.rs` |

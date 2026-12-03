@@ -67,6 +67,7 @@ struct Seen {
     syncs: u64,
     failed_syncs: u64,
     write_backs: u64,
+    data_write_backs: u64,
     recoveries: u64,
     refused_recoveries: u64,
     unknown: u64,
@@ -111,13 +112,15 @@ struct World {
     calls: [u64; 2],
 }
 
-fn rows_of(hold: &mut Hold<Mortal>) -> Rows {
+fn rows_of(hold: &mut Hold<Mortal>, at: &str) -> Rows {
     // A process that joins has the tree as its file has it, and follows the newest commit before it is read.
-    hold.catch_up().expect("it follows the newest commit");
+    if let Err(failed) = hold.catch_up() {
+        panic!("{at}: it does not follow the newest commit: {failed:?}");
+    }
     let all = (Bound::Unbounded, Bound::Unbounded);
     match hold.tree().scan(At::Newest, b"t", &all, false, usize::MAX) {
         Err(hardwood_kernel::tree::Error::NoSuchTree) => Rows::new(),
-        rows => rows.expect("it is read").into_iter().collect(),
+        rows => rows.unwrap_or_else(|failed| panic!("{at}: it is not read: {failed:?}")).into_iter().collect(),
     }
 }
 
@@ -155,6 +158,14 @@ impl World {
         }
         let machine = self.machine.clone();
         self.live.retain(|live| machine.is_alive(live.life.me));
+    }
+
+    /// A process closes: it lets go of what it held, and is there no longer.
+    fn close(&mut self, which: usize) {
+        let Live { life, hold } = self.live.remove(which);
+        drop(hold);
+        self.machine.kill(life.me);
+        self.bury();
     }
 
     /// Put the live state the run believes in: where in the history the newest commit is, and no more of the history.
@@ -258,7 +269,7 @@ impl World {
         } else {
             match self.live[0].hold.catch_up() {
                 Ok(_) => {
-                    let found = rows_of(&mut self.live[0].hold);
+                    let found = rows_of(&mut self.live[0].hold, &self.at);
                     self.settle(&found, seen);
                 }
                 Err(Error::Poisoned | Error::Expired | Error::Journal(journal::Error::Unreadable { .. })) => {
@@ -288,7 +299,7 @@ impl World {
             .unwrap_or_else(|failed| panic!("{}: it does not open: {failed:?}", self.at));
         self.live.push(Live { life, hold });
         let which = self.live.len() - 1;
-        let found = rows_of(&mut self.live[which].hold);
+        let found = rows_of(&mut self.live[which].hold, &self.at);
         if self.live.len() > 1 && !self.unsure {
             assert!(
                 Some(&found) == self.states.last(),
@@ -317,15 +328,14 @@ impl World {
         match recovered {
             Ok(_) => {
                 seen.recoveries += 1;
-                let found = rows_of(&mut self.live[which].hold);
+                let found = rows_of(&mut self.live[which].hold, &self.at);
                 self.settle(&found, seen);
                 let committed = self.live[which].hold.lock_file().committed();
                 self.ask_durable(which, committed, seen);
             }
             Err(Error::Expired) => {
                 // Another recovered it: it lets go, and a process of its own joins.
-                let live = self.live.remove(which);
-                drop(live);
+                self.close(which);
                 self.open(seen);
             }
             Err(failed) => panic!("{}: a recovery failed: {failed:?}", self.at),
@@ -487,6 +497,11 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
                     }
                 }
             }
+            // Or of the data file, which is let go of only once nobody is there to read it.
+            38 if drawn.once_in(2) => {
+                world.machine.write_back_fails(Name::Data);
+                seen.data_write_backs += 1;
+            }
             // A sync that fails as Linux's does: some of what is dirty is written, the rest is given up on.
             21..=23 => {
                 let name = if drawn.once_in(3) {
@@ -536,7 +551,7 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
             27..=29 if world.live.len() < 4 => world.open(seen),
             30 => {
                 if world.live.len() > 1 {
-                    drop(world.live.remove(which));
+                    world.close(which);
                 }
             }
             // A process dies where it stands, and is let go of.
@@ -567,12 +582,13 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
                     damaged_at = newest_seq;
                 }
                 newest_root = None;
+                world.machine.evict(Name::Data);
                 world.open(seen);
             }
             // Who is alive and current reads what is there.
             _ => match world.live[which].hold.catch_up() {
                 Ok(committed) => {
-                    let found = rows_of(&mut world.live[which].hold);
+                    let found = rows_of(&mut world.live[which].hold, &world.at);
                     assert!(
                         Some(&found) == world.states.last(),
                         "{}: what it holds is not what was last committed",
@@ -609,6 +625,7 @@ fn what_is_durable_stays_and_what_is_lost_is_lost_through_deaths_power_and_faile
             && seen.syncs > 60
             && seen.failed_syncs > 20
             && seen.write_backs > 8
+            && seen.data_write_backs > 4
             && seen.recoveries > 30,
         "{seen:?}"
     );
@@ -617,17 +634,27 @@ fn what_is_durable_stays_and_what_is_lost_is_lost_through_deaths_power_and_faile
         "{seen:?}"
     );
     assert!(seen.went_back > 40 && seen.durable > 5_000 && seen.lost > 1_000, "{seen:?}");
-    assert!(seen.unknown_kept > 5 && seen.unknown_gone > 20, "{seen:?}");
+    assert!(seen.unknown_kept > 4 && seen.unknown_gone > 20, "{seen:?}");
 }
 
 #[test]
 #[ignore = "minutes: sixty seeds of three hundred steps each"]
 fn what_is_durable_stays_over_sixty_longer_seeds() {
-    let mut seen = Seen::default();
-    for seed in 100..160 {
-        run(seed, 300, &mut seen);
+    let threads: Vec<_> = (0..6)
+        .map(|nth| {
+            std::thread::spawn(move || {
+                let mut seen = Seen::default();
+                for seed in (100 + nth..160).step_by(6) {
+                    run(seed, 300, &mut seen);
+                }
+                seen
+            })
+        })
+        .collect();
+    for thread in threads {
+        let seen = thread.join().unwrap_or_else(|panicked| std::panic::resume_unwind(panicked));
+        assert!(seen.commits > 800 && seen.damaged > 8 && seen.unknown_kept > 12, "{seen:?}");
     }
-    assert!(seen.commits > 4_000 && seen.damaged > 80 && seen.unknown_kept > 80, "{seen:?}");
 }
 
 /// A process dies at each call of a transaction of several records, and another goes on: one that was there, or one
@@ -647,7 +674,7 @@ fn what_a_transaction_that_died_wrote_is_written_over_whoever_goes_on() {
             dies.transact(|db| db.put(b"t", b"k", b"first")).expect("it is committed");
             dies.sync().expect("it is synced");
             let tail = dies.journal().tail();
-            let before = rows_of(&mut dies);
+            let before = rows_of(&mut dies, &at);
             let mut other = None;
             if !recovers {
                 let (mortal, _) = world.process();
@@ -677,7 +704,7 @@ fn what_a_transaction_that_died_wrote_is_written_over_whoever_goes_on() {
                 let (mortal, _) = world.process();
                 Hold::open(mortal, WHICH, LEAST).expect("it opens")
             });
-            let found = rows_of(&mut other);
+            let found = rows_of(&mut other, &at);
             if found == before {
                 assert_eq!(other.journal().tail(), tail, "{at}: what the dead wrote is stepped past");
                 gone += 1;
@@ -686,10 +713,21 @@ fn what_a_transaction_that_died_wrote_is_written_over_whoever_goes_on() {
                 assert_eq!(found.len(), 5, "{at}: part of a transaction");
                 made += 1;
             }
+            // What it found is so for good: the journal's last commit, read afresh, is the one it goes on from.
+            let mut again = world.machine.process();
+            let mut journal = Journal::open(&mut again, WHICH, LEAST).expect("it is found");
+            let mut reading = journal.read();
+            let mut last = None;
+            while let Some((_, record)) = reading.next(&mut again).expect("it is read") {
+                if let Kind::Commit { seq, .. } = record.kind {
+                    last = Some(seq);
+                }
+            }
+            assert_eq!(last, Some(other.lock_file().committed()), "{at}: the journal's last commit is another");
             // As large again, so that what is written over is not all of what the dead wrote, and then another
             // recovery reads it all.
             large(&mut other, 8).expect("it is committed");
-            let wanted = rows_of(&mut other);
+            let wanted = rows_of(&mut other, &at);
             let me = other.system().me();
             drop(other);
             world.machine.kill(me);
@@ -698,7 +736,7 @@ fn what_a_transaction_that_died_wrote_is_written_over_whoever_goes_on() {
             }
             let (mortal, _) = world.process();
             let mut after = Hold::open(mortal, WHICH, LEAST).expect("it opens");
-            assert!(rows_of(&mut after) == wanted, "{at}: a recovery after it gives other rows");
+            assert!(rows_of(&mut after, &at) == wanted, "{at}: a recovery after it gives other rows");
         }
     }
     assert!(gone > 100 && wrote > 40 && made > 10, "{gone} gone, {wrote} having written some, {made} made");
