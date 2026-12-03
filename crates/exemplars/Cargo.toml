@@ -1,0 +1,14 @@
+[package]
+name = "hardwood-exemplars"
+description = "Each thing elmdb needs, done on the door the way its consumer would"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hardwood = { path = "../hardwood" }
+
+[lints]
+workspace = true

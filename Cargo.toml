@@ -5,13 +5,16 @@ resolver = "3"
 # `cargo xtask check`.
 members = [
     "crates/checks",
+    "crates/exemplars",
     "crates/format",
+    "crates/hardwood",
     "crates/kernel",
     "crates/measure",
     "crates/models",
     "crates/probes",
     "crates/reference",
     "crates/sim",
+    "crates/sys",
     "xtask",
 ]
 # The fuzz targets are a workspace of their own, built on nightly by `cargo fuzz`.
