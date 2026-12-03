@@ -554,6 +554,10 @@ impl<S: System + ?Sized> System for &mut S {
         (**self).shared(words)
     }
 
+    fn slots(&mut self, of: u64, block: u32, words: usize) -> Result<Option<Self::Shared>, Fault> {
+        (**self).slots(of, block, words)
+    }
+
     fn me(&self) -> u64 {
         (**self).me()
     }
