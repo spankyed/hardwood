@@ -6,6 +6,7 @@ resolver = "3"
 members = [
     "crates/checks",
     "crates/format",
+    "crates/hardwood",
     "crates/kernel",
     "crates/measure",
     "crates/models",

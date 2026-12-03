@@ -56,6 +56,14 @@ pub const LAYERS: &[Layer] = &[
         dev: &[],
     },
     Layer {
+        dir: "crates/hardwood",
+        package: "hardwood",
+        sees: Sees::Std,
+        unsafe_code: false,
+        deps: &["hardwood-format", "hardwood-kernel", "hardwood-sys"],
+        dev: &[],
+    },
+    Layer {
         dir: "crates/kernel",
         package: "hardwood-kernel",
         sees: Sees::Alloc,
@@ -108,7 +116,7 @@ pub const LAYERS: &[Layer] = &[
         package: "hardwood-sys",
         sees: Sees::Std,
         unsafe_code: true,
-        deps: &["hardwood-kernel", "libc"],
+        deps: &["hardwood-kernel", "libc", "windows-sys"],
         dev: &[],
     },
     Layer { dir: "xtask", package: "xtask", sees: Sees::Std, unsafe_code: false, deps: &[], dev: &[] },
