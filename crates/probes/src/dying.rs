@@ -1,10 +1,10 @@
 //! The real system, with a death at one call: what `hardwood_sys` does, made through a wrapper that counts every
 //! call the kernel makes of the system, its files and its shared memory, and at the call of a given number kills
-//! its own process with `SIGKILL` before making it. That is `kill -9` at a step of the kernel's choosing, and a
-//! run that numbers every step in turn has killed the kernel at each.
+//! its own process before making it: by `SIGKILL` on Unix, as `kill -9` does, and by `TerminateProcess` on Windows,
+//! as the task manager does. A run that numbers every step in turn has killed the kernel at each.
 //!
-//! The process dies of the signal itself: no destructor runs, nothing is flushed, and every lock it held is let go
-//! by the system as it would be for any process killed.
+//! The process dies there: no destructor runs, nothing is flushed, and every lock it held is let go by the system
+//! as it would be for any process killed, on Windows some time after.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,11 +34,46 @@ impl Calls {
     /// One call is about to be made: if it is the one, the process dies now.
     fn call(&self) {
         if self.made.fetch_add(1, Ordering::SeqCst) == self.dies_at {
-            // SAFETY: `raise` takes a signal number and nothing else; `SIGKILL` cannot be caught, and ends the
-            // process before `raise` returns.
-            unsafe { libc::raise(libc::SIGKILL) };
-            unreachable!("a process sent SIGKILL does not go on");
+            die();
         }
+    }
+}
+
+/// What a process that killed itself on Windows ends with, where nothing but the exit code says so.
+pub const KILLED: u32 = 0x00DE_AD00;
+
+/// End this process as one killed from outside is ended.
+fn die() -> ! {
+    #[cfg(unix)]
+    // SAFETY: `raise` takes a signal number and nothing else; `SIGKILL` cannot be caught, and ends the process
+    // before `raise` returns.
+    unsafe {
+        libc::raise(libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    // SAFETY: the handle is the process's own, which is always valid, and the call is given nothing else but the
+    // exit code. It ends every thread of the process, this one too.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), KILLED);
+    }
+    // Nothing is run after it; a system that took a moment would find this thread doing nothing.
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Whether a process that ended so was killed by itself at a call.
+#[must_use]
+pub fn killed(status: std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        status.signal() == Some(libc::SIGKILL)
+    }
+    #[cfg(windows)]
+    {
+        status.code() == Some(KILLED.cast_signed())
     }
 }
 
