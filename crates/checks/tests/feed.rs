@@ -62,8 +62,7 @@ fn run(seed: u64, steps: u64, cap: u64, seen: &mut Seen) {
         })
         .collect();
     // Each consumer registered at the start, in a commit of its own.
-    for at in 0..consumers.len() {
-        let consumer = &mut consumers[at];
+    for consumer in &mut consumers {
         let name = consumer.name.clone();
         let (seq, ()) = consumer.hold.transact(|db| db.advance(&name, start)).expect("it is registered");
         made.push((seq, Vec::new()));
