@@ -233,6 +233,11 @@ pub const FEED_CAP: u64 = 64;
 /// How long a reader's lease is unless it is set: thirty seconds.
 pub const LEASE: u64 = 30_000;
 
+/// How many times a reading of the journal from its head is begun again when a trim deletes a segment under it:
+/// each time is another checkpoint's trim, and a reading that loses this many is answered as not holding what it
+/// was asked for, which the stamps answer instead.
+pub const AGAIN: usize = 4;
+
 impl<S: System> fmt::Debug for Hold<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Hold").field("journal", &self.journal).field("epoch", &self.epoch).finish_non_exhaustive()
@@ -723,24 +728,38 @@ impl<S: System> Hold<S> {
     /// past them: a process that fell that far behind asks the stamps instead.
     ///
     /// It reads the journal from the head of its newest run each time it is asked, and stops at the committed
-    /// number: a record past it is not published, and may yet be written over.
+    /// number: a record past it is not published, and may yet be written over. A segment gone between finding the
+    /// run and opening it was deleted by a trim, which deletes every segment below a point: the journal is read
+    /// again from where it now begins, [`AGAIN`] times at most, and then answered as not holding them.
     ///
     /// # Errors
     ///
     /// What reading the journal refuses.
     pub fn changes(&mut self, after: Seq) -> Result<Option<Vec<(Seq, tracked::Ranges)>>, Error> {
+        for _ in 0..AGAIN {
+            match self.changes_once(after) {
+                Err(Error::Journal(journal::Error::Missing(_))) => {}
+                answer => return answer,
+            }
+        }
+        Ok(None)
+    }
+
+    fn changes_once(&mut self, after: Seq) -> Result<Option<Vec<(Seq, tracked::Ranges)>>, Error> {
         let committed = self.lock.committed();
         let (database, size) = (self.journal.database(), self.journal.size());
         let mut journal = Journal::open(&mut self.system, database, size)?;
         let mut reading = journal.read();
-        let (mut changes, mut parts, mut first) = (Vec::new(), Vec::new(), None);
+        // A trim deletes whole segments, so the journal may begin inside a transaction whose first parts are gone:
+        // the first commit read is whole only if the end of a transaction was read before it.
+        let (mut changes, mut parts, mut first, mut ended) = (Vec::new(), Vec::new(), None, false);
         while let Some((_, record)) = reading.next(&mut self.system)? {
             let done: Vec<tree::Done> = record.ops().filter_map(|op| tree::Done::of(&op)).collect();
             match record.kind {
                 Kind::Part => parts.extend(done),
                 Kind::Seal { .. } => {}
                 Kind::Commit { seq, .. } if seq <= committed => {
-                    first.get_or_insert(seq);
+                    first.get_or_insert((seq, ended));
                     parts.extend(done);
                     let all = core::mem::take(&mut parts);
                     if seq > after {
@@ -748,16 +767,20 @@ impl<S: System> Hold<S> {
                     }
                 }
                 Kind::Commit { .. } => break,
-                _ => parts.clear(),
+                _ => {
+                    parts.clear();
+                    ended = true;
+                }
             }
         }
-        // Every commit after `after` is there if the first read is no later than the one after it: the same
-        // commit, an earlier one, the next place of its epoch, or the database's first. Where that cannot be told,
-        // across the end of an epoch, it is answered as not there: the stamps answer instead, which costs more and
-        // misses nothing.
+        // Every commit after `after` is there if the first read is no later than it, or, read whole, is the one
+        // after it: the next place of its epoch, or the database's first. Where that cannot be told, across the
+        // end of an epoch or with the journal beginning inside the commit, it is answered as not there: the stamps
+        // answer instead, which costs more and misses nothing.
         let held = match first {
             None => committed <= after,
-            Some(first) => first <= after || Some(first) == after.next() || first == Seq::new(1, 1),
+            Some((first, _)) if first <= after => true,
+            Some((first, whole)) => whole && (Some(first) == after.next() || first == Seq::new(1, 1)),
         };
         Ok(held.then_some(changes))
     }
@@ -958,9 +981,10 @@ impl<S: System> Hold<S> {
     }
 
     /// The segment below which a trim may delete, `below` being what the checkpoints allow, kept for the feed's
-    /// consumers (`feed.rs`): from the segment of the first commit after the oldest cursor, as the newest commit
-    /// holds the cursors, but never more than the feed's cap of segments behind the tail for them, and never less
-    /// than the checkpoints keep.
+    /// consumers (`feed.rs`): from the segment of the record that ends the transaction before the first commit
+    /// after the oldest cursor, as the newest commit holds the cursors, so that the journal begins before that
+    /// commit's first record and a reading of it knows it whole; but never more than the feed's cap of segments
+    /// behind the tail for them, and never less than the checkpoints keep.
     fn kept_for_cursors(&mut self, below: u64) -> Result<u64, Error> {
         let Some(oldest) = self.tree.cursors(At::Newest)?.into_iter().map(|(_, seq)| seq).min() else {
             return Ok(below);
@@ -969,12 +993,17 @@ impl<S: System> Hold<S> {
         let mut journal = Journal::open(&mut self.system, database, size)?;
         let mut reading = journal.read();
         let mut kept = below;
+        // The segment of the last transaction's end read: the head, until one is read.
+        let mut ended = None;
         while let Some((place, record)) = reading.next(&mut self.system)? {
-            if let Kind::Commit { seq, .. } = record.kind
-                && seq > oldest
-            {
-                kept = kept.min(place.segment);
-                break;
+            let from = *ended.get_or_insert(place.segment);
+            match record.kind {
+                Kind::Commit { seq, .. } if seq > oldest => {
+                    kept = kept.min(from);
+                    break;
+                }
+                Kind::Part | Kind::Seal { .. } => {}
+                _ => ended = Some(place.segment),
             }
         }
         // The cap shortens only what is kept for the cursors: never what the checkpoints keep, which a recovery
