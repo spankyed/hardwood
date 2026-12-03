@@ -530,6 +530,10 @@ impl Db {
         }
     }
 
+    /// A commit, of what `write` does. A session that needs it is recovered first, and the recovery may lose commits that were not durable: what a
+    /// caller read outside `write` may have been of one, and nothing here asks. A caller that minds moves a cursor
+    /// ([`Tx::advance`]), which is refused then.
+    ///
     /// One commit of what `write` does, answered with what it answered. An error from `write` gives the write
     /// up, and is answered as it is.
     ///
