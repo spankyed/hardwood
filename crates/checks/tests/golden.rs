@@ -458,6 +458,25 @@ mod journal {
         held(&empty, kind, 1, Seq::NONE, [0; 16], &[]);
     }
 
+    /// A checkpoint whose commit wrote its space: the 30 bytes after the levels name it as a value elsewhere is
+    /// named, its length, its first page and its hash.
+    // holds: format.golden
+    #[test]
+    fn the_bytes_of_a_checkpoint_record_that_names_its_space() {
+        let mut record = vec![0_u8; 40 + 106];
+        header(&mut record, 3, 2, [4, 0, 0, 0, 2, 0, 0, 0], [0x99; 16]);
+        put(&mut record, 40, &[4, 0, 0, 0, 2, 0, 0, 0]); // of commit 4 of epoch 2
+        put(&mut record, 48, &[0xAB; 16]);
+        // No catalog: the flag and the 51 bytes after it zero. Then the space.
+        put(&mut record, 116, &[0x00, 0x20, 0, 0, 0, 0, 0, 0]); // 8,192 bytes
+        put(&mut record, 124, &[40, 0, 0, 0, 0, 0]); // from page 40
+        put(&mut record, 130, &[0xCD; 16]); // which hash to this
+        seal(&mut record);
+        let space = hardwood_format::leaf::Spill { len: 8192, page: page_number(40), hash: [0xCD; 16] };
+        let kind = Kind::Checkpoint { seq: Seq::new(2, 4), content: [0xAB; 16], root: None, space: Some(space) };
+        held(&record, kind, 2, Seq::new(2, 4), [0x99; 16], &[]);
+    }
+
     // holds: format.golden
     #[test]
     fn the_bytes_of_an_epoch_record_and_a_seal() {

@@ -24,13 +24,12 @@
 //!
 //! A database is one thread's (`docs/plan.md`, Owed).
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Bound;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
@@ -289,8 +288,8 @@ struct Inner {
 }
 
 thread_local! {
-    /// Each database this thread has open, by the device and inode of its directory.
-    static OPEN: RefCell<HashMap<(u64, u64), Weak<Inner>>> = RefCell::new(HashMap::new());
+    /// Each database this thread has open, by its directory's path with every link and `..` taken out.
+    static OPEN: RefCell<HashMap<PathBuf, Weak<Inner>>> = RefCell::new(HashMap::new());
 }
 
 /// Sixteen bytes no other database has: the clock, the process and an address, mixed.
@@ -338,8 +337,7 @@ impl Db {
     pub fn open(path: impl AsRef<Path>) -> Result<Db, Error> {
         let dir = path.as_ref();
         std::fs::create_dir_all(dir)?;
-        let metadata = std::fs::metadata(dir)?;
-        let key = (metadata.dev(), metadata.ino());
+        let key = std::fs::canonicalize(dir)?;
         if let Some(inner) = OPEN.with(|open| open.borrow().get(&key).and_then(Weak::upgrade)) {
             return Ok(Db { inner });
         }

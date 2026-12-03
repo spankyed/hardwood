@@ -102,6 +102,9 @@ version = "0.0.0"
 name = "hardwood-probes"
 version = "0.0.0"
 dependencies = [
+ "hardwood-format",
+ "hardwood-kernel",
+ "hardwood-sys",
  "libc",
  "windows-sys",
 ]
@@ -123,6 +126,7 @@ version = "0.0.0"
 dependencies = [
  "hardwood-kernel",
  "libc",
+ "windows-sys",
 ]
 
 [[package]]
