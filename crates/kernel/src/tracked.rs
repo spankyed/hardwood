@@ -251,6 +251,13 @@ mod tests {
         let mut m = Ranges::new();
         m.key(b"t", b"m");
         assert!(!either_side.meets(&m), "{either_side:?}");
+        // Two with keys between them are two, and do not hold those keys.
+        let mut apart = Ranges::new();
+        apart.range(b"t", (Bound::Unbounded, Bound::Excluded(b"c".to_vec())));
+        apart.range(b"t", (Bound::Excluded(b"e".to_vec()), Bound::Unbounded));
+        let mut d = Ranges::new();
+        d.key(b"t", b"d");
+        assert!(!apart.meets(&d), "{apart:?}");
         let mut nothing = Ranges::new();
         nothing.range(b"t", (Bound::Excluded(b"m".to_vec()), Bound::Excluded(b"m".to_vec())));
         assert!(nothing.is_empty());

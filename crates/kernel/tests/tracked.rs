@@ -279,3 +279,56 @@ fn a_scan_that_stops_early_recorded_only_what_it_passed_over() {
     let read = db.tracked().expect("tracked");
     assert!(read.meets(&put(b"h")), "{read:?}");
 }
+
+/// A range that ends at a key, or begins at it, has changed when that key alone changed: wherever the key lies
+/// among the branches, the first of a leaf and so a separator included. One that ends just before it may not have.
+#[test]
+fn a_change_at_the_end_or_the_start_of_a_range_is_seen() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    let key = |n: u32| format!("k{n:04}").into_bytes();
+    db.begin().expect("no write is open");
+    for n in 0..600 {
+        db.put(b"t", &key(n), &[7; 40]).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    let mut said_no = 0;
+    for n in (10..590).step_by(3) {
+        let since = db.seq(At::Newest).expect("it is there");
+        db.begin().expect("no write is open");
+        db.put(b"t", &key(n), &[8; 40]).expect("it is put");
+        db.commit().expect("it is committed");
+        let ending = (Bound::Included(key(n - 10)), Bound::Included(key(n)));
+        let starting = (Bound::Included(key(n)), Bound::Included(key(n + 10)));
+        assert_eq!(db.changed_since(At::Newest, b"t", &ending, since), Ok(true), "a range ending at {n}");
+        assert_eq!(db.changed_since(At::Newest, b"t", &starting, since), Ok(true), "a range beginning at {n}");
+        // Far from it, in leaves the commit did not write, nothing changed, and it is said so.
+        let far = (Bound::Included(key((n + 300) % 600)), Bound::Excluded(key((n + 300) % 600 + 5)));
+        said_no += usize::from(db.changed_since(At::Newest, b"t", &far, since) == Ok(false));
+    }
+    assert!(said_no > 100, "only {said_no} ranges far from the change were said unchanged");
+}
+
+/// A tree made, or swapped in, by the commit asked about and left alone after is unchanged since it: what changed
+/// it is that commit, not one after.
+#[test]
+fn a_tree_made_or_swapped_by_the_commit_asked_about_is_unchanged_since_it() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    db.begin().expect("no write is open");
+    db.put(b"made", b"k", b"v").expect("it is put");
+    db.put(b"other", b"k", b"w").expect("it is put");
+    db.commit().expect("it is committed");
+    let made = db.seq(At::Newest).expect("it is there");
+    db.begin().expect("no write is open");
+    db.swap(b"made", b"other").expect("both are there");
+    db.commit().expect("it is committed");
+    let swapped = db.seq(At::Newest).expect("it is there");
+    db.begin().expect("no write is open");
+    db.put(b"elsewhere", b"k", b"v").expect("it is put");
+    db.commit().expect("it is committed");
+    assert_eq!(db.changed_since(At::Newest, b"made", &all, swapped), Ok(false));
+    assert_eq!(db.changed_since(At::Newest, b"made", &all, made), Ok(true), "swapped after");
+    assert_eq!(db.changed_since(At::Newest, b"elsewhere", &all, swapped), Ok(true), "made after");
+    let since_made = db.seq(At::Newest).expect("it is there");
+    assert_eq!(db.changed_since(At::Newest, b"elsewhere", &all, since_made), Ok(false), "made by it");
+}
