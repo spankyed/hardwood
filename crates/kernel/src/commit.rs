@@ -1010,13 +1010,13 @@ impl<S: System> Hold<S> {
         let mut journal = Journal::open(&mut self.system, database, size)?;
         let mut reading = journal.read();
         let mut kept = below;
-        // The segment of the last transaction's end read: the head, until one is read.
+        // The segment of the last transaction's end read.
         let mut ended = None;
         while let Some((place, record)) = reading.next(&mut self.system)? {
-            let from = *ended.get_or_insert(place.segment);
             match record.kind {
                 Kind::Commit { seq, .. } if seq > oldest => {
-                    kept = kept.min(from);
+                    // With no end read before it, its consumer is behind whatever is kept.
+                    kept = kept.min(ended.unwrap_or(place.segment));
                     break;
                 }
                 Kind::Part | Kind::Seal { .. } => {}
