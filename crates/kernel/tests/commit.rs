@@ -229,3 +229,45 @@ fn a_process_waiting_for_a_commit_hears_the_next_one_made_by_another() {
         assert_eq!(*heard.lock().expect("held"), Some(Ok(made)), "seed {seed}");
     }
 }
+
+/// A writer killed at any call of a commit that grows the data file may have grown it past what any commit gives
+/// out: a process that last wrote when the file was short writes after it, each time, and the file is never asked
+/// to be shorter.
+#[test]
+fn a_process_writes_after_a_writer_killed_as_it_grew_the_file() {
+    use std::sync::{Arc, Mutex};
+
+    use hardwood_sim::machine::Name;
+    let (mut died, mut longer) = (0, 0);
+    for call in 0.. {
+        let machine = Machine::new();
+        let mut early = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        early.transact(|db| db.put(b"t", b"early", b"1").map(|_| ())).expect("it is committed");
+        let short = machine.bytes(Name::Data).expect("it is there").len();
+        let outcome = Arc::new(Mutex::new(None));
+        let into = Arc::clone(&outcome);
+        let part: Part = Box::new(move |process: &mut Process| {
+            let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+            hold.transact(|db| db.put(b"t", b"grown", &vec![1; 900 << 10]).map(|_| ())).expect("it is committed");
+            *into.lock().expect("held") = Some(());
+        });
+        schedule::run(&machine, 1, Deaths::At { nth: 0, call }, vec![part]);
+        let finished = outcome.lock().expect("held").is_some();
+        for (lock, process) in machine.held_by_the_dead() {
+            machine.let_go(lock, process);
+        }
+        longer += usize::from(!finished && machine.bytes(Name::Data).expect("it is there").len() > short);
+        // Each of a size of its own, for the ends it asks the file to reach to lie short of where the file ends.
+        for (n, size) in [(1u8, 100), (2, 100 << 10), (3, 400 << 10)] {
+            early
+                .transact(|db| db.put(b"t", &[n], &vec![n; size]).map(|_| ()))
+                .unwrap_or_else(|refused| panic!("killed at call {call}, {size} bytes: {refused:?}"));
+        }
+        assert_eq!(get(&mut early, &[3]), Some(vec![3; 400 << 10]), "killed at call {call}");
+        if finished {
+            break;
+        }
+        died += 1;
+    }
+    assert!(died > 20 && longer > 0, "{died} died, {longer} of them with the file grown");
+}
