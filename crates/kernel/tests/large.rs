@@ -1,0 +1,144 @@
+//! A transaction larger than a record, over the simulated machine: it is a series of records, parts and then its
+//! commit, each holding whole operations; it is committed exactly when its commit record is whole, by its writer, by
+//! the next writer that finds it, or by recovery; and one operation no record holds is refused.
+
+use hardwood_format::journal::{Kind, Record};
+use hardwood_format::seq::Seq;
+use hardwood_kernel::commit::{Error, Hold};
+use hardwood_kernel::journal::{Journal, LEAST};
+use hardwood_kernel::system::System;
+use hardwood_kernel::tree::At;
+use hardwood_sim::machine::{Machine, Process};
+use hardwood_sim::schedule::{self, Deaths, Ended, Part};
+
+const WHICH: [u8; 16] = *b"a database's own";
+const PAGE: u32 = 4096;
+const ALL: (std::ops::Bound<Vec<u8>>, std::ops::Bound<Vec<u8>>) =
+    (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+
+type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn rows(hold: &mut Hold<Process>) -> Rows {
+    match hold.tree().scan(At::Newest, b"t", &ALL, false, usize::MAX) {
+        Err(hardwood_kernel::tree::Error::NoSuchTree) => Vec::new(),
+        rows => rows.expect("it is read"),
+    }
+}
+
+/// Every record's kind, read from the journal's files.
+fn kinds(machine: &Machine) -> Vec<Kind> {
+    let mut process = machine.process();
+    let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    let mut reading = journal.read();
+    let mut all = Vec::new();
+    while let Some((_, record)) = reading.next(&mut process).expect("the system answers") {
+        all.push(record.kind);
+    }
+    all
+}
+
+/// A transaction of `values` puts of `len` bytes each, more than one record holds together.
+fn large<S: System>(hold: &mut Hold<S>, values: u8, len: usize) -> Result<Seq, Error> {
+    hold.transact(|db| {
+        for n in 0..values {
+            db.put(b"t", &[n], &vec![n; len])?;
+        }
+        Ok(())
+    })
+    .map(|(seq, ())| seq)
+}
+
+#[test]
+fn a_transaction_larger_than_a_record_is_parts_and_then_its_commit() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    // Five values of 400 KiB: two records' worth and more.
+    let seq = large(&mut hold, 5, 400 << 10).expect("it is committed");
+    let written = rows(&mut hold);
+    assert_eq!(written.len(), 5);
+    // Seals between segments aside, the parts come right before their commit.
+    let all: Vec<Kind> = kinds(&machine).into_iter().filter(|kind| !matches!(kind, Kind::Seal { .. })).collect();
+    let parts = all.iter().filter(|kind| **kind == Kind::Part).count();
+    assert!(parts >= 2, "{all:?}");
+    let at = all.iter().position(|kind| matches!(kind, Kind::Commit { seq: said, .. } if *said == seq));
+    let at = at.expect("its commit is there");
+    assert!(all[at - parts..at].iter().all(|kind| *kind == Kind::Part), "{all:?}");
+    // Another process follows it, and a recovery replays it from its records.
+    let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    assert_eq!(other.catch_up(), Ok(seq));
+    assert_eq!(rows(&mut other), written);
+    hold.sync().expect("it syncs");
+    drop((hold, other));
+    machine.restart(0);
+    let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+    assert_eq!(opened.lock_file().committed(), seq);
+    assert_eq!(rows(&mut opened), written);
+}
+
+#[test]
+fn an_operation_no_record_holds_is_refused_and_nothing_is_written() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let before = kinds(&machine);
+    assert_eq!(large(&mut hold, 1, Record::MOST), Err(Error::TooLarge));
+    assert_eq!(kinds(&machine), before);
+    assert!(!hold.lock_file().state().in_progress);
+    // One that just fits is committed.
+    assert!(large(&mut hold, 1, Record::MOST - 40 - 24 - 64).is_ok());
+}
+
+/// A process that is to commit a transaction of three records dies at its call numbered `call`; then the next
+/// writer goes on. Say whether it died, and what the next writer finds.
+fn dies_at(call: u64) -> (Ended, Seq, Rows) {
+    let machine = Machine::new();
+    let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    maker.transact(|db| db.put(b"t", b"before", b"it")).expect("it is committed");
+    let part: Part = Box::new(|process: &mut Process| {
+        let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+        let _ = large(&mut hold, 5, 400 << 10);
+    });
+    let outcome = schedule::run(&machine, 1, Deaths::At { nth: 0, call }, vec![part]);
+    assert_eq!(outcome.finding, None);
+    let ended = *outcome.ended.values().next().expect("it ran");
+    for (lock, process) in machine.held_by_the_dead() {
+        machine.let_go(lock, process);
+    }
+    let whole = kinds(&machine).iter().any(|kind| matches!(kind, Kind::Commit { seq, .. } if *seq == Seq::new(1, 3)));
+    let mut next = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    let committed = next.catch_up().expect("the next writer goes on");
+    assert_eq!(committed == Seq::new(1, 3), whole, "call {call}: committed exactly when its commit record is whole");
+    let found = rows(&mut next);
+    // The next writer's commit follows what it found, and recovery comes to the same.
+    let (seq, ()) = next.transact(|db| db.put(b"t", b"after", b"too").map(|_| ())).expect("it is committed");
+    assert_eq!(seq, committed.next().expect("there is room"), "call {call}");
+    let after = rows(&mut next);
+    next.sync().expect("it syncs");
+    drop((maker, next));
+    machine.restart(0);
+    let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+    assert_eq!(rows(&mut opened), after, "call {call}");
+    (ended, committed, found)
+}
+
+#[test]
+fn a_writer_that_dies_at_any_call_of_a_large_transaction_leaves_all_of_it_or_none() {
+    let (mut none, mut all) = (0, 0);
+    for call in 0.. {
+        let (ended, committed, found) = dies_at(call);
+        match found.len() {
+            1 => {
+                assert_eq!(committed, Seq::new(1, 2), "call {call}");
+                none += 1;
+            }
+            6 => {
+                assert_eq!(committed, Seq::new(1, 3), "call {call}");
+                all += 1;
+            }
+            other => panic!("call {call}: {other} rows, part of a transaction"),
+        }
+        if ended == Ended::Finished {
+            break;
+        }
+    }
+    assert!(none > 0 && all > 0, "{none} left nothing, {all} left all of it");
+}

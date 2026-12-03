@@ -20,7 +20,8 @@ after it replayed and held to each record's content hash. A reader holds a snaps
 given by a writer's look when it is starting and marked expired once its lease runs out behind the newest commit,
 and reads the commit the root word names. A sync that fails poisons the session, and a process recovers it with
 the others attached: the stretch appended again, a new epoch begun and synced, and the generation raised, which
-expires every other process until it attaches again. [Stage 1](#stage-1) says what was built, what it found and what it
+expires every other process until it attaches again. A transaction larger than a record is a series of records,
+parts and then its commit. [Stage 1](#stage-1) says what was built, what it found and what it
 changed. Beside it are the repository itself (the ledger of claims, the rules for what each crate may see, one
 command that checks all of it: [repository.md](repository.md)), the protocol models of stage 0, its probes, which
 pass on Linux, macOS and Windows (`crates/probes`), and its nine readings in `records/`:
