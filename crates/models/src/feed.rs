@@ -11,34 +11,43 @@
 //! - **Two consumers**, each with a cursor in the database: the last commit it processed. A consumer reads, and is
 //!   given either every commit after its cursor, or is told the journal no longer holds them all. It then processes
 //!   what it was given and puts its cursor at the last, or rebuilds from the tree and puts its cursor at the newest
-//!   commit, in one commit. A consumer's own commits are left out: they are commits like any, which it is given in
-//!   turn and passes over.
+//!   commit, in one commit. The rebuild reads the tree inside that commit's write, so the newest commit it names is
+//!   the one it read: a rebuild read from a snapshot taken before the write, and a cursor put at the newest commit
+//!   as of the write, pass every commit made between the two. A consumer's own commits are left out: they are
+//!   commits like any, which it is given in turn and passes over.
 //! - **The trim** of a checkpoint, which keeps from the newest commit; from the commit after the oldest cursor, if
 //!   that is older; but never more than [`CAP`] commits.
 //!
 //! The claims: no consumer processes a commit twice; none passes a commit without processing it or rebuilding past
 //! it; and none is told to rebuild while its cursor is within the cap. The first holds by the cursor being written
 //! with what was derived, which the model takes as one step. The second needs the read to say when the journal does
-//! not hold everything after the cursor. The third needs the trim to keep the journal for the cursors.
+//! not hold everything after the cursor, and the rebuild to read the tree in the write that stores the cursor. The
+//! third needs the trim to keep the journal for the cursors.
 //!
 //! What it leaves out: how a consumer reads (the kernel's `Hold::changes`), what it derives, and a death, which
 //! loses only what a consumer had read and not yet committed: it reads again from its cursor.
 
 use crate::explore::{Parted, Whole};
 
-/// The rules. [`Protocol::DESIGN`] is both.
+/// The rules. [`Protocol::DESIGN`] is all three.
 #[derive(Clone, Copy, Debug)]
 pub struct Protocol {
     /// A read says the journal does not hold every commit after the cursor, and gives nothing, when that is so.
     pub a_read_says_when_it_is_behind: bool,
     /// A trim keeps the journal from the commit after the oldest cursor, up to the cap.
     pub a_trim_keeps_the_journal_for_the_cursors: bool,
+    /// A consumer told it is behind rebuilds from the tree as the write that stores its cursor reads it, not as of
+    /// the read that told it: the cursor is put at the newest commit as of that write, which is what it rebuilt from.
+    pub a_rebuild_reads_in_the_write_that_stores_it: bool,
 }
 
 impl Protocol {
-    /// Both.
-    pub const DESIGN: Protocol =
-        Protocol { a_read_says_when_it_is_behind: true, a_trim_keeps_the_journal_for_the_cursors: true };
+    /// All three.
+    pub const DESIGN: Protocol = Protocol {
+        a_read_says_when_it_is_behind: true,
+        a_trim_keeps_the_journal_for_the_cursors: true,
+        a_rebuild_reads_in_the_write_that_stores_it: true,
+    };
 }
 
 /// How many commits a trim keeps at most for the cursors.
@@ -65,8 +74,8 @@ enum Read {
     None,
     /// The commits from `first` to `last`, the cursor being `cursor` when it read.
     Given { cursor: u8, first: u8, last: u8 },
-    /// That the journal does not hold every commit after its cursor.
-    Behind,
+    /// That the journal does not hold every commit after its cursor, the newest commit being `at` when it read.
+    Behind { at: u8 },
 }
 
 /// What the journal, the database and the consumers hold: everything a step can read.
@@ -172,7 +181,7 @@ impl Parted for Feed {
                 let cursor = system.cursors[consumer];
                 let behind = system.kept_from > cursor + 1;
                 system.read[consumer] = if behind && self.protocol.a_read_says_when_it_is_behind {
-                    Read::Behind
+                    Read::Behind { at: system.committed }
                 } else {
                     // What the journal holds after the cursor.
                     Read::Given { cursor, first: (cursor + 1).max(system.kept_from), last: system.committed }
@@ -181,8 +190,9 @@ impl Parted for Feed {
             Action::Commits(consumer) => {
                 system.cursors[consumer] = match system.read[consumer] {
                     Read::Given { last, cursor, .. } => last.max(cursor),
-                    // Rebuilt from the tree as of the newest commit.
-                    Read::Behind => system.committed,
+                    // The newest commit as of the write that stores the cursor: what the rebuild read, if it read
+                    // in that write.
+                    Read::Behind { .. } => system.committed,
                     Read::None => system.cursors[consumer],
                 };
                 system.read[consumer] = Read::None;
@@ -197,7 +207,7 @@ impl Parted for Feed {
             Action::Reads(consumer) => {
                 let cursor = before.cursors[consumer];
                 let within = before.committed.saturating_sub(cursor) <= CAP;
-                ghost.sent_back |= after.read[consumer] == Read::Behind && within;
+                ghost.sent_back |= matches!(after.read[consumer], Read::Behind { .. }) && within;
             }
             Action::Commits(consumer) => {
                 match before.read[consumer] {
@@ -207,8 +217,14 @@ impl Parted for Feed {
                         ghost.covered[consumer] |= given;
                         ghost.processed = true;
                     }
-                    Read::Behind => {
-                        ghost.covered[consumer] |= bits(1, before.committed);
+                    Read::Behind { at } => {
+                        // The tree it rebuilt from: as the write reads it, or as of the read that told it.
+                        let read = if self.protocol.a_rebuild_reads_in_the_write_that_stores_it {
+                            before.committed
+                        } else {
+                            at
+                        };
+                        ghost.covered[consumer] |= bits(1, read);
                         ghost.rebuilt = true;
                     }
                     _ => {}
@@ -329,5 +345,13 @@ mod tests {
     fn a_trim_that_does_not_keep_the_journal_for_the_cursors_sends_consumers_back() {
         let model = without(|rules| rules.a_trim_keeps_the_journal_for_the_cursors = false);
         assert_eq!(broken(&model), "a consumer within the cap is never sent back");
+    }
+
+    /// A consumer told it is behind rebuilds from a snapshot of that moment, a commit is made, and its write puts
+    /// the cursor at the newest commit as of the write: the commit made between is passed unseen.
+    #[test]
+    fn a_rebuild_read_before_the_write_that_stores_it_passes_commits_unseen() {
+        let model = without(|rules| rules.a_rebuild_reads_in_the_write_that_stores_it = false);
+        assert_eq!(broken(&model), "no commit is passed unseen");
     }
 }
