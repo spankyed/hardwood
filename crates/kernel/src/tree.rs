@@ -534,6 +534,46 @@ fn in_memory(node: &Node, page: usize) -> usize {
     }
 }
 
+/// How many bytes a key takes in a page after a prefix of `prefix` bytes, and a value.
+fn sizes(key: &[u8], value: Option<&[u8]>, prefix: usize, limits: Limits) -> usize {
+    let key = key.len() - prefix;
+    let key = key.min(limits.key) + if key > limits.key { Spill::BYTES } else { 0 };
+    key + value.map_or(0, |value| if value.len() > limits.value { Spill::BYTES } else { value.len() })
+}
+
+/// Whether a node in memory holds no row: a leaf with none, or a branch of such nodes. A page holds some.
+fn holds_nothing(node: &Node) -> bool {
+    match node {
+        Node::Page(_) => false,
+        Node::Leaf(rows, _) => rows.is_empty(),
+        Node::Branch(entries, _) => entries.iter().all(|(_, child)| holds_nothing(child)),
+    }
+}
+
+/// How many bytes of a page a node in memory would take if it were one page, by what it holds itself.
+fn weight(node: &Node, size: usize, wide: usize) -> usize {
+    let limits = Limits::of(size);
+    let shared = |first: &Bytes, last: &Bytes| common(first, last).min(limits.prefix);
+    match node {
+        Node::Page(_) => 0,
+        Node::Leaf(rows, _) => {
+            let (Some(first), Some(last)) = (rows.first(), rows.last()) else { return 0 };
+            let prefix = shared(&first.0, &last.0);
+            let cell = |(key, value): &(Bytes, Bytes)| 7 + sizes(key, Some(value), prefix, limits);
+            18 + prefix + rows.iter().map(cell).sum::<usize>()
+        }
+        Node::Branch(entries, _) => {
+            // An entry whose node holds nothing is not written, so a branch of such entries is nothing: it
+            // is not small, and nothing beside it is read to be joined to it.
+            let written = || entries.iter().filter(|(_, child)| !holds_nothing(child));
+            let (Some(first), Some(last)) = (written().next(), written().next_back()) else { return 0 };
+            let prefix = shared(&first.0, &last.0);
+            let entry = |(key, _): &(Bytes, Node)| 5 + Child::BYTES + wide + sizes(key, None, prefix, limits);
+            20 + prefix + written().map(entry).sum::<usize>()
+        }
+    }
+}
+
 /// A sequence number as the key of what waits for the commit it is: one number, ordered as the numbers are.
 fn key(seq: Seq) -> u64 {
     u64::from_le_bytes(seq.to_bytes())
@@ -2430,13 +2470,6 @@ impl<F: File> Db<F> {
         Ok(Part { here: &rest[..limits.key], rest: Some(self.spill(&rest[limits.key..])?) })
     }
 
-    /// How many bytes a key takes in a page after a prefix of `prefix` bytes, and a value.
-    fn sizes(key: &[u8], value: Option<&[u8]>, prefix: usize, limits: Limits) -> usize {
-        let key = key.len() - prefix;
-        let key = key.min(limits.key) + if key > limits.key { Spill::BYTES } else { 0 };
-        key + value.map_or(0, |value| if value.len() > limits.value { Spill::BYTES } else { value.len() })
-    }
-
     /// Write rows as leaves, as many as they need, and say what each is to its parent. `fence` is the separator
     /// the parent has for the first.
     fn write_leaves(
@@ -2450,7 +2483,7 @@ impl<F: File> Db<F> {
         let size = self.store.page_size();
         let limits = Limits::of(size);
         let mut written = Vec::new();
-        let cell = |at: usize, prefix: usize| 7 + Self::sizes(&rows[at].0, Some(&rows[at].1), prefix, limits);
+        let cell = |at: usize, prefix: usize| 7 + sizes(&rows[at].0, Some(&rows[at].1), prefix, limits);
         // The prefix rows share if they fit in a leaf together, which is that of the first and the last.
         let shared = |from: usize, to: usize| common(&rows[from].0, &rows[to - 1].0).min(limits.prefix);
         let fit = |from: usize, to: usize| {
@@ -2523,8 +2556,7 @@ impl<F: File> Db<F> {
         let size = self.store.page_size();
         let limits = Limits::of(size);
         let mut written = Vec::new();
-        let entry =
-            |at: usize, prefix: usize| 5 + Child::BYTES + wide + Self::sizes(&entries[at].0, None, prefix, limits);
+        let entry = |at: usize, prefix: usize| 5 + Child::BYTES + wide + sizes(&entries[at].0, None, prefix, limits);
         // The first separator is a fence, which may be shorter than what the rest share and is never longer.
         let shared = |from: usize, to: usize| common(&entries[from].0, &entries[to - 1].0).min(limits.prefix);
         let fit = |from: usize, to: usize| {
@@ -2646,39 +2678,6 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
-    /// Whether a node in memory holds no row: a leaf with none, or a branch of such nodes. A page holds some.
-    fn holds_nothing(node: &Node) -> bool {
-        match node {
-            Node::Page(_) => false,
-            Node::Leaf(rows, _) => rows.is_empty(),
-            Node::Branch(entries, _) => entries.iter().all(|(_, child)| Self::holds_nothing(child)),
-        }
-    }
-
-    /// How many bytes of a page a node in memory would take if it were one page, by what it holds itself.
-    fn weight(&self, node: &Node, wide: usize) -> usize {
-        let limits = Limits::of(self.store.page_size());
-        let shared = |first: &Bytes, last: &Bytes| common(first, last).min(limits.prefix);
-        match node {
-            Node::Page(_) => 0,
-            Node::Leaf(rows, _) => {
-                let (Some(first), Some(last)) = (rows.first(), rows.last()) else { return 0 };
-                let prefix = shared(&first.0, &last.0);
-                let cell = |(key, value): &(Bytes, Bytes)| 7 + Self::sizes(key, Some(value), prefix, limits);
-                18 + prefix + rows.iter().map(cell).sum::<usize>()
-            }
-            Node::Branch(entries, _) => {
-                // An entry whose node holds nothing is not written, so a branch of such entries is nothing: it
-                // is not small, and nothing beside it is read to be joined to it.
-                let written = || entries.iter().filter(|(_, child)| !Self::holds_nothing(child));
-                let (Some(first), Some(last)) = (written().next(), written().next_back()) else { return 0 };
-                let prefix = shared(&first.0, &last.0);
-                let entry = |(key, _): &(Bytes, Node)| 5 + Child::BYTES + wide + Self::sizes(key, None, prefix, limits);
-                20 + prefix + written().map(entry).sum::<usize>()
-            }
-        }
-    }
-
     /// Join each small node under a branch in memory to the node before it, lowest level first: or the first
     /// to the one after it. A node is small that holds something and would fill less than half a page. The
     /// node it is joined to is read into memory if it is a page, and written again with it, as one page or as
@@ -2692,8 +2691,8 @@ impl<F: File> Db<F> {
     /// are the same rows under the same branch, and the separator that was between them is gone with the entry.
     fn settle(&mut self, node: &mut Node, level: u8, wide: usize, last: bool) -> Result<(), Error> {
         let Node::Branch(entries, _) = node else { return Ok(()) };
-        let small = self.store.page_size() / 2;
-        let is_small = |db: &Self, child: &Node| (1..small).contains(&db.weight(child, wide));
+        let size = self.store.page_size();
+        let is_small = |child: &Node| (1..size / 2).contains(&weight(child, size, wide));
         // Only what is in memory is joined: a branch all of whose children are pages has nothing small in it
         // that this write made so.
         if level > 2 && entries.iter().any(|(_, child)| matches!(child, Node::Branch(..))) {
@@ -2706,7 +2705,7 @@ impl<F: File> Db<F> {
         let mut at = 0;
         while at < entries.len() {
             let ends = last && at + 1 == entries.len();
-            if entries.len() < 2 || ends || !is_small(self, &entries[at].1) {
+            if entries.len() < 2 || ends || !is_small(&entries[at].1) {
                 at += 1;
                 continue;
             }
@@ -2990,6 +2989,103 @@ impl<F: File> Db<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a leaf is said to take of a page is what it takes written: of rows of every length, the keys' shared
+    /// prefix among them, past what a page holds of a key and of a value and short of it.
+    #[test]
+    fn a_leaf_weighs_what_it_takes_of_a_page() {
+        const SIZE: usize = 4096;
+        let limits = Limits::of(SIZE);
+        let spill = |len: usize| Spill { page: PageNumber::new(9).expect("a page"), len: len as u64, hash: [1; 16] };
+        assert_eq!(weight(&Node::Leaf(Rc::default(), Vec::new()), SIZE, 0), 0, "nothing is not small");
+        let lengths = [0, 1, 40, limits.key - 1, limits.key, limits.key + 1, limits.key + 900];
+        let values = [0, 1, 300, limits.value - 1, limits.value, limits.value + 1, 9000];
+        for shared in [0, 3, limits.prefix - 1, limits.prefix, limits.prefix + 20] {
+            for (at, long) in lengths.into_iter().enumerate() {
+                for count in 1..4_u8 {
+                    let key = |n: u8| [vec![b's'; shared], vec![n + 1; long + 1]].concat();
+                    let rows: Vec<_> =
+                        (0..count).map(|n| (key(n), vec![7; values[(at + n as usize) % values.len()]])).collect();
+                    let prefix =
+                        if count == 1 { (shared + long + 1).min(limits.prefix) } else { shared.min(limits.prefix) };
+                    let mut page = [0; SIZE];
+                    let mut writer = leaf::Writer::new(&mut page, Seq::NONE, &rows[0].0[..prefix]).expect("it begins");
+                    let whole = rows.iter().all(|(key, value)| {
+                        let rest = &key[prefix..];
+                        let key = match rest.len() > limits.key {
+                            true => Part { here: &rest[..limits.key], rest: Some(spill(rest.len() - limits.key)) },
+                            false => Part::whole(rest),
+                        };
+                        let value = match value.len() > limits.value {
+                            true => Part { here: &[], rest: Some(spill(value.len())) },
+                            false => Part::whole(value),
+                        };
+                        writer.push(&Cell { key, value }).is_ok()
+                    });
+                    // `PREFIX` and what is not room: what is written.
+                    let took = SIZE - writer.room();
+                    let node = Node::Leaf(Rc::new(rows), Vec::new());
+                    match whole {
+                        true => assert_eq!(weight(&node, SIZE, 0), took, "{shared} shared, {long}, {count} rows"),
+                        false => assert!(weight(&node, SIZE, 0) > SIZE, "{shared} shared, {long}, {count} rows"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same of a branch: its separators, its summaries, and not the entries whose nodes hold nothing.
+    #[test]
+    fn a_branch_weighs_what_it_takes_of_a_page() {
+        const SIZE: usize = 4096;
+        let limits = Limits::of(SIZE);
+        let spill = |len: usize| Spill { page: PageNumber::new(9).expect("a page"), len: len as u64, hash: [1; 16] };
+        let child = Child {
+            page: PageNumber::new(7).expect("a page"),
+            checksum: 0,
+            stamp: Seq::NONE,
+            interval: Seq::NONE,
+            count: 1,
+            hash: [0; 16],
+        };
+        let empty = || Node::Leaf(Rc::default(), Vec::new());
+        for wide in [0, 8, catalog::SUMMARY] {
+            for shared in [0, 5, limits.prefix + 3] {
+                for long in [1, 60, limits.key, limits.key + 70] {
+                    for emptied in [None, Some(0_u8), Some(1), Some(2)] {
+                        let key = |n: u8| [vec![b's'; shared], vec![n + 1; long]].concat();
+                        let entries: Vec<_> = (0..3_u8)
+                            .map(|n| {
+                                (key(n), if emptied == Some(n) { empty() } else { Node::Page(Under::new(child, &[])) })
+                            })
+                            .collect();
+                        let left: Vec<_> = (0..3_u8).filter(|n| emptied != Some(*n)).map(key).collect();
+                        let prefix = shared.min(limits.prefix);
+                        let mut page = [0; SIZE];
+                        let mut writer = branch::Writer::new(&mut page, Seq::NONE, &left[0][..prefix], wide as u8)
+                            .expect("it begins");
+                        for key in &left {
+                            let rest = &key[prefix..];
+                            let key = match rest.len() > limits.key {
+                                true => Part { here: &rest[..limits.key], rest: Some(spill(rest.len() - limits.key)) },
+                                false => Part::whole(rest),
+                            };
+                            writer.push(&branch::Entry { key, child, summary: &[0; 255][..wide] }).expect("it fits");
+                        }
+                        let node = Node::Branch(Rc::new(entries), Vec::new());
+                        assert_eq!(
+                            weight(&node, SIZE, wide),
+                            SIZE - writer.room(),
+                            "{wide}, {shared} shared, {long}, {emptied:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let all_empty = Node::Branch(Rc::new(vec![(Vec::new(), empty()), (vec![1], empty())]), Vec::new());
+        assert_eq!(weight(&all_empty, SIZE, 0), 0);
+        assert_eq!(weight(&Node::Page(Under::new(child, &[])), SIZE, 0), 0);
+    }
 
     /// A leaf in memory counts its rows, a branch a page and what is in memory under it, and a page counts nothing.
     #[test]

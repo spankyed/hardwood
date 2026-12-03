@@ -75,7 +75,7 @@ Stage 2 is in progress.
 
 ## Stage 2 · Commit protocol
 
-16 of 21 held.
+20 of 21 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -96,14 +96,14 @@ Stage 2 is in progress.
 | `reader.expired-reads-nothing-reused` | A reader whose lease has expired never returns bytes of a page that was reused. | a simulation | `crates/checks/tests/readers.rs` |
 | `death.leaves-nothing` | A process killed at any step of commit, checkpoint or recovery, with others waiting, leaves nothing a person must clear, on Linux, macOS and Windows. | a run on the system | nothing yet, only where `unix`: on every system by stage 2's gate |
 | `tracked.misses-nothing` | If running a tracked read again after a commit gives a different result, its ranges meet that commit's dirty ranges. | a model | `crates/models/src/tracked.rs` |
-| `use.step` | An apack-state step, three units nested and undone by an error, is one write with savepoints. | an exemplar | nothing yet, only where `unix`: on every system by stage 2's gate |
-| `use.output-gate` | What a step says is held until `durable(seq)` and released by it, with no mode chosen at open. | an exemplar | nothing yet, only where `unix`: on every system by stage 2's gate |
-| `use.several-processes` | A writer, readers and a backup in separate processes share one database, and each hears the others' commits without polling. | an exemplar | nothing yet, only where `unix`: on every system by stage 2's gate |
-| `use.count-and-page` | A count, an offset and the page after a cursor are each a seek. | an exemplar | nothing yet, only where `unix`: on every system by stage 2's gate |
+| `use.step` | An apack-state step, three units nested and undone by an error, is one write with savepoints. | an exemplar | `crates/exemplars/tests/step.rs` |
+| `use.output-gate` | What a step says is held until `durable(seq)` and released by it, with no mode chosen at open. | an exemplar | `crates/exemplars/tests/output_gate.rs` |
+| `use.several-processes` | A writer, readers and a backup in separate processes share one database, and each hears the others' commits without polling. | an exemplar | `crates/exemplars/tests/several_processes.rs` |
+| `use.count-and-page` | A count, an offset and the page after a cursor are each a seek. | an exemplar | `crates/exemplars/tests/count_and_page.rs` |
 
 ## Stage 3 · Reads that know what they read
 
-4 of 6 held.
+6 of 6 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -111,8 +111,8 @@ Stage 2 is in progress.
 | `tracked.misses-nothing` | If running a tracked read again after a commit gives a different result, its ranges meet that commit's dirty ranges. | a simulation | `crates/checks/tests/tracked.rs` |
 | `feed.passes-nothing` | A consumer reading the journal after its cursor is given every commit after it, or is told the journal no longer holds them; none processes a commit twice; and one whose cursor is within the cap is never told so. | a model | `crates/models/src/feed.rs` |
 | `feed.passes-nothing` | A consumer reading the journal after its cursor is given every commit after it, or is told the journal no longer holds them; none processes a commit twice; and one whose cursor is within the cap is never told so. | a simulation | `crates/checks/tests/feed.rs` |
-| `use.live-query` | A watch runs again when what it read changed and at no other time, whichever process made the change. | an exemplar | nothing yet |
-| `use.feed-cursor` | A consumer reads the feed 500 changes at a time and keeps its cursor in the commit that holds what it derived: each change is processed once. | an exemplar | nothing yet |
+| `use.live-query` | A watch runs again when what it read changed and at no other time, whichever process made the change. | an exemplar | `crates/exemplars/tests/live_query.rs` |
+| `use.feed-cursor` | A consumer reads the feed 500 changes at a time and keeps its cursor in the commit that holds what it derived: each change is processed once. | an exemplar | `crates/exemplars/tests/feed_cursor.rs` |
 
 ## Stage 4 · Staged values and space
 
