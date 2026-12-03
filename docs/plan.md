@@ -445,10 +445,6 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 - **A value too large for one record cannot be committed.** A record is at most 1 MiB and a put is never cut
   between records (`format::journal`), so a value that does not fit in one is staged, and staging is stage 4's.
   Until then such a put is refused. Stage 4, with big values.
-- **An epoch whose places run out.** design.md has a session that makes more commits than a place holds begin a
-  new epoch where it stands. The commit that would take the last place stops the process instead
-  (`kernel::commit`): beginning an epoch inside a commit that holds the writer lock is not written, and four
-  thousand million commits in one session is not near. Stage 2, before its gate.
 - **What a commit says of the space is written whole.** Its free extents, what waits and the subtrees not yet
   read are one run of pages each commit writes again in full (`format::space`), however little of it changed:
   a file broken into many extents pays for every one of them at every commit. Stage 5, where what a commit
