@@ -170,12 +170,15 @@ fn a_recovery_that_dies_at_any_step_leaves_the_flag_set_and_the_next_finishes_it
 /// What the system gave up on, and has since evicted, is gone: recovery's reading of the journal stops at the
 /// first record it no longer has, and every commit from there is lost. The commits before are kept and durable,
 /// each answered so once the new epoch's commit is; the lost ones are answered lost, and the rows are those of
-/// the last commit kept.
+/// the last commit kept. Which sectors the failed sync wrote is drawn from a seed for each run, so that across
+/// them some commits after the last sync are kept, what the failed sync wrote before it gave up, and some lost.
 #[test]
 fn what_a_failed_sync_gave_up_on_and_the_system_evicted_is_lost_and_answered_so() {
     let (mut lost, mut kept) = (0, 0);
-    for commits in 1..10u8 {
+    for seed in 0..64u64 {
+        let commits = 1 + (seed % 9) as u8;
         let machine = Machine::new();
+        machine.draw_from(seed);
         let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
         let synced = maker.transact(|db| db.put(b"t", b"a", &[1; 300])).expect("it is committed").0;
         maker.sync().expect("it syncs");
@@ -201,16 +204,16 @@ fn what_a_failed_sync_gave_up_on_and_the_system_evicted_is_lost_and_answered_so(
         for (seq, _) in &each {
             let answer = maker.durable(*seq);
             let wanted = if *seq <= last { Durability::Durable } else { Durability::Lost };
-            assert_eq!(answer, Ok(wanted), "{commits} commits: {seq:?}");
+            assert_eq!(answer, Ok(wanted), "seed {seed}, {commits} commits: {seq:?}");
         }
-        assert!(last >= synced, "{commits} commits: what was synced is kept");
+        assert!(last >= synced, "seed {seed}, {commits} commits: what was synced is kept");
         let rows_kept = &each.iter().find(|(seq, _)| *seq == last).expect("it is one of them").1;
-        assert_eq!(&rows(&mut maker), rows_kept, "{commits} commits");
+        assert_eq!(&rows(&mut maker), rows_kept, "seed {seed}, {commits} commits");
         lost += each.iter().filter(|(seq, _)| *seq > last).count();
         kept += each.iter().filter(|(seq, _)| *seq > synced && *seq <= last).count();
     }
-    // Eviction takes the commits no sync covered. Which sectors a failed sync writes the simulator draws for each
-    // file from the same start, and it gives up on the first: the stretch is lost from its first record every time,
-    // and what it wrote before it gave up is not reached here (`kept` is 0) until the draw has a seed of its own.
-    assert!(lost > 0, "{lost} lost, {kept} kept past the synced commit");
+    // Across the seeds the failed sync wrote some of what came after the last sync and dropped the rest: both
+    // endings are reached.
+    eprintln!("evicted: {lost} lost, {kept} kept past the synced commit");
+    assert!(lost > 0 && kept > 0, "{lost} lost, {kept} kept past the synced commit");
 }
