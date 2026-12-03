@@ -233,6 +233,63 @@ fn a_descriptor_keeps_the_contract_of_a_file() {
     }
 }
 
+/// Which sectors a sync that fails as Linux does writes, of a file written over eight sectors: the same on every
+/// machine told nothing, and drawn apart by a seed, so that across seeds the first sector is written on some and
+/// dropped on others, and so is the last.
+#[test]
+fn what_a_failed_sync_writes_is_drawn_from_the_machines_seed() {
+    let written = |seed: Option<u64>| {
+        let machine = Machine::new();
+        machine.sync_as(Syncing::AsLinux);
+        if let Some(seed) = seed {
+            machine.draw_from(seed);
+        }
+        let mut process = machine.process();
+        let mut data = process.data().expect("made");
+        data.grow(8 * 512).expect("grown");
+        data.sync().expect("synced");
+        data.write(0, &[1; 8 * 512]).expect("written");
+        machine.refuse_next_sync(Name::Data);
+        assert!(data.sync().is_err());
+        let synced = machine.synced(Name::Data).expect("there");
+        (0..8).map(|sector| synced[sector * 512] == 1).collect::<Vec<bool>>()
+    };
+    assert_eq!(written(None), written(None), "a machine told nothing draws as every other");
+    let drawn: Vec<Vec<bool>> = (0..32).map(|seed| written(Some(seed))).collect();
+    assert_eq!(drawn[5], written(Some(5)), "one seed, one draw");
+    for sector in [0, 7] {
+        assert!(drawn.iter().any(|sectors| sectors[sector]), "sector {sector} is written under some seed");
+        assert!(drawn.iter().any(|sectors| !sectors[sector]), "and dropped under another");
+    }
+}
+
+/// A failed sync, as Linux has one, marks some of what was dirty clean without writing it. Once the system lets
+/// go of it, every descriptor reads those bytes as the medium has them; what was written stays.
+#[test]
+fn what_a_failed_sync_gave_up_on_is_read_as_the_medium_has_it_once_evicted() {
+    let machine = Machine::new();
+    machine.sync_as(Syncing::AsLinux);
+    let (mut one, mut two) = (machine.process(), machine.process());
+    let mut data = one.data().expect("made");
+    data.grow(8 * 512).expect("grown");
+    data.sync().expect("synced");
+    for sector in 0..8_u64 {
+        data.write(sector * 512, &[9; 512]).expect("written");
+    }
+    machine.refuse_next_sync(Name::Data);
+    assert!(data.sync().is_err());
+    let other = two.data().expect("there");
+    let mut before = vec![0; 8 * 512];
+    other.copy_out(0, &mut before).expect("read");
+    assert!(before.iter().all(|byte| *byte == 9), "until it is let go, read as written");
+    machine.evict(Name::Data);
+    let mut after = vec![0; 8 * 512];
+    other.copy_out(0, &mut after).expect("read");
+    assert_eq!(Some(after.clone()), machine.synced(Name::Data), "read as the medium has it");
+    assert!(after.chunks(512).any(|sector| sector[0] == 0), "no sector was given up on");
+    assert!(after.chunks(512).any(|sector| sector[0] == 9), "no sector was written");
+}
+
 /// Reader slots: a process's own blocks, made only by it, read by every other, and found by none once it is
 /// forgotten, though a block handed out goes on being reached.
 #[test]
