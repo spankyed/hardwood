@@ -994,3 +994,146 @@ fn what_a_process_has_appended_again_it_vouches_for() {
     assert!(journal.vouches(from.segment, to.segment, Seq::NONE));
     assert_eq!(journal.appended_again(), 1);
 }
+
+/// Every key with one value.
+fn fill<F: hardwood_kernel::system::File>(db: &mut tree::Db<F>, value: &[u8]) -> Result<(), tree::Error> {
+    for n in 0..ROWS_IN {
+        db.put(TREE, &key(n), value)?;
+    }
+    Ok(())
+}
+
+const ROWS_IN: u64 = 120;
+
+/// A reader begins at each call of another process's commit in turn, whatever that process holds there: the first
+/// write of a session nobody has written in, which makes its epoch's commit and its own; one by a process that
+/// finishes a dead writer's commit first, dead at each of some calls; and an ordinary one. With checkpoints taken
+/// and with none. However much is written after, each snapshot is read as the commit it says it is of left it.
+// holds: reclaim.no-reuse-under-holder
+#[test]
+fn a_reader_that_begins_at_any_call_of_a_commit_reads_the_commit_it_says() {
+    let (mut begun, mut refused, mut mended) = (0, 0, 0);
+    // Ordinary, the first of a session, and after a writer that died at one of these calls from its last.
+    for after in [None, Some(None), Some(Some(2_u64)), Some(Some(6)), Some(Some(12)), Some(Some(25))] {
+        for checkpointed in [false, true] {
+            let mut calls = 0;
+            for call in 0.. {
+                let at = format!("after {after:?}, checkpointed {checkpointed}, call {call}");
+                let machine = Machine::new();
+                let mut left: BTreeMap<Seq, u8> = BTreeMap::new();
+                let by = Stalls::new();
+                let watched = Watched { inner: machine.process(), by: Rc::clone(&by) as Rc<dyn Watcher> };
+                // Two sessions before it, so that the epochs tree has a row, whose page the next epoch's commit stops
+                // using.
+                let mut before = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+                before.transact(|db| fill(db, &[b'_'; 60])).expect("it is committed");
+                let me = before.system().me();
+                drop(before);
+                machine.kill(me);
+                for (lock, of) in machine.held_by_the_dead() {
+                    machine.let_go(lock, of);
+                }
+                let mut first = Hold::open(watched, WHICH, LEAST).expect("it opens");
+                for value in b'a'..b'e' {
+                    let before = by.made.get();
+                    let (seq, ()) = first.transact(|db| fill(db, &[value; 60])).expect("it is committed");
+                    calls = by.made.get() - before;
+                    left.insert(seq, value);
+                    if checkpointed && value < b'd' {
+                        first.checkpoint().expect("a checkpoint");
+                    }
+                }
+                let mut reads = None;
+                if let Some(dies) = after {
+                    let me = first.system().inner.me();
+                    if let Some(from_the_last) = dies {
+                        reads = Some(Hold::open(machine.process(), WHICH, LEAST).expect("it joins"));
+                        let killing = machine.clone();
+                        by.kills.set(true);
+                        *by.step.borrow_mut() = Some(Box::new(move || killing.kill(me)));
+                        by.made.set(0);
+                        by.at.set(calls.saturating_sub(from_the_last));
+                        let _ = catch_unwind(AssertUnwindSafe(|| first.transact(|db| fill(db, &[b'e'; 60]))));
+                        by.at.set(u64::MAX);
+                    } else {
+                        machine.kill(me);
+                    }
+                    assert!(!machine.is_alive(me), "{at}: it did not die");
+                    std::mem::forget(first);
+                    for (lock, of) in machine.held_by_the_dead() {
+                        machine.let_go(lock, of);
+                    }
+                } else {
+                    drop(first);
+                }
+                let mut reads = match reads {
+                    Some(reads) => reads,
+                    None if after.is_none() => Hold::open(machine.process(), WHICH, LEAST).expect("it joins"),
+                    // The session nobody has written in: this one recovers it.
+                    None => Hold::open(machine.process(), WHICH, LEAST).expect("it recovers"),
+                };
+                let by = Stalls::new();
+                let watched = Watched { inner: machine.process(), by: Rc::clone(&by) as Rc<dyn Watcher> };
+                let mut writes = Hold::open(watched, WHICH, LEAST).expect("it joins");
+                let held = Rc::new(RefCell::new(None));
+                let keep = Rc::clone(&held);
+                by.kills.set(true);
+                by.made.set(0);
+                by.at.set(call);
+                *by.step.borrow_mut() = Some(Box::new(move || {
+                    let snapshot = reads.read();
+                    *keep.borrow_mut() = Some((reads, snapshot));
+                }));
+                // It writes many pages, so that it takes whatever is free.
+                let wrote = writes.transact(|db| fill(db, &[b'f'; 1_200]));
+                let (seq, ()) = wrote.unwrap_or_else(|failed| panic!("{at}: {failed:?}"));
+                let ran = by.ran.get();
+                by.at.set(u64::MAX);
+                let dead_was_made = left.insert(seq, b'f').is_none() && after.is_some_and(|dies| dies.is_some());
+                // Written on and on, so that whatever is free is taken.
+                for value in b'g'..b'k' {
+                    let (seq, ()) = writes.transact(|db| fill(db, &[value; 60])).expect("it is committed");
+                    left.insert(seq, value);
+                }
+                if let Some((_reads, snapshot)) = held.borrow_mut().take() {
+                    match snapshot {
+                        Ok(mut snapshot) => {
+                            begun += 1;
+                            let of = snapshot.seq();
+                            let found = snapshot
+                                .read(|db| db.scan(At::Newest, TREE, &everything(), false, usize::MAX))
+                                .unwrap_or_else(|failed| panic!("{at}: a snapshot of {of:?}: {failed:?}"));
+                            assert_eq!(found.len() as u64, ROWS_IN, "{at}: {of:?}");
+                            let ends = snapshot
+                                .read(|db| db.ends(At::Newest))
+                                .unwrap_or_else(|failed| panic!("{at}: the epochs as of {of:?}: {failed:?}"));
+                            let ended: Vec<u32> = ends.iter().map(|(epoch, _, _)| *epoch).collect();
+                            let wanted: Vec<u32> = (1..of.epoch()).collect();
+                            assert_eq!(ended, wanted, "{at}: the epochs as of {of:?}");
+                            // The dead writer's is `e`, and an epoch's own commit leaves what was before it.
+                            let value = left.get(&of).copied();
+                            let first = found[0].1[0];
+                            assert!(
+                                found.iter().all(|(_, read)| read.iter().all(|byte| *byte == first)),
+                                "{at}: of two commits"
+                            );
+                            match value {
+                                Some(value) => assert_eq!(first, value, "{at}: {of:?}"),
+                                None => {
+                                    assert!(first == b'd' || first == b'e', "{at}: {of:?} left {first}");
+                                    mended += u64::from(first == b'e' && dead_was_made);
+                                }
+                            }
+                        }
+                        Err(_) => refused += 1,
+                    }
+                }
+                if !ran {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(begun > 600 && mended > 20, "{begun} begun, {refused} refused, {mended} of a dead writer's");
+    assert_eq!(refused, 0, "a reader is refused by nothing a writer does within its lease");
+}
