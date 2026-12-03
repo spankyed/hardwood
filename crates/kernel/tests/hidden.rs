@@ -142,10 +142,14 @@ fn checkpoints_never_published_hide_none_that_were() {
                 match Hold::open(machine.process(), WHICH, LEAST) {
                     Ok(mut again) => {
                         opened += 1;
-                        let found: Result<Vec<_>, _> = (0..40).map(|n| again.tree().get(At::Newest, b"t", &[n])).collect();
+                        let found: Result<Vec<_>, _> =
+                            (0..40).map(|n| again.tree().get(At::Newest, b"t", &[n])).collect();
                         if found.as_ref() != Ok(&wanted) {
                             damaged += 1;
-                            eprintln!("{at}: opened to {}", found.map(|_| "other rows".to_string()).unwrap_or_else(|e| format!("{e:?}")));
+                            eprintln!(
+                                "{at}: opened to {}",
+                                found.map(|_| "other rows".to_string()).unwrap_or_else(|e| format!("{e:?}"))
+                            );
                         }
                     }
                     Err(failed) => {
