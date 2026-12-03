@@ -367,6 +367,7 @@ fn a_registered_cursor_keeps_the_journal_after_it_up_to_the_cap() {
     assert_eq!(run(false, None), None, "nothing keeps it: trimmed past the commit after it");
     assert_eq!(run(true, None), Some(5), "the cursor keeps every commit after it, its own advance among them");
     assert_eq!(run(true, Some(1)), None, "past the cap, the consumer is told so");
+}
 
 /// A read of no keys records its tree's name all the same: its answer is of the tree being there and of its layout,
 /// which a make and a swap change.
