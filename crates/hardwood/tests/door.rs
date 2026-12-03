@@ -268,3 +268,41 @@ fn a_feed_consumer_processes_each_commit_once() {
     assert_eq!(count, Some(6_u64.to_le_bytes().to_vec()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A consumer that rebuilds does so in the write that stores its cursor, and puts the cursor at the commit that
+/// write read: a commit made by another writer after the consumer last looked is in what it rebuilt, and the cursor
+/// names it.
+#[test]
+fn a_rebuild_in_a_write_names_the_commit_it_read() {
+    let dir = fresh("rebuild");
+    let db = Db::open(&dir).expect("it opens");
+    db.write(|tx| tx.put(b"notes", b"a", b"1")).expect("it is committed");
+    let looked = db.committed();
+    // Another writer, of its own, commits after the consumer looked and before its write.
+    let other = dir.clone();
+    let (_, made) = std::thread::spawn(move || {
+        let db = Db::open(&other).expect("it opens");
+        db.write(|tx| tx.put(b"notes", b"b", b"2")).expect("it is committed")
+    })
+    .join()
+    .expect("it runs");
+    assert!(made.seq > looked);
+    // The rebuild: every note, read in the write that stores the cursor.
+    let ((rebuilt, at), _) = db
+        .write(|tx| {
+            let notes = [tx.get(b"notes", b"a")?, tx.get(b"notes", b"b")?].iter().flatten().count() as u64;
+            tx.put(b"derived", b"count", &notes.to_le_bytes())?;
+            let at = tx.reads_from()?;
+            tx.advance(b"counter", at)?;
+            Ok::<_, Error>((notes, at))
+        })
+        .expect("it is committed");
+    assert_eq!(rebuilt, 2, "the other writer's note is in what was rebuilt");
+    assert_eq!(at, made.seq, "the cursor names the commit the write read, not the one looked at before it");
+    let (cursor, _) = db.read(|snap| snap.cursor(b"counter")).expect("read");
+    assert_eq!(cursor, Some(made.seq));
+    // From there the consumer is given its own commit and nothing it rebuilt.
+    let changes = db.changes(made.seq).expect("read").expect("the journal holds them");
+    assert_eq!(changes.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

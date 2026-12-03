@@ -164,6 +164,19 @@ impl Tx<'_> {
         Ok(self.tree.advance(name, seq)?)
     }
 
+    /// The commit this write reads from: the newest as the write began, under the writer lock. A feed consumer
+    /// told it is behind ([`Db::changes`] answering nothing) rebuilds from the tree in this write and puts its
+    /// cursor here; the newest commit asked before the write may be older than what the write read, and a cursor
+    /// put there would have the rebuild processed again, while one put at the newest asked after a rebuild read
+    /// outside the write would pass commits unseen (`docs/design.md`, Retention).
+    ///
+    /// # Errors
+    ///
+    /// What the tree refuses.
+    pub fn reads_from(&self) -> Result<Seq, Error> {
+        Ok(self.tree.seq(At::Newest)?)
+    }
+
     /// A nested unit: what `unit` does is kept if it answers `Ok`, and undone if it answers `Err`, and the write
     /// goes on either way. Units nest as deep as the caller nests them.
     ///
