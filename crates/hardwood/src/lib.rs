@@ -47,6 +47,16 @@ use hardwood_sys::{Directory, Handle};
 pub enum Error {
     /// A tree's name begins with a zero byte, which is the kernel's own.
     Reserved,
+    /// A feed consumer's cursor is not where it was read: a recovery lost it, with what was derived beside it, or
+    /// another of the same consumer moved it. The write is given up, and the consumer reads again from the cursor
+    /// there is.
+    CursorMoved,
+    /// A feed consumer's cursor would be put at a commit that is not of the history the write builds on: a recovery
+    /// lost it, or it is not made. The write is given up, and the consumer reads again from the cursor there is.
+    NotInHistory {
+        /// Which.
+        seq: Seq,
+    },
     /// What the tree refused, or could not read.
     Tree(tree::Error),
     /// What the kernel refused: a commit whose outcome is unknown, a value too large, a database that does not
@@ -60,6 +70,8 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Reserved => write!(f, "a tree's name begins with a zero byte, which is the kernel's own"),
+            Error::CursorMoved => write!(f, "a consumer's cursor is not where it was read"),
+            Error::NotInHistory { seq } => write!(f, "commit {seq:?} is not of the history the write builds on"),
             Error::Tree(error) => write!(f, "{error:?}"),
             Error::Kernel(error) => write!(f, "{error}"),
             Error::Io(kind) => write!(f, "{kind}"),
@@ -71,7 +83,11 @@ impl std::error::Error for Error {}
 
 impl From<tree::Error> for Error {
     fn from(error: tree::Error) -> Error {
-        Error::Tree(error)
+        match error {
+            tree::Error::CursorMoved => Error::CursorMoved,
+            tree::Error::NotInHistory { seq } => Error::NotInHistory { seq },
+            error => Error::Tree(error),
+        }
     }
 }
 
@@ -265,7 +281,7 @@ impl Tx<'_> {
     ///
     /// # Errors
     ///
-    /// [`tree::Error::CursorMoved`] and [`tree::Error::NotInHistory`] as [`Error::Tree`], and what the tree refuses.
+    /// [`Error::CursorMoved`] and [`Error::NotInHistory`], and what the tree refuses.
     pub fn advance(&mut self, name: &[u8], after: Option<Seq>, seq: Seq) -> Result<(), Error> {
         Ok(self.tree.advance(name, after, seq)?)
     }
