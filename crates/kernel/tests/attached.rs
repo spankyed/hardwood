@@ -168,6 +168,17 @@ fn a_recovery_that_dies_at_any_step_leaves_the_flag_set_and_the_next_finishes_it
     assert!(died > 0 && finished == 1, "{died} died, {finished} finished");
 }
 
+/// The commits after one seen are a read of the session's: they are not given while it is to be recovered, nor to a
+/// process a recovery expired, and neither is what was read of the journal as that came about.
+#[test]
+fn the_commits_after_one_seen_are_refused_as_a_read_is() {
+    let (_machine, mut maker, mut writer, seqs, _) = failed();
+    assert_eq!(maker.changes(seqs[0]), Err(Error::Poisoned));
+    maker.recover().expect("it recovers");
+    assert!(maker.changes(seqs[0]).is_ok());
+    assert_eq!(writer.changes(seqs[0]), Err(Error::Expired));
+}
+
 /// The newest commit whose record is whole on the medium, every record before it whole too, read of its bytes by the
 /// format alone and nothing of the kernel's.
 fn on_the_medium(machine: &Machine) -> Seq {
