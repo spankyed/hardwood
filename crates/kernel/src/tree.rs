@@ -1019,6 +1019,9 @@ impl<F: File> Db<F> {
         tree: &[u8],
         read: impl FnOnce(&mut Self, Option<&Tree>) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        // Whatever keys it asks of, a read's answer is of the tree being there and of its layout: its name in the
+        // catalog, which a make, a drop, a rename and a swap change.
+        self.record(|ranges| ranges.name(tree));
         let commit = self.commit_at(at)?;
         let seen = if at == At::Writing { self.fetch(tree)? } else { self.committed(commit, tree)? };
         read(self, seen.as_ref())
@@ -1418,6 +1421,13 @@ impl<F: File> Db<F> {
                         Node::Page(child) if all => {
                             gone += child.count;
                             entries.remove(at);
+                            // The keys it covered are its neighbour's now, the one before or, if it was the first,
+                            // the one after: that entry's interval moves, though its page is not written.
+                            let neighbour = if at > 0 { at - 1 } else { 0 };
+                            let seq = self.making();
+                            if let Some((_, Node::Page(under))) = entries.get_mut(neighbour) {
+                                under.child.interval = seq;
+                            }
                             continue;
                         }
                         _ if misses(range, &below, above.as_deref()) => {}

@@ -332,3 +332,58 @@ fn a_tree_made_or_swapped_by_the_commit_asked_about_is_unchanged_since_it() {
     let since_made = db.seq(At::Newest).expect("it is there");
     assert_eq!(db.changed_since(At::Newest, b"elsewhere", &all, since_made), Ok(false), "made by it");
 }
+
+/// A read of no keys records its tree's name all the same: its answer is of the tree being there and of its layout,
+/// which a make and a swap change.
+#[test]
+fn a_read_of_no_keys_is_met_by_what_changes_its_tree() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    let summed = Layout { sum: Some(hardwood_kernel::tree::Field { at: 0, width: 1 }), ..Layout::default() };
+    db.begin().expect("no write is open");
+    db.create_tree(b"summed", summed).expect("it is made");
+    db.put(b"plain", b"k", b"v").expect("it is put");
+    db.commit().expect("it is committed");
+    let none = (Bound::Excluded(b"k".to_vec()), Bound::Excluded(b"k".to_vec()));
+    // A sum of no keys of a tree that keeps none, and a scan of none of a tree not there.
+    db.track();
+    assert_eq!(db.sum(At::Newest, b"plain", &none), Err(Error::NoSuchSummary));
+    assert_eq!(db.scan(At::Newest, b"later", &(Bound::Unbounded, Bound::Unbounded), false, 0), Ok(Vec::new()));
+    let read = db.tracked().expect("tracked");
+    db.begin().expect("no write is open");
+    db.swap(b"plain", b"summed").expect("both are there");
+    let swapped = dirty(db.done().expect("a write is open"));
+    db.commit().expect("it is committed");
+    assert_eq!(db.sum(At::Newest, b"plain", &none), Ok(0), "the answer changed");
+    assert!(read.meets(&swapped), "{read:?} against {swapped:?}");
+    db.begin().expect("no write is open");
+    db.put(b"later", b"k", b"v").expect("it is put");
+    let later = dirty(db.done().expect("a write is open"));
+    db.commit().expect("it is committed");
+    assert!(read.meets(&later), "a tree made where a read found none");
+}
+
+/// A range delete that cuts whole leaves out leaves their keys to a neighbour whose page it does not write: that
+/// entry's interval moves, and a range among the cut keys has changed since. At every start and length of cut.
+#[test]
+fn a_range_delete_that_cuts_whole_leaves_is_seen_by_the_stamps() {
+    let key = |n: u32| format!("key/{n:05}").into_bytes();
+    for start in (0..600).step_by(37) {
+        for len in [1, 20, 60, 90, 150, 200] {
+            let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+            db.begin().expect("no write is open");
+            for n in 0..600 {
+                db.put(b"t", &key(n), &[7; 40]).expect("it is put");
+            }
+            db.commit().expect("it is committed");
+            let since = db.seq(At::Newest).expect("it is there");
+            let end = (start + len).min(600);
+            db.begin().expect("no write is open");
+            db.delete_range(b"t", &(Bound::Included(key(start)), Bound::Excluded(key(end)))).expect("it is deleted");
+            db.commit().expect("it is committed");
+            for n in [start, (start + end) / 2, end - 1] {
+                let one = (Bound::Included(key(n)), Bound::Included(key(n)));
+                assert_eq!(db.changed_since(At::Newest, b"t", &one, since), Ok(true), "cut {start}..{end}, key {n}");
+            }
+        }
+    }
+}
