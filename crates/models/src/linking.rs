@@ -339,8 +339,7 @@ impl Parted for Linking {
                             }
                             _ => None,
                         };
-                        actions
-                            .extend(self.given(system, named).into_iter().map(|extent| Action::Mend(who, extent)));
+                        actions.extend(self.given(system, named).into_iter().map(|extent| Action::Mend(who, extent)));
                     }
                 },
                 Some(turn) if turn.who == who => match turn.stage {
@@ -508,7 +507,8 @@ pub mod holds {
             Process::Leased { extent, .. } => {
                 let at = usize::from(*extent);
                 let links = system.turn.is_some_and(|turn| turn.who == who && matches!(turn.what, What::Link { .. }));
-                let reached = at < usize::from(system.end) && matches!(system.held[at], Held::Page(_) | Held::Linked(_));
+                let reached =
+                    at < usize::from(system.end) && matches!(system.held[at], Held::Page(_) | Held::Linked(_));
                 !reached && (links || system.leases[at] == Some(Owner::Process(who)))
             }
             Process::Idle | Process::Linked { .. } => true,
