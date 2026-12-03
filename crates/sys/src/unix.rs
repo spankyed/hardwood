@@ -1,0 +1,268 @@
+//! The calls of the real system on Linux, macOS and the other Unix systems.
+
+use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::atomic::AtomicU64;
+
+/// Whether an error code is the system having no room.
+pub(crate) fn is_full(code: i32) -> bool {
+    matches!(code, libc::ENOSPC | libc::EDQUOT)
+}
+
+/// How a file of the database is opened: close-on-exec, which the standard library does on every Unix system.
+pub(crate) fn options() -> OpenOptions {
+    OpenOptions::new()
+}
+
+pub(crate) fn read_at(file: &File, into: &mut [u8], at: u64) -> io::Result<()> {
+    file.read_exact_at(into, at)
+}
+
+pub(crate) fn write_at(file: &File, bytes: &[u8], at: u64) -> io::Result<()> {
+    file.write_all_at(bytes, at)
+}
+
+/// What a wait sleeps on: on Unix the word's own address, so nothing more.
+pub(crate) struct Waker;
+
+impl Waker {
+    pub(crate) fn new(_: &Path) -> Waker {
+        Waker
+    }
+
+    pub(crate) fn wait(&self, _: usize, word: &AtomicU64, while_it_holds: u64) -> io::Result<()> {
+        wait(word, while_it_holds);
+        Ok(())
+    }
+
+    pub(crate) fn wake(&self, _: usize, word: &AtomicU64) -> io::Result<()> {
+        wake(word);
+        Ok(())
+    }
+}
+
+/// Whether `path` names the file `file` is an open of: the same device and inode.
+pub(crate) fn same(file: &File, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let open = file.metadata()?;
+    match std::fs::metadata(path) {
+        Ok(named) => Ok((named.dev(), named.ino()) == (open.dev(), open.ino())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn sync_directory(dir: &Path) -> io::Result<()> {
+    File::open(dir).and_then(|dir| dir.sync_all())
+}
+
+/// Map the first `len` bytes of `file` shared, readable and writable.
+pub(crate) fn map(file: &File, len: usize) -> io::Result<*mut c_void> {
+    // SAFETY: the system chooses the address; the descriptor is open for the call; a mapping that fails is reported
+    // and not used. A shared mapping outlives the descriptor, so `file` may close after.
+    let at = unsafe {
+        libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, file.as_raw_fd(), 0)
+    };
+    if at == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(at) }
+}
+
+pub(crate) fn unmap(at: *mut c_void, len: usize) {
+    // SAFETY: the range is one `map` gave, and nothing reaches it after: every word of it is reached through the
+    // mapping's owner, which is what is dropping it.
+    unsafe { libc::munmap(at, len) };
+}
+
+pub(crate) fn now() -> u64 {
+    // SAFETY: all zeroes is a `timespec`, and the call only writes it.
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: `now` is a valid `timespec` the call writes, and the monotonic clock is always there.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
+    (now.tv_sec as u64) * 1000 + (now.tv_nsec as u64) / 1_000_000
+}
+
+#[cfg(target_os = "linux")]
+fn set(file: &File, kind: libc::c_int, wait: bool) -> io::Result<bool> {
+    // SAFETY: `flock` is a struct of integers, for which all zeroes is a value. Zero is also what an
+    // open-file-description lock requires of `l_pid`, and with `l_start` and `l_len` zero the lock covers the file.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = kind as libc::c_short;
+    lock.l_whence = libc::SEEK_SET as libc::c_short;
+    let command = if wait { libc::F_OFD_SETLKW } else { libc::F_OFD_SETLK };
+    loop {
+        // SAFETY: the descriptor is open for as long as `file` is borrowed, and `lock` is a valid `flock` that the
+        // call only reads.
+        let done = unsafe { libc::fcntl(file.as_raw_fd(), command, &raw const lock) };
+        if done == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::EAGAIN | libc::EACCES) if !wait => return Ok(false),
+            _ => return Err(error),
+        }
+    }
+}
+
+/// Take the lock of a whole file: an open-file-description lock.
+#[cfg(target_os = "linux")]
+pub(crate) fn take(file: &File, shared: bool, wait: bool) -> io::Result<bool> {
+    set(file, if shared { libc::F_RDLCK } else { libc::F_WRLCK }, wait)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn unlock(file: &File) -> io::Result<()> {
+    set(file, libc::F_UNLCK, false).map(|_| ())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn flock(file: &File, operation: libc::c_int) -> io::Result<bool> {
+    loop {
+        // SAFETY: the descriptor is open for as long as `file` is borrowed, and `flock` takes nothing else.
+        let done = unsafe { libc::flock(file.as_raw_fd(), operation) };
+        if done == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::EWOULDBLOCK) if operation & libc::LOCK_NB != 0 => return Ok(false),
+            _ => return Err(error),
+        }
+    }
+}
+
+/// Take the lock of a whole file: `flock`.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn take(file: &File, shared: bool, wait: bool) -> io::Result<bool> {
+    let kind = if shared { libc::LOCK_SH } else { libc::LOCK_EX };
+    flock(file, if wait { kind } else { kind | libc::LOCK_NB })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn unlock(file: &File) -> io::Result<()> {
+    flock(file, libc::LOCK_UN).map(|_| ())
+}
+
+/// The futex is the word's low half, which is where a value that changes changes on a little-endian machine, and
+/// every change of the word is a store of the whole word, so a waiter that compares the half and sleeps misses no
+/// change that a wake follows.
+#[cfg(target_os = "linux")]
+fn low(word: &AtomicU64) -> *const u32 {
+    let at = word.as_ptr().cast::<u32>();
+    if cfg!(target_endian = "little") { at } else { at.wrapping_add(1) }
+}
+
+#[cfg(target_os = "linux")]
+fn wait(word: &AtomicU64, while_it_holds: u64) {
+    use std::sync::atomic::Ordering;
+    if word.load(Ordering::SeqCst) != while_it_holds {
+        return;
+    }
+    // A wait comes back after a while whatever happens, since a wake can be lost: the numbers are the truth.
+    let timeout = libc::timespec { tv_sec: 0, tv_nsec: 100_000_000 };
+    // SAFETY: the address is of a word of a shared mapping that outlives the call, aligned to four; the futex is not
+    // private, since other processes wait on it; the timeout outlives the call.
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            low(word),
+            libc::FUTEX_WAIT,
+            while_it_holds as u32,
+            &raw const timeout,
+            std::ptr::null::<u32>(),
+            0,
+        )
+    };
+}
+
+#[cfg(target_os = "linux")]
+fn wake(word: &AtomicU64) {
+    // SAFETY: as in `wait`; waking reads nothing but the address.
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            low(word),
+            libc::FUTEX_WAKE,
+            i32::MAX,
+            std::ptr::null::<u32>(),
+            std::ptr::null::<u32>(),
+            0,
+        )
+    };
+}
+
+/// macOS's wait on an address and its wake, shared between processes, which macOS has from 14.4: looked up when
+/// first asked for, so that a system without them still runs, with a moment's sleep in their place.
+#[cfg(target_os = "macos")]
+mod address {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    pub(super) type Wait = unsafe extern "C" fn(*mut c_void, u64, usize, u32, u32, u64) -> libc::c_int;
+    pub(super) type Wake = unsafe extern "C" fn(*mut c_void, usize, u32) -> libc::c_int;
+
+    pub(super) fn calls() -> Option<(Wait, Wake)> {
+        static CALLS: OnceLock<Option<(Wait, Wake)>> = OnceLock::new();
+        *CALLS.get_or_init(|| {
+            // SAFETY: the names are nul-terminated, and the default handle searches every image loaded.
+            let (wait, wake) = unsafe {
+                (
+                    libc::dlsym(libc::RTLD_DEFAULT, c"os_sync_wait_on_address_with_timeout".as_ptr()),
+                    libc::dlsym(libc::RTLD_DEFAULT, c"os_sync_wake_by_address_all".as_ptr()),
+                )
+            };
+            if wait.is_null() || wake.is_null() {
+                return None;
+            }
+            // SAFETY: each symbol is the function of that name, whose signature is as declared in
+            // <os/os_sync_wait_on_address.h>, which these types are.
+            Some(unsafe {
+                (std::mem::transmute::<*mut c_void, Wait>(wait), std::mem::transmute::<*mut c_void, Wake>(wake))
+            })
+        })
+    }
+}
+
+/// Sleep while the word holds `while_it_holds`, on macOS's wait on an address where it has one, and for a moment
+/// where it has not: the waiter looks again either way.
+#[cfg(not(target_os = "linux"))]
+fn wait(word: &AtomicU64, while_it_holds: u64) {
+    use std::sync::atomic::Ordering;
+    if word.load(Ordering::SeqCst) != while_it_holds {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some((wait, _)) = address::calls() {
+        // A wait comes back after a while whatever happens, since a wake can be lost: the numbers are the truth.
+        // SAFETY: the address is of a word of a shared mapping that outlives the call, aligned to eight, and eight
+        // bytes long; the shared flag is what a word other processes wake asks for.
+        unsafe {
+            wait(
+                word.as_ptr().cast(),
+                while_it_holds,
+                8,
+                libc::OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                libc::OS_CLOCK_MACH_ABSOLUTE_TIME,
+                100_000_000,
+            )
+        };
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1));
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wake(word: &AtomicU64) {
+    #[cfg(target_os = "macos")]
+    if let Some((_, wake)) = address::calls() {
+        // SAFETY: as in `wait`; waking reads nothing but the address. One that nobody waits on answers so, which is
+        // no fault.
+        unsafe { wake(word.as_ptr().cast(), 8, libc::OS_SYNC_WAKE_BY_ADDRESS_SHARED) };
+    }
+    let _ = word;
+}

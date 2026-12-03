@@ -41,8 +41,7 @@
 //! A write that has more nodes in memory than a bound spills them to pages of its own (`tree`, design.md, A
 //! spill).
 //!
-//! What is not here yet: a value too large for any record, which is staged (stage 4); and an epoch whose places
-//! run out (owed).
+//! What is not here yet: a value too large for any record, which is staged (stage 4).
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -54,6 +53,7 @@ use hardwood_format::seq::Seq;
 use crate::journal::{self, Journal, Place};
 use crate::lockfile::{LockFile, WAKE, Words};
 use crate::readers::{self, Started};
+use crate::store;
 use crate::system::{Fault, How, Lock, Shared, System};
 use crate::tracked;
 use crate::tree::{self, At, Db};
@@ -233,11 +233,6 @@ pub const FEED_CAP: u64 = 64;
 /// How long a reader's lease is unless it is set: thirty seconds.
 pub const LEASE: u64 = 30_000;
 
-/// How many times a reading of the journal from its head is begun again when a trim deletes a segment under it:
-/// each time is another checkpoint's trim, and a reading that loses this many is answered as not holding what it
-/// was asked for, which the stamps answer instead.
-pub const AGAIN: usize = 4;
-
 impl<S: System> fmt::Debug for Hold<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Hold").field("journal", &self.journal).field("epoch", &self.epoch).finish_non_exhaustive()
@@ -268,12 +263,18 @@ impl<S: System> Hold<S> {
 
     /// The files of a new database, and its lock file laid out with nothing committed.
     fn made(system: &mut S, page_size: u32, database: Database, segment: u64, epoch: u32) -> Result<Parts<S>, Error> {
+        // The journal first, synced with the directory, and the data file's header last: a database is made once
+        // its data file has a header, and a maker that dies before that leaves a file of zeros or none, which the
+        // next maker writes over, with a segment it makes again. Nothing is committed before the header is on the
+        // medium, since the epoch commit comes after this returns.
+        // Under the recovery lock, so a second maker waits; and nothing is touched if a maker before has finished.
+        if Db::open(system.data()?).is_ok() {
+            return Err(Error::Tree(tree::Error::Store(store::Error::NotEmpty)));
+        }
+        let journal = Journal::make(system, database, segment)?;
         let mut tree = Db::create(system.data()?, page_size, database)?;
-        // The data file's header, and its being there, are on the medium before any journal is: a journal whose
-        // data file a loss of power can take back to nothing would name roots in a file that is not there.
         tree.store_mut().sync().map_err(tree::Error::from)?;
         system.sync_directory()?;
-        let journal = Journal::make(system, database, segment)?;
         let lock = LockFile::new(system.shared(LockFile::<S::Shared>::WORDS)?);
         lock.lay_out(database);
         let none = Words {
@@ -307,6 +308,9 @@ impl<S: System> Hold<S> {
         let epoch = match self.lock.pending_epoch() {
             Some(epoch) => epoch,
             None if committed.epoch() < self.epoch => self.epoch,
+            // The session's epoch has no place left: the next begins where it stands (design.md, Sessions and
+            // epochs). Every epoch the journal holds is this one or before it.
+            None if committed.next().is_none() => self.epoch + 1,
             None => return Ok(copy),
         };
         let ended = (committed != Seq::NONE).then(|| (committed.epoch(), committed.place()));
@@ -728,24 +732,12 @@ impl<S: System> Hold<S> {
     /// past them: a process that fell that far behind asks the stamps instead.
     ///
     /// It reads the journal from the head of its newest run each time it is asked, and stops at the committed
-    /// number: a record past it is not published, and may yet be written over. A segment gone between finding the
-    /// run and opening it was deleted by a trim, which deletes every segment below a point: the journal is read
-    /// again from where it now begins, [`AGAIN`] times at most, and then answered as not holding them.
+    /// number: a record past it is not published, and may yet be written over.
     ///
     /// # Errors
     ///
-    /// What reading the journal refuses.
+    /// [`Error::Poisoned`] and [`Error::Expired`], as a read is refused, and what reading the journal refuses.
     pub fn changes(&mut self, after: Seq) -> Result<Option<Vec<(Seq, tracked::Ranges)>>, Error> {
-        for _ in 0..AGAIN {
-            match self.changes_once(after) {
-                Err(Error::Journal(journal::Error::Missing(_))) => {}
-                answer => return answer,
-            }
-        }
-        Ok(None)
-    }
-
-    fn changes_once(&mut self, after: Seq) -> Result<Option<Vec<(Seq, tracked::Ranges)>>, Error> {
         let committed = self.lock.committed();
         let (database, size) = (self.journal.database(), self.journal.size());
         let mut journal = Journal::open(&mut self.system, database, size)?;
@@ -782,7 +774,46 @@ impl<S: System> Hold<S> {
             Some((first, _)) if first <= after => true,
             Some((first, whole)) => whole && (Some(first) == after.next() || first == Seq::new(1, 1)),
         };
+        // As a read ends: what was read under a flag set, or a generation moved, is not given.
+        self.in_session()?;
         Ok(held.then_some(changes))
+    }
+
+    /// Sleep until a commit after `after` is published, by any process, and say the committed number then. It
+    /// sleeps on the wake word, which every commit bumps after storing its number: the word is loaded before the
+    /// number, so a commit published after the load of the number changes the word, and the sleep ends.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Poisoned`] and [`Error::Expired`], as a read is refused, and what the system refuses.
+    pub fn wait_for(&mut self, after: Seq) -> Result<Seq, Error> {
+        loop {
+            let generation = self.lock.generation();
+            if generation.poisoned {
+                return Err(Error::Poisoned);
+            }
+            if generation.number != self.attached {
+                return Err(Error::Expired);
+            }
+            let wake = self.lock.wake();
+            let committed = self.lock.committed();
+            if committed != after {
+                return Ok(committed);
+            }
+            self.system.wait(WAKE, wake)?;
+        }
+    }
+
+    /// Whether the session is the one this process attached under, and not to be recovered: what a read asks.
+    fn in_session(&self) -> Result<(), Error> {
+        let generation = self.lock.generation();
+        if generation.poisoned {
+            return Err(Error::Poisoned);
+        }
+        if generation.number != self.attached {
+            return Err(Error::Expired);
+        }
+        Ok(())
     }
 
     /// Follow the newest commit, as a writer does: under the writer lock, mending first what a dead writer left.
@@ -810,7 +841,7 @@ impl<S: System> Hold<S> {
         self.locked(|hold| {
             let copy = hold.ready()?;
             let copy = hold.begun(copy)?;
-            let seq = hold.next(copy.committed);
+            let seq = hold.next(copy.committed).expect("an epoch with no place left was followed by another");
             hold.lock.begin();
             match hold.write(seq, write) {
                 Ok(answer) => Ok((seq, answer)),
@@ -993,13 +1024,13 @@ impl<S: System> Hold<S> {
         let mut journal = Journal::open(&mut self.system, database, size)?;
         let mut reading = journal.read();
         let mut kept = below;
-        // The segment of the last transaction's end read: the head, until one is read.
+        // The segment of the last transaction's end read.
         let mut ended = None;
         while let Some((place, record)) = reading.next(&mut self.system)? {
-            let from = *ended.get_or_insert(place.segment);
             match record.kind {
                 Kind::Commit { seq, .. } if seq > oldest => {
-                    kept = kept.min(from);
+                    // With no end read before it, its consumer is behind whatever is kept.
+                    kept = kept.min(ended.unwrap_or(place.segment));
                     break;
                 }
                 Kind::Part | Kind::Seal { .. } => {}
@@ -1070,12 +1101,10 @@ impl<S: System> Hold<S> {
     }
 
     /// The number of the commit after `committed`: the next of the session's epoch.
-    fn next(&self, committed: Seq) -> Seq {
+    fn next(&self, committed: Seq) -> Option<Seq> {
         match committed.epoch() == self.epoch {
-            true => {
-                committed.next().expect("an epoch whose places run out begins another where it stands: owed, plan.md")
-            }
-            false => Seq::new(self.epoch, 1),
+            true => committed.next(),
+            false => Some(Seq::new(self.epoch, 1)),
         }
     }
 
@@ -1167,7 +1196,12 @@ impl<S: System> Hold<S> {
         self.lock.store_root(copy.catalog.map(|(child, height)| (child.page, height)));
         self.lock.store_committed(copy.committed);
         self.follow(&copy)?;
-        let seq = self.next(copy.committed);
+        // With no place left in its epoch, the next commit is the next epoch's, which this process does not know
+        // to be begun: nothing at the tail is a commit, and it is written over.
+        let Some(seq) = self.next(copy.committed) else {
+            self.lock.clear();
+            return Ok(());
+        };
         // Whole records at the tail that follow the one before, parts and then the next commit, are a commit. Parts
         // with no commit after them are a transaction whose writer died first, and are written over.
         let mut reading = self.journal.read();

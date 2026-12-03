@@ -456,3 +456,78 @@ fn every_commit_takes_its_pages_in_runs() {
          to place apart, {grew} grew the file"
     );
 }
+
+/// Writes that spill what they have in memory once they hold four nodes, so that nearly every write of more than
+/// a leaf spills: answered as the reference answers, and every page accounted for after every operation, a
+/// write open or not, what the open write spilled being its own.
+// holds: tree.matches-reference
+// holds: space.every-page-accounted
+#[test]
+fn writes_that_spill_answer_as_the_reference_and_account_for_every_page_at_every_step() {
+    use hardwood_checks::{Subject, draw};
+
+    hold(|| Kernel::bounded(4096, 4), &Drawing::of(&KINDS), 1..=30, 400, lift);
+    hold(|| Kernel::bounded(4096, 4), &Drawing::nested(&KINDS), 1..=10, 400, lift);
+    hold(|| Kernel::bounded(4096, 4), &Drawing::deep(&KINDS), 1..=2, 4_000, lift);
+    let mut open = 0;
+    for (drawing, seeds, steps) in [
+        (Drawing::of(&KINDS), 1..=10_u64, 400),
+        (Drawing::deep(&KINDS), 1..=2, 3_000),
+        (Drawing::nested(&KINDS), 1..=4, 400),
+    ] {
+        for seed in seeds {
+            let mut kernel = Kernel::bounded(4096, 4);
+            for (step, op) in draw(seed, steps, &drawing, lift).iter().enumerate() {
+                kernel.ask(op).unwrap_or_else(|failed| panic!("seed {seed}, step {step}: {failed}"));
+                open += usize::from(!kernel.db().spilled_pages().is_empty());
+                kernel.account().unwrap_or_else(|what| panic!("seed {seed}, step {step}, {op:?}: {what}"));
+            }
+        }
+    }
+    assert!(open > 200, "only {open} steps had a write that had spilled");
+}
+
+/// A bulk load into one new tree, at the kernel's own bound: 40 MB of rows in one write, in the order of their keys and
+/// scattered, spills as it goes and holds no more in memory than the bound and what a look may pass it by, and
+/// what it commits is every row.
+// holds: tree.matches-reference
+#[test]
+fn a_load_of_one_new_tree_spills_within_the_bound_and_keeps_every_row() {
+    use hardwood_kernel::tree::{At, BOUND};
+
+    const ROWS: u64 = 100_000;
+    const VALUE: usize = 400;
+    for scattered in [false, true] {
+        let mut kernel = Kernel::new(4096);
+        let db = kernel.db_mut();
+        db.begin().expect("begun");
+        // A multiplier prime to the count visits each number once, in no order.
+        let key = |n: u64| if scattered { n * 99_991 % ROWS } else { n };
+        let (mut most, mut spills) = (0, 0);
+        for n in 0..ROWS {
+            let key = key(n);
+            db.put(b"t", &key.to_be_bytes(), &vec![key as u8; VALUE]).expect("put");
+            if n % 64 == 63 {
+                // What has been put and not spilled, as pages: what memory holds, but for what a page wastes.
+                let pages = ((n + 1) * (VALUE + 8) as u64 / 4096) as usize;
+                let held = pages.saturating_sub(db.spilled_pages().len());
+                most = most.max(held);
+                spills = spills.max(db.spilled_pages().len());
+            }
+        }
+        assert!(spills > 0, "scattered {scattered}: nothing spilled of {ROWS} rows");
+        // The bound, an eighth of it that may come in between two counts, and a look's worth of rows.
+        assert!(most < BOUND * 2, "scattered {scattered}: {most} pages held, the bound being {BOUND}");
+        db.commit().expect("committed");
+        let (mut seen, mut next) = (0_u64, 0_u64);
+        let all = (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+        for (key, value) in db.scan(At::Newest, b"t", &all, false, usize::MAX).expect("read") {
+            assert_eq!(key, next.to_be_bytes().to_vec());
+            assert_eq!(value, vec![next as u8; VALUE]);
+            next += 1;
+            seen += 1;
+        }
+        assert_eq!(seen, ROWS);
+        kernel.account().unwrap_or_else(|what| panic!("scattered {scattered}: {what}"));
+    }
+}
