@@ -405,8 +405,8 @@ fn on_hundreds_of_trees_the_catalog_s_changes_are_recorded_and_seen() {
 }
 
 /// A range delete at every start of a tree of a few leaves, and of one of three levels, and of several lengths, so
-/// that some cut whole leaves and subtrees out exactly at their edges, leaving a neighbour that was not rewritten covering their keys: where
-/// the stamps say a range has not changed since the commit before, it has not.
+/// that some cut whole leaves and subtrees out exactly at their edges, leaving a neighbour that was not rewritten
+/// covering their keys: where the stamps say a range has not changed since the commit before, it has not.
 // holds: stamp.covers-change
 #[test]
 fn a_range_delete_at_every_start_and_length_hides_nothing_from_the_stamps() {
