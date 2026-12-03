@@ -239,7 +239,10 @@ fn a_session_whose_epoch_has_no_place_left_begins_the_next_where_it_stands() {
     let at = all.iter().position(|(kind, _)| matches!(kind, Kind::Commit { seq, .. } if *seq == Seq::new(2, 1)));
     let at = at.expect("the epoch commit is there");
     assert_eq!(all[at - 1].0, Kind::Epoch);
-    assert_eq!(all[at].1, vec![format!("{:?}", Op::Ended { epoch: 1, place: u32::MAX })]);
+    // The epochs' tree is made by the first epoch that ends, and is recorded as made.
+    let made = Op::Create { tree: b"\0epochs", layout: Default::default() };
+    let ended = Op::Ended { epoch: 1, place: u32::MAX };
+    assert_eq!(all[at].1, [made, ended].map(|op| format!("{op:?}")));
     let rows = hold.tree().scan(At::Newest, b"t", &(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), false, 9);
     drop(hold);
     machine.restart(0);
