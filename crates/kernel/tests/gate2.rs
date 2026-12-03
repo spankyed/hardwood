@@ -28,9 +28,14 @@ fn put<S: System>(hold: &mut Hold<S>, n: u8, size: usize) -> Seq {
 
 /// A writer that dies at `call` of a commit of `values` values of 600 KiB each, its locks let go: whether it died.
 fn dies(machine: &Machine, call: u64, values: u8) -> bool {
+    dies_writing(machine, call, values, 600 << 10)
+}
+
+/// A writer that dies at `call` of a commit of `values` values of `size` bytes each, its locks let go: whether it died.
+fn dies_writing(machine: &Machine, call: u64, values: u8, size: usize) -> bool {
     let part: Part = Box::new(move |process: &mut Process| {
         let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
-        hold.transact(|db| (0..values).try_for_each(|n| db.put(b"x", &[n], &vec![n; 600 << 10]).map(|_| ())))
+        hold.transact(|db| (0..values).try_for_each(|n| db.put(b"x", &[n], &vec![n; size]).map(|_| ())))
             .expect("it is committed");
     });
     let outcome = schedule::run(machine, 1, Deaths::At { nth: 0, call }, vec![part]);
@@ -103,6 +108,45 @@ fn a_process_mends_a_commit_in_segments_made_after_it_attached() {
         assert_eq!(idle.sync(), Ok(next));
     }
     assert!(made > 0 && not > 0, "{made} made, {not} not");
+}
+
+/// A process that mends a dead writer's commit, opening as it does the segments it lies in, vouches for none of it: the
+/// write-back of those segments failed, and was told to nobody living.
+#[test]
+fn what_a_process_mends_in_segments_it_opens_it_does_not_vouch_for() {
+    let mut mended = 0;
+    for call in 0.. {
+        let machine = Machine::new();
+        let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        put(&mut maker, 1, 10);
+        maker.sync().expect("it is synced");
+        let mut idle = joined(&machine);
+        idle.catch_up().expect("it follows");
+        for n in 0..5 {
+            put(&mut maker, n, 600 << 10);
+        }
+        let before = put(&mut maker, 6, 10);
+        let segment = maker.journal().tail().segment;
+        assert!(segment > idle.journal().tail().segment);
+        let died = dies_writing(&machine, call, 1, 10);
+        let me = maker.system().me();
+        machine.kill(me);
+        for (lock, process) in machine.held_by_the_dead() {
+            machine.let_go(lock, process);
+        }
+        machine.write_back_fails(Name::Segment(segment));
+        mended += u32::from(died && newest_whole(&machine) > before);
+        let durable = idle.sync().unwrap_or_else(|failed| panic!("died at call {call}: {failed:?}"));
+        assert!(durable >= before);
+        machine.evict(Name::Segment(segment));
+        machine.restart(call);
+        let opened = Hold::open(machine.process(), WHICH, LEAST).expect("it recovers");
+        assert!(opened.lock_file().committed() >= durable, "died at call {call}: {durable:?} was durable");
+        if !died {
+            break;
+        }
+    }
+    assert!(mended > 0);
 }
 
 /// A recovery's tail is where the last transaction ended, and not past the records of one its writer did not finish:
