@@ -205,6 +205,16 @@ impl Machine {
         }
     }
 
+    /// The system lets go of what it held of the file of this name and had not written: a sector a failed sync
+    /// marked clean without writing it is read from here, through every descriptor, as the medium has it. What was
+    /// written and not given up on is as it was. Nothing, for a file that is not there.
+    pub fn evict(&self, name: Name) {
+        let mut state = self.state();
+        if let Some(at) = state.names.get(&name).copied() {
+            state.stored[at].as_mut().expect("named files are kept").file.evict();
+        }
+    }
+
     /// Refuse the next sync of the file of this name, as the system would refuse it.
     pub fn refuse_next_sync(&self, name: Name) {
         let mut state = self.state();
