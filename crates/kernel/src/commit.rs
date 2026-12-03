@@ -453,11 +453,24 @@ impl<S: System> Hold<S> {
             oldest_reader: None,
             attached,
         };
-        // Joined a session whose sync has failed: the processes are there, and this one recovers it with them.
-        if hold.lock.generation().poisoned {
-            hold.recover()?;
+        // Joined a session whose sync has failed: the processes are there, and this one recovers it with them. If
+        // another does as it waits, it joins the session as it is then, which may have failed again.
+        loop {
+            match hold.in_session() {
+                Ok(()) => return Ok(hold),
+                Err(Error::Expired) => {
+                    let generation = hold.lock.generation().number;
+                    (hold.lock, hold.journal, hold.tree, hold.epoch) =
+                        Self::joined(&mut hold.system, database, segment, 1)?;
+                    hold.attached = generation;
+                }
+                // Recovered by this process, or by another as it waited: which is asked again.
+                Err(_) => match hold.recover() {
+                    Ok(_) | Err(Error::Expired) => {}
+                    Err(refused) => return Err(refused),
+                },
+            }
         }
-        Ok(hold)
     }
 
     /// Whether any other process has the database open: one whose own lock, tried shared and without waiting, is
@@ -507,8 +520,8 @@ impl<S: System> Hold<S> {
         }
         let tree = Db::open(system.data()?)?;
         let mut journal = Journal::open(system, database, segment)?;
-        // The session's epoch is the lock file's, once its epoch record is there.
-        let epoch = lock.epoch().map_or(epoch, |(epoch, _)| epoch);
+        // The session's epoch is the lock file's: the one begun, or the one to begin at its first write.
+        let epoch = lock.epoch().map(|(epoch, _)| epoch).or_else(|| lock.pending_epoch()).unwrap_or(epoch);
         // Outside the writer lock a record of the commit after the committed number may be written already.
         journal.since(lock.committed().next().unwrap_or(lock.committed()));
         Ok((lock, journal, tree, epoch))
@@ -629,15 +642,21 @@ impl<S: System> Hold<S> {
     ) -> Result<Replayed<S>, Error> {
         let mut journal = Journal::open(system, database, segment)?;
         let mut read: Vec<Read> = Vec::new();
+        // The tail is where the last transaction ended: the records of one its writer did not finish are written
+        // over, and never stepped past.
         let (tail, chain) = {
             let mut reading = journal.read();
+            let mut ended = reading.end();
             while let Some((_, record)) = reading.next(system)? {
                 let ops: Option<Vec<tree::Done>> = record.ops().map(|op| tree::Done::of(&op)).collect();
                 let (kind, epoch, durable) = (record.kind, record.epoch, record.durable);
-                let end = reading.end().0;
-                read.push(Read { end, kind, epoch, durable, ops: ops.unwrap_or_default() });
+                let end = reading.end();
+                if !matches!(kind, Kind::Part | Kind::Seal { .. }) {
+                    ended = end;
+                }
+                read.push(Read { end: end.0, kind, epoch, durable, ops: ops.unwrap_or_default() });
             }
-            reading.end()
+            ended
         };
         journal.at(tail, chain);
         // Each commit read, by its number, and where its record ends.
@@ -931,6 +950,12 @@ impl<S: System> Hold<S> {
         let answer = then(locked.hold);
         locked.unwinding = false;
         drop(locked);
+        // What a tree could not read in a session that is to be recovered, or was, is not what is so: a page the
+        // system gave up on is found damaged by whoever reads it first.
+        let answer = answer.map_err(|refused| match refused {
+            Error::Tree(_) => self.in_session().err().unwrap_or(refused),
+            refused => refused,
+        });
         self.system.unlock(Lock::Writer)?;
         answer.map(Some)
     }

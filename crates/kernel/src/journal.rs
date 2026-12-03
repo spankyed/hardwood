@@ -617,13 +617,18 @@ impl<F: File> Reading<'_, F> {
     /// Read the record at `self.at` into the buffer, if it is whole and follows: how long it is.
     fn whole<S: System<File = F>>(&mut self, system: &mut S) -> Result<Option<usize>, Error> {
         let Place { segment, at } = self.at;
-        // A seal names a segment that was made ready before it was appended; one that is not of the run was
-        // never written into, or not past its head.
-        if !self.journal.segments.contains_key(&segment) {
-            return Ok(None);
-        }
         let journal = &mut *self.journal;
-        journal.file(system, segment)?;
+        // A seal names a segment that was made ready before it was appended, by whichever process: one this process
+        // has not opened was made since it opened the journal, and one that is not there was never written into, or
+        // not past its head.
+        match journal.file(system, segment) {
+            Ok(_) => {}
+            Err(Error::Missing(_)) => {
+                journal.segments.remove(&segment);
+                return Ok(None);
+            }
+            Err(refused) => return Err(refused),
+        }
         let file = journal.segments.get(&segment).and_then(Option::as_ref).expect("it was just opened");
         let mut head = [0; 4];
         let len = match file.copy_out(at, &mut head) {
