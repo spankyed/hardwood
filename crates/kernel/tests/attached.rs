@@ -3,6 +3,7 @@
 //! given up on and beginning a new epoch, synced; the generation moves, and every other process is expired until it
 //! attaches again; and a recovery that dies at any step is finished by the next.
 
+use hardwood_format::journal::{Kind, Record, Segment};
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Durability, Error, Hold};
 use hardwood_kernel::journal::LEAST;
@@ -165,4 +166,68 @@ fn a_recovery_that_dies_at_any_step_leaves_the_flag_set_and_the_next_finishes_it
         }
     }
     assert!(died > 0 && finished == 1, "{died} died, {finished} finished");
+}
+
+/// The newest commit whose record is whole on the medium, every record before it whole too, read of its bytes by the
+/// format alone and nothing of the kernel's.
+fn on_the_medium(machine: &Machine) -> Seq {
+    let bytes = machine.synced(Name::Segment(0)).expect("it is there");
+    let (mut at, mut newest) = (Segment::BYTES, Seq::NONE);
+    while let Some(head) = bytes.get(at..at + 4) {
+        let len = u32::from_le_bytes(head.try_into().expect("four bytes")) as usize;
+        let Some(Ok(record)) = bytes.get(at..at + len).filter(|record| !record.is_empty()).map(Record::read) else {
+            break;
+        };
+        if let Kind::Commit { seq, .. } = record.kind {
+            newest = seq;
+        }
+        at += len;
+    }
+    newest
+}
+
+/// What the system gave up on, and has since evicted, is gone: recovery's reading of the journal stops at the
+/// first record it no longer has, and every commit from there is lost. The commits before, up to the newest whole
+/// on the medium and no fewer, are kept and durable, each answered so once the new epoch's commit is; the lost ones are answered lost, and the rows are those of
+/// the last commit kept. Which sectors the failed sync wrote is drawn from a seed for each run, so that across
+/// them some commits after the last sync are kept, what the failed sync wrote before it gave up, and some lost.
+#[test]
+fn what_a_failed_sync_gave_up_on_and_the_system_evicted_is_lost_and_answered_so() {
+    let (mut lost, mut kept) = (0, 0);
+    for seed in 0..64u64 {
+        let commits = 1 + (seed % 9) as u8;
+        let machine = Machine::new();
+        machine.draw_from(seed);
+        let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        let synced = maker.transact(|db| db.put(b"t", b"a", &[1; 300])).expect("it is committed").0;
+        maker.sync().expect("it syncs");
+        let mut writer = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+        let mut each = vec![(synced, rows(&mut writer))];
+        for n in 0..commits {
+            let (seq, _) = writer.transact(|db| db.put(b"t", &[b'b' + n], &[n; 300])).expect("it is committed");
+            each.push((seq, rows(&mut writer)));
+        }
+        machine.sync_as(Syncing::AsLinux);
+        machine.refuse_next_sync(Name::Segment(0));
+        assert_eq!(writer.sync(), Err(Error::Poisoned));
+        machine.sync_as(Syncing::Refused);
+        // The system lets go of what it gave up on: from now on the medium's bytes are what is read.
+        machine.evict(Name::Segment(0));
+        let last = on_the_medium(&machine);
+        maker.recover().expect("it recovers");
+        for (seq, _) in &each {
+            let answer = maker.durable(*seq);
+            let wanted = if *seq <= last { Durability::Durable } else { Durability::Lost };
+            assert_eq!(answer, Ok(wanted), "seed {seed}, {commits} commits: {seq:?}");
+        }
+        assert!(last >= synced, "seed {seed}, {commits} commits: what was synced is kept");
+        let rows_kept = &each.iter().find(|(seq, _)| *seq == last).expect("it is one of them").1;
+        assert_eq!(&rows(&mut maker), rows_kept, "seed {seed}, {commits} commits");
+        lost += each.iter().filter(|(seq, _)| *seq > last).count();
+        kept += each.iter().filter(|(seq, _)| *seq > synced && *seq <= last).count();
+    }
+    // Across the seeds the failed sync wrote some of what came after the last sync and dropped the rest: both
+    // endings are reached.
+    eprintln!("evicted: {lost} lost, {kept} kept past the synced commit");
+    assert!(lost > 0 && kept > 0, "{lost} lost, {kept} kept past the synced commit");
 }
