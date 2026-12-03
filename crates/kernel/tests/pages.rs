@@ -1,6 +1,10 @@
 //! A checkpoint rests on no page of the data file whose write-back failed and was told to nobody who took it: it
 //! writes again what it does not vouch for.
 
+mod between;
+
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -64,7 +68,8 @@ fn fails(machine: &Machine, seed: u64) {
 fn what_was_answered_durable_is_there_after_a_checkpoint_by_one_not_told() {
     let mut again = 0;
     for seed in 0..40 {
-        for checkpoints in 1..5 {
+        // None of its own but the commit it found; or of commits of its own.
+        for checkpoints in 0..5 {
             for before in [false, true] {
                 let machine = Machine::new();
                 let mut gone = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
@@ -78,7 +83,10 @@ fn what_was_answered_durable_is_there_after_a_checkpoint_by_one_not_told() {
                 // Attached throughout, and idle: the session goes on.
                 let mut late = joined(&machine);
                 drop(gone);
-                let mut last = Seq::NONE;
+                let mut last = late.lock_file().committed();
+                if checkpoints == 0 {
+                    assert_eq!(late.checkpoint(), Ok(Some(last)), "seed {seed}");
+                }
                 for n in 0..checkpoints {
                     last = late.transact(|db| db.put(b"u", &[n], b"v").map(|_| ())).expect("committed").0;
                     match late.checkpoint() {
@@ -187,4 +195,133 @@ fn what_is_vouched_for_is_not_written_again() {
     assert!(again > 10, "{again} writes");
     fill(&mut maker, 4);
     assert_eq!(takes(&mut later), 0, "what was written since it wrote again it vouches for");
+    // And reads nothing to find that out.
+    fill(&mut maker, 5);
+    early.catch_up().expect("it follows");
+    early.tree().forget();
+    let read = early.tree().store().pages_read();
+    assert_eq!(takes(&mut early), 0);
+    // But for the cursors, which the trim asks of.
+    let read = early.tree().store().pages_read() - read;
+    assert!(read <= 2, "it reads nothing of what it vouches for: {read} pages");
+    // A process that recovered wrote what is since the checkpoint itself.
+    fill(&mut maker, 6);
+    maker.lock_file().poison();
+    let mut recovered = joined(&machine);
+    recovered.recover().expect("it recovers");
+    assert_eq!(takes(&mut recovered), 0, "replayed by itself, with the others attached");
+    fill(&mut recovered, 7);
+    recovered.sync().expect("it syncs");
+    drop((maker, early, late, later, recovered));
+    machine.restart(0);
+    let machine = machine.with_turns(counting.clone());
+    let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it recovers");
+    opened.transact(|db| db.put(b"u", b"k", b"v").map(|_| ())).expect("it is committed");
+    assert_eq!(takes(&mut opened), 0, "replayed by itself, with nobody there");
+}
+
+/// A process that opens the data file in the middle of a commit, at each of its calls, is not told of what was written of
+/// that commit before: its checkpoint covers it all the same. Of a commit, and of the first of an epoch.
+#[test]
+fn a_commit_in_the_middle_of_which_the_file_was_opened_is_written_again() {
+    let mut runs = 0;
+    for begins in [false, true] {
+        for at in 0.. {
+            let mut more = true;
+            // Its write-back fails as it was written, some of it and more.
+            for seed in 0..3 {
+                let machine = Machine::new();
+                let mut gone = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+                fill(&mut gone, 1);
+                gone.checkpoint().expect("it is taken");
+                if begins {
+                    gone.sync().expect("it syncs");
+                    drop(gone);
+                    machine.restart(0);
+                    gone = Hold::open(machine.process(), WHICH, LEAST).expect("it recovers");
+                }
+                drop(gone);
+                let process = between::process(&machine);
+                let me = process.me();
+                let mut writes = match begins {
+                    true => Hold::open(process, WHICH, LEAST).expect("it joins"),
+                    false => Hold::join(process, WHICH, LEAST, 1).expect("it joins"),
+                };
+                let late: Rc<RefCell<Option<Hold<Process>>>> = Rc::default();
+                let (into, on) = (Rc::clone(&late), machine.clone());
+                more = between::between(
+                    me,
+                    at,
+                    move || {
+                        // What is written of it is given up on, told to nobody who goes on.
+                        fails(&on, seed);
+                        *into.borrow_mut() = Some(joined(&on));
+                    },
+                    || {
+                        fill(&mut writes, 2);
+                    },
+                );
+                let Some(mut late) = late.borrow_mut().take() else { break };
+                let last = writes.lock_file().committed();
+                drop(writes);
+                let wanted = rows(&mut late);
+                assert_eq!(late.checkpoint(), Ok(Some(last)), "begins {begins}, opened at {at}, seed {seed}");
+                late.transact(|db| db.put(b"u", b"k", b"v").map(|_| ())).expect("it is committed");
+                let last = late.checkpoint().expect("it is taken");
+                machine.evict(Name::Data);
+                drop(late);
+                machine.restart(seed);
+                let said = format!("begins {begins}, opened at {at}, seed {seed}");
+                let mut opened =
+                    Hold::open(machine.process(), WHICH, LEAST).unwrap_or_else(|refused| panic!("{said}: {refused:?}"));
+                assert_eq!(Some(opened.lock_file().committed()), last, "{said}");
+                opened.tree().forget();
+                assert_eq!(opened.tree().verify(Seq::NONE), Ok(()), "{said}");
+                assert_eq!(rows(&mut opened), wanted, "{said}");
+                runs += 1;
+            }
+            if !more {
+                break;
+            }
+        }
+    }
+    assert!(runs > 200, "{runs}");
+}
+
+/// A page read and believed while the system still had what it had given up on, and let go of since, part of it written,
+/// is read back whole before it is written again: believed, it would be written as it is.
+#[test]
+fn a_page_believed_before_it_was_torn_is_not_written_again_as_it_is() {
+    let mut poisoned = 0;
+    for seed in 0..40 {
+        let machine = Machine::new();
+        let mut gone = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        fill(&mut gone, 1);
+        // So many pages that what was read of the first is kept in memory no longer.
+        gone.transact(|db| (0..8000_u32).try_for_each(|n| db.put(b"more", &n.to_be_bytes(), &[3; 200]).map(|_| ())))
+            .expect("it is committed");
+        gone.sync().expect("it is durable");
+        fails(&machine, seed);
+        drop(gone);
+        let mut late = joined(&machine);
+        let wanted = rows(&mut late);
+        late.tree().scan(At::Newest, b"more", &ALL, false, usize::MAX).expect("read");
+        machine.evict(Name::Data);
+        match late.checkpoint() {
+            Err(Error::Poisoned) => {
+                poisoned += 1;
+                late.recover().expect("it recovers");
+                late.checkpoint().expect("it is taken");
+            }
+            Ok(_) => {}
+            Err(other) => panic!("seed {seed}: {other:?}"),
+        }
+        drop(late);
+        machine.restart(seed);
+        let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it recovers");
+        opened.tree().forget();
+        assert_eq!(opened.tree().verify(Seq::NONE), Ok(()), "seed {seed}");
+        assert_eq!(rows(&mut opened), wanted, "seed {seed}");
+    }
+    assert!(poisoned > 0);
 }

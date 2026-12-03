@@ -194,8 +194,6 @@ struct Replayed<S: System> {
     places: (Place, Place),
     /// One more than any epoch the journal holds.
     epoch: u32,
-    /// The checkpoint's commit it was replayed from.
-    from: Seq,
 }
 
 /// What opening makes of a system: the lock file, the journal and the tree, and the session's epoch.
@@ -555,7 +553,7 @@ impl<S: System> Hold<S> {
     ///    newest the journal records is held, which after a fall back is the one recovery started from. The
     ///    epoch is pending, one more than any the journal holds, for the session's first write to begin.
     fn recovered(system: &mut S, database: Database, segment: u64) -> Result<Parts<S>, Error> {
-        let Replayed { mut journal, tree, words, durable, durable_at, checkpoints, places, epoch, from } =
+        let Replayed { mut journal, tree, words, durable, durable_at, checkpoints, places, epoch } =
             Self::replayed(system, database, segment, None)?;
         let lock = LockFile::new(system.shared(LockFile::<S::Shared>::WORDS)?);
         lock.lay_out(database);
@@ -570,8 +568,8 @@ impl<S: System> Hold<S> {
         lock.recovered(lock.generation());
         // Every record read was written before this process opened the journal.
         journal.since(words.committed);
-        // What the checkpoint covers is on the medium, and what was replayed after it this process wrote.
-        Ok((lock, journal, tree, epoch, from))
+        // What is stamped since the newest checkpoint this process wrote, replaying.
+        Ok((lock, journal, tree, epoch, Seq::NONE))
     }
 
     /// Recover the session after a failed sync, with every process still attached (design.md, Recovery because of
@@ -614,9 +612,9 @@ impl<S: System> Hold<S> {
         }
         let stands_on = self.lock.checkpoints().0;
         let (database, size) = (self.journal.database(), self.journal.size());
-        let Replayed { journal, tree, words, checkpoints, places, epoch, from, .. } =
+        let Replayed { journal, tree, words, checkpoints, places, epoch, .. } =
             Self::replayed(&mut self.system, database, size, Some(stands_on))?;
-        (self.journal, self.tree, self.opened_after) = (journal, tree, from);
+        (self.journal, self.tree, self.opened_after) = (journal, tree, Seq::NONE);
         let lock = &self.lock;
         lock.write_words(1 - lock.state().in_use, &words);
         lock.switch();
@@ -775,7 +773,6 @@ impl<S: System> Hold<S> {
             checkpoints: (newest.unwrap_or(Seq::NONE), previous),
             places: (place(newest), place(Some(previous))),
             epoch: read.iter().map(|record| record.epoch).max().unwrap_or(0) + 1,
-            from,
         })
     }
 
@@ -1173,7 +1170,6 @@ impl<S: System> Hold<S> {
             self.lock.poison();
             return Err(Error::Poisoned);
         }
-        self.opened_after = newest;
         Ok(())
     }
 
