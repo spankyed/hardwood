@@ -2022,7 +2022,6 @@ impl<F: File> Db<F> {
 
     /// Every page under a child stamped after `since`, held to what its parent says, with what it spills; and those
     /// not stamped after `again` written again.
-
     fn verify_under(&mut self, child: &Child, level: u8, since: Seq, again: Seq) -> Result<(), Error> {
         if child.stamp <= since {
             return Ok(());

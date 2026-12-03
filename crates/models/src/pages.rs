@@ -62,7 +62,7 @@ const COMMITS: usize = 5;
 pub struct Pages {
     /// The rules in force.
     pub protocol: Protocol,
-    /// Commits made in the run, at most [`COMMITS`].
+    /// Commits made in the run, at most five.
     pub commits: u8,
     /// Write-backs that fail.
     pub failures: u8,
