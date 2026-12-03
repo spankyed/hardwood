@@ -182,3 +182,39 @@ fn a_dead_starter_s_file_is_tidied_and_a_living_one_s_is_not() {
     drop((made, joined));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A wait sleeps on the word until another process changes it and wakes it, and not by looking again every moment:
+/// unwoken it sleeps until its timeout, and woken it returns soon after: a futex on Linux, the wait on an address on
+/// macOS from 14.4, and a named event on Windows.
+#[test]
+fn a_wait_sleeps_until_another_process_wakes_it() {
+    use std::time::{Duration, Instant};
+    let dir = fresh("wake");
+    let mut one = Directory::open(&dir).expect("there");
+    let _ = one.shared(8).expect("made");
+    // Unwoken, it sleeps for as long as a wait is let sleep, a tenth of a second, and not much longer: a wait told
+    // its timeout in another unit would sleep for ever or not at all.
+    let began = Instant::now();
+    one.wait(2, 0).expect("it returns");
+    let slept = began.elapsed();
+    assert!(slept >= Duration::from_millis(80), "it slept {slept:?}: it looked again, not slept");
+    assert!(slept < Duration::from_secs(2), "it slept {slept:?}: past its timeout");
+    // Woken by another process once it has changed the word, it returns well before that: at least once of five
+    // tries, so that a runner slow for a moment does not fail it.
+    let mut fastest = Duration::MAX;
+    for word in 3..8 {
+        let mut waker = Directory::open(&dir).expect("there");
+        let theirs = waker.shared(8).expect("there");
+        let woke = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            theirs.store(word, 1);
+            waker.wake(word).expect("it wakes");
+        });
+        let began = Instant::now();
+        one.wait(word, 0).expect("it returns");
+        fastest = fastest.min(began.elapsed());
+        woke.join().expect("it woke");
+    }
+    assert!(fastest < Duration::from_millis(40), "woken, the fastest of five slept {fastest:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

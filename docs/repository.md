@@ -96,7 +96,7 @@ crate:
 | --- | --- | --- | --- | --- |
 | `format` | It is there. To come: the journal's records | `core` | no | 2 |
 | `kernel` | Its seam, the page store, the tree and free space are there. To come: commit and recovery at stage 2, tracked reads at stage 3 | `core`, `alloc` | no | 2 |
-| `sys` | It is there. To come: wake on macOS and Windows | `std`, the system's bindings | yes | 2 |
+| `sys` | It is there. To come: wake on macOS before 14.4 (stage 5) | `std`, the system's bindings | yes | 2 |
 | `hardwood` | It is there, as stage 2 needs it. To come: shared across a process's threads (stage 5) | `std` | no | 2 |
 | `exemplars` | Stage 2's are there. To come: a watch and a feed (stage 3), a streamed reply, a text index and a restore while open (stage 4) | `std`, the door | no | 2 |
 
