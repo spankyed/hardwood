@@ -5,9 +5,7 @@
 //! run in processes of their own, by the helper `hardwood-exemplar` this crate builds. An exemplar that is awkward
 //! to write is a finding against the door, and the door changes.
 //!
-//! What they share is here: a directory of one's own for a database, and the rows a step's handlers keep.
-
-#![cfg(unix)]
+//! What they share is here: a directory of one's own for a database.
 
 use std::path::{Path, PathBuf};
 
