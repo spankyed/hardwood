@@ -14,8 +14,9 @@
 //! A read of a tree that is not there records what it asked of that name, which the tree's making then meets.
 //!
 //! A commit's dirty ranges ([`dirty`]) are the keys it put or took away, the whole range of a range delete, the
-//! whole of every tree it made, dropped, named again or swapped, and the name of each tree it made, dropped or
-//! named again in the catalog: both names of a rename.
+//! whole of every tree it made, dropped, named again or swapped, and the name of each tree it made, dropped, named
+//! again or swapped in the catalog: both names of a rename and of a swap. Every read records its tree's name, since
+//! its answer is of the tree being there and of its layout, whatever keys it asked of.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -203,6 +204,9 @@ pub fn dirty(done: &[Done]) -> Ranges {
             Done::Swap { one, other } => {
                 ranges.tree(one);
                 ranges.tree(other);
+                // Each name has the other's tree now, its layout with it.
+                ranges.name(one);
+                ranges.name(other);
             }
             Done::Ended { epoch, .. } => ranges.key(EPOCHS, &epoch.to_be_bytes()),
         }
@@ -321,6 +325,6 @@ mod tests {
         assert!(changed.meets(&names), "a rename changes the names in the catalog");
         let mut swapped = Ranges::new();
         swapped.name(b"c");
-        assert!(!changed.meets(&swapped), "a swap changes no name");
+        assert!(changed.meets(&swapped), "a swap changes both names' trees and layouts");
     }
 }
