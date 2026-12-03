@@ -134,6 +134,10 @@ cargo xtask check
 It runs everything, and CI runs it and nothing else, on Linux, macOS and Windows. A change that passes here passes
 there, and there is no second list of checks to drift from the first.
 
+Part of it is of the documents themselves: no table has a row twice, no decision is there twice whatever its copies
+say, no list has an entry twice, and no conflict's marks are left (`xtask/src/rows.rs`). A merge that keeps both sides
+of a conflict leaves these.
+
 The tooling has no dependency. It builds from a clean checkout with no network, and nothing outside this repository
 can change what it does.
 

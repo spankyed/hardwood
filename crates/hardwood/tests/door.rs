@@ -610,3 +610,41 @@ fn a_write_says_whether_its_history_holds_a_commit() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A consumer is told a refused move from any other failure: its cursor is elsewhere than it read it, or would be at a
+/// commit that is not there. Either way nothing of the write is kept, and from the cursor there is it goes on.
+#[test]
+fn a_refused_move_of_a_cursor_is_told_from_any_other_failure() {
+    let dir = fresh("refused-moves");
+    let db = Db::open(&dir).expect("it opens");
+    let (_, first) = db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+    let (_, second) = db.write(|tx| tx.put(b"t", b"b", b"2")).expect("it is committed");
+    let store = |after: Option<Seq>, to: Seq| {
+        db.write(|tx| {
+            tx.put(b"derived", b"to", format!("{to:?}").as_bytes())?;
+            tx.advance(b"consumer", after, to)
+        })
+        .map(|_| ())
+    };
+    let stored = || {
+        let (cursor, _) = db.read(|snap| snap.cursor(b"consumer")).expect("read");
+        let (derived, _) = db.read(|snap| snap.get(b"derived", b"to")).expect("read");
+        (cursor, derived)
+    };
+    let of = |seq: Seq| (Some(seq), Some(format!("{seq:?}").into_bytes()));
+    assert_eq!(store(None, first.seq), Ok(()));
+    // Another of the same consumer, which read no cursor; and one that remembers another.
+    assert_eq!(store(None, second.seq), Err(Error::CursorMoved));
+    assert_eq!(store(Some(second.seq), second.seq), Err(Error::CursorMoved));
+    let unmade = Seq::new(second.seq.epoch(), second.seq.place() + 1000);
+    assert_eq!(store(Some(first.seq), unmade), Err(Error::NotInHistory { seq: unmade }));
+    assert_eq!(stored(), of(first.seq), "nothing of a refused write is kept");
+    assert_eq!(store(Some(first.seq), second.seq), Ok(()));
+    assert_eq!(stored(), of(second.seq));
+    let other = db.write(|tx| tx.put(b"\0mine", b"k", b"v")).map(|_| ());
+    assert_eq!(other, Err(Error::Reserved), "another failure is another");
+    let said = [Error::CursorMoved.to_string(), Error::NotInHistory { seq: unmade }.to_string()];
+    assert!(said[0].contains("cursor") && said[1].contains("history"), "{said:?}");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

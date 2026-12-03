@@ -155,8 +155,8 @@ mod roles {
         let mut stored = db.read(|snap| snap.cursor(name))?.0;
         let mut cursor = stored.unwrap_or(Seq::NONE);
         // A store refused, since a recovery lost what it read or another consumer of the name moved the cursor, is
-        // read again from the cursor the database has. The door does not say which refusal it was, or that it was one
-        // (its error is the kernel's own), so any failed store is, a few times.
+        // read again from the cursor the database has, a few times: two consumers of one name that each undo the
+        // other would be refused for ever.
         let mut refused = 0;
         loop {
             let (counted, _) = db.read(|snap| snap.get(b"derived", b"count"))?;
@@ -176,7 +176,7 @@ mod roles {
                 });
                 let ((events, at), _) = match rebuilt {
                     Ok(rebuilt) => rebuilt,
-                    Err(_) if refused < 3 => {
+                    Err(Error::CursorMoved | Error::NotInHistory { .. }) if refused < 3 => {
                         refused += 1;
                         (stored, cursor) = again(db, name)?;
                         continue;
@@ -230,7 +230,7 @@ mod roles {
             });
             match made {
                 Ok(_) => {}
-                Err(_) if refused < 3 => {
+                Err(Error::CursorMoved | Error::NotInHistory { .. }) if refused < 3 => {
                     refused += 1;
                     (stored, cursor) = again(db, name)?;
                     continue;

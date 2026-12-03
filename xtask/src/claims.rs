@@ -360,6 +360,12 @@ const CLAIMS: &[Claim] = &[
          dirty ranges.",
         &[by(2, Model), by(3, Sim)],
     ),
+    claim(
+        "feed.passes-nothing",
+        "A consumer reading the journal after its cursor is given every commit after it, or is told the journal no \
+         longer holds them; none processes a commit twice; and one whose cursor is within the cap is never told so.",
+        &[by(3, Model), by(3, Sim)],
+    ),
     // Big values and derived trees.
     Claim {
         id: "derived.equals-rebuild",
