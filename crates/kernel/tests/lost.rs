@@ -1,6 +1,8 @@
 //! A feed consumer whose commits, or whose own cursor, a recovery lost: what it derived from them is not kept, and
 //! it reads again from the cursor the database has.
 
+mod hooked;
+
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Durability, Error, Hold};
 use hardwood_kernel::journal::LEAST;
@@ -168,4 +170,35 @@ fn a_cursor_is_moved_from_where_the_write_has_it() {
     assert_eq!(cursor(&mut hold), None, "the write is given up");
     assert_eq!(twice(&mut hold, Some(first)), Ok(()));
     assert_eq!(cursor(&mut hold), Some(second));
+}
+
+/// A session that comes to need a recovery, or is recovered, as a process reads its journal: what it read is not
+/// given, and it finds out.
+#[test]
+fn commits_read_as_the_session_fails_are_not_given() {
+    use std::cell::{Cell, RefCell};
+
+    use crate::hooked::{Call, Hooked};
+    for recovered in [false, true] {
+        let machine = Machine::new();
+        let mut maker = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
+        let seen = put(&mut maker, b"a");
+        put(&mut maker, b"b");
+        let maker = RefCell::new(maker);
+        let armed = Cell::new(false);
+        let hooked = Hooked::new(machine.process(), |call| {
+            if call == Call::Opened && armed.replace(false) {
+                let mut maker = maker.borrow_mut();
+                maker.lock_file().poison();
+                if recovered {
+                    maker.recover().expect("it recovers");
+                }
+            }
+        });
+        let mut reading = Hold::join(hooked, WHICH, LEAST, 1).expect("it is joined");
+        assert!(reading.changes(seen).expect("read").is_some());
+        armed.set(true);
+        let refused = if recovered { Error::Expired } else { Error::Poisoned };
+        assert_eq!(reading.changes(seen), Err(refused));
+    }
 }
