@@ -128,3 +128,55 @@ fn with_one_checkpoint_it_is_held_itself() {
     assert!(waiting.iter().all(|commit| *commit > key(only)), "{waiting:?} with {only:?} held");
     assert!(waiting.iter().any(|commit| *commit < newest), "{waiting:?}: nothing is held back by {only:?}");
 }
+
+/// A process joins, again and again, while another commits and checkpoints, which deletes segments, the two
+/// interleaved at every call in an order a seed draws: a segment found and then deleted before it is opened was
+/// trimmed, and a join is not refused for it.
+#[test]
+fn a_process_joins_while_another_trims_the_journal() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use hardwood_kernel::system::Lock;
+    use hardwood_sim::schedule::{self, Deaths, Part};
+    let (mut joins, mut under) = (0, 0);
+    for seed in 0..16u64 {
+        let machine = Machine::new();
+        drop(Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made"));
+        let joined = Arc::new(Mutex::new(Vec::new()));
+        let into = Arc::clone(&joined);
+        let done = Arc::new(AtomicBool::new(false));
+        let over = Arc::clone(&done);
+        let parts: Vec<Part> = vec![
+            Box::new(move |process: &mut Process| {
+                let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+                for n in 0..5u8 {
+                    hold.transact(|db| db.put(b"t", &[n], &[n; 600 << 10]).map(|_| ())).expect("it is committed");
+                    hold.checkpoint().expect("it is taken");
+                }
+                done.store(true, Ordering::SeqCst);
+            }),
+            Box::new(move |process: &mut Process| {
+                while !over.load(Ordering::SeqCst) {
+                    let before = process.segments().expect("listed");
+                    let refused = Hold::join(&mut *process, WHICH, LEAST, 1).err();
+                    if refused.is_none() {
+                        // Its own lock let go, as a process that closes does, to join again.
+                        process.unlock(Lock::Own).expect("let go");
+                    }
+                    let after = process.segments().expect("listed");
+                    into.lock().expect("held").push((before.first() != after.first(), refused));
+                }
+            }),
+        ];
+        let outcome = schedule::run(&machine, seed, Deaths::None, parts);
+        assert_eq!(outcome.finding, None, "seed {seed}");
+        for (trimmed, refused) in joined.lock().expect("held").iter() {
+            joins += 1;
+            under += usize::from(*trimmed);
+            assert_eq!(*refused, None, "seed {seed}: a join refused while the journal was trimmed");
+        }
+    }
+    eprintln!("{joins} joins, {under} with a trim inside");
+    assert!(under > 0);
+}
