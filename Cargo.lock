@@ -119,6 +119,7 @@ version = "0.0.0"
 dependencies = [
  "hardwood-kernel",
  "libc",
+ "windows-sys",
 ]
 
 [[package]]

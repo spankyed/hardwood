@@ -1,7 +1,7 @@
 //! The door over the real system, in a temporary directory: a step's nested units, the output gate, a count and an
 //! offset, two openers hearing each other's commits, and a database opened again.
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use std::ops::Bound;
 use std::path::PathBuf;

@@ -2,7 +2,7 @@
 //! and opened again. Two holds in one test process are two processes to the system: each has its own number, its
 //! own file and its own opens, and the locks are the opens'.
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use std::ops::Bound;
 use std::path::PathBuf;
