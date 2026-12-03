@@ -1137,3 +1137,72 @@ fn a_reader_that_begins_at_any_call_of_a_commit_reads_the_commit_it_says() {
     assert!(begun > 600 && mended > 20, "{begun} begun, {refused} refused, {mended} of a dead writer's");
     assert_eq!(refused, 0, "a reader is refused by nothing a writer does within its lease");
 }
+
+/// A writer moves into segments another process has no descriptor of, commits there, and dies at each call of one
+/// commit more; the system fails to write back what it wrote there, which is told to nobody living. The other
+/// finishes what it left, opening those segments as it does, and syncs. It vouches for nothing that was written
+/// before it opened them: what it answers durable is there after the power is lost.
+// holds: sync.failed-is-not-believed
+#[test]
+fn a_process_that_finishes_a_dead_writers_commit_vouches_for_nothing_written_before_it_opened() {
+    let (mut durable, mut refused, mut mended) = (0, 0, 0);
+    for call in 0.. {
+        let at = format!("call {call}");
+        let machine = Machine::new();
+        machine.draw_from(call);
+        let by = Stalls::new();
+        let watched = Watched { inner: machine.process(), by: Rc::clone(&by) as Rc<dyn Watcher> };
+        let mut writer = Hold::make(watched, PAGE, WHICH, LEAST, 1).expect("it is made");
+        writer.transact(|db| db.put(TREE, &[0], &[0; 10])).expect("it is committed");
+        writer.sync().expect("it is synced");
+        let mut other = Hold::open(machine.process(), WHICH, LEAST).expect("it joins");
+        other.catch_up().expect("it follows");
+        for n in 1..6_u8 {
+            writer.transact(|db| db.put(TREE, &[n], &vec![n; 300 << 10])).expect("it is committed");
+        }
+        // Small ones, in the segment the tail is in, whose sync is the one nobody is told of.
+        for n in 6..9_u8 {
+            writer.transact(|db| db.put(TREE, &[n], &[n; 10])).expect("it is committed");
+        }
+        let segment = writer.journal().tail().segment;
+        assert!(segment > other.journal().tail().segment);
+        let me = writer.system().inner.me();
+        let killing = machine.clone();
+        by.kills.set(true);
+        *by.step.borrow_mut() = Some(Box::new(move || killing.kill(me)));
+        by.made.set(0);
+        by.at.set(call);
+        let answered = catch_unwind(AssertUnwindSafe(|| writer.transact(|db| db.put(TREE, &[9], &[9; 10]))));
+        by.at.set(u64::MAX);
+        if machine.is_alive(me) {
+            assert!(matches!(answered, Ok(Ok(_))), "{at}");
+            break;
+        }
+        std::mem::forget(writer);
+        for (lock, of) in machine.held_by_the_dead() {
+            machine.let_go(lock, of);
+        }
+        machine.write_back_fails(Name::Segment(segment));
+        mended += u64::from(other.lock_file().state().in_progress);
+        match other.sync() {
+            Ok(_) => {
+                durable += 1;
+                let wanted = rows_of(&mut other);
+                drop(other);
+                machine.evict(Name::Segment(segment));
+                machine.restart(call);
+                let mut after = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+                assert!(
+                    rows_of(&mut after) == wanted,
+                    "{at}: {} rows were answered durable, and fewer are there",
+                    wanted.len()
+                );
+            }
+            Err(_) => {
+                assert!(other.lock_file().generation().poisoned, "{at}");
+                refused += 1;
+            }
+        }
+    }
+    assert!(durable + refused > 30 && mended > 10, "{durable} durable, {refused} refused, {mended} mended");
+}
