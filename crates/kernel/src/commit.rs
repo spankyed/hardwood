@@ -38,8 +38,11 @@
 //! **A transaction larger than a record** is a series of records, parts and then its commit, each of whole
 //! operations; the parts are appended before anything is committed, and are dead without their commit.
 //!
-//! What is not here yet: a value too large for any record, which is staged (stage 4); the bound on a write's
-//! changed pages in memory (K9b); and an epoch whose places run out (owed).
+//! A write that has more nodes in memory than a bound spills them to pages of its own (`tree`, design.md, A
+//! spill).
+//!
+//! What is not here yet: a value too large for any record, which is staged (stage 4); and an epoch whose places
+//! run out (owed).
 
 use alloc::vec::Vec;
 use core::fmt;

@@ -857,3 +857,59 @@ fn verifying_reads_every_page_stamped_since_and_no_other() {
     damage(&mut db, &under);
     assert!(db.verify(first).is_err());
 }
+
+/// A write spills what it has in memory once it has more nodes there than its bound, and reads and commits the
+/// same through the pages it spilled. One whose root, spilled, has a single child gives way to the child, and the
+/// page written for it and not used is free again, once.
+#[test]
+fn a_write_that_spills_reads_and_commits_the_same() {
+    let mut db = made(Sim::new());
+    let key = |n: u32| format!("k{n:03}").into_bytes();
+    db.begin().expect("no write is open");
+    for n in 0..160 {
+        db.put(b"t", &key(n), &[n as u8; 100]).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    db.set_bound(0);
+    db.begin().expect("no write is open");
+    // Every row but the first leaf's, a hundred and twenty-eight deletes: two looks at what is in memory.
+    for n in 32..160 {
+        assert_eq!(db.delete(b"t", &key(n)), Ok(true));
+    }
+    assert!(!db.spilled_pages().is_empty(), "it spilled");
+    for n in 0..160 {
+        let wanted = (n < 32).then(|| vec![n as u8; 100]);
+        assert_eq!(db.get(At::Writing, b"t", &key(n)), Ok(wanted), "{n}, in the write");
+    }
+    db.commit().expect("it is committed");
+    db.forget();
+    assert_eq!(db.verify(Seq::NONE), Ok(()));
+    assert_eq!(db.count(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(32));
+}
+
+/// A tree of three levels cut down to the rows of one leaf, then spilled: the branches over that leaf give way as
+/// the spill writes them, and the pages written for them and not used are free again, once.
+#[test]
+fn a_spill_whose_branches_give_way_frees_what_it_wrote_for_them() {
+    let mut db = made(Sim::new());
+    let key = |n: u32| format!("k{n:04}").into_bytes();
+    db.begin().expect("no write is open");
+    for n in 0..3000 {
+        db.put(b"t", &key(n), &[n as u8; 100]).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    let root = db.root(At::Newest).expect("it is there");
+    assert!(root.is_some());
+    db.set_bound(0);
+    db.begin().expect("no write is open");
+    let range = (Bound::Included(key(10)), Bound::Unbounded);
+    assert_eq!(db.delete_range(b"t", &range), Ok(2990));
+    for n in 0..63 {
+        db.put(b"t", &key(n % 10), &[7; 100]).expect("it is put");
+    }
+    assert!(!db.spilled_pages().is_empty(), "it spilled");
+    db.commit().expect("it is committed");
+    db.forget();
+    assert_eq!(db.verify(Seq::NONE), Ok(()));
+    assert_eq!(db.count(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(10));
+}
