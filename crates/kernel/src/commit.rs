@@ -520,8 +520,6 @@ impl<S: System> Hold<S> {
         }
         let tree = Db::open(system.data()?)?;
         let mut journal = Journal::open(system, database, segment)?;
-        // The session's epoch is the lock file's: the one begun, or the one to begin at its first write.
-        let epoch = lock.epoch().map(|(epoch, _)| epoch).or_else(|| lock.pending_epoch()).unwrap_or(epoch);
         // Outside the writer lock a record of the commit after the committed number may be written already.
         journal.since(lock.committed().next().unwrap_or(lock.committed()));
         Ok((lock, journal, tree, epoch))
@@ -970,8 +968,9 @@ impl<S: System> Hold<S> {
         if generation.number != self.attached {
             return Err(Error::Expired);
         }
-        // The session's epoch, as whoever began it says: what mend numbers the next commit in.
-        if let Some((epoch, _)) = self.lock.epoch() {
+        // The session's epoch is the lock file's, whoever began it, or the one to begin at its first write: what mend
+        // numbers the next commit in, and what a number is of this session or of one before by.
+        if let Some(epoch) = self.lock.epoch().map(|(epoch, _)| epoch).or_else(|| self.lock.pending_epoch()) {
             self.epoch = epoch;
         }
         if self.lock.state().in_progress {

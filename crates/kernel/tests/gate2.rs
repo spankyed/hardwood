@@ -10,7 +10,7 @@ use hardwood_kernel::commit::{Durability, Error, Hold};
 use hardwood_kernel::journal::{Journal, LEAST};
 use hardwood_kernel::system::{Lock, System};
 use hardwood_kernel::tree::At;
-use hardwood_sim::machine::{Machine, Process};
+use hardwood_sim::machine::{Machine, Name, Process};
 use hardwood_sim::schedule::{self, Deaths, Ended, Part};
 
 use crate::hooked::{Call, Hooked};
@@ -201,6 +201,12 @@ fn an_opener_that_waited_as_another_recovered_is_not_expired() {
         if matches!(call, Call::Locking(Lock::Recovery, _)) {
             asked.set(asked.get() + 1);
             if asked.get() == 2 {
+                // A sync fails meanwhile, which every descriptor open then is told of: the opener's are too, and the
+                // session that is recovered is not theirs to poison again.
+                use hardwood_kernel::system::File;
+                let mut segment = machine.process().segment(0, false).expect("asked").expect("there");
+                machine.refuse_next_sync(Name::Segment(0));
+                assert!(segment.sync().is_err());
                 maker.borrow_mut().recover().expect("it recovers");
             }
         }
@@ -245,4 +251,19 @@ fn a_writer_that_reads_a_dropped_page_answers_what_became_of_the_session() {
             None => assert!(matches!(answer, Err(Error::Tree(_))), "{answer:?}"),
         }
     }
+}
+
+/// A seal that names a segment that is not there ends a reading: what it would have led to was never written into.
+#[test]
+fn a_reading_ends_at_a_seal_whose_next_segment_is_not_there() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let first = put(&mut hold, 1, 600 << 10);
+    put(&mut hold, 2, 600 << 10);
+    assert!(hold.journal().tail().segment > 0);
+    let mut process = machine.process();
+    for number in process.segments().expect("listed").into_iter().filter(|number| *number > 0) {
+        process.delete_segment(number).expect("deleted");
+    }
+    assert_eq!(newest_whole(&machine), first);
 }

@@ -360,12 +360,12 @@ impl<F: File> Journal<F> {
 
     /// This process's descriptor of a segment, opened if it has none.
     fn file<S: System<File = F>>(&mut self, system: &mut S, number: u64) -> Result<&mut F, Error> {
-        let held = self.segments.entry(number).or_insert(None);
-        if held.is_none() {
-            *held = Some(system.segment(number, false)?.ok_or(Error::Missing(number))?);
+        if !matches!(self.segments.get(&number), Some(Some(_))) {
+            let file = system.segment(number, false)?.ok_or(Error::Missing(number))?;
+            self.segments.insert(number, Some(file));
             self.opened_after.insert(number, self.opening);
         }
-        Ok(held.as_mut().expect("it was just opened"))
+        Ok(self.segments.get_mut(&number).and_then(Option::as_mut).expect("it was just opened"))
     }
 
     /// Make the segment after the tail's ready to be moved into, if this process has not.
@@ -623,10 +623,7 @@ impl<F: File> Reading<'_, F> {
         // not past its head.
         match journal.file(system, segment) {
             Ok(_) => {}
-            Err(Error::Missing(_)) => {
-                journal.segments.remove(&segment);
-                return Ok(None);
-            }
+            Err(Error::Missing(_)) => return Ok(None),
             Err(refused) => return Err(refused),
         }
         let file = journal.segments.get(&segment).and_then(Option::as_ref).expect("it was just opened");
