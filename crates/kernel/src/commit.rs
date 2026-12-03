@@ -964,9 +964,10 @@ impl<S: System> Hold<S> {
     }
 
     /// The segment below which a trim may delete, `below` being what the checkpoints allow, kept for the feed's
-    /// consumers (`feed.rs`): from the segment of the first commit after the oldest cursor, as the newest commit
-    /// holds the cursors, but never more than the feed's cap of segments behind the tail for them, and never less
-    /// than the checkpoints keep.
+    /// consumers (`feed.rs`): from the segment of the record that ends the transaction before the first commit
+    /// after the oldest cursor, as the newest commit holds the cursors, so that the journal begins before that
+    /// commit's first record and a reading of it knows it whole; but never more than the feed's cap of segments
+    /// behind the tail for them, and never less than the checkpoints keep.
     fn kept_for_cursors(&mut self, below: u64) -> Result<u64, Error> {
         let Some(oldest) = self.tree.cursors(At::Newest)?.into_iter().map(|(_, seq)| seq).min() else {
             return Ok(below);
@@ -975,12 +976,17 @@ impl<S: System> Hold<S> {
         let mut journal = Journal::open(&mut self.system, database, size)?;
         let mut reading = journal.read();
         let mut kept = below;
+        // The segment of the last transaction's end read: the head, until one is read.
+        let mut ended = None;
         while let Some((place, record)) = reading.next(&mut self.system)? {
-            if let Kind::Commit { seq, .. } = record.kind
-                && seq > oldest
-            {
-                kept = kept.min(place.segment);
-                break;
+            let from = *ended.get_or_insert(place.segment);
+            match record.kind {
+                Kind::Commit { seq, .. } if seq > oldest => {
+                    kept = kept.min(from);
+                    break;
+                }
+                Kind::Part | Kind::Seal { .. } => {}
+                _ => ended = Some(place.segment),
             }
         }
         // The cap shortens only what is kept for the cursors: never what the checkpoints keep, which a recovery
