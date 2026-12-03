@@ -384,27 +384,26 @@ fn a_change_of_the_key_a_range_ends_before_is_not_in_it() {
 #[test]
 fn keys_deleted_one_by_one_are_seen_by_the_stamps() {
     let key = |n: u32| format!("k{n:05}").into_bytes();
-    for (rows, runs) in [(600_u32, [0_u32, 1, 70, 300]), (9000, [0, 3, 2500, 6000])] {
-        for start in runs {
-            for len in [75_u32, 290] {
-                let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
-                db.begin().expect("no write is open");
-                for n in 0..rows {
-                    db.put(b"t", &key(n), &[7; 40]).expect("it is put");
-                }
-                db.commit().expect("it is committed");
-                let since = db.seq(At::Newest).expect("it is there");
-                db.begin().expect("no write is open");
-                for n in start..start + len {
-                    assert_eq!(db.delete(b"t", &key(n)), Ok(true));
-                }
-                db.commit().expect("it is committed");
-                for n in (start..start + len).step_by(5) {
-                    let range = (Bound::Included(key(n)), Bound::Included(key(n)));
-                    let changed = db.changed_since(At::Newest, b"t", &range, since);
-                    assert_eq!(changed, Ok(true), "{rows} rows, {len} from {start}: the key {n} was there");
-                }
-            }
+    // Every length at the front, one of which is of just the first leaf's rows, and runs in the middle.
+    let front = (1..140).map(|len| (600_u32, 0_u32, len));
+    let within = [(600, 1, 290), (600, 70, 75), (600, 300, 290), (9000, 0, 290), (9000, 2500, 290), (9000, 6000, 75)];
+    for (rows, start, len) in front.chain(within) {
+        let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+        db.begin().expect("no write is open");
+        for n in 0..rows {
+            db.put(b"t", &key(n), &[7; 40]).expect("it is put");
+        }
+        db.commit().expect("it is committed");
+        let since = db.seq(At::Newest).expect("it is there");
+        db.begin().expect("no write is open");
+        for n in start..start + len {
+            assert_eq!(db.delete(b"t", &key(n)), Ok(true));
+        }
+        db.commit().expect("it is committed");
+        for n in (start..start + len).step_by(5) {
+            let range = (Bound::Included(key(n)), Bound::Included(key(n)));
+            let changed = db.changed_since(At::Newest, b"t", &range, since);
+            assert_eq!(changed, Ok(true), "{rows} rows, {len} from {start}: the key {n} was there");
         }
     }
 }
