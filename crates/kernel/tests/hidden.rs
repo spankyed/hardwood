@@ -230,7 +230,7 @@ fn marks(machine: &Machine) -> Vec<(bool, Seq)> {
     while let Some((_, record)) = reading.next(&mut process).expect("it is read") {
         match record.kind {
             Kind::Checkpoint { seq, .. } => marks.push((true, seq)),
-            Kind::Epoch { stands_on } => marks.push((false, stands_on)),
+            Kind::Epoch { stands_on, .. } => marks.push((false, stands_on)),
             _ => {}
         }
     }
@@ -321,8 +321,8 @@ fn records_never_published_are_passed_over_and_the_empty_database_is_reached() {
     }
 }
 
-/// An open falls back from a checkpoint that lied. Whatever the session does first, its epoch record is before its first
-/// checkpoint and says what it stands on; and where that checkpoint lies in its turn, what was fallen back to is there.
+/// An open falls back from a checkpoint that lied. What its session stands on is before its first checkpoint, whatever it
+/// does first; and where that checkpoint lies in its turn, what was fallen back to is there.
 #[test]
 fn a_checkpoint_that_lied_is_passed_over_for_good_and_the_next_to_lie_is_covered() {
     for commits in [0, 1, 40] {
@@ -347,8 +347,10 @@ fn a_checkpoint_that_lied_is_passed_over_for_good_and_the_next_to_lie_is_covered
         let third = hold.checkpoint().expect("a checkpoint").expect("there is something newer");
         assert_eq!(hold.lock_file().checkpoints(), (third, stands_on));
         let marks = marks(&machine);
-        let of = |mark| marks.iter().rposition(|held| *held == mark).expect("it is there");
-        assert!(of((true, second)) < of((false, stands_on)) && of((false, stands_on)) < of((true, third)), "{marks:?}");
+        let of = |mark| marks.iter().rposition(|held| *held == mark);
+        assert!(of((true, second)) < of((true, third)), "{marks:?}");
+        // The first write's epoch record is of what was fallen back to.
+        assert_eq!(of((true, second)) < of((false, stands_on)), commits > 0, "{marks:?}");
         let at = root(&hold);
         for round in 0..3 {
             for n in 0..80 {
@@ -764,4 +766,197 @@ fn the_first_checkpoint_s_pages_are_held_as_it_is_taken() {
         }
         assert!(across > 3, "another {another}: {across}");
     }
+}
+
+/// A checkpointer dies before it publishes, and the next is the first published: an open does not take the other, which
+/// nothing holds, for held before it.
+#[test]
+fn what_is_held_before_the_newest_is_what_its_record_says() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    for n in 0..80 {
+        put(&mut hold, n, 1);
+    }
+    hold.sync().expect("it is synced");
+    dies_checkpointing(&machine, &hold);
+    hold.catch_up().expect("it follows");
+    put(&mut hold, 0, 2);
+    let newest = hold.checkpoint().expect("a checkpoint").expect("there is something newer");
+    closed(&machine, hold);
+    let mut again = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+    assert_eq!(again.lock_file().checkpoints(), (newest, Seq::NONE));
+    // And where one is, it is held, and walked no further than.
+    put(&mut again, 0, 3);
+    let next = again.checkpoint().expect("a checkpoint").expect("there is something newer");
+    closed(&machine, again);
+    let again = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+    assert_eq!(again.lock_file().checkpoints(), (next, newest));
+}
+
+/// Three checkpoints, the newest of which lied: the open stands on the second alone, and so does every one after it, and a
+/// recovery with it attached, whether or not it has written, though the first's record is there.
+#[test]
+fn what_was_fallen_back_to_stands_alone_until_the_next() {
+    for (writes, fails) in [(false, false), (false, true), (true, false), (true, true)] {
+        let at = format!("writes {writes}, fails {fails}");
+        let machine = Machine::new();
+        machine.sync_as(Syncing::AsLinux);
+        let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        let mut taken = Vec::new();
+        for round in 0..3 {
+            for n in 0..20 {
+                put(&mut hold, n, round);
+            }
+            taken.push(hold.checkpoint().expect("a checkpoint").expect("there is something newer"));
+        }
+        let newest = root(&hold);
+        put(&mut hold, 0, 9);
+        put(&mut hold, 1, 9);
+        closed(&machine, hold);
+        lied(&machine, newest);
+        let mut again = Hold::open(machine.process(), WHICH, LEAST).expect("it falls back");
+        assert_eq!(again.lock_file().checkpoints(), (taken[1], Seq::NONE), "{at}");
+        if writes {
+            put(&mut again, 2, 9);
+        }
+        if fails {
+            // The sync of what is not known durable is refused.
+            machine.refuse_next_sync(Name::Segment(again.journal().tail().segment));
+            assert_eq!(again.sync(), Err(Error::Poisoned), "{at}");
+            again.recover().unwrap_or_else(|failed| panic!("{at}: {failed:?}"));
+            assert_eq!(again.lock_file().checkpoints(), (taken[1], Seq::NONE), "{at}");
+        }
+        closed(&machine, again);
+        let mut again = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+        assert!(marks(&machine).contains(&(true, taken[0])), "{at}");
+        assert_eq!(again.lock_file().checkpoints(), (taken[1], Seq::NONE), "{at}");
+        put(&mut again, 3, 9);
+        let next = again.checkpoint().expect("a checkpoint").expect("there is something newer");
+        assert_eq!(again.lock_file().checkpoints(), (next, taken[1]), "{at}");
+    }
+}
+
+/// An open falls back from a checkpoint that lied and takes one of the same commit, which is the one that counts: the next
+/// to lie is fallen back from to it.
+#[test]
+fn of_two_checkpoints_of_one_commit_the_last_counts() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    for round in 0..2 {
+        for n in 0..80 {
+            put(&mut hold, n, round);
+        }
+        hold.checkpoint().expect("a checkpoint").expect("there is something newer");
+    }
+    let (second, at) = (hold.lock_file().checkpoints().0, root(&hold));
+    closed(&machine, hold);
+    machine.restart(0);
+    lied(&machine, at);
+    let mut again = Hold::open(machine.process(), WHICH, LEAST).expect("it falls back");
+    assert_ne!(root(&again), at, "it is laid out again");
+    assert_eq!(again.checkpoint(), Ok(Some(second)), "of the same commit");
+    put(&mut again, 0, 9);
+    let third = again.checkpoint().expect("a checkpoint").expect("there is something newer");
+    assert_eq!(again.lock_file().checkpoints(), (third, second));
+    let at = root(&again);
+    let rows = wanted(&mut again);
+    closed(&machine, again);
+    machine.restart(1);
+    lied(&machine, at);
+    let mut again = Hold::open(machine.process(), WHICH, LEAST).expect("it falls back again");
+    assert_eq!(again.lock_file().checkpoints(), (second, Seq::NONE));
+    assert!(wanted(&mut again) == rows);
+}
+
+/// An epoch's record is on the medium and its commit is not, and the session's checkpoint lied. The open falls back to one
+/// whose process died before publishing it, and takes one of the same commit again: what is held before that is what its
+/// own record says, and not what the epoch record before it does.
+#[test]
+fn what_is_before_one_taken_again_is_what_its_own_record_says() {
+    let mut reached = 0;
+    for call in 0.. {
+        let machine = Machine::new();
+        let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        for n in 0..80 {
+            put(&mut hold, n, 1);
+        }
+        hold.checkpoint().expect("a checkpoint").expect("there is something newer");
+        put(&mut hold, 0, 2);
+        hold.sync().expect("it is synced");
+        let between = hold.lock_file().committed();
+        dies_checkpointing(&machine, &hold);
+        hold.catch_up().expect("it follows");
+        put(&mut hold, 1, 3);
+        let newest = hold.checkpoint().expect("a checkpoint").expect("there is something newer");
+        let at = root(&hold);
+        let part: Part = Box::new(move |process: &mut Process| {
+            let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+            hold.begin_epoch(2, Some((newest.epoch(), newest.place()))).expect("it is begun");
+        });
+        let outcome = schedule::run(&machine, 1, Deaths::At { nth: 0, call }, vec![part]);
+        let died = matches!(outcome.ended.values().next(), Some(Ended::Died(_)));
+        machine.restart(0);
+        lied(&machine, at);
+        let mut again = Hold::open(machine.process(), WHICH, LEAST).expect("it falls back");
+        assert_eq!(again.lock_file().checkpoints(), (between, Seq::NONE), "call {call}");
+        let begun = marks(&machine).last() == Some(&(false, newest));
+        if again.lock_file().committed() == newest {
+            assert_eq!(again.checkpoint(), Ok(Some(newest)), "call {call}");
+            assert_eq!(again.lock_file().checkpoints(), (newest, between), "call {call}");
+            closed(&machine, again);
+            let again = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+            assert_eq!(again.lock_file().checkpoints(), (newest, between), "call {call}");
+            reached += u32::from(begun);
+        }
+        if !died {
+            break;
+        }
+    }
+    assert!(reached > 0);
+}
+
+/// Two checkpointers and a writer, in an order drawn from a seed: what the newest record of the journal says is before it
+/// is what the lock file has before it, where it was published.
+#[test]
+fn a_checkpoint_is_published_over_what_its_record_says_is_before_it() {
+    let (mut twice, mut published) = (0, 0);
+    for seed in 0..400 {
+        let machine = Machine::new();
+        let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        for n in 0..10 {
+            put(&mut hold, n, 1);
+        }
+        hold.checkpoint().expect("a checkpoint").expect("there is something newer");
+        let parts: Vec<Part> = (0..3)
+            .map(|who: u8| -> Part {
+                Box::new(move |process: &mut Process| {
+                    let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+                    for n in 0..4 {
+                        match who {
+                            0 => {
+                                drop(hold.transact(|db| db.put(b"t", &[40 + n], &[n; 100]).map(|_| ())).expect("made"))
+                            }
+                            _ => drop(hold.checkpoint().expect("no sync failed")),
+                        }
+                    }
+                })
+            })
+            .collect();
+        let outcome = schedule::run(&machine, seed, Deaths::None, parts);
+        assert!(outcome.ended.values().all(|ended| *ended == Ended::Finished), "seed {seed}: {:?}", outcome.ended);
+        let (newest, previous) = hold.lock_file().checkpoints();
+        let mut process = machine.process();
+        let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is found");
+        let mut reading = journal.read();
+        let mut said = Vec::new();
+        while let Some((_, record)) = reading.next(&mut process).expect("it is read") {
+            if let Kind::Checkpoint { seq, before, .. } = record.kind {
+                said.push((seq, before));
+            }
+        }
+        assert!(said.contains(&(newest, previous)), "seed {seed}: {newest:?} over {previous:?}, of {said:?}");
+        published += 1;
+        twice += u32::from(said.len() > 3);
+    }
+    assert!(published > 300 && twice > 50, "{published} published, {twice} of more than two");
 }

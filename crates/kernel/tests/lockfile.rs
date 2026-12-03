@@ -25,7 +25,7 @@ struct Recorded {
 
 impl Recorded {
     fn new() -> Recorded {
-        Recorded { words: RefCell::new(vec![0; 51]), stores: RefCell::new(Vec::new()), between: RefCell::new(None) }
+        Recorded { words: RefCell::new(vec![0; 52]), stores: RefCell::new(Vec::new()), between: RefCell::new(None) }
     }
 }
 
@@ -111,7 +111,7 @@ fn memory_is_laid_out_zero_but_for_the_database_and_the_layout_which_is_stored_l
     let lock = LockFile::new(Recorded::new());
     assert!(!lock.is_laid_out_for(WHICH));
     // Whatever it held before a restart.
-    for word in 0..51 {
+    for word in 0..52 {
         lock.shared().store(word, 0x5A5A_5A5A_5A5A_5A5A ^ word as u64);
     }
     lock.shared().stores.borrow_mut().clear();
@@ -127,8 +127,8 @@ fn memory_is_laid_out_zero_but_for_the_database_and_the_layout_which_is_stored_l
     // The layout word is cleared first and stored last, so memory laid out part-way is not taken as laid out.
     let stores = lock.shared().stores.borrow();
     assert_eq!((stores.first(), stores.last()), (Some(&0), Some(&0)));
-    // Word 0 cleared, the 50 others zeroed, the database's two, and the layout.
-    assert_eq!(stores.len(), 1 + 50 + 2 + 1);
+    // Word 0 cleared, the 51 others zeroed, the database's two, and the layout.
+    assert_eq!(stores.len(), 1 + 51 + 2 + 1);
 }
 
 #[test]
@@ -207,6 +207,8 @@ fn each_number_is_its_word() {
     assert_eq!(lock.durable(), Seq::new(2, 1));
     assert_eq!(changed(&lock, |lock| lock.store_checkpoints(Seq::new(2, 1), Seq::new(1, 9))), [44, 45]);
     assert_eq!(lock.checkpoints(), (Seq::new(2, 1), Seq::new(1, 9)));
+    assert_eq!(changed(&lock, |lock| lock.store_first_noted(Seq::new(1, 4))), [51]);
+    assert_eq!(lock.first_noted(), Seq::new(1, 4));
     assert_eq!(changed(&lock, |lock| lock.store_epoch(2, true)), [46]);
     assert_eq!((lock.epoch(), all(&lock)[46]), (Some((2, true)), 2 | 1 << 32));
     lock.store_epoch(u32::MAX, false);

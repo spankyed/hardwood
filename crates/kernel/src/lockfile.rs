@@ -22,6 +22,7 @@
 //! | 48 | where the durable number's record ends, as the journal's tail was when that number was noted: the segment in the top 24 bits and how far into it in the low 40; zero for the head of segment 0 |
 //! | 49 | where the newest checkpoint's commit's record ends, as word 48 is laid out |
 //! | 50 | where the record of the commit of the checkpoint before it ends |
+//! | 51 | the first commit a checkpoint was noted to be taken of, or zero for none |
 //!
 //! A copy of the writer's words, from its first:
 //!

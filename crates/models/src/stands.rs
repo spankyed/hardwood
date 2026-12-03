@@ -22,6 +22,8 @@
 //!   next, and is not what the epoch record says. So what a checkpoint whose sync lied costs is made good by falling
 //!   back from it: the next to lie is covered as it was.
 //! - One is published only over the one its record says is before it: another published since is what is held.
+//! - Of the records of one commit, the last counts: an open that fell back from one may take a checkpoint of the commit
+//!   again, laid out again.
 //! - With none published, the commit the first is being taken of is held from when it is noted. Every other is newer than
 //!   the floor as it is taken; before there is any there is no floor, and commits made meanwhile would be given its pages.
 //! - Every one that counts is tried, newest first, and then the empty database if the journal is whole. One whose
@@ -57,6 +59,8 @@ pub struct Protocol {
     pub a_fall_back_stands_on_what_it_took: bool,
     /// The empty database is tried last if the journal is whole, however many count: and not only if fewer than two do.
     pub the_empty_database_is_tried_if_the_journal_is_whole: bool,
+    /// Of the records of one commit, the last counts and no other.
+    pub the_last_of_a_commit_counts: bool,
     /// With none published, the commit a checkpoint is being taken of is held.
     pub the_first_is_held_as_it_is_taken: bool,
     /// All but the newest are verified whole.
@@ -73,6 +77,7 @@ impl Protocol {
         a_recovery_with_the_attached_leaves_what_is_before: true,
         a_fall_back_stands_on_what_it_took: true,
         the_empty_database_is_tried_if_the_journal_is_whole: true,
+        the_last_of_a_commit_counts: true,
         the_first_is_held_as_it_is_taken: true,
         the_others_are_verified_whole: true,
     };
@@ -201,10 +206,12 @@ pub type State = Whole<System, Ghost, Spent>;
 pub enum Action {
     /// A process begins the session's epoch, or the next.
     Epoch,
-    /// A commit is made and a checkpoint of it taken as far as its record, its data file's sync lying or not.
+    /// A checkpoint is taken as far as its record, its data file's sync lying or not.
     Append {
         /// Which checkpointer.
         who: usize,
+        /// Whether a commit is made for it to be of, or it is of one there is.
+        commits: bool,
         /// It lied.
         lies: bool,
     },
@@ -245,7 +252,7 @@ impl Stands {
                 self.protocol.an_epoch_record_says_what_its_session_stands_on && stands_on < of
             })
         };
-        let mut counted = Vec::new();
+        let mut counted: Vec<(u8, Pages, u8)> = Vec::new();
         let mut left_out = false;
         for (at, record) in system.journal.iter().enumerate() {
             if let Record::Checkpoint { of, before, pages, .. } = *record
@@ -254,22 +261,26 @@ impl Stands {
                 if none(at, of) {
                     left_out = true;
                 } else {
-                    counted.push((of, pages, before));
+                    match counted.iter().position(|(other, ..)| *other == of) {
+                        Some(other) if self.protocol.the_last_of_a_commit_counts => {
+                            counted[other] = (of, pages, before);
+                        }
+                        Some(_) => {}
+                        None => counted.push((of, pages, before)),
+                    }
                 }
             }
         }
         counted.sort_by_key(|(of, ..)| core::cmp::Reverse(*of));
         let at = |at: usize| counted.get(at).map_or(0, |(of, ..)| *of);
-        // Of what the last epoch record stands on, that says what is before it.
-        let stood = system.journal.iter().rev().find_map(|record| match *record {
-            Record::Epoch { stands_on, before } => Some((stands_on, before)),
-            Record::Checkpoint { .. } => None,
+        let said = counted.first().map_or(0, |(newest, _, before)| {
+            // Its own record, or an epoch record after it: whichever is the later.
+            let said = system.journal.iter().rev().find_map(|record| match *record {
+                Record::Epoch { stands_on, before } => (stands_on == *newest).then_some(before),
+                Record::Checkpoint { of, .. } => (of == *newest).then_some(*before),
+            });
+            said.unwrap_or(*before)
         });
-        let said = match (counted.first(), stood) {
-            (Some((of, ..)), Some((stands_on, before))) if *of == stands_on => before,
-            (Some((_, _, before)), _) => *before,
-            (None, _) => 0,
-        };
         let verifies = |at: usize, pages: Pages| match pages {
             Pages::Whole => true,
             Pages::Partly => at == 0 || !self.protocol.the_others_are_verified_whole,
@@ -403,10 +414,17 @@ impl Parted for Stands {
         if let Some(who) = idle
             && spent.checkpoints < self.checkpoints
         {
-            actions.push(Action::Append { who, lies: false });
+            let mut append = |lies: bool| {
+                actions.push(Action::Append { who, commits: true, lies });
+                // One is of a commit newer than the newest's.
+                if system.committed > system.newest {
+                    actions.push(Action::Append { who, commits: false, lies });
+                }
+            };
+            append(false);
             let may_lie = spent.lies < self.lies || (system.fell_back && spent.lies < self.lies + self.more_lies);
             if may_lie {
-                actions.push(Action::Append { who, lies: true });
+                append(true);
             }
         }
         // Pages are reused by commits, and the session's epoch is begun before its first.
@@ -435,8 +453,8 @@ impl Parted for Stands {
                 system.epoch += 1;
                 system.begun = true;
             }
-            Action::Append { who, lies } => {
-                system.committed += 1;
+            Action::Append { who, commits, lies } => {
+                system.committed += u8::from(commits);
                 let of = system.committed;
                 if system.first == 0 {
                     system.first = of;
@@ -670,23 +688,26 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_open_finds_a_checkpoint_that_is_whole() {
-        // All that may happen once; two recoveries with the processes attached; a second lie, once the first has been
-        // fallen back from; and that with a failure among it.
-        let sizes = [
-            RUN,
-            Stands { failures: 2, crashes: 1, checkpoints: 3, ..RUN },
-            AGAIN,
-            AGAIN_AND_FAILS,
-            AT_ONCE,
-            Stands { failures: 1, lies: 1, checkpoints: 3, ..AT_ONCE },
-        ];
+    fn holds_over(sizes: &[Stands]) {
         for model in sizes {
-            let report = check(&model).run();
+            let report = check(model).run();
             report.assert_holds();
             eprintln!("stands: {} states, depth {}", report.states, report.depth);
         }
+    }
+
+    #[test]
+    fn every_open_finds_a_checkpoint_that_is_whole() {
+        // All that may happen once; two recoveries with the processes attached; a second lie, once the first has been
+        // fallen back from; and two taken at once.
+        let sizes = [
+            Stands { checkpoints: 3, ..RUN },
+            Stands { failures: 2, crashes: 1, checkpoints: 3, ..RUN },
+            Stands { checkpoints: 3, ..AGAIN },
+            AT_ONCE,
+            Stands { failures: 1, lies: 1, checkpoints: 3, ..AT_ONCE },
+        ];
+        holds_over(&sizes);
         check(&Stands { checkpoints: 3, ..RUN })
             .sometimes("a recovery falls back", holds::a_recovery_falls_back)
             .sometimes("a record is left out", holds::a_record_is_left_out)
@@ -695,12 +716,26 @@ mod tests {
             .assert_holds();
     }
 
+    #[test]
+    #[ignore = "a minute: about 21 million states"]
+    fn every_open_finds_a_checkpoint_that_is_whole_of_more() {
+        holds_over(&[RUN, AGAIN, AGAIN_AND_FAILS]);
+    }
+
     /// A checkpoint's record is refused its sync and the session recovered; its pages are written over, all but what is
     /// stamped since the one before it; every process dies, and the next to open believes it.
     #[test]
     fn a_checkpoint_a_recovery_passed_over_is_believed_where_nothing_says_so() {
         let found = refused_or_wrong(|rules| rules.an_epoch_record_says_what_its_session_stands_on = false, RUN);
         assert_eq!(found, "no recovery starts from what is written over");
+    }
+
+    /// A checkpoint's sync lies, an open falls back from it, and one is taken of the same commit: the next to lie falls back
+    /// to what the first left.
+    #[test]
+    fn the_first_record_of_a_commit_hides_the_one_taken_of_it_again() {
+        let found = refused_or_wrong(|rules| rules.the_last_of_a_commit_counts = false, AGAIN);
+        assert_eq!(found, "a recovery finds a checkpoint");
     }
 
     /// Another is published between a checkpoint's record and its publishing.

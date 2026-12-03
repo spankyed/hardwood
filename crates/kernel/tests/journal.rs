@@ -365,7 +365,8 @@ fn a_seal_or_a_record_too_large_is_refused_and_nothing_is_written() {
     let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
     let seal = journal.append(&mut process, Kind::Seal { next: 1 }, 1, Seq::NONE, &[]);
     assert_eq!(seal, Err(Error::NotASeal));
-    let epoch = journal.append(&mut process, Kind::Epoch { stands_on: Seq::NONE }, 1, Seq::NONE, &put(b"v"));
+    let epoch =
+        journal.append(&mut process, Kind::Epoch { stands_on: Seq::NONE, before: Seq::NONE }, 1, Seq::NONE, &put(b"v"));
     assert_eq!(epoch, Err(Error::NotASeal));
     let large = vec![0; Record::MOST];
     assert_eq!(journal.append(&mut process, commit(1), 1, Seq::NONE, &put(&large)), Err(Error::TooLarge));
