@@ -63,6 +63,10 @@ impl Place {
 /// How many bytes a seal is.
 pub const SEAL: u64 = 48;
 
+/// How many times the segments are listed to find the journal. Each after the first is for a process that stalled
+/// between listing them and opening them while another made as many more and took checkpoints of them.
+pub const LISTINGS: usize = 8;
+
 /// The fewest bytes a segment is: a header, the largest record, and the seal after it.
 pub const LEAST: u64 = Segment::BYTES as u64 + Record::MOST as u64 + SEAL;
 
@@ -228,7 +232,8 @@ impl<F: File> Journal<F> {
     /// The journal as it is found: the newest run of segments, its tail at the head of the first, before any
     /// record has been read. [`Journal::read`] reads it from there, and where that reading ends is the tail. It is
     /// found without a lock, so another process's trim may delete segments of the run before they are opened: the
-    /// run then begins after the last one gone.
+    /// run then begins after the last one gone. A process that stalls may find every one of them gone, the newest it
+    /// listed included, and lists them again.
     ///
     /// # Panics
     ///
@@ -238,22 +243,38 @@ impl<F: File> Journal<F> {
     ///
     /// [`Error::NoJournal`] if no segment has a whole header, [`Error::Segment`] for one of the run other than
     /// the highest whose header is not whole, [`Error::Misnumbered`] and [`Error::OtherDatabase`] for one whose
-    /// header says what it should not, [`Error::Missing`] if the newest is gone when it is opened, and what the
-    /// system refused.
+    /// header says what it should not, [`Error::Missing`] if every segment listed is gone when it is
+    /// opened, as many times as it is listed ([`LISTINGS`]), and what the system refused.
     pub fn open<S: System<File = F>>(system: &mut S, database: Database, size: u64) -> Result<Journal<F>, Error> {
         assert!(size >= LEAST, "a segment of {size} bytes has no room for the largest record and a seal");
+        let mut missing = None;
+        for _ in 0..LISTINGS {
+            match Self::listed(system, database, size)? {
+                Ok(journal) => return Ok(journal),
+                Err(gone) => missing = Some(gone),
+            }
+        }
+        Err(Error::Missing(missing.expect("it was listed")))
+    }
+
+    /// The journal of one listing of the segments, or the newest segment listed where it was found with nothing of
+    /// its run left to open.
+    fn listed<S: System<File = F>>(
+        system: &mut S,
+        database: Database,
+        size: u64,
+    ) -> Result<Result<Journal<F>, u64>, Error> {
         let numbers = system.segments()?;
         let Some(&highest) = numbers.last() else { return Err(Error::NoJournal) };
         let first = numbers.iter().rev().zip(0..).take_while(|(number, back)| **number + back == highest).count();
         let run = &numbers[numbers.len() - first..];
         let mut journal = Journal::new(database, size);
+        let mut gone = false;
         for &number in run {
             // Found and then gone: a trim of another process's, which deletes every segment below a point, so every
-            // one opened before it was trimmed too, and the journal begins after it. The newest is never trimmed.
+            // one opened before it was trimmed too, and the journal begins after it.
             let Some(file) = system.segment(number, false)? else {
-                if number == highest {
-                    return Err(Error::Missing(number));
-                }
+                gone = true;
                 journal.segments.clear();
                 journal.opened_after.clear();
                 continue;
@@ -275,9 +296,12 @@ impl<F: File> Journal<F> {
                 Err(Err(fault)) => return Err(Error::System(fault)),
             }
         }
-        let Some(&first) = journal.segments.keys().next() else { return Err(Error::NoJournal) };
+        let Some(&first) = journal.segments.keys().next() else {
+            // The newest there is is never trimmed, and the newest of a listing is once others are made after it.
+            return if gone { Ok(Err(highest)) } else { Err(Error::NoJournal) };
+        };
         journal.tail = Place::head(first);
-        Ok(journal)
+        Ok(Ok(journal))
     }
 
     fn new(database: Database, size: u64) -> Journal<F> {
