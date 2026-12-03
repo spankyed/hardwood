@@ -328,7 +328,7 @@ The read set of a query is then a fact the kernel reports, not something each op
 
 **Consumers with cursors.** A consumer stores the sequence number it has processed in a tree, in the same commit as what it derived. That is exactly-once processing. The app's SDK projections already work this way on v1's `changedSince`, `checkpoint` and `setCheckpoint`, which v2 removed.
 
-**Retention.** A journal segment is kept until it is checkpointed and every registered cursor has passed it, up to a size cap. A consumer past the cap is told so and rebuilds from the tree.
+**Retention.** A journal segment is kept until it is checkpointed and every registered cursor has passed it, up to a size cap. A consumer past the cap is told so and rebuilds from the tree. A cursor is registered by the commit that moves it: a row of a tree of the kernel's own, `\0cursors`, the consumer's name and the last commit it processed, written in the same commit as what it derived, which a checkpoint's trim reads. A read of the feed says when the journal no longer holds every commit after the cursor, and gives nothing then: given only what is left, a consumer would put its cursor past commits it never saw (the model of the feed, `feed.rs`).
 
 **Wake.** Each commit bumps the wake word in the lock file. Waiters block on it where the platform allows and otherwise poll it, which is one atomic load.
 
