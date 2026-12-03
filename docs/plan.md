@@ -491,6 +491,13 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   searches that, and a changed leaf's content hash is summed again from its rows when it is written.
   `space.every-page-accounted` says where every page is and nothing of how many a tree should need: no claim
   says that yet. Stage 5, where reads are held to LMDB's and the format is fixed.
+- **Checkpoints are not taken in the background.** The door takes one in the write that passes the bound of
+  journal or of pages waiting (`Hold::wants_checkpoint`, design.md's Backpressure) and one when a process that
+  wrote closes, so that write pays for a sync of the data file. design.md has a checkpointer in the background.
+  Stage 5, where what a commit costs is read.
+- **A feed reads the whole journal after its cursor each time.** `changes` takes no limit and gives each commit's
+  ranges, not its rows, and reads the journal from its head every time it is asked: a consumer taking 500 at a
+  time reads all that follows its cursor for each batch. Stage 5, where what a watch and a feed cost is read.
 - **An interval stamp moves for every entry of a branch written.** A page written by a commit says so of every
   entry in it, which is more than changed and never less: `changed_since` then says yes for some ranges that did
   not change, which costs a read again. Stage 5, where what a watch costs is read.
