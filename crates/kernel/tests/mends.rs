@@ -292,3 +292,76 @@ fn a_mend_takes_no_page_of_the_checkpoints() {
     }
     assert!(mended > 0);
 }
+
+/// A reader that had marked its slot before the mend, and goes on at each of the mending writer's calls: what it was
+/// given, or loads, is no newer than the root it then loads, so what it reads is held for it.
+#[test]
+fn a_reader_pending_as_a_writer_mends_is_given_nothing_newer_than_the_root_it_loads() {
+    use hardwood_kernel::readers::{Slot, WORDS};
+    use hardwood_kernel::system::Shared;
+    use hardwood_kernel::tree::Db;
+    let mut given = 0;
+    for call in 0.. {
+        // A writer that died switched: its commit published, and its root or its number yet to be stored.
+        let (machine, hold) = made(0);
+        if !dies(&machine, call, 100) {
+            break;
+        }
+        let lock = hold.lock_file();
+        let switched = lock.state().in_progress && lock.words(lock.state().in_use).committed != lock.committed();
+        if !switched {
+            continue;
+        }
+        drop(hold);
+        for at in 0.. {
+            let (machine, _) = made(0);
+            dies(&machine, call, 100);
+            let said = format!("died at {call}, the reader goes on at {at}");
+            // Its slot marked pending, as a reader's first step does.
+            let mut reads = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+            let me = reads.system().me();
+            let slots = reads.system().slots(me, 0, WORDS).expect("asked").expect("made");
+            slots.store(1, reads.system().now());
+            slots.store(0, Slot::Pending.word());
+            let process = between::process(&machine);
+            let writer = process.me();
+            let mut mends = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+            let read: Rc<RefCell<Option<(Seq, bool, Db<_>)>>> = Rc::default();
+            let into = Rc::clone(&read);
+            let more = between(
+                writer,
+                at,
+                move || {
+                    let committed = reads.lock_file().committed();
+                    let word = slots.load(0);
+                    let (held, was_given) = match Slot::read(word, committed) {
+                        Slot::Given(seq) => (seq, true),
+                        Slot::Pending => (committed, false),
+                        other => panic!("{other:?}"),
+                    };
+                    slots.swap(0, word, Slot::Holding(held).word()).expect("nothing else runs");
+                    let mut db = Db::open(reads.system().data().expect("there")).expect("it opens");
+                    let root = reads.lock_file().root();
+                    let seq = db.follow_root(held, root).expect("the root is there");
+                    assert!(seq >= held, "holds {held:?} and reads {seq:?}, which is older");
+                    *into.borrow_mut() = Some((seq, was_given, db));
+                },
+                || {
+                    over(&mut mends, 101);
+                },
+            );
+            for n in 102..106 {
+                over(&mut mends, n);
+            }
+            if let Some((_, was_given, mut db)) = read.borrow_mut().take() {
+                db.forget();
+                assert_eq!(db.verify(Seq::NONE), Ok(()), "{said}");
+                given += usize::from(was_given);
+            }
+            if !more {
+                break;
+            }
+        }
+    }
+    assert!(given > 0);
+}
