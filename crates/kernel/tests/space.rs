@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use hardwood_format::Malformed;
 use hardwood_format::branch::Child;
 use hardwood_format::leaf::Spill;
+use hardwood_kernel::space::Space;
 use hardwood_kernel::system::File;
 use hardwood_kernel::tree::{At, Db, Error};
 use hardwood_sim::Sim;
@@ -86,4 +87,14 @@ fn what_a_commit_wrote_of_the_space_is_refused_when_it_is_not_what_its_hash_says
     db.store_mut().file_mut().write(at, &[byte[0] ^ 1]).expect("it is written");
     assert_eq!(db.adopt_space(space), Err(Error::NotTheTree(Malformed::Reserved)));
     assert_eq!(said(&db), before, "the space is as it was");
+}
+
+/// Nothing waits that is of no pages.
+#[test]
+fn an_extent_of_no_pages_does_not_wait() {
+    let mut space = Space::new();
+    space.queue(3, (10, 0));
+    assert_eq!(space.queued().count(), 0);
+    space.queue(3, (10, 1));
+    assert_eq!(space.queued().collect::<Vec<_>>(), vec![(3, (10, 1))]);
 }
