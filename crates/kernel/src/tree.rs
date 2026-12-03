@@ -796,6 +796,14 @@ impl<F: File> Db<F> {
         self.space.release(key(oldest));
     }
 
+    /// How many pages wait to be given out again that no reader holds, `oldest` being the oldest commit a reader
+    /// holds: what checkpoints alone are waited for.
+    #[must_use]
+    pub fn waiting(&self, oldest: Option<Seq>) -> u64 {
+        let freed = |commit: u64| oldest.is_none_or(|oldest| commit <= key(oldest));
+        self.space.queued().filter(|(commit, _)| freed(*commit)).map(|(_, (_, pages))| pages).sum()
+    }
+
     /// Hold back, from outside this process, every commit from `floor` on: what it reads is not freed. The
     /// checkpoint before the newest, which a recovery may start from, is held so. None holds nothing back.
     pub fn hold_back(&mut self, floor: Option<Seq>) {

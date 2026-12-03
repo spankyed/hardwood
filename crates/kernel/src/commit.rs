@@ -223,6 +223,8 @@ pub struct Hold<S: System> {
     blocks: u32,
     /// How many segments behind its tail the journal is kept for the feed's consumers, at most.
     feed_cap: u64,
+    /// The oldest commit a reader held when this process last looked, as it last began a write.
+    oldest_reader: Option<Seq>,
     /// The generation this process attached under. Once the lock file's has moved, a recovery has run with this
     /// process attached, and it is expired: it neither reads nor writes, and attaches again.
     attached: u64,
@@ -264,8 +266,18 @@ impl<S: System> Hold<S> {
         let (lock, journal, tree, epoch) = made?;
         own.transpose()?;
         let attached = lock.generation().number;
-        let mut hold =
-            Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, feed_cap: FEED_CAP, attached };
+        let mut hold = Hold {
+            system,
+            lock,
+            journal,
+            tree,
+            epoch,
+            lease: LEASE,
+            blocks: 0,
+            feed_cap: FEED_CAP,
+            oldest_reader: None,
+            attached,
+        };
         hold.begin_epoch(epoch, None)?;
         Ok(hold)
     }
@@ -429,8 +441,18 @@ impl<S: System> Hold<S> {
         own?;
         unlocked?;
         let attached = lock.generation().number;
-        let mut hold =
-            Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, feed_cap: FEED_CAP, attached };
+        let mut hold = Hold {
+            system,
+            lock,
+            journal,
+            tree,
+            epoch,
+            lease: LEASE,
+            blocks: 0,
+            feed_cap: FEED_CAP,
+            oldest_reader: None,
+            attached,
+        };
         // Joined a session whose sync has failed: the processes are there, and this one recovers it with them.
         if hold.lock.generation().poisoned {
             hold.recover()?;
@@ -463,7 +485,18 @@ impl<S: System> Hold<S> {
         let (lock, journal, tree, epoch) = Self::joined(&mut system, database, segment, epoch)?;
         system.lock(Lock::Own, How::Exclusive, true)?;
         let attached = lock.generation().number;
-        Ok(Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, feed_cap: FEED_CAP, attached })
+        Ok(Hold {
+            system,
+            lock,
+            journal,
+            tree,
+            epoch,
+            lease: LEASE,
+            blocks: 0,
+            feed_cap: FEED_CAP,
+            oldest_reader: None,
+            attached,
+        })
     }
 
     /// What a process that joins has: the lock file, the journal and the tree, and the session's epoch.
@@ -724,7 +757,9 @@ impl<S: System> Hold<S> {
 
     /// Whether a checkpoint is due (`docs/design.md`, Backpressure): the journal since the record of the newest
     /// checkpoint's commit, or the pages that wait for a checkpoint to be given out again, past the larger of
-    /// [`BACKPRESSURE`] and a quarter of the data file. Of the newest commit this process follows.
+    /// [`BACKPRESSURE`] and a quarter of the data file. Of the newest commit this process follows. What a reader
+    /// holds is not counted, as of this process's last look: no checkpoint frees it, and counted it would have
+    /// every write take one for as long as the reader reads.
     #[must_use]
     pub fn wants_checkpoint(&self) -> bool {
         let tail = self.lock.words(self.lock.state().in_use).tail;
@@ -733,7 +768,7 @@ impl<S: System> Hold<S> {
             (tail.segment.saturating_sub(from.segment) * self.journal.size() + tail.at).saturating_sub(from.at);
         let store = self.tree.store();
         let page = store.page_size() as u64;
-        let waiting = self.tree.space().queued().map(|(_, (_, pages))| pages).sum::<u64>() * page;
+        let waiting = self.tree.waiting(self.oldest_reader) * page;
         let bound = BACKPRESSURE.max(store.file().len() / 4);
         journal >= bound || waiting >= bound
     }
@@ -906,6 +941,7 @@ impl<S: System> Hold<S> {
         // The holders: the checkpoint a recovery may start from, and every reader, looked at once.
         let now = self.system.now();
         let readers = readers::look(&mut self.system, self.blocks, copy.committed, now, self.lease)?;
+        self.oldest_reader = readers;
         let floor = [held_checkpoint(self.lock.checkpoints()), readers].into_iter().flatten().min();
         self.tree.hold_back(floor);
         Ok(copy)

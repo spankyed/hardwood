@@ -153,3 +153,44 @@ fn a_checkpoint_is_due_past_the_bound_of_journal_or_of_pages_waiting() {
     hold.transact(|db| db.delete_range(b"t", &(Bound::Unbounded, Bound::Unbounded)).map(|_| ())).expect("committed");
     assert!(hold.wants_checkpoint(), "the pages waiting pass the bound");
 }
+
+/// Pages freed wait for the checkpoint before the newest, so what passes the bound is due two checkpoints and no
+/// more; and what a reader holds is due none, since none would free it: a write is not made to sync the data file
+/// again and again for a reader that goes on reading. Once the reader is gone, what it held is counted.
+#[test]
+fn what_passed_the_bound_is_due_two_checkpoints_and_what_a_reader_holds_none() {
+    use std::ops::Bound;
+    for held in [false, true] {
+        let machine = Machine::new();
+        let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        for n in 0..60u32 {
+            hold.transact(|db| db.put(b"t", &n.to_be_bytes(), &[1; 300 << 10]).map(|_| ())).expect("it is committed");
+        }
+        // Twice, so that nothing from making it waits.
+        for n in 0..2u8 {
+            hold.checkpoint().expect("it is taken");
+            hold.transact(|db| db.put(b"u", &[n], b"v").map(|_| ())).expect("it is committed");
+        }
+        assert!(!hold.wants_checkpoint(), "held {held}: nothing gathered");
+        let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+        let reader = held.then(|| other.read().expect("it reads"));
+        hold.transact(|db| db.delete_range(b"t", &(Bound::Unbounded, Bound::Unbounded)).map(|_| ()))
+            .expect("committed");
+        let write = |hold: &mut Hold<Process>, n: u8| {
+            let due = hold.wants_checkpoint();
+            if due {
+                hold.checkpoint().expect("it is taken");
+            }
+            hold.transact(|db| db.put(b"u", &[n], b"w").map(|_| ())).expect("it is committed");
+            due
+        };
+        let due: Vec<bool> = (0..20).map(|n| write(&mut hold, n)).collect();
+        let taken = due.iter().filter(|due| **due).count();
+        assert_eq!(taken, if held { 0 } else { 2 }, "held {held}: {due:?}");
+        if held {
+            drop(reader);
+            hold.transact(|db| db.put(b"u", b"after", b"w").map(|_| ())).expect("it is committed");
+            assert!(hold.wants_checkpoint(), "what the reader held is counted once it is gone");
+        }
+    }
+}
