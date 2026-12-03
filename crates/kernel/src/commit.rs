@@ -718,6 +718,31 @@ impl<S: System> Hold<S> {
         &mut self.system
     }
 
+    /// Sleep until a commit after `after` is published, by any process, and say the committed number then. It
+    /// sleeps on the wake word, which every commit bumps after storing its number: the word is loaded before the
+    /// number, so a commit published after the load of the number changes the word, and the sleep ends.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Poisoned`] and [`Error::Expired`], as a read is refused, and what the system refuses.
+    pub fn wait_for(&mut self, after: Seq) -> Result<Seq, Error> {
+        loop {
+            let generation = self.lock.generation();
+            if generation.poisoned {
+                return Err(Error::Poisoned);
+            }
+            if generation.number != self.attached {
+                return Err(Error::Expired);
+            }
+            let wake = self.lock.wake();
+            let committed = self.lock.committed();
+            if committed != after {
+                return Ok(committed);
+            }
+            self.system.wait(WAKE, wake)?;
+        }
+    }
+
     /// Follow the newest commit, as a writer does: under the writer lock, mending first what a dead writer left.
     ///
     /// # Errors
