@@ -115,6 +115,14 @@ pub enum Error {
     ValueLacksField,
     /// The tree would be more than 255 levels.
     TooDeep,
+    /// The feed consumer's cursor is not where it was read: it was lost with what was derived beside it, or another
+    /// of the same consumer moved it.
+    CursorMoved,
+    /// The commit is not one of the history the write builds on: a recovery lost it, or it is not made yet.
+    NotInHistory {
+        /// Which.
+        seq: Seq,
+    },
     /// The page store refused, or found a page that is not to be believed.
     Store(store::Error),
     /// A page is whole and is not what the tree has there: a leaf where a branch must be, an entry that is not
@@ -376,6 +384,10 @@ pub enum Done {
 /// The name of the kernel's own tree of where each epoch ended. A name that begins with a zero byte is the
 /// kernel's, and the door refuses one from a caller.
 pub const EPOCHS: &[u8] = b"\x00epochs";
+
+/// The name of the kernel's own tree of each feed consumer's cursor: its name, and the last commit it processed, as
+/// a sequence number's bytes. A checkpoint keeps the journal for them (`docs/design.md`, Retention).
+pub const CURSORS: &[u8] = b"\x00cursors";
 
 impl Done {
     /// What a journal record's operation did, owned: none for an epoch's end, which is no write's.
@@ -1340,6 +1352,61 @@ impl<F: File> Db<F> {
             }
         }
         Ok(false)
+    }
+
+    /// Whether commit `seq` is of the history the open write builds on, the write's own among it: not if a recovery
+    /// lost it, and not if it is not made yet. Of the write's epoch that is every commit up to the write, and of one
+    /// before it those up to where it ended.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`], and what reading where the epochs ended refuses.
+    pub fn holds(&mut self, seq: Seq) -> Result<bool, Error> {
+        let write = self.write.as_ref().ok_or(Error::NoWrite)?.seq;
+        if seq == Seq::NONE || seq.epoch() == write.epoch() {
+            return Ok(seq <= write);
+        }
+        let ended = |(epoch, place, _): &(u32, u32, u32)| *epoch == seq.epoch() && seq.place() <= *place;
+        Ok(self.ends(At::Writing)?.iter().any(ended))
+    }
+
+    /// Move the cursor of the consumer `name` from `after`, where the consumer read it, none if it had none, to `seq`,
+    /// in the write that is open: in the same commit as what the consumer derived from the commits up to it. Refused,
+    /// the write is to be given up, with what was derived, and the consumer reads again from the cursor there is
+    /// (the model of the feed, `feed.rs`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CursorMoved`] and [`Error::NotInHistory`], and as [`Db::put`].
+    pub fn advance(&mut self, name: &[u8], after: Option<Seq>, seq: Seq) -> Result<(), Error> {
+        let held = self.get(At::Writing, CURSORS, name);
+        let held = match held {
+            Err(Error::NoSuchTree) => None,
+            held => held?,
+        };
+        if held.as_deref() != after.map(Seq::to_bytes).as_ref().map(<[u8; 8]>::as_slice) {
+            return Err(Error::CursorMoved);
+        }
+        if !self.holds(seq)? {
+            return Err(Error::NotInHistory { seq });
+        }
+        self.put(CURSORS, name, &seq.to_bytes()).map(|_| ())
+    }
+
+    /// Every consumer's cursor as of a commit, by name.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::trees`].
+    pub fn cursors(&mut self, at: At) -> Result<Vec<(Bytes, Seq)>, Error> {
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        let rows = match self.scan(at, CURSORS, &all, false, usize::MAX) {
+            Err(Error::NoSuchTree) => return Ok(Vec::new()),
+            rows => rows?,
+        };
+        let seq =
+            |bytes: &[u8]| bytes.try_into().map(Seq::from_bytes).map_err(|_| Error::NotTheTree(Malformed::OverLimit));
+        rows.into_iter().map(|(name, value)| Ok((name, seq(&value)?))).collect()
     }
 
     /// Record from here on what every read touches ([`crate::tracked`]), forgetting what was recorded before.

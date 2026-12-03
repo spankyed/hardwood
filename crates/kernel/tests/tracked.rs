@@ -477,6 +477,42 @@ fn a_tree_made_or_swapped_by_the_commit_asked_about_is_unchanged_since_it() {
     assert_eq!(db.changed_since(At::Newest, b"elsewhere", &all, since_made), Ok(false), "made by it");
 }
 
+/// A consumer whose cursor is registered keeps the journal after it through checkpoints, up to the feed's cap: it
+/// reads every commit after its cursor, where without one, or past the cap, it is told the journal no longer holds
+/// them.
+#[test]
+fn a_registered_cursor_keeps_the_journal_after_it_up_to_the_cap() {
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    use hardwood_sim::machine::Machine;
+    // Commits of a segment or more each, a checkpoint after every one: the journal is trimmed as far as it may be.
+    let run = |registered: bool, cap: Option<u64>| {
+        let machine = Machine::new();
+        let mut hold = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
+        if let Some(cap) = cap {
+            hold.set_feed_cap(cap);
+        }
+        let (cursor, ()) = hold.transact(|db| db.put(b"t", b"first", b"v").map(|_| ())).expect("it is committed");
+        if registered {
+            hold.transact(|db| db.advance(b"projection", None, cursor)).expect("it is committed");
+        }
+        for n in 0..4u8 {
+            hold.transact(|db| {
+                for part in 0..3u8 {
+                    db.put(b"t", &[n, part], &vec![n; 600 << 10])?;
+                }
+                Ok(())
+            })
+            .expect("it is committed");
+            hold.checkpoint().expect("it is taken");
+        }
+        hold.changes(cursor).expect("read").map(|changes| changes.len())
+    };
+    assert_eq!(run(false, None), None, "nothing keeps it: trimmed past the commit after it");
+    assert_eq!(run(true, None), Some(5), "the cursor keeps every commit after it, its own advance among them");
+    assert_eq!(run(true, Some(1)), None, "past the cap, the consumer is told so");
+}
+
 /// A read of no keys records its tree's name all the same: its answer is of the tree being there and of its layout,
 /// which a make and a swap change.
 #[test]
@@ -531,6 +567,115 @@ fn a_range_delete_that_cuts_whole_leaves_is_seen_by_the_stamps() {
             }
         }
     }
+}
+
+/// The feed's cap shortens only what is kept for the cursors, never what the checkpoints keep: with a cap of no
+/// segments, the previous checkpoint's segment and every commit after it are still there, and a recovery that falls
+/// back to it comes to the newest commit.
+#[test]
+fn the_feed_cap_never_trims_what_the_checkpoints_keep() {
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    use hardwood_kernel::system::System;
+    use hardwood_sim::machine::Machine;
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
+    hold.set_feed_cap(0);
+    let (first, ()) = hold.transact(|db| db.put(b"t", b"first", b"v").map(|_| ())).expect("it is committed");
+    hold.transact(|db| db.advance(b"projection", None, first)).expect("it is committed");
+    let mut last = first;
+    for round in 0..2u8 {
+        for n in 0..12u8 {
+            last = hold.transact(|db| db.put(b"t", &[round, n], &vec![n; 300 << 10]).map(|_| ())).expect("committed").0;
+        }
+        hold.checkpoint().expect("it is taken");
+    }
+    let (_, previous) = hold.lock_file().checkpoint_places();
+    let kept = hold.system().segments().expect("listed");
+    assert!(
+        kept.contains(&previous.segment),
+        "the previous checkpoint's segment {} is kept: {kept:?}",
+        previous.segment
+    );
+    // The newest checkpoint's tree, damaged: recovery falls back to the previous and replays to the newest commit.
+    let words = hold.lock_file().words(hold.lock_file().state().in_use);
+    let root = words.catalog.expect("it has trees").0.page.get();
+    let rows = hold.tree().scan(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded), false, usize::MAX);
+    let mut data = machine.process().data().expect("it is there");
+    hardwood_kernel::system::File::write(&mut data, root * 4096 + 100, &[0xEE; 8]).expect("it is written");
+    hardwood_kernel::system::File::sync(&mut data).expect("it syncs");
+    drop(hold);
+    machine.restart(0);
+    let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it falls back and recovers");
+    assert_eq!(opened.lock_file().committed(), last);
+    assert_eq!(opened.tree().scan(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded), false, usize::MAX), rows);
+}
+
+/// A cursor keeps the journal from before the first commit after it, so that a commit of several records, its
+/// first parts in segments a checkpoint would delete, is read whole: a consumer within the cap is given it, and is
+/// not sent to rebuild.
+#[test]
+fn a_cursor_keeps_the_whole_of_the_commit_after_it() {
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    use hardwood_sim::machine::Machine;
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
+    // The consumer's cursor is the commit that stores it: the next commit is the first after it.
+    let (cursor, ()) = hold
+        .transact(|db| {
+            let seq = db.seq(At::Writing)?;
+            db.advance(b"projection", None, seq)
+        })
+        .expect("it is committed");
+    let (large, ()) = hold
+        .transact(|db| {
+            db.put(b"early", b"k", &[1; 600 << 10])?;
+            for n in 0..3u8 {
+                db.put(b"blobs", &[n], &vec![n; 600 << 10])?;
+            }
+            Ok(())
+        })
+        .expect("it is committed");
+    hold.checkpoint().expect("it is taken");
+    let (after, ()) = hold.transact(|db| db.put(b"notes", b"b", b"2").map(|_| ())).expect("it is committed");
+    hold.checkpoint().expect("it is taken");
+    let mut early = Ranges::new();
+    early.tree(b"early");
+    let changes = hold.changes(cursor).expect("read").expect("the cursor is within the cap: it is not sent back");
+    let numbers: Vec<_> = changes.iter().map(|(seq, _)| *seq).collect();
+    assert_eq!(numbers, vec![large, after]);
+    assert!(changes[0].1.meets(&early), "the large commit is read whole");
+}
+
+/// A cursor keeps the journal from before the first commit after it and no further back: the segments of commits
+/// before it are deleted as the checkpoints allow.
+#[test]
+fn a_cursor_keeps_nothing_before_the_commit_after_it() {
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    use hardwood_kernel::system::System;
+    use hardwood_sim::machine::Machine;
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
+    // Commits in segments of their own, before the cursor.
+    for n in 0..6u8 {
+        hold.transact(|db| db.put(b"old", &[n], &[n; 600 << 10]).map(|_| ())).expect("it is committed");
+    }
+    let (cursor, ()) = hold
+        .transact(|db| {
+            let seq = db.seq(At::Writing)?;
+            db.advance(b"projection", None, seq)
+        })
+        .expect("it is committed");
+    let head = *hold.system().segments().expect("listed").first().expect("there is one");
+    for n in 0..2u8 {
+        hold.transact(|db| db.put(b"notes", &[n], b"v").map(|_| ())).expect("it is committed");
+        hold.checkpoint().expect("it is taken");
+    }
+    let kept = hold.system().segments().expect("listed");
+    assert!(kept.first().is_some_and(|first| *first > head + 4), "the old commits' segments are deleted: {kept:?}");
+    assert!(hold.changes(cursor).expect("read").is_some(), "and every commit after the cursor is there");
 }
 
 /// A process reads the commits after one it saw while another commits and checkpoints, which deletes segments,
