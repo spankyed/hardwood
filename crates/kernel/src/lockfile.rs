@@ -17,7 +17,7 @@
 //! | 43 | the durable sequence number |
 //! | 44 | the newest checkpoint's sequence number |
 //! | 45 | the one before it |
-//! | 46 | the session's epoch in its low 32 bits, and above them whether its epoch commit is known synced; zero before it has one |
+//! | 46 | the session's epoch in its low 32 bits; bit 32, whether its epoch commit is known synced; bit 33, that the epoch is to begin at the session's first write and has no record yet; zero before it has one |
 //! | 47 | the wake word |
 //! | 48 | where the durable number's record ends, as the journal's tail was when that number was noted: the segment in the top 24 bits and how far into it in the low 40; zero for the head of segment 0 |
 //! | 49 | where the newest checkpoint's commit's record ends, as word 48 is laid out |
@@ -38,8 +38,8 @@
 //! significant byte first. After a restart the memory may hold anything, and nothing here is read before it has
 //! been laid out ([`LockFile::lay_out`]).
 //!
-//! Reader slots and staged values' leases are not laid out yet: they come with the readers and with staging, and
-//! the layout's version with them.
+//! Reader slots are not here: each process's are in its own lock file (`readers`). Staged values' leases are
+//! not laid out yet: they come with staging, and the layout's version with them.
 
 use hardwood_format::PageNumber;
 use hardwood_format::branch::Child;
@@ -83,6 +83,8 @@ const IN_USE: u64 = 1;
 const IN_PROGRESS: u64 = 2;
 /// Bit 32 of the epoch word: its epoch commit is known synced.
 const SYNCED: u64 = 1 << 32;
+/// Bit 33: the epoch is to begin at the session's first write.
+const PENDING: u64 = 1 << 33;
 /// The low 48 bits of a word that holds a page and a height.
 const PAGE: u64 = (1 << 48) - 1;
 
@@ -403,9 +405,26 @@ impl<S: Shared> LockFile<S> {
     /// The session's epoch, and whether its epoch commit is known synced: none before it has one.
     pub fn epoch(&self) -> Option<(u32, bool)> {
         match self.shared.load(EPOCH) {
-            0 => None,
+            word if word == 0 || word & PENDING != 0 => None,
             word => Some((word as u32, word & SYNCED != 0)),
         }
+    }
+
+    /// The epoch the session is to begin at its first write, if it has not begun it: what a recovery that found
+    /// nobody there leaves, since an open syncs nothing.
+    pub fn pending_epoch(&self) -> Option<u32> {
+        let word = self.shared.load(EPOCH);
+        (word & PENDING != 0).then_some(word as u32)
+    }
+
+    /// Say that the session is to begin `epoch` at its first write.
+    ///
+    /// # Panics
+    ///
+    /// If the epoch is 0.
+    pub fn store_pending_epoch(&self, epoch: u32) {
+        assert!(epoch > 0, "epoch 0 is no session's");
+        self.shared.store(EPOCH, u64::from(epoch) + PENDING);
     }
 
     /// Store the session's epoch, and whether its epoch commit is known synced.

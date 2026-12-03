@@ -387,7 +387,8 @@ pub trait Shared {
 ///   process's locks are let go by the system at some later time, each on its own, in no order.
 /// - **Each process has a number, [`System::me`], that no other process of this database has or ever had**: it
 ///   is not the system's own number for the process, which is used again. Its own lock is a file of that number,
-///   which is what [`System::others`] finds and [`Lock::Of`] tries.
+///   which is what [`System::others`] finds and [`Lock::Of`] tries. It is found only once its process has held its
+///   lock: a file found unlocked is a gone process's, and is forgotten.
 /// - **A lock that is waited for is given to each that waits**, at some time, however often others take it and
 ///   let it go in between. No system promises this in writing; the design assumes it and says so.
 /// - **[`System::wait`] may return for no reason.** Whoever waits looks at the word again.
@@ -442,6 +443,26 @@ pub trait System {
     ///
     /// [`Fault::Words`] if it is there with another number of words, and what the system could not do.
     fn shared(&mut self, words: usize) -> Result<Self::Shared, Fault>;
+
+    /// Process `of`'s reader slots: block `block` of its own lock file's memory, of `words` words. Made, all
+    /// zero, for this process ([`System::me`]) if it is not there; for another process, nothing if its own lock
+    /// file or that block is not there. A process asks for its own only once it holds its own lock, as every process
+    /// that attaches does: before that, what a system answers is its own. A process makes block `n + 1` when every
+    /// slot of the blocks it has is in use, and a writer reads blocks from 0 until there is none.
+    ///
+    /// A block made while a writer reads them is all zero, so a writer that read past the last before it was made
+    /// saw only what an empty slot shows: the reader start (`docs/design.md`, Readers) covers a slot marked after
+    /// the writer looked at it. So making a block needs no lock.
+    ///
+    /// A process's blocks are gone with its own lock file when it is [forgotten](System::forget), but one already
+    /// handed out goes on reaching them, as a mapping of a file deleted under it does. After a restart a block
+    /// holds anything, as [`System::shared`]'s memory does. A dead process's blocks are there to be read until it
+    /// is forgotten.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Words`] if the block is there with another number of words, and what the system could not do.
+    fn slots(&mut self, of: u64, block: u32, words: usize) -> Result<Option<Self::Shared>, Fault>;
 
     /// This process's number.
     fn me(&self) -> u64;
@@ -533,6 +554,10 @@ impl<S: System + ?Sized> System for &mut S {
 
     fn shared(&mut self, words: usize) -> Result<Self::Shared, Fault> {
         (**self).shared(words)
+    }
+
+    fn slots(&mut self, of: u64, block: u32, words: usize) -> Result<Option<Self::Shared>, Fault> {
+        (**self).slots(of, block, words)
     }
 
     fn me(&self) -> u64 {

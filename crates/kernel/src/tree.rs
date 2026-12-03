@@ -285,9 +285,29 @@ struct Write {
     trees: BTreeMap<Bytes, Option<Tree>>,
     /// What it has done, in order: what its journal record says, for replay to do again.
     done: Vec<Done>,
-    /// What the trees were when each mark was set, and how much had been done, the first set first.
-    marks: Vec<(BTreeMap<Bytes, Option<Tree>>, usize)>,
+    /// What the write was when each mark was set, the first set first.
+    marks: Vec<Mark>,
+    /// Every page it has spilled, in the order they were spilled: its own, reached by nothing published.
+    spilled: Vec<u64>,
+    /// The pages of the commit before that it read into memory and has spilled since, which it has no longer
+    /// in memory to say so: what its commit stops using as if it were still reading them.
+    read: Vec<u64>,
+    /// Pages of the commit before that its spills stopped using as they wrote, and not by changing them.
+    passed: Vec<Extent>,
 }
+
+/// What a write was when a mark was set: its trees, and how much it had done, spilled, read and passed.
+#[derive(Clone, Default, Debug)]
+struct Mark {
+    trees: BTreeMap<Bytes, Option<Tree>>,
+    done: usize,
+    spilled: usize,
+    read: usize,
+    passed: usize,
+}
+
+/// How many pages' worth of nodes a write has in memory before it spills them: 16 MiB of 4 KiB pages.
+pub const BOUND: usize = 4096;
 
 /// One thing a write did, as its journal record says it: what replay does again. A delete of a key that is not
 /// there, a range delete that took nothing and a drop of a tree that is not there changed nothing, and are not
@@ -441,6 +461,10 @@ pub struct Db<F: File> {
     /// The oldest commit held from outside this process, if any is: the checkpoint before the newest, which a
     /// recovery may have to start from.
     floor: Option<Seq>,
+    /// How many pages' worth a write has in memory before it spills it.
+    bound: usize,
+    /// How many bytes have been brought into memory, put or read there, since what a write has was last counted.
+    brought: usize,
 }
 
 /// Where a commit's pages go. They are counted first, since the smallest free extent that holds them all is
@@ -473,6 +497,24 @@ struct Plan {
 struct Left {
     freed: Vec<Extent>,
     dropped: Vec<(Child, u8)>,
+    /// The pages the write spilled that its trees still reach.
+    live: BTreeSet<u64>,
+}
+
+/// How many bytes the rows of a leaf are.
+fn bytes_of(rows: &[(Bytes, Bytes)]) -> usize {
+    rows.iter().map(|(key, value)| key.len() + value.len()).sum()
+}
+
+/// How many bytes what is in memory under a node is, itself among it: a leaf its rows, however many, since it is not
+/// cut into pages until it is written, and a branch a page of `page`. Rounded leaf by leaf it would be more than was
+/// brought in.
+fn in_memory(node: &Node, page: usize) -> usize {
+    match node {
+        Node::Page(_) => 0,
+        Node::Leaf(rows, _) => bytes_of(rows),
+        Node::Branch(entries, _) => page + entries.iter().map(|(_, child)| in_memory(child, page)).sum::<usize>(),
+    }
 }
 
 /// A sequence number as the key of what waits for the commit it is: one number, ordered as the numbers are.
@@ -587,6 +629,8 @@ impl<F: File> Db<F> {
             plan: Plan::default(),
             put_off: 0,
             floor: None,
+            bound: BOUND,
+            brought: 0,
         })
     }
 
@@ -611,6 +655,8 @@ impl<F: File> Db<F> {
             plan: Plan::default(),
             put_off: 0,
             floor: None,
+            bound: BOUND,
+            brought: 0,
         })
     }
 
@@ -689,7 +735,15 @@ impl<F: File> Db<F> {
         if self.write.is_some() {
             return Err(Error::WriteOpen);
         }
-        self.write = Some(Write { seq, trees: BTreeMap::new(), done: Vec::new(), marks: Vec::new() });
+        self.write = Some(Write {
+            seq,
+            trees: BTreeMap::new(),
+            done: Vec::new(),
+            marks: Vec::new(),
+            spilled: Vec::new(),
+            read: Vec::new(),
+            passed: Vec::new(),
+        });
         Ok(())
     }
 
@@ -750,7 +804,22 @@ impl<F: File> Db<F> {
     ///
     /// [`Error::NoWrite`] if none is open.
     pub fn abort(&mut self) -> Result<(), Error> {
-        self.write.take().map(|_| ()).ok_or(Error::NoWrite)
+        let write = self.write.take().ok_or(Error::NoWrite)?;
+        // What it spilled is its own, and nothing else knows of it.
+        write.spilled.iter().for_each(|page| self.space.give((*page, 1)));
+        Ok(())
+    }
+
+    /// Have a write spill what it has in memory once it has more than `bound` pages' worth there.
+    pub fn set_bound(&mut self, bound: usize) {
+        self.bound = bound;
+    }
+
+    /// The pages the write that is open has spilled, which are its own: none outside one. For a check to account
+    /// for them.
+    #[must_use]
+    pub fn spilled_pages(&self) -> &[u64] {
+        self.write.as_ref().map_or(&[], |write| &write.spilled)
     }
 
     fn commit_at(&self, at: At) -> Result<Commit, Error> {
@@ -794,6 +863,7 @@ impl<F: File> Db<F> {
                     let cell = cell?;
                     rows.push((self.whole(leaf.prefix(), &cell.key)?, self.whole(&[], &cell.value)?));
                 }
+                self.brought += bytes_of(&rows).max(bytes.len());
                 Ok(Node::Leaf(Rc::new(rows), vec![child.page]))
             }
             (Kind::Branch, 2..) => {
@@ -804,6 +874,7 @@ impl<F: File> Db<F> {
                     let under = Under::new(entry.child, entry.summary);
                     entries.push((self.whole(branch.prefix(), &entry.key)?, Node::Page(under)));
                 }
+                self.brought += bytes.len();
                 Ok(Node::Branch(Rc::new(entries), vec![child.page]))
             }
             (Kind::Leaf, _) => Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
@@ -1336,9 +1407,112 @@ impl<F: File> Db<F> {
 
     /// Say what the write that is open did.
     fn did(&mut self, done: Done) {
-        if let Some(write) = self.write.as_mut() {
-            write.done.push(done);
+        let Some(write) = self.write.as_mut() else { return };
+        if let Done::Put { key, value, .. } = &done {
+            self.brought += key.len() + value.len();
         }
+        write.done.push(done);
+        // Counting is a walk of every row the write has, so it waits for an eighth of the bound to be brought in, or
+        // a page: it is then a few steps for each row brought, and what the write has passes the bound by that and
+        // by what one operation brings, and no more.
+        let page = self.store.page_size();
+        if self.brought >= (self.bound * page / 8).max(page) {
+            self.brought = 0;
+            if self.held_pages() > self.bound {
+                // A spill is for memory: one the system refuses leaves the write as it was, to try again.
+                let _ = self.spill_write();
+            }
+        }
+    }
+
+    /// How many pages what the write that is open has in memory would fill: none outside one. For a check of the
+    /// bound.
+    #[must_use]
+    pub fn held_pages(&self) -> usize {
+        let page = self.store.page_size();
+        let trees = self.write.iter().flat_map(|write| write.trees.values().flatten());
+        let bytes: usize = trees.filter_map(|tree| tree.root.as_ref()).map(|root| in_memory(root, page)).sum();
+        bytes.div_ceil(page)
+    }
+
+    /// Write every node the write has in memory as a commit would, and have its trees hold them as pages
+    /// (design.md, A spill). Nothing is published, and the pages are the write's own.
+    ///
+    /// # Errors
+    ///
+    /// What the store refuses. Every page the spill took is then free, and the write is as it was.
+    fn spill_write(&mut self) -> Result<(), Error> {
+        let mut write = self.write.take().ok_or(Error::NoWrite)?;
+        let spilled = self.spill_write_of(&mut write);
+        self.write = Some(write);
+        spilled
+    }
+
+    fn spill_write_of(&mut self, write: &mut Write) -> Result<(), Error> {
+        let seq = write.seq;
+        let names: Vec<Bytes> = write
+            .trees
+            .iter()
+            .filter(|(_, tree)| {
+                tree.as_ref().is_some_and(|tree| tree.root.as_ref().is_some_and(|root| !matches!(root, Node::Page(_))))
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        let (mut kept, mut read) = (BTreeSet::new(), BTreeSet::new());
+        for name in &names {
+            let tree = write.trees[name].as_ref().expect("it is there");
+            Self::pages_of(tree.root.as_ref().expect("it has one"), &mut kept, &mut read);
+        }
+        // Counted first, as a commit's pages are, for the runs that hold them.
+        self.plan = Plan { counting: true, ..Plan::default() };
+        let mut counted = Ok(());
+        for name in &names {
+            let tree = write.trees[name].as_ref().expect("it is there");
+            let root = tree.root.as_ref().expect("it has one");
+            if let Err(refused) = self.write_tree(root, tree.height, seq, tree.layout) {
+                counted = Err(refused);
+                break;
+            }
+        }
+        let Plan { count: singles, values, .. } = core::mem::take(&mut self.plan);
+        counted?;
+        let (runs, kept_runs) = self.runs(singles, &values)?;
+        let taken: Vec<Extent> = runs.iter().chain(&kept_runs).copied().collect();
+        self.plan = Plan { taken, runs, kept: kept_runs, ..Plan::default() };
+        let mut written = Vec::new();
+        for name in &names {
+            let tree = write.trees[name].as_ref().expect("it is there");
+            let root = tree.root.as_ref().expect("it has one");
+            match self.write_tree(root, tree.height, seq, tree.layout) {
+                Ok(root) => written.push(root),
+                Err(refused) => {
+                    let plan = core::mem::take(&mut self.plan);
+                    plan.taken.into_iter().for_each(|run| self.space.give(run));
+                    return Err(refused);
+                }
+            }
+        }
+        let plan = core::mem::take(&mut self.plan);
+        // What the spill took and did not fill is free again; what it filled is the write's.
+        let mut unfilled: BTreeSet<u64> = BTreeSet::new();
+        for (first, pages) in plan.runs.iter().chain(&plan.kept).chain(&plan.unused) {
+            unfilled.extend(*first..first + pages);
+        }
+        for (first, pages) in &plan.taken {
+            write.spilled.extend((*first..first + pages).filter(|page| !unfilled.contains(page)));
+        }
+        plan.runs.into_iter().chain(plan.kept).chain(plan.unused).for_each(|run| self.space.give(run));
+        write.passed.extend(plan.passed);
+        write.read.extend(read);
+        for (name, (root, levels, gave_way)) in names.iter().zip(written) {
+            let tree = write.trees.get_mut(name).and_then(Option::as_mut).expect("it is there");
+            tree.root = root.map(Node::Page);
+            tree.height = levels;
+            if gave_way {
+                tree.swapped = seq;
+            }
+        }
+        Ok(())
     }
 
     /// What the write that is open has done, in order: what its journal record is to say.
@@ -1581,6 +1755,59 @@ impl<F: File> Db<F> {
         Ok(sum.to_le_bytes())
     }
 
+    /// Hold the newest commit's tree to what it says of itself, as a recovery holds a checkpoint's: every page
+    /// stamped after `since`, the commit of the checkpoint before it, read against the checksum and the stamp its
+    /// parent holds, and every key or value in pages of its own under one against its hash. A page stamped at or
+    /// before `since` is not read: that is one interval of writes, and not the whole file.
+    ///
+    /// # Errors
+    ///
+    /// What reading a page refuses, which is a page that is not what its parent says: [`Error::Store`] with what
+    /// the store found, and [`Error::NotTheTree`].
+    pub fn verify(&mut self, since: Seq) -> Result<(), Error> {
+        let commit = self.commits[self.commits.len() - 1];
+        let Some(catalog) = commit.catalog else { return Ok(()) };
+        self.verify_under(&catalog.child, commit.height, since)?;
+        for name in self.trees(At::Newest)? {
+            if let Some(Tree { root: Some(Node::Page(root)), height, .. }) = self.committed(commit, &name)? {
+                self.verify_under(&root.child, height, since)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_under(&mut self, child: &Child, level: u8, since: Seq) -> Result<(), Error> {
+        if child.stamp <= since {
+            return Ok(());
+        }
+        let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
+        let (mut spills, mut children) = (Vec::new(), Vec::new());
+        match (page::Header::read(&bytes)?.kind, level) {
+            (Kind::Leaf, 1) => {
+                for cell in Leaf::open(&bytes)?.cells() {
+                    let cell = cell?;
+                    spills.extend(cell.key.rest.into_iter().chain(cell.value.rest));
+                }
+            }
+            (Kind::Branch, 2..) => {
+                for entry in Branch::open(&bytes)?.entries() {
+                    let entry = entry?;
+                    spills.extend(entry.key.rest);
+                    children.push(entry.child);
+                }
+            }
+            (Kind::Leaf, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
+            (Kind::Branch, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
+        }
+        for spill in &spills {
+            self.spilled(spill)?;
+        }
+        for child in &children {
+            self.verify_under(child, level - 1, since)?;
+        }
+        Ok(())
+    }
+
     /// Have the newest commit be one another process made and published: its sequence number, its catalog's
     /// root and how many levels it has, and where what it says of the space is. The space is loaded from there.
     ///
@@ -1599,6 +1826,34 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
+    /// Have the newest commit be the one a reader finds by the root word, and say which commit that is: the
+    /// catalog's root page and how many levels it has, the page held to its own checksum, since nothing holds a
+    /// copy of it. Its stamp is the commit it is of, which is the commit the reader reads. With no root, it is
+    /// `held`, the number the reader holds, which wrote no tree. Nothing of the space is had: a database followed
+    /// so is one to read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WriteOpen`] if a write is open, and what reading the page refuses. Nothing is then changed.
+    pub fn follow_root(&mut self, held: Seq, root: Option<(PageNumber, u8)>) -> Result<Seq, Error> {
+        if self.write.is_some() {
+            return Err(Error::WriteOpen);
+        }
+        let Some((page, height)) = root else {
+            self.commits.push(Commit { seq: held, catalog: None, height: 0, space: None });
+            return Ok(held);
+        };
+        let bytes = self.store.page(&mut self.kept, page, None)?;
+        let seq = page::Header::read(&bytes)?.stamp;
+        let checksum = page::checksum(&bytes)?;
+        let child = Child { page, checksum, stamp: seq, interval: seq, count: 0, hash: [0; 16] };
+        // What a parent would say of it, but for the count and the hash, which are of what is under it.
+        let node = self.load(&child, height)?;
+        let child = Child { count: Self::count_of(&node), hash: Self::hash_of(&node).to_le_bytes(), ..child };
+        self.commits.push(Commit { seq, catalog: Some(Under::new(child, &[])), height, space: None });
+        Ok(seq)
+    }
+
     /// Set a mark, and say its number: one more than the marks there are.
     ///
     /// A mark is what the write's trees are, each of which shares its nodes with the write until the write
@@ -1610,7 +1865,13 @@ impl<F: File> Db<F> {
     /// [`Error::NoWrite`].
     pub fn savepoint(&mut self) -> Result<usize, Error> {
         let write = self.write.as_mut().ok_or(Error::NoWrite)?;
-        write.marks.push((write.trees.clone(), write.done.len()));
+        write.marks.push(Mark {
+            trees: write.trees.clone(),
+            done: write.done.len(),
+            spilled: write.spilled.len(),
+            read: write.read.len(),
+            passed: write.passed.len(),
+        });
         Ok(write.marks.len())
     }
 
@@ -1625,9 +1886,14 @@ impl<F: File> Db<F> {
             return Err(Error::NoSuchMark);
         }
         write.marks.truncate(mark);
-        let (trees, done) = write.marks.pop().unwrap_or_default();
+        let Mark { trees, done, spilled, read, passed } = write.marks.pop().unwrap_or_default();
         write.trees = trees;
         write.done.truncate(done);
+        // A mark's trees are in memory and reach nothing spilled after it: that is free now.
+        let after: Vec<u64> = write.spilled.drain(spilled..).collect();
+        write.read.truncate(read);
+        write.passed.truncate(passed);
+        after.into_iter().for_each(|page| self.space.give((page, 1)));
         Ok(())
     }
 
@@ -1793,6 +2059,40 @@ impl<F: File> Db<F> {
         }
     }
 
+    /// What a write's trees reach, as [`Db::pages_of`] says it, and through the pages the write spilled, which are
+    /// stamped with its own number: each is read, its pages and what it spilled are `live`, and what it has as
+    /// children is asked the same. So a page of the commit before that a spilled page has as a child is kept.
+    fn reached(
+        &mut self,
+        node: &Node,
+        level: u8,
+        seq: Seq,
+        (kept, read): (&mut BTreeSet<u64>, &mut BTreeSet<u64>),
+        live: &mut BTreeSet<u64>,
+    ) -> Result<(), Error> {
+        match node {
+            Node::Page(child) if child.stamp == seq => {
+                live.insert(child.page.get());
+                let (spills, children) = self.parts(child, level)?;
+                for (first, pages) in spills {
+                    live.extend(first..first + pages);
+                }
+                for child in children {
+                    self.reached(&Node::Page(Under::new(child, &[])), level - 1, seq, (kept, read), live)?;
+                }
+            }
+            Node::Page(child) => drop(kept.insert(child.page.get())),
+            Node::Leaf(_, from) => read.extend(from.iter().map(|page| page.get())),
+            Node::Branch(entries, from) => {
+                read.extend(from.iter().map(|page| page.get()));
+                for (_, child) in entries.iter() {
+                    self.reached(child, level - 1, seq, (kept, read), live)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// What a commit stops using of a subtree the commit before it has. A page the write still has as a page is
     /// used, with all under it. A page the write read into memory is written again somewhere else, so it is no
     /// longer used, nor what it spilled, and each of its children is asked the same. And a page the write
@@ -1825,10 +2125,14 @@ impl<F: File> Db<F> {
     /// `catalog`: the pages, and the subtrees that went whole.
     fn left(&mut self, write: &Write, catalog: &Node) -> Result<Left, Error> {
         let before = self.commits[self.commits.len() - 1];
-        let (mut kept, mut read) = (BTreeSet::new(), BTreeSet::new());
-        let roots = write.trees.values().flatten().filter_map(|tree| tree.root.as_ref());
-        roots.chain([catalog]).for_each(|root| Self::pages_of(root, &mut kept, &mut read));
+        let (mut kept, mut read) = (BTreeSet::new(), write.read.iter().copied().collect());
         let mut left = Left::default();
+        for tree in write.trees.values().flatten() {
+            if let Some(root) = &tree.root {
+                self.reached(root, tree.height, write.seq, (&mut kept, &mut read), &mut left.live)?;
+            }
+        }
+        Self::pages_of(catalog, &mut kept, &mut read);
         // A tree's pages are under one name in the commit before, whatever name the write has them under now.
         for name in write.trees.keys() {
             if let Some(Tree { root: Some(Node::Page(root)), height, .. }) = self.committed(before, name)? {
@@ -2255,7 +2559,7 @@ impl<F: File> Db<F> {
         let counted = self.build(write);
         let Plan { count: singles, values, .. } = core::mem::take(&mut self.plan);
         let (_, _, catalog) = counted?;
-        let Left { freed, dropped } = self.left(write, &catalog)?;
+        let Left { freed, dropped, live } = self.left(write, &catalog)?;
         let (runs, kept) = self.runs(singles, &values)?;
         let taken = runs.iter().chain(&kept).copied().collect();
         self.plan = Plan { taken, runs, kept, ..Plan::default() };
@@ -2271,7 +2575,13 @@ impl<F: File> Db<F> {
         let number = key(write.seq);
         let before = self.commits[self.commits.len() - 1];
         plan.runs.into_iter().chain(plan.kept).chain(plan.unused).for_each(|run| self.space.give(run));
-        freed.into_iter().chain(plan.passed).for_each(|run| self.space.queue(number, run));
+        freed
+            .into_iter()
+            .chain(plan.passed)
+            .chain(write.passed.iter().copied())
+            .for_each(|run| self.space.queue(number, run));
+        // What the write spilled and no longer reaches was never known to anyone else: it is free now.
+        write.spilled.iter().filter(|page| !live.contains(page)).for_each(|page| self.space.give((*page, 1)));
         self.dropped.extend(dropped.into_iter().map(|(child, level)| (number, child, level)));
         // What the commit before said of the space is no longer what is so: its pages wait as any it stopped using.
         if let Some(was) = before.space {
@@ -2398,5 +2708,35 @@ impl<F: File> Db<F> {
         }
         let (root, height, _) = self.write_tree(&catalog, height, seq, Layout::default())?;
         Ok((root, height, catalog))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A leaf in memory counts its rows, a branch a page and what is in memory under it, and a page counts nothing.
+    #[test]
+    fn what_is_in_memory_is_rows_and_branches_and_no_page() {
+        let child = Child {
+            page: PageNumber::new(7).expect("a page"),
+            checksum: 0,
+            stamp: Seq::NONE,
+            interval: Seq::NONE,
+            count: 0,
+            hash: [0; 16],
+        };
+        let page = Node::Page(Under::new(child, &[]));
+        let leaf = |bytes: usize| Node::Leaf(Rc::new(vec![(vec![0; 96], vec![1; bytes - 96])]), Vec::new());
+        let in_memory = |node: &Node| in_memory(node, 4096);
+        assert_eq!(in_memory(&page), 0);
+        assert_eq!((in_memory(&leaf(100)), in_memory(&leaf(50_000))), (100, 50_000));
+        let branch = Node::Branch(
+            Rc::new(vec![(Vec::new(), leaf(100)), (vec![1], page.clone()), (vec![2], leaf(5000))]),
+            Vec::new(),
+        );
+        assert_eq!(in_memory(&branch), 4096 + 5100);
+        let above = Node::Branch(Rc::new(vec![(Vec::new(), branch), (vec![3], page)]), Vec::new());
+        assert_eq!(in_memory(&above), 2 * 4096 + 5100);
     }
 }

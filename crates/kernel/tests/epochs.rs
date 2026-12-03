@@ -10,12 +10,16 @@ use hardwood_kernel::journal::{Journal, LEAST};
 use hardwood_kernel::tree::{At, Db, Done, EPOCHS};
 use hardwood_sim::Sim;
 use hardwood_sim::machine::{Machine, Process};
+use hardwood_sim::schedule::{self, Deaths, Ended, Part};
 
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
 
+/// Records, each as its kind and its operations.
+type Records = Vec<(Kind, Vec<String>)>;
+
 /// Every record the journal holds, as its kind and operations, read from its files.
-fn records(machine: &Machine) -> Vec<(Kind, Vec<String>)> {
+fn records(machine: &Machine) -> Records {
     let mut process = machine.process();
     let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
     let mut reading = journal.read();
@@ -130,4 +134,144 @@ fn a_number_of_an_epoch_whose_end_is_not_believed_yet_is_not_yet_answered() {
     assert_eq!(hold.durable(two), Ok(Durability::NotYet));
     assert_eq!(hold.sync(), Ok(Seq::new(3, 1)));
     assert_eq!(hold.durable(two), Ok(Durability::Durable));
+}
+
+/// A database with commit 2 made, and a process beginning epoch 2 dying at its call numbered `call`. Say whether it
+/// died, the journal's records right after, and what the next writer's first commit is, with the journal's records
+/// once it is made.
+fn dies_beginning_at(call: u64) -> (Ended, Records, Seq, Records) {
+    let (machine, mut maker) = made();
+    maker.transact(|db| db.put(b"t", b"before", b"it")).expect("it is committed");
+    let part: Part = Box::new(|process: &mut Process| {
+        let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+        let _ = hold.begin_epoch(2, Some((1, 2)));
+    });
+    let outcome = schedule::run(&machine, 1, Deaths::At { nth: 0, call }, vec![part]);
+    assert_eq!(outcome.finding, None);
+    let ended = *outcome.ended.values().next().expect("it ran");
+    for (lock, process) in machine.held_by_the_dead() {
+        machine.let_go(lock, process);
+    }
+    let after_death = records(&machine);
+    let mut next = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    let (seq, _) = next.transact(|db| db.put(b"t", b"after", b"too")).expect("it is committed");
+    assert!(!next.lock_file().state().in_progress, "call {call}");
+    (ended, after_death, seq, records(&machine))
+}
+
+fn commit_of(kind: &Kind) -> Option<Seq> {
+    match kind {
+        Kind::Commit { seq, .. } => Some(*seq),
+        _ => None,
+    }
+}
+
+/// A writer that dies beginning an epoch leaves it begun whole, its epoch commit the epoch's first, after its record,
+/// and saying where the epoch before ended; or not begun at all, an epoch record nothing was switched past being
+/// written over as any record at the tail is. Either way the next writer's commit follows the record before it.
+#[test]
+fn a_writer_that_dies_beginning_an_epoch_leaves_it_begun_whole_or_not_at_all() {
+    let (mut begun, mut not, mut recorded_only) = (0, 0, 0);
+    for call in 0.. {
+        let (ended, after_death, seq, all) = dies_beginning_at(call);
+        // The next writer's commit follows the record before it: the journal is read through it.
+        assert!(
+            all.iter().any(|(kind, _)| commit_of(kind) == Some(seq)),
+            "call {call}: the next commit {seq:?} is not read: {all:?}"
+        );
+        let commits: Vec<Seq> = all.iter().filter_map(|(kind, _)| commit_of(kind)).collect();
+        if seq == Seq::new(1, 3) {
+            // Not begun: the epoch is never 2's.
+            assert!(commits.iter().all(|seq| seq.epoch() == 1), "call {call}: {all:?}");
+            not += 1;
+        } else {
+            assert_eq!(seq, Seq::new(2, 2), "call {call}");
+            let first = all.iter().position(|(kind, _)| commit_of(kind) == Some(Seq::new(2, 1)));
+            let first = first.unwrap_or_else(|| panic!("call {call}: no epoch commit: {all:?}"));
+            assert_eq!(all[first].1, vec![format!("{:?}", Op::Ended { epoch: 1, place: 2 })], "call {call}");
+            assert_eq!(all[first - 1].0, Kind::Epoch, "call {call}: {all:?}");
+            if after_death.iter().any(|(kind, _)| commit_of(kind) == Some(Seq::new(2, 1))) {
+                begun += 1;
+            } else {
+                recorded_only += 1;
+            }
+        }
+        if ended == Ended::Finished {
+            break;
+        }
+    }
+    // Deaths before the epoch record, between it and the epoch commit, and after: each is reached.
+    assert!(not > 0 && recorded_only > 0 && begun > 0, "{not} not begun, {recorded_only} recorded only, {begun} begun");
+}
+
+/// A session whose epoch has no place left begins the next epoch where it stands, as any epoch begins: its record,
+/// synced, and its epoch commit, which says the epoch before ended at its last place. A recovery after replays
+/// both, and a number of the full epoch is answered by where it ended.
+#[test]
+fn a_session_whose_epoch_has_no_place_left_begins_the_next_where_it_stands() {
+    let (machine, mut hold) = made();
+    hold.transact(|db| db.put(b"t", b"a", b"1")).expect("it is committed");
+    // The session has made as many commits as a place holds, but one: the copy in use and the number say so, and
+    // the tree follows them, as it follows another process's commit.
+    let lock = hold.lock_file();
+    let in_use = lock.state().in_use;
+    let mut words = lock.words(in_use);
+    words.committed = Seq::new(1, u32::MAX - 1);
+    lock.write_words(in_use, &words);
+    lock.store_committed(words.committed);
+    let (last, _) = hold.transact(|db| db.put(b"t", b"b", b"2")).expect("it is committed");
+    assert_eq!(last, Seq::new(1, u32::MAX));
+    let (next, _) = hold.transact(|db| db.put(b"t", b"c", b"3")).expect("it is committed");
+    assert_eq!(next, Seq::new(2, 2));
+    assert_eq!(hold.lock_file().epoch(), Some((2, false)));
+    assert_eq!(hold.tree().ends(At::Newest), Ok(vec![(1, u32::MAX, 2)]));
+    assert_eq!(hold.sync(), Ok(next));
+    assert_eq!(hold.durable(last), Ok(Durability::Durable));
+    assert_eq!(hold.durable(Seq::new(2, 3)), Ok(Durability::NotYet));
+    let all = records(&machine);
+    let at = all.iter().position(|(kind, _)| matches!(kind, Kind::Commit { seq, .. } if *seq == Seq::new(2, 1)));
+    let at = at.expect("the epoch commit is there");
+    assert_eq!(all[at - 1].0, Kind::Epoch);
+    assert_eq!(all[at].1, vec![format!("{:?}", Op::Ended { epoch: 1, place: u32::MAX })]);
+    let rows = hold.tree().scan(At::Newest, b"t", &(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), false, 9);
+    drop(hold);
+    machine.restart(0);
+    let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+    assert_eq!(opened.lock_file().committed(), next);
+    let again =
+        opened.tree().scan(At::Newest, b"t", &(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), false, 9);
+    assert_eq!(again, rows);
+    assert_eq!(opened.lock_file().pending_epoch(), Some(3));
+}
+
+/// A process that joined while the session's epoch had places left, and writes after another took the last, begins
+/// the next epoch itself: its write is the next epoch's second commit, and a recovery after comes to the same.
+#[test]
+fn a_process_that_joined_before_the_last_place_begins_the_next_epoch_when_it_writes() {
+    let (machine, mut first) = made();
+    first.transact(|db| db.put(b"t", b"a", b"1")).expect("it is committed");
+    let mut second = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    let lock = first.lock_file();
+    let in_use = lock.state().in_use;
+    let mut words = lock.words(in_use);
+    words.committed = Seq::new(1, u32::MAX - 1);
+    lock.write_words(in_use, &words);
+    lock.store_committed(words.committed);
+    let (last, _) = first.transact(|db| db.put(b"t", b"b", b"2")).expect("it is committed");
+    assert_eq!(last, Seq::new(1, u32::MAX));
+    let (next, _) = second.transact(|db| db.put(b"t", b"c", b"3")).expect("it is committed");
+    assert_eq!(next, Seq::new(2, 2));
+    assert_eq!(second.tree().ends(At::Newest), Ok(vec![(1, u32::MAX, 2)]));
+    // The first, still in epoch 1 as it knows it, follows into epoch 2.
+    let (after, _) = first.transact(|db| db.put(b"t", b"d", b"4")).expect("it is committed");
+    assert_eq!(after, Seq::new(2, 3));
+    let all = (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+    let rows = first.tree().scan(At::Newest, b"t", &all, false, 9);
+    assert_eq!(first.sync(), Ok(after));
+    drop((first, second));
+    machine.restart(0);
+    let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+    assert_eq!(opened.lock_file().committed(), after);
+    assert_eq!(opened.tree().scan(At::Newest, b"t", &all, false, 9), rows);
+    assert_eq!(opened.tree().ends(At::Newest), Ok(vec![(1, u32::MAX, 2)]));
 }
