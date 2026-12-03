@@ -38,8 +38,8 @@
 //! significant byte first. After a restart the memory may hold anything, and nothing here is read before it has
 //! been laid out ([`LockFile::lay_out`]).
 //!
-//! Reader slots and staged values' leases are not laid out yet: they come with the readers and with staging, and
-//! the layout's version with them.
+//! Reader slots are not here: each process's are in its own lock file (`readers`). Staged values' leases are
+//! not laid out yet: they come with staging, and the layout's version with them.
 
 use hardwood_format::PageNumber;
 use hardwood_format::branch::Child;
