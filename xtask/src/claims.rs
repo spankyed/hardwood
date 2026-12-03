@@ -360,6 +360,12 @@ const CLAIMS: &[Claim] = &[
          dirty ranges.",
         &[by(2, Model), by(3, Sim)],
     ),
+    claim(
+        "feed.passes-nothing",
+        "A consumer reading the journal after its cursor is given every commit after it, or is told the journal no \
+         longer holds them; none processes a commit twice; and one whose cursor is within the cap is never told so.",
+        &[by(3, Model), by(3, Sim)],
+    ),
     // Big values and derived trees.
     Claim {
         id: "derived.equals-rebuild",
@@ -383,27 +389,19 @@ const CLAIMS: &[Claim] = &[
         "use.step",
         "An apack-state step, three units nested and undone by an error, is one write with savepoints.",
         &[by(2, Exemplar)],
-    )
-    // The door runs on Unix so far: Windows is owed before the gate of stage 2.
-    .only_where("unix", Some(2)),
+    ),
     claim(
         "use.output-gate",
         "What a step says is held until `durable(seq)` and released by it, with no mode chosen at open.",
         &[by(2, Exemplar)],
-    )
-    // The door runs on Unix so far: Windows is owed before the gate of stage 2.
-    .only_where("unix", Some(2)),
+    ),
     claim(
         "use.several-processes",
         "A writer, readers and a backup in separate processes share one database, and each hears the others' \
          commits without polling.",
         &[by(2, Exemplar)],
-    )
-    // The door runs on Unix so far: Windows is owed before the gate of stage 2.
-    .only_where("unix", Some(2)),
-    claim("use.count-and-page", "A count, an offset and the page after a cursor are each a seek.", &[by(2, Exemplar)])
-        // The door runs on Unix so far: Windows is owed before the gate of stage 2.
-        .only_where("unix", Some(2)),
+    ),
+    claim("use.count-and-page", "A count, an offset and the page after a cursor are each a seek.", &[by(2, Exemplar)]),
     claim(
         "use.live-query",
         "A watch runs again when what it read changed and at no other time, whichever process made the change.",

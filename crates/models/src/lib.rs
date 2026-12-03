@@ -8,6 +8,7 @@
 //! - [`staging`]: a staged value's extents under replay and under a fall back.
 //! - [`session`]: which process recovers at open and which joins, under two locks.
 //! - [`poison`]: recovery after a failed sync, with processes still attached.
+//! - [`feed`]: the journal as a feed, consumers with cursors, and a trim that keeps it for them up to a cap.
 //! - [`failed_sync`]: what a sync that fails leaves unwritten, and how nothing is acknowledged on it.
 //! - [`publish`]: how a commit is published in the lock file, with its writer dying at any step.
 //! - [`reclaim`]: when a page may be reused, under readers, leases, the checkpoint and retained roots.
@@ -25,6 +26,7 @@
 pub mod epochs;
 pub mod explore;
 pub mod failed_sync;
+pub mod feed;
 pub mod journal;
 pub mod poison;
 pub mod progress;
