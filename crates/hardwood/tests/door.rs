@@ -586,3 +586,27 @@ fn commits_are_read_after_the_session_failed_and_was_recovered() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A write says which commits are of the history it builds on: those made, this session's and the one's before, and
+/// its own; and not one that is not made. One whose caller minds is given up by the caller's own error.
+#[test]
+fn a_write_says_whether_its_history_holds_a_commit() {
+    let dir = fresh("holds");
+    let db = Db::open(&dir).expect("it opens");
+    let (_, first) = db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+    drop(db);
+    let db = Db::open(&dir).expect("it opens again");
+    let (_, read) = db.read(|snap| snap.get(b"t", b"a")).expect("read");
+    let unmade = Seq::new(read.epoch() + 5, 1);
+    let held = |seq: Seq| db.write(|tx| tx.holds(seq)).expect("it is asked").0;
+    assert_eq!((held(first.seq), held(read), held(unmade)), (true, true, false));
+    let given_up = db.write(|tx| {
+        tx.put(b"t", b"derived", b"x").map_err(Failed::Door)?;
+        if tx.holds(unmade).map_err(Failed::Door)? { Ok(()) } else { Err(Failed::Refused) }
+    });
+    assert_eq!(given_up.err(), Some(Failed::Refused));
+    let (derived, _) = db.read(|snap| snap.get(b"t", b"derived")).expect("read");
+    assert_eq!(derived, None);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -270,6 +270,18 @@ impl Tx<'_> {
         Ok(self.tree.advance(name, after, seq)?)
     }
 
+    /// Whether the history this write builds on holds commit `seq`: not if a recovery lost it, as one made under
+    /// [`Db::write`] may have. A caller that derived what it writes from what it read of `seq` outside the write asks
+    /// this inside it, and answers an error if not, which gives the write up; a feed consumer's cursor asks it of
+    /// itself ([`Tx::advance`]).
+    ///
+    /// # Errors
+    ///
+    /// What the tree refuses.
+    pub fn holds(&mut self, seq: Seq) -> Result<bool, Error> {
+        Ok(self.tree.holds(seq)?)
+    }
+
     /// The commit this write reads from: the newest as the write began, under the writer lock. A feed consumer
     /// told it is behind ([`Db::changes`] answering nothing) rebuilds from the tree in this write and puts its
     /// cursor here; the newest commit asked before the write may be older than what the write read, and a cursor
@@ -530,12 +542,11 @@ impl Db {
         }
     }
 
-    /// A commit, of what `write` does. A session that needs it is recovered first, and the recovery may lose commits that were not durable: what a
-    /// caller read outside `write` may have been of one, and nothing here asks. A caller that minds moves a cursor
-    /// ([`Tx::advance`]), which is refused then.
-    ///
     /// One commit of what `write` does, answered with what it answered. An error from `write` gives the write
     /// up, and is answered as it is.
+    ///
+    /// A session that needs it is recovered first, and the recovery may lose commits that were not durable. What the
+    /// caller read outside `write` may have been of one, and a caller that minds asks of it inside ([`Tx::holds`]).
     ///
     /// # Errors
     ///
