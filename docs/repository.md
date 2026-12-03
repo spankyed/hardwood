@@ -83,6 +83,7 @@ What exists today:
 | `crates/reference` | The contract as the simplest program that meets it: an ordered map for each tree and a list of commits. Every operation there is and every answer, which the kernel is checked against | `core`, `alloc` | no |
 | `crates/sim` | The simulated system: a file in memory that records what was asked of it and refuses calls from a seed. To come at stage 2: writes that are lost or torn, processes that die, a schedule and a clock | `std` | no |
 | `crates/probes` | What the design assumes of each system, as tests that run on it, and the helper process they start | `std`, `libc`, `windows-sys` | yes |
+| `crates/sys` | The real system: a database as a directory of files, the locks of whole files, the lock file's memory and reader slots mapped shared, wake, and the clock. Unix so far | `std`, `libc` | yes |
 | `fuzz/` | Any bytes as a file: the fuzz target, a workspace of its own built by `cargo fuzz` on nightly. What it runs is in `crates/checks`, where it is also run from seeds on every push | `std` | no |
 | `xtask` | The ledger, the layer table, and the one command | `std` | no |
 
@@ -93,7 +94,7 @@ crate:
 | --- | --- | --- | --- | --- |
 | `format` | It is there. To come: the journal's records | `core` | no | 2 |
 | `kernel` | Its seam, the page store, the tree and free space are there. To come: commit and recovery at stage 2, tracked reads at stage 3 | `core`, `alloc` | no | 2 |
-| `sys` | The real system: map, locks, sync, wake | `std`, the system's bindings | yes | 2 |
+| `sys` | It is there on Unix. To come: Windows, and wake on macOS and Windows | `std`, the system's bindings | yes | 2 |
 | `hardwood` | The door: `Db::open` | `std` | no | 2 |
 | `exemplars` | Each thing elmdb needs, done on the door the way its consumer would | `std`, the door | no | 2 |
 

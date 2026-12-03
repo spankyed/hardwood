@@ -12,6 +12,7 @@ members = [
     "crates/probes",
     "crates/reference",
     "crates/sim",
+    "crates/sys",
     "xtask",
 ]
 # The fuzz targets are a workspace of their own, built on nightly by `cargo fuzz`.
