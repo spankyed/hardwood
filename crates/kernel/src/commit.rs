@@ -909,12 +909,28 @@ impl<S: System> Hold<S> {
         })
     }
 
-    /// Run `then` under the writer lock, and let it go whatever `then` answers: a process that lives lets go.
+    /// Run `then` under the writer lock, and let it go whatever `then` answers: a process that lives lets go, one
+    /// that unwinds included ([`Locked`]).
     fn locked<T>(&mut self, then: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
-        self.system.lock(Lock::Writer, How::Exclusive, true)?;
-        let answer = then(self);
+        Ok(self.locked_if(true, then)?.expect("a lock waited for is given"))
+    }
+
+    /// [`Hold::locked`], waiting for the lock or not: none, and nothing is run, if it is not waited for and another
+    /// process holds it.
+    fn locked_if<T>(
+        &mut self,
+        wait: bool,
+        then: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        if !self.system.lock(Lock::Writer, How::Exclusive, wait)? {
+            return Ok(None);
+        }
+        let mut locked = Locked { hold: self, unwinding: true };
+        let answer = then(locked.hold);
+        locked.unwinding = false;
+        drop(locked);
         self.system.unlock(Lock::Writer)?;
-        answer
+        answer.map(Some)
     }
 
     /// Under the writer lock: refuse a poisoned session, mend what a dead writer left, and follow the commit the
@@ -1011,15 +1027,32 @@ impl<S: System> Hold<S> {
     /// [`Error::Poisoned`] if a sync fails, which poisons; [`Error::Unknown`] if the append is refused; and what
     /// the system and the journal refuse.
     pub fn checkpoint(&mut self) -> Result<Option<Seq>, Error> {
-        let noted = self.locked(Self::ready)?;
+        self.checkpoint_if(true)
+    }
+
+    /// [`Hold::checkpoint`], but never waiting for the writer lock: where another process holds it, the checkpoint
+    /// goes no further, and is left as one whose checkpointer died there, which blocks nobody and which the next
+    /// makes good. None if it was not published.
+    ///
+    /// # Errors
+    ///
+    /// As [`Hold::checkpoint`].
+    pub fn checkpoint_unless_writing(&mut self) -> Result<Option<Seq>, Error> {
+        self.checkpoint_if(false)
+    }
+
+    fn checkpoint_if(&mut self, wait: bool) -> Result<Option<Seq>, Error> {
+        let Some(noted) = self.locked_if(wait, Self::ready)? else { return Ok(None) };
         let seq = noted.committed;
         if self.tree.store_mut().sync().is_err() {
             self.lock.poison();
             return Err(Error::Poisoned);
         }
         // A checkpoint record is of a durable commit. A sync with nothing to do does nothing.
-        self.sync()?;
-        let appended = self.locked(|hold| {
+        if self.sync_if(wait)?.is_none() {
+            return Ok(None);
+        }
+        let appended = self.locked_if(wait, |hold| {
             let copy = hold.ready()?;
             if hold.lock.checkpoints().0 >= seq {
                 return Ok(false);
@@ -1039,14 +1072,14 @@ impl<S: System> Hold<S> {
             hold.lock.clear();
             Ok(true)
         })?;
-        if !appended {
+        if appended != Some(true) {
             return Ok(None);
         }
         if self.journal.sync().is_err() {
             self.lock.poison();
             return Err(Error::Poisoned);
         }
-        let below = self.locked(|hold| {
+        let below = self.locked_if(wait, |hold| {
             let (newest, _) = hold.lock.checkpoints();
             let (newest_at, _) = hold.lock.checkpoint_places();
             if seq <= newest {
@@ -1057,8 +1090,9 @@ impl<S: System> Hold<S> {
             // The journal is kept from the record of the commit of the checkpoint before the newest.
             Ok((newest != Seq::NONE).then_some(newest_at.segment))
         })?;
+        let Some(below) = below else { return Ok(None) };
         if let Some(below) = below {
-            self.locked(|hold| {
+            self.locked_if(wait, |hold| {
                 hold.ready()?;
                 let below = hold.kept_for_cursors(below)?;
                 Ok(hold.journal.trim(&mut hold.system, below)?)
@@ -1116,7 +1150,13 @@ impl<S: System> Hold<S> {
     ///
     /// [`Error::Poisoned`] if the session is or if the sync failed, and what the system and the journal refuse.
     pub fn sync(&mut self) -> Result<Seq, Error> {
-        let (noted, to, from) = self.locked(|hold| {
+        Ok(self.sync_if(true)?.expect("a lock waited for is given"))
+    }
+
+    /// [`Hold::sync`], waiting for the writer lock or not: none, and nothing synced, if it is not waited for and
+    /// another process holds it.
+    fn sync_if(&mut self, wait: bool) -> Result<Option<Seq>, Error> {
+        let noted = self.locked_if(wait, |hold| {
             let copy = hold.ready()?;
             let (durable, from) = (hold.lock.durable(), hold.lock.durable_at());
             if durable >= copy.committed {
@@ -1132,7 +1172,8 @@ impl<S: System> Hold<S> {
             }
             Ok((copy.committed, copy.tail, Some(from)))
         })?;
-        let Some(from) = from else { return Ok(self.lock.durable()) };
+        let Some((noted, to, from)) = noted else { return Ok(None) };
+        let Some(from) = from else { return Ok(Some(self.lock.durable())) };
         if self.journal.sync_through(&mut self.system, from.segment, to.segment).is_err() {
             self.lock.poison();
             return Err(Error::Poisoned);
@@ -1144,12 +1185,13 @@ impl<S: System> Hold<S> {
         if durable == noted {
             self.lock.store_durable_at(to);
         }
-        Ok(durable)
+        Ok(Some(durable))
     }
 
-    /// Have the tree and the journal be as the copy says, if this process did not make that commit.
+    /// Have the tree and the journal be as the copy says, if this process did not make that commit, or let go of a
+    /// write by unwinding since it did.
     fn follow(&mut self, copy: &Words) -> Result<(), Error> {
-        if self.tree.seq(At::Newest)? != copy.committed {
+        if self.tree.is_abandoned() || self.tree.seq(At::Newest)? != copy.committed {
             self.tree.follow(copy.committed, copy.catalog, copy.space)?;
         }
         self.journal.at(copy.tail, copy.chain);
@@ -1297,6 +1339,24 @@ impl<S: System> Hold<S> {
         self.journal.at(end, chain);
         self.publish(seq, content);
         Ok(())
+    }
+}
+
+/// The writer lock, held while something is run under it. If that unwinds, its caller's code or the kernel's own,
+/// the write that is open is let go of and the lock with it, so that a caller that catches the panic has not left
+/// every writer of the database waiting. The in-progress word stays as it is: what was under way is mended by the
+/// next writer, this process's or another's, as a dead writer's is.
+struct Locked<'h, S: System> {
+    hold: &'h mut Hold<S>,
+    unwinding: bool,
+}
+
+impl<S: System> Drop for Locked<'_, S> {
+    fn drop(&mut self) {
+        if self.unwinding {
+            self.hold.tree.abandon();
+            let _ = self.hold.system.unlock(Lock::Writer);
+        }
     }
 }
 

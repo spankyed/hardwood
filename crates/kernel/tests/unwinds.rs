@@ -1,0 +1,172 @@
+//! A write whose closure panics, the panic caught: the writer lock is let go, nothing of the write is kept, and the
+//! process goes on. And a checkpoint that never waits for the writer lock.
+
+use std::ops::Bound;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use hardwood_format::seq::Seq;
+use hardwood_kernel::commit::{Error, Hold};
+use hardwood_kernel::journal::LEAST;
+use hardwood_kernel::system::{How, Lock, System};
+use hardwood_kernel::tree::At;
+use hardwood_sim::machine::{Machine, Process};
+use hardwood_sim::schedule::{self, Deaths, Part};
+
+const WHICH: [u8; 16] = *b"a database's own";
+const PAGE: u32 = 4096;
+
+type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn rows(hold: &mut Hold<Process>) -> Rows {
+    hold.catch_up().expect("it follows");
+    hold.tree().scan(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded), false, usize::MAX).unwrap_or_default()
+}
+
+/// What a process has of the space: what is free, what waits, and how far pages are given out.
+fn space(hold: &mut Hold<Process>) -> (Vec<(u64, u64)>, Vec<(u64, (u64, u64))>, u64) {
+    let tree = hold.tree();
+    let mut queued: Vec<_> = tree.space().queued().collect();
+    queued.sort_unstable();
+    (tree.space().free().collect(), queued, tree.store().end())
+}
+
+fn put(hold: &mut Hold<Process>, n: u32) -> Seq {
+    hold.transact(|db| db.put(b"t", &n.to_be_bytes(), &[n as u8; 3000]).map(|_| ())).expect("it is committed").0
+}
+
+/// A write of many puts, which spills, that panics once it has made `puts` of them.
+fn panics(hold: &mut Hold<Process>, puts: u32) {
+    let mut spilled = 0;
+    let caught = catch_unwind(AssertUnwindSafe(|| {
+        hold.transact(|db| {
+            for n in 0..puts {
+                db.put(b"t", &(1000 + n).to_be_bytes(), &[9; 3000])?;
+            }
+            spilled = db.spilled_pages().len();
+            panic!("a bug in the caller's");
+            #[allow(unreachable_code)]
+            Ok(())
+        })
+    }));
+    assert!(caught.is_err());
+    assert_eq!(spilled > 0, puts > 0, "it spilled");
+}
+
+/// Wherever in a run a write panics, the first of the database's included: the next write of this process and of
+/// another are made, the rows are those of the commits made, and the space is as it is where nothing panicked.
+#[test]
+fn a_write_that_panics_is_let_go_of_and_the_process_goes_on() {
+    for after in 0..4u32 {
+        for puts in [0, 400] {
+            let run = |panicking: bool| {
+                let machine = Machine::new();
+                let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+                hold.tree().set_bound(0);
+                let mut other = None;
+                for n in 0..4 {
+                    if panicking && n == after {
+                        panics(&mut hold, puts);
+                        assert!(!hold.lock_file().generation().poisoned);
+                    }
+                    put(&mut hold, n);
+                    let other = other
+                        .get_or_insert_with(|| Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out"));
+                    put(other, 100 + n);
+                }
+                let mut other = other.expect("it joined");
+                assert_eq!(rows(&mut hold), rows(&mut other));
+                assert_eq!(space(&mut hold), space(&mut other));
+                hold.checkpoint().expect("it is taken");
+                (rows(&mut hold), space(&mut hold), hold.lock_file().committed())
+            };
+            assert_eq!(run(true), run(false), "after {after}, {puts} puts");
+        }
+    }
+}
+
+/// A process that panicked and makes no more writes has left nothing in another's way, nor in recovery's.
+#[test]
+fn another_process_writes_after_one_panicked_and_recovery_comes_to_it() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    hold.tree().set_bound(0);
+    put(&mut hold, 0);
+    let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    panics(&mut hold, 400);
+    assert_eq!(rows(&mut hold).len(), 1, "what was committed is read");
+    let last = put(&mut other, 1);
+    let wanted = rows(&mut other);
+    drop((hold, other));
+    machine.restart(0);
+    let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it recovers");
+    assert!(opened.lock_file().committed() <= last);
+    if opened.lock_file().committed() == last {
+        assert_eq!(rows(&mut opened), wanted);
+    }
+}
+
+/// A checkpoint that does not wait is not taken while another process holds the writer lock, and is when it does
+/// not: it neither waits nor fails.
+#[test]
+fn a_checkpoint_that_does_not_wait_is_not_taken_while_another_writes() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let last = put(&mut hold, 0);
+    let mut writing = machine.process();
+    assert_eq!(writing.lock(Lock::Writer, How::Exclusive, false), Ok(true));
+    assert_eq!(hold.checkpoint_unless_writing(), Ok(None));
+    assert_eq!(hold.lock_file().checkpoints().0, Seq::NONE);
+    writing.unlock(Lock::Writer).expect("let go");
+    assert_eq!(hold.checkpoint_unless_writing(), Ok(Some(last)));
+    assert_eq!(hold.lock_file().checkpoints().0, last);
+}
+
+/// Given up at whichever of its steps another process is writing, such a checkpoint leaves the database as a
+/// checkpointer's death there does: every write is made, and what is there at the end is opened and whole.
+#[test]
+fn a_checkpoint_given_up_at_any_step_leaves_every_write_made() {
+    let (mut taken, mut given_up) = (0, 0);
+    for seed in 0..48 {
+        let machine = Machine::new();
+        drop(Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made"));
+        let answers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let into = std::sync::Arc::clone(&answers);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let over = std::sync::Arc::clone(&done);
+        let parts: Vec<Part> = vec![
+            Box::new(move |process: &mut Process| {
+                let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+                for n in 0..12u32 {
+                    // Away from the lock a while, for some checkpoints to be taken and others to meet a write.
+                    for _ in 0..(seed % 8) * 6 {
+                        let _ = hold.system().segments();
+                    }
+                    hold.transact(|db| db.put(b"t", &n.to_be_bytes(), &[1; 3000]).map(|_| ())).expect("committed");
+                }
+                hold.sync().expect("it syncs");
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+            Box::new(move |process: &mut Process| {
+                let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+                while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                    let answer: Result<_, Error> = hold.checkpoint_unless_writing();
+                    into.lock().expect("held").push(answer);
+                }
+            }),
+        ];
+        let outcome = schedule::run(&machine, seed, Deaths::None, parts);
+        assert_eq!(outcome.finding, None, "seed {seed}");
+        for answer in answers.lock().expect("held").iter() {
+            match answer {
+                Ok(Some(_)) => taken += 1,
+                Ok(None) => given_up += 1,
+                Err(refused) => panic!("seed {seed}: {refused:?}"),
+            }
+        }
+        machine.restart(seed);
+        let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it recovers");
+        assert_eq!(rows(&mut opened).len(), 12, "seed {seed}");
+    }
+    eprintln!("not waiting: {taken} taken, {given_up} not");
+    assert!(taken > 0 && given_up > 0);
+}
