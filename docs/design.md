@@ -322,7 +322,7 @@ Every read goes through one door that never creates a Rust reference into the ma
 
 | Answer | Where it comes from | Cost | Who uses it |
 | --- | --- | --- | --- |
-| Dirty ranges | Each journal record lists the exact keys written, the full range of any range delete, and the whole of any tree it makes, drops, names again or swaps: both names of a rename, and both trees of a swap. It also lists, as names of the catalog, the name of any tree it makes or drops and both names of a rename or a swap. A tree made by the first thing put into it is recorded as made, before the put, so that its name is among them | Free at commit | Watch fan-out, in this process and in others tailing the journal |
+| Dirty ranges | Each journal record lists the exact keys written, the full range of any range delete, and the whole of any tree it drops, names again or swaps: both names of a rename, and both trees of a swap. It also lists, as names of the catalog, the name of any tree it makes or drops and both names of a rename or a swap. A tree it makes is told by that name and the keys put into it, not as the whole tree: a read of it before it was there recorded its name, and a consumer of its first commit learns which keys are new. A tree made by the first thing put into it is recorded as made, before the put, so that its name is among them | Free at commit | Watch fan-out, in this process and in others tailing the journal |
 | Stamps | `changed_since(range, seq)` on the tree itself | O(log n) when nothing changed | A process that just opened or fell behind the journal; incremental backup; the proof that fan-out missed nothing |
 | Records | The journal's key-level operations | Sequential read | Sync cursors, replication, derived-index maintenance, point-in-time restore |
 
