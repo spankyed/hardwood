@@ -1581,6 +1581,59 @@ impl<F: File> Db<F> {
         Ok(sum.to_le_bytes())
     }
 
+    /// Hold the newest commit's tree to what it says of itself, as a recovery holds a checkpoint's: every page
+    /// stamped after `since`, the commit of the checkpoint before it, read against the checksum and the stamp its
+    /// parent holds, and every key or value in pages of its own under one against its hash. A page stamped at or
+    /// before `since` is not read: that is one interval of writes, and not the whole file.
+    ///
+    /// # Errors
+    ///
+    /// What reading a page refuses, which is a page that is not what its parent says: [`Error::Store`] with what
+    /// the store found, and [`Error::NotTheTree`].
+    pub fn verify(&mut self, since: Seq) -> Result<(), Error> {
+        let commit = self.commits[self.commits.len() - 1];
+        let Some(catalog) = commit.catalog else { return Ok(()) };
+        self.verify_under(&catalog.child, commit.height, since)?;
+        for name in self.trees(At::Newest)? {
+            if let Some(Tree { root: Some(Node::Page(root)), height, .. }) = self.committed(commit, &name)? {
+                self.verify_under(&root.child, height, since)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_under(&mut self, child: &Child, level: u8, since: Seq) -> Result<(), Error> {
+        if child.stamp <= since {
+            return Ok(());
+        }
+        let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
+        let (mut spills, mut children) = (Vec::new(), Vec::new());
+        match (page::Header::read(&bytes)?.kind, level) {
+            (Kind::Leaf, 1) => {
+                for cell in Leaf::open(&bytes)?.cells() {
+                    let cell = cell?;
+                    spills.extend(cell.key.rest.into_iter().chain(cell.value.rest));
+                }
+            }
+            (Kind::Branch, 2..) => {
+                for entry in Branch::open(&bytes)?.entries() {
+                    let entry = entry?;
+                    spills.extend(entry.key.rest);
+                    children.push(entry.child);
+                }
+            }
+            (Kind::Leaf, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
+            (Kind::Branch, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
+        }
+        for spill in &spills {
+            self.spilled(spill)?;
+        }
+        for child in &children {
+            self.verify_under(child, level - 1, since)?;
+        }
+        Ok(())
+    }
+
     /// Have the newest commit be one another process made and published: its sequence number, its catalog's
     /// root and how many levels it has, and where what it says of the space is. The space is loaded from there.
     ///
