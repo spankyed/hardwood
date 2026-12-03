@@ -1293,9 +1293,8 @@ impl<F: File> Db<F> {
     pub fn changed_since(&mut self, at: At, tree: &[u8], range: &Range, since: Seq) -> Result<bool, Error> {
         self.reading(at, tree, |db, tree| {
             let Some(tree) = tree else { return Ok(true) };
-            if tree.created > since || tree.swapped > since {
-                return Ok(true);
-            }
+            // A tree made since has no page older than that, and the interval of a tree's root is when it was last
+            // swapped or named again: what is asked of the root says both.
             match &tree.root {
                 Some(root) => db.changed_under(root, tree.height, range, since),
                 None => Ok(true),

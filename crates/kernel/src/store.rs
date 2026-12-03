@@ -139,6 +139,8 @@ pub struct Store<F: File> {
     /// The pages that have been believed, a bit each.
     believed: Vec<AtomicU64>,
     poisoned: AtomicBool,
+    /// How many pages have been copied out of the file: a read that found the page kept in memory is not one.
+    read: AtomicU64,
 }
 
 /// Whether every byte is zero.
@@ -199,7 +201,7 @@ impl<F: File> Store<F> {
 
     fn over(file: F, header: file::Header, room: u64, next: u64) -> Store<F> {
         let believed = (0..room.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
-        Store { file, header, room, next, believed, poisoned: AtomicBool::new(false) }
+        Store { file, header, room, next, believed, poisoned: AtomicBool::new(false), read: AtomicU64::new(0) }
     }
 
     /// How many bytes a page is.
@@ -307,6 +309,7 @@ impl<F: File> Store<F> {
         }
         let mut bytes = vec![0; self.page_size()];
         self.file.copy_out(at, &mut bytes)?;
+        self.read.fetch_add(1, Ordering::Relaxed);
         let bytes: Rc<[u8]> = bytes.into();
         if !self.is_believed(number) {
             if let Err(why) = page::check(&bytes) {
@@ -325,6 +328,13 @@ impl<F: File> Store<F> {
         Ok(bytes)
     }
 
+    /// How many pages have been copied out of the file since the store was opened: what a read that seeks costs
+    /// against one that walks, which a page kept in memory does not count toward.
+    #[must_use]
+    pub fn pages_read(&self) -> u64 {
+        self.read.load(Ordering::Relaxed)
+    }
+
     /// Give out `pages` pages one after another, and say which is the first. Nothing is written.
     ///
     /// # Errors
@@ -334,14 +344,27 @@ impl<F: File> Store<F> {
         self.live()?;
         let end = self.next + pages;
         let first = PageNumber::new(self.next).filter(|_| end <= 1 << 48).ok_or(Error::System(Fault::Full))?;
-        if end > self.room {
-            let room = end.div_ceil(GROWS_BY) * GROWS_BY;
-            self.file.grow(room * self.page_size() as u64)?;
-            self.room = room;
-            self.believed.resize_with(room.div_ceil(64) as usize, || AtomicU64::new(0));
-        }
+        self.room_for(end)?;
         self.next = end;
         Ok(first)
+    }
+
+    /// Have the file hold pages up to `end`. Another process may have grown it further than this one knows, and
+    /// further than any commit gives out (a write that spills takes pages a commit may not keep): the file is
+    /// asked to grow only if it is still too short as it is now, and never to be shorter. The file grows only
+    /// under the writer lock, so what it is asked here holds until the lock is let go.
+    fn room_for(&mut self, end: u64) -> Result<(), Error> {
+        if end <= self.room {
+            return Ok(());
+        }
+        let mut room = self.room.max(self.file.len() / self.page_size() as u64);
+        if end > room {
+            room = end.div_ceil(GROWS_BY) * GROWS_BY;
+            self.file.grow(room * self.page_size() as u64)?;
+        }
+        self.room = room;
+        self.believed.resize_with(room.div_ceil(64) as usize, || AtomicU64::new(0));
+        Ok(())
     }
 
     /// Have pages given out up to `end`, as what a commit wrote of the file's space says: the file is made to
@@ -355,12 +378,7 @@ impl<F: File> Store<F> {
         if end > 1 << 48 {
             return Err(Error::System(Fault::Full));
         }
-        if end > self.room {
-            let room = end.div_ceil(GROWS_BY) * GROWS_BY;
-            self.file.grow(room * self.page_size() as u64)?;
-            self.room = room;
-            self.believed.resize_with(room.div_ceil(64) as usize, || AtomicU64::new(0));
-        }
+        self.room_for(end)?;
         self.next = end;
         Ok(())
     }
