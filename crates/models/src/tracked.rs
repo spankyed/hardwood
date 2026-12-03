@@ -53,6 +53,9 @@ pub struct Protocol {
     pub listings_record_every_name: bool,
     /// Making, dropping or renaming a tree says its name changed in the catalog, both names for a rename.
     pub tree_changes_dirty_their_names: bool,
+    /// Every read of a tree records the tree's name in the catalog, whatever keys it asks of: its answer is of the
+    /// tree being there, even where it asks of no key.
+    pub reads_record_their_tree: bool,
 }
 
 impl Protocol {
@@ -69,6 +72,7 @@ impl Protocol {
         swaps_dirty_both_trees: true,
         listings_record_every_name: true,
         tree_changes_dirty_their_names: true,
+        reads_record_their_tree: true,
     };
 
     /// What `docs/design.md` said before this model: the full range of a range delete, a drop or a root swap, and
@@ -329,7 +333,9 @@ impl Tracked {
                     .flat_map(move |from| [true, false].map(|forward| Call::Seek { tree, from, forward }));
                 let summaries = (1..=self.keys)
                     .flat_map(move |low| (low..=self.keys).map(move |high| Call::Summary { tree, low, high }));
-                gets.chain(seeks).chain(summaries)
+                // A summary of no keys at all, which answers of the tree being there and of nothing else.
+                let none = (self.keys >= 2).then_some(Call::Summary { tree, low: 2, high: 1 });
+                gets.chain(seeks).chain(summaries).chain(none)
             })
             .chain([Call::Trees])
     }
@@ -509,6 +515,9 @@ impl Parted for Tracked {
                 match call {
                     Call::Get { tree, .. } | Call::Seek { tree, .. } | Call::Summary { tree, .. } => {
                         after.recorded[usize::from(tree)] |= places;
+                        if self.protocol.reads_record_their_tree {
+                            after.recorded_names |= 1 << tree;
+                        }
                     }
                     Call::Trees => after.recorded_names |= self.listed(&system.trees),
                 }
@@ -648,6 +657,13 @@ mod tests {
         report.assert_holds();
     }
 
+    /// A summary of no keys of a tree not there, and the tree made: the answer changed, and it recorded no key.
+    #[test]
+    fn without_reads_recording_their_tree_a_read_of_no_keys_misses_the_tree_made() {
+        let protocol = Protocol { reads_record_their_tree: false, ..Protocol::DESIGN };
+        assert!(misses_a_change(&Tracked { protocol, ..ONE }));
+    }
+
     #[test]
     fn without_every_name_recorded_a_listing_misses_a_tree_made_beside_what_it_found() {
         let protocol = Protocol { listings_record_every_name: false, ..Protocol::DESIGN };
@@ -665,15 +681,18 @@ mod tests {
         assert!(misses_a_change(&Tracked { protocol: Protocol::AS_IT_WAS, ..ONE }));
     }
 
+    /// With reads recording their tree's name, a rename meets a read by the name it dirties; without that, by the
+    /// whole tree, which this rule is.
     #[test]
     fn without_renames_dirtying_both_trees_a_tree_renamed_into_a_name_read_is_missed() {
-        let protocol = Protocol { renames_dirty_both_trees: false, ..Protocol::DESIGN };
+        let protocol = Protocol { renames_dirty_both_trees: false, reads_record_their_tree: false, ..Protocol::DESIGN };
         assert!(misses_a_change(&Tracked { protocol, ..TWO }));
     }
 
+    /// As for a rename: the name covers a drop where reads record it, and the whole tree where they do not.
     #[test]
     fn without_drops_dirtying_the_tree_an_empty_tree_dropped_is_missed() {
-        let protocol = Protocol { drops_dirty_the_tree: false, ..Protocol::DESIGN };
+        let protocol = Protocol { drops_dirty_the_tree: false, reads_record_their_tree: false, ..Protocol::DESIGN };
         assert!(misses_a_change(&Tracked { protocol, ..ONE }));
     }
 
