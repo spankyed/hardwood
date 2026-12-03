@@ -363,12 +363,13 @@ fn a_read_of_no_keys_is_met_by_what_changes_its_tree() {
 }
 
 /// A range delete that cuts whole leaves out leaves their keys to a neighbour whose page it does not write: that
-/// entry's interval moves, and a range among the cut keys has changed since. At every start and length of cut.
+/// entry's interval moves, and a range among the cut keys has changed since. At every start, and lengths that cut
+/// one key, a few, and many leaves.
 #[test]
 fn a_range_delete_that_cuts_whole_leaves_is_seen_by_the_stamps() {
     let key = |n: u32| format!("key/{n:05}").into_bytes();
-    for start in (0..600).step_by(37) {
-        for len in [1, 20, 60, 90, 150, 200] {
+    for start in 0..600 {
+        for len in [1, 7, 40, 90, 200] {
             let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
             db.begin().expect("no write is open");
             for n in 0..600 {
