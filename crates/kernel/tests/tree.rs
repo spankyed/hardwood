@@ -929,6 +929,7 @@ fn a_write_abandoned_before_the_first_commit_leaves_a_new_file_s_space() {
     db.abandon();
     assert!(db.is_abandoned());
     db.follow(Seq::NONE, None, None).expect("it follows");
+    assert_eq!(db.dropped().count(), 0);
     assert!(!db.is_abandoned());
     assert_eq!(db.store().end(), end);
     assert_eq!((db.space().free().count(), db.space().queued().count()), (0, 0));
@@ -936,4 +937,23 @@ fn a_write_abandoned_before_the_first_commit_leaves_a_new_file_s_space() {
     db.put(b"t", b"k", b"v").expect("it is put");
     db.commit().expect("it is committed");
     assert_eq!(db.verify(Seq::NONE), Ok(()));
+}
+
+/// The same of a file whose commits dropped what nothing has read since: followed from nothing, nothing waits.
+#[test]
+fn followed_from_nothing_after_a_write_abandoned_nothing_dropped_waits() {
+    let mut db = made(Sim::new());
+    db.begin().expect("no write is open");
+    for n in 0..20_000_u32 {
+        db.put(b"t", &n.to_be_bytes(), &[7; 100]).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    db.begin().expect("no write is open");
+    db.drop_tree(b"t").expect("it is dropped");
+    db.commit().expect("it is committed");
+    assert!(db.dropped().count() > 0, "what was dropped is yet to be read");
+    db.begin().expect("no write is open");
+    db.abandon();
+    db.follow(Seq::NONE, None, None).expect("it follows");
+    assert_eq!((db.dropped().count(), db.space().queued().count(), db.space().free().count()), (0, 0, 0));
 }

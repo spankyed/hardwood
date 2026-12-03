@@ -326,13 +326,13 @@ fn a_write_reads_its_own_writes() {
             tx.put(b"t", b"b", b"2")?;
             tx.delete(b"t", b"e")?;
             let rows = tx.scan(b"t", &all, false, usize::MAX)?;
-            let count = tx.count_in(b"t", &(Bound::Included(b"b".to_vec()), Bound::Unbounded))?;
+            let count = tx.count_in(b"t", &(Bound::Included(b"b".to_vec()), Bound::Excluded(b"c".to_vec())))?;
             Ok::<_, Error>((rows, count, tx.rank(b"t", b"c")?, tx.select(b"t", 1)?, tx.count(b"none")?))
         })
         .expect("it is committed");
     let keys: Vec<_> = rows.iter().map(|(key, _)| key.clone()).collect();
     assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
-    assert_eq!((count, before, missing), (2, 2, 0));
+    assert_eq!((count, before, missing), (1, 2, 0));
     assert_eq!(at, Some((b"b".to_vec(), b"2".to_vec())));
     // What the write read is what it committed.
     let (read, _) = db.read(|snap| snap.scan(b"t", &all, false, usize::MAX)).expect("read");
@@ -440,6 +440,54 @@ fn a_thread_that_panics_in_a_write_closes_its_database_as_it_unwinds() {
     .join();
     assert!(ended.is_err());
     db.write(|tx| tx.put(b"t", b"b", b"2")).expect("another thread writes");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The newest checkpoint's commit, as a process beside this one finds it.
+fn checkpointed(dir: &std::path::Path) -> Seq {
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    let bytes = std::fs::read(dir.join("data")).expect("it is there");
+    let header =
+        hardwood_format::file::Header::from_bytes(&bytes[..hardwood_format::file::Header::BYTES]).expect("whole");
+    let directory = hardwood_sys::Directory::open(dir).expect("it opens");
+    Hold::join(directory, header.database(), LEAST, 1).expect("it is joined").lock_file().checkpoints().0
+}
+
+/// Only a thread that wrote takes a checkpoint as it closes, and not one that is unwinding.
+#[test]
+fn a_thread_that_only_read_or_that_unwinds_takes_no_checkpoint_as_it_closes() {
+    let dir = fresh("closers");
+    let db = Db::open(&dir).expect("it opens");
+    db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+    let before = checkpointed(&dir);
+    let other = dir.clone();
+    std::thread::spawn(move || {
+        let db = Db::open(&other).expect("it opens");
+        db.read(|snap| snap.get(b"t", b"a")).expect("read");
+    })
+    .join()
+    .expect("it ran");
+    assert_eq!(checkpointed(&dir), before, "a thread that only read");
+    let other = dir.clone();
+    let ended = std::thread::spawn(move || {
+        let db = Db::open(&other).expect("it opens");
+        db.write(|tx| tx.put(b"t", b"b", b"1")).expect("it is committed");
+        let _open = &db;
+        panic!("a bug in the caller's");
+    })
+    .join();
+    assert!(ended.is_err());
+    assert_eq!(checkpointed(&dir), before, "a thread that unwinds");
+    let other = dir.clone();
+    let made = std::thread::spawn(move || {
+        let db = Db::open(&other).expect("it opens");
+        db.write(|tx| tx.put(b"t", b"c", b"1")).expect("it is committed").1.seq
+    })
+    .join()
+    .expect("it ran");
+    assert_eq!(checkpointed(&dir), made, "a thread that wrote");
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

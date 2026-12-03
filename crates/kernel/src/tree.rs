@@ -840,7 +840,6 @@ impl<F: File> Db<F> {
     /// ([`Db::is_abandoned`]).
     pub fn abandon(&mut self) {
         self.write = None;
-        self.plan = Plan::default();
         self.abandoned = true;
     }
 
