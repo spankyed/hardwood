@@ -8,8 +8,9 @@ use hardwood_format::journal::Kind;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Durability, Error, Hold};
 use hardwood_kernel::journal::{Journal, LEAST};
-use hardwood_kernel::system::{Lock, System};
+use hardwood_kernel::system::{File, Lock, System};
 use hardwood_kernel::tree::At;
+use hardwood_sim::Syncing;
 use hardwood_sim::machine::{Machine, Name, Process};
 use hardwood_sim::schedule::{self, Deaths, Ended, Part};
 
@@ -116,37 +117,49 @@ fn a_process_mends_a_commit_in_segments_made_after_it_attached() {
 fn what_a_process_mends_in_segments_it_opens_it_does_not_vouch_for() {
     let mut mended = 0;
     for call in 0.. {
-        let machine = Machine::new();
-        let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
-        put(&mut maker, 1, 10);
-        maker.sync().expect("it is synced");
-        let mut idle = joined(&machine);
-        idle.catch_up().expect("it follows");
-        for n in 0..5 {
-            put(&mut maker, n, 600 << 10);
+        let mut died = false;
+        for seed in 0..4 {
+            let machine = Machine::new();
+            machine.draw_from(seed);
+            let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+            put(&mut maker, 1, 10);
+            maker.sync().expect("it is synced");
+            let mut idle = joined(&machine);
+            idle.catch_up().expect("it follows");
+            put(&mut maker, 2, 600 << 10);
+            let before = put(&mut maker, 3, 600 << 10);
+            let segment = maker.journal().tail().segment;
+            assert!(segment > idle.journal().tail().segment);
+            died = dies_writing(&machine, call, 1, 64 << 10);
+            if newest_whole(&machine) == before || !died {
+                break;
+            }
+            mended += 1;
+            let me = maker.system().me();
+            machine.kill(me);
+            for (lock, process) in machine.held_by_the_dead() {
+                machine.let_go(lock, process);
+            }
+            // The one whose sync failed dies before it says so.
+            let mut syncs = machine.process();
+            machine.sync_as(Syncing::AsLinux);
+            machine.refuse_next_sync(Name::Segment(segment));
+            let mut told = syncs.segment(segment, false).expect("it is asked").expect("it is there");
+            assert!(told.sync().is_err());
+            machine.sync_as(Syncing::Refused);
+            machine.kill(syncs.me());
+            let durable = idle.sync().unwrap_or_else(|failed| panic!("died at call {call}: {failed:?}"));
+            assert!(durable > before, "died at call {call}: it was whole");
+            machine.evict(Name::Segment(segment));
+            machine.restart(seed);
+            let opened = Hold::open(machine.process(), WHICH, LEAST).expect("it recovers");
+            assert!(opened.lock_file().committed() >= durable, "died at call {call}: {durable:?} was durable");
         }
-        let before = put(&mut maker, 6, 10);
-        let segment = maker.journal().tail().segment;
-        assert!(segment > idle.journal().tail().segment);
-        let died = dies_writing(&machine, call, 1, 10);
-        let me = maker.system().me();
-        machine.kill(me);
-        for (lock, process) in machine.held_by_the_dead() {
-            machine.let_go(lock, process);
-        }
-        machine.write_back_fails(Name::Segment(segment));
-        mended += u32::from(died && newest_whole(&machine) > before);
-        let durable = idle.sync().unwrap_or_else(|failed| panic!("died at call {call}: {failed:?}"));
-        assert!(durable >= before);
-        machine.evict(Name::Segment(segment));
-        machine.restart(call);
-        let opened = Hold::open(machine.process(), WHICH, LEAST).expect("it recovers");
-        assert!(opened.lock_file().committed() >= durable, "died at call {call}: {durable:?} was durable");
         if !died {
             break;
         }
     }
-    assert!(mended > 0);
+    assert!(mended > 8, "{mended}");
 }
 
 /// A recovery's tail is where the last transaction ended, and not past the records of one its writer did not finish:
