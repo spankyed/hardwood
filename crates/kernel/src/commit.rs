@@ -330,7 +330,10 @@ impl<S: System> Hold<S> {
         };
         let ended = (committed != Seq::NONE).then(|| (committed.epoch(), committed.place()));
         self.epoch_begun(epoch, ended)?;
-        Ok(self.lock.words(self.lock.state().in_use))
+        let copy = self.lock.words(self.lock.state().in_use);
+        // The epoch's commit was one, and the write's is another.
+        self.look(copy.committed)?;
+        Ok(copy)
     }
 
     /// Under the writer lock: the epoch record, made durable with every record before it, and the epoch commit,
@@ -953,13 +956,21 @@ impl<S: System> Hold<S> {
         self.follow(&copy)?;
         // Under the lock, with nothing in progress, every record written is of a commit the copy names or before.
         self.journal.since(copy.committed);
-        // The holders: the checkpoint a recovery may start from, and every reader, looked at once.
+        self.look(copy.committed)?;
+        Ok(copy)
+    }
+
+    /// Hold back what is held: by the checkpoint a recovery may start from, and by every reader, each looked at once.
+    /// One look is for one commit, `newest` being the newest published, its root and its number stored: a reader that
+    /// starts after the look holds that or a newer one, so what `newest` does not use is free to the commit, and what
+    /// the commit stops using is not free to another before another look.
+    fn look(&mut self, newest: Seq) -> Result<(), Error> {
         let now = self.system.now();
-        let readers = readers::look(&mut self.system, self.blocks, copy.committed, now, self.lease)?;
+        let readers = readers::look(&mut self.system, self.blocks, newest, now, self.lease)?;
         self.oldest_reader = readers;
         let floor = [held_checkpoint(self.lock.checkpoints()), readers].into_iter().flatten().min();
         self.tree.hold_back(floor);
-        Ok(copy)
+        Ok(())
     }
 
     /// Set how long a reader's lease is, in the system's milliseconds: what this process's writes give a reader
@@ -1323,6 +1334,8 @@ impl<S: System> Hold<S> {
             self.lock.clear();
             return Ok(());
         };
+        // The dead writer's commit is this process's to make, and holds back what any commit does.
+        self.look(copy.committed)?;
         self.tree.begin_as(seq)?;
         for done in &ops {
             if let Err(refused) = self.tree.apply(&done.op()) {
