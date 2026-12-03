@@ -17,6 +17,9 @@ use hardwood_sim::schedule::{self, Deaths, Part};
 
 use crate::between::between;
 
+/// A reader gone on: the commit it reads, whether it was given its number, and its tree.
+type Goes = (Seq, bool, hardwood_kernel::tree::Db<<Process as System>::File>);
+
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
 const ROWS: u8 = 24;
@@ -326,7 +329,7 @@ fn a_reader_pending_as_a_writer_mends_is_given_nothing_newer_than_the_root_it_lo
             let process = between::process(&machine);
             let writer = process.me();
             let mut mends = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
-            let read: Rc<RefCell<Option<(Seq, bool, Db<_>)>>> = Rc::default();
+            let read: Rc<RefCell<Option<Goes>>> = Rc::default();
             let into = Rc::clone(&read);
             let more = between(
                 writer,
