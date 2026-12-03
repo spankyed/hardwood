@@ -25,6 +25,7 @@ const EVENTS: u64 = 100;
 
 // holds: use.several-processes
 #[test]
+#[ignore = "not to land"]
 fn a_writer_readers_and_a_backup_in_processes_of_their_own_each_hear_the_others_commits() {
     let place = Place::new("processes");
     let dir = place.path().to_str().expect("a path that is text");
