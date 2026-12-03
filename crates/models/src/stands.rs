@@ -9,16 +9,19 @@
 //! was stamped since the one before it, reads pages that are another commit's.
 //!
 //! So the epoch record every such recovery writes says which checkpoint its session stands on, and **a checkpoint record
-//! before an epoch record that stands on an older one is none**. What the rest of the rules do is keep every published
+//! before an epoch record that stands on an older one is none**. And what is held before the newest is said too, by the
+//! checkpoint's record, or by the epoch record if its session stands on that one: the next older that counts may be one
+//! nothing holds, and an open that took it for the one before would hold back less than the run before it gave out. What the rest of the rules do is keep every published
 //! checkpoint from being made none, and every one that counts held:
 //!
 //! - A checkpoint is published only if no epoch has begun since its record was appended. Every recovery with processes
 //!   attached begins one, so a process it expired publishes none.
-//! - A session's epoch is begun before its first checkpoint's record is appended, as before its first commit. Until it
-//!   is, the record the session's recovery fell back from counts, and would be the one before that checkpoint.
+//! - A recovery with processes attached that takes what the session stands on leaves what the lock file has before it. A
+//!   session that fell back, and has not written, stands on what it took alone, and the journal does not say so yet.
 //! - A recovery that falls back stands on what it took, alone: the one that did not verify is not the one before the
 //!   next, and is not what the epoch record says. So what a checkpoint whose sync lied costs is made good by falling
 //!   back from it: the next to lie is covered as it was.
+//! - One is published only over the one its record says is before it: another published since is what is held.
 //! - With none published, the commit the first is being taken of is held from when it is noted. Every other is newer than
 //!   the floor as it is taken; before there is any there is no floor, and commits made meanwhile would be given its pages.
 //! - Every one that counts is tried, newest first, and then the empty database if the journal is whole. One whose
@@ -43,8 +46,13 @@ pub struct Protocol {
     pub an_epoch_record_says_what_its_session_stands_on: bool,
     /// A checkpoint is published only if no epoch has begun since its record was appended.
     pub none_is_published_across_an_epoch: bool,
-    /// A session's epoch is begun before its first checkpoint's record is appended.
-    pub an_epoch_is_begun_before_a_checkpoint: bool,
+    /// A checkpoint record says which is before it as it is appended, and an epoch record which is before the one its
+    /// session stands on: that is what is held, and not the next older that counts.
+    pub a_record_says_what_is_before: bool,
+    /// A checkpoint is published only over the one its record says is before it.
+    pub one_is_published_over_what_it_says_is_before_it: bool,
+    /// A recovery with processes attached that takes what the session stands on leaves what the lock file has before it.
+    pub a_recovery_with_the_attached_leaves_what_is_before: bool,
     /// A recovery that falls back stands on what it took, with none before it.
     pub a_fall_back_stands_on_what_it_took: bool,
     /// The empty database is tried last if the journal is whole, however many count: and not only if fewer than two do.
@@ -60,7 +68,9 @@ impl Protocol {
     pub const DESIGN: Protocol = Protocol {
         an_epoch_record_says_what_its_session_stands_on: true,
         none_is_published_across_an_epoch: true,
-        an_epoch_is_begun_before_a_checkpoint: true,
+        a_record_says_what_is_before: true,
+        one_is_published_over_what_it_says_is_before_it: true,
+        a_recovery_with_the_attached_leaves_what_is_before: true,
         a_fall_back_stands_on_what_it_took: true,
         the_empty_database_is_tried_if_the_journal_is_whole: true,
         the_first_is_held_as_it_is_taken: true,
@@ -87,6 +97,8 @@ pub struct Stands {
     pub epochs: u8,
     /// Checkpointers that die.
     pub deaths: u8,
+    /// Checkpoints taken at once, at most two.
+    pub at_once: usize,
 }
 
 /// What has become of a checkpoint's pages.
@@ -105,14 +117,17 @@ enum Record {
     Checkpoint {
         /// The commit it is of: the first is 1.
         of: u8,
+        /// The newest as it was appended.
+        before: u8,
         pages: Pages,
-        /// Its sync lied, and the power has not been lost since.
+        /// Its sync lied, which shows once the power is lost.
         lied: bool,
         /// A recovery has laid out again what it was made of: nothing holds it.
         passed_over: bool,
     },
     Epoch {
         stands_on: u8,
+        before: u8,
     },
 }
 
@@ -120,6 +135,7 @@ enum Record {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Taking {
     of: u8,
+    before: u8,
     synced: bool,
     /// The generation it attached under, and the epoch its record was appended in.
     generation: u8,
@@ -147,7 +163,7 @@ pub struct System {
     epoch: u8,
     /// The session's epoch is begun.
     begun: bool,
-    taking: Option<Taking>,
+    taking: [Option<Taking>; 2],
     /// Every process is dead.
     down: bool,
     refused: bool,
@@ -187,15 +203,17 @@ pub enum Action {
     Epoch,
     /// A commit is made and a checkpoint of it taken as far as its record, its data file's sync lying or not.
     Append {
+        /// Which checkpointer.
+        who: usize,
         /// It lied.
         lies: bool,
     },
-    /// The checkpointer's sync of its record.
-    Sync,
+    /// A checkpointer's sync of its record.
+    Sync(usize),
     /// It publishes.
-    Publish,
+    Publish(usize),
     /// It goes no further: it died, or found it may not publish.
-    Stops,
+    Stops(usize),
     /// A sync fails: the checkpointer's of its record, or another's of anything.
     Fails,
     /// A recovery with the processes attached, so many of the journal's records there to be read.
@@ -222,36 +240,46 @@ impl Stands {
     /// The checkpoint a recovery takes, of those no newer than `to`.
     fn take(&self, system: &System, to: u8) -> Took {
         let none = |at: usize, of: u8| {
-            self.protocol.an_epoch_record_says_what_its_session_stands_on
-                && system.journal[at..]
-                    .iter()
-                    .any(|record| matches!(record, Record::Epoch { stands_on } if *stands_on < of))
+            system.journal[at..].iter().any(|record| {
+                let Record::Epoch { stands_on, .. } = *record else { return false };
+                self.protocol.an_epoch_record_says_what_its_session_stands_on && stands_on < of
+            })
         };
         let mut counted = Vec::new();
         let mut left_out = false;
         for (at, record) in system.journal.iter().enumerate() {
-            if let Record::Checkpoint { of, pages, .. } = *record
+            if let Record::Checkpoint { of, before, pages, .. } = *record
                 && of <= to
             {
                 if none(at, of) {
                     left_out = true;
                 } else {
-                    counted.push((of, pages));
+                    counted.push((of, pages, before));
                 }
             }
         }
-        counted.sort_by_key(|(of, _)| core::cmp::Reverse(*of));
-        let at = |at: usize| counted.get(at).map_or(0, |(of, _)| *of);
+        counted.sort_by_key(|(of, ..)| core::cmp::Reverse(*of));
+        let at = |at: usize| counted.get(at).map_or(0, |(of, ..)| *of);
+        // Of what the last epoch record stands on, that says what is before it.
+        let stood = system.journal.iter().rev().find_map(|record| match *record {
+            Record::Epoch { stands_on, before } => Some((stands_on, before)),
+            Record::Checkpoint { .. } => None,
+        });
+        let said = match (counted.first(), stood) {
+            (Some((of, ..)), Some((stands_on, before))) if *of == stands_on => before,
+            (Some((_, _, before)), _) => *before,
+            (None, _) => 0,
+        };
         let verifies = |at: usize, pages: Pages| match pages {
             Pages::Whole => true,
             Pages::Partly => at == 0 || !self.protocol.the_others_are_verified_whole,
             Pages::Gone => false,
         };
-        let taken = counted.iter().enumerate().find(|(at, (_, pages))| verifies(*at, *pages));
+        let taken = counted.iter().enumerate().find(|(at, (_, pages, _))| verifies(*at, *pages));
         Took {
-            taken: taken.map(|(_, taken)| *taken),
+            taken: taken.map(|(_, (of, pages, _))| (*of, *pages)),
             newest: at(0),
-            before: at(1),
+            before: if self.protocol.a_record_says_what_is_before { said } else { at(1) },
             refused: taken.is_none()
                 && (system.trimmed
                     || (!self.protocol.the_empty_database_is_tried_if_the_journal_is_whole && counted.len() > 1)),
@@ -259,7 +287,9 @@ impl Stands {
         }
     }
 
-    fn recovered(&self, system: &mut System, to: u8) {
+    fn recovered(&self, system: &mut System, attached: bool) {
+        let to = if attached { system.newest } else { u8::MAX };
+        let stood = (system.newest, system.previous);
         let took = self.take(system, to);
         if took.refused {
             system.refused = true;
@@ -273,6 +303,9 @@ impl Stands {
                 true => (took.newest, took.before),
                 false => (from, 0),
             };
+        if attached && from == stood.0 && self.protocol.a_recovery_with_the_attached_leaves_what_is_before {
+            system.previous = stood.1;
+        }
         for record in &mut system.journal {
             if let Record::Checkpoint { of, passed_over, .. } = record {
                 *passed_over |= *of > from;
@@ -295,6 +328,7 @@ impl Stands {
     fn may_publish(&self, system: &System, taking: Taking) -> bool {
         taking.synced
             && taking.of > system.newest
+            && (taking.before == system.newest || !self.protocol.one_is_published_over_what_it_says_is_before_it)
             && (taking.epoch == system.epoch || !self.protocol.none_is_published_across_an_epoch)
     }
 }
@@ -319,7 +353,7 @@ impl Parted for Stands {
             generation: 0,
             epoch: 0,
             begun: false,
-            taking: None,
+            taking: [None; 2],
             down: false,
             refused: false,
             fell_back: false,
@@ -340,18 +374,19 @@ impl Parted for Stands {
             actions.push(Action::Crash(system.journal.len() as u8, false));
             actions.extend(left.clone().map(|left| Action::Crash(left, true)));
         }
-        if let Some(taking) = system.taking {
+        for (who, taking) in system.taking.iter().enumerate() {
+            let Some(taking) = *taking else { continue };
             // One a recovery expired is told it is when it next asks, and goes no further; and any may die.
             if self.may_publish(system, taking) {
-                actions.push(Action::Publish);
+                actions.push(Action::Publish(who));
             }
             let cannot = taking.synced && !self.may_publish(system, taking);
             if cannot || taking.generation != system.generation || spent.deaths < self.deaths {
-                actions.push(Action::Stops);
+                actions.push(Action::Stops(who));
             }
             // The sync is outside the lock, and is made whatever has become of the session.
             if !taking.synced {
-                actions.push(Action::Sync);
+                actions.push(Action::Sync(who));
             }
         }
         if system.poisoned {
@@ -364,12 +399,14 @@ impl Parted for Stands {
         if !system.begun || spent.epochs < self.epochs {
             actions.push(Action::Epoch);
         }
-        let may_append = system.begun || !self.protocol.an_epoch_is_begun_before_a_checkpoint;
-        if may_append && system.taking.is_none() && spent.checkpoints < self.checkpoints {
-            actions.push(Action::Append { lies: false });
+        let idle = system.taking[..self.at_once].iter().position(Option::is_none);
+        if let Some(who) = idle
+            && spent.checkpoints < self.checkpoints
+        {
+            actions.push(Action::Append { who, lies: false });
             let may_lie = spent.lies < self.lies || (system.fell_back && spent.lies < self.lies + self.more_lies);
             if may_lie {
-                actions.push(Action::Append { lies: true });
+                actions.push(Action::Append { who, lies: true });
             }
         }
         // Pages are reused by commits, and the session's epoch is begun before its first.
@@ -393,29 +430,37 @@ impl Parted for Stands {
         let mut system = system.clone();
         match *action {
             Action::Epoch => {
-                system.journal.push(Record::Epoch { stands_on: system.newest });
+                system.journal.push(Record::Epoch { stands_on: system.newest, before: system.previous });
                 system.synced = system.journal.len() as u8;
                 system.epoch += 1;
                 system.begun = true;
             }
-            Action::Append { lies } => {
+            Action::Append { who, lies } => {
                 system.committed += 1;
                 let of = system.committed;
                 if system.first == 0 {
                     system.first = of;
                 }
-                system.journal.push(Record::Checkpoint { of, pages: Pages::Whole, lied: lies, passed_over: false });
-                system.taking = Some(Taking { of, synced: false, generation: system.generation, epoch: system.epoch });
+                system.journal.push(Record::Checkpoint {
+                    of,
+                    before: system.newest,
+                    pages: Pages::Whole,
+                    lied: lies,
+                    passed_over: false,
+                });
+                let before = system.newest;
+                system.taking[who] =
+                    Some(Taking { of, before, synced: false, generation: system.generation, epoch: system.epoch });
             }
-            Action::Sync => {
+            Action::Sync(who) => {
                 // What it syncs is what is there of the journal.
                 system.synced = system.journal.len() as u8;
-                if let Some(taking) = &mut system.taking {
+                if let Some(taking) = &mut system.taking[who] {
                     taking.synced = true;
                 }
             }
-            Action::Publish => {
-                let taking = system.taking.take().expect("one is being taken");
+            Action::Publish(who) => {
+                let taking = system.taking[who].take().expect("one is being taken");
                 (system.newest, system.previous) = (taking.of, system.newest);
                 system.newest_published = taking.of;
                 // Whole segments are trimmed: all of what may be, here.
@@ -433,16 +478,15 @@ impl Parted for Stands {
                     system.trimmed = true;
                 }
             }
-            Action::Stops => system.taking = None,
+            Action::Stops(who) => system.taking[who] = None,
             Action::Fails => system.poisoned = true,
             Action::Recover(left) => {
                 system.journal.truncate(usize::from(left));
-                let to = system.newest;
-                self.recovered(&mut system, to);
+                self.recovered(&mut system, true);
                 if system.refused {
                     return system;
                 }
-                system.journal.push(Record::Epoch { stands_on: system.newest });
+                system.journal.push(Record::Epoch { stands_on: system.newest, before: system.previous });
                 system.synced = system.journal.len() as u8;
                 system.epoch += 1;
                 system.generation += 1;
@@ -461,17 +505,17 @@ impl Parted for Stands {
                         if let Record::Checkpoint { pages, lied, .. } = record
                             && *lied
                         {
-                            (*pages, *lied) = (Pages::Gone, false);
+                            *pages = Pages::Gone;
                         }
                     }
                 }
                 system.down = true;
-                system.taking = None;
+                system.taking = [None; 2];
             }
             Action::Open => {
                 (system.down, system.poisoned, system.begun) = (false, false, false);
                 (system.generation, system.first) = (0, 0);
-                self.recovered(&mut system, u8::MAX);
+                self.recovered(&mut system, false);
             }
         }
         system
@@ -497,14 +541,14 @@ impl Parted for Stands {
     fn spend(&self, spent: &Spent, action: &Action) -> Spent {
         let mut spent = spent.clone();
         match *action {
-            Action::Append { lies } => {
+            Action::Append { lies, .. } => {
                 spent.checkpoints += 1;
                 spent.lies += u8::from(lies);
             }
             Action::Fails => spent.failures += 1,
             Action::Crash(..) => spent.crashes += 1,
             Action::Epoch => spent.epochs += 1,
-            Action::Stops => spent.deaths += 1,
+            Action::Stops(_) => spent.deaths += 1,
             _ => {}
         }
         spent
@@ -513,7 +557,7 @@ impl Parted for Stands {
 
 /// What must hold, and what must be reached for the rest to mean anything.
 pub mod holds {
-    use super::State;
+    use super::{Pages, Record, State};
 
     /// A recovery finds a checkpoint to start from.
     pub fn a_recovery_finds_a_checkpoint(state: &State) -> bool {
@@ -523,6 +567,20 @@ pub mod holds {
     /// No recovery starts from a checkpoint whose pages are not its own.
     pub fn no_recovery_starts_from_what_is_written_over(state: &State) -> bool {
         !state.ghost.wrong
+    }
+
+    /// What a session stands on, and what is held before it, is in the journal and is whole, but for what its own sync
+    /// lied about.
+    pub fn what_a_session_stands_on_is_whole(state: &State) -> bool {
+        let system = &state.system;
+        let whole = |stands_on: u8| {
+            stands_on == 0
+                || system.journal.iter().any(|record| match record {
+                    Record::Checkpoint { of, pages, lied, .. } => *of == stands_on && (*pages == Pages::Whole || *lied),
+                    Record::Epoch { .. } => false,
+                })
+        };
+        system.down || system.refused || (whole(system.newest) && whole(system.previous))
     }
 
     /// Anything may be the last.
@@ -561,7 +619,10 @@ mod tests {
         more_lies: 0,
         epochs: 1,
         deaths: 1,
+        at_once: 1,
     };
+
+    const AT_ONCE: Stands = Stands { checkpoints: 4, failures: 0, crashes: 1, lies: 0, epochs: 1, at_once: 2, ..RUN };
 
     const AGAIN: Stands = Stands { more_lies: 1, failures: 0, epochs: 3, deaths: 0, ..RUN };
 
@@ -570,7 +631,30 @@ mod tests {
             .may_end(holds::at_rest)
             .limit(12_000_000)
             .always("a recovery finds a checkpoint", holds::a_recovery_finds_a_checkpoint)
+            .always("what a session stands on is whole", holds::what_a_session_stands_on_is_whole)
             .always("no recovery starts from what is written over", holds::no_recovery_starts_from_what_is_written_over)
+    }
+
+    const AGAIN_AND_FAILS: Stands = Stands { failures: 1, deaths: 1, checkpoints: 3, ..AGAIN };
+
+    /// Which of the first two it breaks, the third being there to be broken first.
+    fn refused_or_wrong(rule: impl FnOnce(&mut Protocol), bounds: Stands) -> String {
+        let mut protocol = Protocol::DESIGN;
+        rule(&mut protocol);
+        let model = Stands { protocol, ..bounds };
+        let report = Check::new(&model)
+            .may_end(holds::at_rest)
+            .limit(12_000_000)
+            .always("a recovery finds a checkpoint", holds::a_recovery_finds_a_checkpoint)
+            .always("no recovery starts from what is written over", holds::no_recovery_starts_from_what_is_written_over)
+            .run();
+        match &report.finding {
+            Finding::Broken { property, trace } => {
+                eprintln!("stands: broken: {property}, in {} steps", trace.steps.len());
+                (*property).to_string()
+            }
+            _ => report.to_string(),
+        }
     }
 
     fn broken(rule: impl FnOnce(&mut Protocol), bounds: Stands) -> String {
@@ -594,7 +678,9 @@ mod tests {
             RUN,
             Stands { failures: 2, crashes: 1, checkpoints: 3, ..RUN },
             AGAIN,
-            Stands { failures: 1, deaths: 1, checkpoints: 3, ..AGAIN },
+            AGAIN_AND_FAILS,
+            AT_ONCE,
+            Stands { failures: 1, lies: 1, checkpoints: 3, ..AT_ONCE },
         ];
         for model in sizes {
             let report = check(&model).run();
@@ -613,32 +699,45 @@ mod tests {
     /// stamped since the one before it; every process dies, and the next to open believes it.
     #[test]
     fn a_checkpoint_a_recovery_passed_over_is_believed_where_nothing_says_so() {
-        let found = broken(|rules| rules.an_epoch_record_says_what_its_session_stands_on = false, RUN);
+        let found = refused_or_wrong(|rules| rules.an_epoch_record_says_what_its_session_stands_on = false, RUN);
         assert_eq!(found, "no recovery starts from what is written over");
+    }
+
+    /// Another is published between a checkpoint's record and its publishing.
+    #[test]
+    fn one_published_over_another_than_it_says_is_before_it_has_that_taken_for_held() {
+        let found = broken(|rules| rules.one_is_published_over_what_it_says_is_before_it = false, AT_ONCE);
+        assert_eq!(found, "what a session stands on is whole");
+    }
+
+    /// A checkpointer dies before it publishes, and the next is the first published: an open has the other as held.
+    #[test]
+    fn the_next_older_that_counts_is_taken_for_held() {
+        let found = broken(|rules| rules.a_record_says_what_is_before = false, RUN);
+        assert_eq!(found, "what a session stands on is whole");
     }
 
     /// An epoch begins between a checkpoint's record and its publishing, standing on none. The next checkpoint's sync
     /// lies, and the one before it is none by the epoch record, though it was published and the journal trimmed to it.
     #[test]
     fn a_checkpoint_published_across_an_epoch_is_none_and_its_journal_is_trimmed() {
-        let found = broken(|rules| rules.none_is_published_across_an_epoch = false, RUN);
+        let found = refused_or_wrong(|rules| rules.none_is_published_across_an_epoch = false, RUN);
         assert_eq!(found, "a recovery finds a checkpoint");
     }
 
-    /// An open falls back from a checkpoint whose sync lied, and takes another before an epoch is begun. A recovery has the
-    /// first as the one before it, and lets what it fell back to be written over.
+    /// An open falls back, and a sync fails before the session has written: the recovery has what was before the one fallen
+    /// back to as held, which nothing has been holding.
     #[test]
-    fn a_checkpoint_before_its_session_s_epoch_has_what_was_fallen_back_from_before_it() {
-        let bounds = Stands { failures: 1, deaths: 1, checkpoints: 3, ..AGAIN };
-        let found = broken(|rules| rules.an_epoch_is_begun_before_a_checkpoint = false, bounds);
-        assert_eq!(found, "a recovery finds a checkpoint");
+    fn a_recovery_with_the_attached_that_reads_what_is_before_takes_what_nothing_holds() {
+        let found = broken(|rules| rules.a_recovery_with_the_attached_leaves_what_is_before = false, RUN);
+        assert_eq!(found, "what a session stands on is whole");
     }
 
     /// A checkpoint's sync lies and an open falls back from it. Kept as the one before the next, the next to lie has
     /// none before it.
     #[test]
     fn a_checkpoint_fallen_back_from_and_kept_is_all_the_next_has_before_it() {
-        let found = broken(|rules| rules.a_fall_back_stands_on_what_it_took = false, AGAIN);
+        let found = refused_or_wrong(|rules| rules.a_fall_back_stands_on_what_it_took = false, AGAIN);
         assert_eq!(found, "a recovery finds a checkpoint");
     }
 
@@ -646,7 +745,7 @@ mod tests {
     /// other: where its sync lied, both fail, and the empty database, whose journal is all there, is not tried.
     #[test]
     fn one_never_published_hides_the_empty_database_where_two_are_enough() {
-        let found = broken(|rules| rules.the_empty_database_is_tried_if_the_journal_is_whole = false, RUN);
+        let found = refused_or_wrong(|rules| rules.the_empty_database_is_tried_if_the_journal_is_whole = false, RUN);
         assert_eq!(found, "a recovery finds a checkpoint");
     }
 
@@ -654,7 +753,7 @@ mod tests {
     /// published, and the next has it before it.
     #[test]
     fn the_first_checkpoint_not_held_as_it_is_taken_is_published_written_over() {
-        let found = broken(|rules| rules.the_first_is_held_as_it_is_taken = false, RUN);
+        let found = refused_or_wrong(|rules| rules.the_first_is_held_as_it_is_taken = false, RUN);
         assert_ne!(found, "holds");
         assert!(
             ["a recovery finds a checkpoint", "no recovery starts from what is written over"].contains(&found.as_str())
@@ -664,7 +763,7 @@ mod tests {
     /// A checkpointer dies before publishing, and what of it is read to verify it as the newest would be is there yet.
     #[test]
     fn one_never_published_and_not_verified_whole_is_believed() {
-        let found = broken(|rules| rules.the_others_are_verified_whole = false, RUN);
+        let found = refused_or_wrong(|rules| rules.the_others_are_verified_whole = false, RUN);
         assert_eq!(found, "no recovery starts from what is written over");
     }
 }
