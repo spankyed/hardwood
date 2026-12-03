@@ -382,6 +382,10 @@ pub enum Done {
 /// kernel's, and the door refuses one from a caller.
 pub const EPOCHS: &[u8] = b"\x00epochs";
 
+/// The name of the kernel's own tree of each feed consumer's cursor: its name, and the last commit it processed, as
+/// a sequence number's bytes. A checkpoint keeps the journal for them (`docs/design.md`, Retention).
+pub const CURSORS: &[u8] = b"\x00cursors";
+
 impl Done {
     /// What a journal record's operation did, owned: none for an epoch's end, which is no write's.
     #[must_use]
@@ -1326,6 +1330,32 @@ impl<F: File> Db<F> {
             }
         }
         Ok(false)
+    }
+
+    /// Put the cursor of the consumer `name` at `seq`, in the write that is open: in the same commit as what the
+    /// consumer derived from the commits up to it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::put`].
+    pub fn advance(&mut self, name: &[u8], seq: Seq) -> Result<(), Error> {
+        self.put(CURSORS, name, &seq.to_bytes()).map(|_| ())
+    }
+
+    /// Every consumer's cursor as of a commit, by name.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::trees`].
+    pub fn cursors(&mut self, at: At) -> Result<Vec<(Bytes, Seq)>, Error> {
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        let rows = match self.scan(at, CURSORS, &all, false, usize::MAX) {
+            Err(Error::NoSuchTree) => return Ok(Vec::new()),
+            rows => rows?,
+        };
+        let seq =
+            |bytes: &[u8]| bytes.try_into().map(Seq::from_bytes).map_err(|_| Error::NotTheTree(Malformed::OverLimit));
+        rows.into_iter().map(|(name, value)| Ok((name, seq(&value)?))).collect()
     }
 
     /// Record from here on what every read touches ([`crate::tracked`]), forgetting what was recorded before.

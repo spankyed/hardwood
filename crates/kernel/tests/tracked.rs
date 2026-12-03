@@ -332,3 +332,39 @@ fn a_tree_made_or_swapped_by_the_commit_asked_about_is_unchanged_since_it() {
     let since_made = db.seq(At::Newest).expect("it is there");
     assert_eq!(db.changed_since(At::Newest, b"elsewhere", &all, since_made), Ok(false), "made by it");
 }
+
+/// A consumer whose cursor is registered keeps the journal after it through checkpoints, up to the feed's cap: it
+/// reads every commit after its cursor, where without one, or past the cap, it is told the journal no longer holds
+/// them.
+#[test]
+fn a_registered_cursor_keeps_the_journal_after_it_up_to_the_cap() {
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    use hardwood_sim::machine::Machine;
+    // Commits of a segment or more each, a checkpoint after every one: the journal is trimmed as far as it may be.
+    let run = |registered: bool, cap: Option<u64>| {
+        let machine = Machine::new();
+        let mut hold = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
+        if let Some(cap) = cap {
+            hold.set_feed_cap(cap);
+        }
+        let (cursor, ()) = hold.transact(|db| db.put(b"t", b"first", b"v").map(|_| ())).expect("it is committed");
+        if registered {
+            hold.transact(|db| db.advance(b"projection", cursor)).expect("it is committed");
+        }
+        for n in 0..4u8 {
+            hold.transact(|db| {
+                for part in 0..3u8 {
+                    db.put(b"t", &[n, part], &vec![n; 600 << 10])?;
+                }
+                Ok(())
+            })
+            .expect("it is committed");
+            hold.checkpoint().expect("it is taken");
+        }
+        hold.changes(cursor).expect("read").map(|changes| changes.len())
+    };
+    assert_eq!(run(false, None), None, "nothing keeps it: trimmed past the commit after it");
+    assert_eq!(run(true, None), Some(5), "the cursor keeps every commit after it, its own advance among them");
+    assert_eq!(run(true, Some(1)), None, "past the cap, the consumer is told so");
+}

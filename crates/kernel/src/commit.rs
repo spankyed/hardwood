@@ -220,10 +220,15 @@ pub struct Hold<S: System> {
     lease: u64,
     /// How many blocks of reader slots this process has made.
     blocks: u32,
+    /// How many segments behind its tail the journal is kept for the feed's consumers, at most.
+    feed_cap: u64,
     /// The generation this process attached under. Once the lock file's has moved, a recovery has run with this
     /// process attached, and it is expired: it neither reads nor writes, and attaches again.
     attached: u64,
 }
+
+/// How many segments behind its tail the journal is kept for the feed's consumers unless it is set.
+pub const FEED_CAP: u64 = 64;
 
 /// How long a reader's lease is unless it is set: thirty seconds.
 pub const LEASE: u64 = 30_000;
@@ -250,7 +255,8 @@ impl<S: System> Hold<S> {
         let (lock, journal, tree, epoch) = made?;
         own.transpose()?;
         let attached = lock.generation().number;
-        let mut hold = Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, attached };
+        let mut hold =
+            Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, feed_cap: FEED_CAP, attached };
         hold.begin_epoch(epoch, None)?;
         Ok(hold)
     }
@@ -408,7 +414,8 @@ impl<S: System> Hold<S> {
         own?;
         unlocked?;
         let attached = lock.generation().number;
-        let mut hold = Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, attached };
+        let mut hold =
+            Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, feed_cap: FEED_CAP, attached };
         // Joined a session whose sync has failed: the processes are there, and this one recovers it with them.
         if hold.lock.generation().poisoned {
             hold.recover()?;
@@ -441,7 +448,7 @@ impl<S: System> Hold<S> {
         let (lock, journal, tree, epoch) = Self::joined(&mut system, database, segment, epoch)?;
         system.lock(Lock::Own, How::Exclusive, true)?;
         let attached = lock.generation().number;
-        Ok(Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, attached })
+        Ok(Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, feed_cap: FEED_CAP, attached })
     }
 
     /// What a process that joins has: the lock file, the journal and the tree, and the session's epoch.
@@ -943,10 +950,38 @@ impl<S: System> Hold<S> {
         if let Some(below) = below {
             self.locked(|hold| {
                 hold.ready()?;
+                let below = hold.kept_for_cursors(below)?;
                 Ok(hold.journal.trim(&mut hold.system, below)?)
             })?;
         }
         Ok(Some(seq))
+    }
+
+    /// The segment below which a trim may delete, `below` being what the checkpoints allow, kept for the feed's
+    /// consumers (`feed.rs`): from the segment of the first commit after the oldest cursor, as the newest commit
+    /// holds the cursors, but never more than the feed's cap of segments behind the tail.
+    fn kept_for_cursors(&mut self, below: u64) -> Result<u64, Error> {
+        let Some(oldest) = self.tree.cursors(At::Newest)?.into_iter().map(|(_, seq)| seq).min() else {
+            return Ok(below);
+        };
+        let (database, size) = (self.journal.database(), self.journal.size());
+        let mut journal = Journal::open(&mut self.system, database, size)?;
+        let mut reading = journal.read();
+        let mut kept = below;
+        while let Some((place, record)) = reading.next(&mut self.system)? {
+            if let Kind::Commit { seq, .. } = record.kind
+                && seq > oldest
+            {
+                kept = kept.min(place.segment);
+                break;
+            }
+        }
+        Ok(kept.max(self.journal.tail().segment.saturating_sub(self.feed_cap)))
+    }
+
+    /// Keep the journal for the feed's consumers no more than `segments` behind its tail.
+    pub fn set_feed_cap(&mut self, segments: u64) {
+        self.feed_cap = segments;
     }
 
     /// Make every commit made so far durable, as far as this process vouches for it, and say the durable number
