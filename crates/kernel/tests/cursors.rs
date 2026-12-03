@@ -147,3 +147,35 @@ fn a_cursor_registered_as_a_checkpoint_is_under_way_is_kept_for() {
     }
     assert_eq!(kept_for, 5);
 }
+
+/// With a consumer behind what is kept and the journal beginning inside a commit, what is left of that commit's
+/// parts is kept for nobody, and another consumer's commits are kept for it all the same.
+#[test]
+fn what_is_left_of_a_commit_the_journal_begins_inside_is_not_kept() {
+    let (machine, mut hold) = made();
+    let behind = large(&mut hold, 0);
+    hold.transact(|db| db.advance(b"behind", behind)).expect("it is committed");
+    let (cut, ()) = hold
+        .transact(|db| {
+            for n in 10..18u8 {
+                db.put(b"t", &[n], &[n; 600 << 10])?;
+            }
+            Ok(())
+        })
+        .expect("it is committed");
+    let ends = segment_of(&machine, cut);
+    large(&mut hold, 1);
+    // The cap falls among the segments of the commit's parts.
+    let tail = |hold: &Hold<Process>| hold.lock_file().words(hold.lock_file().state().in_use).tail.segment;
+    hold.set_feed_cap(tail(&hold) - ends + 3);
+    trims(&mut hold);
+    let begins = first_kept(&machine);
+    assert!(begins < ends && hold.changes(behind).expect("read").is_none(), "it begins inside: {begins}, {ends}");
+    // A consumer at that commit, and the cap out of the way: what it needs, and no more.
+    hold.set_feed_cap(1000);
+    hold.transact(|db| db.advance(b"other", cut)).expect("it is committed");
+    large(&mut hold, 2);
+    trims(&mut hold);
+    assert_eq!(first_kept(&machine), ends);
+    assert!(hold.changes(cut).expect("read").is_some(), "the other's are there");
+}
