@@ -63,7 +63,8 @@ use hardwood_format::branch::{self, Branch, Child};
 use hardwood_format::catalog;
 pub use hardwood_format::catalog::{Field, Layout};
 use hardwood_format::file::Database;
-use hardwood_format::hash::Blake3;
+use hardwood_format::hash::{Blake3, Hash128};
+use hardwood_format::journal::Op;
 use hardwood_format::leaf::{self, Cell, Leaf, Limits, Part, Spill};
 use hardwood_format::page::{self, Kind};
 use hardwood_format::seq::Seq;
@@ -277,17 +278,129 @@ impl Tree {
 /// A write that is open.
 #[derive(Clone, Debug)]
 struct Write {
+    /// The sequence number it is to be committed as, which is every page it writes's stamp.
+    seq: Seq,
     /// The trees it has touched, and those it has taken away, which are `None`. The rest are as the commit it
     /// began from has them.
     trees: BTreeMap<Bytes, Option<Tree>>,
-    /// What the trees were when each mark was set, the first set first.
-    marks: Vec<BTreeMap<Bytes, Option<Tree>>>,
+    /// What it has done, in order: what its journal record says, for replay to do again.
+    done: Vec<Done>,
+    /// What the trees were when each mark was set, and how much had been done, the first set first.
+    marks: Vec<(BTreeMap<Bytes, Option<Tree>>, usize)>,
+}
+
+/// One thing a write did, as its journal record says it: what replay does again. A delete of a key that is not
+/// there, a range delete that took nothing and a drop of a tree that is not there changed nothing, and are not
+/// here.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Done {
+    /// A value put under a key.
+    Put {
+        /// The tree.
+        tree: Bytes,
+        /// The key.
+        key: Bytes,
+        /// The value.
+        value: Bytes,
+    },
+    /// A key taken away.
+    Delete {
+        /// The tree.
+        tree: Bytes,
+        /// The key.
+        key: Bytes,
+    },
+    /// Every key of a range taken away.
+    DeleteRange {
+        /// The tree.
+        tree: Bytes,
+        /// The range.
+        range: Range,
+    },
+    /// A tree made.
+    Create {
+        /// Its name.
+        tree: Bytes,
+        /// Its layout.
+        layout: Layout,
+    },
+    /// A tree taken away.
+    Drop {
+        /// Its name.
+        tree: Bytes,
+    },
+    /// A tree given another name.
+    Rename {
+        /// The name it had.
+        from: Bytes,
+        /// The name it has.
+        to: Bytes,
+    },
+    /// Two trees given what each other held.
+    Swap {
+        /// One.
+        one: Bytes,
+        /// The other.
+        other: Bytes,
+    },
+    /// Where an epoch ended, put into the epochs tree: what an epoch commit does.
+    Ended {
+        /// The epoch.
+        epoch: u32,
+        /// The place of its last commit in the history.
+        place: u32,
+    },
+}
+
+/// The name of the kernel's own tree of where each epoch ended. A name that begins with a zero byte is the
+/// kernel's, and the door refuses one from a caller.
+pub const EPOCHS: &[u8] = b"\x00epochs";
+
+impl Done {
+    /// What a journal record's operation did, owned: none for an epoch's end, which is no write's.
+    #[must_use]
+    pub fn of(op: &Op<'_>) -> Option<Done> {
+        let owned = |bytes: &[u8]| bytes.to_vec();
+        let bound = |bound: Bound<&[u8]>| bound.map(<[u8]>::to_vec);
+        Some(match *op {
+            Op::Put { tree, key, value } => Done::Put { tree: owned(tree), key: owned(key), value: owned(value) },
+            Op::Delete { tree, key } => Done::Delete { tree: owned(tree), key: owned(key) },
+            Op::DeleteRange { tree, start, end } => {
+                Done::DeleteRange { tree: owned(tree), range: (bound(start), bound(end)) }
+            }
+            Op::Create { tree, layout } => Done::Create { tree: owned(tree), layout },
+            Op::Drop { tree } => Done::Drop { tree: owned(tree) },
+            Op::Rename { from, to } => Done::Rename { from: owned(from), to: owned(to) },
+            Op::Swap { one, other } => Done::Swap { one: owned(one), other: owned(other) },
+            Op::Ended { epoch, place } => Done::Ended { epoch, place },
+        })
+    }
+
+    /// As a journal record carries it.
+    #[must_use]
+    pub fn op(&self) -> Op<'_> {
+        fn bound(bound: &Bound<Bytes>) -> Bound<&[u8]> {
+            bound.as_ref().map(Vec::as_slice)
+        }
+        match self {
+            Done::Put { tree, key, value } => Op::Put { tree, key, value },
+            Done::Delete { tree, key } => Op::Delete { tree, key },
+            Done::DeleteRange { tree, range } => Op::DeleteRange { tree, start: bound(&range.0), end: bound(&range.1) },
+            Done::Create { tree, layout } => Op::Create { tree, layout: *layout },
+            Done::Drop { tree } => Op::Drop { tree },
+            Done::Rename { from, to } => Op::Rename { from, to },
+            Done::Swap { one, other } => Op::Swap { one, other },
+            Done::Ended { epoch, place } => Op::Ended { epoch: *epoch, place: *place },
+        }
+    }
 }
 
 /// A commit: the root of its catalog, if it has any tree, how many levels the catalog has, and where what it
 /// says of the file's space is. Its number is its place among the commits.
 #[derive(Clone, Copy, Debug)]
 struct Commit {
+    /// Its sequence number.
+    seq: Seq,
     catalog: Option<Under>,
     height: u8,
     /// The file's space as of the commit, written whole after its trees: none for the database before anything
@@ -325,6 +438,9 @@ pub struct Db<F: File> {
     plan: Plan,
     /// How many times a read of what was dropped was put off.
     put_off: u64,
+    /// The oldest commit held from outside this process, if any is: the checkpoint before the newest, which a
+    /// recovery may have to start from.
+    floor: Option<Seq>,
 }
 
 /// Where a commit's pages go. They are counted first, since the smallest free extent that holds them all is
@@ -357,6 +473,11 @@ struct Plan {
 struct Left {
     freed: Vec<Extent>,
     dropped: Vec<(Child, u8)>,
+}
+
+/// A sequence number as the key of what waits for the commit it is: one number, ordered as the numbers are.
+fn key(seq: Seq) -> u64 {
+    u64::from_le_bytes(seq.to_bytes())
 }
 
 /// What is answered when the file can hold no more pages.
@@ -453,7 +574,7 @@ impl<F: File> Db<F> {
     /// What [`Store::create`] refuses.
     pub fn create(file: F, page_size: u32, database: Database) -> Result<Db<F>, Error> {
         let store = Store::create(file, page_size, database)?;
-        let none = Commit { catalog: None, height: 0, space: None };
+        let none = Commit { seq: Seq::NONE, catalog: None, height: 0, space: None };
         Ok(Db {
             store,
             kept: Kept::new(KEEPS),
@@ -465,6 +586,31 @@ impl<F: File> Db<F> {
             dropped: Vec::new(),
             plan: Plan::default(),
             put_off: 0,
+            floor: None,
+        })
+    }
+
+    /// The database a file another process made holds, with nothing yet known of what is committed in it: the
+    /// commits it has are [followed](Db::follow) as the lock file says them.
+    ///
+    /// # Errors
+    ///
+    /// What [`Store::open`] refuses.
+    pub fn open(file: F) -> Result<Db<F>, Error> {
+        let store = Store::open(file)?;
+        let none = Commit { seq: Seq::NONE, catalog: None, height: 0, space: None };
+        Ok(Db {
+            store,
+            kept: Kept::new(KEEPS),
+            commits: vec![none],
+            held: BTreeMap::new(),
+            handles: 0,
+            write: None,
+            space: Space::new(),
+            dropped: Vec::new(),
+            plan: Plan::default(),
+            put_off: 0,
+            floor: None,
         })
     }
 
@@ -530,11 +676,33 @@ impl<F: File> Db<F> {
     ///
     /// [`Error::WriteOpen`] if one is open.
     pub fn begin(&mut self) -> Result<(), Error> {
+        self.begin_as(Seq::new(EPOCH, self.commits.len() as u32))
+    }
+
+    /// Begin a write that is to be committed as `seq`: the number the lock file says is next, where commits
+    /// come from more than one process.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WriteOpen`] if one is open.
+    pub fn begin_as(&mut self, seq: Seq) -> Result<(), Error> {
         if self.write.is_some() {
             return Err(Error::WriteOpen);
         }
-        self.write = Some(Write { trees: BTreeMap::new(), marks: Vec::new() });
+        self.write = Some(Write { seq, trees: BTreeMap::new(), done: Vec::new(), marks: Vec::new() });
         Ok(())
+    }
+
+    /// The sequence number of a commit: what the write that is open is to be committed as, asked of it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`] and [`Error::NoSuchHold`].
+    pub fn seq(&self, at: At) -> Result<Seq, Error> {
+        match (at, &self.write) {
+            (At::Writing, Some(write)) => Ok(write.seq),
+            _ => Ok(self.commit_at(at)?.seq),
+        }
     }
 
     /// Hold the newest commit, so that what it left can be read after later ones, and say the handle that holds
@@ -558,15 +726,22 @@ impl<F: File> Db<F> {
 
     /// Make free what no commit that is held can read.
     fn reclaim(&mut self) {
-        self.reclaim_before(self.newest());
+        self.reclaim_before(self.commits[self.commits.len() - 1].seq);
     }
 
-    /// Make free what no commit that is held can read, `newest` being the newest commit: one being made counts,
-    /// since what it stops using is what it is made without.
-    fn reclaim_before(&mut self, newest: u64) {
+    /// Make free what no commit that is held can read, `newest` being the newest commit that is published: not
+    /// one being made, whose pages are not yet what anyone reads, and whose writer may die before they are.
+    fn reclaim_before(&mut self, newest: Seq) {
         // Nothing is held that is newer than the newest commit, so the oldest held is the oldest there is.
-        let oldest = self.held.values().copied().min().map_or(newest, |held| held as u64);
-        self.space.release(oldest);
+        let held = self.held.values().map(|at| self.commits[*at].seq).min();
+        let oldest = [held, self.floor, Some(newest)].into_iter().flatten().min().unwrap_or(newest);
+        self.space.release(key(oldest));
+    }
+
+    /// Hold back, from outside this process, every commit from `floor` on: what it reads is not freed. The
+    /// checkpoint before the newest, which a recovery may start from, is held so. None holds nothing back.
+    pub fn hold_back(&mut self, floor: Option<Seq>) {
+        self.floor = floor;
     }
 
     /// Give up the write that is open, and everything it did.
@@ -1136,8 +1311,9 @@ impl<F: File> Db<F> {
         answered.map(Some)
     }
 
+    /// The sequence number the write that is open is to be committed as.
     fn making(&self) -> Seq {
-        Seq::new(EPOCH, self.commits.len() as u32)
+        self.write.as_ref().map_or(Seq::NONE, |write| write.seq)
     }
 
     /// Make a tree that carries the summaries of `layout`.
@@ -1154,7 +1330,24 @@ impl<F: File> Db<F> {
             return Err(Error::FieldUnsound);
         }
         self.set(tree, Some(Tree::new(self.making(), layout)));
+        self.did(Done::Create { tree: tree.to_vec(), layout });
         Ok(())
+    }
+
+    /// Say what the write that is open did.
+    fn did(&mut self, done: Done) {
+        if let Some(write) = self.write.as_mut() {
+            write.done.push(done);
+        }
+    }
+
+    /// What the write that is open has done, in order: what its journal record is to say.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`].
+    pub fn done(&self) -> Result<&[Done], Error> {
+        Ok(&self.write.as_ref().ok_or(Error::NoWrite)?.done)
     }
 
     /// Take a tree away, with everything in it. Whether it was there.
@@ -1166,6 +1359,7 @@ impl<F: File> Db<F> {
         let was = self.there(tree)?;
         if was {
             self.set(tree, None);
+            self.did(Done::Drop { tree: tree.to_vec() });
         }
         Ok(was)
     }
@@ -1183,6 +1377,7 @@ impl<F: File> Db<F> {
         }
         self.set(from, None);
         self.set(to, Some(moved));
+        self.did(Done::Rename { from: from.to_vec(), to: to.to_vec() });
         Ok(())
     }
 
@@ -1198,6 +1393,7 @@ impl<F: File> Db<F> {
         };
         self.set(one, Some(others));
         self.set(other, Some(held));
+        self.did(Done::Swap { one: one.to_vec(), other: other.to_vec() });
         Ok(())
     }
 
@@ -1220,6 +1416,7 @@ impl<F: File> Db<F> {
             (held.root, held.height) = (Some(root), height);
             was
         })?;
+        self.did(Done::Put { tree: tree.to_vec(), key: key.to_vec(), value: value.to_vec() });
         Ok(was.unwrap_or(false))
     }
 
@@ -1268,7 +1465,11 @@ impl<F: File> Db<F> {
                 None => Ok(false),
             }
         })?;
-        Ok(was.unwrap_or(false))
+        let was = was.unwrap_or(false);
+        if was {
+            self.did(Done::Delete { tree: tree.to_vec(), key: key.to_vec() });
+        }
+        Ok(was)
     }
 
     /// Take every key of a range away, and say how many there were.
@@ -1297,7 +1498,158 @@ impl<F: File> Db<F> {
                 None => Ok(0),
             }
         })?;
-        Ok(gone.unwrap_or(0))
+        let gone = gone.unwrap_or(0);
+        if gone > 0 {
+            self.did(Done::DeleteRange { tree: tree.to_vec(), range: range.clone() });
+        }
+        Ok(gone)
+    }
+
+    /// Do again what a journal record says was done: what replay is.
+    ///
+    /// # Errors
+    ///
+    /// What the call it is would answer; and [`Error::NotTheTree`] for an epoch's end, which is no write's to
+    /// do but the epoch commit's.
+    pub fn apply(&mut self, op: &Op<'_>) -> Result<(), Error> {
+        let range = |start: Bound<&[u8]>, end: Bound<&[u8]>| (start.map(<[u8]>::to_vec), end.map(<[u8]>::to_vec));
+        match *op {
+            Op::Put { tree, key, value } => self.put(tree, key, value).map(|_| ()),
+            Op::Delete { tree, key } => self.delete(tree, key).map(|_| ()),
+            Op::DeleteRange { tree, start, end } => self.delete_range(tree, &range(start, end)).map(|_| ()),
+            Op::Create { tree, layout } => self.create_tree(tree, layout),
+            Op::Drop { tree } => self.drop_tree(tree).map(|_| ()),
+            Op::Rename { from, to } => self.rename(from, to),
+            Op::Swap { one, other } => self.swap(one, other),
+            Op::Ended { epoch, place } => self.ended(epoch, place),
+        }
+    }
+
+    /// Say where an epoch ended, in the epochs tree: the place of its last commit, and the epoch of the commit
+    /// that says so, which is this write's. What an epoch commit does, and nothing else.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::put`].
+    pub fn ended(&mut self, epoch: u32, place: u32) -> Result<(), Error> {
+        let mut value = [0; 8];
+        value[..4].copy_from_slice(&place.to_be_bytes());
+        value[4..].copy_from_slice(&self.making().epoch().to_be_bytes());
+        self.changing(EPOCHS, true, |db, held| {
+            let height = held.height.max(1);
+            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
+            let was = db.change(&mut root, height, &epoch.to_be_bytes(), Some(&value));
+            (held.root, held.height) = (Some(root), height);
+            was
+        })?;
+        self.did(Done::Ended { epoch, place });
+        Ok(())
+    }
+
+    /// Where each epoch ended, as a commit has it: the epoch, the place of its last commit, and the epoch of the
+    /// commit that says so. In order of epoch.
+    ///
+    /// # Errors
+    ///
+    /// What reading the tree can answer, and [`Error::NoWrite`] and [`Error::NoSuchHold`].
+    pub fn ends(&mut self, at: At) -> Result<Vec<(u32, u32, u32)>, Error> {
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        let rows = match self.scan(at, EPOCHS, &all, false, usize::MAX) {
+            Err(Error::NoSuchTree) => return Ok(Vec::new()),
+            rows => rows?,
+        };
+        let word = |bytes: &[u8]| bytes.first_chunk::<4>().map(|four| u32::from_be_bytes(*four));
+        rows.iter()
+            .map(|(key, value)| match (word(key), word(value), value.get(4..).and_then(word)) {
+                (Some(epoch), Some(place), Some(by)) if key.len() == 4 && value.len() == 8 => Ok((epoch, place, by)),
+                _ => Err(Error::NotTheTree(Malformed::Reserved)),
+            })
+            .collect()
+    }
+
+    /// The content hash of every tree as of a commit: the wrapping sum of each tree's, least significant byte
+    /// first. What a commit's record carries, and replay is held to.
+    ///
+    /// # Errors
+    ///
+    /// What reading the catalog can answer, and [`Error::NoWrite`] and [`Error::NoSuchHold`].
+    pub fn content(&mut self, at: At) -> Result<Hash128, Error> {
+        let mut sum = 0u128;
+        for tree in self.trees(at)? {
+            sum = sum.wrapping_add(self.content_hash(at, &tree)?);
+        }
+        Ok(sum.to_le_bytes())
+    }
+
+    /// Hold the newest commit's tree to what it says of itself, as a recovery holds a checkpoint's: every page
+    /// stamped after `since`, the commit of the checkpoint before it, read against the checksum and the stamp its
+    /// parent holds, and every key or value in pages of its own under one against its hash. A page stamped at or
+    /// before `since` is not read: that is one interval of writes, and not the whole file.
+    ///
+    /// # Errors
+    ///
+    /// What reading a page refuses, which is a page that is not what its parent says: [`Error::Store`] with what
+    /// the store found, and [`Error::NotTheTree`].
+    pub fn verify(&mut self, since: Seq) -> Result<(), Error> {
+        let commit = self.commits[self.commits.len() - 1];
+        let Some(catalog) = commit.catalog else { return Ok(()) };
+        self.verify_under(&catalog.child, commit.height, since)?;
+        for name in self.trees(At::Newest)? {
+            if let Some(Tree { root: Some(Node::Page(root)), height, .. }) = self.committed(commit, &name)? {
+                self.verify_under(&root.child, height, since)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_under(&mut self, child: &Child, level: u8, since: Seq) -> Result<(), Error> {
+        if child.stamp <= since {
+            return Ok(());
+        }
+        let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
+        let (mut spills, mut children) = (Vec::new(), Vec::new());
+        match (page::Header::read(&bytes)?.kind, level) {
+            (Kind::Leaf, 1) => {
+                for cell in Leaf::open(&bytes)?.cells() {
+                    let cell = cell?;
+                    spills.extend(cell.key.rest.into_iter().chain(cell.value.rest));
+                }
+            }
+            (Kind::Branch, 2..) => {
+                for entry in Branch::open(&bytes)?.entries() {
+                    let entry = entry?;
+                    spills.extend(entry.key.rest);
+                    children.push(entry.child);
+                }
+            }
+            (Kind::Leaf, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
+            (Kind::Branch, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
+        }
+        for spill in &spills {
+            self.spilled(spill)?;
+        }
+        for child in &children {
+            self.verify_under(child, level - 1, since)?;
+        }
+        Ok(())
+    }
+
+    /// Have the newest commit be one another process made and published: its sequence number, its catalog's
+    /// root and how many levels it has, and where what it says of the space is. The space is loaded from there.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WriteOpen`] if a write is open, and what [`Db::adopt_space`] answers. Nothing is then changed.
+    pub fn follow(&mut self, seq: Seq, catalog: Option<(Child, u8)>, space: Option<Spill>) -> Result<(), Error> {
+        if self.write.is_some() {
+            return Err(Error::WriteOpen);
+        }
+        if let Some(space) = space {
+            self.adopt_space(space)?;
+        }
+        let (catalog, height) = catalog.map_or((None, 0), |(child, height)| (Some(Under::new(child, &[])), height));
+        self.commits.push(Commit { seq, catalog, height, space });
+        Ok(())
     }
 
     /// Set a mark, and say its number: one more than the marks there are.
@@ -1311,7 +1663,7 @@ impl<F: File> Db<F> {
     /// [`Error::NoWrite`].
     pub fn savepoint(&mut self) -> Result<usize, Error> {
         let write = self.write.as_mut().ok_or(Error::NoWrite)?;
-        write.marks.push(write.trees.clone());
+        write.marks.push((write.trees.clone(), write.done.len()));
         Ok(write.marks.len())
     }
 
@@ -1326,7 +1678,9 @@ impl<F: File> Db<F> {
             return Err(Error::NoSuchMark);
         }
         write.marks.truncate(mark);
-        write.trees = write.marks.pop().unwrap_or_default();
+        let (trees, done) = write.marks.pop().unwrap_or_default();
+        write.trees = trees;
+        write.done.truncate(done);
         Ok(())
     }
 
@@ -1942,7 +2296,13 @@ impl<F: File> Db<F> {
     /// writing that fails leaves every run it took free, which they were: nothing that is read has a page in
     /// them.
     fn commit_of(&mut self, write: &Write) -> Result<u64, Error> {
-        // As the space was, for a commit refused at its last step to leave as it found it.
+        // Free what the commits up to the newest stopped using, before this one takes its pages. What this one
+        // stops using is read by the newest, which is what every reader and every other writer knows of until
+        // this one is published, and whose writer may die before it is: it waits for the next commit.
+        let newest = self.commits[self.commits.len() - 1].seq;
+        self.reclaim_before(newest);
+        // As the space was, for a commit refused at its last step to leave as it found it: freed is free whether
+        // or not the commit is made.
         let was = (self.space.clone(), self.dropped.clone(), self.store.end());
         self.plan = Plan { counting: true, ..Plan::default() };
         let counted = self.build(write);
@@ -1961,7 +2321,7 @@ impl<F: File> Db<F> {
                 return Err(refused);
             }
         };
-        let number = self.commits.len() as u64;
+        let number = key(write.seq);
         let before = self.commits[self.commits.len() - 1];
         plan.runs.into_iter().chain(plan.kept).chain(plan.unused).for_each(|run| self.space.give(run));
         freed.into_iter().chain(plan.passed).for_each(|run| self.space.queue(number, run));
@@ -1971,8 +2331,9 @@ impl<F: File> Db<F> {
             let size = self.store.page_size() as u64;
             self.space.queue(number, (was.page.get(), was.len.div_ceil(size)));
         }
+        // What is read of what was dropped waits under the commit that dropped it, which may be one nothing holds.
         self.walk_dropped();
-        self.reclaim_before(number);
+        self.reclaim_before(newest);
         let written = match self.write_space() {
             Ok(written) => written,
             Err(refused) => {
@@ -1984,7 +2345,7 @@ impl<F: File> Db<F> {
                 return Err(refused);
             }
         };
-        self.commits.push(Commit { catalog, height, space: Some(written) });
+        self.commits.push(Commit { seq: write.seq, catalog, height, space: Some(written) });
         Ok(self.newest())
     }
 
@@ -2029,8 +2390,25 @@ impl<F: File> Db<F> {
     /// [`Error::NotTheTree`] for bytes that are not what their hash says or not a file's space, and what the
     /// page store refuses. The space is then as it was.
     pub fn adopt_space(&mut self, spill: Spill) -> Result<(), Error> {
-        let bytes = self.spilled(&spill)?;
-        let read = hardwood_format::space::read(&bytes)?;
+        // It is past the end this process knew of when another process wrote it there, and the end it says is in
+        // it: its own pages are given out first, to be read.
+        let end = self.store.end();
+        let pages = spill.len.div_ceil(self.store.page_size() as u64);
+        self.store.given_out(end.max(spill.page.get().saturating_add(pages)))?;
+        let bytes = match self.spilled(&spill) {
+            Ok(bytes) => bytes,
+            Err(refused) => {
+                self.store.given_out(end)?;
+                return Err(refused);
+            }
+        };
+        let read = match hardwood_format::space::read(&bytes) {
+            Ok(read) => read,
+            Err(why) => {
+                self.store.given_out(end)?;
+                return Err(why.into());
+            }
+        };
         let mut space = Space::new();
         read.free().for_each(|extent| space.give(extent));
         read.waiting().for_each(|(commit, extent)| space.queue(commit, extent));
@@ -2044,7 +2422,7 @@ impl<F: File> Db<F> {
     /// it has, and the catalog as it was in memory before it was written.
     fn build(&mut self, write: &Write) -> Result<(Option<Under>, u8, Node), Error> {
         let before = self.commits[self.commits.len() - 1];
-        let seq = self.making();
+        let seq = write.seq;
         let mut catalog = before.catalog.map(Node::Page).unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
         let height = before.height.max(1);
         for (name, tree) in &write.trees {

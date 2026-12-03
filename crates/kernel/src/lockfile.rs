@@ -17,8 +17,11 @@
 //! | 43 | the durable sequence number |
 //! | 44 | the newest checkpoint's sequence number |
 //! | 45 | the one before it |
-//! | 46 | the session's epoch in its low 32 bits, and above them whether its epoch commit is known synced; zero before it has one |
+//! | 46 | the session's epoch in its low 32 bits; bit 32, whether its epoch commit is known synced; bit 33, that the epoch is to begin at the session's first write and has no record yet; zero before it has one |
 //! | 47 | the wake word |
+//! | 48 | where the durable number's record ends, as the journal's tail was when that number was noted: the segment in the top 24 bits and how far into it in the low 40; zero for the head of segment 0 |
+//! | 49 | where the newest checkpoint's commit's record ends, as word 48 is laid out |
+//! | 50 | where the record of the commit of the checkpoint before it ends |
 //!
 //! A copy of the writer's words, from its first:
 //!
@@ -63,6 +66,11 @@ const PREVIOUS: usize = 45;
 const EPOCH: usize = 46;
 /// The wake word, by its place: what a process waits on and wakes.
 pub const WAKE: usize = 47;
+const DURABLE_AT: usize = 48;
+const CHECKPOINT_AT: usize = 49;
+const PREVIOUS_AT: usize = 50;
+/// How many of a place's word's bits are how far into its segment it is.
+const AT_BITS: u32 = 40;
 
 /// How many words a copy of the writer's words is.
 const COPY: usize = 18;
@@ -75,6 +83,8 @@ const IN_USE: u64 = 1;
 const IN_PROGRESS: u64 = 2;
 /// Bit 32 of the epoch word: its epoch commit is known synced.
 const SYNCED: u64 = 1 << 32;
+/// Bit 33: the epoch is to begin at the session's first write.
+const PENDING: u64 = 1 << 33;
 /// The low 48 bits of a word that holds a page and a height.
 const PAGE: u64 = (1 << 48) - 1;
 
@@ -122,7 +132,7 @@ pub struct LockFile<S: Shared> {
 
 impl<S: Shared> LockFile<S> {
     /// How many words it is.
-    pub const WORDS: usize = 48;
+    pub const WORDS: usize = 51;
 
     /// The memory a system handed out for [`LockFile::WORDS`] words.
     ///
@@ -346,6 +356,38 @@ impl<S: Shared> LockFile<S> {
         self.shared.store(DURABLE, u64::from_le_bytes(seq.to_bytes()));
     }
 
+    /// Where the durable number's record ends: where to vouch from. It is stored after the number has risen, by
+    /// whoever raised it, so it may be behind the number and is never ahead of it.
+    pub fn durable_at(&self) -> Place {
+        place(self.shared.load(DURABLE_AT))
+    }
+
+    /// Store where the durable number's record ends.
+    ///
+    /// # Panics
+    ///
+    /// If the segment is past 24 bits or the place past 40.
+    pub fn store_durable_at(&self, at: Place) {
+        self.shared.store(DURABLE_AT, word(at));
+    }
+
+    /// Where the records of the commits of the newest checkpoint and of the one before it end: what the journal
+    /// is trimmed up to.
+    pub fn checkpoint_places(&self) -> (Place, Place) {
+        (place(self.shared.load(CHECKPOINT_AT)), place(self.shared.load(PREVIOUS_AT)))
+    }
+
+    /// Store where the records of the commits of the newest checkpoint and of the one before it end, the one
+    /// before first.
+    ///
+    /// # Panics
+    ///
+    /// As [`LockFile::store_durable_at`].
+    pub fn store_checkpoint_places(&self, newest: Place, previous: Place) {
+        self.shared.store(PREVIOUS_AT, word(previous));
+        self.shared.store(CHECKPOINT_AT, word(newest));
+    }
+
     /// The newest checkpoint's sequence number and the one before it.
     pub fn checkpoints(&self) -> (Seq, Seq) {
         let seq = |word: usize| Seq::from_bytes(self.shared.load(word).to_le_bytes());
@@ -363,9 +405,26 @@ impl<S: Shared> LockFile<S> {
     /// The session's epoch, and whether its epoch commit is known synced: none before it has one.
     pub fn epoch(&self) -> Option<(u32, bool)> {
         match self.shared.load(EPOCH) {
-            0 => None,
+            word if word == 0 || word & PENDING != 0 => None,
             word => Some((word as u32, word & SYNCED != 0)),
         }
+    }
+
+    /// The epoch the session is to begin at its first write, if it has not begun it: what a recovery that found
+    /// nobody there leaves, since an open syncs nothing.
+    pub fn pending_epoch(&self) -> Option<u32> {
+        let word = self.shared.load(EPOCH);
+        (word & PENDING != 0).then_some(word as u32)
+    }
+
+    /// Say that the session is to begin `epoch` at its first write.
+    ///
+    /// # Panics
+    ///
+    /// If the epoch is 0.
+    pub fn store_pending_epoch(&self, epoch: u32) {
+        assert!(epoch > 0, "epoch 0 is no session's");
+        self.shared.store(EPOCH, u64::from(epoch) + PENDING);
     }
 
     /// Store the session's epoch, and whether its epoch commit is known synced.
@@ -386,6 +445,20 @@ impl<S: Shared> LockFile<S> {
     /// Bump the wake word, and say what it held.
     pub fn bump_wake(&self) -> u64 {
         self.shared.add(WAKE, 1)
+    }
+}
+
+/// A place in the journal as one word: the segment in the top 24 bits, how far into it in the low 40.
+fn word(at: Place) -> u64 {
+    assert!(at.segment < 1 << (64 - AT_BITS) && at.at < 1 << AT_BITS, "a place is a word");
+    (at.segment << AT_BITS) + at.at
+}
+
+/// A word as a place in the journal: zero is the head of segment 0.
+fn place(word: u64) -> Place {
+    match word {
+        0 => Place::head(0),
+        word => Place { segment: word >> AT_BITS, at: word & ((1 << AT_BITS) - 1) },
     }
 }
 

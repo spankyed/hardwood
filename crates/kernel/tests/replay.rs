@@ -1,0 +1,208 @@
+//! What a write did, as its journal record says it: done again from the record it is the same commit, a mark
+//! gone back to takes back what was done after it, and a commit another process made is followed and built on.
+
+use std::collections::BTreeMap;
+use std::ops::Bound;
+
+use hardwood_format::journal::{Kind, Record, Writer};
+use hardwood_format::seq::Seq;
+use hardwood_kernel::system::System;
+use hardwood_kernel::tree::{At, Db, Done, Field, Layout};
+use hardwood_sim::Sim;
+use hardwood_sim::machine::Machine;
+
+const WHICH: [u8; 16] = *b"a database's own";
+const PAGE: u32 = 4096;
+const ALL: (Bound<Vec<u8>>, Bound<Vec<u8>>) = (Bound::Unbounded, Bound::Unbounded);
+
+/// Every tree's rows, by its name.
+type Rows = BTreeMap<Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>>;
+
+struct Drawn(u64);
+
+impl Drawn {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (mixed ^ (mixed >> 31)) % bound
+    }
+}
+
+fn key(n: u64) -> Vec<u8> {
+    format!("key/{n:05}").into_bytes()
+}
+
+/// A write of every kind of thing a write does, drawn from `drawn`.
+fn write(db: &mut Db<Sim>, drawn: &mut Drawn, ops: usize) {
+    let names: [&[u8]; 3] = [b"a", b"b", b"c"];
+    for _ in 0..ops {
+        let tree = names[drawn.below(3) as usize];
+        match drawn.below(20) {
+            0..=9 => {
+                let len = drawn.below(300) as usize;
+                let value: Vec<u8> = (0..len).map(|at| (at as u64 * 7 + drawn.below(3)) as u8).collect();
+                db.put(tree, &key(drawn.below(400)), &value).expect("a write is open");
+            }
+            10..=13 => {
+                let _ = db.delete(tree, &key(drawn.below(400))).expect("a write is open");
+            }
+            14 => {
+                let (low, high) = (drawn.below(400), drawn.below(400));
+                let range = (Bound::Included(key(low.min(high))), Bound::Excluded(key(low.max(high))));
+                db.delete_range(tree, &range).expect("a write is open");
+            }
+            15 => {
+                let _ = db.drop_tree(tree).expect("a write is open");
+            }
+            16 => {
+                let layout = Layout { sum: Some(Field { at: 0, width: 1 }), least_and_greatest: None };
+                // Made again, it is refused: the tree is there.
+                let _ = db.create_tree(b"made", layout);
+            }
+            17 => {
+                let _ = db.rename(tree, names[drawn.below(3) as usize]);
+            }
+            18 => {
+                let _ = db.swap(tree, names[drawn.below(3) as usize]);
+            }
+            _ => {
+                let _ = db.insert_if_absent(tree, &key(drawn.below(400)), b"if absent").expect("a write is open");
+            }
+        }
+    }
+}
+
+/// Every tree and every row of a commit.
+fn rows(db: &mut Db<Sim>, at: At) -> Rows {
+    let mut all = BTreeMap::new();
+    for tree in db.trees(at).expect("it is read") {
+        let rows = db.scan(at, &tree, &ALL, false, usize::MAX).expect("it is read");
+        all.insert(tree, rows);
+    }
+    all
+}
+
+#[test]
+fn what_a_write_did_is_what_it_says_and_a_mark_gone_back_to_takes_it_back() {
+    let mut db = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
+    db.begin().expect("no write is open");
+    db.put(b"t", b"k", b"v").expect("a write is open");
+    // What changed nothing is not done.
+    assert_eq!(db.delete(b"t", b"absent"), Ok(false));
+    assert_eq!(db.delete_range(b"t", &(Bound::Included(b"x".to_vec()), Bound::Unbounded)), Ok(0));
+    assert_eq!(db.drop_tree(b"absent"), Ok(false));
+    let mark = db.savepoint().expect("a write is open");
+    db.put(b"t", b"k2", b"v2").expect("a write is open");
+    assert_eq!(db.delete(b"t", b"k"), Ok(true));
+    let inner = db.savepoint().expect("a write is open");
+    db.rename(b"t", b"u").expect("it is there");
+    assert_eq!(db.done().map(<[Done]>::len), Ok(4));
+    db.release(inner).expect("it is set");
+    assert_eq!(db.done().map(<[Done]>::len), Ok(4), "a mark let go keeps what was done");
+    db.rollback(mark).expect("it is set");
+    assert_eq!(db.done(), Ok(&[Done::Put { tree: b"t".to_vec(), key: b"k".to_vec(), value: b"v".to_vec() }][..]));
+    db.commit().expect("it is committed");
+    assert!(db.done().is_err(), "no write is open");
+}
+
+#[test]
+fn a_write_done_again_from_its_record_is_the_commit_it_made() {
+    for seed in 0..12 {
+        let mut drawn = Drawn(seed);
+        let (mut live, mut replayed) = (
+            Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database"),
+            Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database"),
+        );
+        for commit in 1..=6 {
+            live.begin().expect("no write is open");
+            write(&mut live, &mut drawn, 120);
+            // The record as the journal would carry it, written and read back.
+            let mut bytes = vec![0; Record::MOST];
+            let seq = live.seq(At::Writing).expect("a write is open");
+            let mut writer = Writer::new(&mut bytes, Kind::Commit { seq, content: [0; 16] }, 1, Seq::NONE, [0; 16])
+                .expect("there is room");
+            for done in live.done().expect("a write is open") {
+                writer.push(&done.op()).expect("there is room");
+            }
+            let len = writer.finish();
+            live.commit().expect("it is committed");
+            let record = Record::read(&bytes[..len]).expect("it is whole");
+            replayed.begin_as(seq).expect("no write is open");
+            for op in record.ops() {
+                replayed.apply(&op).expect("it is done again as it was done");
+            }
+            replayed.commit().expect("it is committed");
+            let (one, other) = (rows(&mut live, At::Newest), rows(&mut replayed, At::Newest));
+            assert!(one == other, "seed {seed}, commit {commit}: the replay is not the commit");
+            assert_eq!(live.content(At::Newest), replayed.content(At::Newest), "seed {seed}, commit {commit}");
+        }
+    }
+}
+
+#[test]
+fn the_content_hash_is_every_tree_s_summed() {
+    let mut db = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
+    assert_eq!(db.content(At::Newest), Ok([0; 16]));
+    db.begin().expect("no write is open");
+    db.put(b"a", b"k", b"v").expect("a write is open");
+    db.put(b"b", b"k", b"w").expect("a write is open");
+    db.commit().expect("it is committed");
+    let each = |db: &mut Db<Sim>, tree: &[u8]| db.content_hash(At::Newest, tree).expect("it is there");
+    let sum = each(&mut db, b"a").wrapping_add(each(&mut db, b"b"));
+    assert_eq!(db.content(At::Newest), Ok(sum.to_le_bytes()));
+    assert_ne!(sum, 0);
+}
+
+/// Two processes, one data file: each commits in turn, each following the other's commit before it builds on it,
+/// as the lock file will say it. Each reads what the other committed, and the space each has is the one the
+/// other left.
+#[test]
+fn a_commit_another_process_made_is_followed_and_built_on() {
+    let machine = Machine::new();
+    let (mut one, mut other) = (machine.process(), machine.process());
+    let mut first = Db::create(one.data().expect("it is made"), PAGE, WHICH).expect("it takes a database");
+    let mut second = Db::open(other.data().expect("it is there")).expect("it is a database");
+    let mut drawn = Drawn(7);
+    let mut seq = Seq::NONE;
+    for turn in 0..10 {
+        let (making, following) = if turn % 2 == 0 { (&mut first, &mut second) } else { (&mut second, &mut first) };
+        seq = seq.next().expect("an epoch has room");
+        making.begin_as(seq).expect("no write is open");
+        write_on(making, &mut drawn);
+        making.commit().expect("it is committed");
+        let root = making.root(At::Newest).expect("it is there").map(|root| (root.child, root.height));
+        let space = making.space_of(At::Newest).expect("it is there");
+        following.follow(seq, root, space).expect("what was committed is there");
+        assert!(rows_on(making) == rows_on(following), "turn {turn}");
+        let said = |db: &Db<hardwood_sim::machine::Descriptor>| {
+            let mut waiting: Vec<_> = db.space().queued().collect();
+            waiting.sort_unstable();
+            (db.store().end(), db.space().free().collect::<Vec<_>>(), waiting, db.dropped().collect::<Vec<_>>())
+        };
+        assert_eq!(said(making), said(following), "turn {turn}");
+    }
+}
+
+fn write_on(db: &mut Db<hardwood_sim::machine::Descriptor>, drawn: &mut Drawn) {
+    for _ in 0..300 {
+        let tree: &[u8] = if drawn.below(2) == 0 { b"a" } else { b"b" };
+        match drawn.below(4) {
+            0 => {
+                let _ = db.delete(tree, &key(drawn.below(500))).expect("a write is open");
+            }
+            _ => {
+                let _ = db.put(tree, &key(drawn.below(500)), &[drawn.below(256) as u8; 90]).expect("a write is open");
+            }
+        }
+    }
+}
+
+fn rows_on(db: &mut Db<hardwood_sim::machine::Descriptor>) -> Rows {
+    let mut all = BTreeMap::new();
+    for tree in db.trees(At::Newest).expect("it is read") {
+        all.insert(tree.clone(), db.scan(At::Newest, &tree, &ALL, false, usize::MAX).expect("it is read"));
+    }
+    all
+}

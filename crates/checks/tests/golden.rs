@@ -424,7 +424,7 @@ mod journal {
     // holds: format.golden
     #[test]
     fn the_bytes_of_a_checkpoint_record_with_a_catalog_and_without() {
-        let mut record = vec![0_u8; 40 + 76];
+        let mut record = vec![0_u8; 40 + 106];
         header(&mut record, 3, 5, [7, 0, 0, 0, 5, 0, 0, 0], [0x44; 16]);
         put(&mut record, 40, &[6, 0, 0, 0, 5, 0, 0, 0]); // of commit 6 of epoch 5
         put(&mut record, 48, &[0x55; 16]); // its content hash
@@ -446,15 +446,35 @@ mod journal {
             count: 3,
             hash: [0x66; 16],
         };
-        let kind = Kind::Checkpoint { seq: Seq::new(5, 6), content: [0x55; 16], root: Some((child, 2)) };
+        // No space named: the 30 bytes after the levels are zero.
+        let kind = Kind::Checkpoint { seq: Seq::new(5, 6), content: [0x55; 16], root: Some((child, 2)), space: None };
         held(&record, kind, 5, Seq::new(5, 7), [0x44; 16], &[]);
 
-        // With no catalog: the flag and the 51 bytes after it all zero.
-        let mut empty = vec![0_u8; 40 + 76];
+        // With no catalog and no space: the flag and the 81 bytes after it all zero.
+        let mut empty = vec![0_u8; 40 + 106];
         header(&mut empty, 3, 1, [0; 8], [0; 16]);
         seal(&mut empty);
-        let kind = Kind::Checkpoint { seq: Seq::NONE, content: [0; 16], root: None };
+        let kind = Kind::Checkpoint { seq: Seq::NONE, content: [0; 16], root: None, space: None };
         held(&empty, kind, 1, Seq::NONE, [0; 16], &[]);
+    }
+
+    /// A checkpoint whose commit wrote its space: the 30 bytes after the levels name it as a value elsewhere is
+    /// named, its length, its first page and its hash.
+    // holds: format.golden
+    #[test]
+    fn the_bytes_of_a_checkpoint_record_that_names_its_space() {
+        let mut record = vec![0_u8; 40 + 106];
+        header(&mut record, 3, 2, [4, 0, 0, 0, 2, 0, 0, 0], [0x99; 16]);
+        put(&mut record, 40, &[4, 0, 0, 0, 2, 0, 0, 0]); // of commit 4 of epoch 2
+        put(&mut record, 48, &[0xAB; 16]);
+        // No catalog: the flag and the 51 bytes after it zero. Then the space.
+        put(&mut record, 116, &[0x00, 0x20, 0, 0, 0, 0, 0, 0]); // 8,192 bytes
+        put(&mut record, 124, &[40, 0, 0, 0, 0, 0]); // from page 40
+        put(&mut record, 130, &[0xCD; 16]); // which hash to this
+        seal(&mut record);
+        let space = hardwood_format::leaf::Spill { len: 8192, page: page_number(40), hash: [0xCD; 16] };
+        let kind = Kind::Checkpoint { seq: Seq::new(2, 4), content: [0xAB; 16], root: None, space: Some(space) };
+        held(&record, kind, 2, Seq::new(2, 4), [0x99; 16], &[]);
     }
 
     // holds: format.golden
