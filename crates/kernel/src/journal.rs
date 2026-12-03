@@ -296,6 +296,18 @@ impl<F: File> Journal<F> {
         }
     }
 
+    /// Which database it is of.
+    #[must_use]
+    pub fn database(&self) -> Database {
+        self.database
+    }
+
+    /// How large a segment is made.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
     /// Where the next record goes.
     #[must_use]
     pub fn tail(&self) -> Place {

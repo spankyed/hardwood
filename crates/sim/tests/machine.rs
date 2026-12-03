@@ -233,6 +233,36 @@ fn a_descriptor_keeps_the_contract_of_a_file() {
     }
 }
 
+/// Which sectors a sync that fails as Linux does writes, of a file written over eight sectors: the same on every
+/// machine told nothing, and drawn apart by a seed, so that across seeds the first sector is written on some and
+/// dropped on others, and so is the last.
+#[test]
+fn what_a_failed_sync_writes_is_drawn_from_the_machines_seed() {
+    let written = |seed: Option<u64>| {
+        let machine = Machine::new();
+        machine.sync_as(Syncing::AsLinux);
+        if let Some(seed) = seed {
+            machine.draw_from(seed);
+        }
+        let mut process = machine.process();
+        let mut data = process.data().expect("made");
+        data.grow(8 * 512).expect("grown");
+        data.sync().expect("synced");
+        data.write(0, &[1; 8 * 512]).expect("written");
+        machine.refuse_next_sync(Name::Data);
+        assert!(data.sync().is_err());
+        let synced = machine.synced(Name::Data).expect("there");
+        (0..8).map(|sector| synced[sector * 512] == 1).collect::<Vec<bool>>()
+    };
+    assert_eq!(written(None), written(None), "a machine told nothing draws as every other");
+    let drawn: Vec<Vec<bool>> = (0..32).map(|seed| written(Some(seed))).collect();
+    assert_eq!(drawn[5], written(Some(5)), "one seed, one draw");
+    for sector in [0, 7] {
+        assert!(drawn.iter().any(|sectors| sectors[sector]), "sector {sector} is written under some seed");
+        assert!(drawn.iter().any(|sectors| !sectors[sector]), "and dropped under another");
+    }
+}
+
 /// A failed sync, as Linux has one, marks some of what was dirty clean without writing it. Once the system lets
 /// go of it, every descriptor reads those bytes as the medium has them; what was written stays.
 #[test]
@@ -267,6 +297,16 @@ fn reader_slots_are_a_processs_own_and_every_others_to_read() {
     let machine = Machine::new();
     let (mut reader, mut writer) = (machine.process(), machine.process());
     let number = reader.me();
+    // A process's own file, where its slots are, is there once it holds its own lock, and not before.
+    assert!(!machine.names().contains(&Name::Own(number)), "not there before its own lock");
+    assert!(reader.slots(number, 0, 8).expect("asked").is_none(), "no slots before its own lock");
+    let mut asking = machine.process();
+    assert_eq!(asking.lock(Lock::Of(number), How::Shared, false), Ok(true), "nobody holds it");
+    asking.unlock(Lock::Of(number)).expect("let go");
+    for process in [&mut reader, &mut writer] {
+        assert_eq!(process.lock(Lock::Own, How::Exclusive, true), Ok(true));
+    }
+    assert!(machine.names().contains(&Name::Own(number)), "there once it is");
     assert!(writer.slots(number, 0, 8).expect("asked").is_none(), "not made yet");
     let mine = reader.slots(number, 0, 8).expect("asked").expect("made for itself");
     assert_eq!(mine.words(), 8);
@@ -297,6 +337,7 @@ fn after_a_restart_reader_slots_hold_zeros_or_what_they_held() {
         let machine = Machine::new();
         let mut process = machine.process();
         let number = process.me();
+        process.lock(Lock::Own, How::Exclusive, true).expect("its own lock");
         process.sync_directory().expect("synced");
         let block = process.slots(number, 0, 8).expect("asked").expect("made");
         for word in 0..8 {
@@ -313,4 +354,32 @@ fn after_a_restart_reader_slots_hold_zeros_or_what_they_held() {
         }
     }
     assert!(zeroed && kept);
+}
+
+/// A refusal asked for over a kind of file is of the call with that many such calls before it, to any file of the
+/// kind, one made after the asking included; calls to other files are not counted; the call refused does nothing;
+/// and one refusal is all, or none once taken back.
+#[test]
+fn a_refusal_over_a_kind_of_file_is_of_the_nth_call_to_any_of_them() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut data = process.data().expect("made");
+    let mut first = process.segment(0, true).expect("asked").expect("made");
+    machine.refuse_after(|name| matches!(name, Name::Segment(_)), Some(3));
+    first.grow(1024).expect("grown");
+    data.grow(1024).expect("another kind of file is not counted");
+    data.write(0, &[1; 8]).expect("nor written to");
+    first.write(0, &[2; 8]).expect("written");
+    let mut second = process.segment(1, true).expect("asked").expect("made");
+    second.grow(1024).expect("grown");
+    assert!(machine.is_to_refuse());
+    assert!(second.write(0, &[3; 8]).is_err(), "the fourth call to a segment is refused");
+    assert!(!machine.is_to_refuse());
+    let mut bytes = [9; 8];
+    second.copy_out(0, &mut bytes).expect("read");
+    assert_eq!(bytes, [0; 8], "and did nothing");
+    second.write(0, &[3; 8]).expect("one refusal is all");
+    machine.refuse_after(|name| matches!(name, Name::Segment(_)), Some(0));
+    machine.refuse_after(|_| false, None);
+    first.sync().expect("taken back, nothing is refused");
 }

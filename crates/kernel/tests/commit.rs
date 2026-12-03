@@ -175,3 +175,57 @@ fn what_a_hold_and_its_errors_say_of_themselves() {
         Error::System(hardwood_kernel::system::Fault::Full)
     );
 }
+
+/// The data file is grown by whichever process needs more of it, and a process's own idea of how long it is goes
+/// stale once another has grown it further than any commit says it gives out, as a write that spills does: a
+/// process that last wrote when the file was short writes after that, and its commit is made, the file never
+/// asked to be shorter.
+#[test]
+fn a_process_writes_after_another_has_grown_the_file() {
+    use hardwood_kernel::system::{File, System};
+    use hardwood_sim::machine::Name;
+    let machine = Machine::new();
+    let mut early = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    early.transact(|db| db.put(b"t", b"early", b"1").map(|_| ())).expect("it is committed");
+    let mut grower = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    grower.transact(|db| db.put(b"t", b"grown", &[1; 300 << 10]).map(|_| ())).expect("it is committed");
+    // The other grows the file far past what its commit gives out.
+    let mut data = grower.system().data().expect("it is there");
+    let grown = data.len() + 1_000 * u64::from(PAGE);
+    data.grow(grown).expect("it grows");
+    early.transact(|db| db.put(b"t", b"later", b"2").map(|_| ())).expect("the file is not asked to be shorter");
+    early.transact(|db| db.put(b"t", b"large", &[7; 300 << 10]).map(|_| ())).expect("nor when this one grows it");
+    assert!(machine.bytes(Name::Data).expect("there").len() as u64 >= grown);
+    assert_eq!(get(&mut early, b"large"), Some(vec![7; 300 << 10]));
+}
+
+/// A process that waits for a commit after the one it has seen hears the next one, whoever makes it, in every
+/// order a seed draws: it sleeps on the wake word and misses no commit.
+#[test]
+fn a_process_waiting_for_a_commit_hears_the_next_one_made_by_another() {
+    use std::sync::{Arc, Mutex};
+    for seed in 0..32 {
+        let machine = Machine::new();
+        let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        let (seen, ()) = maker.transact(|db| db.put(b"t", b"a", b"1").map(|_| ())).expect("it is committed");
+        drop(maker);
+        let heard = Arc::new(Mutex::new(None));
+        let made = Arc::new(Mutex::new(None));
+        let (into, by) = (Arc::clone(&heard), Arc::clone(&made));
+        let parts: Vec<Part> = vec![
+            Box::new(move |process: &mut Process| {
+                let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+                *into.lock().expect("held") = Some(hold.wait_for(seen));
+            }),
+            Box::new(move |process: &mut Process| {
+                let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+                let (seq, ()) = hold.transact(|db| db.put(b"t", b"b", b"2").map(|_| ())).expect("it is committed");
+                *by.lock().expect("held") = Some(seq);
+            }),
+        ];
+        let outcome = schedule::run(&machine, seed, Deaths::None, parts);
+        assert_eq!(outcome.finding, None, "seed {seed}: a waiter that never woke");
+        let made = made.lock().expect("held").expect("it committed");
+        assert_eq!(*heard.lock().expect("held"), Some(Ok(made)), "seed {seed}");
+    }
+}

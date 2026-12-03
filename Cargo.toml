@@ -6,12 +6,14 @@ resolver = "3"
 members = [
     "crates/checks",
     "crates/format",
+    "crates/hardwood",
     "crates/kernel",
     "crates/measure",
     "crates/models",
     "crates/probes",
     "crates/reference",
     "crates/sim",
+    "crates/sys",
     "xtask",
 ]
 # The fuzz targets are a workspace of their own, built on nightly by `cargo fuzz`.
