@@ -1016,7 +1016,9 @@ impl<S: System> Hold<S> {
         let now = self.system.now();
         let readers = readers::look(&mut self.system, self.blocks, newest, now, self.lease)?;
         self.oldest_reader = readers;
-        let floor = [held_checkpoint(self.lock.checkpoints()), readers].into_iter().flatten().min();
+        let checkpoint = held_checkpoint(self.lock.checkpoints())
+            .or_else(|| Some(self.lock.first_noted()).filter(|first| *first != Seq::NONE));
+        let floor = [checkpoint, readers].into_iter().flatten().min();
         self.tree.hold_back(floor);
         Ok(())
     }
@@ -1109,6 +1111,10 @@ impl<S: System> Hold<S> {
             // The session's epoch record says what the session stands on, and is before any checkpoint it takes.
             let copy = hold.begun(copy)?;
             hold.write_again(&copy)?;
+            // Before there is a checkpoint nothing is held, and what commits are given meanwhile could be its pages.
+            if hold.lock.first_noted() == Seq::NONE {
+                hold.lock.store_first_noted(copy.committed);
+            }
             Ok(Some(copy))
         })?;
         let Some(Some(noted)) = noted else { return Ok(None) };

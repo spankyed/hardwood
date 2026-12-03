@@ -700,3 +700,68 @@ fn a_checkpoint_a_newer_is_published_across_is_not_published() {
     }
     assert!(newer > 10 && own > 0, "{newer} newer, {own} its own");
 }
+
+/// The first checkpoint there is, with commits made between any two of its calls, and with another's that notes a newer
+/// commit and dies before them: its pages are its own as it is published, and it is whole.
+#[test]
+fn the_first_checkpoint_s_pages_are_held_as_it_is_taken() {
+    for another in [false, true] {
+        let mut across = 0;
+        for call in 0.. {
+            let machine = Machine::new();
+            let process = between::process(&machine);
+            let me = process.me();
+            let mut hold = Hold::make(process, PAGE, WHICH, LEAST, 1).expect("it is made");
+            for n in 0..80 {
+                put(&mut hold, n, 1);
+            }
+            let of = hold.lock_file().committed();
+            let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+            let committed = Rc::new(RefCell::new(false));
+            let (noted, on) = (Rc::clone(&committed), machine.clone());
+            let mut answered = None;
+            let more = between::between(
+                me,
+                call,
+                move || {
+                    if !other.system().lock(Lock::Writer, How::Exclusive, false).expect("it is asked") {
+                        return;
+                    }
+                    other.system().unlock(Lock::Writer).expect("it is let go");
+                    if another {
+                        put(&mut other, 0, 2);
+                        other.sync().expect("it is synced");
+                        dies_checkpointing(&on, &other);
+                        other.catch_up().expect("it follows");
+                    }
+                    for round in 3..5 {
+                        for n in 0..80 {
+                            put(&mut other, n, round);
+                        }
+                    }
+                    *noted.borrow_mut() = true;
+                },
+                || answered = Some(hold.checkpoint().expect("no sync failed")),
+            );
+            let newest = hold.lock_file().checkpoints().0;
+            if *committed.borrow() && newest == of {
+                assert_eq!(answered, Some(Some(of)), "call {call}");
+                across += 1;
+                let mut process = machine.process();
+                let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is found");
+                let mut reading = journal.read();
+                while let Some((_, record)) = reading.next(&mut process).expect("it is read") {
+                    if let Kind::Checkpoint { seq, root, space, .. } = record.kind {
+                        let mut tree = Db::open(process.data().expect("there is data")).expect("it opens");
+                        let whole = tree.follow(seq, root, space).and_then(|()| tree.verify(Seq::NONE));
+                        assert_eq!(whole, Ok(()), "call {call}: {seq:?}");
+                    }
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        assert!(across > 3, "another {another}: {across}");
+    }
+}
