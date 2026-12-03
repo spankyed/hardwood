@@ -3,72 +3,10 @@
 //! again after a sleep: a reader reads once for each commit it is woken by, and the writer goes on to its next
 //! event only once it has heard the backup's commit covering the last.
 
-#![cfg(unix)]
-
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+mod helper;
 
 use hardwood_exemplars::Place;
-
-/// A helper process, killed if the test ends before it does.
-struct Helper {
-    name: String,
-    child: Child,
-    input: Option<ChildStdin>,
-    lines: mpsc::Receiver<String>,
-}
-
-impl Helper {
-    /// Start `hardwood-exemplar` with `args`.
-    fn start(name: &str, args: &[&str]) -> Helper {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_hardwood-exemplar"))
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("it starts");
-        let input = child.stdin.take();
-        let output = BufReader::new(child.stdout.take().expect("piped"));
-        let (send, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in output.lines().map_while(Result::ok) {
-                if send.send(line).is_err() {
-                    return;
-                }
-            }
-        });
-        Helper { name: name.to_owned(), child, input, lines }
-    }
-
-    /// Once it says it has the database open.
-    fn ready(self) -> Helper {
-        assert_eq!(self.lines.recv().as_deref(), Ok("ready"), "{} opens the database", self.name);
-        self
-    }
-
-    fn begin(&mut self) {
-        let mut input = self.input.take().expect("it begins once");
-        writeln!(input, "go").expect("it is told to begin");
-    }
-
-    /// Every line it says until it ends, and that it ended well.
-    fn finish(mut self) -> Vec<String> {
-        let lines: Vec<String> = self.lines.iter().collect();
-        let status = self.child.wait().expect("it is waited for");
-        assert!(status.success(), "{} ended with {status}, having said {lines:?}", self.name);
-        lines
-    }
-}
-
-impl Drop for Helper {
-    fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
+use helper::Helper;
 
 /// The numbers after the word in each line that begins with it: `read 3 1.7` as `(3, (1, 7))`.
 fn said(lines: &[String], word: &str) -> Vec<(u64, (u32, u32))> {

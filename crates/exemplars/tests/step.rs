@@ -3,8 +3,6 @@
 //! fails is undone whole and the step goes on; a step that fails commits nothing. What the step's handlers changed
 //! and what it said are in one commit, read whole or not at all.
 
-#![cfg(unix)]
-
 use std::ops::Bound;
 
 use hardwood::{Commit, Db, Error, Row, Seq, Tx};
