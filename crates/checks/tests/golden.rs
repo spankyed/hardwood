@@ -480,10 +480,11 @@ mod journal {
     // holds: format.golden
     #[test]
     fn the_bytes_of_an_epoch_record_and_a_seal() {
-        let mut epoch = vec![0_u8; 40];
+        let mut epoch = vec![0_u8; 48];
         header(&mut epoch, 4, 9, [3, 0, 0, 0, 8, 0, 0, 0], [0x77; 16]);
+        put(&mut epoch, 40, &[1, 0, 0, 0, 8, 0, 0, 0]); // its session stands on the checkpoint of commit 1 of epoch 8
         seal(&mut epoch);
-        held(&epoch, Kind::Epoch, 9, Seq::new(8, 3), [0x77; 16], &[]);
+        held(&epoch, Kind::Epoch { stands_on: Seq::new(8, 1) }, 9, Seq::new(8, 3), [0x77; 16], &[]);
 
         let mut sealed = vec![0_u8; 48];
         header(&mut sealed, 5, 9, [0; 8], [0x88; 16]);
@@ -496,9 +497,10 @@ mod journal {
     /// there is not, a length past what it has.
     #[test]
     fn a_record_with_a_byte_changed_is_not_read() {
-        let mut epoch = vec![0_u8; 40];
+        let mut epoch = vec![0_u8; 48];
         header(&mut epoch, 4, 1, [0; 8], [0; 16]);
         seal(&mut epoch);
+        assert!(Record::read(&epoch).is_ok());
         for at in 0..epoch.len() {
             let mut changed = epoch.clone();
             changed[at] ^= 0x10;

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Durability, Error, Hold};
-use hardwood_kernel::journal::LEAST;
+use hardwood_kernel::journal::{LEAST, Place};
 use hardwood_kernel::system::{File, System};
 use hardwood_kernel::tree::At;
 use hardwood_sim::machine::{Machine, Name, Process};
@@ -118,7 +118,7 @@ fn recovery_starts_from_the_newest_checkpoint_and_replays_after_it() {
 }
 
 /// A page the newest checkpoint's tree has that is not what its parent says: recovery takes the one before and
-/// replays further, and holds that one; with both damaged, the database is refused.
+/// replays further, and stands on that one alone: the one that did not verify is not the one before the next.
 #[test]
 fn a_newest_checkpoint_that_does_not_verify_is_passed_over_for_the_one_before() {
     let machine = Machine::new();
@@ -128,8 +128,8 @@ fn a_newest_checkpoint_that_does_not_verify_is_passed_over_for_the_one_before() 
         let (seq, ()) = hold.transact(|db| db.put(b"t", &[n], &[n; 300]).map(|_| ())).expect("it is committed");
         each.insert(seq, rows(&mut hold));
     }
-    let second = hold.checkpoint().expect("it is taken").expect("there is something newer");
-    let places = hold.lock_file().checkpoint_places();
+    let first_at = hold.lock_file().checkpoint_places().0;
+    hold.checkpoint().expect("it is taken").expect("there is something newer");
     let last = *each.keys().last().expect("there are commits");
     // The newest checkpoint's catalog root, written over: what its sync was to put there is not there.
     let root = hold.lock_file().words(hold.lock_file().state().in_use).catalog.expect("it has trees").0;
@@ -140,9 +140,10 @@ fn a_newest_checkpoint_that_does_not_verify_is_passed_over_for_the_one_before() 
     let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it falls back");
     assert_eq!(opened.lock_file().committed(), last);
     assert_eq!(rows(&mut opened), each[&last]);
-    // The one it started from is held; the newest stays the newest the journal records.
-    assert_eq!(opened.lock_file().checkpoints(), (second, first));
-    assert_eq!(opened.lock_file().checkpoint_places(), places);
+    assert_eq!(opened.lock_file().checkpoints(), (first, Seq::NONE));
+    assert_eq!(opened.lock_file().checkpoint_places(), (first_at, Place::head(0)));
+    let third = opened.checkpoint().expect("it is taken").expect("there is something newer");
+    assert_eq!(opened.lock_file().checkpoints(), (third, first));
 }
 
 /// Each page's number, from the first, that differs between two copies of the file.
@@ -210,21 +211,41 @@ fn what_recovery_publishes_durable_is_what_the_last_record_carries() {
     assert_eq!((lock.committed(), lock.durable(), lock.durable_at()), (second, first, at));
 }
 
+/// No checkpoint verifies: with the journal whole the database is replayed from empty, and with it trimmed there is
+/// nothing to start from.
 #[test]
-fn a_database_whose_checkpoints_do_not_verify_is_refused() {
-    let machine = Machine::new();
-    let (mut hold, _) = committed(&machine, 2, 0, 300);
-    hold.checkpoint().expect("it is taken");
-    hold.transact(|db| db.put(b"t", b"x", &[1; 300]).map(|_| ())).expect("it is committed");
-    hold.checkpoint().expect("it is taken");
-    // Every page a commit wrote, written over: no checkpoint's tree is what it says.
-    let mut data = machine.process().data().expect("it is there");
-    for page in 1..data.len() / u64::from(PAGE) {
-        data.write(page * u64::from(PAGE) + 100, &[0xEE; 8]).expect("it is written");
+fn a_database_whose_checkpoints_do_not_verify_is_replayed_whole_or_refused() {
+    for trimmed in [false, true] {
+        let machine = Machine::new();
+        let (mut hold, mut each) = committed(&machine, 2, 0, 300);
+        for round in 0..2u8 {
+            hold.checkpoint().expect("it is taken");
+            for n in 0..4u8 {
+                let size = if trimmed { 300 << 10 } else { 300 };
+                let (seq, ()) =
+                    hold.transact(|db| db.put(b"t", &[n], &vec![round; size]).map(|_| ())).expect("it is committed");
+                each.insert(seq, rows(&mut hold));
+            }
+        }
+        hold.checkpoint().expect("it is taken");
+        assert_eq!(machine.names().contains(&Name::Segment(0)), !trimmed);
+        // Every page a commit wrote, written over: no checkpoint's tree is what it says.
+        let mut data = machine.process().data().expect("it is there");
+        for page in 1..data.len() / u64::from(PAGE) {
+            data.write(page * u64::from(PAGE) + 100, &[0xEE; 8]).expect("it is written");
+        }
+        drop(hold);
+        machine.restart(0);
+        let opened = Hold::open(machine.process(), WHICH, LEAST);
+        if trimmed {
+            assert_eq!(opened.map(|_| ()), Err(Error::NoCheckpoint));
+            continue;
+        }
+        let mut opened = opened.expect("it is replayed");
+        let last = *each.keys().last().expect("there are commits");
+        assert_eq!(rows(&mut opened), each[&last]);
+        assert_eq!(opened.lock_file().checkpoints(), (Seq::NONE, Seq::NONE));
     }
-    drop(hold);
-    machine.restart(0);
-    assert_eq!(Hold::open(machine.process(), WHICH, LEAST).map(|_| ()), Err(Error::NoCheckpoint));
 }
 
 /// A maker that dies at any of its calls leaves either a database that opens, if its data file came to have a
