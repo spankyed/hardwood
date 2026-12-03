@@ -55,6 +55,7 @@ use crate::lockfile::{LockFile, WAKE, Words};
 use crate::readers::{self, Started};
 use crate::store;
 use crate::system::{Fault, How, Lock, Shared, System};
+use crate::tracked;
 use crate::tree::{self, At, Db};
 
 /// Why a commit was not made, or was made and not known to be.
@@ -718,6 +719,59 @@ impl<S: System> Hold<S> {
         &mut self.system
     }
 
+    /// Each commit published after `after`, in order, and what it says it changed (`tracked::dirty`), as the
+    /// journal has them: what a process that keeps watches reads to know which went stale, its own commits and every
+    /// other process's alike. Nothing if the journal no longer holds every commit after `after`, its segments trimmed
+    /// past them: a process that fell that far behind asks the stamps instead.
+    ///
+    /// It reads the journal from the head of its newest run each time it is asked, and stops at the committed
+    /// number: a record past it is not published, and may yet be written over.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Poisoned`] and [`Error::Expired`], as a read is refused, and what reading the journal refuses.
+    pub fn changes(&mut self, after: Seq) -> Result<Option<Vec<(Seq, tracked::Ranges)>>, Error> {
+        let committed = self.lock.committed();
+        let (database, size) = (self.journal.database(), self.journal.size());
+        let mut journal = Journal::open(&mut self.system, database, size)?;
+        let mut reading = journal.read();
+        // A trim deletes whole segments, so the journal may begin inside a transaction whose first parts are gone:
+        // the first commit read is whole only if the end of a transaction was read before it.
+        let (mut changes, mut parts, mut first, mut ended) = (Vec::new(), Vec::new(), None, false);
+        while let Some((_, record)) = reading.next(&mut self.system)? {
+            let done: Vec<tree::Done> = record.ops().filter_map(|op| tree::Done::of(&op)).collect();
+            match record.kind {
+                Kind::Part => parts.extend(done),
+                Kind::Seal { .. } => {}
+                Kind::Commit { seq, .. } if seq <= committed => {
+                    first.get_or_insert((seq, ended));
+                    parts.extend(done);
+                    let all = core::mem::take(&mut parts);
+                    if seq > after {
+                        changes.push((seq, tracked::dirty(&all)));
+                    }
+                }
+                Kind::Commit { .. } => break,
+                _ => {
+                    parts.clear();
+                    ended = true;
+                }
+            }
+        }
+        // Every commit after `after` is there if the first read is no later than it, or, read whole, is the one
+        // after it: the next place of its epoch, or the database's first. Where that cannot be told, across the
+        // end of an epoch or with the journal beginning inside the commit, it is answered as not there: the stamps
+        // answer instead, which costs more and misses nothing.
+        let held = match first {
+            None => committed <= after,
+            Some((first, _)) if first <= after => true,
+            Some((first, whole)) => whole && (Some(first) == after.next() || first == Seq::new(1, 1)),
+        };
+        // As a read ends: what was read under a flag set, or a generation moved, is not given.
+        self.in_session()?;
+        Ok(held.then_some(changes))
+    }
+
     /// Sleep until a commit after `after` is published, by any process, and say the committed number then. It
     /// sleeps on the wake word, which every commit bumps after storing its number: the word is loaded before the
     /// number, so a commit published after the load of the number changes the word, and the sleep ends.
@@ -741,6 +795,18 @@ impl<S: System> Hold<S> {
             }
             self.system.wait(WAKE, wake)?;
         }
+    }
+
+    /// Whether the session is the one this process attached under, and not to be recovered: what a read asks.
+    fn in_session(&self) -> Result<(), Error> {
+        let generation = self.lock.generation();
+        if generation.poisoned {
+            return Err(Error::Poisoned);
+        }
+        if generation.number != self.attached {
+            return Err(Error::Expired);
+        }
+        Ok(())
     }
 
     /// Follow the newest commit, as a writer does: under the writer lock, mending first what a dead writer left.

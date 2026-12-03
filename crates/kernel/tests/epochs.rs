@@ -30,6 +30,12 @@ fn records(machine: &Machine) -> Records {
     all
 }
 
+/// The operations of the first epoch commit there is: the epochs tree made, by the end put into it, and the end.
+fn first_end(epoch: u32, place: u32) -> Vec<String> {
+    let made = Op::Create { tree: EPOCHS, layout: Default::default() };
+    vec![format!("{made:?}"), format!("{:?}", Op::Ended { epoch, place })]
+}
+
 fn made() -> (Machine, Hold<Process>) {
     let machine = Machine::new();
     let hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
@@ -91,7 +97,7 @@ fn a_number_of_an_earlier_epoch_is_answered_by_where_its_epoch_ended_once_that_i
     let at = all.iter().position(|(kind, _)| matches!(kind, Kind::Commit { seq, .. } if *seq == Seq::new(2, 1)));
     let at = at.expect("the epoch commit is there");
     assert_eq!(all[at - 1].0, Kind::Epoch);
-    assert_eq!(all[at].1, vec![format!("{:?}", Op::Ended { epoch: 1, place: 2 })]);
+    assert_eq!(all[at].1, first_end(1, 2));
 }
 
 /// Epoch 2 began and its epoch commit was never part of the history; epoch 3's says where epoch 1 ended. So a
@@ -114,7 +120,8 @@ fn an_epoch_s_end_is_done_again_from_its_record() {
     let mut db = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
     db.begin_as(Seq::new(4, 1)).expect("no write is open");
     db.apply(&Op::Ended { epoch: 3, place: 77 }).expect("it is done again");
-    assert_eq!(db.done(), Ok(&[Done::Ended { epoch: 3, place: 77 }][..]));
+    let made = Done::Create { tree: EPOCHS.to_vec(), layout: Default::default() };
+    assert_eq!(db.done(), Ok(&[made, Done::Ended { epoch: 3, place: 77 }][..]));
     assert_eq!(Done::of(&Op::Ended { epoch: 3, place: 77 }), Some(Done::Ended { epoch: 3, place: 77 }));
     db.commit().expect("it is committed");
     assert_eq!(db.ends(At::Newest), Ok(vec![(3, 77, 4)]));
@@ -188,7 +195,7 @@ fn a_writer_that_dies_beginning_an_epoch_leaves_it_begun_whole_or_not_at_all() {
             assert_eq!(seq, Seq::new(2, 2), "call {call}");
             let first = all.iter().position(|(kind, _)| commit_of(kind) == Some(Seq::new(2, 1)));
             let first = first.unwrap_or_else(|| panic!("call {call}: no epoch commit: {all:?}"));
-            assert_eq!(all[first].1, vec![format!("{:?}", Op::Ended { epoch: 1, place: 2 })], "call {call}");
+            assert_eq!(all[first].1, first_end(1, 2), "call {call}");
             assert_eq!(all[first - 1].0, Kind::Epoch, "call {call}: {all:?}");
             if after_death.iter().any(|(kind, _)| commit_of(kind) == Some(Seq::new(2, 1))) {
                 begun += 1;
@@ -232,7 +239,10 @@ fn a_session_whose_epoch_has_no_place_left_begins_the_next_where_it_stands() {
     let at = all.iter().position(|(kind, _)| matches!(kind, Kind::Commit { seq, .. } if *seq == Seq::new(2, 1)));
     let at = at.expect("the epoch commit is there");
     assert_eq!(all[at - 1].0, Kind::Epoch);
-    assert_eq!(all[at].1, vec![format!("{:?}", Op::Ended { epoch: 1, place: u32::MAX })]);
+    // The epochs' tree is made by the first epoch that ends, and is recorded as made.
+    let made = Op::Create { tree: b"\0epochs", layout: Default::default() };
+    let ended = Op::Ended { epoch: 1, place: u32::MAX };
+    assert_eq!(all[at].1, [made, ended].map(|op| format!("{op:?}")));
     let rows = hold.tree().scan(At::Newest, b"t", &(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), false, 9);
     drop(hold);
     machine.restart(0);

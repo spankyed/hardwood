@@ -101,14 +101,12 @@ Stage 2 is in progress.
 
 ## Stage 3 · Reads that know what they read
 
-1 of 6 held.
+2 of 4 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
-| `stamp.covers-change` | Where `changed_since(range, S)` says no, the range holds what it held at snapshot S, across leaf removal, range delete and root swap. | a simulation | nothing yet |
-| `tracked.misses-nothing` | If running a tracked read again after a commit gives a different result, its ranges meet that commit's dirty ranges. | a simulation | nothing yet |
-| `feed.passes-nothing` | A consumer reading the journal after its cursor is given every commit after it, or is told the journal no longer holds them; none processes a commit twice; and one whose cursor is within the cap is never told so. | a model | `crates/models/src/feed.rs` |
-| `feed.passes-nothing` | A consumer reading the journal after its cursor is given every commit after it, or is told the journal no longer holds them; none processes a commit twice; and one whose cursor is within the cap is never told so. | a simulation | nothing yet |
+| `stamp.covers-change` | Where `changed_since(range, S)` says no, the range holds what it held at snapshot S, across leaf removal, range delete and root swap. | a simulation | `crates/checks/tests/tracked.rs` |
+| `tracked.misses-nothing` | If running a tracked read again after a commit gives a different result, its ranges meet that commit's dirty ranges. | a simulation | `crates/checks/tests/tracked.rs` |
 | `use.live-query` | A watch runs again when what it read changed and at no other time, whichever process made the change. | an exemplar | nothing yet |
 | `use.feed-cursor` | A consumer reads the feed 500 changes at a time and keeps its cursor in the commit that holds what it derived: each change is processed once. | an exemplar | nothing yet |
 

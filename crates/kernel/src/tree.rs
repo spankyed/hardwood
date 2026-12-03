@@ -73,6 +73,7 @@ use hardwood_format::{Malformed, PageNumber};
 use crate::space::{Extent, Space};
 use crate::store::{self, Kept, Store};
 use crate::system::File;
+use crate::tracked::Ranges;
 
 /// Bytes: a key, a value or a tree's name.
 pub type Bytes = Vec<u8>;
@@ -463,6 +464,8 @@ pub struct Db<F: File> {
     floor: Option<Seq>,
     /// How many pages' worth a write has in memory before it spills it.
     bound: usize,
+    /// What reads have touched, if they are being tracked.
+    tracking: Option<Ranges>,
     /// How many bytes have been brought into memory, put or read there, since what a write has was last counted.
     brought: usize,
 }
@@ -630,6 +633,7 @@ impl<F: File> Db<F> {
             put_off: 0,
             floor: None,
             bound: BOUND,
+            tracking: None,
             brought: 0,
         })
     }
@@ -656,6 +660,7 @@ impl<F: File> Db<F> {
             put_off: 0,
             floor: None,
             bound: BOUND,
+            tracking: None,
             brought: 0,
         })
     }
@@ -1021,6 +1026,9 @@ impl<F: File> Db<F> {
         tree: &[u8],
         read: impl FnOnce(&mut Self, Option<&Tree>) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        // Whatever keys it asks of, a read's answer is of the tree being there and of its layout: its name in the
+        // catalog, which a make, a drop, a rename and a swap change.
+        self.record(|ranges| ranges.name(tree));
         let commit = self.commit_at(at)?;
         let seen = if at == At::Writing { self.fetch(tree)? } else { self.committed(commit, tree)? };
         read(self, seen.as_ref())
@@ -1032,6 +1040,7 @@ impl<F: File> Db<F> {
     ///
     /// [`Error::NoWrite`], [`Error::NoSuchHold`], and what reading a page can answer.
     pub fn trees(&mut self, at: At) -> Result<Vec<Bytes>, Error> {
+        self.record(|read| read.names((Bound::Unbounded, Bound::Unbounded)));
         let commit = self.commit_at(at)?;
         let mut names: Vec<Bytes> = Vec::new();
         if let Some(catalog) = commit.catalog {
@@ -1055,6 +1064,7 @@ impl<F: File> Db<F> {
     ///
     /// As [`Db::trees`].
     pub fn get(&mut self, at: At, tree: &[u8], key: &[u8]) -> Result<Option<Bytes>, Error> {
+        self.record(|read| read.key(tree, key));
         self.reading(at, tree, |db, tree| {
             match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
                 Some((root, height)) => db.get_in(root, height, key),
@@ -1088,6 +1098,18 @@ impl<F: File> Db<F> {
             }
             Ok(rows)
         })
+        .inspect(|rows| {
+            // What it passed over: to the last key it read if it stopped there, and the whole range if it did not.
+            if limit == 0 {
+                return;
+            }
+            let read = match (rows.len() < limit, rows.last(), backward) {
+                (false, Some((last, _)), false) => (range.0.clone(), Bound::Included(last.clone())),
+                (false, Some((last, _)), true) => (Bound::Included(last.clone()), range.1.clone()),
+                _ => range.clone(),
+            };
+            self.record(|ranges| ranges.range(tree, read));
+        })
     }
 
     /// How many keys a range holds.
@@ -1096,6 +1118,7 @@ impl<F: File> Db<F> {
     ///
     /// As [`Db::trees`].
     pub fn count(&mut self, at: At, tree: &[u8], range: &Range) -> Result<u64, Error> {
+        self.record(|read| read.range(tree, range.clone()));
         self.reading(at, tree, |db, tree| {
             match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
                 Some((root, height)) => db.count_in(root, height, range, &[], None),
@@ -1204,6 +1227,7 @@ impl<F: File> Db<F> {
     ///
     /// [`Error::NoSuchSummary`] if the tree keeps no sum, and as [`Db::trees`].
     pub fn sum(&mut self, at: At, tree: &[u8], range: &Range) -> Result<u128, Error> {
+        self.record(|read| read.range(tree, range.clone()));
         Ok(self.summary(at, tree, range, |layout| layout.sum.is_some())?.sum)
     }
 
@@ -1213,6 +1237,7 @@ impl<F: File> Db<F> {
     ///
     /// [`Error::NoSuchSummary`] if the tree keeps neither, and as [`Db::trees`].
     pub fn least_and_greatest(&mut self, at: At, tree: &[u8], range: &Range) -> Result<Option<(u128, u128)>, Error> {
+        self.record(|read| read.range(tree, range.clone()));
         let summary = self.summary(at, tree, range, |layout| layout.least_and_greatest.is_some())?;
         Ok((summary.least <= summary.greatest).then_some((summary.least, summary.greatest)))
     }
@@ -1223,6 +1248,7 @@ impl<F: File> Db<F> {
     ///
     /// As [`Db::trees`].
     pub fn content_hash(&mut self, at: At, tree: &[u8]) -> Result<u128, Error> {
+        self.record(|read| read.tree(tree));
         self.reading(at, tree, |_, tree| Ok(tree.and_then(|tree| tree.root.as_ref()).map_or(0, Self::hash_of)))
     }
 
@@ -1247,6 +1273,89 @@ impl<F: File> Db<F> {
                 None => Ok(None),
             }
         })
+        .inspect(|found| {
+            // Every key up to the one found, whose count before it is what found it; the whole tree if none was.
+            let read = match found {
+                Some((key, _)) => (Bound::Unbounded, Bound::Included(key.clone())),
+                None => (Bound::Unbounded, Bound::Unbounded),
+            };
+            self.record(|ranges| ranges.range(tree, read));
+        })
+    }
+
+    /// Whether the keys of `range` in `tree` may hold other than they held as of commit `since`: no only where they
+    /// cannot (`docs/design.md`, Change detection; the model of stamps, `stamps.rs`). A tree made, swapped or named
+    /// again since has changed. Otherwise every subtree whose page is stamped no later than `since`, and whose entry's
+    /// interval stamp is no later either, is passed over unread, and a leaf that is newer has changed: a leaf is one
+    /// unit, and an entry whose interval moved is one unit, so it may say yes for a range that did not change, which
+    /// costs a read again and nothing else. A tree that is not there, or has no rows, may have changed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::trees`].
+    pub fn changed_since(&mut self, at: At, tree: &[u8], range: &Range, since: Seq) -> Result<bool, Error> {
+        self.reading(at, tree, |db, tree| {
+            let Some(tree) = tree else { return Ok(true) };
+            // A tree made since has no page older than that, and the interval of a tree's root is when it was last
+            // swapped or named again: what is asked of the root says both.
+            match &tree.root {
+                Some(root) => db.changed_under(root, tree.height, range, since),
+                None => Ok(true),
+            }
+        })
+    }
+
+    fn changed_under(&mut self, node: &Node, level: u8, range: &Range, since: Seq) -> Result<bool, Error> {
+        let Node::Page(child) = node else {
+            // In memory: written by the write that is open, after every commit.
+            return Ok(true);
+        };
+        // The keys the entry covers changed: it is one unit, and what lies under it says nothing of the keys that
+        // came to it, which lie past what its pages cover.
+        if child.interval > since {
+            return Ok(true);
+        }
+        if child.stamp <= since {
+            return Ok(false);
+        }
+        if level <= 1 {
+            return Ok(true);
+        }
+        let Node::Branch(entries, _) = self.load(child, level)? else { return Ok(true) };
+        let first = match &range.0 {
+            Bound::Included(key) | Bound::Excluded(key) => Self::under(&entries, key),
+            Bound::Unbounded => 0,
+        };
+        for (at, (separator, entry)) in entries.iter().enumerate().skip(first) {
+            let past = match &range.1 {
+                Bound::Included(end) => at > first && separator > end,
+                Bound::Excluded(end) => at > first && separator >= end,
+                Bound::Unbounded => false,
+            };
+            if past {
+                break;
+            }
+            if self.changed_under(entry, level - 1, range, since)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Record from here on what every read touches ([`crate::tracked`]), forgetting what was recorded before.
+    pub fn track(&mut self) {
+        self.tracking = Some(Ranges::new());
+    }
+
+    /// What has been recorded since [`Db::track`], and stop recording: nothing if it was not asked.
+    pub fn tracked(&mut self) -> Option<Ranges> {
+        self.tracking.take()
+    }
+
+    fn record(&mut self, what: impl FnOnce(&mut Ranges)) {
+        if let Some(ranges) = self.tracking.as_mut() {
+            what(ranges);
+        }
     }
 
     /// A node of `level` levels that holds nothing.
@@ -1323,6 +1432,13 @@ impl<F: File> Db<F> {
                         Node::Page(child) if all => {
                             gone += child.count;
                             entries.remove(at);
+                            // The keys it covered are its neighbour's now, the one before or, if it was the first,
+                            // the one after: that entry's interval moves, though its page is not written.
+                            let neighbour = if at > 0 { at - 1 } else { 0 };
+                            let seq = self.making();
+                            if let Some((_, Node::Page(under))) = entries.get_mut(neighbour) {
+                                under.child.interval = seq;
+                            }
                             continue;
                         }
                         _ if misses(range, &below, above.as_deref()) => {}
@@ -1372,12 +1488,18 @@ impl<F: File> Db<F> {
                 (self.committed(newest, name)?, false)
             }
         };
+        let made = held.is_none() && make;
         let Some(mut held) = held.or_else(|| make.then(|| Tree::new(self.making(), Layout::default()))) else {
             return Ok(None);
         };
         let answered = change(self, &mut held);
         if was_the_writes || answered.is_ok() {
             self.set(name, Some(held));
+        }
+        // A tree made by what is put into it is made, as the record says and replay does: the name is new to the
+        // catalog, which a listing of the trees reads.
+        if made && answered.is_ok() {
+            self.did(Done::Create { tree: name.to_vec(), layout: Layout::default() });
         }
         answered.map(Some)
     }
@@ -1550,6 +1672,8 @@ impl<F: File> Db<F> {
             return Err(Error::TreeThere);
         }
         self.set(from, None);
+        // Under its new name it is a root this commit did not write: what was under that name is not what is.
+        let moved = Tree { swapped: self.making(), ..moved };
         self.set(to, Some(moved));
         self.did(Done::Rename { from: from.to_vec(), to: to.to_vec() });
         Ok(())
@@ -1565,8 +1689,10 @@ impl<F: File> Db<F> {
         let (Some(held), Some(others)) = (self.fetch(one)?, self.fetch(other)?) else {
             return Err(Error::NoSuchTree);
         };
-        self.set(one, Some(others));
-        self.set(other, Some(held));
+        // Each name has a root this commit did not write there.
+        let now = self.making();
+        self.set(one, Some(Tree { swapped: now, ..others }));
+        self.set(other, Some(Tree { swapped: now, ..held }));
         self.did(Done::Swap { one: one.to_vec(), other: other.to_vec() });
         Ok(())
     }
@@ -2323,13 +2449,30 @@ impl<F: File> Db<F> {
         layout: Layout,
         last: bool,
     ) -> Result<Vec<(Bytes, Under)>, Error> {
-        let mut below = Vec::new();
+        let mut below: Vec<(Bytes, Under)> = Vec::new();
+        // Whether a child that held nothing came first: the keys it covered fall to the next written.
+        let mut emptied_first = false;
         for (at, (separator, child)) in entries.iter().enumerate() {
             // The first thing written is under the fence, whatever separator its entry had: what was first may
             // hold nothing now.
             let fence = if below.is_empty() { fence } else { separator.as_slice() };
             let last = last && at + 1 == entries.len();
-            below.extend(self.write_out(child, fence, seq, layout, last)?);
+            let written = self.write_out(child, fence, seq, layout, last)?;
+            if written.is_empty() {
+                // It holds nothing and goes: the keys it covered are the entry's before it now, or the next's if it
+                // was first, and that entry's interval moves, though its page may not be written.
+                match below.last_mut() {
+                    Some((_, under)) => under.child.interval = seq,
+                    None => emptied_first = true,
+                }
+                continue;
+            }
+            let from = below.len();
+            below.extend(written);
+            if emptied_first {
+                below[from].1.child.interval = seq;
+                emptied_first = false;
+            }
         }
         Ok(below)
     }
