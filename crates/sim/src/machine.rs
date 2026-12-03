@@ -187,16 +187,15 @@ impl Machine {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A process starts: it is given a number no process of this database has had, and its own lock file is made.
+    /// A process starts: it is given a number no process of this database has had. Its own lock file is made when
+    /// it first takes its own lock, in the same step: a file there unlocked is a process gone, which another may
+    /// forget, so one must never be there for a process that has not yet taken its lock.
     #[must_use]
     pub fn process(&self) -> Process {
         let mut state = self.state();
         let number = state.next;
         state.next += 1;
         state.processes.insert(number, true);
-        let syncing = state.syncing;
-        let at = state.keep(Stored::new(syncing));
-        state.name(Name::Own(number), Some(at));
         Process { machine: self.clone(), number }
     }
 
@@ -610,6 +609,12 @@ impl System for Process {
                 let mut state = self.machine.state();
                 if state.may(lock, how) {
                     state.locks.entry(lock).or_default().push((self.number, how));
+                    // Its own file is made as its own lock is taken, and is never there unlocked before.
+                    if which == Lock::Own && !state.names.contains_key(&Name::Own(self.number)) {
+                        let syncing = state.syncing;
+                        let at = state.keep(Stored::new(syncing));
+                        state.name(Name::Own(self.number), Some(at));
+                    }
                     return Ok(true);
                 }
                 if !wait {

@@ -297,6 +297,16 @@ fn reader_slots_are_a_processs_own_and_every_others_to_read() {
     let machine = Machine::new();
     let (mut reader, mut writer) = (machine.process(), machine.process());
     let number = reader.me();
+    // A process's own file, where its slots are, is there once it holds its own lock, and not before.
+    assert!(!machine.names().contains(&Name::Own(number)), "not there before its own lock");
+    assert!(reader.slots(number, 0, 8).expect("asked").is_none(), "no slots before its own lock");
+    let mut asking = machine.process();
+    assert_eq!(asking.lock(Lock::Of(number), How::Shared, false), Ok(true), "nobody holds it");
+    asking.unlock(Lock::Of(number)).expect("let go");
+    for process in [&mut reader, &mut writer] {
+        assert_eq!(process.lock(Lock::Own, How::Exclusive, true), Ok(true));
+    }
+    assert!(machine.names().contains(&Name::Own(number)), "there once it is");
     assert!(writer.slots(number, 0, 8).expect("asked").is_none(), "not made yet");
     let mine = reader.slots(number, 0, 8).expect("asked").expect("made for itself");
     assert_eq!(mine.words(), 8);
@@ -327,6 +337,7 @@ fn after_a_restart_reader_slots_hold_zeros_or_what_they_held() {
         let machine = Machine::new();
         let mut process = machine.process();
         let number = process.me();
+        process.lock(Lock::Own, How::Exclusive, true).expect("its own lock");
         process.sync_directory().expect("synced");
         let block = process.slots(number, 0, 8).expect("asked").expect("made");
         for word in 0..8 {
