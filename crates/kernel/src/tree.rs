@@ -438,6 +438,9 @@ pub struct Db<F: File> {
     plan: Plan,
     /// How many times a read of what was dropped was put off.
     put_off: u64,
+    /// The oldest commit held from outside this process, if any is: the checkpoint before the newest, which a
+    /// recovery may have to start from.
+    floor: Option<Seq>,
 }
 
 /// Where a commit's pages go. They are counted first, since the smallest free extent that holds them all is
@@ -583,6 +586,7 @@ impl<F: File> Db<F> {
             dropped: Vec::new(),
             plan: Plan::default(),
             put_off: 0,
+            floor: None,
         })
     }
 
@@ -606,6 +610,7 @@ impl<F: File> Db<F> {
             dropped: Vec::new(),
             plan: Plan::default(),
             put_off: 0,
+            floor: None,
         })
     }
 
@@ -729,7 +734,14 @@ impl<F: File> Db<F> {
     fn reclaim_before(&mut self, newest: Seq) {
         // Nothing is held that is newer than the newest commit, so the oldest held is the oldest there is.
         let held = self.held.values().map(|at| self.commits[*at].seq).min();
-        self.space.release(key(held.unwrap_or(newest)));
+        let oldest = [held, self.floor, Some(newest)].into_iter().flatten().min().unwrap_or(newest);
+        self.space.release(key(oldest));
+    }
+
+    /// Hold back, from outside this process, every commit from `floor` on: what it reads is not freed. The
+    /// checkpoint before the newest, which a recovery may start from, is held so. None holds nothing back.
+    pub fn hold_back(&mut self, floor: Option<Seq>) {
+        self.floor = floor;
     }
 
     /// Give up the write that is open, and everything it did.
@@ -1569,6 +1581,59 @@ impl<F: File> Db<F> {
         Ok(sum.to_le_bytes())
     }
 
+    /// Hold the newest commit's tree to what it says of itself, as a recovery holds a checkpoint's: every page
+    /// stamped after `since`, the commit of the checkpoint before it, read against the checksum and the stamp its
+    /// parent holds, and every key or value in pages of its own under one against its hash. A page stamped at or
+    /// before `since` is not read: that is one interval of writes, and not the whole file.
+    ///
+    /// # Errors
+    ///
+    /// What reading a page refuses, which is a page that is not what its parent says: [`Error::Store`] with what
+    /// the store found, and [`Error::NotTheTree`].
+    pub fn verify(&mut self, since: Seq) -> Result<(), Error> {
+        let commit = self.commits[self.commits.len() - 1];
+        let Some(catalog) = commit.catalog else { return Ok(()) };
+        self.verify_under(&catalog.child, commit.height, since)?;
+        for name in self.trees(At::Newest)? {
+            if let Some(Tree { root: Some(Node::Page(root)), height, .. }) = self.committed(commit, &name)? {
+                self.verify_under(&root.child, height, since)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_under(&mut self, child: &Child, level: u8, since: Seq) -> Result<(), Error> {
+        if child.stamp <= since {
+            return Ok(());
+        }
+        let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
+        let (mut spills, mut children) = (Vec::new(), Vec::new());
+        match (page::Header::read(&bytes)?.kind, level) {
+            (Kind::Leaf, 1) => {
+                for cell in Leaf::open(&bytes)?.cells() {
+                    let cell = cell?;
+                    spills.extend(cell.key.rest.into_iter().chain(cell.value.rest));
+                }
+            }
+            (Kind::Branch, 2..) => {
+                for entry in Branch::open(&bytes)?.entries() {
+                    let entry = entry?;
+                    spills.extend(entry.key.rest);
+                    children.push(entry.child);
+                }
+            }
+            (Kind::Leaf, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
+            (Kind::Branch, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
+        }
+        for spill in &spills {
+            self.spilled(spill)?;
+        }
+        for child in &children {
+            self.verify_under(child, level - 1, since)?;
+        }
+        Ok(())
+    }
+
     /// Have the newest commit be one another process made and published: its sequence number, its catalog's
     /// root and how many levels it has, and where what it says of the space is. The space is loaded from there.
     ///
@@ -1585,6 +1650,34 @@ impl<F: File> Db<F> {
         let (catalog, height) = catalog.map_or((None, 0), |(child, height)| (Some(Under::new(child, &[])), height));
         self.commits.push(Commit { seq, catalog, height, space });
         Ok(())
+    }
+
+    /// Have the newest commit be the one a reader finds by the root word, and say which commit that is: the
+    /// catalog's root page and how many levels it has, the page held to its own checksum, since nothing holds a
+    /// copy of it. Its stamp is the commit it is of, which is the commit the reader reads. With no root, it is
+    /// `held`, the number the reader holds, which wrote no tree. Nothing of the space is had: a database followed
+    /// so is one to read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WriteOpen`] if a write is open, and what reading the page refuses. Nothing is then changed.
+    pub fn follow_root(&mut self, held: Seq, root: Option<(PageNumber, u8)>) -> Result<Seq, Error> {
+        if self.write.is_some() {
+            return Err(Error::WriteOpen);
+        }
+        let Some((page, height)) = root else {
+            self.commits.push(Commit { seq: held, catalog: None, height: 0, space: None });
+            return Ok(held);
+        };
+        let bytes = self.store.page(&mut self.kept, page, None)?;
+        let seq = page::Header::read(&bytes)?.stamp;
+        let checksum = page::checksum(&bytes)?;
+        let child = Child { page, checksum, stamp: seq, interval: seq, count: 0, hash: [0; 16] };
+        // What a parent would say of it, but for the count and the hash, which are of what is under it.
+        let node = self.load(&child, height)?;
+        let child = Child { count: Self::count_of(&node), hash: Self::hash_of(&node).to_le_bytes(), ..child };
+        self.commits.push(Commit { seq, catalog: Some(Under::new(child, &[])), height, space: None });
+        Ok(seq)
     }
 
     /// Set a mark, and say its number: one more than the marks there are.

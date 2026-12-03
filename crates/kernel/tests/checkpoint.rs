@@ -1,0 +1,130 @@
+//! A checkpoint over the simulated machine: its record names its commit's roots, content hash and space and is of
+//! a durable commit; the newest and the one before are published; the journal is trimmed up to the record of the
+//! commit of the one before; and what that one reads is not given out again.
+
+use hardwood_format::journal::Kind;
+use hardwood_format::seq::Seq;
+use hardwood_kernel::commit::Hold;
+use hardwood_kernel::journal::{Journal, LEAST};
+use hardwood_kernel::system::System;
+use hardwood_kernel::tree::At;
+use hardwood_sim::machine::{Machine, Process};
+
+const WHICH: [u8; 16] = *b"a database's own";
+const PAGE: u32 = 4096;
+
+/// A value of about a fifth of a segment, so that a few commits move the journal on.
+fn fifth() -> Vec<u8> {
+    vec![9; (LEAST / 5) as usize]
+}
+
+fn made() -> (Machine, Hold<Process>) {
+    let machine = Machine::new();
+    let hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    (machine, hold)
+}
+
+/// Every checkpoint record the journal holds, read from its files.
+fn checkpoints(machine: &Machine) -> Vec<Kind> {
+    let mut process = machine.process();
+    let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    let mut reading = journal.read();
+    let mut all = Vec::new();
+    while let Some((_, record)) = reading.next(&mut process).expect("the system answers") {
+        if matches!(record.kind, Kind::Checkpoint { .. }) {
+            all.push(record.kind);
+        }
+    }
+    all
+}
+
+#[test]
+fn a_checkpoint_record_names_its_commit_s_roots_content_and_space_and_is_of_a_durable_commit() {
+    let (machine, mut hold) = made();
+    let (seq, _) = hold.transact(|db| db.put(b"t", b"k", b"v")).expect("it is committed");
+    let words = hold.lock_file().words(hold.lock_file().state().in_use);
+    assert_eq!(hold.checkpoint(), Ok(Some(seq)));
+    assert!(hold.lock_file().durable() >= seq, "a checkpoint is of a durable commit");
+    assert_eq!(hold.lock_file().checkpoints(), (seq, Seq::NONE));
+    assert_eq!(hold.lock_file().checkpoint_places().0, words.tail);
+    let expected = Kind::Checkpoint { seq, content: words.content, root: words.catalog, space: words.space };
+    assert_eq!(checkpoints(&machine), vec![expected]);
+    assert_eq!(hold.tree().content(At::Newest), Ok(words.content));
+    // Asked again with nothing newer, it does nothing.
+    assert_eq!(hold.checkpoint(), Ok(None));
+    assert_eq!(checkpoints(&machine).len(), 1);
+    // The record is on the medium, and so is the data file the commit's pages are in.
+    machine.restart(3);
+    assert_eq!(checkpoints(&machine), vec![expected]);
+}
+
+#[test]
+fn the_newest_checkpoint_and_the_one_before_are_published_and_the_journal_is_kept_from_the_one_before() {
+    let (machine, mut hold) = made();
+    let value = fifth();
+    let mut seqs = Vec::new();
+    for round in 0..3u8 {
+        for n in 0..6u8 {
+            hold.transact(|db| db.put(b"t", &[round, n], &value)).expect("it is committed");
+        }
+        seqs.push(hold.checkpoint().expect("it is taken").expect("there is something newer"));
+    }
+    assert_eq!(hold.lock_file().checkpoints(), (seqs[2], seqs[1]));
+    // Each record is in the journal still, commits after it having been appended after it and not over it.
+    let found: Vec<Seq> = checkpoints(&machine)
+        .into_iter()
+        .filter_map(|kind| match kind {
+            Kind::Checkpoint { seq, .. } => Some(seq),
+            _ => None,
+        })
+        .collect();
+    assert!(found.ends_with(&seqs[1..]), "{found:?}");
+    let (newest_at, previous_at) = hold.lock_file().checkpoint_places();
+    assert!(previous_at < newest_at);
+    // Every segment wholly before the record of the commit of the one before is deleted, and no other.
+    let mut segments = hold.system().segments().expect("the system answers");
+    segments.sort_unstable();
+    assert_eq!(segments.first().copied(), Some(previous_at.segment), "{segments:?}");
+}
+
+/// What the checkpoint before the newest reads is not given out again: what waits is under a commit after it,
+/// and the newest checkpoint's tree is whole however much is committed after it. Before there is one before it, the
+/// newest is held, so that it is whole when it becomes the one before.
+#[test]
+fn what_the_checkpoint_before_the_newest_reads_is_held() {
+    let (_machine, mut hold) = made();
+    for round in 0..2u8 {
+        for n in 0..20u8 {
+            hold.transact(|db| db.put(b"t", &[n], &[round; 900])).expect("it is committed");
+        }
+        hold.checkpoint().expect("it is taken");
+    }
+    let (_, previous) = hold.lock_file().checkpoints();
+    for n in 0..40u8 {
+        hold.transact(|db| db.put(b"t", &[n % 20], &[n; 900])).expect("it is committed");
+    }
+    let key = |seq: Seq| u64::from_le_bytes(seq.to_bytes());
+    let waiting: Vec<_> = hold.tree().space().queued().map(|(commit, _)| commit).collect();
+    let newest = key(hold.lock_file().committed());
+    assert!(waiting.iter().all(|commit| *commit > key(previous)), "{waiting:?} with {previous:?} held");
+    // And what commits after it and before the newest stopped using waits too: held back by it alone, since
+    // nothing else in this process holds anything.
+    assert!(waiting.iter().any(|commit| *commit < newest), "{waiting:?}: nothing is held back by {previous:?}");
+}
+
+#[test]
+fn with_one_checkpoint_it_is_held_itself() {
+    let (_machine, mut hold) = made();
+    for n in 0..20u8 {
+        hold.transact(|db| db.put(b"t", &[n], &[0; 900])).expect("it is committed");
+    }
+    let only = hold.checkpoint().expect("it is taken").expect("there is something newer");
+    for n in 0..40u8 {
+        hold.transact(|db| db.put(b"t", &[n % 20], &[n; 900])).expect("it is committed");
+    }
+    let key = |seq: Seq| u64::from_le_bytes(seq.to_bytes());
+    let newest = key(hold.lock_file().committed());
+    let waiting: Vec<_> = hold.tree().space().queued().map(|(commit, _)| commit).collect();
+    assert!(waiting.iter().all(|commit| *commit > key(only)), "{waiting:?} with {only:?} held");
+    assert!(waiting.iter().any(|commit| *commit < newest), "{waiting:?}: nothing is held back by {only:?}");
+}
