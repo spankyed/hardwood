@@ -1,0 +1,16 @@
+[package]
+name = "hardwood"
+description = "The door: a database in a directory, written in commits of nested units, read by snapshots, durable when asked"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hardwood-format = { path = "../format" }
+hardwood-kernel = { path = "../kernel" }
+hardwood-sys = { path = "../sys" }
+
+[lints]
+workspace = true

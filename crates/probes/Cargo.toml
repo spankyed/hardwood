@@ -21,6 +21,10 @@ undocumented_unsafe_blocks = "deny"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
+# The kernel on the real system, killed at each of its steps (`src/dying.rs`): Unix so far, as `hardwood-sys` is.
+hardwood-format = { path = "../format" }
+hardwood-kernel = { path = "../kernel" }
+hardwood-sys = { path = "../sys" }
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.61.2"
