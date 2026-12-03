@@ -914,6 +914,50 @@ fn a_spill_whose_branches_give_way_frees_what_it_wrote_for_them() {
     assert_eq!(db.count(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(10));
 }
 
+/// A write abandoned before any commit has said anything of the space: followed from nothing, the space is as a new
+/// file's, and nothing the write spilled is taken from it.
+#[test]
+fn a_write_abandoned_before_the_first_commit_leaves_a_new_file_s_space() {
+    let mut db = made(Sim::new());
+    let end = db.store().end();
+    db.set_bound(0);
+    db.begin().expect("no write is open");
+    for n in 0..400_u32 {
+        db.put(b"t", &n.to_be_bytes(), &[7; 100]).expect("it is put");
+    }
+    assert!(!db.spilled_pages().is_empty() && db.store().end() > end, "it spilled");
+    db.abandon();
+    assert!(db.is_abandoned());
+    db.follow(Seq::NONE, None, None).expect("it follows");
+    assert_eq!(db.dropped().count(), 0);
+    assert!(!db.is_abandoned());
+    assert_eq!(db.store().end(), end);
+    assert_eq!((db.space().free().count(), db.space().queued().count()), (0, 0));
+    db.begin().expect("no write is open");
+    db.put(b"t", b"k", b"v").expect("it is put");
+    db.commit().expect("it is committed");
+    assert_eq!(db.verify(Seq::NONE), Ok(()));
+}
+
+/// The same of a file whose commits dropped what nothing has read since: followed from nothing, nothing waits.
+#[test]
+fn followed_from_nothing_after_a_write_abandoned_nothing_dropped_waits() {
+    let mut db = made(Sim::new());
+    db.begin().expect("no write is open");
+    for n in 0..20_000_u32 {
+        db.put(b"t", &n.to_be_bytes(), &[7; 100]).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    db.begin().expect("no write is open");
+    db.drop_tree(b"t").expect("it is dropped");
+    db.commit().expect("it is committed");
+    assert!(db.dropped().count() > 0, "what was dropped is yet to be read");
+    db.begin().expect("no write is open");
+    db.abandon();
+    db.follow(Seq::NONE, None, None).expect("it follows");
+    assert_eq!((db.dropped().count(), db.space().queued().count(), db.space().free().count()), (0, 0, 0));
+}
+
 /// A write into one new tree holds it in memory as one leaf, however many rows it is: it is spilled as its rows pass
 /// the bound, in order or scattered, of puts or of rows read back to be changed, and no more than an eighth of the
 /// bound and one operation late.

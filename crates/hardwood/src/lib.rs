@@ -26,7 +26,7 @@
 
 #![cfg(any(unix, windows))]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Bound;
@@ -38,6 +38,7 @@ pub use hardwood_format::seq::Seq;
 pub use hardwood_kernel::commit::Durability;
 use hardwood_kernel::commit::{self, Hold};
 use hardwood_kernel::journal::LEAST;
+pub use hardwood_kernel::tracked::Ranges;
 use hardwood_kernel::tree::{self, At, Db as Tree};
 use hardwood_sys::{Directory, Handle};
 
@@ -46,6 +47,16 @@ use hardwood_sys::{Directory, Handle};
 pub enum Error {
     /// A tree's name begins with a zero byte, which is the kernel's own.
     Reserved,
+    /// A feed consumer's cursor is not where it was read: a recovery lost it, with what was derived beside it, or
+    /// another of the same consumer moved it. The write is given up, and the consumer reads again from the cursor
+    /// there is.
+    CursorMoved,
+    /// A feed consumer's cursor would be put at a commit that is not of the history the write builds on: a recovery
+    /// lost it, or it is not made. The write is given up, and the consumer reads again from the cursor there is.
+    NotInHistory {
+        /// Which.
+        seq: Seq,
+    },
     /// What the tree refused, or could not read.
     Tree(tree::Error),
     /// What the kernel refused: a commit whose outcome is unknown, a value too large, a database that does not
@@ -59,6 +70,8 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Reserved => write!(f, "a tree's name begins with a zero byte, which is the kernel's own"),
+            Error::CursorMoved => write!(f, "a consumer's cursor is not where it was read"),
+            Error::NotInHistory { seq } => write!(f, "commit {seq:?} is not of the history the write builds on"),
             Error::Tree(error) => write!(f, "{error:?}"),
             Error::Kernel(error) => write!(f, "{error}"),
             Error::Io(kind) => write!(f, "{kind}"),
@@ -70,7 +83,11 @@ impl std::error::Error for Error {}
 
 impl From<tree::Error> for Error {
     fn from(error: tree::Error) -> Error {
-        Error::Tree(error)
+        match error {
+            tree::Error::CursorMoved => Error::CursorMoved,
+            tree::Error::NotInHistory { seq } => Error::NotInHistory { seq },
+            error => Error::Tree(error),
+        }
     }
 }
 
@@ -101,6 +118,60 @@ const ALL: (Bound<Vec<u8>>, Bound<Vec<u8>>) = (Bound::Unbounded, Bound::Unbounde
 
 fn named(tree: &[u8]) -> Result<(), Error> {
     if tree.first() == Some(&0) { Err(Error::Reserved) } else { Ok(()) }
+}
+
+// The reads a snapshot and a write both have, of the tree as `at` has it: a tree that is not there reads as empty.
+
+fn get(db: &mut Tree<Handle>, at: At, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    named(tree)?;
+    match db.get(at, tree, key) {
+        Err(tree::Error::NoSuchTree) => Ok(None),
+        got => Ok(got?),
+    }
+}
+
+fn scan(
+    db: &mut Tree<Handle>,
+    at: At,
+    tree: &[u8],
+    range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+    reverse: bool,
+    limit: usize,
+) -> Result<Vec<Row>, Error> {
+    named(tree)?;
+    match db.scan(at, tree, range, reverse, limit) {
+        Err(tree::Error::NoSuchTree) => Ok(Vec::new()),
+        rows => Ok(rows?),
+    }
+}
+
+fn count_in(
+    db: &mut Tree<Handle>,
+    at: At,
+    tree: &[u8],
+    range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+) -> Result<u64, Error> {
+    named(tree)?;
+    match db.count(at, tree, range) {
+        Err(tree::Error::NoSuchTree) => Ok(0),
+        count => Ok(count?),
+    }
+}
+
+fn rank(db: &mut Tree<Handle>, at: At, tree: &[u8], key: &[u8]) -> Result<u64, Error> {
+    named(tree)?;
+    match db.rank(at, tree, key) {
+        Err(tree::Error::NoSuchTree) => Ok(0),
+        rank => Ok(rank?),
+    }
+}
+
+fn select(db: &mut Tree<Handle>, at: At, tree: &[u8], n: u64) -> Result<Option<Row>, Error> {
+    named(tree)?;
+    match db.select(at, tree, n) {
+        Err(tree::Error::NoSuchTree) => Ok(None),
+        row => Ok(row?),
+    }
 }
 
 /// The write that is open, as the closure given to [`Db::write`] has it.
@@ -145,11 +216,99 @@ impl Tx<'_> {
     ///
     /// As [`Tx::put`].
     pub fn get(&mut self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        named(tree)?;
-        match self.tree.get(At::Writing, tree, key) {
-            Err(tree::Error::NoSuchTree) => Ok(None),
-            got => Ok(got?),
-        }
+        get(self.tree, At::Writing, tree, key)
+    }
+
+    /// The rows of `tree` in `range`, as the write has them, in order or the reverse, at most `limit` of them: what
+    /// a feed consumer told it is behind rebuilds from, in the write that stores its cursor.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn scan(
+        &mut self,
+        tree: &[u8],
+        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Vec<Row>, Error> {
+        scan(self.tree, At::Writing, tree, range, reverse, limit)
+    }
+
+    /// How many keys `tree` has, as the write has them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn count(&mut self, tree: &[u8]) -> Result<u64, Error> {
+        self.count_in(tree, &ALL)
+    }
+
+    /// How many keys of `tree` are in `range`, as the write has them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn count_in(&mut self, tree: &[u8], range: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> Result<u64, Error> {
+        count_in(self.tree, At::Writing, tree, range)
+    }
+
+    /// How many keys of `tree` are before `key`, as the write has them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn rank(&mut self, tree: &[u8], key: &[u8]) -> Result<u64, Error> {
+        rank(self.tree, At::Writing, tree, key)
+    }
+
+    /// The row of `tree` with `n` before it, as the write has them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn select(&mut self, tree: &[u8], n: u64) -> Result<Option<Row>, Error> {
+        select(self.tree, At::Writing, tree, n)
+    }
+
+    /// Move the feed consumer `name`'s cursor from `after`, where it was read ([`Snap::cursor`]), to `seq`, in this
+    /// write: in the same commit as what it derived from the commits up to `seq`, so that each is processed once. The
+    /// journal after the oldest cursor is kept for it, up to a cap (`docs/design.md`, Retention).
+    ///
+    /// Refused, the write is to be given up, as an error answered from it does, and the consumer reads its cursor and
+    /// the commits after it again: the commits it read before may have been lost by a recovery made under it, and its
+    /// own cursor with what it derived.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CursorMoved`] and [`Error::NotInHistory`], and what the tree refuses.
+    pub fn advance(&mut self, name: &[u8], after: Option<Seq>, seq: Seq) -> Result<(), Error> {
+        Ok(self.tree.advance(name, after, seq)?)
+    }
+
+    /// Whether the history this write builds on holds commit `seq`: not if a recovery lost it, as one made under
+    /// [`Db::write`] may have. A caller that derived what it writes from what it read of `seq` outside the write asks
+    /// this inside it, and answers an error if not, which gives the write up; a feed consumer's cursor asks it of
+    /// itself ([`Tx::advance`]).
+    ///
+    /// # Errors
+    ///
+    /// What the tree refuses.
+    pub fn holds(&mut self, seq: Seq) -> Result<bool, Error> {
+        Ok(self.tree.holds(seq)?)
+    }
+
+    /// The commit this write reads from: the newest as the write began, under the writer lock. A feed consumer
+    /// told it is behind ([`Db::changes`] answering nothing) rebuilds from the tree in this write and puts its
+    /// cursor here; the newest commit asked before the write may be older than what the write read, and a cursor
+    /// put there would have the rebuild processed again, while one put at the newest asked after a rebuild read
+    /// outside the write would pass commits unseen (`docs/design.md`, Retention).
+    ///
+    /// # Errors
+    ///
+    /// What the tree refuses.
+    pub fn reads_from(&self) -> Result<Seq, Error> {
+        Ok(self.tree.seq(At::Newest)?)
     }
 
     /// A nested unit: what `unit` does is kept if it answers `Ok`, and undone if it answers `Err`, and the write
@@ -195,11 +354,7 @@ impl Snap<'_> {
     ///
     /// [`Error::Reserved`], and what the tree refuses.
     pub fn get(&mut self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        named(tree)?;
-        match self.tree.get(At::Newest, tree, key) {
-            Err(tree::Error::NoSuchTree) => Ok(None),
-            got => Ok(got?),
-        }
+        get(self.tree, At::Newest, tree, key)
     }
 
     /// The rows of `tree` in `range`, in order or the reverse, at most `limit` of them.
@@ -214,11 +369,7 @@ impl Snap<'_> {
         reverse: bool,
         limit: usize,
     ) -> Result<Vec<Row>, Error> {
-        named(tree)?;
-        match self.tree.scan(At::Newest, tree, range, reverse, limit) {
-            Err(tree::Error::NoSuchTree) => Ok(Vec::new()),
-            rows => Ok(rows?),
-        }
+        scan(self.tree, At::Newest, tree, range, reverse, limit)
     }
 
     /// How many keys `tree` has: a seek, not a walk.
@@ -236,11 +387,7 @@ impl Snap<'_> {
     ///
     /// As [`Snap::get`].
     pub fn count_in(&mut self, tree: &[u8], range: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> Result<u64, Error> {
-        named(tree)?;
-        match self.tree.count(At::Newest, tree, range) {
-            Err(tree::Error::NoSuchTree) => Ok(0),
-            count => Ok(count?),
-        }
+        count_in(self.tree, At::Newest, tree, range)
     }
 
     /// How many keys of `tree` are before `key`: its offset.
@@ -249,11 +396,33 @@ impl Snap<'_> {
     ///
     /// As [`Snap::get`].
     pub fn rank(&mut self, tree: &[u8], key: &[u8]) -> Result<u64, Error> {
+        rank(self.tree, At::Newest, tree, key)
+    }
+
+    /// Whether the keys of `tree` in `range` may hold other than they held as of commit `since`, by the stamps:
+    /// no only where they cannot. A watch that fell behind the journal asks this of each of its ranges.
+    ///
+    /// # Errors
+    ///
+    /// As [`Snap::get`].
+    pub fn changed_since(
+        &mut self,
+        tree: &[u8],
+        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+        since: Seq,
+    ) -> Result<bool, Error> {
         named(tree)?;
-        match self.tree.rank(At::Newest, tree, key) {
-            Err(tree::Error::NoSuchTree) => Ok(0),
-            rank => Ok(rank?),
-        }
+        Ok(self.tree.changed_since(At::Newest, tree, range, since)?)
+    }
+
+    /// The feed consumer `name`'s cursor: the last commit it processed, if it has one.
+    ///
+    /// # Errors
+    ///
+    /// What the tree refuses.
+    pub fn cursor(&mut self, name: &[u8]) -> Result<Option<Seq>, Error> {
+        let cursors = self.tree.cursors(At::Newest)?;
+        Ok(cursors.into_iter().find(|(held, _)| held == name).map(|(_, seq)| seq))
     }
 
     /// The row of `tree` with `n` before it: the row at an offset.
@@ -262,11 +431,7 @@ impl Snap<'_> {
     ///
     /// As [`Snap::get`].
     pub fn select(&mut self, tree: &[u8], n: u64) -> Result<Option<Row>, Error> {
-        named(tree)?;
-        match self.tree.select(At::Newest, tree, n) {
-            Err(tree::Error::NoSuchTree) => Ok(None),
-            row => Ok(row?),
-        }
+        select(self.tree, At::Newest, tree, n)
     }
 }
 
@@ -285,6 +450,27 @@ impl fmt::Debug for Db {
 struct Inner {
     dir: PathBuf,
     hold: RefCell<Hold<Directory>>,
+    /// Whether this thread has committed to it since it opened it.
+    wrote: Cell<bool>,
+    /// What the last checkpoint a write took was refused with, if it was.
+    checkpoint_failed: RefCell<Option<Error>>,
+}
+
+impl Drop for Inner {
+    /// A clean close ends in a checkpoint, so that the next open finds nothing to replay (`docs/design.md`,
+    /// Recovery): taken by a thread that wrote, of the newest commit, if no checkpoint as new is there. It never
+    /// waits for a writer: a process that is writing checkpoints in its turn, and a close that waited would hang
+    /// with it. One not taken, or that fails, leaves the journal to be replayed, which is what a close that was not
+    /// clean leaves; and a thread that is unwinding takes none.
+    fn drop(&mut self) {
+        let hold = self.hold.get_mut();
+        if self.wrote.get()
+            && !std::thread::panicking()
+            && hold.lock_file().committed() > hold.lock_file().checkpoints().0
+        {
+            let _ = hold.checkpoint_unless_writing();
+        }
+    }
 }
 
 thread_local! {
@@ -341,7 +527,12 @@ impl Db {
         if let Some(inner) = OPEN.with(|open| open.borrow().get(&key).and_then(Weak::upgrade)) {
             return Ok(Db { inner });
         }
-        let inner = Rc::new(Inner { dir: dir.to_path_buf(), hold: RefCell::new(attach(dir)?) });
+        let inner = Rc::new(Inner {
+            dir: dir.to_path_buf(),
+            hold: RefCell::new(attach(dir)?),
+            wrote: Cell::new(false),
+            checkpoint_failed: RefCell::new(None),
+        });
         OPEN.with(|open| open.borrow_mut().insert(key, Rc::downgrade(&inner)));
         Ok(Db { inner })
     }
@@ -370,6 +561,9 @@ impl Db {
     /// One commit of what `write` does, answered with what it answered. An error from `write` gives the write
     /// up, and is answered as it is.
     ///
+    /// A session that needs it is recovered first, and the recovery may lose commits that were not durable. What the
+    /// caller read outside `write` may have been of one, and a caller that minds asks of it inside ([`Tx::holds`]).
+    ///
     /// # Errors
     ///
     /// What `write` answered; and what the kernel refused, after recovering a poisoned session and attaching
@@ -387,13 +581,30 @@ impl Db {
                 })
             });
             match made {
-                Ok((seq, answer)) => return Ok((answer, Commit { seq })),
+                Ok((seq, answer)) => {
+                    self.inner.wrote.set(true);
+                    // Backpressure (`docs/design.md`): a checkpoint forced once the journal or the pages waiting
+                    // pass a bound, in the write that passed it. The commit is made whatever it answers, so what it
+                    // was refused with is kept to be asked for.
+                    let mut hold = self.inner.hold.borrow_mut();
+                    if hold.wants_checkpoint() {
+                        *self.inner.checkpoint_failed.borrow_mut() = hold.checkpoint().err().map(Error::from);
+                    }
+                    return Ok((answer, Commit { seq }));
+                }
                 Err(_) if failed.is_some() => return Err(failed.expect("it failed")),
                 Err(refused) if write.is_some() => self.mend(&refused).map_err(E::from)?,
                 Err(refused) => return Err(E::from(refused.into())),
             }
         }
         Err(E::from(Error::Kernel(commit::Error::Poisoned)))
+    }
+
+    /// What the last checkpoint one of this thread's writes took was refused with, if it was: the commit was made
+    /// all the same, and the journal is kept until one is taken. Nothing once one is taken.
+    #[must_use]
+    pub fn checkpoint_failed(&self) -> Option<Error> {
+        self.inner.checkpoint_failed.borrow().clone()
     }
 
     /// Read one snapshot, and answer with what `read` answered and the number of the commit it read: what is let
@@ -404,6 +615,29 @@ impl Db {
     /// What `read` answered; [`commit::Error::Expired`] as [`Error::Kernel`] if the snapshot expired under it; and
     /// what the kernel refused, after recovering and attaching again.
     pub fn read<T, E: From<Error>>(&self, read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>) -> Result<(T, Seq), E> {
+        self.read_as(false, read).map(|(answer, seq, _)| (answer, seq))
+    }
+
+    /// Read one snapshot as [`Db::read`] does, and answer also with every range the read touched
+    /// (`docs/design.md`, Tracked reads): a watch is those ranges and the commit read. It is stale once a commit
+    /// after that one says it changed a range that meets one of them ([`Db::changes`]), or, for a watch that fell
+    /// behind the journal, once the stamps say so ([`Snap::changed_since`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::read`].
+    pub fn read_tracked<T, E: From<Error>>(
+        &self,
+        read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>,
+    ) -> Result<(T, Seq, Ranges), E> {
+        self.read_as(true, read).map(|(answer, seq, ranges)| (answer, seq, ranges.unwrap_or_default()))
+    }
+
+    fn read_as<T, E: From<Error>>(
+        &self,
+        tracked: bool,
+        read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>,
+    ) -> Result<(T, Seq, Option<Ranges>), E> {
         let mut reader = None;
         for _ in 0..AGAIN {
             let started = self.inner.hold.borrow_mut().read();
@@ -417,20 +651,44 @@ impl Db {
         }
         let Some(mut reader) = reader else { return Err(E::from(Error::Kernel(commit::Error::Poisoned))) };
         let mut failed = None;
+        let mut touched = None;
         let answer = reader.read(|tree| {
+            if tracked {
+                tree.track();
+            }
             let from = tree.store().pages_read();
-            read(&mut Snap { tree, from }).map_err(|error| {
+            let answer = read(&mut Snap { tree, from }).map_err(|error| {
                 failed = Some(error);
                 tree::Error::NoWrite
-            })
+            });
+            touched = tree.tracked();
+            answer
         });
         match answer {
-            Ok(answer) => Ok((answer, reader.seq())),
+            Ok(answer) => Ok((answer, reader.seq(), touched)),
             // Expired, the snapshot's pages may have been used again under it, and what the caller made of them,
             // its own error included, is not answered.
             Err(commit::Error::Expired) => Err(E::from(Error::Kernel(commit::Error::Expired))),
             Err(refused) => Err(failed.unwrap_or_else(|| E::from(refused.into()))),
         }
+    }
+
+    /// Each commit published after `after`, in order, with the ranges it says it changed, every process's alike:
+    /// what a watch is held to. Nothing if the journal no longer holds every commit after `after`: a watch that fell
+    /// that far behind asks the stamps instead, and a feed consumer rebuilds.
+    ///
+    /// # Errors
+    ///
+    /// What the kernel refused, after recovering and attaching again.
+    pub fn changes(&self, after: Seq) -> Result<Option<Vec<(Seq, Ranges)>>, Error> {
+        for _ in 0..AGAIN {
+            let read = self.inner.hold.borrow_mut().changes(after);
+            match read {
+                Ok(changes) => return Ok(changes),
+                Err(refused) => self.mend(&refused)?,
+            }
+        }
+        Err(Error::Kernel(commit::Error::Poisoned))
     }
 
     /// Whether the commit of `seq` is durable, lost, or not yet either.

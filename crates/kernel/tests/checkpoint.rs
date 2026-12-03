@@ -129,6 +129,152 @@ fn with_one_checkpoint_it_is_held_itself() {
     assert!(waiting.iter().any(|commit| *commit < newest), "{waiting:?}: nothing is held back by {only:?}");
 }
 
+/// A checkpoint is due once the journal since the newest one passes the bound, or once the pages waiting for one
+/// do (`docs/design.md`, Backpressure): a range delete of a large tree is a short record and frees a great many.
+#[test]
+fn a_checkpoint_is_due_past_the_bound_of_journal_or_of_pages_waiting() {
+    use std::ops::Bound;
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    assert!(!hold.wants_checkpoint());
+    let mut due = 0;
+    for n in 0..60u32 {
+        hold.transact(|db| db.put(b"t", &n.to_be_bytes(), &[1; 300 << 10]).map(|_| ())).expect("it is committed");
+        due += usize::from(hold.wants_checkpoint());
+    }
+    // 18 MiB of journal since there was no checkpoint, measured by its segments: due before the last commits, and
+    // not from the first.
+    assert!(due > 0 && due < 30, "due at {due} of 60");
+    hold.checkpoint().expect("it is taken");
+    hold.transact(|db| db.put(b"u", b"k", b"v").map(|_| ())).expect("it is committed");
+    hold.checkpoint().expect("it is taken");
+    assert!(!hold.wants_checkpoint(), "nothing gathered since");
+    // A short record that frees 18 MiB of pages.
+    hold.transact(|db| db.delete_range(b"t", &(Bound::Unbounded, Bound::Unbounded)).map(|_| ())).expect("committed");
+    assert!(hold.wants_checkpoint(), "the pages waiting pass the bound");
+}
+
+/// The bytes of journal from the record of the newest checkpoint's commit to the tail, as the lock file says them.
+fn gathered(hold: &Hold<Process>) -> u64 {
+    let lock = hold.lock_file();
+    let (tail, (from, _)) = (lock.words(lock.state().in_use).tail, lock.checkpoint_places());
+    (tail.segment * LEAST + tail.at) - (from.segment * LEAST + from.at)
+}
+
+/// Commits that free next to nothing, each of a tree of its own: a checkpoint is due by the journal alone, from the
+/// newest checkpoint's record and not the one before's, to the byte; and is not due again once it is taken.
+#[test]
+fn a_checkpoint_is_due_by_the_journal_alone_to_the_byte() {
+    use hardwood_kernel::commit::BACKPRESSURE;
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let mut n = 0_u32;
+    let mut put = |hold: &mut Hold<Process>, size: usize| {
+        n += 1;
+        hold.transact(|db| db.put(format!("t{n}").as_bytes(), b"k", &vec![1; size]).map(|_| ()))
+            .expect("it is committed");
+    };
+    for _ in 0..3 {
+        // A place well into its segment, which is not gathered since.
+        put(&mut hold, 700 << 10);
+        hold.checkpoint().expect("it is taken");
+        assert!(!hold.wants_checkpoint());
+        loop {
+            let due = hold.wants_checkpoint();
+            let waiting: u64 = hold.tree().space().queued().map(|(_, (_, pages))| pages).sum();
+            assert!(waiting * u64::from(PAGE) < BACKPRESSURE / 4, "{waiting} pages wait");
+            assert_eq!(due, gathered(&hold) >= BACKPRESSURE, "{} bytes gathered", gathered(&hold));
+            if due {
+                break;
+            }
+            put(&mut hold, 150 << 10);
+        }
+    }
+}
+
+/// Of a large file the bound is a quarter of it: what would be due of a small one is not.
+#[test]
+fn the_bound_of_a_large_file_is_a_quarter_of_it() {
+    use hardwood_kernel::commit::BACKPRESSURE;
+    use hardwood_kernel::system::File;
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let name = |n: u32| format!("t{n}").into_bytes();
+    for n in 0..110_u32 {
+        hold.transact(|db| db.put(&name(n), b"k", &vec![1; 900 << 10]).map(|_| ())).expect("it is committed");
+    }
+    hold.checkpoint().expect("it is taken");
+    let quarter = machine.process().data().expect("it is there").len() / 4;
+    assert!(quarter > BACKPRESSURE + (4 << 20), "the file is of {} MiB", quarter >> 18);
+    for n in 110..130_u32 {
+        hold.transact(|db| db.put(&name(n), b"k", &vec![1; 900 << 10]).map(|_| ())).expect("it is committed");
+        assert!(!hold.wants_checkpoint() || gathered(&hold) >= quarter, "{} gathered", gathered(&hold));
+    }
+    assert!(gathered(&hold) > BACKPRESSURE, "past what a small file's bound is");
+}
+
+/// What the commit a reader reads stopped using is not read by it: a checkpoint would give it back, and it is counted.
+#[test]
+fn what_the_commit_a_reader_holds_stopped_using_is_counted() {
+    use std::ops::Bound;
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    for n in 0..60u32 {
+        hold.transact(|db| db.put(b"t", &n.to_be_bytes(), &[1; 300 << 10]).map(|_| ())).expect("it is committed");
+    }
+    for n in 0..2u8 {
+        hold.checkpoint().expect("it is taken");
+        hold.transact(|db| db.put(b"u", &[n], b"v").map(|_| ())).expect("it is committed");
+    }
+    hold.transact(|db| db.delete_range(b"t", &(Bound::Unbounded, Bound::Unbounded)).map(|_| ())).expect("committed");
+    let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    let reader = other.read().expect("it reads the commit that deleted");
+    hold.transact(|db| db.put(b"u", b"after", b"v").map(|_| ())).expect("it is committed");
+    assert!(hold.wants_checkpoint());
+    drop(reader);
+}
+
+/// Pages freed wait for the checkpoint before the newest, so what passes the bound is due two checkpoints and no
+/// more; and what a reader holds is due none, since none would free it: a write is not made to sync the data file
+/// again and again for a reader that goes on reading. Once the reader is gone, what it held is counted.
+#[test]
+fn what_passed_the_bound_is_due_two_checkpoints_and_what_a_reader_holds_none() {
+    use std::ops::Bound;
+    for held in [false, true] {
+        let machine = Machine::new();
+        let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        for n in 0..60u32 {
+            hold.transact(|db| db.put(b"t", &n.to_be_bytes(), &[1; 300 << 10]).map(|_| ())).expect("it is committed");
+        }
+        // Twice, so that nothing from making it waits.
+        for n in 0..2u8 {
+            hold.checkpoint().expect("it is taken");
+            hold.transact(|db| db.put(b"u", &[n], b"v").map(|_| ())).expect("it is committed");
+        }
+        assert!(!hold.wants_checkpoint(), "held {held}: nothing gathered");
+        let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+        let reader = held.then(|| other.read().expect("it reads"));
+        hold.transact(|db| db.delete_range(b"t", &(Bound::Unbounded, Bound::Unbounded)).map(|_| ()))
+            .expect("committed");
+        let write = |hold: &mut Hold<Process>, n: u8| {
+            let due = hold.wants_checkpoint();
+            if due {
+                hold.checkpoint().expect("it is taken");
+            }
+            hold.transact(|db| db.put(b"u", &[n], b"w").map(|_| ())).expect("it is committed");
+            due
+        };
+        let due: Vec<bool> = (0..20).map(|n| write(&mut hold, n)).collect();
+        let taken = due.iter().filter(|due| **due).count();
+        assert_eq!(taken, if held { 0 } else { 2 }, "held {held}: {due:?}");
+        if held {
+            drop(reader);
+            hold.transact(|db| db.put(b"u", b"after", b"w").map(|_| ())).expect("it is committed");
+            assert!(hold.wants_checkpoint(), "what the reader held is counted once it is gone");
+        }
+    }
+}
+
 /// A process joins, again and again, while another commits and checkpoints, which deletes segments, the two
 /// interleaved at every call in an order a seed draws: a segment found and then deleted before it is opened was
 /// trimmed, and a join is not refused for it. The journal found so is read through to every commit published

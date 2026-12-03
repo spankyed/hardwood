@@ -478,6 +478,8 @@ pub struct Db<F: File> {
     bound: usize,
     /// What reads have touched, if they are being tracked.
     tracking: Option<Ranges>,
+    /// Whether a write was abandoned and no commit has been followed since.
+    abandoned: bool,
     /// How many bytes have been brought into memory, put or read there, since what a write has was last counted.
     brought: usize,
 }
@@ -646,6 +648,7 @@ impl<F: File> Db<F> {
             floor: None,
             bound: BOUND,
             tracking: None,
+            abandoned: false,
             brought: 0,
         })
     }
@@ -673,6 +676,7 @@ impl<F: File> Db<F> {
             floor: None,
             bound: BOUND,
             tracking: None,
+            abandoned: false,
             brought: 0,
         })
     }
@@ -809,6 +813,14 @@ impl<F: File> Db<F> {
         self.space.release(key(oldest));
     }
 
+    /// How many pages wait to be given out again that no reader holds, `oldest` being the oldest commit a reader
+    /// holds: what checkpoints alone are waited for.
+    #[must_use]
+    pub fn waiting(&self, oldest: Option<Seq>) -> u64 {
+        let freed = |commit: u64| oldest.is_none_or(|oldest| commit <= key(oldest));
+        self.space.queued().filter(|(commit, _)| freed(*commit)).map(|(_, (_, pages))| pages).sum()
+    }
+
     /// Hold back, from outside this process, every commit from `floor` on: what it reads is not freed. The
     /// checkpoint before the newest, which a recovery may start from, is held so. None holds nothing back.
     pub fn hold_back(&mut self, floor: Option<Seq>) {
@@ -825,6 +837,21 @@ impl<F: File> Db<F> {
         // What it spilled is its own, and nothing else knows of it.
         write.spilled.iter().for_each(|page| self.space.give((*page, 1)));
         Ok(())
+    }
+
+    /// Let go of the write that is open, if one is, wherever in it whoever made it stopped: a panic, the caller's
+    /// or the kernel's own, may have left the space half changed, so nothing of it is put back. The next commit
+    /// followed is followed whatever its number, and the space is loaded from what it says
+    /// ([`Db::is_abandoned`]).
+    pub fn abandon(&mut self) {
+        self.write = None;
+        self.abandoned = true;
+    }
+
+    /// Whether a write was abandoned and no commit has been followed since: nothing is built on the space as it is.
+    #[must_use]
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned
     }
 
     /// Have a write spill what it has in memory once it has more than `bound` pages' worth there.
@@ -1958,18 +1985,44 @@ impl<F: File> Db<F> {
     /// What reading a page refuses, which is a page that is not what its parent says: [`Error::Store`] with what
     /// the store found, and [`Error::NotTheTree`].
     pub fn verify(&mut self, since: Seq) -> Result<(), Error> {
+        self.verified(since, Seq::NONE)
+    }
+
+    /// Write again every page the newest commit reaches that is stamped after `since` and not after `to`, with what it
+    /// spills, and what the commit says of the space if the commit is not after `to`: each read back and held to what
+    /// its parent says, all of it, whatever this process had believed of it. The bytes are those that are there.
+    ///
+    /// # Errors
+    ///
+    /// What a page or a spill that is not what its parent says answers, and what the store refuses.
+    pub fn write_again(&mut self, since: Seq, to: Seq) -> Result<(), Error> {
+        self.forget();
+        self.verified(since, to)?;
+        let commit = self.commits[self.commits.len() - 1];
+        match commit.space {
+            Some(space) if commit.seq <= to => {
+                let bytes = self.spilled(&space)?;
+                Ok(self.store.write_spilled(space.page, &bytes)?)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn verified(&mut self, since: Seq, again: Seq) -> Result<(), Error> {
         let commit = self.commits[self.commits.len() - 1];
         let Some(catalog) = commit.catalog else { return Ok(()) };
-        self.verify_under(&catalog.child, commit.height, since)?;
+        self.verify_under(&catalog.child, commit.height, since, again)?;
         for name in self.trees(At::Newest)? {
             if let Some(Tree { root: Some(Node::Page(root)), height, .. }) = self.committed(commit, &name)? {
-                self.verify_under(&root.child, height, since)?;
+                self.verify_under(&root.child, height, since, again)?;
             }
         }
         Ok(())
     }
 
-    fn verify_under(&mut self, child: &Child, level: u8, since: Seq) -> Result<(), Error> {
+    /// Every page under a child stamped after `since`, held to what its parent says, with what it spills; and those
+    /// not stamped after `again` written again.
+    fn verify_under(&mut self, child: &Child, level: u8, since: Seq, again: Seq) -> Result<(), Error> {
         if child.stamp <= since {
             return Ok(());
         }
@@ -1992,11 +2045,18 @@ impl<F: File> Db<F> {
             (Kind::Leaf, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
             (Kind::Branch, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
         }
+        let written = child.stamp <= again;
+        if written {
+            self.store.write(child.page, &bytes)?;
+        }
         for spill in &spills {
-            self.spilled(spill)?;
+            let bytes = self.spilled(spill)?;
+            if written {
+                self.store.write_spilled(spill.page, &bytes)?;
+            }
         }
         for child in &children {
-            self.verify_under(child, level - 1, since)?;
+            self.verify_under(child, level - 1, since, again)?;
         }
         Ok(())
     }
@@ -2013,7 +2073,13 @@ impl<F: File> Db<F> {
         }
         if let Some(space) = space {
             self.adopt_space(space)?;
+        } else if self.abandoned {
+            // No commit has said anything of the space: nothing is given out but the header's page.
+            self.store.given_out(1)?;
+            self.space = Space::new();
+            self.dropped.clear();
         }
+        self.abandoned = false;
         let (catalog, height) = catalog.map_or((None, 0), |(child, height)| (Some(Under::new(child, &[])), height));
         self.commits.push(Commit { seq, catalog, height, space });
         Ok(())

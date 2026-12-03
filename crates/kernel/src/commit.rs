@@ -54,7 +54,7 @@ use crate::journal::{self, Journal, Place};
 use crate::lockfile::{LockFile, WAKE, Words};
 use crate::readers::{self, Started};
 use crate::store;
-use crate::system::{Fault, How, Lock, Shared, System};
+use crate::system::{Fault, File, How, Lock, Shared, System};
 use crate::tracked;
 use crate::tree::{self, At, Db};
 
@@ -197,7 +197,7 @@ struct Replayed<S: System> {
 }
 
 /// What opening makes of a system: the lock file, the journal and the tree, and the session's epoch.
-type Parts<S> = (LockFile<<S as System>::Shared>, Journal<<S as System>::File>, Db<<S as System>::File>, u32);
+type Parts<S> = (LockFile<<S as System>::Shared>, Journal<<S as System>::File>, Db<<S as System>::File>, u32, Seq);
 
 /// The checkpoint whose tree is held: the one before the newest, which a recovery whose newest does not verify
 /// starts from. With no checkpoint before the newest, the newest itself, which becomes the one before when the next
@@ -222,6 +222,11 @@ pub struct Hold<S: System> {
     blocks: u32,
     /// How many segments behind its tail the journal is kept for the feed's consumers, at most.
     feed_cap: u64,
+    /// The newest commit a page of which may have been written before this process opened its descriptor of the data
+    /// file: what a failed write-back of may not be told to it. It vouches for the pages of later ones.
+    opened_after: Seq,
+    /// The oldest commit a reader held when this process last looked, as it last began a write.
+    oldest_reader: Option<Seq>,
     /// The generation this process attached under. Once the lock file's has moved, a recovery has run with this
     /// process attached, and it is expired: it neither reads nor writes, and attaches again.
     attached: u64,
@@ -229,6 +234,9 @@ pub struct Hold<S: System> {
 
 /// How many segments behind its tail the journal is kept for the feed's consumers unless it is set.
 pub const FEED_CAP: u64 = 64;
+
+/// The least that forces a checkpoint, in bytes of journal or of pages waiting for one: v1's 16 MiB.
+pub const BACKPRESSURE: u64 = 16 << 20;
 
 /// How long a reader's lease is unless it is set: thirty seconds.
 pub const LEASE: u64 = 30_000;
@@ -252,11 +260,22 @@ impl<S: System> Hold<S> {
         let made = Self::made(&mut system, page_size, database, segment, epoch);
         let own = made.is_ok().then(|| system.lock(Lock::Own, How::Exclusive, true));
         let _ = system.unlock(Lock::Recovery);
-        let (lock, journal, tree, epoch) = made?;
+        let (lock, journal, tree, epoch, opened_after) = made?;
         own.transpose()?;
         let attached = lock.generation().number;
-        let mut hold =
-            Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, feed_cap: FEED_CAP, attached };
+        let mut hold = Hold {
+            system,
+            lock,
+            journal,
+            tree,
+            epoch,
+            lease: LEASE,
+            blocks: 0,
+            feed_cap: FEED_CAP,
+            oldest_reader: None,
+            opened_after,
+            attached,
+        };
         hold.begin_epoch(epoch, None)?;
         Ok(hold)
     }
@@ -286,7 +305,8 @@ impl<S: System> Hold<S> {
             space: None,
         };
         lock.write_words(0, &none);
-        Ok((lock, journal, tree, epoch))
+        // The file is this process's own making.
+        Ok((lock, journal, tree, epoch, Seq::NONE))
     }
 
     /// Begin the session's epoch: its epoch record, appended and synced before anything is committed in it, and
@@ -315,7 +335,10 @@ impl<S: System> Hold<S> {
         };
         let ended = (committed != Seq::NONE).then(|| (committed.epoch(), committed.place()));
         self.epoch_begun(epoch, ended)?;
-        Ok(self.lock.words(self.lock.state().in_use))
+        let copy = self.lock.words(self.lock.state().in_use);
+        // The epoch's commit was one, and the write's is another.
+        self.look(copy.committed)?;
+        Ok(copy)
     }
 
     /// Under the writer lock: the epoch record, made durable with every record before it, and the epoch commit,
@@ -410,7 +433,7 @@ impl<S: System> Hold<S> {
             true => Self::joined(&mut system, database, segment, 1),
             false => Self::recovered(&mut system, database, segment),
         });
-        let (lock, journal, tree, epoch) = match parts {
+        let (lock, journal, tree, epoch, opened_after) = match parts {
             Ok(parts) => parts,
             Err(refused) => {
                 let _ = system.unlock(Lock::Recovery);
@@ -423,13 +446,37 @@ impl<S: System> Hold<S> {
         own?;
         unlocked?;
         let attached = lock.generation().number;
-        let mut hold =
-            Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, feed_cap: FEED_CAP, attached };
-        // Joined a session whose sync has failed: the processes are there, and this one recovers it with them.
-        if hold.lock.generation().poisoned {
-            hold.recover()?;
+        let mut hold = Hold {
+            system,
+            lock,
+            journal,
+            tree,
+            epoch,
+            lease: LEASE,
+            blocks: 0,
+            feed_cap: FEED_CAP,
+            oldest_reader: None,
+            opened_after,
+            attached,
+        };
+        // Joined a session whose sync has failed: the processes are there, and this one recovers it with them. If
+        // another does as it waits, it joins the session as it is then, which may have failed again.
+        loop {
+            match hold.in_session() {
+                Ok(()) => return Ok(hold),
+                Err(Error::Expired) => {
+                    let generation = hold.lock.generation().number;
+                    (hold.lock, hold.journal, hold.tree, hold.epoch, hold.opened_after) =
+                        Self::joined(&mut hold.system, database, segment, 1)?;
+                    hold.attached = generation;
+                }
+                // Recovered by this process, or by another as it waited: which is asked again.
+                Err(_) => match hold.recover() {
+                    Ok(_) | Err(Error::Expired) => {}
+                    Err(refused) => return Err(refused),
+                },
+            }
         }
-        Ok(hold)
     }
 
     /// Whether any other process has the database open: one whose own lock, tried shared and without waiting, is
@@ -454,10 +501,22 @@ impl<S: System> Hold<S> {
     ///
     /// [`Error::NotLaidOut`], and what the system, the tree and the journal refuse.
     pub fn join(mut system: S, database: Database, segment: u64, epoch: u32) -> Result<Hold<S>, Error> {
-        let (lock, journal, tree, epoch) = Self::joined(&mut system, database, segment, epoch)?;
+        let (lock, journal, tree, epoch, opened_after) = Self::joined(&mut system, database, segment, epoch)?;
         system.lock(Lock::Own, How::Exclusive, true)?;
         let attached = lock.generation().number;
-        Ok(Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, feed_cap: FEED_CAP, attached })
+        Ok(Hold {
+            system,
+            lock,
+            journal,
+            tree,
+            epoch,
+            lease: LEASE,
+            blocks: 0,
+            feed_cap: FEED_CAP,
+            oldest_reader: None,
+            opened_after,
+            attached,
+        })
     }
 
     /// What a process that joins has: the lock file, the journal and the tree, and the session's epoch.
@@ -468,11 +527,15 @@ impl<S: System> Hold<S> {
         }
         let tree = Db::open(system.data()?)?;
         let mut journal = Journal::open(system, database, segment)?;
-        // The session's epoch is the lock file's, once its epoch record is there.
-        let epoch = lock.epoch().map_or(epoch, |(epoch, _)| epoch);
         // Outside the writer lock a record of the commit after the committed number may be written already.
         journal.since(lock.committed().next().unwrap_or(lock.committed()));
-        Ok((lock, journal, tree, epoch))
+        // Loaded after the descriptor is opened: what was newest as it was is no newer. And the commit that may have
+        // been in the middle of being made: the next, or the first of an epoch that is being begun.
+        let committed = lock.committed();
+        let next = committed.next().unwrap_or(Seq::new(committed.epoch() + 1, 1));
+        let begins = lock.epoch().map(|(epoch, _)| epoch).or_else(|| lock.pending_epoch()).unwrap_or(epoch);
+        let opened_after = if begins > committed.epoch() { next.max(Seq::new(begins, 1)) } else { next };
+        Ok((lock, journal, tree, epoch, opened_after))
     }
 
     /// Recover a database nobody has open, under the recovery lock (design.md, Recovery). It syncs nothing.
@@ -505,7 +568,8 @@ impl<S: System> Hold<S> {
         lock.recovered(lock.generation());
         // Every record read was written before this process opened the journal.
         journal.since(words.committed);
-        Ok((lock, journal, tree, epoch))
+        // What is stamped since the newest checkpoint this process wrote, replaying.
+        Ok((lock, journal, tree, epoch, Seq::NONE))
     }
 
     /// Recover the session after a failed sync, with every process still attached (design.md, Recovery because of
@@ -550,7 +614,7 @@ impl<S: System> Hold<S> {
         let (database, size) = (self.journal.database(), self.journal.size());
         let Replayed { journal, tree, words, checkpoints, places, epoch, .. } =
             Self::replayed(&mut self.system, database, size, Some(stands_on))?;
-        (self.journal, self.tree) = (journal, tree);
+        (self.journal, self.tree, self.opened_after) = (journal, tree, Seq::NONE);
         let lock = &self.lock;
         lock.write_words(1 - lock.state().in_use, &words);
         lock.switch();
@@ -590,15 +654,21 @@ impl<S: System> Hold<S> {
     ) -> Result<Replayed<S>, Error> {
         let mut journal = Journal::open(system, database, segment)?;
         let mut read: Vec<Read> = Vec::new();
+        // The tail is where the last transaction ended: the records of one its writer did not finish are written
+        // over, and never stepped past.
         let (tail, chain) = {
             let mut reading = journal.read();
+            let mut ended = reading.end();
             while let Some((_, record)) = reading.next(system)? {
                 let ops: Option<Vec<tree::Done>> = record.ops().map(|op| tree::Done::of(&op)).collect();
                 let (kind, epoch, durable) = (record.kind, record.epoch, record.durable);
-                let end = reading.end().0;
-                read.push(Read { end, kind, epoch, durable, ops: ops.unwrap_or_default() });
+                let end = reading.end();
+                if !matches!(kind, Kind::Part | Kind::Seal { .. }) {
+                    ended = end;
+                }
+                read.push(Read { end: end.0, kind, epoch, durable, ops: ops.unwrap_or_default() });
             }
-            reading.end()
+            ended
         };
         journal.at(tail, chain);
         // Each commit read, by its number, and where its record ends.
@@ -714,6 +784,24 @@ impl<S: System> Hold<S> {
     /// The journal, as this process has it.
     pub fn journal(&self) -> &Journal<S::File> {
         &self.journal
+    }
+
+    /// Whether a checkpoint is due (`docs/design.md`, Backpressure): the journal since the record of the newest
+    /// checkpoint's commit, or the pages that wait for a checkpoint to be given out again, past the larger of
+    /// [`BACKPRESSURE`] and a quarter of the data file. Of the newest commit this process follows. What a reader
+    /// holds is not counted, as of this process's last look: no checkpoint frees it, and counted it would have
+    /// every write take one for as long as the reader reads.
+    #[must_use]
+    pub fn wants_checkpoint(&self) -> bool {
+        let tail = self.lock.words(self.lock.state().in_use).tail;
+        let (from, _) = self.lock.checkpoint_places();
+        let journal =
+            (tail.segment.saturating_sub(from.segment) * self.journal.size() + tail.at).saturating_sub(from.at);
+        let store = self.tree.store();
+        let page = store.page_size() as u64;
+        let waiting = self.tree.waiting(self.oldest_reader) * page;
+        let bound = BACKPRESSURE.max(store.file().len() / 4);
+        journal >= bound || waiting >= bound
     }
 
     /// The lock file.
@@ -854,12 +942,34 @@ impl<S: System> Hold<S> {
         })
     }
 
-    /// Run `then` under the writer lock, and let it go whatever `then` answers: a process that lives lets go.
+    /// Run `then` under the writer lock, and let it go whatever `then` answers: a process that lives lets go, one
+    /// that unwinds included ([`Locked`]).
     fn locked<T>(&mut self, then: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
-        self.system.lock(Lock::Writer, How::Exclusive, true)?;
-        let answer = then(self);
+        Ok(self.locked_if(true, then)?.expect("a lock waited for is given"))
+    }
+
+    /// [`Hold::locked`], waiting for the lock or not: none, and nothing is run, if it is not waited for and another
+    /// process holds it.
+    fn locked_if<T>(
+        &mut self,
+        wait: bool,
+        then: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        if !self.system.lock(Lock::Writer, How::Exclusive, wait)? {
+            return Ok(None);
+        }
+        let mut locked = Locked { hold: self, unwinding: true };
+        let answer = then(locked.hold);
+        locked.unwinding = false;
+        drop(locked);
+        // What a tree could not read in a session that is to be recovered, or was, is not what is so: a page the
+        // system gave up on is found damaged by whoever reads it first.
+        let answer = answer.map_err(|refused| match refused {
+            Error::Tree(_) => self.in_session().err().unwrap_or(refused),
+            refused => refused,
+        });
         self.system.unlock(Lock::Writer)?;
-        answer
+        answer.map(Some)
     }
 
     /// Under the writer lock: refuse a poisoned session, mend what a dead writer left, and follow the commit the
@@ -872,8 +982,9 @@ impl<S: System> Hold<S> {
         if generation.number != self.attached {
             return Err(Error::Expired);
         }
-        // The session's epoch, as whoever began it says: what mend numbers the next commit in.
-        if let Some((epoch, _)) = self.lock.epoch() {
+        // The session's epoch is the lock file's, whoever began it, or the one to begin at its first write: what mend
+        // numbers the next commit in, and what a number is of this session or of one before by.
+        if let Some(epoch) = self.lock.epoch().map(|(epoch, _)| epoch).or_else(|| self.lock.pending_epoch()) {
             self.epoch = epoch;
         }
         if self.lock.state().in_progress {
@@ -881,14 +992,25 @@ impl<S: System> Hold<S> {
         }
         let copy = self.lock.words(self.lock.state().in_use);
         self.follow(&copy)?;
-        // Under the lock, with nothing in progress, every record written is of a commit the copy names or before.
+        // Under the lock, with nothing in progress, every record and every page written is of a commit the copy names
+        // or before, but for what a dead writer left, which nothing reaches.
         self.journal.since(copy.committed);
-        // The holders: the checkpoint a recovery may start from, and every reader, looked at once.
+        self.opened_after = self.opened_after.min(copy.committed);
+        self.look(copy.committed)?;
+        Ok(copy)
+    }
+
+    /// Hold back what is held: by the checkpoint a recovery may start from, and by every reader, each looked at once.
+    /// One look is for one commit, `newest` being the newest published, its root and its number stored: a reader that
+    /// starts after the look holds that or a newer one, so what `newest` does not use is free to the commit, and what
+    /// the commit stops using is not free to another before another look.
+    fn look(&mut self, newest: Seq) -> Result<(), Error> {
         let now = self.system.now();
-        let readers = readers::look(&mut self.system, self.blocks, copy.committed, now, self.lease)?;
+        let readers = readers::look(&mut self.system, self.blocks, newest, now, self.lease)?;
+        self.oldest_reader = readers;
         let floor = [held_checkpoint(self.lock.checkpoints()), readers].into_iter().flatten().min();
         self.tree.hold_back(floor);
-        Ok(copy)
+        Ok(())
     }
 
     /// Set how long a reader's lease is, in the system's milliseconds: what this process's writes give a reader
@@ -945,7 +1067,8 @@ impl<S: System> Hold<S> {
     /// Take a checkpoint of the newest commit, and say which commit it is of: none if a checkpoint as new is
     /// published already.
     ///
-    /// In design.md's steps: note the commit and its words under the writer lock; sync the data file; once the
+    /// In design.md's steps: note the commit and its words under the writer lock, and write again what this process
+    /// does not vouch for of the pages it reaches; sync the data file; once the
     /// commit is durable, under the writer lock and the in-progress word, append its checkpoint record; sync the
     /// journal through it, and publish it, if it is newer than the one published; and delete every segment wholly
     /// before the record of the commit of the checkpoint before it.
@@ -955,15 +1078,37 @@ impl<S: System> Hold<S> {
     /// [`Error::Poisoned`] if a sync fails, which poisons; [`Error::Unknown`] if the append is refused; and what
     /// the system and the journal refuse.
     pub fn checkpoint(&mut self) -> Result<Option<Seq>, Error> {
-        let noted = self.locked(Self::ready)?;
+        self.checkpoint_if(true)
+    }
+
+    /// [`Hold::checkpoint`], but never waiting for the writer lock: where another process holds it, the checkpoint
+    /// goes no further, and is left as one whose checkpointer died there, which blocks nobody and which the next
+    /// makes good. None if it was not published.
+    ///
+    /// # Errors
+    ///
+    /// As [`Hold::checkpoint`].
+    pub fn checkpoint_unless_writing(&mut self) -> Result<Option<Seq>, Error> {
+        self.checkpoint_if(false)
+    }
+
+    fn checkpoint_if(&mut self, wait: bool) -> Result<Option<Seq>, Error> {
+        let noted = self.locked_if(wait, |hold| {
+            let copy = hold.ready()?;
+            hold.write_again(&copy)?;
+            Ok(copy)
+        })?;
+        let Some(noted) = noted else { return Ok(None) };
         let seq = noted.committed;
         if self.tree.store_mut().sync().is_err() {
             self.lock.poison();
             return Err(Error::Poisoned);
         }
         // A checkpoint record is of a durable commit. A sync with nothing to do does nothing.
-        self.sync()?;
-        let appended = self.locked(|hold| {
+        if self.sync_if(wait)?.is_none() {
+            return Ok(None);
+        }
+        let appended = self.locked_if(wait, |hold| {
             let copy = hold.ready()?;
             if hold.lock.checkpoints().0 >= seq {
                 return Ok(false);
@@ -983,14 +1128,14 @@ impl<S: System> Hold<S> {
             hold.lock.clear();
             Ok(true)
         })?;
-        if !appended {
+        if appended != Some(true) {
             return Ok(None);
         }
         if self.journal.sync().is_err() {
             self.lock.poison();
             return Err(Error::Poisoned);
         }
-        let below = self.locked(|hold| {
+        let below = self.locked_if(wait, |hold| {
             let (newest, _) = hold.lock.checkpoints();
             let (newest_at, _) = hold.lock.checkpoint_places();
             if seq <= newest {
@@ -1001,14 +1146,31 @@ impl<S: System> Hold<S> {
             // The journal is kept from the record of the commit of the checkpoint before the newest.
             Ok((newest != Seq::NONE).then_some(newest_at.segment))
         })?;
+        let Some(below) = below else { return Ok(None) };
         if let Some(below) = below {
-            self.locked(|hold| {
+            self.locked_if(wait, |hold| {
                 hold.ready()?;
                 let below = hold.kept_for_cursors(below)?;
                 Ok(hold.journal.trim(&mut hold.system, below)?)
             })?;
         }
         Ok(Some(seq))
+    }
+
+    /// Under the writer lock, before a checkpoint of the commit `copy` names syncs the data file: what the commit
+    /// reaches that is stamped since the newest checkpoint and that this process does not vouch for, its descriptor
+    /// opened since, is written again through it, so that its sync is told if it is not written back. What cannot be
+    /// read back was given up on, and is a recovery's to make again.
+    fn write_again(&mut self, copy: &Words) -> Result<(), Error> {
+        let newest = self.lock.checkpoints().0;
+        if self.opened_after <= newest || copy.committed <= newest {
+            return Ok(());
+        }
+        if self.tree.write_again(newest, self.opened_after).is_err() {
+            self.lock.poison();
+            return Err(Error::Poisoned);
+        }
+        Ok(())
     }
 
     /// The segment below which a trim may delete, `below` being what the checkpoints allow, kept for the feed's
@@ -1060,7 +1222,13 @@ impl<S: System> Hold<S> {
     ///
     /// [`Error::Poisoned`] if the session is or if the sync failed, and what the system and the journal refuse.
     pub fn sync(&mut self) -> Result<Seq, Error> {
-        let (noted, to, from) = self.locked(|hold| {
+        Ok(self.sync_if(true)?.expect("a lock waited for is given"))
+    }
+
+    /// [`Hold::sync`], waiting for the writer lock or not: none, and nothing synced, if it is not waited for and
+    /// another process holds it.
+    fn sync_if(&mut self, wait: bool) -> Result<Option<Seq>, Error> {
+        let noted = self.locked_if(wait, |hold| {
             let copy = hold.ready()?;
             let (durable, from) = (hold.lock.durable(), hold.lock.durable_at());
             if durable >= copy.committed {
@@ -1076,7 +1244,8 @@ impl<S: System> Hold<S> {
             }
             Ok((copy.committed, copy.tail, Some(from)))
         })?;
-        let Some(from) = from else { return Ok(self.lock.durable()) };
+        let Some((noted, to, from)) = noted else { return Ok(None) };
+        let Some(from) = from else { return Ok(Some(self.lock.durable())) };
         if self.journal.sync_through(&mut self.system, from.segment, to.segment).is_err() {
             self.lock.poison();
             return Err(Error::Poisoned);
@@ -1088,13 +1257,23 @@ impl<S: System> Hold<S> {
         if durable == noted {
             self.lock.store_durable_at(to);
         }
-        Ok(durable)
+        Ok(Some(durable))
     }
 
-    /// Have the tree and the journal be as the copy says, if this process did not make that commit.
+    /// Have the tree and the journal be as the copy says, if this process did not make that commit, or let go of a
+    /// write by unwinding since it did.
     fn follow(&mut self, copy: &Words) -> Result<(), Error> {
-        if self.tree.seq(At::Newest)? != copy.committed {
-            self.tree.follow(copy.committed, copy.catalog, copy.space)?;
+        if self.tree.is_abandoned() || self.tree.seq(At::Newest)? != copy.committed {
+            let followed = self.tree.follow(copy.committed, copy.catalog, copy.space);
+            if let Err(refused) = followed {
+                // What the newest commit says of the space is not there to read, and no checkpoint covers it: it was
+                // given up on, and is a recovery's to make again from the journal.
+                if copy.committed > self.lock.checkpoints().0 && !matches!(refused, tree::Error::WriteOpen) {
+                    self.lock.poison();
+                    return Err(Error::Poisoned);
+                }
+                return Err(refused.into());
+            }
         }
         self.journal.at(copy.tail, copy.chain);
         Ok(())
@@ -1226,6 +1405,8 @@ impl<S: System> Hold<S> {
             self.lock.clear();
             return Ok(());
         };
+        // The dead writer's commit is this process's to make, and holds back what any commit does.
+        self.look(copy.committed)?;
         self.tree.begin_as(seq)?;
         for done in &ops {
             if let Err(refused) = self.tree.apply(&done.op()) {
@@ -1244,6 +1425,24 @@ impl<S: System> Hold<S> {
         self.journal.at(end, chain);
         self.publish(seq, content);
         Ok(())
+    }
+}
+
+/// The writer lock, held while something is run under it. If that unwinds, its caller's code or the kernel's own,
+/// the write that is open is let go of and the lock with it, so that a caller that catches the panic has not left
+/// every writer of the database waiting. The in-progress word stays as it is: what was under way is mended by the
+/// next writer, this process's or another's, as a dead writer's is.
+struct Locked<'h, S: System> {
+    hold: &'h mut Hold<S>,
+    unwinding: bool,
+}
+
+impl<S: System> Drop for Locked<'_, S> {
+    fn drop(&mut self) {
+        if self.unwinding {
+            self.hold.tree.abandon();
+            let _ = self.hold.system.unlock(Lock::Writer);
+        }
     }
 }
 

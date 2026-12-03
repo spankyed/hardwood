@@ -127,7 +127,7 @@ fn a_cursor_registered_as_a_checkpoint_is_under_way_is_kept_for() {
         let asked = Cell::new(0);
         let counting = Cell::new(false);
         let hooked = Hooked::new(machine.process(), |call| {
-            if call == Call::Locking(Lock::Writer) && counting.get() {
+            if matches!(call, Call::Locking(Lock::Writer, _)) && counting.get() {
                 asked.set(asked.get() + 1);
                 if asked.get() == step {
                     other.transact(|db| db.advance(b"late", None, early)).expect("it is committed");
