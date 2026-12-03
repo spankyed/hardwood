@@ -128,6 +128,9 @@ struct State {
     next: u64,
     clock: u64,
     syncing: Syncing,
+    /// What each file's draws begin from, mixed with where it is kept, once a check has said: `None` leaves each
+    /// file's draws as a file's begin.
+    seed: Option<u64>,
     restarts: u64,
 }
 
@@ -167,6 +170,7 @@ impl Machine {
             next: 1,
             clock: 0,
             syncing: Syncing::Refused,
+            seed: None,
             restarts: 0,
         };
         Machine { state: Arc::new(Mutex::new(state)), turns }
@@ -194,6 +198,19 @@ impl Machine {
         let at = state.keep(Stored::new(syncing));
         state.name(Name::Own(number), Some(at));
         Process { machine: self.clone(), number }
+    }
+
+    /// Draw from `seed` from here, for every file there is and every one made after: which sectors a sync that fails
+    /// as Linux does writes and which it drops (`Syncing::AsLinux`), each file drawing apart from the others. A
+    /// machine not told draws as one told nothing always has, and so the same for every run.
+    pub fn draw_from(&self, seed: u64) {
+        let mut state = self.state();
+        state.seed = Some(seed);
+        for (at, stored) in state.stored.iter_mut().enumerate() {
+            if let Some(stored) = stored {
+                stored.file.draw_from(mixed(seed, at as u64));
+            }
+        }
     }
 
     /// How a sync that fails fails, for every file from here.
@@ -360,9 +377,13 @@ impl Machine {
 }
 
 impl State {
-    fn keep(&mut self, stored: Stored) -> usize {
+    fn keep(&mut self, mut stored: Stored) -> usize {
+        let at = self.stored.len();
+        if let Some(seed) = self.seed {
+            stored.file.draw_from(mixed(seed, at as u64));
+        }
         self.stored.push(Some(stored));
-        self.stored.len() - 1
+        at
     }
 
     /// Name a file, or take a name away.
@@ -806,4 +827,12 @@ impl Shared for Words {
             was
         })
     }
+}
+
+/// A seed and a file's place, mixed: splitmix64, as every draw here.
+fn mixed(seed: u64, at: u64) -> u64 {
+    let mut x = seed ^ at.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }

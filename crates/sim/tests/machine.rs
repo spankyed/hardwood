@@ -233,6 +233,36 @@ fn a_descriptor_keeps_the_contract_of_a_file() {
     }
 }
 
+/// Which sectors a sync that fails as Linux does writes, of a file written over eight sectors: the same on every
+/// machine told nothing, and drawn apart by a seed, so that across seeds the first sector is written on some and
+/// dropped on others, and so is the last.
+#[test]
+fn what_a_failed_sync_writes_is_drawn_from_the_machines_seed() {
+    let written = |seed: Option<u64>| {
+        let machine = Machine::new();
+        machine.sync_as(Syncing::AsLinux);
+        if let Some(seed) = seed {
+            machine.draw_from(seed);
+        }
+        let mut process = machine.process();
+        let mut data = process.data().expect("made");
+        data.grow(8 * 512).expect("grown");
+        data.sync().expect("synced");
+        data.write(0, &[1; 8 * 512]).expect("written");
+        machine.refuse_next_sync(Name::Data);
+        assert!(data.sync().is_err());
+        let synced = machine.synced(Name::Data).expect("there");
+        (0..8).map(|sector| synced[sector * 512] == 1).collect::<Vec<bool>>()
+    };
+    assert_eq!(written(None), written(None), "a machine told nothing draws as every other");
+    let drawn: Vec<Vec<bool>> = (0..32).map(|seed| written(Some(seed))).collect();
+    assert_eq!(drawn[5], written(Some(5)), "one seed, one draw");
+    for sector in [0, 7] {
+        assert!(drawn.iter().any(|sectors| sectors[sector]), "sector {sector} is written under some seed");
+        assert!(drawn.iter().any(|sectors| !sectors[sector]), "and dropped under another");
+    }
+}
+
 /// A failed sync, as Linux has one, marks some of what was dirty clean without writing it. Once the system lets
 /// go of it, every descriptor reads those bytes as the medium has them; what was written stays.
 #[test]
