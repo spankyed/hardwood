@@ -913,3 +913,42 @@ fn a_spill_whose_branches_give_way_frees_what_it_wrote_for_them() {
     assert_eq!(db.verify(Seq::NONE), Ok(()));
     assert_eq!(db.count(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(10));
 }
+
+/// A write into one new tree holds it in memory as one leaf, however many rows it is: it is spilled as its rows pass
+/// the bound, in order or scattered, of puts or of rows read back to be changed, and no more than an eighth of the
+/// bound and the operations between two looks late.
+#[test]
+fn a_write_into_one_tree_spills_as_its_rows_pass_the_bound() {
+    const PAGES: usize = 64;
+    for scattered in [false, true] {
+        let mut db = made(Sim::new());
+        db.set_bound(PAGES);
+        db.begin().expect("no write is open");
+        let key = |n: u32| (if scattered { n.wrapping_mul(2_654_435_761) } else { n }).to_be_bytes();
+        let mut first = None;
+        for n in 0..4000_u32 {
+            db.put(b"t", &key(n), &[n as u8; 100]).expect("it is put");
+            if first.is_none() && !db.spilled_pages().is_empty() {
+                first = Some(n as usize * 104);
+            }
+        }
+        let (bound, late) = (PAGES * 4096, PAGES * 4096 / 8 + 2 * 64 * 104);
+        assert!(
+            first.is_some_and(|bytes| (bound..=bound + late).contains(&bytes)),
+            "{scattered}: {first:?} of {bound}"
+        );
+        db.commit().expect("it is committed");
+        let before = db.spilled_pages().len();
+        assert_eq!(before, 0, "none outside a write");
+        // Rows read back to be changed count as those put do: short puts, each bringing in a leaf of a page.
+        db.begin().expect("no write is open");
+        for n in 0..4000_u32 {
+            db.put(b"t", &key(n), b"short").expect("it is put");
+        }
+        assert!(!db.spilled_pages().is_empty(), "{scattered}: what it read back passed the bound");
+        db.commit().expect("it is committed");
+        db.forget();
+        assert_eq!(db.verify(Seq::NONE), Ok(()));
+        assert_eq!(db.count(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(4000));
+    }
+}

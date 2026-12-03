@@ -466,8 +466,10 @@ pub struct Db<F: File> {
     /// The oldest commit held from outside this process, if any is: the checkpoint before the newest, which a
     /// recovery may have to start from.
     floor: Option<Seq>,
-    /// How many nodes a write has in memory before it spills them.
+    /// How many pages' worth a write has in memory before it spills it.
     bound: usize,
+    /// How many bytes have been brought into memory, put or read there, since what a write has was last counted.
+    brought: usize,
 }
 
 /// Where a commit's pages go. They are counted first, since the smallest free extent that holds them all is
@@ -504,12 +506,18 @@ struct Left {
     live: BTreeSet<u64>,
 }
 
-/// How many nodes there are in memory under a node, itself among them.
-fn in_memory(node: &Node) -> usize {
+/// How many bytes the rows of a leaf are.
+fn bytes_of(rows: &[(Bytes, Bytes)]) -> usize {
+    rows.iter().map(|(key, value)| key.len() + value.len()).sum()
+}
+
+/// How many pages of `page` bytes what is in memory under a node would fill, itself among them: a leaf is not cut
+/// into pages until it is written, and holds as many rows as were put into it.
+fn in_memory(node: &Node, page: usize) -> usize {
     match node {
         Node::Page(_) => 0,
-        Node::Leaf(..) => 1,
-        Node::Branch(entries, _) => 1 + entries.iter().map(|(_, child)| in_memory(child)).sum::<usize>(),
+        Node::Leaf(rows, _) => bytes_of(rows).div_ceil(page).max(1),
+        Node::Branch(entries, _) => 1 + entries.iter().map(|(_, child)| in_memory(child, page)).sum::<usize>(),
     }
 }
 
@@ -626,6 +634,7 @@ impl<F: File> Db<F> {
             put_off: 0,
             floor: None,
             bound: BOUND,
+            brought: 0,
         })
     }
 
@@ -651,6 +660,7 @@ impl<F: File> Db<F> {
             put_off: 0,
             floor: None,
             bound: BOUND,
+            brought: 0,
         })
     }
 
@@ -805,7 +815,7 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
-    /// Have a write spill what it has in memory once it has more nodes there than `bound`.
+    /// Have a write spill what it has in memory once it has more than `bound` pages' worth there.
     pub fn set_bound(&mut self, bound: usize) {
         self.bound = bound;
     }
@@ -858,6 +868,7 @@ impl<F: File> Db<F> {
                     let cell = cell?;
                     rows.push((self.whole(leaf.prefix(), &cell.key)?, self.whole(&[], &cell.value)?));
                 }
+                self.brought += bytes_of(&rows).max(bytes.len());
                 Ok(Node::Leaf(Rc::new(rows), vec![child.page]))
             }
             (Kind::Branch, 2..) => {
@@ -868,6 +879,7 @@ impl<F: File> Db<F> {
                     let under = Under::new(entry.child, entry.summary);
                     entries.push((self.whole(branch.prefix(), &entry.key)?, Node::Page(under)));
                 }
+                self.brought += bytes.len();
                 Ok(Node::Branch(Rc::new(entries), vec![child.page]))
             }
             (Kind::Leaf, _) => Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
@@ -1401,10 +1413,18 @@ impl<F: File> Db<F> {
     /// Say what the write that is open did.
     fn did(&mut self, done: Done) {
         let Some(write) = self.write.as_mut() else { return };
+        if let Done::Put { key, value, .. } = &done {
+            self.brought += key.len() + value.len();
+        }
         write.done.push(done);
         write.operations += 1;
-        if write.operations.is_multiple_of(LOOKS) {
-            let held: usize = write.trees.values().flatten().filter_map(|tree| tree.root.as_ref()).map(in_memory).sum();
+        let page = self.store.page_size();
+        // Counting is a walk of every row the write has, so it waits for an eighth of the bound to be brought in:
+        // it is then a few steps for each row brought, and what the write has passes the bound by that and no more.
+        if write.operations.is_multiple_of(LOOKS) && self.brought >= self.bound * page / 8 {
+            self.brought = 0;
+            let roots = write.trees.values().flatten().filter_map(|tree| tree.root.as_ref());
+            let held: usize = roots.map(|root| in_memory(root, page)).sum();
             if held > self.bound {
                 // A spill is for memory: one the system refuses leaves the write as it was, to try again.
                 let _ = self.spill_write();
@@ -2705,6 +2725,7 @@ mod tests {
         };
         let page = Node::Page(Under::new(child, &[]));
         let leaf = || Node::Leaf(Rc::default(), Vec::new());
+        let in_memory = |node: &Node| in_memory(node, 4096);
         assert_eq!(in_memory(&page), 0);
         assert_eq!(in_memory(&leaf()), 1);
         let branch =
@@ -2712,5 +2733,8 @@ mod tests {
         assert_eq!(in_memory(&branch), 3);
         let above = Node::Branch(Rc::new(vec![(Vec::new(), branch), (vec![3], page)]), Vec::new());
         assert_eq!(in_memory(&above), 4);
+        // A leaf is the pages its rows fill, however many it was read from.
+        let rows = |bytes: usize| Node::Leaf(Rc::new(vec![(vec![0; 96], vec![1; bytes - 96])]), Vec::new());
+        assert_eq!((in_memory(&rows(4096)), in_memory(&rows(4097)), in_memory(&rows(10 * 4096))), (1, 2, 10));
     }
 }
