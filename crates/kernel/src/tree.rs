@@ -115,6 +115,14 @@ pub enum Error {
     ValueLacksField,
     /// The tree would be more than 255 levels.
     TooDeep,
+    /// The feed consumer's cursor is not where it was read: it was lost with what was derived beside it, or another
+    /// of the same consumer moved it.
+    CursorMoved,
+    /// The commit is not one of the history the write builds on: a recovery lost it, or it is not made yet.
+    NotInHistory {
+        /// Which.
+        seq: Seq,
+    },
     /// The page store refused, or found a page that is not to be believed.
     Store(store::Error),
     /// A page is whole and is not what the tree has there: a leaf where a branch must be, an entry that is not
@@ -1339,13 +1347,34 @@ impl<F: File> Db<F> {
         Ok(false)
     }
 
-    /// Put the cursor of the consumer `name` at `seq`, in the write that is open: in the same commit as what the
-    /// consumer derived from the commits up to it.
+    /// Move the cursor of the consumer `name` from `after`, where the consumer read it, none if it had none, to `seq`,
+    /// in the write that is open: in the same commit as what the consumer derived from the commits up to it. Refused,
+    /// the write is to be given up, with what was derived, and the consumer reads again from the cursor there is
+    /// (the model of the feed, `feed.rs`).
     ///
     /// # Errors
     ///
-    /// As [`Db::put`].
-    pub fn advance(&mut self, name: &[u8], seq: Seq) -> Result<(), Error> {
+    /// [`Error::CursorMoved`] and [`Error::NotInHistory`], and as [`Db::put`].
+    pub fn advance(&mut self, name: &[u8], after: Option<Seq>, seq: Seq) -> Result<(), Error> {
+        let write = self.write.as_ref().ok_or(Error::NoWrite)?.seq;
+        let held = self.get(At::Writing, CURSORS, name);
+        let held = match held {
+            Err(Error::NoSuchTree) => None,
+            held => held?,
+        };
+        if held.as_deref() != after.map(Seq::to_bytes).as_ref().map(<[u8; 8]>::as_slice) {
+            return Err(Error::CursorMoved);
+        }
+        // Of this epoch, every commit up to the write is of its history; of one before, those up to where it ended.
+        let ended = |(epoch, place, _): &(u32, u32, u32)| *epoch == seq.epoch() && seq.place() <= *place;
+        let in_history = if seq.epoch() == write.epoch() {
+            seq <= write
+        } else {
+            seq == Seq::NONE || self.ends(At::Writing)?.iter().any(ended)
+        };
+        if !in_history {
+            return Err(Error::NotInHistory { seq });
+        }
         self.put(CURSORS, name, &seq.to_bytes()).map(|_| ())
     }
 
