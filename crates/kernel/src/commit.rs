@@ -1381,6 +1381,9 @@ impl<S: System> Hold<S> {
             self.lock.clear();
             return Ok(());
         };
+        // What is in a segment this opens may be of the commit in progress, and of any before it: all was written
+        // before now, and this process vouches for none of it.
+        self.journal.since(seq);
         // Whole records at the tail that follow the one before, parts and then the next commit, are a commit. Parts
         // with no commit after them are a transaction whose writer died first, and are written over.
         let mut reading = self.journal.read();
