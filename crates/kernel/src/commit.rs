@@ -790,7 +790,7 @@ impl<S: System> Hold<S> {
     ///
     /// # Errors
     ///
-    /// What reading the journal refuses.
+    /// [`Error::Poisoned`] and [`Error::Expired`], as a read is refused, and what reading the journal refuses.
     pub fn changes(&mut self, after: Seq) -> Result<Option<Vec<(Seq, tracked::Ranges)>>, Error> {
         let committed = self.lock.committed();
         let (database, size) = (self.journal.database(), self.journal.size());
@@ -828,6 +828,8 @@ impl<S: System> Hold<S> {
             Some((first, _)) if first <= after => true,
             Some((first, whole)) => whole && (Some(first) == after.next() || first == Seq::new(1, 1)),
         };
+        // As a read ends: what was read under a flag set, or a generation moved, is not given.
+        self.in_session()?;
         Ok(held.then_some(changes))
     }
 
@@ -854,6 +856,18 @@ impl<S: System> Hold<S> {
             }
             self.system.wait(WAKE, wake)?;
         }
+    }
+
+    /// Whether the session is the one this process attached under, and not to be recovered: what a read asks.
+    fn in_session(&self) -> Result<(), Error> {
+        let generation = self.lock.generation();
+        if generation.poisoned {
+            return Err(Error::Poisoned);
+        }
+        if generation.number != self.attached {
+            return Err(Error::Expired);
+        }
+        Ok(())
     }
 
     /// Follow the newest commit, as a writer does: under the writer lock, mending first what a dead writer left.
