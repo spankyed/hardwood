@@ -128,3 +128,28 @@ fn with_one_checkpoint_it_is_held_itself() {
     assert!(waiting.iter().all(|commit| *commit > key(only)), "{waiting:?} with {only:?} held");
     assert!(waiting.iter().any(|commit| *commit < newest), "{waiting:?}: nothing is held back by {only:?}");
 }
+
+/// A checkpoint is due once the journal since the newest one passes the bound, or once the pages waiting for one
+/// do (`docs/design.md`, Backpressure): a range delete of a large tree is a short record and frees a great many.
+#[test]
+fn a_checkpoint_is_due_past_the_bound_of_journal_or_of_pages_waiting() {
+    use std::ops::Bound;
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    assert!(!hold.wants_checkpoint());
+    let mut due = 0;
+    for n in 0..60u32 {
+        hold.transact(|db| db.put(b"t", &n.to_be_bytes(), &[1; 300 << 10]).map(|_| ())).expect("it is committed");
+        due += usize::from(hold.wants_checkpoint());
+    }
+    // 18 MiB of journal since there was no checkpoint, measured by its segments: due before the last commits, and
+    // not from the first.
+    assert!(due > 0 && due < 30, "due at {due} of 60");
+    hold.checkpoint().expect("it is taken");
+    hold.transact(|db| db.put(b"u", b"k", b"v").map(|_| ())).expect("it is committed");
+    hold.checkpoint().expect("it is taken");
+    assert!(!hold.wants_checkpoint(), "nothing gathered since");
+    // A short record that frees 18 MiB of pages.
+    hold.transact(|db| db.delete_range(b"t", &(Bound::Unbounded, Bound::Unbounded)).map(|_| ())).expect("committed");
+    assert!(hold.wants_checkpoint(), "the pages waiting pass the bound");
+}
