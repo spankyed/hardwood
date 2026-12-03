@@ -71,6 +71,9 @@ pub struct Kernel {
     stops: u32,
     /// The handles that hold a commit and the number of the commit each holds, for the walk to read each of.
     held: BTreeMap<u64, u64>,
+    /// Whether nothing but reads has been asked since a commit was answered: what the kernel goes on with is then
+    /// what that commit wrote.
+    committed: bool,
 }
 
 impl Kernel {
@@ -81,7 +84,7 @@ impl Kernel {
     /// If the kernel will not make one: nothing here refuses it.
     pub fn new(page_size: u32) -> Kernel {
         let db = Db::create(Sim::new(), page_size, *b"held to the ref.").expect("an empty file takes a database");
-        Kernel { db, again: 0, stops: 1, held: BTreeMap::new() }
+        Kernel { db, again: 0, stops: 1, held: BTreeMap::new(), committed: false }
     }
 
     /// A kernel whose writes spill what they have in memory once they have more than `bound` nodes there: so
@@ -137,16 +140,18 @@ impl Kernel {
         // What the file's space is, as the newest commit wrote it: read from the file and held to its hash, and
         // not taken from the kernel's memory. Before anything is committed, there is nothing written to read.
         let written = self.written_space(file)?;
+        // Asked anywhere but right after a commit, what waits and what is free have moved on from what it wrote, and
+        // the kernel is asked: the blob is held to it, and to its hash, only right after one.
         let (end, free, mut queued, dropped) = match &written {
-            Some(read) => (read.end, read.free.clone(), read.waiting.clone(), read.dropped.clone()),
-            None => {
+            Some(read) if self.committed => (read.end, read.free.clone(), read.waiting.clone(), read.dropped.clone()),
+            _ => {
                 let space = self.db.space();
                 (self.db.store().end(), space.free().collect(), space.queued().collect(), self.db.dropped().collect())
             }
         };
-        // What the kernel goes on with is what it wrote. That holds right after a commit, which is where this is
-        // asked: a hold let go releases what waits without a commit, and the two would then differ.
-        if written.is_some() {
+        // What the kernel goes on with is what it wrote, right after a commit and until anything but a read is asked:
+        // a hold let go releases what waits without a commit, and a write that is open takes pages it spills.
+        if written.is_some() && self.committed {
             let space = self.db.space();
             let mut memory: Vec<(u64, (u64, u64))> = space.queued().collect();
             memory.sort_unstable();
@@ -322,6 +327,16 @@ enum Failed {
 
 impl Subject for Kernel {
     fn ask(&mut self, op: &Op) -> Result<Answer, String> {
+        let answer = self.asked(op);
+        if !op.kind().reads() {
+            self.committed = matches!(answer, Ok(Answer::Committed(_)));
+        }
+        answer
+    }
+}
+
+impl Kernel {
+    fn asked(&mut self, op: &Op) -> Result<Answer, String> {
         for _ in 0..self.stops {
             match self.once(op) {
                 Ok(answer) => return Ok(answer),
