@@ -255,15 +255,31 @@ impl Tx<'_> {
         select(self.tree, At::Writing, tree, n)
     }
 
-    /// Put the feed consumer `name`'s cursor at `seq`, in this write: in the same commit as what it derived from the
-    /// commits up to `seq`, so that each is processed once. The journal after the oldest cursor is kept for it, up
-    /// to a cap (`docs/design.md`, Retention).
+    /// Move the feed consumer `name`'s cursor from `after`, where it was read ([`Snap::cursor`]), to `seq`, in this
+    /// write: in the same commit as what it derived from the commits up to `seq`, so that each is processed once. The
+    /// journal after the oldest cursor is kept for it, up to a cap (`docs/design.md`, Retention).
+    ///
+    /// Refused, the write is to be given up, as an error answered from it does, and the consumer reads its cursor and
+    /// the commits after it again: the commits it read before may have been lost by a recovery made under it, and its
+    /// own cursor with what it derived.
+    ///
+    /// # Errors
+    ///
+    /// [`tree::Error::CursorMoved`] and [`tree::Error::NotInHistory`] as [`Error::Tree`], and what the tree refuses.
+    pub fn advance(&mut self, name: &[u8], after: Option<Seq>, seq: Seq) -> Result<(), Error> {
+        Ok(self.tree.advance(name, after, seq)?)
+    }
+
+    /// Whether the history this write builds on holds commit `seq`: not if a recovery lost it, as one made under
+    /// [`Db::write`] may have. A caller that derived what it writes from what it read of `seq` outside the write asks
+    /// this inside it, and answers an error if not, which gives the write up; a feed consumer's cursor asks it of
+    /// itself ([`Tx::advance`]).
     ///
     /// # Errors
     ///
     /// What the tree refuses.
-    pub fn advance(&mut self, name: &[u8], seq: Seq) -> Result<(), Error> {
-        Ok(self.tree.advance(name, seq)?)
+    pub fn holds(&mut self, seq: Seq) -> Result<bool, Error> {
+        Ok(self.tree.holds(seq)?)
     }
 
     /// The commit this write reads from: the newest as the write began, under the writer lock. A feed consumer
@@ -420,16 +436,23 @@ struct Inner {
     hold: RefCell<Hold<Directory>>,
     /// Whether this thread has committed to it since it opened it.
     wrote: Cell<bool>,
+    /// What the last checkpoint a write took was refused with, if it was.
+    checkpoint_failed: RefCell<Option<Error>>,
 }
 
 impl Drop for Inner {
     /// A clean close ends in a checkpoint, so that the next open finds nothing to replay (`docs/design.md`,
-    /// Recovery): taken by a thread that wrote, of the newest commit, if no checkpoint as new is there. One that
-    /// fails leaves the journal to be replayed, which is what a close that was not clean leaves.
+    /// Recovery): taken by a thread that wrote, of the newest commit, if no checkpoint as new is there. It never
+    /// waits for a writer: a process that is writing checkpoints in its turn, and a close that waited would hang
+    /// with it. One not taken, or that fails, leaves the journal to be replayed, which is what a close that was not
+    /// clean leaves; and a thread that is unwinding takes none.
     fn drop(&mut self) {
         let hold = self.hold.get_mut();
-        if self.wrote.get() && hold.lock_file().committed() > hold.lock_file().checkpoints().0 {
-            let _ = hold.checkpoint();
+        if self.wrote.get()
+            && !std::thread::panicking()
+            && hold.lock_file().committed() > hold.lock_file().checkpoints().0
+        {
+            let _ = hold.checkpoint_unless_writing();
         }
     }
 }
@@ -488,8 +511,12 @@ impl Db {
         if let Some(inner) = OPEN.with(|open| open.borrow().get(&key).and_then(Weak::upgrade)) {
             return Ok(Db { inner });
         }
-        let inner =
-            Rc::new(Inner { dir: dir.to_path_buf(), hold: RefCell::new(attach(dir)?), wrote: Cell::new(false) });
+        let inner = Rc::new(Inner {
+            dir: dir.to_path_buf(),
+            hold: RefCell::new(attach(dir)?),
+            wrote: Cell::new(false),
+            checkpoint_failed: RefCell::new(None),
+        });
         OPEN.with(|open| open.borrow_mut().insert(key, Rc::downgrade(&inner)));
         Ok(Db { inner })
     }
@@ -518,6 +545,9 @@ impl Db {
     /// One commit of what `write` does, answered with what it answered. An error from `write` gives the write
     /// up, and is answered as it is.
     ///
+    /// A session that needs it is recovered first, and the recovery may lose commits that were not durable. What the
+    /// caller read outside `write` may have been of one, and a caller that minds asks of it inside ([`Tx::holds`]).
+    ///
     /// # Errors
     ///
     /// What `write` answered; and what the kernel refused, after recovering a poisoned session and attaching
@@ -538,11 +568,11 @@ impl Db {
                 Ok((seq, answer)) => {
                     self.inner.wrote.set(true);
                     // Backpressure (`docs/design.md`): a checkpoint forced once the journal or the pages waiting
-                    // pass a bound, in the write that passed it. The commit is made whatever it answers: one that
-                    // fails has poisoned the session, which the next call recovers.
+                    // pass a bound, in the write that passed it. The commit is made whatever it answers, so what it
+                    // was refused with is kept to be asked for.
                     let mut hold = self.inner.hold.borrow_mut();
                     if hold.wants_checkpoint() {
-                        let _ = hold.checkpoint();
+                        *self.inner.checkpoint_failed.borrow_mut() = hold.checkpoint().err().map(Error::from);
                     }
                     return Ok((answer, Commit { seq }));
                 }
@@ -552,6 +582,13 @@ impl Db {
             }
         }
         Err(E::from(Error::Kernel(commit::Error::Poisoned)))
+    }
+
+    /// What the last checkpoint one of this thread's writes took was refused with, if it was: the commit was made
+    /// all the same, and the journal is kept until one is taken. Nothing once one is taken.
+    #[must_use]
+    pub fn checkpoint_failed(&self) -> Option<Error> {
+        self.inner.checkpoint_failed.borrow().clone()
     }
 
     /// Read one snapshot, and answer with what `read` answered and the number of the commit it read: what is let

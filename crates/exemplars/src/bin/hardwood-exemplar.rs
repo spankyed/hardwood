@@ -151,7 +151,13 @@ mod roles {
 
     fn consume(db: &Db, name: &str, n: u64) -> Result<(), Error> {
         let name = name.as_bytes();
-        let mut cursor = db.read(|snap| snap.cursor(name))?.0.unwrap_or(Seq::NONE);
+        // The cursor the database has, and how far this has read, which may be past it by commits of no events.
+        let mut stored = db.read(|snap| snap.cursor(name))?.0;
+        let mut cursor = stored.unwrap_or(Seq::NONE);
+        // A store refused, since a recovery lost what it read or another consumer of the name moved the cursor, is
+        // read again from the cursor the database has. The door does not say which refusal it was, or that it was one
+        // (its error is the kernel's own), so any failed store is, a few times.
+        let mut refused = 0;
         loop {
             let (counted, _) = db.read(|snap| snap.get(b"derived", b"count"))?;
             if number(counted) >= n {
@@ -159,16 +165,25 @@ mod roles {
             }
             let Some(commits) = db.changes(cursor)? else {
                 // Behind the journal: rebuilt from the tree in the write that puts the cursor where it read from.
-                let ((events, at), _) = db.write(|tx| {
+                let rebuilt = db.write(|tx| {
                     let rows = tx.scan(b"events", &ALL, false, usize::MAX)?;
                     let sum: u64 = rows.iter().map(|(_, value)| number(Some(value.clone()))).sum();
                     tx.put(b"derived", b"count", &(rows.len() as u64).to_be_bytes())?;
                     tx.put(b"derived", b"sum", &sum.to_be_bytes())?;
                     let at = tx.reads_from()?;
-                    tx.advance(name, at)?;
+                    tx.advance(name, stored, at)?;
                     Ok::<_, Error>((rows.len(), at))
-                })?;
-                cursor = at;
+                });
+                let ((events, at), _) = match rebuilt {
+                    Ok(rebuilt) => rebuilt,
+                    Err(_) if refused < 3 => {
+                        refused += 1;
+                        (stored, cursor) = again(db, name)?;
+                        continue;
+                    }
+                    Err(failed) => return Err(failed),
+                };
+                (stored, cursor) = (Some(at), at);
                 say(&format!("rebuilt {events} {}", shown(at)));
                 continue;
             };
@@ -202,7 +217,7 @@ mod roles {
                 }
                 continue;
             }
-            db.write(|tx| {
+            let made = db.write(|tx| {
                 let mut count = number(tx.get(b"derived", b"count")?);
                 let mut sum = number(tx.get(b"derived", b"sum")?);
                 for key in &keys {
@@ -211,11 +226,27 @@ mod roles {
                 }
                 tx.put(b"derived", b"count", &count.to_be_bytes())?;
                 tx.put(b"derived", b"sum", &sum.to_be_bytes())?;
-                tx.advance(name, last)
-            })?;
-            cursor = last;
+                tx.advance(name, stored, last)
+            });
+            match made {
+                Ok(_) => {}
+                Err(_) if refused < 3 => {
+                    refused += 1;
+                    (stored, cursor) = again(db, name)?;
+                    continue;
+                }
+                Err(failed) => return Err(failed),
+            }
+            (stored, cursor) = (Some(last), last);
+            refused = 0;
             say(&format!("batch {} {}", keys.len(), shown(last)));
         }
+    }
+
+    /// Where a consumer whose store was refused reads from again: the cursor the database has, and that.
+    fn again(db: &Db, name: &[u8]) -> Result<(Option<Seq>, Seq), Error> {
+        let (stored, _) = db.read(|snap| snap.cursor(name))?;
+        Ok((stored, stored.unwrap_or(Seq::NONE)))
     }
 
     fn bulk(db: &Db, commits: u64, bytes: usize) -> Result<(), Error> {

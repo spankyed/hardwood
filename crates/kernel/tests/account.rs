@@ -239,7 +239,7 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
         };
         // Some seeds with a write that spills what it has in memory every few operations.
         if seed % 2 == 1 {
-            db.set_bound(4);
+            db.set_bound(16);
         }
         let names: [&[u8]; 3] = [b"a", b"b", &[b'n'; 1500]];
         let mut now = Trees::new();

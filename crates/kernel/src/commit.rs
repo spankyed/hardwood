@@ -41,8 +41,7 @@
 //! A write that has more nodes in memory than a bound spills them to pages of its own (`tree`, design.md, A
 //! spill).
 //!
-//! What is not here yet: a value too large for any record, which is staged (stage 4); and an epoch whose places
-//! run out (owed).
+//! What is not here yet: a value too large for any record, which is staged (stage 4).
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -239,11 +238,6 @@ pub const BACKPRESSURE: u64 = 16 << 20;
 /// How long a reader's lease is unless it is set: thirty seconds.
 pub const LEASE: u64 = 30_000;
 
-/// How many times a reading of the journal from its head is begun again when a trim deletes a segment under it:
-/// each time is another checkpoint's trim, and a reading that loses this many is answered as not holding what it
-/// was asked for, which the stamps answer instead.
-pub const AGAIN: usize = 4;
-
 impl<S: System> fmt::Debug for Hold<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Hold").field("journal", &self.journal).field("epoch", &self.epoch).finish_non_exhaustive()
@@ -329,6 +323,9 @@ impl<S: System> Hold<S> {
         let epoch = match self.lock.pending_epoch() {
             Some(epoch) => epoch,
             None if committed.epoch() < self.epoch => self.epoch,
+            // The session's epoch has no place left: the next begins where it stands (design.md, Sessions and
+            // epochs). Every epoch the journal holds is this one or before it.
+            None if committed.next().is_none() => self.epoch + 1,
             None => return Ok(copy),
         };
         let ended = (committed != Seq::NONE).then(|| (committed.epoch(), committed.place()));
@@ -783,55 +780,18 @@ impl<S: System> Hold<S> {
         &mut self.system
     }
 
-    /// Sleep until a commit after `after` is published, by any process, and say the committed number then. It
-    /// sleeps on the wake word, which every commit bumps after storing its number: the word is loaded before the
-    /// number, so a commit published after the load of the number changes the word, and the sleep ends.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Poisoned`] and [`Error::Expired`], as a read is refused, and what the system refuses.
-    pub fn wait_for(&mut self, after: Seq) -> Result<Seq, Error> {
-        loop {
-            let generation = self.lock.generation();
-            if generation.poisoned {
-                return Err(Error::Poisoned);
-            }
-            if generation.number != self.attached {
-                return Err(Error::Expired);
-            }
-            let wake = self.lock.wake();
-            let committed = self.lock.committed();
-            if committed != after {
-                return Ok(committed);
-            }
-            self.system.wait(WAKE, wake)?;
-        }
-    }
-
     /// Each commit published after `after`, in order, and what it says it changed (`tracked::dirty`), as the
     /// journal has them: what a process that keeps watches reads to know which went stale, its own commits and every
     /// other process's alike. Nothing if the journal no longer holds every commit after `after`, its segments trimmed
     /// past them: a process that fell that far behind asks the stamps instead.
     ///
     /// It reads the journal from the head of its newest run each time it is asked, and stops at the committed
-    /// number: a record past it is not published, and may yet be written over. A segment gone between finding the
-    /// run and opening it was deleted by a trim, which deletes every segment below a point: the journal is read
-    /// again from where it now begins, [`AGAIN`] times at most, and then answered as not holding them.
+    /// number: a record past it is not published, and may yet be written over.
     ///
     /// # Errors
     ///
-    /// What reading the journal refuses.
+    /// [`Error::Poisoned`] and [`Error::Expired`], as a read is refused, and what reading the journal refuses.
     pub fn changes(&mut self, after: Seq) -> Result<Option<Vec<(Seq, tracked::Ranges)>>, Error> {
-        for _ in 0..AGAIN {
-            match self.changes_once(after) {
-                Err(Error::Journal(journal::Error::Missing(_))) => {}
-                answer => return answer,
-            }
-        }
-        Ok(None)
-    }
-
-    fn changes_once(&mut self, after: Seq) -> Result<Option<Vec<(Seq, tracked::Ranges)>>, Error> {
         let committed = self.lock.committed();
         let (database, size) = (self.journal.database(), self.journal.size());
         let mut journal = Journal::open(&mut self.system, database, size)?;
@@ -868,7 +828,46 @@ impl<S: System> Hold<S> {
             Some((first, _)) if first <= after => true,
             Some((first, whole)) => whole && (Some(first) == after.next() || first == Seq::new(1, 1)),
         };
+        // As a read ends: what was read under a flag set, or a generation moved, is not given.
+        self.in_session()?;
         Ok(held.then_some(changes))
+    }
+
+    /// Sleep until a commit after `after` is published, by any process, and say the committed number then. It
+    /// sleeps on the wake word, which every commit bumps after storing its number: the word is loaded before the
+    /// number, so a commit published after the load of the number changes the word, and the sleep ends.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Poisoned`] and [`Error::Expired`], as a read is refused, and what the system refuses.
+    pub fn wait_for(&mut self, after: Seq) -> Result<Seq, Error> {
+        loop {
+            let generation = self.lock.generation();
+            if generation.poisoned {
+                return Err(Error::Poisoned);
+            }
+            if generation.number != self.attached {
+                return Err(Error::Expired);
+            }
+            let wake = self.lock.wake();
+            let committed = self.lock.committed();
+            if committed != after {
+                return Ok(committed);
+            }
+            self.system.wait(WAKE, wake)?;
+        }
+    }
+
+    /// Whether the session is the one this process attached under, and not to be recovered: what a read asks.
+    fn in_session(&self) -> Result<(), Error> {
+        let generation = self.lock.generation();
+        if generation.poisoned {
+            return Err(Error::Poisoned);
+        }
+        if generation.number != self.attached {
+            return Err(Error::Expired);
+        }
+        Ok(())
     }
 
     /// Follow the newest commit, as a writer does: under the writer lock, mending first what a dead writer left.
@@ -896,7 +895,7 @@ impl<S: System> Hold<S> {
         self.locked(|hold| {
             let copy = hold.ready()?;
             let copy = hold.begun(copy)?;
-            let seq = hold.next(copy.committed);
+            let seq = hold.next(copy.committed).expect("an epoch with no place left was followed by another");
             hold.lock.begin();
             match hold.write(seq, write) {
                 Ok(answer) => Ok((seq, answer)),
@@ -909,12 +908,28 @@ impl<S: System> Hold<S> {
         })
     }
 
-    /// Run `then` under the writer lock, and let it go whatever `then` answers: a process that lives lets go.
+    /// Run `then` under the writer lock, and let it go whatever `then` answers: a process that lives lets go, one
+    /// that unwinds included ([`Locked`]).
     fn locked<T>(&mut self, then: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
-        self.system.lock(Lock::Writer, How::Exclusive, true)?;
-        let answer = then(self);
+        Ok(self.locked_if(true, then)?.expect("a lock waited for is given"))
+    }
+
+    /// [`Hold::locked`], waiting for the lock or not: none, and nothing is run, if it is not waited for and another
+    /// process holds it.
+    fn locked_if<T>(
+        &mut self,
+        wait: bool,
+        then: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        if !self.system.lock(Lock::Writer, How::Exclusive, wait)? {
+            return Ok(None);
+        }
+        let mut locked = Locked { hold: self, unwinding: true };
+        let answer = then(locked.hold);
+        locked.unwinding = false;
+        drop(locked);
         self.system.unlock(Lock::Writer)?;
-        answer
+        answer.map(Some)
     }
 
     /// Under the writer lock: refuse a poisoned session, mend what a dead writer left, and follow the commit the
@@ -1011,15 +1026,32 @@ impl<S: System> Hold<S> {
     /// [`Error::Poisoned`] if a sync fails, which poisons; [`Error::Unknown`] if the append is refused; and what
     /// the system and the journal refuse.
     pub fn checkpoint(&mut self) -> Result<Option<Seq>, Error> {
-        let noted = self.locked(Self::ready)?;
+        self.checkpoint_if(true)
+    }
+
+    /// [`Hold::checkpoint`], but never waiting for the writer lock: where another process holds it, the checkpoint
+    /// goes no further, and is left as one whose checkpointer died there, which blocks nobody and which the next
+    /// makes good. None if it was not published.
+    ///
+    /// # Errors
+    ///
+    /// As [`Hold::checkpoint`].
+    pub fn checkpoint_unless_writing(&mut self) -> Result<Option<Seq>, Error> {
+        self.checkpoint_if(false)
+    }
+
+    fn checkpoint_if(&mut self, wait: bool) -> Result<Option<Seq>, Error> {
+        let Some(noted) = self.locked_if(wait, Self::ready)? else { return Ok(None) };
         let seq = noted.committed;
         if self.tree.store_mut().sync().is_err() {
             self.lock.poison();
             return Err(Error::Poisoned);
         }
         // A checkpoint record is of a durable commit. A sync with nothing to do does nothing.
-        self.sync()?;
-        let appended = self.locked(|hold| {
+        if self.sync_if(wait)?.is_none() {
+            return Ok(None);
+        }
+        let appended = self.locked_if(wait, |hold| {
             let copy = hold.ready()?;
             if hold.lock.checkpoints().0 >= seq {
                 return Ok(false);
@@ -1039,14 +1071,14 @@ impl<S: System> Hold<S> {
             hold.lock.clear();
             Ok(true)
         })?;
-        if !appended {
+        if appended != Some(true) {
             return Ok(None);
         }
         if self.journal.sync().is_err() {
             self.lock.poison();
             return Err(Error::Poisoned);
         }
-        let below = self.locked(|hold| {
+        let below = self.locked_if(wait, |hold| {
             let (newest, _) = hold.lock.checkpoints();
             let (newest_at, _) = hold.lock.checkpoint_places();
             if seq <= newest {
@@ -1057,8 +1089,9 @@ impl<S: System> Hold<S> {
             // The journal is kept from the record of the commit of the checkpoint before the newest.
             Ok((newest != Seq::NONE).then_some(newest_at.segment))
         })?;
+        let Some(below) = below else { return Ok(None) };
         if let Some(below) = below {
-            self.locked(|hold| {
+            self.locked_if(wait, |hold| {
                 hold.ready()?;
                 let below = hold.kept_for_cursors(below)?;
                 Ok(hold.journal.trim(&mut hold.system, below)?)
@@ -1080,13 +1113,13 @@ impl<S: System> Hold<S> {
         let mut journal = Journal::open(&mut self.system, database, size)?;
         let mut reading = journal.read();
         let mut kept = below;
-        // The segment of the last transaction's end read: the head, until one is read.
+        // The segment of the last transaction's end read.
         let mut ended = None;
         while let Some((place, record)) = reading.next(&mut self.system)? {
-            let from = *ended.get_or_insert(place.segment);
             match record.kind {
                 Kind::Commit { seq, .. } if seq > oldest => {
-                    kept = kept.min(from);
+                    // With no end read before it, its consumer is behind whatever is kept.
+                    kept = kept.min(ended.unwrap_or(place.segment));
                     break;
                 }
                 Kind::Part | Kind::Seal { .. } => {}
@@ -1116,7 +1149,13 @@ impl<S: System> Hold<S> {
     ///
     /// [`Error::Poisoned`] if the session is or if the sync failed, and what the system and the journal refuse.
     pub fn sync(&mut self) -> Result<Seq, Error> {
-        let (noted, to, from) = self.locked(|hold| {
+        Ok(self.sync_if(true)?.expect("a lock waited for is given"))
+    }
+
+    /// [`Hold::sync`], waiting for the writer lock or not: none, and nothing synced, if it is not waited for and
+    /// another process holds it.
+    fn sync_if(&mut self, wait: bool) -> Result<Option<Seq>, Error> {
+        let noted = self.locked_if(wait, |hold| {
             let copy = hold.ready()?;
             let (durable, from) = (hold.lock.durable(), hold.lock.durable_at());
             if durable >= copy.committed {
@@ -1132,7 +1171,8 @@ impl<S: System> Hold<S> {
             }
             Ok((copy.committed, copy.tail, Some(from)))
         })?;
-        let Some(from) = from else { return Ok(self.lock.durable()) };
+        let Some((noted, to, from)) = noted else { return Ok(None) };
+        let Some(from) = from else { return Ok(Some(self.lock.durable())) };
         if self.journal.sync_through(&mut self.system, from.segment, to.segment).is_err() {
             self.lock.poison();
             return Err(Error::Poisoned);
@@ -1144,12 +1184,13 @@ impl<S: System> Hold<S> {
         if durable == noted {
             self.lock.store_durable_at(to);
         }
-        Ok(durable)
+        Ok(Some(durable))
     }
 
-    /// Have the tree and the journal be as the copy says, if this process did not make that commit.
+    /// Have the tree and the journal be as the copy says, if this process did not make that commit, or let go of a
+    /// write by unwinding since it did.
     fn follow(&mut self, copy: &Words) -> Result<(), Error> {
-        if self.tree.seq(At::Newest)? != copy.committed {
+        if self.tree.is_abandoned() || self.tree.seq(At::Newest)? != copy.committed {
             self.tree.follow(copy.committed, copy.catalog, copy.space)?;
         }
         self.journal.at(copy.tail, copy.chain);
@@ -1157,12 +1198,10 @@ impl<S: System> Hold<S> {
     }
 
     /// The number of the commit after `committed`: the next of the session's epoch.
-    fn next(&self, committed: Seq) -> Seq {
+    fn next(&self, committed: Seq) -> Option<Seq> {
         match committed.epoch() == self.epoch {
-            true => {
-                committed.next().expect("an epoch whose places run out begins another where it stands: owed, plan.md")
-            }
-            false => Seq::new(self.epoch, 1),
+            true => committed.next(),
+            false => Some(Seq::new(self.epoch, 1)),
         }
     }
 
@@ -1254,7 +1293,12 @@ impl<S: System> Hold<S> {
         self.lock.store_root(copy.catalog.map(|(child, height)| (child.page, height)));
         self.lock.store_committed(copy.committed);
         self.follow(&copy)?;
-        let seq = self.next(copy.committed);
+        // With no place left in its epoch, the next commit is the next epoch's, which this process does not know
+        // to be begun: nothing at the tail is a commit, and it is written over.
+        let Some(seq) = self.next(copy.committed) else {
+            self.lock.clear();
+            return Ok(());
+        };
         // Whole records at the tail that follow the one before, parts and then the next commit, are a commit. Parts
         // with no commit after them are a transaction whose writer died first, and are written over.
         let mut reading = self.journal.read();
@@ -1297,6 +1341,24 @@ impl<S: System> Hold<S> {
         self.journal.at(end, chain);
         self.publish(seq, content);
         Ok(())
+    }
+}
+
+/// The writer lock, held while something is run under it. If that unwinds, its caller's code or the kernel's own,
+/// the write that is open is let go of and the lock with it, so that a caller that catches the panic has not left
+/// every writer of the database waiting. The in-progress word stays as it is: what was under way is mended by the
+/// next writer, this process's or another's, as a dead writer's is.
+struct Locked<'h, S: System> {
+    hold: &'h mut Hold<S>,
+    unwinding: bool,
+}
+
+impl<S: System> Drop for Locked<'_, S> {
+    fn drop(&mut self) {
+        if self.unwinding {
+            self.hold.tree.abandon();
+            let _ = self.hold.system.unlock(Lock::Writer);
+        }
     }
 }
 

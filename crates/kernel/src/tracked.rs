@@ -331,6 +331,16 @@ mod tests {
         assert!(changed.meets(&swapped), "a swap changes both names' trees and layouts");
     }
 
+    /// A tree dropped is told whole, and by its name: its keys went, whichever they were.
+    #[test]
+    fn a_tree_dropped_is_told_whole_and_by_its_name() {
+        let changed = dirty(&[Done::Drop { tree: b"t".to_vec() }]);
+        let (mut name, mut key) = (Ranges::new(), Ranges::new());
+        name.name(b"t");
+        key.key(b"t", b"any");
+        assert!(changed.meets(&name) && changed.meets(&key));
+    }
+
     /// A tree made, and what was put into it, is told by its name and the keys put: a consumer of it learns which
     /// keys are new, and a read of it before it was there recorded its name.
     #[test]

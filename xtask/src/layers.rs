@@ -100,7 +100,7 @@ pub const LAYERS: &[Layer] = &[
         package: "hardwood-probes",
         sees: Sees::Std,
         unsafe_code: true,
-        deps: &["libc", "windows-sys"],
+        deps: &["hardwood-format", "hardwood-kernel", "hardwood-sys", "libc", "windows-sys"],
         dev: &[],
     },
     Layer {

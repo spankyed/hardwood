@@ -344,14 +344,27 @@ impl<F: File> Store<F> {
         self.live()?;
         let end = self.next + pages;
         let first = PageNumber::new(self.next).filter(|_| end <= 1 << 48).ok_or(Error::System(Fault::Full))?;
-        if end > self.room {
-            let room = end.div_ceil(GROWS_BY) * GROWS_BY;
-            self.file.grow(room * self.page_size() as u64)?;
-            self.room = room;
-            self.believed.resize_with(room.div_ceil(64) as usize, || AtomicU64::new(0));
-        }
+        self.room_for(end)?;
         self.next = end;
         Ok(first)
+    }
+
+    /// Have the file hold pages up to `end`. Another process may have grown it further than this one knows, and
+    /// further than any commit gives out (a write that spills takes pages a commit may not keep): the file is
+    /// asked to grow only if it is still too short as it is now, and never to be shorter. The file grows only
+    /// under the writer lock, so what it is asked here holds until the lock is let go.
+    fn room_for(&mut self, end: u64) -> Result<(), Error> {
+        if end <= self.room {
+            return Ok(());
+        }
+        let mut room = self.room.max(self.file.len() / self.page_size() as u64);
+        if end > room {
+            room = end.div_ceil(GROWS_BY) * GROWS_BY;
+            self.file.grow(room * self.page_size() as u64)?;
+        }
+        self.room = room;
+        self.believed.resize_with(room.div_ceil(64) as usize, || AtomicU64::new(0));
+        Ok(())
     }
 
     /// Have pages given out up to `end`, as what a commit wrote of the file's space says: the file is made to
@@ -365,12 +378,7 @@ impl<F: File> Store<F> {
         if end > 1 << 48 {
             return Err(Error::System(Fault::Full));
         }
-        if end > self.room {
-            let room = end.div_ceil(GROWS_BY) * GROWS_BY;
-            self.file.grow(room * self.page_size() as u64)?;
-            self.room = room;
-            self.believed.resize_with(room.div_ceil(64) as usize, || AtomicU64::new(0));
-        }
+        self.room_for(end)?;
         self.next = end;
         Ok(())
     }

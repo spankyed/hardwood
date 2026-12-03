@@ -19,7 +19,7 @@
 //! deletion, without which another process's own file could not be removed while it is open.
 //!
 //! **The lock file's memory** is the `lock` file mapped shared (a view of a file mapping on Windows), a word an
-//! [`AtomicU64`]: every process that maps the
+//! `AtomicU64`: every process that maps the
 //! file reaches the same memory, and after the machine restarts it is what the file was last written as, which the
 //! kernel never reads before it has laid it out. **Reader slots** are the same in a process's own file: a header word
 //! that says how many words a block is, and the blocks after it.
