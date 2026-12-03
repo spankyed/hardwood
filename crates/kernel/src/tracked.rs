@@ -241,6 +241,44 @@ mod tests {
         assert!(!a.meets(&b));
     }
 
+    /// Two ranges either side of a key they both leave out are two, and do not hold it; a range strictly between a
+    /// key and itself holds nothing; between a key and that key with two zero bytes after it lies the one with one.
+    #[test]
+    fn the_edges_of_ranges_are_exact() {
+        let mut either_side = Ranges::new();
+        either_side.range(b"t", (Bound::Unbounded, Bound::Excluded(b"m".to_vec())));
+        either_side.range(b"t", (Bound::Excluded(b"m".to_vec()), Bound::Unbounded));
+        let mut m = Ranges::new();
+        m.key(b"t", b"m");
+        assert!(!either_side.meets(&m), "{either_side:?}");
+        let mut nothing = Ranges::new();
+        nothing.range(b"t", (Bound::Excluded(b"m".to_vec()), Bound::Excluded(b"m".to_vec())));
+        assert!(nothing.is_empty());
+        let mut between = Ranges::new();
+        between.range(b"t", (Bound::Excluded(b"a".to_vec()), Bound::Excluded(b"a\0\0".to_vec())));
+        let mut one = Ranges::new();
+        one.key(b"t", b"a\0");
+        assert!(between.meets(&one));
+    }
+
+    #[test]
+    fn ranges_are_put_together_and_read_back() {
+        let mut ranges = Ranges::new();
+        assert!(ranges.is_empty());
+        ranges.name(b"n");
+        assert!(!ranges.is_empty(), "a name is a range");
+        let mut more = Ranges::new();
+        more.key(b"t", b"k");
+        more.names((Bound::Included(b"a".to_vec()), Bound::Included(b"b".to_vec())));
+        ranges.extend(&more);
+        assert!(ranges.meets(&more));
+        assert_eq!(ranges.of_catalog(), &[included(b"a", b"b"), included(b"n", b"n")]);
+        assert_eq!(ranges.of_trees().collect::<Vec<_>>(), alloc::vec![(&b"t"[..], &[included(b"k", b"k")][..])]);
+        let mut keys = Ranges::new();
+        keys.key(b"u", b"k");
+        assert!(!keys.is_empty());
+    }
+
     #[test]
     fn ranges_that_meet_or_touch_are_kept_as_one() {
         let mut ranges = Ranges::new();

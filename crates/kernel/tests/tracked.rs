@@ -244,3 +244,38 @@ fn where_changed_since_says_no_the_range_holds_what_it_held() {
     // It says no often enough to be worth asking, and not always.
     assert!(unchanged > asked / 10 && unchanged < asked, "{unchanged} of {asked} said unchanged");
 }
+
+/// A scan that stops at its limit recorded what it passed over and no more: a key put past the last it read does not
+/// meet it, one put among what it read does, and one that read to the end of its range recorded all of it.
+#[test]
+fn a_scan_that_stops_early_recorded_only_what_it_passed_over() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    db.begin().expect("no write is open");
+    for key in [b"a", b"c", b"e", b"g"] {
+        db.put(b"t", key, b"v").expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    let put = |key: &[u8]| {
+        let mut dirtied = Ranges::new();
+        dirtied.key(b"t", key);
+        dirtied
+    };
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    for (backward, among, past) in [(false, b"b", b"f"), (true, b"f", b"b")] {
+        db.track();
+        assert_eq!(db.scan(At::Newest, b"t", &all, backward, 2).map(|rows| rows.len()), Ok(2));
+        let read = db.tracked().expect("tracked");
+        assert!(read.meets(&put(among)), "backward {backward}: a key among what it read");
+        assert!(!read.meets(&put(past)), "backward {backward}: a key past the last it read, {read:?}");
+    }
+    // Stopped at its limit with exactly as many as there were, it read to the last and no further.
+    db.track();
+    assert_eq!(db.scan(At::Newest, b"t", &all, false, 4).map(|rows| rows.len()), Ok(4));
+    let read = db.tracked().expect("tracked");
+    assert!(!read.meets(&put(b"h")), "{read:?}");
+    // With room to spare, it read the whole range.
+    db.track();
+    assert_eq!(db.scan(At::Newest, b"t", &all, false, 5).map(|rows| rows.len()), Ok(4));
+    let read = db.tracked().expect("tracked");
+    assert!(read.meets(&put(b"h")), "{read:?}");
+}
