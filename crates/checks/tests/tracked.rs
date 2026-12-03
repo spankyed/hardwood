@@ -404,8 +404,8 @@ fn on_hundreds_of_trees_the_catalog_s_changes_are_recorded_and_seen() {
     assert!(seen.changed > 100 && seen.unchanged > 100, "{seen:?}");
 }
 
-/// A range delete at every start a tree of a few leaves, or of three levels, has, and of several lengths, so that some cut whole leaves
-/// and subtrees out exactly at their edges, leaving a neighbour that was not rewritten covering their keys: where
+/// A range delete at every start of a tree of a few leaves, and of one of three levels, and of several lengths, so
+/// that some cut whole leaves and subtrees out exactly at their edges, leaving a neighbour that was not rewritten covering their keys: where
 /// the stamps say a range has not changed since the commit before, it has not.
 // holds: stamp.covers-change
 #[test]
@@ -414,8 +414,8 @@ fn a_range_delete_at_every_start_and_length_hides_nothing_from_the_stamps() {
     let key = |n: u64| format!("key/{n:05}").into_bytes();
     let rows = 600_u64;
     let (mut unchanged, mut cases) = (0, 0);
-    // Rows of 40 bytes make a tree of two levels; of 1,200 bytes, three to a leaf, one of three, whose inner branches
-    // each have a first child whose keys fall to the next when it goes.
+    // Rows of 40 bytes make a tree of two levels. Rows of 1,200 bytes, three to a leaf, make one of three levels, whose
+    // inner branches each have a first child whose keys fall to the next when it goes.
     for (length, value) in [1_u64, 7, 40, 90, 200].into_iter().flat_map(|length| [(length, 40), (length, 1_200)]) {
         for start in 0..rows - length {
             let mut kernel = Kernel::new(4096);
