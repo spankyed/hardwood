@@ -558,3 +558,31 @@ fn a_forced_checkpoint_that_fails_is_there_to_be_asked_for() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The commits after one seen are read though the session is to be recovered, or was and this process expired: the
+/// door recovers it, or attaches again, and reads them. A consumer's stored cursor is where it stored it.
+#[test]
+fn commits_are_read_after_the_session_failed_and_was_recovered() {
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    for by_another in [false, true] {
+        let dir = fresh("mended");
+        let db = Db::open(&dir).expect("it opens");
+        let (_, first) = db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+        db.wait_durable(first.seq).expect("it is durable");
+        let bytes = std::fs::read(dir.join("data")).expect("it is there");
+        let header =
+            hardwood_format::file::Header::from_bytes(&bytes[..hardwood_format::file::Header::BYTES]).expect("whole");
+        let directory = hardwood_sys::Directory::open(&dir).expect("it opens");
+        let mut other = Hold::join(directory, header.database(), LEAST, 1).expect("it is joined");
+        other.lock_file().poison();
+        if by_another {
+            other.recover().expect("it recovers");
+        }
+        let changes = db.changes(Seq::NONE).expect("it is mended");
+        assert!(changes.is_none_or(|changes| changes.iter().any(|(seq, _)| *seq == first.seq)), "{by_another}");
+        db.write(|tx| tx.put(b"t", b"b", b"2")).expect("and writes");
+        drop((other, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
