@@ -5,6 +5,7 @@ resolver = "3"
 # `cargo xtask check`.
 members = [
     "crates/checks",
+    "crates/exemplars",
     "crates/format",
     "crates/hardwood",
     "crates/kernel",

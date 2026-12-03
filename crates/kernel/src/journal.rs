@@ -226,7 +226,9 @@ impl<F: File> Journal<F> {
     }
 
     /// The journal as it is found: the newest run of segments, its tail at the head of the first, before any
-    /// record has been read. [`Journal::read`] reads it from there, and where that reading ends is the tail.
+    /// record has been read. [`Journal::read`] reads it from there, and where that reading ends is the tail. It is
+    /// found without a lock, so another process's trim may delete segments of the run before they are opened: the
+    /// run then begins after the last one gone.
     ///
     /// # Panics
     ///
@@ -236,7 +238,8 @@ impl<F: File> Journal<F> {
     ///
     /// [`Error::NoJournal`] if no segment has a whole header, [`Error::Segment`] for one of the run other than
     /// the highest whose header is not whole, [`Error::Misnumbered`] and [`Error::OtherDatabase`] for one whose
-    /// header says what it should not, and what the system refused.
+    /// header says what it should not, [`Error::Missing`] if the newest is gone when it is opened, and what the
+    /// system refused.
     pub fn open<S: System<File = F>>(system: &mut S, database: Database, size: u64) -> Result<Journal<F>, Error> {
         assert!(size >= LEAST, "a segment of {size} bytes has no room for the largest record and a seal");
         let numbers = system.segments()?;
@@ -245,7 +248,16 @@ impl<F: File> Journal<F> {
         let run = &numbers[numbers.len() - first..];
         let mut journal = Journal::new(database, size);
         for &number in run {
-            let file = system.segment(number, false)?.ok_or(Error::Missing(number))?;
+            // Found and then gone: a trim of another process's, which deletes every segment below a point, so every
+            // one opened before it was trimmed too, and the journal begins after it. The newest is never trimmed.
+            let Some(file) = system.segment(number, false)? else {
+                if number == highest {
+                    return Err(Error::Missing(number));
+                }
+                journal.segments.clear();
+                journal.opened_after.clear();
+                continue;
+            };
             match header(&file) {
                 Ok(segment) if segment.number != number => {
                     return Err(Error::Misnumbered { number, says: segment.number });
