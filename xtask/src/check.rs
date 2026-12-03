@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use crate::{Outcome, claims, layers, ledger};
+use crate::{Outcome, claims, layers, ledger, rows};
 
 /// Run every part, each to its end, and say which failed.
 pub fn all(root: &Path) -> Outcome {
@@ -18,9 +18,10 @@ pub fn all(root: &Path) -> Outcome {
     };
 
     type Part<'a> = (&'static str, Box<dyn Fn() -> Outcome + 'a>);
-    let parts: [Part; 6] = [
+    let parts: [Part; 7] = [
         ("layers", Box::new(|| layers::check(root, layers::LAYERS))),
         ("claims", Box::new(|| ledger::check(root, &claims::LEDGER))),
+        ("rows", Box::new(|| rows::check(root))),
         ("format", Box::new(|| run(&["fmt", "--all", "--check"], &[]))),
         ("lints", Box::new(|| run(&["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"], &[]))),
         ("tests", Box::new(|| run(&["test", "--workspace"], &[]))),
