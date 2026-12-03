@@ -15,21 +15,26 @@
 //!   the one it read: a rebuild read from a snapshot taken before the write, and a cursor put at the newest commit
 //!   as of the write, pass every commit made between the two. A consumer's own commits are left out: they are
 //!   commits like any, which it is given in turn and passes over.
+//! - **What is durable**: a sync makes every commit so far durable, and every cursor as it is. A failed sync's
+//!   recovery may lose every commit after those: the cursors are what they were, since what moved them is lost too,
+//!   and what a consumer read before and has not yet stored is of commits that are gone. A number is not given again.
 //! - **The trim** of a checkpoint, which keeps from the newest commit; from the commit after the oldest cursor, if
 //!   that is older; but never more than [`CAP`] commits.
 //!
 //! The claims: no consumer processes a commit twice; none passes a commit without processing it or rebuilding past
-//! it; and none is told to rebuild while its cursor is within the cap. The first holds by the cursor being written
+//! it; none has stored what it derived from a commit that was lost; and none is told to rebuild while its cursor is
+//! within the cap. The first holds by the cursor being written
 //! with what was derived, which the model takes as one step. The second needs the read to say when the journal does
-//! not hold everything after the cursor, and the rebuild to read the tree in the write that stores the cursor. The
-//! third needs the trim to keep the journal for the cursors.
+//! not hold everything after the cursor, and the rebuild to read the tree in the write that stores the cursor. The third
+//! needs a cursor never to be put at a commit that was lost: the write that would is given up, and the consumer reads
+//! again. The fourth needs the trim to keep the journal for the cursors.
 //!
 //! What it leaves out: how a consumer reads (the kernel's `Hold::changes`), what it derives, and a death, which
 //! loses only what a consumer had read and not yet committed: it reads again from its cursor.
 
 use crate::explore::{Parted, Whole};
 
-/// The rules. [`Protocol::DESIGN`] is all three.
+/// The rules. [`Protocol::DESIGN`] is all of them.
 #[derive(Clone, Copy, Debug)]
 pub struct Protocol {
     /// A read says the journal does not hold every commit after the cursor, and gives nothing, when that is so.
@@ -39,14 +44,21 @@ pub struct Protocol {
     /// A consumer told it is behind rebuilds from the tree as the write that stores its cursor reads it, not as of
     /// the read that told it: the cursor is put at the newest commit as of that write, which is what it rebuilt from.
     pub a_rebuild_reads_in_the_write_that_stores_it: bool,
+    /// A cursor is not put at a commit that was lost: the write is given up, with what was derived.
+    pub a_cursor_is_not_put_at_a_lost_commit: bool,
+    /// A cursor is moved from where its consumer read it, and the write given up if it is elsewhere now: lost with
+    /// what was derived beside it, or moved by another of the same consumer.
+    pub a_cursor_is_moved_from_where_it_was_read: bool,
 }
 
 impl Protocol {
-    /// All three.
+    /// All of them.
     pub const DESIGN: Protocol = Protocol {
         a_read_says_when_it_is_behind: true,
         a_trim_keeps_the_journal_for_the_cursors: true,
         a_rebuild_reads_in_the_write_that_stores_it: true,
+        a_cursor_is_not_put_at_a_lost_commit: true,
+        a_cursor_is_moved_from_where_it_was_read: true,
     };
 }
 
@@ -65,6 +77,8 @@ pub struct Feed {
     pub commits: u8,
     /// Reads each consumer makes in the run.
     pub reads: u8,
+    /// Recoveries that lose what is not durable.
+    pub losses: u8,
 }
 
 /// What a consumer has read and not yet committed.
@@ -73,9 +87,10 @@ enum Read {
     /// Nothing.
     None,
     /// The commits from `first` to `last`, the cursor being `cursor` when it read.
-    Given { cursor: u8, first: u8, last: u8 },
+    /// `lost` is what was lost before it read.
+    Given { cursor: u8, first: u8, last: u8, lost: u16 },
     /// That the journal does not hold every commit after its cursor, the newest commit being `at` when it read.
-    Behind { at: u8 },
+    Behind { at: u8, cursor: u8 },
 }
 
 /// What the journal, the database and the consumers hold: everything a step can read.
@@ -88,6 +103,11 @@ pub struct System {
     /// Each consumer's cursor, as the database holds it: the last commit it processed, 0 for none.
     cursors: [u8; CONSUMERS],
     read: [Read; CONSUMERS],
+    /// The newest commit that is durable, and each cursor as of it.
+    durable: u8,
+    durable_cursors: [u8; CONSUMERS],
+    /// The commits that were lost, a bit each.
+    lost: u16,
 }
 
 /// What the checks keep.
@@ -95,6 +115,12 @@ pub struct System {
 pub struct Ghost {
     /// The commits each consumer has processed or rebuilt past, a bit each.
     covered: [u16; CONSUMERS],
+    /// Those of them that are durable: what a loss leaves.
+    covered_durably: [u16; CONSUMERS],
+    /// A consumer stored what it derived from a commit that was lost.
+    derived_from_lost: bool,
+    /// A write was given up for a cursor at a lost commit.
+    given_up: bool,
     /// A consumer processed a commit it had processed before.
     twice: bool,
     /// A consumer put its cursor past a commit it neither processed nor rebuilt past.
@@ -112,6 +138,7 @@ pub struct Ghost {
 pub struct Spent {
     commits: u8,
     reads: [u8; CONSUMERS],
+    losses: u8,
 }
 
 /// The three together.
@@ -128,11 +155,30 @@ pub enum Action {
     Reads(usize),
     /// It commits what it derived, with its cursor.
     Commits(usize),
+    /// A sync makes everything so far durable.
+    Sync,
+    /// A recovery loses everything that is not.
+    Lose,
 }
 
 /// The commits from `first` to `last`, a bit each.
 fn bits(first: u8, last: u8) -> u16 {
     (first..=last).fold(0, |all, commit| all | (1 << commit))
+}
+
+impl Feed {
+    /// Whether what a consumer read is stored: not if its cursor is no longer where it read it, or would be at a
+    /// commit that was lost.
+    fn stored(&self, system: &System, consumer: usize) -> bool {
+        let (read_at, last) = match system.read[consumer] {
+            Read::None => return true,
+            Read::Given { cursor, first, last, .. } => (cursor, (first <= last).then_some(last)),
+            Read::Behind { cursor, .. } => (cursor, None),
+        };
+        let moved = read_at != system.cursors[consumer] && self.protocol.a_cursor_is_moved_from_where_it_was_read;
+        let lost = last.is_some_and(|last| system.lost & 1 << last != 0);
+        !moved && !(lost && self.protocol.a_cursor_is_not_put_at_a_lost_commit)
+    }
 }
 
 impl Parted for Feed {
@@ -142,7 +188,15 @@ impl Parted for Feed {
     type Action = Action;
 
     fn initial(&self) -> Vec<State> {
-        let system = System { committed: 0, kept_from: 1, cursors: [0; CONSUMERS], read: [Read::None; CONSUMERS] };
+        let system = System {
+            committed: 0,
+            kept_from: 1,
+            cursors: [0; CONSUMERS],
+            read: [Read::None; CONSUMERS],
+            durable: 0,
+            durable_cursors: [0; CONSUMERS],
+            lost: 0,
+        };
         vec![Whole { system, ghost: Ghost::default(), spent: Spent::default() }]
     }
 
@@ -152,6 +206,11 @@ impl Parted for Feed {
             actions.push(Action::Commit);
         }
         actions.push(Action::Trim);
+        let cursors_as_durable = system.cursors == system.durable_cursors;
+        // What is durable matters only while something may be lost.
+        if spent.losses < self.losses && (system.durable < system.committed || !cursors_as_durable) {
+            actions.extend([Action::Sync, Action::Lose]);
+        }
         for consumer in 0..CONSUMERS {
             match system.read[consumer] {
                 Read::None if spent.reads[consumer] < self.reads => actions.push(Action::Reads(consumer)),
@@ -169,6 +228,10 @@ impl Parted for Feed {
             Action::Trim => {
                 // A checkpoint keeps from the newest commit; for the cursors, from the commit after the oldest, but
                 // not more than the cap.
+                if self.losses > 0 {
+                    system.durable = system.committed;
+                    system.durable_cursors = system.cursors;
+                }
                 let mut from = system.committed.max(1);
                 if self.protocol.a_trim_keeps_the_journal_for_the_cursors {
                     let oldest = system.cursors.iter().min().copied().unwrap_or(0) + 1;
@@ -181,14 +244,28 @@ impl Parted for Feed {
                 let cursor = system.cursors[consumer];
                 let behind = system.kept_from > cursor + 1;
                 system.read[consumer] = if behind && self.protocol.a_read_says_when_it_is_behind {
-                    Read::Behind { at: system.committed }
+                    Read::Behind { at: system.committed, cursor }
                 } else {
                     // What the journal holds after the cursor.
-                    Read::Given { cursor, first: (cursor + 1).max(system.kept_from), last: system.committed }
+                    Read::Given {
+                        cursor,
+                        first: (cursor + 1).max(system.kept_from),
+                        last: system.committed,
+                        lost: system.lost,
+                    }
                 };
+            }
+            Action::Sync => {
+                system.durable = system.committed;
+                system.durable_cursors = system.cursors;
+            }
+            Action::Lose => {
+                system.lost |= bits(system.durable + 1, system.committed);
+                system.cursors = system.durable_cursors;
             }
             Action::Commits(consumer) => {
                 system.cursors[consumer] = match system.read[consumer] {
+                    _ if !self.stored(&system, consumer) => system.cursors[consumer],
                     Read::Given { last, cursor, .. } => last.max(cursor),
                     // The newest commit as of the write that stores the cursor: what the rebuild read, if it read
                     // in that write.
@@ -211,13 +288,16 @@ impl Parted for Feed {
             }
             Action::Commits(consumer) => {
                 match before.read[consumer] {
-                    Read::Given { first, last, .. } if first <= last => {
-                        let given = bits(first, last);
+                    _ if !self.stored(before, consumer) => ghost.given_up = true,
+                    Read::Given { first, last, lost, .. } if first <= last => {
+                        // What was lost before it read is not in what it was given.
+                        let given = bits(first, last) & !lost;
+                        ghost.derived_from_lost |= before.lost & given != 0;
                         ghost.twice |= ghost.covered[consumer] & given != 0;
                         ghost.covered[consumer] |= given;
                         ghost.processed = true;
                     }
-                    Read::Behind { at } => {
+                    Read::Behind { at, .. } => {
                         // The tree it rebuilt from: as the write reads it, or as of the read that told it.
                         let read = if self.protocol.a_rebuild_reads_in_the_write_that_stores_it {
                             before.committed
@@ -229,10 +309,12 @@ impl Parted for Feed {
                     }
                     _ => {}
                 }
-                let cursor = after.cursors[consumer];
-                ghost.passed |= cursor > 0 && ghost.covered[consumer] & bits(1, cursor) != bits(1, cursor);
+                let wanted = bits(1, after.cursors[consumer]) & !after.lost;
+                ghost.passed |= after.cursors[consumer] > 0 && ghost.covered[consumer] & wanted != wanted;
             }
-            Action::Commit | Action::Trim => {}
+            Action::Sync | Action::Trim => ghost.covered_durably = ghost.covered,
+            Action::Lose => ghost.covered = ghost.covered_durably,
+            Action::Commit => {}
         }
         ghost
     }
@@ -242,7 +324,8 @@ impl Parted for Feed {
         match *action {
             Action::Commit => spent.commits += 1,
             Action::Reads(consumer) => spent.reads[consumer] += 1,
-            Action::Trim | Action::Commits(_) => {}
+            Action::Lose => spent.losses += 1,
+            Action::Trim | Action::Commits(_) | Action::Sync => {}
         }
         spent
     }
@@ -260,6 +343,16 @@ pub mod holds {
     /// No consumer's cursor passes a commit it neither processed nor rebuilt past.
     pub fn no_commit_is_passed_unseen(state: &State) -> bool {
         !state.ghost.passed
+    }
+
+    /// No consumer has stored what it derived from a commit that was lost.
+    pub fn nothing_derived_is_of_a_lost_commit(state: &State) -> bool {
+        !state.ghost.derived_from_lost
+    }
+
+    /// A write was given up for a cursor at a lost commit.
+    pub fn a_write_was_given_up(state: &State) -> bool {
+        state.ghost.given_up
     }
 
     /// No consumer is told to rebuild while its cursor is within the cap of the newest commit.
@@ -295,6 +388,7 @@ mod tests {
             .limit(4_000_000)
             .always("each commit is processed once", holds::each_commit_is_processed_once)
             .always("no commit is passed unseen", holds::no_commit_is_passed_unseen)
+            .always("nothing derived is of a lost commit", holds::nothing_derived_is_of_a_lost_commit)
             .always("a consumer within the cap is never sent back", holds::a_consumer_within_the_cap_is_never_sent_back)
     }
 
@@ -312,12 +406,14 @@ mod tests {
         }
     }
 
-    const RUN: Feed = Feed { protocol: Protocol::DESIGN, commits: 6, reads: 4 };
+    const RUN: Feed = Feed { protocol: Protocol::DESIGN, commits: 6, reads: 4, losses: 0 };
+    /// With a recovery that loses what is not durable.
+    const LOSING: Feed = Feed { commits: 4, reads: 2, losses: 1, ..RUN };
 
     fn without(rule: impl FnOnce(&mut Protocol)) -> Feed {
         let mut protocol = Protocol::DESIGN;
         rule(&mut protocol);
-        Feed { protocol, ..RUN }
+        Feed { protocol, ..LOSING }
     }
 
     // holds: feed.passes-nothing
@@ -329,6 +425,19 @@ mod tests {
             .run();
         report.assert_holds();
         eprintln!("feed: {} states, depth {}", report.states, report.depth);
+    }
+
+    // holds: feed.passes-nothing
+    #[test]
+    fn a_feed_whose_commits_may_be_lost_processes_each_that_was_not_once_and_keeps_nothing_of_those_that_were() {
+        for model in [LOSING, Feed { commits: 3, reads: 2, losses: 2, ..RUN }] {
+            let report = check(&model)
+                .sometimes("a consumer processed", holds::a_consumer_processed)
+                .sometimes("a write was given up", holds::a_write_was_given_up)
+                .run();
+            report.assert_holds();
+            eprintln!("feed: {} losses: {} states, depth {}", model.losses, report.states, report.depth);
+        }
     }
 
     /// A trim passes a consumer's cursor, and its read, not saying so, gives what the journal still holds: the
@@ -353,5 +462,21 @@ mod tests {
     fn a_rebuild_read_before_the_write_that_stores_it_passes_commits_unseen() {
         let model = without(|rules| rules.a_rebuild_reads_in_the_write_that_stores_it = false);
         assert_eq!(broken(&model), "no commit is passed unseen");
+    }
+
+    /// A consumer's cursor is lost with what it derived beside it, and it goes on from the cursor it remembers: what
+    /// it derived up to there is never derived again.
+    #[test]
+    fn a_cursor_moved_from_where_it_no_longer_is_passes_commits_unseen() {
+        let model = without(|rules| rules.a_cursor_is_moved_from_where_it_was_read = false);
+        assert_eq!(broken(&model), "no commit is passed unseen");
+    }
+
+    /// A consumer reads a commit that is published and not durable, a recovery loses it, and the consumer stores what
+    /// it derived from it with its cursor there.
+    #[test]
+    fn a_cursor_put_at_a_lost_commit_keeps_what_was_derived_from_it() {
+        let model = without(|rules| rules.a_cursor_is_not_put_at_a_lost_commit = false);
+        assert_eq!(broken(&model), "nothing derived is of a lost commit");
     }
 }
