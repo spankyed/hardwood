@@ -392,3 +392,121 @@ fn a_clean_close_ends_in_a_checkpoint() {
     drop(hold);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A panic inside a write, caught, gives the write up and lets go of the writer lock: this thread writes again,
+/// another opener does, and the database is closed and opened again with what was committed.
+#[test]
+fn a_panic_inside_a_write_is_caught_and_the_database_goes_on() {
+    let dir = fresh("panic");
+    let db = Db::open(&dir).expect("it opens");
+    db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        db.write(|tx| -> Result<(), Error> {
+            tx.put(b"t", b"lost", b"x")?;
+            panic!("a bug in the caller's");
+        })
+    }));
+    assert!(caught.is_err());
+    let (read, _) = db.read(|snap| snap.get(b"t", b"lost")).expect("read");
+    assert_eq!(read, None, "nothing of it is kept");
+    db.write(|tx| tx.put(b"t", b"b", b"2")).expect("this thread writes again");
+    let other = dir.clone();
+    std::thread::spawn(move || {
+        let db = Db::open(&other).expect("it opens");
+        db.write(|tx| tx.put(b"t", b"c", b"3")).expect("another opener writes");
+    })
+    .join()
+    .expect("it ran");
+    drop(db);
+    let db = Db::open(&dir).expect("it opens again");
+    let (count, _) = db.read(|snap| snap.count(b"t")).expect("read");
+    assert_eq!(count, 3);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A thread that panics in a write and is not caught drops the database as it unwinds, which takes no checkpoint and
+/// does not panic again.
+#[test]
+fn a_thread_that_panics_in_a_write_closes_its_database_as_it_unwinds() {
+    let dir = fresh("unwinding");
+    let db = Db::open(&dir).expect("it opens");
+    let other = dir.clone();
+    let ended = std::thread::spawn(move || {
+        let db = Db::open(&other).expect("it opens");
+        db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+        db.write(|_| -> Result<(), Error> { panic!("a bug in the caller's") }).expect("it panics");
+    })
+    .join();
+    assert!(ended.is_err());
+    db.write(|tx| tx.put(b"t", b"b", b"2")).expect("another thread writes");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A close does not wait for a writer: while another opener is inside a write, a thread that wrote closes at once.
+#[test]
+fn a_close_does_not_wait_for_a_writer() {
+    use std::sync::mpsc;
+    let dir = fresh("closing");
+    let db = Db::open(&dir).expect("it opens");
+    db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+    let (inside, is_inside) = mpsc::channel();
+    let (closed, is_closed) = mpsc::channel();
+    let other = dir.clone();
+    let writer = std::thread::spawn(move || {
+        let db = Db::open(&other).expect("it opens");
+        db.write(|tx| {
+            inside.send(()).expect("heard");
+            // Until the other has closed, or far longer than a close takes.
+            let heard = is_closed.recv_timeout(std::time::Duration::from_secs(20)).is_ok();
+            tx.put(b"t", b"b", b"2")?;
+            Ok::<_, Error>(heard)
+        })
+        .expect("it is committed")
+        .0
+    });
+    is_inside.recv().expect("it is inside its write");
+    drop(db);
+    closed.send(()).expect("heard");
+    assert!(writer.join().expect("it ran"), "the close came back while the other was inside its write");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A checkpoint a write was made to take, refused, is not the write's answer: the commit is made, and what it was
+/// refused with is there to be asked for, until one is taken.
+#[cfg(unix)]
+#[test]
+fn a_forced_checkpoint_that_fails_is_there_to_be_asked_for() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fresh("refused");
+    let allow = |mode: u32| {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).expect("set");
+    };
+    let db = Db::open(&dir).expect("it opens");
+    let fill = |db: &Db, round: u8| {
+        for n in 0..70u32 {
+            db.write(|tx| tx.put(b"t", &[&[round][..], &n.to_be_bytes()].concat(), &[round; 300 << 10]))
+                .expect("it is committed");
+        }
+    };
+    fill(&db, 0);
+    // Two checkpoints more and there is a segment to delete, which a directory that may not be written refuses.
+    let range = (Bound::Unbounded, Bound::Unbounded);
+    allow(0o555);
+    let stopped_by_nothing = std::fs::write(dir.join("a-file"), b"").is_ok();
+    db.write(|tx| tx.delete_range(b"t", &range)).expect("it is committed");
+    let mut failed = None;
+    for n in 0..4u8 {
+        db.write(|tx| tx.put(b"u", &[n], b"v")).expect("the commit is made all the same");
+        failed = failed.or(db.checkpoint_failed());
+    }
+    allow(0o755);
+    // A user no permission stops, as a container's may be, can be refused nothing this way.
+    assert!(failed.is_some() || stopped_by_nothing, "a checkpoint was refused, and says so");
+    fill(&db, 1);
+    fill(&db, 2);
+    assert_eq!(db.checkpoint_failed(), None, "one was taken since");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

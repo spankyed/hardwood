@@ -913,3 +913,27 @@ fn a_spill_whose_branches_give_way_frees_what_it_wrote_for_them() {
     assert_eq!(db.verify(Seq::NONE), Ok(()));
     assert_eq!(db.count(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(10));
 }
+
+/// A write abandoned before any commit has said anything of the space: followed from nothing, the space is as a new
+/// file's, and nothing the write spilled is taken from it.
+#[test]
+fn a_write_abandoned_before_the_first_commit_leaves_a_new_file_s_space() {
+    let mut db = made(Sim::new());
+    let end = db.store().end();
+    db.set_bound(0);
+    db.begin().expect("no write is open");
+    for n in 0..400_u32 {
+        db.put(b"t", &n.to_be_bytes(), &[7; 100]).expect("it is put");
+    }
+    assert!(!db.spilled_pages().is_empty() && db.store().end() > end, "it spilled");
+    db.abandon();
+    assert!(db.is_abandoned());
+    db.follow(Seq::NONE, None, None).expect("it follows");
+    assert!(!db.is_abandoned());
+    assert_eq!(db.store().end(), end);
+    assert_eq!((db.space().free().count(), db.space().queued().count()), (0, 0));
+    db.begin().expect("no write is open");
+    db.put(b"t", b"k", b"v").expect("it is put");
+    db.commit().expect("it is committed");
+    assert_eq!(db.verify(Seq::NONE), Ok(()));
+}
