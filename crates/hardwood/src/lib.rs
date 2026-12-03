@@ -26,7 +26,7 @@
 
 #![cfg(any(unix, windows))]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Bound;
@@ -418,6 +418,20 @@ impl fmt::Debug for Db {
 struct Inner {
     dir: PathBuf,
     hold: RefCell<Hold<Directory>>,
+    /// Whether this thread has committed to it since it opened it.
+    wrote: Cell<bool>,
+}
+
+impl Drop for Inner {
+    /// A clean close ends in a checkpoint, so that the next open finds nothing to replay (`docs/design.md`,
+    /// Recovery): taken by a thread that wrote, of the newest commit, if no checkpoint as new is there. One that
+    /// fails leaves the journal to be replayed, which is what a close that was not clean leaves.
+    fn drop(&mut self) {
+        let hold = self.hold.get_mut();
+        if self.wrote.get() && hold.lock_file().committed() > hold.lock_file().checkpoints().0 {
+            let _ = hold.checkpoint();
+        }
+    }
 }
 
 thread_local! {
@@ -474,7 +488,8 @@ impl Db {
         if let Some(inner) = OPEN.with(|open| open.borrow().get(&key).and_then(Weak::upgrade)) {
             return Ok(Db { inner });
         }
-        let inner = Rc::new(Inner { dir: dir.to_path_buf(), hold: RefCell::new(attach(dir)?) });
+        let inner =
+            Rc::new(Inner { dir: dir.to_path_buf(), hold: RefCell::new(attach(dir)?), wrote: Cell::new(false) });
         OPEN.with(|open| open.borrow_mut().insert(key, Rc::downgrade(&inner)));
         Ok(Db { inner })
     }
@@ -520,7 +535,17 @@ impl Db {
                 })
             });
             match made {
-                Ok((seq, answer)) => return Ok((answer, Commit { seq })),
+                Ok((seq, answer)) => {
+                    self.inner.wrote.set(true);
+                    // Backpressure (`docs/design.md`): a checkpoint forced once the journal or the pages waiting
+                    // pass a bound, in the write that passed it. The commit is made whatever it answers: one that
+                    // fails has poisoned the session, which the next call recovers.
+                    let mut hold = self.inner.hold.borrow_mut();
+                    if hold.wants_checkpoint() {
+                        let _ = hold.checkpoint();
+                    }
+                    return Ok((answer, Commit { seq }));
+                }
                 Err(_) if failed.is_some() => return Err(failed.expect("it failed")),
                 Err(refused) if write.is_some() => self.mend(&refused).map_err(E::from)?,
                 Err(refused) => return Err(E::from(refused.into())),

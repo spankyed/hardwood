@@ -55,7 +55,7 @@ use crate::journal::{self, Journal, Place};
 use crate::lockfile::{LockFile, WAKE, Words};
 use crate::readers::{self, Started};
 use crate::store;
-use crate::system::{Fault, How, Lock, Shared, System};
+use crate::system::{Fault, File, How, Lock, Shared, System};
 use crate::tracked;
 use crate::tree::{self, At, Db};
 
@@ -230,6 +230,9 @@ pub struct Hold<S: System> {
 
 /// How many segments behind its tail the journal is kept for the feed's consumers unless it is set.
 pub const FEED_CAP: u64 = 64;
+
+/// The least that forces a checkpoint, in bytes of journal or of pages waiting for one: v1's 16 MiB.
+pub const BACKPRESSURE: u64 = 16 << 20;
 
 /// How long a reader's lease is unless it is set: thirty seconds.
 pub const LEASE: u64 = 30_000;
@@ -717,6 +720,22 @@ impl<S: System> Hold<S> {
     /// The journal, as this process has it.
     pub fn journal(&self) -> &Journal<S::File> {
         &self.journal
+    }
+
+    /// Whether a checkpoint is due (`docs/design.md`, Backpressure): the journal since the record of the newest
+    /// checkpoint's commit, or the pages that wait for a checkpoint to be given out again, past the larger of
+    /// [`BACKPRESSURE`] and a quarter of the data file. Of the newest commit this process follows.
+    #[must_use]
+    pub fn wants_checkpoint(&self) -> bool {
+        let tail = self.lock.words(self.lock.state().in_use).tail;
+        let (from, _) = self.lock.checkpoint_places();
+        let journal =
+            (tail.segment.saturating_sub(from.segment) * self.journal.size() + tail.at).saturating_sub(from.at);
+        let store = self.tree.store();
+        let page = store.page_size() as u64;
+        let waiting = self.tree.space().queued().map(|(_, (_, pages))| pages).sum::<u64>() * page;
+        let bound = BACKPRESSURE.max(store.file().len() / 4);
+        journal >= bound || waiting >= bound
     }
 
     /// The lock file.

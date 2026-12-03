@@ -339,3 +339,56 @@ fn a_write_reads_its_own_writes() {
     assert_eq!(read, rows);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// How many segments of journal the database's directory holds.
+fn segments(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .expect("it is there")
+        .filter(|entry| entry.as_ref().is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with("journal-")))
+        .count()
+}
+
+/// A database written through the door is checkpointed once its journal passes the bound (`docs/design.md`,
+/// Backpressure), so the journal stays near the bound however much is written; and the commits after one a watch
+/// saw long ago are then answered as no longer there, for the stamps to answer instead.
+#[test]
+fn a_journal_written_through_the_door_is_checkpointed_and_trimmed() {
+    let dir = fresh("backpressure");
+    let db = Db::open(&dir).expect("it opens");
+    let (_, first) = db.write(|tx| tx.put(b"t", b"first", b"1")).expect("it is committed");
+    let mut most = 0;
+    // 36 MiB of values, past twice the bound.
+    for n in 0..120u32 {
+        db.write(|tx| tx.put(b"t", &n.to_be_bytes(), &[n as u8; 300 << 10])).expect("it is committed");
+        most = most.max(segments(&dir));
+    }
+    // The bound is 16 MiB of segments of about 1 MiB, and the journal is kept from the checkpoint before the newest:
+    // twice the bound at most, and a segment more at each end.
+    eprintln!("backpressure: at most {most} segments, {} at the end", segments(&dir));
+    assert!(most <= 34, "the journal held {most} segments at most");
+    assert_eq!(db.changes(first.seq).expect("read"), None, "the journal no longer holds every commit after it");
+    let (changed, _) =
+        db.read(|snap| snap.changed_since(b"t", &(Bound::Unbounded, Bound::Unbounded), first.seq)).expect("read");
+    assert!(changed, "the stamps answer instead");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A clean close ends in a checkpoint of the newest commit, so that the next open has nothing to replay.
+#[test]
+fn a_clean_close_ends_in_a_checkpoint() {
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    let dir = fresh("close");
+    let db = Db::open(&dir).expect("it opens");
+    let (_, made) = db.write(|tx| tx.put(b"t", b"k", b"v")).expect("it is committed");
+    drop(db);
+    let bytes = std::fs::read(dir.join("data")).expect("it is there");
+    let header =
+        hardwood_format::file::Header::from_bytes(&bytes[..hardwood_format::file::Header::BYTES]).expect("whole");
+    let hold =
+        Hold::open(hardwood_sys::Directory::open(&dir).expect("it opens"), header.database(), LEAST).expect("it opens");
+    assert_eq!(hold.lock_file().checkpoints().0, made.seq, "the newest commit is checkpointed");
+    drop(hold);
+    let _ = std::fs::remove_dir_all(&dir);
+}
