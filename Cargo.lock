@@ -67,6 +67,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hardwood-exemplars"
+version = "0.0.0"
+dependencies = [
+ "hardwood",
+]
+
+[[package]]
 name = "hardwood-format"
 version = "0.0.0"
 
@@ -95,6 +102,9 @@ version = "0.0.0"
 name = "hardwood-probes"
 version = "0.0.0"
 dependencies = [
+ "hardwood-format",
+ "hardwood-kernel",
+ "hardwood-sys",
  "libc",
  "windows-sys",
 ]

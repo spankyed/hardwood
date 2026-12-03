@@ -24,9 +24,10 @@
 //! kernel never reads before it has laid it out. **Reader slots** are the same in a process's own file: a header word
 //! that says how many words a block is, and the blocks after it.
 //!
-//! **Wake** is a futex on the word's address on Linux, shared between processes since the mapping is. Elsewhere a
-//! wait sleeps a moment and returns, which the contract allows (a wait may return for no reason), and a wake does
-//! nothing: what macOS's own wait on an address and Windows's named events give is owed (`docs/plan.md`).
+//! **Wake** is a futex on the word's address on Linux, and macOS's wait on an address from 14.4, each shared between
+//! processes since the mapping is, and on Windows an event named for the database and the word. On a macOS before
+//! 14.4 a wait sleeps a moment and returns, which the contract allows (a wait may return for no reason): the mailbox
+//! for it is owed (`docs/plan.md`).
 //!
 //! **The clock** is the system's monotonic clock (`GetTickCount64` on Windows), which is one clock for every process
 //! on the machine.
@@ -196,6 +197,8 @@ pub struct Directory {
     lock: Option<Arc<Map>>,
     /// Whether its own file has its own name yet: it has once its lock has first been held.
     named: bool,
+    /// What a wait sleeps on and a wake wakes, where the system needs more than the word's address.
+    waker: os::Waker,
 }
 
 impl std::fmt::Debug for Directory {
@@ -238,7 +241,8 @@ impl Directory {
         };
         tidy(dir, me)?;
         let opens = HashMap::from([(Lock::Own, file)]);
-        Ok(Directory { dir: dir.to_path_buf(), me, named: false, opens, held: HashSet::new(), lock: None })
+        let waker = os::Waker::new(dir);
+        Ok(Directory { dir: dir.to_path_buf(), me, named: false, opens, held: HashSet::new(), lock: None, waker })
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -485,13 +489,12 @@ impl System for Directory {
 
     fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
         let Some(map) = &self.lock else { return Ok(()) };
-        os::wait(map.word(word), while_it_holds);
-        Ok(())
+        self.waker.wait(word, map.word(word), while_it_holds).map_err(|error| fault(&error))
     }
 
     fn wake(&self, word: usize) -> Result<(), Fault> {
         if let Some(map) = &self.lock {
-            os::wake(map.word(word));
+            self.waker.wake(word, map.word(word)).map_err(|error| fault(&error))?;
         }
         Ok(())
     }

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL, ERROR_INVALID_FUNCTION,
-    ERROR_IO_PENDING, ERROR_LOCK_VIOLATION,
+    ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, HANDLE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -22,6 +22,7 @@ use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject};
 
 /// Where every lock is taken: one byte, far past anything a file holds. A `LockFileEx` lock refuses reads and writes
 /// of the range it covers to every other handle, and a process's own file is also where its reader slots are.
@@ -197,12 +198,72 @@ pub(crate) fn unlock(file: &File) -> io::Result<()> {
     }
 }
 
-/// A moment's sleep and back, unless the word has already changed: the waiter looks again. A named event for each
-/// word is owed (`docs/plan.md`).
-pub(crate) fn wait(word: &AtomicU64, while_it_holds: u64) {
-    if word.load(Ordering::SeqCst) == while_it_holds {
-        std::thread::sleep(std::time::Duration::from_millis(1));
+/// What a wait sleeps on: an event of the system's for each word, named from the database's directory so that
+/// every process that has it open has the same one, and reset by hand. A waiter resets it, looks at the word, and
+/// sleeps on it if the word is as it was; a waker sets it once the word is changed. A wake that comes between one
+/// waiter's reset and another's sleep is lost to the second, which sleeps until its timeout: a lost wake costs
+/// delay and nothing else (`docs/design.md`, Wake).
+pub(crate) struct Waker {
+    /// The events' names, but for the word.
+    name: String,
+    /// The event of each word asked for so far, as a handle.
+    events: std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+}
+
+impl Waker {
+    pub(crate) fn new(dir: &Path) -> Waker {
+        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        // FNV-1a of the directory's path: a name the system allows, the same for every process.
+        let hash = dir
+            .to_string_lossy()
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+        Waker { name: format!("Local\\hardwood-{hash:016x}"), events: std::sync::Mutex::default() }
+    }
+
+    fn event(&self, word: usize) -> io::Result<HANDLE> {
+        let mut events = self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(handle) = events.get(&word) {
+            return Ok(*handle as HANDLE);
+        }
+        let name: Vec<u16> = format!("{}-{word}", self.name).encode_utf16().chain([0]).collect();
+        // SAFETY: the name is nul-terminated and outlives the call; the security attributes may be null. The event
+        // is reset by hand and begins unset, and one of the name already made is opened as it is.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        events.insert(word, handle as usize);
+        Ok(handle)
+    }
+
+    pub(crate) fn wait(&self, index: usize, word: &AtomicU64, while_it_holds: u64) -> io::Result<()> {
+        let event = self.event(index)?;
+        // SAFETY: the handle is open until `self` drops.
+        unsafe { ResetEvent(event) };
+        if word.load(Ordering::SeqCst) != while_it_holds {
+            return Ok(());
+        }
+        // A wait comes back after a while whatever happens, since a wake can be lost: the numbers are the truth.
+        // SAFETY: the handle is open until `self` drops.
+        unsafe { WaitForSingleObject(event, 100) };
+        Ok(())
+    }
+
+    pub(crate) fn wake(&self, index: usize, _: &AtomicU64) -> io::Result<()> {
+        let event = self.event(index)?;
+        // SAFETY: the handle is open until `self` drops.
+        unsafe { SetEvent(event) };
+        Ok(())
     }
 }
 
-pub(crate) fn wake(_: &AtomicU64) {}
+impl Drop for Waker {
+    fn drop(&mut self) {
+        let events = self.events.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for handle in events.values() {
+            // SAFETY: each handle was made by `event` and is closed once, here.
+            unsafe { CloseHandle(*handle as HANDLE) };
+        }
+    }
+}
