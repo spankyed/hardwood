@@ -16,6 +16,8 @@ const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
 
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+type Run = (u64, u64);
+type Held = (Vec<Run>, Vec<(u64, Run)>, u64);
 
 fn rows(hold: &mut Hold<Process>) -> Rows {
     hold.catch_up().expect("it follows");
@@ -23,7 +25,7 @@ fn rows(hold: &mut Hold<Process>) -> Rows {
 }
 
 /// What a process has of the space: what is free, what waits, and how far pages are given out.
-fn space(hold: &mut Hold<Process>) -> (Vec<(u64, u64)>, Vec<(u64, (u64, u64))>, u64) {
+fn space(hold: &mut Hold<Process>) -> Held {
     let tree = hold.tree();
     let mut queued: Vec<_> = tree.space().queued().collect();
     queued.sort_unstable();
