@@ -55,7 +55,7 @@ use crate::journal::{self, Journal, Place};
 use crate::lockfile::{LockFile, WAKE, Words};
 use crate::readers::{self, Started};
 use crate::store;
-use crate::system::{Fault, How, Lock, Shared, System};
+use crate::system::{Fault, File, How, Lock, Shared, System};
 use crate::tracked;
 use crate::tree::{self, At, Db};
 
@@ -223,6 +223,8 @@ pub struct Hold<S: System> {
     blocks: u32,
     /// How many segments behind its tail the journal is kept for the feed's consumers, at most.
     feed_cap: u64,
+    /// The oldest commit a reader held when this process last looked, as it last began a write.
+    oldest_reader: Option<Seq>,
     /// The generation this process attached under. Once the lock file's has moved, a recovery has run with this
     /// process attached, and it is expired: it neither reads nor writes, and attaches again.
     attached: u64,
@@ -231,8 +233,16 @@ pub struct Hold<S: System> {
 /// How many segments behind its tail the journal is kept for the feed's consumers unless it is set.
 pub const FEED_CAP: u64 = 64;
 
+/// The least that forces a checkpoint, in bytes of journal or of pages waiting for one: v1's 16 MiB.
+pub const BACKPRESSURE: u64 = 16 << 20;
+
 /// How long a reader's lease is unless it is set: thirty seconds.
 pub const LEASE: u64 = 30_000;
+
+/// How many times a reading of the journal from its head is begun again when a trim deletes a segment under it:
+/// each time is another checkpoint's trim, and a reading that loses this many is answered as not holding what it
+/// was asked for, which the stamps answer instead.
+pub const AGAIN: usize = 4;
 
 impl<S: System> fmt::Debug for Hold<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -256,8 +266,18 @@ impl<S: System> Hold<S> {
         let (lock, journal, tree, epoch) = made?;
         own.transpose()?;
         let attached = lock.generation().number;
-        let mut hold =
-            Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, feed_cap: FEED_CAP, attached };
+        let mut hold = Hold {
+            system,
+            lock,
+            journal,
+            tree,
+            epoch,
+            lease: LEASE,
+            blocks: 0,
+            feed_cap: FEED_CAP,
+            oldest_reader: None,
+            attached,
+        };
         hold.begin_epoch(epoch, None)?;
         Ok(hold)
     }
@@ -421,8 +441,18 @@ impl<S: System> Hold<S> {
         own?;
         unlocked?;
         let attached = lock.generation().number;
-        let mut hold =
-            Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, feed_cap: FEED_CAP, attached };
+        let mut hold = Hold {
+            system,
+            lock,
+            journal,
+            tree,
+            epoch,
+            lease: LEASE,
+            blocks: 0,
+            feed_cap: FEED_CAP,
+            oldest_reader: None,
+            attached,
+        };
         // Joined a session whose sync has failed: the processes are there, and this one recovers it with them.
         if hold.lock.generation().poisoned {
             hold.recover()?;
@@ -455,7 +485,18 @@ impl<S: System> Hold<S> {
         let (lock, journal, tree, epoch) = Self::joined(&mut system, database, segment, epoch)?;
         system.lock(Lock::Own, How::Exclusive, true)?;
         let attached = lock.generation().number;
-        Ok(Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, feed_cap: FEED_CAP, attached })
+        Ok(Hold {
+            system,
+            lock,
+            journal,
+            tree,
+            epoch,
+            lease: LEASE,
+            blocks: 0,
+            feed_cap: FEED_CAP,
+            oldest_reader: None,
+            attached,
+        })
     }
 
     /// What a process that joins has: the lock file, the journal and the tree, and the session's epoch.
@@ -714,6 +755,24 @@ impl<S: System> Hold<S> {
         &self.journal
     }
 
+    /// Whether a checkpoint is due (`docs/design.md`, Backpressure): the journal since the record of the newest
+    /// checkpoint's commit, or the pages that wait for a checkpoint to be given out again, past the larger of
+    /// [`BACKPRESSURE`] and a quarter of the data file. Of the newest commit this process follows. What a reader
+    /// holds is not counted, as of this process's last look: no checkpoint frees it, and counted it would have
+    /// every write take one for as long as the reader reads.
+    #[must_use]
+    pub fn wants_checkpoint(&self) -> bool {
+        let tail = self.lock.words(self.lock.state().in_use).tail;
+        let (from, _) = self.lock.checkpoint_places();
+        let journal =
+            (tail.segment.saturating_sub(from.segment) * self.journal.size() + tail.at).saturating_sub(from.at);
+        let store = self.tree.store();
+        let page = store.page_size() as u64;
+        let waiting = self.tree.waiting(self.oldest_reader) * page;
+        let bound = BACKPRESSURE.max(store.file().len() / 4);
+        journal >= bound || waiting >= bound
+    }
+
     /// The lock file.
     pub fn lock_file(&self) -> &LockFile<S::Shared> {
         &self.lock
@@ -755,24 +814,38 @@ impl<S: System> Hold<S> {
     /// past them: a process that fell that far behind asks the stamps instead.
     ///
     /// It reads the journal from the head of its newest run each time it is asked, and stops at the committed
-    /// number: a record past it is not published, and may yet be written over.
+    /// number: a record past it is not published, and may yet be written over. A segment gone between finding the
+    /// run and opening it was deleted by a trim, which deletes every segment below a point: the journal is read
+    /// again from where it now begins, [`AGAIN`] times at most, and then answered as not holding them.
     ///
     /// # Errors
     ///
     /// What reading the journal refuses.
     pub fn changes(&mut self, after: Seq) -> Result<Option<Vec<(Seq, tracked::Ranges)>>, Error> {
+        for _ in 0..AGAIN {
+            match self.changes_once(after) {
+                Err(Error::Journal(journal::Error::Missing(_))) => {}
+                answer => return answer,
+            }
+        }
+        Ok(None)
+    }
+
+    fn changes_once(&mut self, after: Seq) -> Result<Option<Vec<(Seq, tracked::Ranges)>>, Error> {
         let committed = self.lock.committed();
         let (database, size) = (self.journal.database(), self.journal.size());
         let mut journal = Journal::open(&mut self.system, database, size)?;
         let mut reading = journal.read();
-        let (mut changes, mut parts, mut first) = (Vec::new(), Vec::new(), None);
+        // A trim deletes whole segments, so the journal may begin inside a transaction whose first parts are gone:
+        // the first commit read is whole only if the end of a transaction was read before it.
+        let (mut changes, mut parts, mut first, mut ended) = (Vec::new(), Vec::new(), None, false);
         while let Some((_, record)) = reading.next(&mut self.system)? {
             let done: Vec<tree::Done> = record.ops().filter_map(|op| tree::Done::of(&op)).collect();
             match record.kind {
                 Kind::Part => parts.extend(done),
                 Kind::Seal { .. } => {}
                 Kind::Commit { seq, .. } if seq <= committed => {
-                    first.get_or_insert(seq);
+                    first.get_or_insert((seq, ended));
                     parts.extend(done);
                     let all = core::mem::take(&mut parts);
                     if seq > after {
@@ -780,16 +853,20 @@ impl<S: System> Hold<S> {
                     }
                 }
                 Kind::Commit { .. } => break,
-                _ => parts.clear(),
+                _ => {
+                    parts.clear();
+                    ended = true;
+                }
             }
         }
-        // Every commit after `after` is there if the first read is no later than the one after it: the same
-        // commit, an earlier one, the next place of its epoch, or the database's first. Where that cannot be told,
-        // across the end of an epoch, it is answered as not there: the stamps answer instead, which costs more and
-        // misses nothing.
+        // Every commit after `after` is there if the first read is no later than it, or, read whole, is the one
+        // after it: the next place of its epoch, or the database's first. Where that cannot be told, across the
+        // end of an epoch or with the journal beginning inside the commit, it is answered as not there: the stamps
+        // answer instead, which costs more and misses nothing.
         let held = match first {
             None => committed <= after,
-            Some(first) => first <= after || Some(first) == after.next() || first == Seq::new(1, 1),
+            Some((first, _)) if first <= after => true,
+            Some((first, whole)) => whole && (Some(first) == after.next() || first == Seq::new(1, 1)),
         };
         Ok(held.then_some(changes))
     }
@@ -864,6 +941,7 @@ impl<S: System> Hold<S> {
         // The holders: the checkpoint a recovery may start from, and every reader, looked at once.
         let now = self.system.now();
         let readers = readers::look(&mut self.system, self.blocks, copy.committed, now, self.lease)?;
+        self.oldest_reader = readers;
         let floor = [held_checkpoint(self.lock.checkpoints()), readers].into_iter().flatten().min();
         self.tree.hold_back(floor);
         Ok(copy)
@@ -990,9 +1068,10 @@ impl<S: System> Hold<S> {
     }
 
     /// The segment below which a trim may delete, `below` being what the checkpoints allow, kept for the feed's
-    /// consumers (`feed.rs`): from the segment of the first commit after the oldest cursor, as the newest commit
-    /// holds the cursors, but never more than the feed's cap of segments behind the tail for them, and never less
-    /// than the checkpoints keep.
+    /// consumers (`feed.rs`): from the segment of the record that ends the transaction before the first commit
+    /// after the oldest cursor, as the newest commit holds the cursors, so that the journal begins before that
+    /// commit's first record and a reading of it knows it whole; but never more than the feed's cap of segments
+    /// behind the tail for them, and never less than the checkpoints keep.
     fn kept_for_cursors(&mut self, below: u64) -> Result<u64, Error> {
         let Some(oldest) = self.tree.cursors(At::Newest)?.into_iter().map(|(_, seq)| seq).min() else {
             return Ok(below);
@@ -1001,12 +1080,17 @@ impl<S: System> Hold<S> {
         let mut journal = Journal::open(&mut self.system, database, size)?;
         let mut reading = journal.read();
         let mut kept = below;
+        // The segment of the last transaction's end read: the head, until one is read.
+        let mut ended = None;
         while let Some((place, record)) = reading.next(&mut self.system)? {
-            if let Kind::Commit { seq, .. } = record.kind
-                && seq > oldest
-            {
-                kept = kept.min(place.segment);
-                break;
+            let from = *ended.get_or_insert(place.segment);
+            match record.kind {
+                Kind::Commit { seq, .. } if seq > oldest => {
+                    kept = kept.min(from);
+                    break;
+                }
+                Kind::Part | Kind::Seal { .. } => {}
+                _ => ended = Some(place.segment),
             }
         }
         // The cap shortens only what is kept for the cursors: never what the checkpoints keep, which a recovery

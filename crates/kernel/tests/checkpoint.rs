@@ -128,3 +128,69 @@ fn with_one_checkpoint_it_is_held_itself() {
     assert!(waiting.iter().all(|commit| *commit > key(only)), "{waiting:?} with {only:?} held");
     assert!(waiting.iter().any(|commit| *commit < newest), "{waiting:?}: nothing is held back by {only:?}");
 }
+
+/// A checkpoint is due once the journal since the newest one passes the bound, or once the pages waiting for one
+/// do (`docs/design.md`, Backpressure): a range delete of a large tree is a short record and frees a great many.
+#[test]
+fn a_checkpoint_is_due_past_the_bound_of_journal_or_of_pages_waiting() {
+    use std::ops::Bound;
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    assert!(!hold.wants_checkpoint());
+    let mut due = 0;
+    for n in 0..60u32 {
+        hold.transact(|db| db.put(b"t", &n.to_be_bytes(), &[1; 300 << 10]).map(|_| ())).expect("it is committed");
+        due += usize::from(hold.wants_checkpoint());
+    }
+    // 18 MiB of journal since there was no checkpoint, measured by its segments: due before the last commits, and
+    // not from the first.
+    assert!(due > 0 && due < 30, "due at {due} of 60");
+    hold.checkpoint().expect("it is taken");
+    hold.transact(|db| db.put(b"u", b"k", b"v").map(|_| ())).expect("it is committed");
+    hold.checkpoint().expect("it is taken");
+    assert!(!hold.wants_checkpoint(), "nothing gathered since");
+    // A short record that frees 18 MiB of pages.
+    hold.transact(|db| db.delete_range(b"t", &(Bound::Unbounded, Bound::Unbounded)).map(|_| ())).expect("committed");
+    assert!(hold.wants_checkpoint(), "the pages waiting pass the bound");
+}
+
+/// Pages freed wait for the checkpoint before the newest, so what passes the bound is due two checkpoints and no
+/// more; and what a reader holds is due none, since none would free it: a write is not made to sync the data file
+/// again and again for a reader that goes on reading. Once the reader is gone, what it held is counted.
+#[test]
+fn what_passed_the_bound_is_due_two_checkpoints_and_what_a_reader_holds_none() {
+    use std::ops::Bound;
+    for held in [false, true] {
+        let machine = Machine::new();
+        let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        for n in 0..60u32 {
+            hold.transact(|db| db.put(b"t", &n.to_be_bytes(), &[1; 300 << 10]).map(|_| ())).expect("it is committed");
+        }
+        // Twice, so that nothing from making it waits.
+        for n in 0..2u8 {
+            hold.checkpoint().expect("it is taken");
+            hold.transact(|db| db.put(b"u", &[n], b"v").map(|_| ())).expect("it is committed");
+        }
+        assert!(!hold.wants_checkpoint(), "held {held}: nothing gathered");
+        let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+        let reader = held.then(|| other.read().expect("it reads"));
+        hold.transact(|db| db.delete_range(b"t", &(Bound::Unbounded, Bound::Unbounded)).map(|_| ()))
+            .expect("committed");
+        let write = |hold: &mut Hold<Process>, n: u8| {
+            let due = hold.wants_checkpoint();
+            if due {
+                hold.checkpoint().expect("it is taken");
+            }
+            hold.transact(|db| db.put(b"u", &[n], b"w").map(|_| ())).expect("it is committed");
+            due
+        };
+        let due: Vec<bool> = (0..20).map(|n| write(&mut hold, n)).collect();
+        let taken = due.iter().filter(|due| **due).count();
+        assert_eq!(taken, if held { 0 } else { 2 }, "held {held}: {due:?}");
+        if held {
+            drop(reader);
+            hold.transact(|db| db.put(b"u", b"after", b"w").map(|_| ())).expect("it is committed");
+            assert!(hold.wants_checkpoint(), "what the reader held is counted once it is gone");
+        }
+    }
+}

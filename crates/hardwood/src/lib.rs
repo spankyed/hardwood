@@ -26,7 +26,7 @@
 
 #![cfg(any(unix, windows))]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Bound;
@@ -104,6 +104,60 @@ fn named(tree: &[u8]) -> Result<(), Error> {
     if tree.first() == Some(&0) { Err(Error::Reserved) } else { Ok(()) }
 }
 
+// The reads a snapshot and a write both have, of the tree as `at` has it: a tree that is not there reads as empty.
+
+fn get(db: &mut Tree<Handle>, at: At, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    named(tree)?;
+    match db.get(at, tree, key) {
+        Err(tree::Error::NoSuchTree) => Ok(None),
+        got => Ok(got?),
+    }
+}
+
+fn scan(
+    db: &mut Tree<Handle>,
+    at: At,
+    tree: &[u8],
+    range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+    reverse: bool,
+    limit: usize,
+) -> Result<Vec<Row>, Error> {
+    named(tree)?;
+    match db.scan(at, tree, range, reverse, limit) {
+        Err(tree::Error::NoSuchTree) => Ok(Vec::new()),
+        rows => Ok(rows?),
+    }
+}
+
+fn count_in(
+    db: &mut Tree<Handle>,
+    at: At,
+    tree: &[u8],
+    range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+) -> Result<u64, Error> {
+    named(tree)?;
+    match db.count(at, tree, range) {
+        Err(tree::Error::NoSuchTree) => Ok(0),
+        count => Ok(count?),
+    }
+}
+
+fn rank(db: &mut Tree<Handle>, at: At, tree: &[u8], key: &[u8]) -> Result<u64, Error> {
+    named(tree)?;
+    match db.rank(at, tree, key) {
+        Err(tree::Error::NoSuchTree) => Ok(0),
+        rank => Ok(rank?),
+    }
+}
+
+fn select(db: &mut Tree<Handle>, at: At, tree: &[u8], n: u64) -> Result<Option<Row>, Error> {
+    named(tree)?;
+    match db.select(at, tree, n) {
+        Err(tree::Error::NoSuchTree) => Ok(None),
+        row => Ok(row?),
+    }
+}
+
 /// The write that is open, as the closure given to [`Db::write`] has it.
 pub struct Tx<'w> {
     tree: &'w mut Tree<Handle>,
@@ -146,11 +200,59 @@ impl Tx<'_> {
     ///
     /// As [`Tx::put`].
     pub fn get(&mut self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        named(tree)?;
-        match self.tree.get(At::Writing, tree, key) {
-            Err(tree::Error::NoSuchTree) => Ok(None),
-            got => Ok(got?),
-        }
+        get(self.tree, At::Writing, tree, key)
+    }
+
+    /// The rows of `tree` in `range`, as the write has them, in order or the reverse, at most `limit` of them: what
+    /// a feed consumer told it is behind rebuilds from, in the write that stores its cursor.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn scan(
+        &mut self,
+        tree: &[u8],
+        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Vec<Row>, Error> {
+        scan(self.tree, At::Writing, tree, range, reverse, limit)
+    }
+
+    /// How many keys `tree` has, as the write has them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn count(&mut self, tree: &[u8]) -> Result<u64, Error> {
+        self.count_in(tree, &ALL)
+    }
+
+    /// How many keys of `tree` are in `range`, as the write has them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn count_in(&mut self, tree: &[u8], range: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> Result<u64, Error> {
+        count_in(self.tree, At::Writing, tree, range)
+    }
+
+    /// How many keys of `tree` are before `key`, as the write has them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn rank(&mut self, tree: &[u8], key: &[u8]) -> Result<u64, Error> {
+        rank(self.tree, At::Writing, tree, key)
+    }
+
+    /// The row of `tree` with `n` before it, as the write has them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn select(&mut self, tree: &[u8], n: u64) -> Result<Option<Row>, Error> {
+        select(self.tree, At::Writing, tree, n)
     }
 
     /// Put the feed consumer `name`'s cursor at `seq`, in this write: in the same commit as what it derived from the
@@ -220,11 +322,7 @@ impl Snap<'_> {
     ///
     /// [`Error::Reserved`], and what the tree refuses.
     pub fn get(&mut self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        named(tree)?;
-        match self.tree.get(At::Newest, tree, key) {
-            Err(tree::Error::NoSuchTree) => Ok(None),
-            got => Ok(got?),
-        }
+        get(self.tree, At::Newest, tree, key)
     }
 
     /// The rows of `tree` in `range`, in order or the reverse, at most `limit` of them.
@@ -239,11 +337,7 @@ impl Snap<'_> {
         reverse: bool,
         limit: usize,
     ) -> Result<Vec<Row>, Error> {
-        named(tree)?;
-        match self.tree.scan(At::Newest, tree, range, reverse, limit) {
-            Err(tree::Error::NoSuchTree) => Ok(Vec::new()),
-            rows => Ok(rows?),
-        }
+        scan(self.tree, At::Newest, tree, range, reverse, limit)
     }
 
     /// How many keys `tree` has: a seek, not a walk.
@@ -261,11 +355,7 @@ impl Snap<'_> {
     ///
     /// As [`Snap::get`].
     pub fn count_in(&mut self, tree: &[u8], range: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> Result<u64, Error> {
-        named(tree)?;
-        match self.tree.count(At::Newest, tree, range) {
-            Err(tree::Error::NoSuchTree) => Ok(0),
-            count => Ok(count?),
-        }
+        count_in(self.tree, At::Newest, tree, range)
     }
 
     /// How many keys of `tree` are before `key`: its offset.
@@ -274,11 +364,7 @@ impl Snap<'_> {
     ///
     /// As [`Snap::get`].
     pub fn rank(&mut self, tree: &[u8], key: &[u8]) -> Result<u64, Error> {
-        named(tree)?;
-        match self.tree.rank(At::Newest, tree, key) {
-            Err(tree::Error::NoSuchTree) => Ok(0),
-            rank => Ok(rank?),
-        }
+        rank(self.tree, At::Newest, tree, key)
     }
 
     /// Whether the keys of `tree` in `range` may hold other than they held as of commit `since`, by the stamps:
@@ -313,11 +399,7 @@ impl Snap<'_> {
     ///
     /// As [`Snap::get`].
     pub fn select(&mut self, tree: &[u8], n: u64) -> Result<Option<Row>, Error> {
-        named(tree)?;
-        match self.tree.select(At::Newest, tree, n) {
-            Err(tree::Error::NoSuchTree) => Ok(None),
-            row => Ok(row?),
-        }
+        select(self.tree, At::Newest, tree, n)
     }
 }
 
@@ -336,6 +418,20 @@ impl fmt::Debug for Db {
 struct Inner {
     dir: PathBuf,
     hold: RefCell<Hold<Directory>>,
+    /// Whether this thread has committed to it since it opened it.
+    wrote: Cell<bool>,
+}
+
+impl Drop for Inner {
+    /// A clean close ends in a checkpoint, so that the next open finds nothing to replay (`docs/design.md`,
+    /// Recovery): taken by a thread that wrote, of the newest commit, if no checkpoint as new is there. One that
+    /// fails leaves the journal to be replayed, which is what a close that was not clean leaves.
+    fn drop(&mut self) {
+        let hold = self.hold.get_mut();
+        if self.wrote.get() && hold.lock_file().committed() > hold.lock_file().checkpoints().0 {
+            let _ = hold.checkpoint();
+        }
+    }
 }
 
 thread_local! {
@@ -392,7 +488,8 @@ impl Db {
         if let Some(inner) = OPEN.with(|open| open.borrow().get(&key).and_then(Weak::upgrade)) {
             return Ok(Db { inner });
         }
-        let inner = Rc::new(Inner { dir: dir.to_path_buf(), hold: RefCell::new(attach(dir)?) });
+        let inner =
+            Rc::new(Inner { dir: dir.to_path_buf(), hold: RefCell::new(attach(dir)?), wrote: Cell::new(false) });
         OPEN.with(|open| open.borrow_mut().insert(key, Rc::downgrade(&inner)));
         Ok(Db { inner })
     }
@@ -438,7 +535,17 @@ impl Db {
                 })
             });
             match made {
-                Ok((seq, answer)) => return Ok((answer, Commit { seq })),
+                Ok((seq, answer)) => {
+                    self.inner.wrote.set(true);
+                    // Backpressure (`docs/design.md`): a checkpoint forced once the journal or the pages waiting
+                    // pass a bound, in the write that passed it. The commit is made whatever it answers: one that
+                    // fails has poisoned the session, which the next call recovers.
+                    let mut hold = self.inner.hold.borrow_mut();
+                    if hold.wants_checkpoint() {
+                        let _ = hold.checkpoint();
+                    }
+                    return Ok((answer, Commit { seq }));
+                }
                 Err(_) if failed.is_some() => return Err(failed.expect("it failed")),
                 Err(refused) if write.is_some() => self.mend(&refused).map_err(E::from)?,
                 Err(refused) => return Err(E::from(refused.into())),
