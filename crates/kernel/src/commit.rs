@@ -1151,7 +1151,7 @@ impl<S: System> Hold<S> {
             let (newest, _) = hold.lock.checkpoints();
             let (newest_at, _) = hold.lock.checkpoint_places();
             // An epoch begun since its record was appended stands on an older one, and it is none.
-            if seq <= newest || hold.lock.epoch().is_none_or(|(epoch, _)| epoch != appended_in) {
+            if seq <= newest || hold.lock.epoch().map(|(epoch, _)| epoch) != Some(appended_in) {
                 return Ok(None);
             }
             hold.lock.store_checkpoints(seq, newest);

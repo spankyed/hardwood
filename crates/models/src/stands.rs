@@ -45,8 +45,8 @@ pub struct Protocol {
     pub an_epoch_is_begun_before_a_checkpoint: bool,
     /// A recovery that falls back stands on what it took, with none before it.
     pub a_fall_back_stands_on_what_it_took: bool,
-    /// Every one that counts is tried, newest first, and then the empty database if the journal is whole: not two.
-    pub every_one_that_counts_is_tried: bool,
+    /// The empty database is tried last if the journal is whole, however many count: and not only if fewer than two do.
+    pub the_empty_database_is_tried_if_the_journal_is_whole: bool,
     /// All but the newest are verified whole.
     pub the_others_are_verified_whole: bool,
 }
@@ -58,7 +58,7 @@ impl Protocol {
         none_is_published_across_an_epoch: true,
         an_epoch_is_begun_before_a_checkpoint: true,
         a_fall_back_stands_on_what_it_took: true,
-        every_one_that_counts_is_tried: true,
+        the_empty_database_is_tried_if_the_journal_is_whole: true,
         the_others_are_verified_whole: true,
     };
 }
@@ -240,13 +240,14 @@ impl Stands {
             Pages::Partly => at == 0 || !self.protocol.the_others_are_verified_whole,
             Pages::Gone => false,
         };
-        let tries = if self.protocol.every_one_that_counts_is_tried { usize::MAX } else { 2 };
-        let taken = counted.iter().take(tries).enumerate().find(|(at, (_, pages))| verifies(*at, *pages));
+        let taken = counted.iter().enumerate().find(|(at, (_, pages))| verifies(*at, *pages));
         Took {
             taken: taken.map(|(_, taken)| *taken),
             newest: at(0),
             before: at(1),
-            refused: taken.is_none() && (counted.len() >= tries || system.trimmed),
+            refused: taken.is_none()
+                && (system.trimmed
+                    || (!self.protocol.the_empty_database_is_tried_if_the_journal_is_whole && counted.len() > 1)),
             left_out,
         }
     }
@@ -626,8 +627,8 @@ mod tests {
     /// A checkpointer dies between its record and publishing it. The next is the first published, and nothing holds the
     /// other: where its sync lied, both fail, and the empty database, whose journal is all there, is not tried.
     #[test]
-    fn two_tried_are_too_few_where_one_was_never_published() {
-        let found = broken(|rules| rules.every_one_that_counts_is_tried = false, RUN);
+    fn one_never_published_hides_the_empty_database_where_two_are_enough() {
+        let found = broken(|rules| rules.the_empty_database_is_tried_if_the_journal_is_whole = false, RUN);
         assert_eq!(found, "a recovery finds a checkpoint");
     }
 

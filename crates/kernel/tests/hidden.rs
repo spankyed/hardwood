@@ -11,7 +11,7 @@ use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold};
 use hardwood_kernel::journal::{Journal, LEAST};
 use hardwood_kernel::system::{File, How, Lock, System};
-use hardwood_kernel::tree::At;
+use hardwood_kernel::tree::{At, Db};
 use hardwood_sim::Syncing;
 use hardwood_sim::machine::{Machine, Name, Process};
 use hardwood_sim::schedule::{self, Deaths, Ended, Part};
@@ -434,4 +434,267 @@ fn a_checkpoint_a_recovery_passed_over_is_not_tried() {
     closed(&machine, hold);
     let opened = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
     assert_eq!(opened.lock_file().checkpoints(), (stands_on, Seq::NONE), "its pages are as they were, and it is none");
+}
+
+/// Every page of the data file written over that is the same in two copies of it, and not all zeros.
+fn written_over_where_the_same(machine: &Machine, one: &[u8], other: &[u8]) {
+    let page = PAGE as usize;
+    let mut process = machine.process();
+    let mut data = process.data().expect("there is data");
+    let mut pages = 0;
+    for n in 1..one.len() / page {
+        let held = &one[n * page..(n + 1) * page];
+        if other.get(n * page..(n + 1) * page) == Some(held) && held.iter().any(|byte| *byte != 0) {
+            data.write(n as u64 * u64::from(PAGE) + 64, &[0x5A; 32]).expect("it is written");
+            pages += 1;
+        }
+    }
+    data.sync().expect("it is synced");
+    machine.kill(process.me());
+    assert!(pages > 0);
+}
+
+/// Two checkpointers die before they publish, and of what the second holds all that was stamped since the first is there
+/// and nothing else. It is not believed, though as the newest that is all that would be read of it.
+#[test]
+fn one_never_published_is_not_believed_for_what_was_stamped_since_the_one_before() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let mut held = Vec::new();
+    for n in 0..80 {
+        put(&mut hold, n, 1);
+    }
+    for round in 0..2 {
+        put(&mut hold, round, 2);
+        hold.sync().expect("it is synced");
+        dies_checkpointing(&machine, &hold);
+        held.push(machine.bytes(Name::Data).expect("it is there"));
+    }
+    hold.catch_up().expect("it follows");
+    put(&mut hold, 9, 3);
+    let newest = hold.checkpoint().expect("a checkpoint").expect("there is something newer");
+    assert_eq!(hold.lock_file().checkpoints(), (newest, Seq::NONE));
+    let at = root(&hold);
+    let rows = wanted(&mut hold);
+    closed(&machine, hold);
+    machine.restart(0);
+    lied(&machine, at);
+    written_over_where_the_same(&machine, &held[0], &held[1]);
+    let mut again = Hold::open(machine.process(), WHICH, LEAST).expect("the journal is whole");
+    assert_eq!(again.lock_file().checkpoints(), (Seq::NONE, Seq::NONE));
+    assert!(wanted(&mut again) == rows);
+}
+
+/// Of the newest, an open walks what was stamped since the one before it, and not the file: a page from before that is
+/// not what it was is not met there.
+#[test]
+fn an_open_walks_of_the_newest_what_was_stamped_since_the_one_before() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    for n in 0..80 {
+        put(&mut hold, n, 1);
+    }
+    let previous = hold.checkpoint().expect("a checkpoint").expect("there is something newer");
+    let first = machine.bytes(Name::Data).expect("it is there");
+    put(&mut hold, 0, 2);
+    let newest = hold.checkpoint().expect("a checkpoint").expect("there is something newer");
+    let second = machine.bytes(Name::Data).expect("it is there");
+    closed(&machine, hold);
+    machine.restart(0);
+    written_over_where_the_same(&machine, &first, &second);
+    let again = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+    assert_eq!(again.lock_file().checkpoints(), (newest, previous));
+}
+
+/// Rows big enough that the journal goes on into another segment, and the one the database was made in is trimmed for
+/// good once a checkpoint is past it.
+fn past_the_first_segment(machine: &Machine, hold: &mut Hold<Process>) {
+    let from = hold.journal().tail().segment;
+    while hold.journal().tail().segment == from {
+        hold.transact(|db| db.put(b"big", b"k", &[7; 300 << 10]).map(|_| ())).expect("it is committed");
+    }
+    machine.process().sync_directory().expect("it is synced");
+}
+
+/// The newest is damaged, and so is one whose checkpointer died between the two that were published. The one before is
+/// the third, is whole, and is taken: the journal is trimmed to it.
+#[test]
+fn the_third_that_counts_is_tried() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    for n in 0..80 {
+        put(&mut hold, n, 1);
+    }
+    past_the_first_segment(&machine, &mut hold);
+    let previous = hold.checkpoint().expect("a checkpoint").expect("there is something newer");
+    put(&mut hold, 0, 2);
+    hold.sync().expect("it is synced");
+    let between = root(&hold);
+    dies_checkpointing(&machine, &hold);
+    hold.catch_up().expect("it follows");
+    put(&mut hold, 1, 3);
+    let newest = hold.checkpoint().expect("a checkpoint").expect("there is something newer");
+    assert_eq!(hold.lock_file().checkpoints(), (newest, previous));
+    assert!(!machine.names().contains(&Name::Segment(0)));
+    let at = root(&hold);
+    let rows = wanted(&mut hold);
+    machine.process().sync_directory().expect("it is synced");
+    closed(&machine, hold);
+    machine.restart(0);
+    lied(&machine, at);
+    lied(&machine, between);
+    let mut again = Hold::open(machine.process(), WHICH, LEAST).expect("it falls back to the third");
+    assert_eq!(again.lock_file().checkpoints(), (previous, Seq::NONE));
+    assert!(wanted(&mut again) == rows);
+}
+
+/// A checkpoint's record is there and its commit's is trimmed: it is none, whole as its pages are.
+#[test]
+fn a_checkpoint_whose_commit_is_trimmed_is_none() {
+    let mut none = 0;
+    for call in 0.. {
+        let machine = Machine::new();
+        let process = between::process(&machine);
+        let me = process.me();
+        let mut hold = Hold::make(process, PAGE, WHICH, LEAST, 1).expect("it is made");
+        for n in 0..80 {
+            put(&mut hold, n, 1);
+        }
+        let first = hold.lock_file().committed();
+        // Between its commit and its record, the journal goes on into another segment.
+        let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+        let on = machine.clone();
+        let mut answered = None;
+        let more = between::between(
+            me,
+            call,
+            move || {
+                if other.system().lock(Lock::Writer, How::Exclusive, false).expect("it is asked") {
+                    other.system().unlock(Lock::Writer).expect("it is let go");
+                    past_the_first_segment(&on, &mut other);
+                }
+            },
+            || answered = Some(hold.checkpoint().expect("no sync failed")),
+        );
+        if !more {
+            break;
+        }
+        let mut roots = Vec::new();
+        for n in 0..2 {
+            put(&mut hold, n, 2);
+            hold.checkpoint().expect("a checkpoint").expect("there is something newer");
+            roots.push(root(&hold));
+        }
+        machine.process().sync_directory().expect("it is synced");
+        if machine.names().contains(&Name::Segment(0)) || !marks(&machine).contains(&(true, first)) {
+            continue;
+        }
+        assert_eq!(answered, Some(Some(first)), "call {call}");
+        closed(&machine, hold);
+        machine.restart(0);
+        roots.into_iter().for_each(|at| lied(&machine, at));
+        let opened = Hold::open(machine.process(), WHICH, LEAST).map(|_| ());
+        assert_eq!(opened, Err(Error::NoCheckpoint), "call {call}");
+        none += 1;
+    }
+    assert!(none > 3, "{none}");
+}
+
+/// What an open replays after the newest is laid out in what the one before it does not hold: both are whole after.
+#[test]
+fn a_replay_spares_the_checkpoint_before_the_newest() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    for round in 0..2 {
+        for n in 0..80 {
+            put(&mut hold, n, round);
+        }
+        hold.checkpoint().expect("a checkpoint");
+    }
+    let stands_on = hold.lock_file().checkpoints();
+    for round in 2..4 {
+        for n in 0..80 {
+            put(&mut hold, n, round);
+        }
+    }
+    hold.sync().expect("it is synced");
+    closed(&machine, hold);
+    let again = Hold::open(machine.process(), WHICH, LEAST).expect("it is replayed");
+    assert_eq!(again.lock_file().checkpoints(), stands_on);
+    let mut process = machine.process();
+    let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is found");
+    let mut reading = journal.read();
+    let mut whole = Vec::new();
+    while let Some((_, record)) = reading.next(&mut process).expect("it is read") {
+        if let Kind::Checkpoint { seq, root, space, .. } = record.kind {
+            let mut tree = Db::open(process.data().expect("there is data")).expect("it opens");
+            tree.follow(seq, root, space).expect("it is there");
+            tree.verify(Seq::NONE).unwrap_or_else(|failed| panic!("{seq:?} of {stands_on:?}: {failed:?}"));
+            whole.push(seq);
+        }
+    }
+    assert_eq!(whole, [stands_on.1, stands_on.0]);
+}
+
+/// A checkpoint with nothing newer to be of appends nothing, and begins no epoch.
+#[test]
+fn a_checkpoint_of_nothing_newer_appends_nothing() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    put(&mut hold, 0, 1);
+    hold.checkpoint().expect("a checkpoint").expect("there is something newer");
+    closed(&machine, hold);
+    let mut again = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+    let (before, tail) = (marks(&machine), again.lock_file().words(again.lock_file().state().in_use).tail);
+    assert_eq!(again.checkpoint(), Ok(None));
+    assert_eq!(marks(&machine), before);
+    assert_eq!(again.lock_file().words(again.lock_file().state().in_use).tail, tail);
+    assert!(again.lock_file().pending_epoch().is_some());
+}
+
+/// A newer checkpoint is published between two calls of one: the older is not published over it.
+#[test]
+fn a_checkpoint_a_newer_is_published_across_is_not_published() {
+    let (mut newer, mut own) = (0, 0);
+    for call in 0.. {
+        let machine = Machine::new();
+        let process = between::process(&machine);
+        let me = process.me();
+        let mut hold = Hold::make(process, PAGE, WHICH, LEAST, 1).expect("it is made");
+        for n in 0..10 {
+            put(&mut hold, n, 1);
+        }
+        let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+        let published: Rc<RefCell<Option<(Seq, Seq)>>> = Rc::default();
+        let noted = Rc::clone(&published);
+        let more = between::between(
+            me,
+            call,
+            move || {
+                if !other.system().lock(Lock::Writer, How::Exclusive, false).expect("it is asked") {
+                    return;
+                }
+                other.system().unlock(Lock::Writer).expect("it is let go");
+                put(&mut other, 20, 2);
+                other.checkpoint().expect("a checkpoint").expect("there is something newer");
+                *noted.borrow_mut() = Some(other.lock_file().checkpoints());
+            },
+            || {
+                hold.checkpoint().expect("no sync failed");
+            },
+        );
+        let now = hold.lock_file().checkpoints();
+        match *published.borrow() {
+            Some(published) if published.0 > now.0 => panic!("call {call}: {now:?} over {published:?}"),
+            Some(published) => {
+                assert_eq!(now, published, "call {call}");
+                newer += 1;
+            }
+            None => own += 1,
+        }
+        if !more {
+            break;
+        }
+    }
+    assert!(newer > 10 && own > 0, "{newer} newer, {own} its own");
 }
