@@ -580,3 +580,56 @@ fn a_cursor_keeps_nothing_before_the_commit_after_it() {
     assert!(kept.first().is_some_and(|first| *first > head + 4), "the old commits' segments are deleted: {kept:?}");
     assert!(hold.changes(cursor).expect("read").is_some(), "and every commit after the cursor is there");
 }
+
+/// A process reads the commits after one it saw while another commits and checkpoints, which deletes segments,
+/// the two interleaved at every call in an order a seed draws: a segment deleted under the reading is a trim, and
+/// the reading is answered all the same, never refused.
+#[test]
+fn a_reading_of_the_journal_is_answered_while_another_process_trims_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    use hardwood_sim::machine::{Machine, Process};
+    use hardwood_sim::schedule::{self, Deaths, Part};
+    let mut answers = (0, 0);
+    for seed in 0..16 {
+        let machine = Machine::new();
+        let mut maker = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
+        let (seen, ()) = maker.transact(|db| db.put(b"t", b"a", b"1").map(|_| ())).expect("it is committed");
+        drop(maker);
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let into = Arc::clone(&read);
+        let done = Arc::new(AtomicBool::new(false));
+        let over = Arc::clone(&done);
+        let parts: Vec<Part> = vec![
+            Box::new(move |process: &mut Process| {
+                let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+                for n in 0..5u8 {
+                    hold.transact(|db| db.put(b"t", &[n], &[n; 600 << 10]).map(|_| ())).expect("it is committed");
+                    hold.checkpoint().expect("it is taken");
+                }
+                done.store(true, Ordering::SeqCst);
+            }),
+            Box::new(move |process: &mut Process| {
+                let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+                while !over.load(Ordering::SeqCst) {
+                    let answer = hold.changes(seen).map(|changes| changes.map(|changes| changes.len()));
+                    into.lock().expect("held").push(answer);
+                }
+            }),
+        ];
+        let outcome = schedule::run(&machine, seed, Deaths::None, parts);
+        assert_eq!(outcome.finding, None, "seed {seed}");
+        for answer in read.lock().expect("held").iter() {
+            match answer {
+                Ok(Some(_)) => answers.0 += 1,
+                Ok(None) => answers.1 += 1,
+                Err(refused) => panic!("seed {seed}: a reading refused while the journal was trimmed: {refused:?}"),
+            }
+        }
+    }
+    eprintln!("trimmed under: {} held, {} not", answers.0, answers.1);
+    assert!(answers.0 > 0 && answers.1 > 0);
+}
