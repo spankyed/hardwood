@@ -12,14 +12,16 @@
 //! `hardwood-exemplar scripted <dir> <tree>/<key>...` commits a put of each `<tree>/<key>` in turn, a commit each,
 //! reading a line before each and saying `committed <seq>` after it: another process's commits, in step with
 //! whoever reads them.
-//! `hardwood-exemplar events <dir> <n> <each>` commits the events 1 to n into `events`, `each` to a commit, the
-//! value of event i being i, and says `done`.
+//! `hardwood-exemplar events <dir> <first> <n> <each>` commits the events `first` to n into `events`, `each` to a
+//! commit, the value of event i being i, and says `done`.
+//! `hardwood-exemplar bulk <dir> <commits> <bytes>` commits that many values of so many bytes into `bulk`, a commit
+//! each, and says `done`: journal that a checkpoint trims.
 //! `hardwood-exemplar consume <dir> <name> <n>` is a feed consumer: from its cursor it reads the commits after
 //! (`Db::changes`), takes them while their new events number no more than 500, and in one write adds each event to
 //! the totals in `derived` and puts its cursor at the last commit taken, saying `batch <events> <epoch>.<place>`;
-//! until it has counted n events. A commit that made the tree is told as the whole tree, not its keys: for it the
-//! consumer reads the events past the highest it has counted, which it keeps in the same write. It says `behind` and fails if the journal no longer holds the commits after its
-//! cursor.
+//! until it has counted n events. Told the journal no longer holds the commits after its cursor, it rebuilds: in one
+//! write it scans every event, writes the totals anew and puts its cursor at the commit that write reads from
+//! (`Tx::reads_from`), saying `rebuilt <events> <epoch>.<place>`.
 
 fn main() -> std::process::ExitCode {
     roles::main()
@@ -42,8 +44,12 @@ mod roles {
             ["reader", dir, n] => {
                 n.parse().map_err(|_| Error::Reserved).and_then(|n| begun(dir).and_then(|db| reader(&db, n)))
             }
-            ["events", dir, n, each] => match (n.parse(), each.parse()) {
-                (Ok(n), Ok(each)) => begun(dir).and_then(|db| events(&db, n, each)),
+            ["events", dir, first, n, each] => match (first.parse(), n.parse(), each.parse()) {
+                (Ok(first), Ok(n), Ok(each)) => begun(dir).and_then(|db| events(&db, first, n, each)),
+                _ => Err(Error::Reserved),
+            },
+            ["bulk", dir, commits, bytes] => match (commits.parse(), bytes.parse()) {
+                (Ok(commits), Ok(bytes)) => begun(dir).and_then(|db| bulk(&db, commits, bytes)),
                 _ => Err(Error::Reserved),
             },
             ["consume", dir, name, n] => {
@@ -121,8 +127,7 @@ mod roles {
         Ok(())
     }
 
-    fn events(db: &Db, n: u64, each: u64) -> Result<(), Error> {
-        let mut first = 1;
+    fn events(db: &Db, mut first: u64, n: u64, each: u64) -> Result<(), Error> {
         while first <= n {
             let last = (first + each - 1).min(n);
             db.write(|tx| {
@@ -146,53 +151,50 @@ mod roles {
 
     fn consume(db: &Db, name: &str, n: u64) -> Result<(), Error> {
         let name = name.as_bytes();
-        let (mut cursor, _) = db.read(|snap| snap.cursor(name))?;
-        let mut cursor = cursor.take().unwrap_or(Seq::NONE);
+        let mut cursor = db.read(|snap| snap.cursor(name))?.0.unwrap_or(Seq::NONE);
         loop {
             let (counted, _) = db.read(|snap| snap.get(b"derived", b"count"))?;
             if number(counted) >= n {
                 return Ok(());
             }
             let Some(commits) = db.changes(cursor)? else {
-                say("behind");
-                return Err(Error::Reserved);
+                // Behind the journal: rebuilt from the tree in the write that puts the cursor where it read from.
+                let ((events, at), _) = db.write(|tx| {
+                    let rows = tx.scan(b"events", &ALL, false, usize::MAX)?;
+                    let sum: u64 = rows.iter().map(|(_, value)| number(Some(value.clone()))).sum();
+                    tx.put(b"derived", b"count", &(rows.len() as u64).to_be_bytes())?;
+                    tx.put(b"derived", b"sum", &sum.to_be_bytes())?;
+                    let at = tx.reads_from()?;
+                    tx.advance(name, at)?;
+                    Ok::<_, Error>((rows.len(), at))
+                })?;
+                cursor = at;
+                say(&format!("rebuilt {events} {}", shown(at)));
+                continue;
             };
-            // The commits taken, while their new events number no more than a batch, and those events. A commit that
-            // made the tree says it changed the whole of it, not which keys it put: past the highest event counted,
-            // the tree is read for them.
-            let (mut taken, mut keys, mut whole) = (None, Vec::new(), false);
+            // The commits taken, while their new events number no more than a batch, and those events.
+            let (mut taken, mut keys) = (None, Vec::new());
             for (seq, changed) in &commits {
-                let mut new: Vec<Vec<u8>> = Vec::new();
-                for (_, ranges) in changed.of_trees().filter(|(tree, _)| *tree == b"events") {
-                    for range in ranges {
-                        match range {
-                            (Bound::Included(key), Bound::Included(end)) if key == end => new.push(key.clone()),
-                            _ => whole = true,
-                        }
-                    }
-                }
+                let new: Vec<Vec<u8>> = changed
+                    .of_trees()
+                    .filter(|(tree, _)| *tree == b"events")
+                    .flat_map(|(_, ranges)| ranges.iter())
+                    .filter_map(|range| match range {
+                        (Bound::Included(key), Bound::Included(end)) if key == end => Some(key.clone()),
+                        _ => None,
+                    })
+                    .collect();
                 if !keys.is_empty() && keys.len() + new.len() > BATCH {
                     break;
                 }
                 keys.extend(new);
                 taken = Some(*seq);
-                if whole {
-                    break;
-                }
             }
-            if whole {
-                let (highest, _) = db.read(|snap| snap.get(b"derived", b"highest"))?;
-                let after = highest.map_or(Bound::Unbounded, Bound::Excluded);
-                let (rows, _) = db.read(|snap| snap.scan(b"events", &(after, Bound::Unbounded), false, BATCH))?;
-                keys.extend(rows.into_iter().map(|(key, _)| key));
-            }
-            keys.sort();
-            keys.dedup();
             let Some(last) = taken else {
                 db.wait_for_commit(cursor)?;
                 continue;
             };
-            if keys.is_empty() && !whole {
+            if keys.is_empty() {
                 // Only commits of no events, its own among them: past them, and nothing to write.
                 cursor = last;
                 if last == db.committed() {
@@ -200,31 +202,28 @@ mod roles {
                 }
                 continue;
             }
-            let (added, _) = db.write(|tx| {
-                let mut added = 0_usize;
-                let (mut count, mut sum) = (number(tx.get(b"derived", b"count")?), number(tx.get(b"derived", b"sum")?));
-                let mut highest = tx.get(b"derived", b"highest")?;
-                // Events are numbered in the order they are written, and each is counted once: past the highest.
+            db.write(|tx| {
+                let mut count = number(tx.get(b"derived", b"count")?);
+                let mut sum = number(tx.get(b"derived", b"sum")?);
                 for key in &keys {
-                    if highest.as_ref().is_some_and(|highest| key <= highest) {
-                        continue;
-                    }
                     sum += number(tx.get(b"events", key)?);
                     count += 1;
-                    added += 1;
-                    highest = Some(key.clone());
                 }
                 tx.put(b"derived", b"count", &count.to_be_bytes())?;
                 tx.put(b"derived", b"sum", &sum.to_be_bytes())?;
-                if let Some(highest) = &highest {
-                    tx.put(b"derived", b"highest", highest)?;
-                }
-                tx.advance(name, last)?;
-                Ok::<_, Error>(added)
+                tx.advance(name, last)
             })?;
             cursor = last;
-            say(&format!("batch {added} {}", shown(last)));
+            say(&format!("batch {} {}", keys.len(), shown(last)));
         }
+    }
+
+    fn bulk(db: &Db, commits: u64, bytes: usize) -> Result<(), Error> {
+        for n in 0..commits {
+            db.write(|tx| tx.put(b"bulk", &n.to_be_bytes(), &vec![n as u8; bytes]).map(|_| ()))?;
+        }
+        say("done");
+        Ok(())
     }
 
     fn reader(db: &Db, n: u64) -> Result<(), Error> {

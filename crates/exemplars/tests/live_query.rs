@@ -21,6 +21,8 @@ struct View {
     total: Option<Vec<u8>>,
 }
 
+const ALL: (Bound<Vec<u8>>, Bound<Vec<u8>>) = (Bound::Unbounded, Bound::Unbounded);
+
 fn region(name: &str) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
     (Bound::Included(format!("{name}/").into_bytes()), Bound::Excluded(format!("{name}0").into_bytes()))
 }
@@ -54,22 +56,32 @@ impl Watch {
     fn stale(&self, db: &Db) -> bool {
         match db.changes(self.read_at).expect("the journal is read") {
             Some(commits) => commits.iter().any(|(_, changed)| self.ranges.meets(changed)),
-            // Fallen behind the journal: the stamps, range by range; the names of the trees, always.
+            // Fallen behind the journal: the stamps, range by range, of each tree it read; and of a name it read whose
+            // tree's keys it did not, the whole tree. A listing of the names has no stamp and is stale.
             None => {
-                !self.ranges.of_catalog().is_empty()
-                    || db
-                        .read(|snap| {
-                            for (tree, ranges) in self.ranges.of_trees() {
-                                for range in ranges {
-                                    if snap.changed_since(tree, range, self.read_at)? {
-                                        return Ok(true);
-                                    }
+                db.read(|snap| {
+                    let trees: Vec<&[u8]> = self.ranges.of_trees().map(|(tree, _)| tree).collect();
+                    for (tree, ranges) in self.ranges.of_trees() {
+                        for range in ranges {
+                            if snap.changed_since(tree, range, self.read_at)? {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    for name in self.ranges.of_catalog() {
+                        match name {
+                            (Bound::Included(one), Bound::Included(end)) if one == end => {
+                                if !trees.contains(&one.as_slice()) && snap.changed_since(one, &ALL, self.read_at)? {
+                                    return Ok(true);
                                 }
                             }
-                            Ok::<_, Error>(false)
-                        })
-                        .expect("it reads")
-                        .0
+                            _ => return Ok(true),
+                        }
+                    }
+                    Ok::<_, Error>(false)
+                })
+                .expect("it reads")
+                .0
             }
         }
     }
@@ -160,4 +172,29 @@ fn a_watch_runs_again_for_another_process_s_commits_that_changed_it_and_no_other
     other.finish();
     assert_eq!(ran as usize, touches);
     assert_eq!(eu.shown, View { orders: 3, total: Some(b"from another process".to_vec()) });
+}
+
+/// A watch the journal was trimmed past: another region's commits, then bulk that forces a checkpoint, so that
+/// `changes` no longer answers for it. It asks the stamps instead, which say it is fresh, and after a commit to its
+/// region, stale.
+// holds: use.live-query
+#[test]
+fn a_watch_behind_the_journal_asks_the_stamps() {
+    let place = Place::new("live-behind");
+    let db = Db::open(place.path()).expect("it opens");
+    put(&db, b"orders", "eu/1");
+    put(&db, b"totals", "eu");
+    let mut eu = Watch::new(&db, "eu");
+    // Commits beside the region would be of its leaf, and a leaf is one unit to the stamps: the journal grows by
+    // another tree alone. Journal past the bound the door forces a checkpoint at, several times over.
+    for n in 0..64u64 {
+        db.write(|tx| tx.put(b"bulk", &n.to_be_bytes(), &vec![n as u8; 900 << 10]).map(|_| ())).expect("it commits");
+    }
+    assert_eq!(db.changes(eu.read_at).expect("the journal is read"), None, "the journal was trimmed past the watch");
+    assert!(!eu.stale(&db), "the stamps say the region is as it was");
+    put(&db, b"orders", "eu/2");
+    assert_eq!(db.changes(eu.read_at).expect("the journal is read"), None, "still behind it");
+    assert!(eu.stale(&db), "the stamps say the region changed");
+    assert!(eu.after_a_commit(&db));
+    assert_eq!((eu.shown.orders, eu.runs), (2, 2));
 }

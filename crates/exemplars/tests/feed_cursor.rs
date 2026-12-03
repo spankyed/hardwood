@@ -5,9 +5,8 @@
 //!
 //! The writer and both consumers are processes of their own (`hardwood-exemplar events` and `consume`).
 //!
-//! What the door makes awkward: the commit that made the tree is told as the whole tree, not the keys it put, so the
-//! consumer reads the events past the highest it has counted, which it keeps beside its totals; and it reads them
-//! outside its write, since a write can get and not scan.
+//! A consumer that fell behind the journal (a checkpoint trimmed past its cursor) is told so, and rebuilds from the
+//! tree in the one write that puts its cursor at the commit that write reads from.
 
 mod helper;
 
@@ -40,7 +39,7 @@ fn a_consumer_killed_mid_feed_and_started_again_counts_each_event_once() {
     let dir = place.path().to_str().expect("a path that is text");
     let n = EVENTS.to_string();
     // The writer, seven events a commit, and the first consumer, both at once.
-    let mut writer = Helper::start("the writer", &["events", dir, &n, "7"]).ready();
+    let mut writer = Helper::start("the writer", &["events", dir, "1", &n, "7"]).ready();
     let mut first = Helper::start("the first consumer", &["consume", dir, "totals", &n]).ready();
     writer.tell("go");
     first.tell("go");
@@ -79,4 +78,44 @@ fn a_consumer_killed_mid_feed_and_started_again_counts_each_event_once() {
     }
     let said: usize = before.iter().chain(&after).map(|(events, _)| events).sum();
     assert!(said as u64 <= EVENTS && EVENTS - said as u64 <= 500, "{said} said of {EVENTS}");
+}
+
+/// The numbers a consumer said it rebuilt.
+fn rebuilt(lines: &[String]) -> Vec<String> {
+    lines.iter().filter_map(|line| line.strip_prefix("rebuilt ")).map(str::to_owned).collect()
+}
+
+/// A consumer whose cursor the journal was trimmed past: told it is behind, it rebuilds in one write, which counts
+/// every event there is, and reads on from where that write read from.
+// holds: use.feed-cursor
+#[test]
+fn a_consumer_behind_the_journal_rebuilds_in_its_write_and_reads_on() {
+    let place = Place::new("behind");
+    let dir = place.path().to_str().expect("a path that is text");
+    let run = |role: &str, args: &[&str]| {
+        let args: Vec<&str> = std::iter::once(role).chain(args.iter().copied()).collect();
+        let mut helper = Helper::start(role, &args).ready();
+        helper.tell("go");
+        helper.finish()
+    };
+    let consumer = |n: &str| run("consume", &[dir, "totals", n]);
+    // Its first events, processed, and its cursor left there.
+    assert_eq!(run("events", &[dir, "1", "500", "7"]), vec!["done"]);
+    assert_eq!(batches(&consumer("500")).iter().map(|(events, _)| events).sum::<usize>(), 500);
+    // Journal of over 64 segments, the feed's cap, so that a checkpoint trims past the cursor; and more events.
+    assert_eq!(run("bulk", &[dir, "100", "921600"]), vec!["done"]);
+    assert_eq!(run("events", &[dir, "501", "1000", "7"]), vec!["done"]);
+    let said = consumer("1000");
+    assert_eq!(rebuilt(&said).len(), 1, "{said:?}");
+    assert!(batches(&said).is_empty(), "rebuilt whole: {said:?}");
+    // It reads on from where it rebuilt, in batches as before, and nothing is counted again.
+    assert_eq!(run("events", &[dir, "1001", "1200", "7"]), vec!["done"]);
+    let said = consumer("1200");
+    assert!(rebuilt(&said).is_empty(), "{said:?}");
+    assert_eq!(batches(&said).iter().map(|(events, _)| events).sum::<usize>(), 200, "{said:?}");
+    let db = Db::open(place.path()).expect("it opens");
+    let ((count, sum), _) = db
+        .read(|snap| Ok::<_, Error>((number(snap.get(b"derived", b"count")?), number(snap.get(b"derived", b"sum")?))))
+        .expect("it reads");
+    assert_eq!((count, sum), (1_200, 1_200 * 1_201 / 2));
 }
