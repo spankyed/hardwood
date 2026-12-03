@@ -3,6 +3,7 @@
 //! given up on and beginning a new epoch, synced; the generation moves, and every other process is expired until it
 //! attaches again; and a recovery that dies at any step is finished by the next.
 
+use hardwood_format::journal::{Kind, Record, Segment};
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Durability, Error, Hold};
 use hardwood_kernel::journal::LEAST;
@@ -167,9 +168,27 @@ fn a_recovery_that_dies_at_any_step_leaves_the_flag_set_and_the_next_finishes_it
     assert!(died > 0 && finished == 1, "{died} died, {finished} finished");
 }
 
+/// The newest commit whose record is whole on the medium, every record before it whole too, read of its bytes by the
+/// format alone and nothing of the kernel's.
+fn on_the_medium(machine: &Machine) -> Seq {
+    let bytes = machine.synced(Name::Segment(0)).expect("it is there");
+    let (mut at, mut newest) = (Segment::BYTES, Seq::NONE);
+    while let Some(head) = bytes.get(at..at + 4) {
+        let len = u32::from_le_bytes(head.try_into().expect("four bytes")) as usize;
+        let Some(Ok(record)) = bytes.get(at..at + len).filter(|record| !record.is_empty()).map(Record::read) else {
+            break;
+        };
+        if let Kind::Commit { seq, .. } = record.kind {
+            newest = seq;
+        }
+        at += len;
+    }
+    newest
+}
+
 /// What the system gave up on, and has since evicted, is gone: recovery's reading of the journal stops at the
-/// first record it no longer has, and every commit from there is lost. The commits before are kept and durable,
-/// each answered so once the new epoch's commit is; the lost ones are answered lost, and the rows are those of
+/// first record it no longer has, and every commit from there is lost. The commits before, up to the newest whole
+/// on the medium and no fewer, are kept and durable, each answered so once the new epoch's commit is; the lost ones are answered lost, and the rows are those of
 /// the last commit kept. Which sectors the failed sync wrote is drawn from a seed for each run, so that across
 /// them some commits after the last sync are kept, what the failed sync wrote before it gave up, and some lost.
 #[test]
@@ -194,13 +213,8 @@ fn what_a_failed_sync_gave_up_on_and_the_system_evicted_is_lost_and_answered_so(
         machine.sync_as(Syncing::Refused);
         // The system lets go of what it gave up on: from now on the medium's bytes are what is read.
         machine.evict(Name::Segment(0));
+        let last = on_the_medium(&machine);
         maker.recover().expect("it recovers");
-        let last = *each
-            .iter()
-            .map(|(seq, _)| seq)
-            .filter(|seq| maker.durable(**seq) == Ok(Durability::Durable))
-            .max()
-            .expect("the synced commit is");
         for (seq, _) in &each {
             let answer = maker.durable(*seq);
             let wanted = if *seq <= last { Durability::Durable } else { Durability::Lost };
