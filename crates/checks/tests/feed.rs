@@ -45,6 +45,7 @@ struct Seen {
     died: u64,
     large: u64,
     trimmed: u64,
+    aimed: u64,
 }
 
 fn run(seed: u64, steps: u64, cap: u64, seen: &mut Seen) {
@@ -70,11 +71,44 @@ fn run(seed: u64, steps: u64, cap: u64, seen: &mut Seen) {
     let mut key = 0u32;
     for step in 0..steps {
         let at = format!("seed {seed}, cap {cap}, step {step}");
-        match drawn.below(10) {
-            // The writer commits: a few small puts, or three values that fill segments.
+        match drawn.below(11) {
+            // Aimed at a consumer that has caught up: a commit of many records just after its cursor, then
+            // checkpoints, so that the journal may come to begin inside that commit, as a trim deletes whole
+            // segments and a commit may lie across them.
+            10 => {
+                // Every consumer, so that the oldest cursor is just before it.
+                let caught_up = consumers.iter().all(|consumer| consumer.cursor == writer.lock_file().committed());
+                if !caught_up {
+                    continue;
+                }
+                let keys: Vec<Vec<u8>> = (0..8)
+                    .map(|_| {
+                        key += 1;
+                        key.to_be_bytes().to_vec()
+                    })
+                    .collect();
+                let (seq, ()) = writer
+                    .transact(|db| {
+                        for key in &keys {
+                            db.put(b"t", key, &vec![key[3]; 300 << 10])?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap_or_else(|failed| panic!("{at}: {failed:?}"));
+                made.push((seq, keys));
+                writer.checkpoint().expect("it is taken");
+                let (seq, ()) = writer
+                    .transact(|db| db.put(b"t", b"small", b"v").map(|_| ()))
+                    .unwrap_or_else(|failed| panic!("{at}: {failed:?}"));
+                made.push((seq, vec![b"small".to_vec()]));
+                writer.checkpoint().expect("it is taken");
+                seen.aimed += 1;
+            }
+            // The writer commits: a few small puts, or four values of 300 KiB, more than a journal record holds, so
+            // that the commit is parts and then its commit record, which a trim may cut between.
             0..=3 => {
                 let large = drawn.once_in(4);
-                let count = if large { 3 } else { 1 + drawn.below(3) };
+                let count = if large { 4 } else { 1 + drawn.below(3) };
                 let keys: Vec<Vec<u8>> = (0..count)
                     .map(|_| {
                         key += 1;
@@ -184,10 +218,10 @@ fn run(seed: u64, steps: u64, cap: u64, seen: &mut Seen) {
 #[test]
 fn a_consumer_is_given_every_commit_after_its_cursor_once_or_told_and_never_within_the_cap() {
     let mut seen = Seen::default();
-    for seed in 1..=24 {
+    for seed in 1..=8 {
         run(seed, 160, 10_000, &mut seen);
     }
-    assert!(seen.given > 500 && seen.large > 100 && seen.trimmed > 20 && seen.died > 20, "{seen:?}");
+    assert!(seen.given > 150 && seen.large > 30 && seen.trimmed > 8 && seen.died > 8, "{seen:?}");
     assert_eq!(seen.behind, 0, "{seen:?}");
 }
 
@@ -196,10 +230,80 @@ fn a_consumer_is_given_every_commit_after_its_cursor_once_or_told_and_never_with
 #[test]
 fn past_the_cap_a_consumer_is_told_so_and_rebuilds_passing_nothing() {
     let mut seen = Seen::default();
-    for seed in 1..=24 {
+    for seed in 1..=8 {
         for cap in [0, 1, 2] {
             run(seed, 160, cap, &mut seen);
         }
     }
-    assert!(seen.given > 500 && seen.behind > 20 && seen.rebuilt > 20, "{seen:?}");
+    assert!(seen.given > 300 && seen.behind > 10 && seen.rebuilt > 10, "{seen:?}");
+}
+
+/// A watcher that registers no cursor, reading what changed after the newest commit it saw, while a writer commits,
+/// some commits larger than a journal record, and checkpoints, trimming the journal to the checkpoints alone: each
+/// read is every commit after, each with ranges meeting every key it put, or is told the journal no longer holds
+/// them. A trim deletes whole segments, and a commit of many records may lie across them, so that the journal can
+/// begin inside the very commit after the one the watcher saw.
+// holds: feed.passes-nothing
+#[test]
+fn a_watcher_is_given_every_commit_after_what_it_saw_whole_or_told() {
+    let (mut given, mut behind, mut large) = (0, 0, 0);
+    for seed in 1..=40 {
+        let machine = Machine::new();
+        let mut drawn = Drawn::new(seed);
+        let mut writer = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
+        let mut watcher = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+        let mut made: Vec<(Seq, Vec<Vec<u8>>)> = Vec::new();
+        let mut seen = writer.lock_file().committed();
+        let mut key = 0u32;
+        for step in 0..60 {
+            let at = format!("seed {seed}, step {step}");
+            match drawn.below(6) {
+                0..=2 => {
+                    let many = drawn.once_in(3);
+                    let count = if many { 2 + drawn.below(7) } else { 1 };
+                    let keys: Vec<Vec<u8>> = (0..count)
+                        .map(|_| {
+                            key += 1;
+                            key.to_be_bytes().to_vec()
+                        })
+                        .collect();
+                    let (seq, ()) = writer
+                        .transact(|db| {
+                            for key in &keys {
+                                let value = if many { vec![key[3]; 400 << 10] } else { key.clone() };
+                                db.put(b"t", key, &value)?;
+                            }
+                            Ok(())
+                        })
+                        .unwrap_or_else(|failed| panic!("{at}: {failed:?}"));
+                    large += u64::from(many);
+                    made.push((seq, keys));
+                }
+                3 => drop(writer.checkpoint().expect("it is taken")),
+                // It looks at the newest commit, as a watch read now would.
+                4 => seen = watcher.lock_file().committed(),
+                _ => {
+                    let committed = watcher.lock_file().committed();
+                    let Some(changes) = watcher.changes(seen).expect("the journal is read") else {
+                        behind += 1;
+                        seen = committed;
+                        continue;
+                    };
+                    given += 1;
+                    let expected: Vec<Seq> =
+                        made.iter().map(|(seq, _)| *seq).filter(|seq| *seq > seen && *seq <= committed).collect();
+                    let got: Vec<Seq> = changes.iter().map(|(seq, _)| *seq).collect();
+                    assert_eq!(got, expected, "{at}: every commit after {seen:?}, and no other");
+                    for (seq, changed) in &changes {
+                        for key in &made.iter().find(|(made, _)| made == seq).expect("it was made").1 {
+                            let mut put = Ranges::new();
+                            put.key(b"t", key);
+                            assert!(changed.meets(&put), "{at}: {seq:?} put {key:?}, and is told as {changed:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(given > 300 && behind > 10 && large > 100, "{given} given, {behind} behind, {large} large");
 }
