@@ -258,7 +258,7 @@ What a reader reads is the root it loads once its slot holds a number ([Where th
 
 **Group sync.** One sync runs at a time, guarded by a sync lock. Waiters wait on the durable sequence number.
 
-**Wake.** A shared futex on Linux, `os_sync_wait_on_address` with its shared flag on macOS 14.4 and later, a named event on Windows. Older macOS falls back to v1's mailbox design: a FIFO per listener, no sockets, safe in a sandbox. A wake carries no data. The sequence numbers are the truth, so a lost wake costs delay and nothing else.
+**Wake.** A shared futex on Linux, `os_sync_wait_on_address` with its shared flag on macOS 14.4 and later, a named event on Windows. Older macOS falls back to v1's mailbox design: a FIFO per listener, no sockets, safe in a sandbox. A wake carries no data. The sequence numbers are the truth, so a lost wake costs delay and nothing else. On Windows the event is named in the session's own namespace (`Local\`), which does not reach a process of another logon session, such as a service: such a process sleeps to its timeout and looks again, which costs it delay and nothing else.
 
 ## Free space, savepoints and retained roots
 

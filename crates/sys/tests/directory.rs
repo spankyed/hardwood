@@ -191,22 +191,30 @@ fn a_wait_sleeps_until_another_process_wakes_it() {
     use std::time::{Duration, Instant};
     let dir = fresh("wake");
     let mut one = Directory::open(&dir).expect("there");
-    let mut two = Directory::open(&dir).expect("there");
-    let (_, theirs) = (one.shared(8).expect("made"), two.shared(8).expect("there"));
-    // Unwoken, it sleeps for as long as a wait is let sleep.
-    let began = Instant::now();
-    one.wait(2, 0).expect("it returns");
-    assert!(began.elapsed() >= Duration::from_millis(50), "it slept {:?}: it looked again, not slept", began.elapsed());
-    // Woken by the other, after the word changed, it returns well before that.
-    let waker = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(10));
-        theirs.store(2, 1);
-        two.wake(2).expect("it wakes");
-    });
+    let _ = one.shared(8).expect("made");
+    // Unwoken, it sleeps for as long as a wait is let sleep, a tenth of a second, and not much longer: a wait told
+    // its timeout in another unit would sleep for ever or not at all.
     let began = Instant::now();
     one.wait(2, 0).expect("it returns");
     let slept = began.elapsed();
-    waker.join().expect("it woke");
-    assert!(slept < Duration::from_millis(90), "woken, it slept {slept:?}");
+    assert!(slept >= Duration::from_millis(80), "it slept {slept:?}: it looked again, not slept");
+    assert!(slept < Duration::from_secs(2), "it slept {slept:?}: past its timeout");
+    // Woken by another process once it has changed the word, it returns well before that: at least once of five
+    // tries, so that a runner slow for a moment does not fail it.
+    let mut fastest = Duration::MAX;
+    for word in 3..8 {
+        let mut waker = Directory::open(&dir).expect("there");
+        let theirs = waker.shared(8).expect("there");
+        let woke = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            theirs.store(word, 1);
+            waker.wake(word).expect("it wakes");
+        });
+        let began = Instant::now();
+        one.wait(word, 0).expect("it returns");
+        fastest = fastest.min(began.elapsed());
+        woke.join().expect("it woke");
+    }
+    assert!(fastest < Duration::from_millis(40), "woken, the fastest of five slept {fastest:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
