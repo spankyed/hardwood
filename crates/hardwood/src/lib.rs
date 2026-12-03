@@ -255,15 +255,31 @@ impl Tx<'_> {
         select(self.tree, At::Writing, tree, n)
     }
 
-    /// Put the feed consumer `name`'s cursor at `seq`, in this write: in the same commit as what it derived from the
-    /// commits up to `seq`, so that each is processed once. The journal after the oldest cursor is kept for it, up
-    /// to a cap (`docs/design.md`, Retention).
+    /// Move the feed consumer `name`'s cursor from `after`, where it was read ([`Snap::cursor`]), to `seq`, in this
+    /// write: in the same commit as what it derived from the commits up to `seq`, so that each is processed once. The
+    /// journal after the oldest cursor is kept for it, up to a cap (`docs/design.md`, Retention).
+    ///
+    /// Refused, the write is to be given up, as an error answered from it does, and the consumer reads its cursor and
+    /// the commits after it again: the commits it read before may have been lost by a recovery made under it, and its
+    /// own cursor with what it derived.
+    ///
+    /// # Errors
+    ///
+    /// [`tree::Error::CursorMoved`] and [`tree::Error::NotInHistory`] as [`Error::Tree`], and what the tree refuses.
+    pub fn advance(&mut self, name: &[u8], after: Option<Seq>, seq: Seq) -> Result<(), Error> {
+        Ok(self.tree.advance(name, after, seq)?)
+    }
+
+    /// Whether the history this write builds on holds commit `seq`: not if a recovery lost it, as one made under
+    /// [`Db::write`] may have. A caller that derived what it writes from what it read of `seq` outside the write asks
+    /// this inside it, and answers an error if not, which gives the write up; a feed consumer's cursor asks it of
+    /// itself ([`Tx::advance`]).
     ///
     /// # Errors
     ///
     /// What the tree refuses.
-    pub fn advance(&mut self, name: &[u8], seq: Seq) -> Result<(), Error> {
-        Ok(self.tree.advance(name, seq)?)
+    pub fn holds(&mut self, seq: Seq) -> Result<bool, Error> {
+        Ok(self.tree.holds(seq)?)
     }
 
     /// The commit this write reads from: the newest as the write began, under the writer lock. A feed consumer
@@ -528,6 +544,9 @@ impl Db {
 
     /// One commit of what `write` does, answered with what it answered. An error from `write` gives the write
     /// up, and is answered as it is.
+    ///
+    /// A session that needs it is recovered first, and the recovery may lose commits that were not durable. What the
+    /// caller read outside `write` may have been of one, and a caller that minds asks of it inside ([`Tx::holds`]).
     ///
     /// # Errors
     ///

@@ -250,7 +250,7 @@ fn a_feed_consumer_processes_each_commit_once() {
             let had =
                 tx.get(b"derived", b"count")?.map_or(0, |bytes| u64::from_le_bytes(bytes.try_into().expect("a count")));
             tx.put(b"derived", b"count", &(had + n).to_le_bytes())?;
-            tx.advance(b"counter", last)
+            tx.advance(b"counter", cursor, last)
         })
         .expect("it is committed");
         n
@@ -293,7 +293,7 @@ fn a_rebuild_in_a_write_names_the_commit_it_read() {
             let notes = tx.scan(b"notes", &(Bound::Unbounded, Bound::Unbounded), false, usize::MAX)?.len() as u64;
             tx.put(b"derived", b"count", &notes.to_le_bytes())?;
             let at = tx.reads_from()?;
-            tx.advance(b"counter", at)?;
+            tx.advance(b"counter", None, at)?;
             Ok::<_, Error>((notes, at))
         })
         .expect("it is committed");
@@ -326,13 +326,13 @@ fn a_write_reads_its_own_writes() {
             tx.put(b"t", b"b", b"2")?;
             tx.delete(b"t", b"e")?;
             let rows = tx.scan(b"t", &all, false, usize::MAX)?;
-            let count = tx.count_in(b"t", &(Bound::Included(b"b".to_vec()), Bound::Unbounded))?;
+            let count = tx.count_in(b"t", &(Bound::Included(b"b".to_vec()), Bound::Excluded(b"c".to_vec())))?;
             Ok::<_, Error>((rows, count, tx.rank(b"t", b"c")?, tx.select(b"t", 1)?, tx.count(b"none")?))
         })
         .expect("it is committed");
     let keys: Vec<_> = rows.iter().map(|(key, _)| key.clone()).collect();
     assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
-    assert_eq!((count, before, missing), (2, 2, 0));
+    assert_eq!((count, before, missing), (1, 2, 0));
     assert_eq!(at, Some((b"b".to_vec(), b"2".to_vec())));
     // What the write read is what it committed.
     let (read, _) = db.read(|snap| snap.scan(b"t", &all, false, usize::MAX)).expect("read");
@@ -444,6 +444,54 @@ fn a_thread_that_panics_in_a_write_closes_its_database_as_it_unwinds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The newest checkpoint's commit, as a process beside this one finds it.
+fn checkpointed(dir: &std::path::Path) -> Seq {
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    let bytes = std::fs::read(dir.join("data")).expect("it is there");
+    let header =
+        hardwood_format::file::Header::from_bytes(&bytes[..hardwood_format::file::Header::BYTES]).expect("whole");
+    let directory = hardwood_sys::Directory::open(dir).expect("it opens");
+    Hold::join(directory, header.database(), LEAST, 1).expect("it is joined").lock_file().checkpoints().0
+}
+
+/// Only a thread that wrote takes a checkpoint as it closes, and not one that is unwinding.
+#[test]
+fn a_thread_that_only_read_or_that_unwinds_takes_no_checkpoint_as_it_closes() {
+    let dir = fresh("closers");
+    let db = Db::open(&dir).expect("it opens");
+    db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+    let before = checkpointed(&dir);
+    let other = dir.clone();
+    std::thread::spawn(move || {
+        let db = Db::open(&other).expect("it opens");
+        db.read(|snap| snap.get(b"t", b"a")).expect("read");
+    })
+    .join()
+    .expect("it ran");
+    assert_eq!(checkpointed(&dir), before, "a thread that only read");
+    let other = dir.clone();
+    let ended = std::thread::spawn(move || {
+        let db = Db::open(&other).expect("it opens");
+        db.write(|tx| tx.put(b"t", b"b", b"1")).expect("it is committed");
+        let _open = &db;
+        panic!("a bug in the caller's");
+    })
+    .join();
+    assert!(ended.is_err());
+    assert_eq!(checkpointed(&dir), before, "a thread that unwinds");
+    let other = dir.clone();
+    let made = std::thread::spawn(move || {
+        let db = Db::open(&other).expect("it opens");
+        db.write(|tx| tx.put(b"t", b"c", b"1")).expect("it is committed").1.seq
+    })
+    .join()
+    .expect("it ran");
+    assert_eq!(checkpointed(&dir), made, "a thread that wrote");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A close does not wait for a writer: while another opener is inside a write, a thread that wrote closes at once.
 #[test]
 fn a_close_does_not_wait_for_a_writer() {
@@ -507,6 +555,58 @@ fn a_forced_checkpoint_that_fails_is_there_to_be_asked_for() {
     fill(&db, 1);
     fill(&db, 2);
     assert_eq!(db.checkpoint_failed(), None, "one was taken since");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The commits after one seen are read though the session is to be recovered, or was and this process expired: the
+/// door recovers it, or attaches again, and reads them. A consumer's stored cursor is where it stored it.
+#[test]
+fn commits_are_read_after_the_session_failed_and_was_recovered() {
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    for by_another in [false, true] {
+        let dir = fresh("mended");
+        let db = Db::open(&dir).expect("it opens");
+        let (_, first) = db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+        db.wait_durable(first.seq).expect("it is durable");
+        let bytes = std::fs::read(dir.join("data")).expect("it is there");
+        let header =
+            hardwood_format::file::Header::from_bytes(&bytes[..hardwood_format::file::Header::BYTES]).expect("whole");
+        let directory = hardwood_sys::Directory::open(&dir).expect("it opens");
+        let mut other = Hold::join(directory, header.database(), LEAST, 1).expect("it is joined");
+        other.lock_file().poison();
+        if by_another {
+            other.recover().expect("it recovers");
+        }
+        let changes = db.changes(Seq::NONE).expect("it is mended");
+        assert!(changes.is_none_or(|changes| changes.iter().any(|(seq, _)| *seq == first.seq)), "{by_another}");
+        db.write(|tx| tx.put(b"t", b"b", b"2")).expect("and writes");
+        drop((other, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A write says which commits are of the history it builds on: those made, this session's and the one's before, and
+/// its own; and not one that is not made. One whose caller minds is given up by the caller's own error.
+#[test]
+fn a_write_says_whether_its_history_holds_a_commit() {
+    let dir = fresh("holds");
+    let db = Db::open(&dir).expect("it opens");
+    let (_, first) = db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+    drop(db);
+    let db = Db::open(&dir).expect("it opens again");
+    let (_, read) = db.read(|snap| snap.get(b"t", b"a")).expect("read");
+    let unmade = Seq::new(read.epoch() + 5, 1);
+    let held = |seq: Seq| db.write(|tx| tx.holds(seq)).expect("it is asked").0;
+    assert_eq!((held(first.seq), held(read), held(unmade)), (true, true, false));
+    let given_up = db.write(|tx| {
+        tx.put(b"t", b"derived", b"x").map_err(Failed::Door)?;
+        if tx.holds(unmade).map_err(Failed::Door)? { Ok(()) } else { Err(Failed::Refused) }
+    });
+    assert_eq!(given_up.err(), Some(Failed::Refused));
+    let (derived, _) = db.read(|snap| snap.get(b"t", b"derived")).expect("read");
+    assert_eq!(derived, None);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

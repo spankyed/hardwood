@@ -1,6 +1,8 @@
 //! A write whose closure panics, the panic caught: the writer lock is let go, nothing of the write is kept, and the
 //! process goes on. And a checkpoint that never waits for the writer lock.
 
+mod hooked;
+
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -76,6 +78,7 @@ fn a_write_that_panics_is_let_go_of_and_the_process_goes_on() {
                     put(other, 100 + n);
                 }
                 let mut other = other.expect("it joined");
+                assert!(!hold.tree().is_abandoned() && !other.tree().is_abandoned(), "only a write that unwinds is");
                 assert_eq!(rows(&mut hold), rows(&mut other));
                 assert_eq!(space(&mut hold), space(&mut other));
                 hold.checkpoint().expect("it is taken");
@@ -121,6 +124,58 @@ fn a_checkpoint_that_does_not_wait_is_not_taken_while_another_writes() {
     writing.unlock(Lock::Writer).expect("let go");
     assert_eq!(hold.checkpoint_unless_writing(), Ok(Some(last)));
     assert_eq!(hold.lock_file().checkpoints().0, last);
+}
+
+/// It waits for the writer lock at none of its steps, and where another process holds it as it asks, it goes no
+/// further: what it did up to there is as a checkpointer's that died there, and once its record is published, it is
+/// taken though the journal is not trimmed.
+#[test]
+fn a_checkpoint_that_does_not_wait_goes_no_further_than_where_another_writes() {
+    use std::cell::{Cell, RefCell};
+
+    use crate::hooked::{Call, Hooked};
+    for step in 1..=6 {
+        let machine = Machine::new();
+        let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        for n in 0..6 {
+            maker.transact(|db| db.put(b"t", &[n], &[n; 600 << 10]).map(|_| ())).expect("it is committed");
+        }
+        maker.checkpoint().expect("it is taken");
+        let last = put(&mut maker, 9);
+        let (before, first) = (maker.lock_file().checkpoints().0, machine.process().segments().expect("listed")[0]);
+        let (asked, counting) = (Cell::new(0), Cell::new(false));
+        let writing = RefCell::new(machine.process());
+        let hooked = Hooked::new(machine.process(), |call| {
+            let Call::Locking(Lock::Writer, wait) = call else { return };
+            if counting.get() {
+                assert!(!wait, "it waits at step {}", asked.get() + 1);
+                asked.set(asked.get() + 1);
+                if asked.get() == step {
+                    assert_eq!(writing.borrow_mut().lock(Lock::Writer, How::Exclusive, false), Ok(true));
+                }
+            }
+        });
+        let mut hold = Hold::join(hooked, WHICH, LEAST, 1).expect("it is joined");
+        counting.set(true);
+        let taken = hold.checkpoint_unless_writing();
+        counting.set(false);
+        // Its record is published at its fourth step, and its fifth trims.
+        let wanted = if step >= 5 { Some(last) } else { None };
+        assert_eq!((taken, asked.get()), (Ok(wanted), step.min(5)), "another writes at step {step}");
+        assert_eq!(hold.lock_file().checkpoints().0, wanted.unwrap_or(before), "step {step}");
+        let trimmed = machine.process().segments().expect("listed")[0] > first;
+        assert_eq!(trimmed, step == 6, "step {step}");
+        if step < 6 {
+            writing.borrow_mut().unlock(Lock::Writer).expect("let go");
+        }
+        // Whatever was left, the next goes on from it.
+        let next = put(&mut maker, 10);
+        assert_eq!(maker.checkpoint(), Ok(Some(next)), "step {step}");
+        drop((hold, maker));
+        machine.restart(0);
+        let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it recovers");
+        assert_eq!((opened.lock_file().committed(), rows(&mut opened).len()), (next, 8), "step {step}");
+    }
 }
 
 /// Given up at whichever of its steps another process is writing, such a checkpoint leaves the database as a

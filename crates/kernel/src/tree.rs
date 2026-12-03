@@ -115,6 +115,14 @@ pub enum Error {
     ValueLacksField,
     /// The tree would be more than 255 levels.
     TooDeep,
+    /// The feed consumer's cursor is not where it was read: it was lost with what was derived beside it, or another
+    /// of the same consumer moved it.
+    CursorMoved,
+    /// The commit is not one of the history the write builds on: a recovery lost it, or it is not made yet.
+    NotInHistory {
+        /// Which.
+        seq: Seq,
+    },
     /// The page store refused, or found a page that is not to be believed.
     Store(store::Error),
     /// A page is whole and is not what the tree has there: a leaf where a branch must be, an entry that is not
@@ -295,8 +303,6 @@ struct Write {
     read: Vec<u64>,
     /// Pages of the commit before that its spills stopped using as they wrote, and not by changing them.
     passed: Vec<Extent>,
-    /// How many operations it has done, to look at what it has in memory now and then.
-    operations: u64,
 }
 
 /// What a write was when a mark was set: its trees, and how much it had done, spilled, read and passed.
@@ -311,9 +317,6 @@ struct Mark {
 
 /// How many pages' worth of nodes a write has in memory before it spills them: 16 MiB of 4 KiB pages.
 pub const BOUND: usize = 4096;
-
-/// How many operations a write does between looks at how many nodes it has in memory.
-const LOOKS: u64 = 64;
 
 /// One thing a write did, as its journal record says it: what replay does again. A delete of a key that is not
 /// there, a range delete that took nothing and a drop of a tree that is not there changed nothing, and are not
@@ -471,12 +474,14 @@ pub struct Db<F: File> {
     /// The oldest commit held from outside this process, if any is: the checkpoint before the newest, which a
     /// recovery may have to start from.
     floor: Option<Seq>,
-    /// How many nodes a write has in memory before it spills them.
+    /// How many pages' worth a write has in memory before it spills it.
     bound: usize,
     /// What reads have touched, if they are being tracked.
     tracking: Option<Ranges>,
     /// Whether a write was abandoned and no commit has been followed since.
     abandoned: bool,
+    /// How many bytes have been brought into memory, put or read there, since what a write has was last counted.
+    brought: usize,
 }
 
 /// Where a commit's pages go. They are counted first, since the smallest free extent that holds them all is
@@ -513,12 +518,19 @@ struct Left {
     live: BTreeSet<u64>,
 }
 
-/// How many nodes there are in memory under a node, itself among them.
-fn in_memory(node: &Node) -> usize {
+/// How many bytes the rows of a leaf are.
+fn bytes_of(rows: &[(Bytes, Bytes)]) -> usize {
+    rows.iter().map(|(key, value)| key.len() + value.len()).sum()
+}
+
+/// How many bytes what is in memory under a node is, itself among it: a leaf its rows, however many, since it is not
+/// cut into pages until it is written, and a branch a page of `page`. Rounded leaf by leaf it would be more than was
+/// brought in.
+fn in_memory(node: &Node, page: usize) -> usize {
     match node {
         Node::Page(_) => 0,
-        Node::Leaf(..) => 1,
-        Node::Branch(entries, _) => 1 + entries.iter().map(|(_, child)| in_memory(child)).sum::<usize>(),
+        Node::Leaf(rows, _) => bytes_of(rows),
+        Node::Branch(entries, _) => page + entries.iter().map(|(_, child)| in_memory(child, page)).sum::<usize>(),
     }
 }
 
@@ -637,6 +649,7 @@ impl<F: File> Db<F> {
             bound: BOUND,
             tracking: None,
             abandoned: false,
+            brought: 0,
         })
     }
 
@@ -664,6 +677,7 @@ impl<F: File> Db<F> {
             bound: BOUND,
             tracking: None,
             abandoned: false,
+            brought: 0,
         })
     }
 
@@ -750,7 +764,6 @@ impl<F: File> Db<F> {
             spilled: Vec::new(),
             read: Vec::new(),
             passed: Vec::new(),
-            operations: 0,
         });
         Ok(())
     }
@@ -832,7 +845,6 @@ impl<F: File> Db<F> {
     /// ([`Db::is_abandoned`]).
     pub fn abandon(&mut self) {
         self.write = None;
-        self.plan = Plan::default();
         self.abandoned = true;
     }
 
@@ -842,7 +854,7 @@ impl<F: File> Db<F> {
         self.abandoned
     }
 
-    /// Have a write spill what it has in memory once it has more nodes there than `bound`.
+    /// Have a write spill what it has in memory once it has more than `bound` pages' worth there.
     pub fn set_bound(&mut self, bound: usize) {
         self.bound = bound;
     }
@@ -895,6 +907,7 @@ impl<F: File> Db<F> {
                     let cell = cell?;
                     rows.push((self.whole(leaf.prefix(), &cell.key)?, self.whole(&[], &cell.value)?));
                 }
+                self.brought += bytes_of(&rows).max(bytes.len());
                 Ok(Node::Leaf(Rc::new(rows), vec![child.page]))
             }
             (Kind::Branch, 2..) => {
@@ -905,6 +918,7 @@ impl<F: File> Db<F> {
                     let under = Under::new(entry.child, entry.summary);
                     entries.push((self.whole(branch.prefix(), &entry.key)?, Node::Page(under)));
                 }
+                self.brought += bytes.len();
                 Ok(Node::Branch(Rc::new(entries), vec![child.page]))
             }
             (Kind::Leaf, _) => Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
@@ -1321,9 +1335,8 @@ impl<F: File> Db<F> {
     pub fn changed_since(&mut self, at: At, tree: &[u8], range: &Range, since: Seq) -> Result<bool, Error> {
         self.reading(at, tree, |db, tree| {
             let Some(tree) = tree else { return Ok(true) };
-            if tree.created > since || tree.swapped > since {
-                return Ok(true);
-            }
+            // A tree made since has no page older than that, and the interval of a tree's root is when it was last
+            // swapped or named again: what is asked of the root says both.
             match &tree.root {
                 Some(root) => db.changed_under(root, tree.height, range, since),
                 None => Ok(true),
@@ -1368,13 +1381,42 @@ impl<F: File> Db<F> {
         Ok(false)
     }
 
-    /// Put the cursor of the consumer `name` at `seq`, in the write that is open: in the same commit as what the
-    /// consumer derived from the commits up to it.
+    /// Whether commit `seq` is of the history the open write builds on, the write's own among it: not if a recovery
+    /// lost it, and not if it is not made yet. Of the write's epoch that is every commit up to the write, and of one
+    /// before it those up to where it ended.
     ///
     /// # Errors
     ///
-    /// As [`Db::put`].
-    pub fn advance(&mut self, name: &[u8], seq: Seq) -> Result<(), Error> {
+    /// [`Error::NoWrite`], and what reading where the epochs ended refuses.
+    pub fn holds(&mut self, seq: Seq) -> Result<bool, Error> {
+        let write = self.write.as_ref().ok_or(Error::NoWrite)?.seq;
+        if seq == Seq::NONE || seq.epoch() == write.epoch() {
+            return Ok(seq <= write);
+        }
+        let ended = |(epoch, place, _): &(u32, u32, u32)| *epoch == seq.epoch() && seq.place() <= *place;
+        Ok(self.ends(At::Writing)?.iter().any(ended))
+    }
+
+    /// Move the cursor of the consumer `name` from `after`, where the consumer read it, none if it had none, to `seq`,
+    /// in the write that is open: in the same commit as what the consumer derived from the commits up to it. Refused,
+    /// the write is to be given up, with what was derived, and the consumer reads again from the cursor there is
+    /// (the model of the feed, `feed.rs`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CursorMoved`] and [`Error::NotInHistory`], and as [`Db::put`].
+    pub fn advance(&mut self, name: &[u8], after: Option<Seq>, seq: Seq) -> Result<(), Error> {
+        let held = self.get(At::Writing, CURSORS, name);
+        let held = match held {
+            Err(Error::NoSuchTree) => None,
+            held => held?,
+        };
+        if held.as_deref() != after.map(Seq::to_bytes).as_ref().map(<[u8; 8]>::as_slice) {
+            return Err(Error::CursorMoved);
+        }
+        if !self.holds(seq)? {
+            return Err(Error::NotInHistory { seq });
+        }
         self.put(CURSORS, name, &seq.to_bytes()).map(|_| ())
     }
 
@@ -1582,15 +1624,31 @@ impl<F: File> Db<F> {
     /// Say what the write that is open did.
     fn did(&mut self, done: Done) {
         let Some(write) = self.write.as_mut() else { return };
+        if let Done::Put { key, value, .. } = &done {
+            self.brought += key.len() + value.len();
+        }
         write.done.push(done);
-        write.operations += 1;
-        if write.operations.is_multiple_of(LOOKS) {
-            let held: usize = write.trees.values().flatten().filter_map(|tree| tree.root.as_ref()).map(in_memory).sum();
-            if held > self.bound {
+        // Counting is a walk of every row the write has, so it waits for an eighth of the bound to be brought in, or
+        // a page: it is then a few steps for each row brought, and what the write has passes the bound by that and
+        // by what one operation brings, and no more.
+        let page = self.store.page_size();
+        if self.brought >= (self.bound * page / 8).max(page) {
+            self.brought = 0;
+            if self.held_pages() > self.bound {
                 // A spill is for memory: one the system refuses leaves the write as it was, to try again.
                 let _ = self.spill_write();
             }
         }
+    }
+
+    /// How many pages what the write that is open has in memory would fill: none outside one. For a check of the
+    /// bound.
+    #[must_use]
+    pub fn held_pages(&self) -> usize {
+        let page = self.store.page_size();
+        let trees = self.write.iter().flat_map(|write| write.trees.values().flatten());
+        let bytes: usize = trees.filter_map(|tree| tree.root.as_ref()).map(|root| in_memory(root, page)).sum();
+        bytes.div_ceil(page)
     }
 
     /// Write every node the write has in memory as a commit would, and have its trees hold them as pages
@@ -2900,9 +2958,9 @@ impl<F: File> Db<F> {
 mod tests {
     use super::*;
 
-    /// A node in memory counts itself and every node in memory under it, and a page counts nothing.
+    /// A leaf in memory counts its rows, a branch a page and what is in memory under it, and a page counts nothing.
     #[test]
-    fn what_is_in_memory_is_every_node_but_a_page() {
+    fn what_is_in_memory_is_rows_and_branches_and_no_page() {
         let child = Child {
             page: PageNumber::new(7).expect("a page"),
             checksum: 0,
@@ -2912,13 +2970,16 @@ mod tests {
             hash: [0; 16],
         };
         let page = Node::Page(Under::new(child, &[]));
-        let leaf = || Node::Leaf(Rc::default(), Vec::new());
+        let leaf = |bytes: usize| Node::Leaf(Rc::new(vec![(vec![0; 96], vec![1; bytes - 96])]), Vec::new());
+        let in_memory = |node: &Node| in_memory(node, 4096);
         assert_eq!(in_memory(&page), 0);
-        assert_eq!(in_memory(&leaf()), 1);
-        let branch =
-            Node::Branch(Rc::new(vec![(Vec::new(), leaf()), (vec![1], page.clone()), (vec![2], leaf())]), Vec::new());
-        assert_eq!(in_memory(&branch), 3);
+        assert_eq!((in_memory(&leaf(100)), in_memory(&leaf(50_000))), (100, 50_000));
+        let branch = Node::Branch(
+            Rc::new(vec![(Vec::new(), leaf(100)), (vec![1], page.clone()), (vec![2], leaf(5000))]),
+            Vec::new(),
+        );
+        assert_eq!(in_memory(&branch), 4096 + 5100);
         let above = Node::Branch(Rc::new(vec![(Vec::new(), branch), (vec![3], page)]), Vec::new());
-        assert_eq!(in_memory(&above), 4);
+        assert_eq!(in_memory(&above), 2 * 4096 + 5100);
     }
 }
