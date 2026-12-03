@@ -12,7 +12,7 @@ use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold};
 use hardwood_kernel::journal::LEAST;
 use hardwood_kernel::system::{File, System};
-use hardwood_kernel::tree::At;
+use hardwood_kernel::tree::{At, Db};
 use hardwood_sim::Syncing;
 use hardwood_sim::machine::{Machine, Name, Process, Turns};
 
@@ -98,6 +98,13 @@ fn what_was_answered_durable_is_there_after_a_checkpoint_by_one_not_told() {
                 let wanted = rows(&mut late);
                 late.sync().expect("it is durable");
                 machine.evict(Name::Data);
+                // The checkpoint's own tree and space, as a recovery finds them, and not by the one kept before it.
+                if checkpoints == 0 {
+                    let words = late.lock_file().words(late.lock_file().state().in_use);
+                    let mut found = Db::open(machine.process().data().expect("there")).expect("it opens");
+                    assert_eq!(found.follow(words.committed, words.catalog, words.space), Ok(()), "seed {seed}");
+                    assert_eq!(found.verify(Seq::NONE), Ok(()), "seed {seed}");
+                }
                 drop(late);
                 machine.restart(seed);
                 let mut opened = Hold::open(machine.process(), WHICH, LEAST)
@@ -292,36 +299,25 @@ fn a_commit_in_the_middle_of_which_the_file_was_opened_is_written_again() {
 /// is read back whole before it is written again: believed, it would be written as it is.
 #[test]
 fn a_page_believed_before_it_was_torn_is_not_written_again_as_it_is() {
-    let mut poisoned = 0;
-    for seed in 0..40 {
-        let machine = Machine::new();
-        let mut gone = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
-        fill(&mut gone, 1);
+    let machine = Machine::new();
+    let mut gone = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    gone.transact(|db| {
+        // Of one value, most of a page, which no tear in it makes anything but another value.
+        db.put(b"solo", b"k", &[0xA7; 1000])?;
         // So many pages that what was read of the first is kept in memory no longer.
-        gone.transact(|db| (0..8000_u32).try_for_each(|n| db.put(b"more", &n.to_be_bytes(), &[3; 200]).map(|_| ())))
-            .expect("it is committed");
-        gone.sync().expect("it is durable");
-        fails(&machine, seed);
-        drop(gone);
-        let mut late = joined(&machine);
-        let wanted = rows(&mut late);
-        late.tree().scan(At::Newest, b"more", &ALL, false, usize::MAX).expect("read");
-        machine.evict(Name::Data);
-        match late.checkpoint() {
-            Err(Error::Poisoned) => {
-                poisoned += 1;
-                late.recover().expect("it recovers");
-                late.checkpoint().expect("it is taken");
-            }
-            Ok(_) => {}
-            Err(other) => panic!("seed {seed}: {other:?}"),
-        }
-        drop(late);
-        machine.restart(seed);
-        let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it recovers");
-        opened.tree().forget();
-        assert_eq!(opened.tree().verify(Seq::NONE), Ok(()), "seed {seed}");
-        assert_eq!(rows(&mut opened), wanted, "seed {seed}");
-    }
-    assert!(poisoned > 0);
+        (0..8000_u32).try_for_each(|n| db.put(b"more", &n.to_be_bytes(), &[3; 200]).map(|_| ()))
+    })
+    .expect("it is committed");
+    gone.sync().expect("it is durable");
+    drop(gone);
+    let mut late = joined(&machine);
+    late.catch_up().expect("it follows");
+    assert_eq!(late.tree().get(At::Newest, b"solo", b"k"), Ok(Some(vec![0xA7; 1000])));
+    late.tree().scan(At::Newest, b"more", &ALL, false, usize::MAX).expect("read");
+    let bytes = machine.bytes(Name::Data).expect("there");
+    let at = bytes.windows(900).position(|value| value == [0xA7; 900]).expect("it is in a page") as u64;
+    machine.process().data().expect("there").write(at.next_multiple_of(512), &[0; 512]).expect("torn");
+    assert_eq!(late.checkpoint(), Err(Error::Poisoned));
+    late.recover().expect("it recovers");
+    assert_eq!(late.tree().get(At::Newest, b"solo", b"k"), Ok(Some(vec![0xA7; 1000])), "made again");
 }
