@@ -191,7 +191,10 @@ pub fn dirty(done: &[Done]) -> Ranges {
         match done {
             Done::Put { tree, key, .. } | Done::Delete { tree, key } => ranges.key(tree, key),
             Done::DeleteRange { tree, range } => ranges.range(tree, range.clone()),
-            Done::Create { tree, .. } | Done::Drop { tree } => {
+            // A tree made held nothing before, and a read of it then recorded its name: the name is enough, and what
+            // is put into it is told by its keys (the model of tracked reads, `tracked.rs`).
+            Done::Create { tree, .. } => ranges.name(tree),
+            Done::Drop { tree } => {
                 ranges.tree(tree);
                 ranges.name(tree);
             }
@@ -326,5 +329,22 @@ mod tests {
         let mut swapped = Ranges::new();
         swapped.name(b"c");
         assert!(changed.meets(&swapped), "a swap changes both names' trees and layouts");
+    }
+
+    /// A tree made, and what was put into it, is told by its name and the keys put: a consumer of it learns which
+    /// keys are new, and a read of it before it was there recorded its name.
+    #[test]
+    fn a_tree_made_is_told_by_its_name_and_its_keys() {
+        let done = [
+            Done::Create { tree: b"t".to_vec(), layout: crate::tree::Layout::default() },
+            Done::Put { tree: b"t".to_vec(), key: b"a".to_vec(), value: b"1".to_vec() },
+        ];
+        let changed = dirty(&done);
+        let (mut name, mut put, mut other) = (Ranges::new(), Ranges::new(), Ranges::new());
+        name.name(b"t");
+        put.key(b"t", b"a");
+        other.key(b"t", b"b");
+        assert!(changed.meets(&name) && changed.meets(&put));
+        assert!(!changed.meets(&other), "a key not put into it is not said to have changed");
     }
 }
