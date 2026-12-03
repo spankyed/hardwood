@@ -258,7 +258,8 @@ fn root(hold: &Hold<Process>) -> u64 {
 /// A checkpoint one of whose process's calls is its last, its record appended and not published: a record that counts,
 /// and whose pages nothing holds once another is the first published.
 fn dies_checkpointing(machine: &Machine, hold: &Hold<Process>) {
-    let before = marks(machine).len();
+    let tail = |hold: &Hold<Process>| hold.lock_file().words(hold.lock_file().state().in_use).tail;
+    let before = tail(hold);
     // Each that dies is one more whose slots the next looks at, so its calls are gone through faster than that.
     for call in (0..).step_by(7) {
         let part: Part = Box::new(|process: &mut Process| {
@@ -272,7 +273,8 @@ fn dies_checkpointing(machine: &Machine, hold: &Hold<Process>) {
         }
         assert!(matches!(outcome.ended.values().next(), Some(Ended::Died(_))), "call {call}: it went on");
         assert_eq!(hold.lock_file().checkpoints().0, newest, "call {call}: it was published");
-        if marks(machine).len() > before {
+        // Its record is there for good once the tail is past it.
+        if tail(hold) != before {
             return;
         }
     }
