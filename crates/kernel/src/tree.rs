@@ -294,8 +294,6 @@ struct Write {
     read: Vec<u64>,
     /// Pages of the commit before that its spills stopped using as they wrote, and not by changing them.
     passed: Vec<Extent>,
-    /// How many operations it has done, to look at what it has in memory now and then.
-    operations: u64,
 }
 
 /// What a write was when a mark was set: its trees, and how much it had done, spilled, read and passed.
@@ -310,9 +308,6 @@ struct Mark {
 
 /// How many pages' worth of nodes a write has in memory before it spills them: 16 MiB of 4 KiB pages.
 pub const BOUND: usize = 4096;
-
-/// How many operations a write does between looks at how many nodes it has in memory.
-const LOOKS: u64 = 64;
 
 /// One thing a write did, as its journal record says it: what replay does again. A delete of a key that is not
 /// there, a range delete that took nothing and a drop of a tree that is not there changed nothing, and are not
@@ -511,13 +506,14 @@ fn bytes_of(rows: &[(Bytes, Bytes)]) -> usize {
     rows.iter().map(|(key, value)| key.len() + value.len()).sum()
 }
 
-/// How many pages of `page` bytes what is in memory under a node would fill, itself among them: a leaf is not cut
-/// into pages until it is written, and holds as many rows as were put into it.
+/// How many bytes what is in memory under a node is, itself among it: a leaf its rows, however many, since it is not
+/// cut into pages until it is written, and a branch a page of `page`. Rounded leaf by leaf it would be more than was
+/// brought in.
 fn in_memory(node: &Node, page: usize) -> usize {
     match node {
         Node::Page(_) => 0,
-        Node::Leaf(rows, _) => bytes_of(rows).div_ceil(page).max(1),
-        Node::Branch(entries, _) => 1 + entries.iter().map(|(_, child)| in_memory(child, page)).sum::<usize>(),
+        Node::Leaf(rows, _) => bytes_of(rows),
+        Node::Branch(entries, _) => page + entries.iter().map(|(_, child)| in_memory(child, page)).sum::<usize>(),
     }
 }
 
@@ -747,7 +743,6 @@ impl<F: File> Db<F> {
             spilled: Vec::new(),
             read: Vec::new(),
             passed: Vec::new(),
-            operations: 0,
         });
         Ok(())
     }
@@ -1417,19 +1412,27 @@ impl<F: File> Db<F> {
             self.brought += key.len() + value.len();
         }
         write.done.push(done);
-        write.operations += 1;
+        // Counting is a walk of every row the write has, so it waits for an eighth of the bound to be brought in, or
+        // a page: it is then a few steps for each row brought, and what the write has passes the bound by that and
+        // by what one operation brings, and no more.
         let page = self.store.page_size();
-        // Counting is a walk of every row the write has, so it waits for an eighth of the bound to be brought in:
-        // it is then a few steps for each row brought, and what the write has passes the bound by that and no more.
-        if write.operations.is_multiple_of(LOOKS) && self.brought >= self.bound * page / 8 {
+        if self.brought >= (self.bound * page / 8).max(page) {
             self.brought = 0;
-            let roots = write.trees.values().flatten().filter_map(|tree| tree.root.as_ref());
-            let held: usize = roots.map(|root| in_memory(root, page)).sum();
-            if held > self.bound {
+            if self.held_pages() > self.bound {
                 // A spill is for memory: one the system refuses leaves the write as it was, to try again.
                 let _ = self.spill_write();
             }
         }
+    }
+
+    /// How many pages what the write that is open has in memory would fill: none outside one. For a check of the
+    /// bound.
+    #[must_use]
+    pub fn held_pages(&self) -> usize {
+        let page = self.store.page_size();
+        let trees = self.write.iter().flat_map(|write| write.trees.values().flatten());
+        let bytes: usize = trees.filter_map(|tree| tree.root.as_ref()).map(|root| in_memory(root, page)).sum();
+        bytes.div_ceil(page)
     }
 
     /// Write every node the write has in memory as a commit would, and have its trees hold them as pages
@@ -2712,9 +2715,9 @@ impl<F: File> Db<F> {
 mod tests {
     use super::*;
 
-    /// A node in memory counts itself and every node in memory under it, and a page counts nothing.
+    /// A leaf in memory counts its rows, a branch a page and what is in memory under it, and a page counts nothing.
     #[test]
-    fn what_is_in_memory_is_every_node_but_a_page() {
+    fn what_is_in_memory_is_rows_and_branches_and_no_page() {
         let child = Child {
             page: PageNumber::new(7).expect("a page"),
             checksum: 0,
@@ -2724,17 +2727,16 @@ mod tests {
             hash: [0; 16],
         };
         let page = Node::Page(Under::new(child, &[]));
-        let leaf = || Node::Leaf(Rc::default(), Vec::new());
+        let leaf = |bytes: usize| Node::Leaf(Rc::new(vec![(vec![0; 96], vec![1; bytes - 96])]), Vec::new());
         let in_memory = |node: &Node| in_memory(node, 4096);
         assert_eq!(in_memory(&page), 0);
-        assert_eq!(in_memory(&leaf()), 1);
-        let branch =
-            Node::Branch(Rc::new(vec![(Vec::new(), leaf()), (vec![1], page.clone()), (vec![2], leaf())]), Vec::new());
-        assert_eq!(in_memory(&branch), 3);
+        assert_eq!((in_memory(&leaf(100)), in_memory(&leaf(50_000))), (100, 50_000));
+        let branch = Node::Branch(
+            Rc::new(vec![(Vec::new(), leaf(100)), (vec![1], page.clone()), (vec![2], leaf(5000))]),
+            Vec::new(),
+        );
+        assert_eq!(in_memory(&branch), 4096 + 5100);
         let above = Node::Branch(Rc::new(vec![(Vec::new(), branch), (vec![3], page)]), Vec::new());
-        assert_eq!(in_memory(&above), 4);
-        // A leaf is the pages its rows fill, however many it was read from.
-        let rows = |bytes: usize| Node::Leaf(Rc::new(vec![(vec![0; 96], vec![1; bytes - 96])]), Vec::new());
-        assert_eq!((in_memory(&rows(4096)), in_memory(&rows(4097)), in_memory(&rows(10 * 4096))), (1, 2, 10));
+        assert_eq!(in_memory(&above), 2 * 4096 + 5100);
     }
 }
