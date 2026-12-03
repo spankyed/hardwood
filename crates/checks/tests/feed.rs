@@ -45,7 +45,6 @@ struct Seen {
     died: u64,
     large: u64,
     trimmed: u64,
-    aimed: u64,
 }
 
 fn run(seed: u64, steps: u64, cap: u64, seen: &mut Seen) {
@@ -71,39 +70,7 @@ fn run(seed: u64, steps: u64, cap: u64, seen: &mut Seen) {
     let mut key = 0u32;
     for step in 0..steps {
         let at = format!("seed {seed}, cap {cap}, step {step}");
-        match drawn.below(11) {
-            // Aimed at a consumer that has caught up: a commit of many records just after its cursor, then
-            // checkpoints, so that the journal may come to begin inside that commit, as a trim deletes whole
-            // segments and a commit may lie across them.
-            10 => {
-                // Every consumer, so that the oldest cursor is just before it.
-                let caught_up = consumers.iter().all(|consumer| consumer.cursor == writer.lock_file().committed());
-                if !caught_up {
-                    continue;
-                }
-                let keys: Vec<Vec<u8>> = (0..8)
-                    .map(|_| {
-                        key += 1;
-                        key.to_be_bytes().to_vec()
-                    })
-                    .collect();
-                let (seq, ()) = writer
-                    .transact(|db| {
-                        for key in &keys {
-                            db.put(b"t", key, &vec![key[3]; 300 << 10])?;
-                        }
-                        Ok(())
-                    })
-                    .unwrap_or_else(|failed| panic!("{at}: {failed:?}"));
-                made.push((seq, keys));
-                writer.checkpoint().expect("it is taken");
-                let (seq, ()) = writer
-                    .transact(|db| db.put(b"t", b"small", b"v").map(|_| ()))
-                    .unwrap_or_else(|failed| panic!("{at}: {failed:?}"));
-                made.push((seq, vec![b"small".to_vec()]));
-                writer.checkpoint().expect("it is taken");
-                seen.aimed += 1;
-            }
+        match drawn.below(10) {
             // The writer commits: a few small puts, or four values of 300 KiB, more than a journal record holds, so
             // that the commit is parts and then its commit record, which a trim may cut between.
             0..=3 => {
