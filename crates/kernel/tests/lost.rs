@@ -131,7 +131,9 @@ fn a_cursor_is_put_at_commits_of_the_write_s_history_and_at_no_other() {
     let mut hold = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
     put(&mut hold, b"c");
     let epoch = hold.lock_file().committed().epoch();
-    assert_eq!(hold.tree().holds(ended), Err(tree::Error::NoWrite), "it is asked of a write");
+    for seq in [ended, Seq::NONE] {
+        assert_eq!(hold.tree().holds(seq), Err(tree::Error::NoWrite), "it is asked of a write");
+    }
     assert!(epoch > ended.epoch(), "another session");
     // What a write holds is what it puts a cursor at.
     let mut at = |seq: Seq| {
