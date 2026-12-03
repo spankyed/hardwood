@@ -14,6 +14,9 @@
 use std::fs::File;
 use std::io;
 
+#[cfg(unix)]
+pub mod dying;
+
 /// Take the lock the design uses on this system on `file`, exclusively and without waiting: an
 /// open-file-description lock on Linux and `flock` on other Unix systems, over the whole file, and `LockFileEx` on
 /// Windows, over one byte past the data (`PAST_THE_DATA`).
