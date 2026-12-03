@@ -13,8 +13,8 @@ pub enum Call {
     Listed,
     /// A segment was opened, or found gone.
     Opened,
-    /// A lock is to be asked for.
-    Locking(Lock),
+    /// A lock is to be asked for, and waited for or not.
+    Locking(Lock, bool),
 }
 
 /// A process, and what goes on at its calls.
@@ -82,7 +82,7 @@ impl System for Hooked<'_> {
     }
 
     fn lock(&mut self, which: Lock, how: How, wait: bool) -> Result<bool, Fault> {
-        self.at(Call::Locking(which));
+        self.at(Call::Locking(which, wait));
         self.process.lock(which, how, wait)
     }
 

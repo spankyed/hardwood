@@ -478,6 +478,8 @@ pub struct Db<F: File> {
     bound: usize,
     /// What reads have touched, if they are being tracked.
     tracking: Option<Ranges>,
+    /// Whether a write was abandoned and no commit has been followed since.
+    abandoned: bool,
     /// How many bytes have been brought into memory, put or read there, since what a write has was last counted.
     brought: usize,
 }
@@ -646,6 +648,7 @@ impl<F: File> Db<F> {
             floor: None,
             bound: BOUND,
             tracking: None,
+            abandoned: false,
             brought: 0,
         })
     }
@@ -673,6 +676,7 @@ impl<F: File> Db<F> {
             floor: None,
             bound: BOUND,
             tracking: None,
+            abandoned: false,
             brought: 0,
         })
     }
@@ -809,6 +813,14 @@ impl<F: File> Db<F> {
         self.space.release(key(oldest));
     }
 
+    /// How many pages wait to be given out again that no reader holds, `oldest` being the oldest commit a reader
+    /// holds: what checkpoints alone are waited for.
+    #[must_use]
+    pub fn waiting(&self, oldest: Option<Seq>) -> u64 {
+        let freed = |commit: u64| oldest.is_none_or(|oldest| commit <= key(oldest));
+        self.space.queued().filter(|(commit, _)| freed(*commit)).map(|(_, (_, pages))| pages).sum()
+    }
+
     /// Hold back, from outside this process, every commit from `floor` on: what it reads is not freed. The
     /// checkpoint before the newest, which a recovery may start from, is held so. None holds nothing back.
     pub fn hold_back(&mut self, floor: Option<Seq>) {
@@ -825,6 +837,21 @@ impl<F: File> Db<F> {
         // What it spilled is its own, and nothing else knows of it.
         write.spilled.iter().for_each(|page| self.space.give((*page, 1)));
         Ok(())
+    }
+
+    /// Let go of the write that is open, if one is, wherever in it whoever made it stopped: a panic, the caller's
+    /// or the kernel's own, may have left the space half changed, so nothing of it is put back. The next commit
+    /// followed is followed whatever its number, and the space is loaded from what it says
+    /// ([`Db::is_abandoned`]).
+    pub fn abandon(&mut self) {
+        self.write = None;
+        self.abandoned = true;
+    }
+
+    /// Whether a write was abandoned and no commit has been followed since: nothing is built on the space as it is.
+    #[must_use]
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned
     }
 
     /// Have a write spill what it has in memory once it has more than `bound` pages' worth there.
@@ -2013,7 +2040,13 @@ impl<F: File> Db<F> {
         }
         if let Some(space) = space {
             self.adopt_space(space)?;
+        } else if self.abandoned {
+            // No commit has said anything of the space: nothing is given out but the header's page.
+            self.store.given_out(1)?;
+            self.space = Space::new();
+            self.dropped.clear();
         }
+        self.abandoned = false;
         let (catalog, height) = catalog.map_or((None, 0), |(child, height)| (Some(Under::new(child, &[])), height));
         self.commits.push(Commit { seq, catalog, height, space });
         Ok(())
