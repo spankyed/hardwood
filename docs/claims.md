@@ -75,7 +75,7 @@ Stage 2 is in progress.
 
 ## Stage 2 · Commit protocol
 
-7 of 19 held.
+8 of 19 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -92,7 +92,7 @@ Stage 2 is in progress.
 | `replay.equals-live` | Recovering from any checkpoint and the journal after it gives the keys and values of the live state. | a simulation | nothing yet |
 | `durable.answered-by-its-epoch` | A sequence number held through any number of recoveries is answered durable if and only if its commit is in the history: a number a recovery lost is never answered durable, nor a kept one lost. | a simulation | nothing yet |
 | `reader.expired-reads-nothing-reused` | A reader whose lease has expired never returns bytes of a page that was reused. | a simulation | `crates/checks/tests/readers.rs` |
-| `death.leaves-nothing` | A process killed at any step of commit, checkpoint or recovery, with others waiting, leaves nothing a person must clear, on Linux, macOS and Windows. | a run on the system | nothing yet, only where `unix`: on every system by stage 2's gate |
+| `death.leaves-nothing` | A process killed at any step of commit, checkpoint or recovery, with others waiting, leaves nothing a person must clear, on Linux, macOS and Windows. | a run on the system | `crates/probes/tests/kill.rs` |
 | `tracked.misses-nothing` | If running a tracked read again after a commit gives a different result, its ranges meet that commit's dirty ranges. | a model | `crates/models/src/tracked.rs` |
 | `use.step` | An apack-state step, three units nested and undone by an error, is one write with savepoints. | an exemplar | `crates/exemplars/tests/step.rs` |
 | `use.output-gate` | What a step says is held until `durable(seq)` and released by it, with no mode chosen at open. | an exemplar | `crates/exemplars/tests/output_gate.rs` |
