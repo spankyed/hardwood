@@ -40,7 +40,8 @@ pub struct Protocol {
     pub summaries_record_their_range: bool,
     /// A range delete says its whole range changed, and not only the keys it took away.
     pub range_deletes_dirty_their_range: bool,
-    /// Making a tree says the whole tree changed.
+    /// Making a tree says the whole tree changed, and not only its name in the catalog and the keys put into it.
+    /// Not a rule of the design: a read of a tree that is not there records its name, which a make dirties.
     pub makes_dirty_the_tree: bool,
     /// Dropping a tree says the whole tree changed.
     pub drops_dirty_the_tree: bool,
@@ -59,14 +60,14 @@ pub struct Protocol {
 }
 
 impl Protocol {
-    /// Every rule.
+    /// Every rule the design has.
     pub const DESIGN: Protocol = Protocol {
         gets_record_a_missing_key: true,
         seeks_record_the_gap: true,
         seeks_record_the_end: true,
         summaries_record_their_range: true,
         range_deletes_dirty_their_range: true,
-        makes_dirty_the_tree: true,
+        makes_dirty_the_tree: false,
         drops_dirty_the_tree: true,
         renames_dirty_both_trees: true,
         swaps_dirty_both_trees: true,
@@ -718,6 +719,24 @@ mod tests {
     fn without_its_range_recorded_a_summary_misses_a_key_put_in_it() {
         let protocol = Protocol { summaries_record_their_range: false, ..Protocol::DESIGN };
         assert!(misses_a_change(&Tracked { protocol, ..KEYS_ONLY }));
+    }
+
+    /// A tree made is told by its name in the catalog, and what is put into it by the keys: a read of it before it
+    /// was there recorded its name, whatever it asked. The whole tree is not needed, and told as the whole tree,
+    /// its first commit would tell a consumer of it nothing of which keys are new (#137).
+    #[test]
+    fn a_tree_made_is_told_by_its_name_and_the_keys_put_into_it() {
+        const { assert!(!Protocol::DESIGN.makes_dirty_the_tree) };
+        holds_with_both_reached(&Tracked { calls: 2, commits: 2, ..TWO }, "a make told by its name");
+        holds_with_both_reached(&Tracked { calls: 2, commits: 3, ..ONE }, "a make told by its name, then puts");
+    }
+
+    /// Without reads recording their tree, the whole of a tree made is not enough either: a read of no keys of it
+    /// records nothing for the whole tree to meet.
+    #[test]
+    fn without_reads_recording_their_tree_the_whole_of_a_tree_made_misses_too() {
+        let protocol = Protocol { makes_dirty_the_tree: true, reads_record_their_tree: false, ..Protocol::DESIGN };
+        assert!(misses_a_change(&Tracked { protocol, ..ONE }));
     }
 
     /// The full range of a range delete and of a swap is what costs least to list, and is not what makes the
