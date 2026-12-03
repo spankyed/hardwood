@@ -389,9 +389,12 @@ impl World {
     }
 }
 
-/// The checkpoints a recovery may start from, the newest of the journal's and the one before, are each a tree that
-/// verifies, whatever has been written since, but for one that was damaged.
-fn kept_checkpoints_verify(world: &World, damaged: Option<Seq>) {
+/// The checkpoints the session stands on, which a recovery may start from, are each a tree that verifies, whatever has
+/// been written since, but for one that was damaged, and for one nobody was answered: its record was refused its sync,
+/// and where a recovery found it whole and took it, and then fell back, nothing holds its pages.
+fn kept_checkpoints_verify(world: &World, answered: &BTreeSet<Seq>, damaged: Option<Seq>) {
+    let Some(live) = world.live.first() else { return };
+    let (newest, previous) = live.hold.lock_file().checkpoints();
     let mut process = world.machine.process();
     let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is found");
     let (mut checkpoints, mut commits) = (Vec::new(), BTreeSet::new());
@@ -399,15 +402,16 @@ fn kept_checkpoints_verify(world: &World, damaged: Option<Seq>) {
     while let Some((_, record)) = reading.next(&mut process).expect("it is read") {
         match record.kind {
             Kind::Commit { seq, .. } => drop(commits.insert(seq)),
-            Kind::Checkpoint { seq, root, space, .. } if commits.contains(&seq) => checkpoints.push((seq, root, space)),
+            Kind::Checkpoint { seq, root, space, .. } if commits.contains(&seq) => {
+                checkpoints.push((seq, root, space));
+            }
             _ => {}
         }
     }
     checkpoints.sort_by_key(|(seq, ..)| *seq);
     checkpoints.dedup_by_key(|(seq, ..)| *seq);
-    let newest = checkpoints.len().saturating_sub(2);
-    for (at, (seq, root, space)) in checkpoints.iter().enumerate().skip(newest) {
-        if damaged == Some(*seq) {
+    for (at, (seq, root, space)) in checkpoints.iter().enumerate() {
+        if ![newest, previous].contains(seq) || damaged == Some(*seq) || !answered.contains(seq) {
             continue;
         }
         let since = if at == 0 { Seq::NONE } else { checkpoints[at - 1].0 };
@@ -454,6 +458,7 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
     // are taken before another is damaged.
     let mut whole = 2;
     let mut damaged_at = None;
+    let mut answered = BTreeSet::new();
     for step in 0..steps {
         world.at = format!("seed {seed}, step {step}");
         world.bury();
@@ -532,6 +537,7 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
                     Ok(Some(seq)) => {
                         seen.checkpoints += 1;
                         newest_seq = Some(seq);
+                        answered.insert(seq);
                         whole += 1;
                         let lock = world.live[which].hold.lock_file();
                         let checkpoints = lock.checkpoints();
@@ -603,7 +609,7 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
             },
         }
         world.bury();
-        kept_checkpoints_verify(&world, damaged_at);
+        kept_checkpoints_verify(&world, &answered, damaged_at);
     }
 }
 

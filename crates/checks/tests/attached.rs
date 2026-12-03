@@ -1271,3 +1271,135 @@ fn a_checkpoint_rests_on_no_page_whose_write_back_failed_and_was_told_to_nobody_
     }
     assert!(taken > 80, "{taken}");
 }
+
+/// Checkpoints whose record's sync is refused, one after another, each with the session recovered after it and with
+/// commits after that: none was published, and the pages of none were held. The ones that were published are still
+/// where a recovery may start, so the database opens after every process dies, or after the power is lost, to every
+/// commit answered durable, however many records of the others the journal has.
+// holds: reclaim.no-reuse-under-holder
+#[test]
+fn a_checkpoint_that_was_never_published_hides_none_that_was() {
+    let mut refused = 0;
+    for tries in 1..5_u32 {
+        for power in [false, true] {
+            for seed in 0..6 {
+                let at = format!("{tries} tries, power {power}, seed {seed}");
+                let machine = Machine::new();
+                machine.draw_from(seed);
+                machine.sync_as(Syncing::AsLinux);
+                let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+                let mut drawn = Drawn::new(seed);
+                let mut wanted = Rows::new();
+                let mut write = |hold: &mut Hold<Process>, wanted: &mut Rows, commits: u64| {
+                    for _ in 0..commits {
+                        let (k, byte) = (key(drawn.below(150)), b'a' + drawn.below(26) as u8);
+                        hold.transact(|db| db.put(TREE, &k, &[byte; 200])).expect("it is committed");
+                        wanted.insert(k, vec![byte; 200]);
+                    }
+                };
+                for _ in 0..2 {
+                    write(&mut hold, &mut wanted, 60);
+                    hold.checkpoint().expect("a checkpoint");
+                }
+                for _ in 0..tries {
+                    write(&mut hold, &mut wanted, 40);
+                    // Durable already, so that the sync refused is that of the checkpoint's record.
+                    hold.sync().expect("it is synced");
+                    let segment = hold.journal().tail().segment;
+                    machine.refuse_next_sync(Name::Segment(segment));
+                    assert_eq!(hold.checkpoint(), Err(Error::Poisoned), "{at}");
+                    hold.recover().unwrap_or_else(|failed| panic!("{at}: {failed:?}"));
+                    refused += 1;
+                    assert!(rows_of(&mut hold) == wanted, "{at}: after the recovery");
+                }
+                write(&mut hold, &mut wanted, 40);
+                hold.sync().expect("it is synced");
+                let me = hold.system().me();
+                drop(hold);
+                if power {
+                    machine.restart(seed);
+                } else {
+                    machine.kill(me);
+                    for (lock, of) in machine.held_by_the_dead() {
+                        machine.let_go(lock, of);
+                    }
+                }
+                let mut after = Hold::open(machine.process(), WHICH, LEAST)
+                    .unwrap_or_else(|failed| panic!("{at}: it does not open: {failed:?}"));
+                assert!(rows_of(&mut after) == wanted, "{at}: what was answered durable is not there");
+            }
+        }
+    }
+    assert_eq!(refused, 120);
+}
+
+/// The newest checkpoint does not verify, and a recovery falls back from it, which the contract covers one of. Then a
+/// checkpoint's record is refused its sync and the session is recovered, commits going on. The one the database stood
+/// on throughout is still where a recovery may start, though the journal has two records after it that are of none.
+// holds: reclaim.no-reuse-under-holder
+#[test]
+fn a_checkpoint_that_was_never_published_after_one_that_did_not_verify_hides_none() {
+    for commits in [1, 20, 80] {
+        for power in [false, true] {
+            for seed in 0..8 {
+                let at = format!("{commits} commits, power {power}, seed {seed}");
+                let machine = Machine::new();
+                machine.draw_from(seed);
+                machine.sync_as(Syncing::AsLinux);
+                let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+                let mut drawn = Drawn::new(seed);
+                let mut wanted = Rows::new();
+                let mut write = |hold: &mut Hold<Process>, wanted: &mut Rows, commits: u64| {
+                    for _ in 0..commits {
+                        let (k, byte) = (key(drawn.below(150)), b'a' + drawn.below(26) as u8);
+                        hold.transact(|db| db.put(TREE, &k, &[byte; 200])).expect("it is committed");
+                        wanted.insert(k, vec![byte; 200]);
+                    }
+                };
+                for _ in 0..2 {
+                    write(&mut hold, &mut wanted, 60);
+                    hold.checkpoint().expect("a checkpoint");
+                }
+                let (root, _) = hold.lock_file().root().expect("a root");
+                write(&mut hold, &mut wanted, commits);
+                hold.sync().expect("it is synced");
+                let closed = |machine: &Machine, mut hold: Hold<Process>| {
+                    let me = hold.system().me();
+                    drop(hold);
+                    machine.kill(me);
+                    for (lock, of) in machine.held_by_the_dead() {
+                        machine.let_go(lock, of);
+                    }
+                };
+                closed(&machine, hold);
+                // What the newest checkpoint's sync left is not to be believed.
+                let mut lies = machine.process();
+                let mut data = lies.data().expect("there is data");
+                data.write(root.get() * u64::from(PAGE) + 64, &[0x5A; 32]).expect("it is written");
+                data.sync().expect("it is synced");
+                let number = lies.me();
+                drop(data);
+                machine.kill(number);
+                let mut hold = Hold::open(machine.process(), WHICH, LEAST).expect("it falls back");
+                assert!(rows_of(&mut hold) == wanted, "{at}: it fell back");
+                write(&mut hold, &mut wanted, commits);
+                hold.sync().expect("it is synced");
+                let segment = hold.journal().tail().segment;
+                machine.refuse_next_sync(Name::Segment(segment));
+                assert_eq!(hold.checkpoint(), Err(Error::Poisoned), "{at}");
+                hold.recover().unwrap_or_else(|failed| panic!("{at}: {failed:?}"));
+                write(&mut hold, &mut wanted, commits);
+                hold.sync().expect("it is synced");
+                if power {
+                    drop(hold);
+                    machine.restart(seed);
+                } else {
+                    closed(&machine, hold);
+                }
+                let mut after = Hold::open(machine.process(), WHICH, LEAST)
+                    .unwrap_or_else(|failed| panic!("{at}: it does not open: {failed:?}"));
+                assert!(rows_of(&mut after) == wanted, "{at}: what was answered durable is not there");
+            }
+        }
+    }
+}
