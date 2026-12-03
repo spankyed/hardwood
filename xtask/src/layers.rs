@@ -56,6 +56,14 @@ pub const LAYERS: &[Layer] = &[
         dev: &[],
     },
     Layer {
+        dir: "crates/exemplars",
+        package: "hardwood-exemplars",
+        sees: Sees::Std,
+        unsafe_code: false,
+        deps: &["hardwood"],
+        dev: &[],
+    },
+    Layer {
         dir: "crates/hardwood",
         package: "hardwood",
         sees: Sees::Std,
