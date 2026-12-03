@@ -6,7 +6,7 @@
 use std::ops::Bound;
 use std::path::PathBuf;
 
-use hardwood::{Db, Durability, Error};
+use hardwood::{Db, Durability, Error, Seq};
 
 fn fresh(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("hardwood-door-{name}-{}", std::process::id()));
@@ -202,5 +202,69 @@ fn a_read_whose_snapshot_expires_is_answered_expired_over_the_caller_s_error() {
     assert_eq!(answer, Err(Failed::Door(Error::Kernel(hardwood_kernel::commit::Error::Expired))));
     // The next call recovers the session and goes on.
     assert!(db.write(|tx| tx.put(b"t", b"after", b"it")).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A watch is what a read touched and the commit it read: it goes stale when a commit after says it changed what
+/// was read, and at no other time.
+#[test]
+fn a_watch_goes_stale_when_a_commit_changes_what_it_read() {
+    let dir = fresh("watch");
+    let db = Db::open(&dir).expect("it opens");
+    db.write(|tx| {
+        tx.put(b"notes", b"a", b"1")?;
+        tx.put(b"notes", b"z", b"9")
+    })
+    .expect("it is committed");
+    let range = (Bound::Included(b"a".to_vec()), Bound::Excluded(b"m".to_vec()));
+    let (count, seen, read) = db.read_tracked(|snap| snap.count_in(b"notes", &range)).expect("read");
+    assert_eq!(count, 1);
+    let stale = |db: &Db| {
+        let changes = db.changes(seen).expect("read").expect("the journal holds them");
+        changes.iter().any(|(_, changed)| changed.meets(&read))
+    };
+    db.write(|tx| tx.put(b"notes", b"x", b"8")).expect("it is committed");
+    assert!(!stale(&db), "a commit outside what was read");
+    db.write(|tx| tx.put(b"notes", b"b", b"2")).expect("it is committed");
+    assert!(stale(&db), "a commit inside it");
+    // Asked of the stamps instead, as a watch that fell behind the journal would.
+    let (changed, _) = db.read(|snap| snap.changed_since(b"notes", &range, seen)).expect("read");
+    assert!(changed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A feed consumer reads the commits after its cursor and keeps its cursor in the commit that holds what it derived:
+/// each commit is processed once, however often it reads.
+#[test]
+fn a_feed_consumer_processes_each_commit_once() {
+    let dir = fresh("feed");
+    let db = Db::open(&dir).expect("it opens");
+    let consume = |db: &Db| {
+        let (cursor, _) = db.read(|snap| snap.cursor(b"counter")).expect("read");
+        let after = cursor.unwrap_or(Seq::NONE);
+        let changes = db.changes(after).expect("read").expect("the journal holds them");
+        let Some(last) = changes.last().map(|(seq, _)| *seq) else { return 0 };
+        // What it derives: how many notes were changed, in the same commit as its cursor.
+        let n = changes.len() as u64;
+        db.write(|tx| {
+            let had =
+                tx.get(b"derived", b"count")?.map_or(0, |bytes| u64::from_le_bytes(bytes.try_into().expect("a count")));
+            tx.put(b"derived", b"count", &(had + n).to_le_bytes())?;
+            tx.advance(b"counter", last)
+        })
+        .expect("it is committed");
+        n
+    };
+    db.write(|tx| tx.put(b"notes", b"a", b"1")).expect("it is committed");
+    db.write(|tx| tx.put(b"notes", b"b", b"2")).expect("it is committed");
+    // The database's first commit, its epoch's, and the two notes.
+    assert_eq!(consume(&db), 3);
+    // Its own commit is one it is given next, and only that.
+    assert_eq!(consume(&db), 1);
+    db.write(|tx| tx.put(b"notes", b"c", b"3")).expect("it is committed");
+    assert_eq!(consume(&db), 2, "the new note and its own last commit");
+    // What it derived counted each commit once.
+    let (count, _) = db.read(|snap| snap.get(b"derived", b"count")).expect("read");
+    assert_eq!(count, Some(6_u64.to_le_bytes().to_vec()));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -38,6 +38,7 @@ pub use hardwood_format::seq::Seq;
 pub use hardwood_kernel::commit::Durability;
 use hardwood_kernel::commit::{self, Hold};
 use hardwood_kernel::journal::LEAST;
+pub use hardwood_kernel::tracked::Ranges;
 use hardwood_kernel::tree::{self, At, Db as Tree};
 use hardwood_sys::{Directory, Handle};
 
@@ -152,6 +153,17 @@ impl Tx<'_> {
         }
     }
 
+    /// Put the feed consumer `name`'s cursor at `seq`, in this write: in the same commit as what it derived from the
+    /// commits up to `seq`, so that each is processed once. The journal after the oldest cursor is kept for it, up
+    /// to a cap (`docs/design.md`, Retention).
+    ///
+    /// # Errors
+    ///
+    /// What the tree refuses.
+    pub fn advance(&mut self, name: &[u8], seq: Seq) -> Result<(), Error> {
+        Ok(self.tree.advance(name, seq)?)
+    }
+
     /// A nested unit: what `unit` does is kept if it answers `Ok`, and undone if it answers `Err`, and the write
     /// goes on either way. Units nest as deep as the caller nests them.
     ///
@@ -254,6 +266,32 @@ impl Snap<'_> {
             Err(tree::Error::NoSuchTree) => Ok(0),
             rank => Ok(rank?),
         }
+    }
+
+    /// Whether the keys of `tree` in `range` may hold other than they held as of commit `since`, by the stamps:
+    /// no only where they cannot. A watch that fell behind the journal asks this of each of its ranges.
+    ///
+    /// # Errors
+    ///
+    /// As [`Snap::get`].
+    pub fn changed_since(
+        &mut self,
+        tree: &[u8],
+        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+        since: Seq,
+    ) -> Result<bool, Error> {
+        named(tree)?;
+        Ok(self.tree.changed_since(At::Newest, tree, range, since)?)
+    }
+
+    /// The feed consumer `name`'s cursor: the last commit it processed, if it has one.
+    ///
+    /// # Errors
+    ///
+    /// What the tree refuses.
+    pub fn cursor(&mut self, name: &[u8]) -> Result<Option<Seq>, Error> {
+        let cursors = self.tree.cursors(At::Newest)?;
+        Ok(cursors.into_iter().find(|(held, _)| held == name).map(|(_, seq)| seq))
     }
 
     /// The row of `tree` with `n` before it: the row at an offset.
@@ -404,6 +442,29 @@ impl Db {
     /// What `read` answered; [`commit::Error::Expired`] as [`Error::Kernel`] if the snapshot expired under it; and
     /// what the kernel refused, after recovering and attaching again.
     pub fn read<T, E: From<Error>>(&self, read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>) -> Result<(T, Seq), E> {
+        self.read_as(false, read).map(|(answer, seq, _)| (answer, seq))
+    }
+
+    /// Read one snapshot as [`Db::read`] does, and answer also with every range the read touched
+    /// (`docs/design.md`, Tracked reads): a watch is those ranges and the commit read. It is stale once a commit
+    /// after that one says it changed a range that meets one of them ([`Db::changes`]), or, for a watch that fell
+    /// behind the journal, once the stamps say so ([`Snap::changed_since`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::read`].
+    pub fn read_tracked<T, E: From<Error>>(
+        &self,
+        read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>,
+    ) -> Result<(T, Seq, Ranges), E> {
+        self.read_as(true, read).map(|(answer, seq, ranges)| (answer, seq, ranges.unwrap_or_default()))
+    }
+
+    fn read_as<T, E: From<Error>>(
+        &self,
+        tracked: bool,
+        read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>,
+    ) -> Result<(T, Seq, Option<Ranges>), E> {
         let mut reader = None;
         for _ in 0..AGAIN {
             let started = self.inner.hold.borrow_mut().read();
@@ -417,20 +478,44 @@ impl Db {
         }
         let Some(mut reader) = reader else { return Err(E::from(Error::Kernel(commit::Error::Poisoned))) };
         let mut failed = None;
+        let mut touched = None;
         let answer = reader.read(|tree| {
+            if tracked {
+                tree.track();
+            }
             let from = tree.store().pages_read();
-            read(&mut Snap { tree, from }).map_err(|error| {
+            let answer = read(&mut Snap { tree, from }).map_err(|error| {
                 failed = Some(error);
                 tree::Error::NoWrite
-            })
+            });
+            touched = tree.tracked();
+            answer
         });
         match answer {
-            Ok(answer) => Ok((answer, reader.seq())),
+            Ok(answer) => Ok((answer, reader.seq(), touched)),
             // Expired, the snapshot's pages may have been used again under it, and what the caller made of them,
             // its own error included, is not answered.
             Err(commit::Error::Expired) => Err(E::from(Error::Kernel(commit::Error::Expired))),
             Err(refused) => Err(failed.unwrap_or_else(|| E::from(refused.into()))),
         }
+    }
+
+    /// Each commit published after `after`, in order, with the ranges it says it changed, every process's alike:
+    /// what a watch is held to. Nothing if the journal no longer holds every commit after `after`: a watch that fell
+    /// that far behind asks the stamps instead, and a feed consumer rebuilds.
+    ///
+    /// # Errors
+    ///
+    /// What the kernel refused, after recovering and attaching again.
+    pub fn changes(&self, after: Seq) -> Result<Option<Vec<(Seq, Ranges)>>, Error> {
+        for _ in 0..AGAIN {
+            let read = self.inner.hold.borrow_mut().changes(after);
+            match read {
+                Ok(changes) => return Ok(changes),
+                Err(refused) => self.mend(&refused)?,
+            }
+        }
+        Err(Error::Kernel(commit::Error::Poisoned))
     }
 
     /// Whether the commit of `seq` is durable, lost, or not yet either.
