@@ -132,7 +132,12 @@ struct State {
     /// file's draws as a file's begin.
     seed: Option<u64>,
     restarts: u64,
+    /// A call to refuse: to a file whose name it says, after how many more such calls.
+    refusing: Option<(Which, u64)>,
 }
+
+/// Which files a call is counted over, by name.
+type Which = fn(Name) -> bool;
 
 /// The machine. Cloned, it is the same machine.
 #[derive(Clone)]
@@ -172,6 +177,7 @@ impl Machine {
             syncing: Syncing::Refused,
             seed: None,
             restarts: 0,
+            refusing: None,
         };
         Machine { state: Arc::new(Mutex::new(state)), turns }
     }
@@ -187,16 +193,15 @@ impl Machine {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A process starts: it is given a number no process of this database has had, and its own lock file is made.
+    /// A process starts: it is given a number no process of this database has had. Its own lock file is made when
+    /// it first takes its own lock, in the same step: a file there unlocked is a process gone, which another may
+    /// forget, so one must never be there for a process that has not yet taken its lock.
     #[must_use]
     pub fn process(&self) -> Process {
         let mut state = self.state();
         let number = state.next;
         state.next += 1;
         state.processes.insert(number, true);
-        let syncing = state.syncing;
-        let at = state.keep(Stored::new(syncing));
-        state.name(Name::Own(number), Some(at));
         Process { machine: self.clone(), number }
     }
 
@@ -237,6 +242,20 @@ impl Machine {
         let mut state = self.state();
         let at = state.names[&name];
         state.stored[at].as_mut().expect("named files are kept").file.refuse_next(crate::Call::Sync);
+    }
+
+    /// Refuse one call to a file whose name `of` says, of whatever kind the call is (a read, a write, a grow or a
+    /// sync): the one with `after` such calls before it, counted from now over every file `of` says, those made
+    /// later included. `None` takes that back, if it has not come yet. The file refuses it as it refuses any ([`Sim::refuse_next`](crate::Sim::refuse_next)). It
+    /// is how an operation is stopped at each of its calls in turn, when they reach files it makes as it goes.
+    pub fn refuse_after(&self, of: Which, after: Option<u64>) {
+        self.state().refusing = after.map(|after| (of, after));
+    }
+
+    /// Whether a call asked for by [`Machine::refuse_after`] is still to come.
+    #[must_use]
+    pub fn is_to_refuse(&self) -> bool {
+        self.state().refusing.is_some()
     }
 
     /// Whether a process lives.
@@ -377,6 +396,22 @@ impl Machine {
 }
 
 impl State {
+    /// A call of this kind is made to the file kept at `at`: if it is the one [`Machine::refuse_after`] asked
+    /// for, the file is to refuse it.
+    fn counted(&mut self, at: usize, call: crate::Call) {
+        let Some((of, left)) = self.refusing else { return };
+        let Some(name) = self.names.iter().find(|(_, kept)| **kept == at).map(|(name, _)| *name) else { return };
+        if !of(name) {
+            return;
+        }
+        if left == 0 {
+            self.refusing = None;
+            self.file(at).file.refuse_next(call);
+        } else {
+            self.refusing = Some((of, left - 1));
+        }
+    }
+
     fn keep(&mut self, mut stored: Stored) -> usize {
         let at = self.stored.len();
         if let Some(seed) = self.seed {
@@ -610,6 +645,12 @@ impl System for Process {
                 let mut state = self.machine.state();
                 if state.may(lock, how) {
                     state.locks.entry(lock).or_default().push((self.number, how));
+                    // Its own file is made as its own lock is taken, and is never there unlocked before.
+                    if which == Lock::Own && !state.names.contains_key(&Name::Own(self.number)) {
+                        let syncing = state.syncing;
+                        let at = state.keep(Stored::new(syncing));
+                        state.name(Name::Own(self.number), Some(at));
+                    }
                     return Ok(true);
                 }
                 if !wait {
@@ -693,7 +734,9 @@ impl File for Descriptor {
         if !self.turn() {
             return Err(Fault::Io(EIO));
         }
-        self.machine.state().file(self.at).file.copy_out(at, into)
+        let mut state = self.machine.state();
+        state.counted(self.at, crate::Call::CopyOut);
+        state.file(self.at).file.copy_out(at, into)
     }
 
     /// A process that dies in a write leaves it torn where it was: the sectors the system had taken are written,
@@ -702,6 +745,7 @@ impl File for Descriptor {
         if !self.turn() {
             return Err(Fault::Io(EIO));
         }
+        self.machine.state().counted(self.at, crate::Call::Write);
         let sector = crate::SECTOR as u64;
         let sectors =
             if bytes.is_empty() { 0 } else { ((at + bytes.len() as u64 - 1) / sector - at / sector + 1) as usize };
@@ -729,7 +773,9 @@ impl File for Descriptor {
         if !self.turn() {
             return Err(Fault::Io(EIO));
         }
-        self.machine.state().file(self.at).file.grow(len)
+        let mut state = self.machine.state();
+        state.counted(self.at, crate::Call::Grow);
+        state.file(self.at).file.grow(len)
     }
 
     /// A sync that fails is told to the descriptor that asked and to every other open then, each once: a
@@ -739,6 +785,7 @@ impl File for Descriptor {
             return Err(Fault::Io(EIO));
         }
         let mut state = self.machine.state();
+        state.counted(self.at, crate::Call::Sync);
         let stored = state.file(self.at);
         match stored.file.sync() {
             Err(fault) => {

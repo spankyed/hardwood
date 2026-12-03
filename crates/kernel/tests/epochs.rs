@@ -203,3 +203,75 @@ fn a_writer_that_dies_beginning_an_epoch_leaves_it_begun_whole_or_not_at_all() {
     // Deaths before the epoch record, between it and the epoch commit, and after: each is reached.
     assert!(not > 0 && recorded_only > 0 && begun > 0, "{not} not begun, {recorded_only} recorded only, {begun} begun");
 }
+
+/// A session whose epoch has no place left begins the next epoch where it stands, as any epoch begins: its record,
+/// synced, and its epoch commit, which says the epoch before ended at its last place. A recovery after replays
+/// both, and a number of the full epoch is answered by where it ended.
+#[test]
+fn a_session_whose_epoch_has_no_place_left_begins_the_next_where_it_stands() {
+    let (machine, mut hold) = made();
+    hold.transact(|db| db.put(b"t", b"a", b"1")).expect("it is committed");
+    // The session has made as many commits as a place holds, but one: the copy in use and the number say so, and
+    // the tree follows them, as it follows another process's commit.
+    let lock = hold.lock_file();
+    let in_use = lock.state().in_use;
+    let mut words = lock.words(in_use);
+    words.committed = Seq::new(1, u32::MAX - 1);
+    lock.write_words(in_use, &words);
+    lock.store_committed(words.committed);
+    let (last, _) = hold.transact(|db| db.put(b"t", b"b", b"2")).expect("it is committed");
+    assert_eq!(last, Seq::new(1, u32::MAX));
+    let (next, _) = hold.transact(|db| db.put(b"t", b"c", b"3")).expect("it is committed");
+    assert_eq!(next, Seq::new(2, 2));
+    assert_eq!(hold.lock_file().epoch(), Some((2, false)));
+    assert_eq!(hold.tree().ends(At::Newest), Ok(vec![(1, u32::MAX, 2)]));
+    assert_eq!(hold.sync(), Ok(next));
+    assert_eq!(hold.durable(last), Ok(Durability::Durable));
+    assert_eq!(hold.durable(Seq::new(2, 3)), Ok(Durability::NotYet));
+    let all = records(&machine);
+    let at = all.iter().position(|(kind, _)| matches!(kind, Kind::Commit { seq, .. } if *seq == Seq::new(2, 1)));
+    let at = at.expect("the epoch commit is there");
+    assert_eq!(all[at - 1].0, Kind::Epoch);
+    assert_eq!(all[at].1, vec![format!("{:?}", Op::Ended { epoch: 1, place: u32::MAX })]);
+    let rows = hold.tree().scan(At::Newest, b"t", &(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), false, 9);
+    drop(hold);
+    machine.restart(0);
+    let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+    assert_eq!(opened.lock_file().committed(), next);
+    let again =
+        opened.tree().scan(At::Newest, b"t", &(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded), false, 9);
+    assert_eq!(again, rows);
+    assert_eq!(opened.lock_file().pending_epoch(), Some(3));
+}
+
+/// A process that joined while the session's epoch had places left, and writes after another took the last, begins
+/// the next epoch itself: its write is the next epoch's second commit, and a recovery after comes to the same.
+#[test]
+fn a_process_that_joined_before_the_last_place_begins_the_next_epoch_when_it_writes() {
+    let (machine, mut first) = made();
+    first.transact(|db| db.put(b"t", b"a", b"1")).expect("it is committed");
+    let mut second = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    let lock = first.lock_file();
+    let in_use = lock.state().in_use;
+    let mut words = lock.words(in_use);
+    words.committed = Seq::new(1, u32::MAX - 1);
+    lock.write_words(in_use, &words);
+    lock.store_committed(words.committed);
+    let (last, _) = first.transact(|db| db.put(b"t", b"b", b"2")).expect("it is committed");
+    assert_eq!(last, Seq::new(1, u32::MAX));
+    let (next, _) = second.transact(|db| db.put(b"t", b"c", b"3")).expect("it is committed");
+    assert_eq!(next, Seq::new(2, 2));
+    assert_eq!(second.tree().ends(At::Newest), Ok(vec![(1, u32::MAX, 2)]));
+    // The first, still in epoch 1 as it knows it, follows into epoch 2.
+    let (after, _) = first.transact(|db| db.put(b"t", b"d", b"4")).expect("it is committed");
+    assert_eq!(after, Seq::new(2, 3));
+    let all = (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+    let rows = first.tree().scan(At::Newest, b"t", &all, false, 9);
+    assert_eq!(first.sync(), Ok(after));
+    drop((first, second));
+    machine.restart(0);
+    let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+    assert_eq!(opened.lock_file().committed(), after);
+    assert_eq!(opened.tree().scan(At::Newest, b"t", &all, false, 9), rows);
+    assert_eq!(opened.tree().ends(At::Newest), Ok(vec![(1, u32::MAX, 2)]));
+}
