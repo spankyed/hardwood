@@ -149,3 +149,23 @@ fn a_cursor_is_put_at_commits_of_the_write_s_history_and_at_no_other() {
     let next = Seq::new(epoch, own.place() + 2);
     assert_eq!(hold.transact(|db| db.advance(b"next", None, next)).map(|_| ()), refused(next), "the one after it");
 }
+
+/// A cursor moved twice in one write is moved the second time from where the first left it.
+#[test]
+fn a_cursor_is_moved_from_where_the_write_has_it() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
+    let (first, second) = (put(&mut hold, b"a"), put(&mut hold, b"b"));
+    let moved = Error::Tree(tree::Error::CursorMoved);
+    let twice = |hold: &mut Hold<Process>, after: Option<Seq>| {
+        hold.transact(|db| {
+            db.advance(b"consumer", None, first)?;
+            db.advance(b"consumer", after, second)
+        })
+        .map(|_| ())
+    };
+    assert_eq!(twice(&mut hold, None), Err(moved));
+    assert_eq!(cursor(&mut hold), None, "the write is given up");
+    assert_eq!(twice(&mut hold, Some(first)), Ok(()));
+    assert_eq!(cursor(&mut hold), Some(second));
+}
