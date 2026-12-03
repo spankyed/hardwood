@@ -175,3 +175,26 @@ fn what_a_hold_and_its_errors_say_of_themselves() {
         Error::System(hardwood_kernel::system::Fault::Full)
     );
 }
+
+/// The data file is grown by whichever process needs more of it, and a process's own idea of how long it is goes
+/// stale once another has grown it further than any commit says it gives out, as a write that spills does: a
+/// process that last wrote when the file was short writes after that, and its commit is made, the file never
+/// asked to be shorter.
+#[test]
+fn a_process_writes_after_another_has_grown_the_file() {
+    use hardwood_kernel::system::{File, System};
+    use hardwood_sim::machine::Name;
+    let machine = Machine::new();
+    let mut early = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    early.transact(|db| db.put(b"t", b"early", b"1").map(|_| ())).expect("it is committed");
+    let mut grower = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    grower.transact(|db| db.put(b"t", b"grown", &[1; 300 << 10]).map(|_| ())).expect("it is committed");
+    // The other grows the file far past what its commit gives out.
+    let mut data = grower.system().data().expect("it is there");
+    let grown = data.len() + 1_000 * u64::from(PAGE);
+    data.grow(grown).expect("it grows");
+    early.transact(|db| db.put(b"t", b"later", b"2").map(|_| ())).expect("the file is not asked to be shorter");
+    early.transact(|db| db.put(b"t", b"large", &[7; 300 << 10]).map(|_| ())).expect("nor when this one grows it");
+    assert!(machine.bytes(Name::Data).expect("there").len() as u64 >= grown);
+    assert_eq!(get(&mut early, b"large"), Some(vec![7; 300 << 10]));
+}
