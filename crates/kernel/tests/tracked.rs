@@ -1,0 +1,370 @@
+//! Tracked reads against the commits after them: a read run again after a commit that answers otherwise recorded a
+//! range the commit says it changed (`tracked.misses-nothing`), over reads and commits drawn from a seed.
+
+use std::ops::Bound;
+
+use hardwood_kernel::tracked::{Ranges, dirty};
+use hardwood_kernel::tree::{At, Db, Error, Layout, Range};
+use hardwood_sim::Sim;
+
+const WHICH: [u8; 16] = *b"a database's own";
+
+struct Drawn(u64);
+
+impl Drawn {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % bound
+    }
+
+    fn tree(&mut self) -> Vec<u8> {
+        [b"a", b"b", b"c"][self.below(3) as usize].to_vec()
+    }
+
+    fn key(&mut self) -> Vec<u8> {
+        vec![b'k', b'0' + self.below(8) as u8]
+    }
+
+    fn bound(&mut self) -> Bound<Vec<u8>> {
+        match self.below(3) {
+            0 => Bound::Unbounded,
+            1 => Bound::Included(self.key()),
+            _ => Bound::Excluded(self.key()),
+        }
+    }
+
+    fn range(&mut self) -> Range {
+        (self.bound(), self.bound())
+    }
+}
+
+/// One read, by what it asks.
+#[derive(Clone, Debug)]
+enum Read {
+    Get(Vec<u8>, Vec<u8>),
+    Scan(Vec<u8>, Range, bool, usize),
+    Count(Vec<u8>, Range),
+    Rank(Vec<u8>, Vec<u8>),
+    Select(Vec<u8>, u64),
+    Hash(Vec<u8>),
+    Trees,
+}
+
+impl Read {
+    fn drawn(drawn: &mut Drawn) -> Read {
+        match drawn.below(7) {
+            0 => Read::Get(drawn.tree(), drawn.key()),
+            1 => Read::Scan(drawn.tree(), drawn.range(), drawn.below(2) == 0, drawn.below(4) as usize),
+            2 => Read::Count(drawn.tree(), drawn.range()),
+            3 => Read::Rank(drawn.tree(), drawn.key()),
+            4 => Read::Select(drawn.tree(), drawn.below(6)),
+            5 => Read::Hash(drawn.tree()),
+            _ => Read::Trees,
+        }
+    }
+
+    /// What it answers, as text: a tree that is not there is an answer too.
+    fn ask(&self, db: &mut Db<Sim>) -> String {
+        let answer = match self {
+            Read::Get(tree, key) => format!("{:?}", db.get(At::Newest, tree, key)),
+            Read::Scan(tree, range, backward, limit) => {
+                format!("{:?}", db.scan(At::Newest, tree, range, *backward, *limit))
+            }
+            Read::Count(tree, range) => format!("{:?}", db.count(At::Newest, tree, range)),
+            Read::Rank(tree, key) => format!("{:?}", db.rank(At::Newest, tree, key)),
+            Read::Select(tree, n) => format!("{:?}", db.select(At::Newest, tree, *n)),
+            Read::Hash(tree) => format!("{:?}", db.content_hash(At::Newest, tree)),
+            Read::Trees => format!("{:?}", db.trees(At::Newest)),
+        };
+        answer.replace(&format!("{:?}", Error::NoSuchTree), "none")
+    }
+}
+
+/// One commit of a few things a write can do, each drawn: what it says it changed.
+fn commit(db: &mut Db<Sim>, drawn: &mut Drawn) -> Ranges {
+    db.begin().expect("no write is open");
+    for _ in 0..1 + drawn.below(3) {
+        let tree = drawn.tree();
+        let _ = match drawn.below(10) {
+            0..=4 => db.put(&tree, &drawn.key(), &[b'v', drawn.below(3) as u8]).map(|_| ()),
+            5 | 6 => db.delete(&tree, &drawn.key()).map(|_| ()),
+            7 => db.delete_range(&tree, &drawn.range()).map(|_| ()),
+            8 => db.drop_tree(&tree).map(|_| ()),
+            _ => match drawn.below(3) {
+                0 => db.create_tree(&tree, Layout::default()),
+                1 => db.rename(&tree, &drawn.tree()),
+                _ => db.swap(&tree, &drawn.tree()),
+            },
+        };
+    }
+    let changed = dirty(db.done().expect("a write is open"));
+    db.commit().expect("it is committed");
+    changed
+}
+
+// The kernel's own: the simulation that holds `tracked.misses-nothing` is the checks'.
+#[test]
+fn a_read_a_commit_changes_recorded_a_range_the_commit_says_it_changed() {
+    let (mut changed, mut kept) = (0, 0);
+    for seed in 1..=200u64 {
+        let mut drawn = Drawn(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+        for _ in 0..8 {
+            commit(&mut db, &mut drawn);
+        }
+        for step in 0..60 {
+            let reads: Vec<Read> = (0..1 + drawn.below(4)).map(|_| Read::drawn(&mut drawn)).collect();
+            db.track();
+            let before: Vec<String> = reads.iter().map(|read| read.ask(&mut db)).collect();
+            let recorded = db.tracked().expect("it was tracking");
+            let dirtied = commit(&mut db, &mut drawn);
+            let after: Vec<String> = reads.iter().map(|read| read.ask(&mut db)).collect();
+            if before != after {
+                assert!(
+                    recorded.meets(&dirtied),
+                    "seed {seed}, step {step}: {reads:?} answered {before:?} and then {after:?}, recorded \
+                     {recorded:?}, and the commit said {dirtied:?}"
+                );
+                changed += 1;
+            } else {
+                kept += 1;
+            }
+        }
+    }
+    assert!(changed > 1000 && kept > 1000, "{changed} reads a commit changed, {kept} it did not");
+}
+
+/// Another process's commits, read from the journal with what each changed, after a number it has seen: a tracked
+/// read it made before is met by the commit that changed what it read, and by no other. Once checkpoints have
+/// trimmed the journal past a number, the commits after it are not all there, and it is told so.
+#[test]
+fn a_process_reads_the_commits_after_one_it_has_seen_with_what_each_changed() {
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    use hardwood_sim::machine::Machine;
+    let machine = Machine::new();
+    let mut writer = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
+    let (seen, ()) = writer.transact(|db| db.put(b"notes", b"a", b"1").map(|_| ())).expect("it is committed");
+    let mut watcher = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    watcher.catch_up().expect("it follows");
+    // What a watch read: the note `a`, and the notes from `m` on.
+    watcher.tree().track();
+    watcher.tree().get(At::Newest, b"notes", b"a").expect("read");
+    watcher
+        .tree()
+        .scan(At::Newest, b"notes", &(Bound::Included(b"m".to_vec()), Bound::Unbounded), false, 10)
+        .expect("read");
+    let read = watcher.tree().tracked().expect("tracked");
+    let (other, ()) = writer.transact(|db| db.put(b"notes", b"b", b"2").map(|_| ())).expect("it is committed");
+    let (touching, ()) = writer.transact(|db| db.put(b"notes", b"n", b"3").map(|_| ())).expect("it is committed");
+    // One larger than a record, of a tree a put makes.
+    let (large, ()) = writer
+        .transact(|db| {
+            for n in 0..3u8 {
+                db.put(b"blobs", &[n], &vec![n; 600 << 10])?;
+            }
+            Ok(())
+        })
+        .expect("it is committed");
+    let changes = watcher.changes(seen).expect("read").expect("every commit after it is there");
+    let numbers: Vec<_> = changes.iter().map(|(seq, _)| *seq).collect();
+    assert_eq!(numbers, vec![other, touching, large]);
+    let stale: Vec<_> = changes.iter().filter(|(_, changed)| changed.meets(&read)).map(|(seq, _)| *seq).collect();
+    assert_eq!(stale, vec![touching], "only the commit that put into what was read");
+    let mut names = Ranges::new();
+    names.names((Bound::Unbounded, Bound::Unbounded));
+    assert!(changes[2].1.meets(&names), "a tree made by a put is a name in the catalog");
+    assert_eq!(watcher.changes(large).expect("read"), Some(Vec::new()));
+    // Checkpoints trim the journal to the commit of the one before the newest: what came before is gone.
+    for n in 0..3u8 {
+        writer.transact(|db| db.put(b"notes", &[b'z', n], b"4").map(|_| ())).expect("it is committed");
+        writer.checkpoint().expect("it is taken");
+    }
+    assert_eq!(watcher.changes(seen).expect("read"), None, "the journal no longer holds every commit after it");
+}
+
+/// Where `changed_since(range, S)` says no, the range holds what it held at S, after leaves emptied, ranges cut
+/// out, trees dropped, made again, named again and swapped (`stamp.covers-change`): over commits drawn from a seed,
+/// each held, and every range asked of each held one.
+#[test]
+fn where_changed_since_says_no_the_range_holds_what_it_held() {
+    let (mut unchanged, mut asked) = (0, 0);
+    for seed in 1..=60u64 {
+        let mut drawn = Drawn(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+        // Enough rows that trees have branches, and leaves that are left alone.
+        db.begin().expect("no write is open");
+        for tree in [b"a", b"b", b"c"] {
+            for n in 0..400u32 {
+                db.put(tree, format!("k{n:04}").as_bytes(), &[7; 30]).expect("it is put");
+            }
+        }
+        db.commit().expect("it is committed");
+        let mut held = Vec::new();
+        for _ in 0..12 {
+            held.push((db.hold(), db.seq(At::Newest).expect("it is there")));
+            db.begin().expect("no write is open");
+            for _ in 0..1 + drawn.below(4) {
+                let tree = drawn.tree();
+                let key = format!("k{:04}", drawn.below(400)).into_bytes();
+                let _ = match drawn.below(12) {
+                    0..=5 => db.put(&tree, &key, &[drawn.below(9) as u8; 30]).map(|_| ()),
+                    6 | 7 => db.delete(&tree, &key).map(|_| ()),
+                    8 => {
+                        let end = format!("k{:04}", drawn.below(400)).into_bytes();
+                        db.delete_range(&tree, &(Bound::Included(key), Bound::Excluded(end))).map(|_| ())
+                    }
+                    9 => db.drop_tree(&tree).map(|_| ()),
+                    10 => db.rename(&tree, &drawn.tree()),
+                    _ => db.swap(&tree, &drawn.tree()),
+                };
+            }
+            db.commit().expect("it is committed");
+        }
+        for (handle, since) in &held {
+            for tree in [b"a", b"b", b"c"] {
+                for _ in 0..6 {
+                    let start = format!("k{:04}", drawn.below(400)).into_bytes();
+                    let end = format!("k{:04}", drawn.below(400)).into_bytes();
+                    let range = (Bound::Included(start), Bound::Included(end));
+                    asked += 1;
+                    if db.changed_since(At::Newest, tree, &range, *since).expect("it answers") {
+                        continue;
+                    }
+                    unchanged += 1;
+                    let then = db.scan(At::Held(*handle), tree, &range, false, usize::MAX);
+                    let now = db.scan(At::Newest, tree, &range, false, usize::MAX);
+                    assert_eq!(then, now, "seed {seed}: {tree:?} {range:?} since {since:?} said unchanged");
+                }
+            }
+        }
+    }
+    // It says no often enough to be worth asking, and not always.
+    assert!(unchanged > asked / 10 && unchanged < asked, "{unchanged} of {asked} said unchanged");
+}
+
+/// A scan that stops at its limit recorded what it passed over and no more: a key put past the last it read does not
+/// meet it, one put among what it read does, and one that read to the end of its range recorded all of it.
+#[test]
+fn a_scan_that_stops_early_recorded_only_what_it_passed_over() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    db.begin().expect("no write is open");
+    for key in [b"a", b"c", b"e", b"g"] {
+        db.put(b"t", key, b"v").expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    let put = |key: &[u8]| {
+        let mut dirtied = Ranges::new();
+        dirtied.key(b"t", key);
+        dirtied
+    };
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    for (backward, among, past) in [(false, b"b", b"f"), (true, b"f", b"b")] {
+        db.track();
+        assert_eq!(db.scan(At::Newest, b"t", &all, backward, 2).map(|rows| rows.len()), Ok(2));
+        let read = db.tracked().expect("tracked");
+        assert!(read.meets(&put(among)), "backward {backward}: a key among what it read");
+        assert!(!read.meets(&put(past)), "backward {backward}: a key past the last it read, {read:?}");
+    }
+    // Stopped at its limit with exactly as many as there were, it read to the last and no further.
+    db.track();
+    assert_eq!(db.scan(At::Newest, b"t", &all, false, 4).map(|rows| rows.len()), Ok(4));
+    let read = db.tracked().expect("tracked");
+    assert!(!read.meets(&put(b"h")), "{read:?}");
+    // With room to spare, it read the whole range.
+    db.track();
+    assert_eq!(db.scan(At::Newest, b"t", &all, false, 5).map(|rows| rows.len()), Ok(4));
+    let read = db.tracked().expect("tracked");
+    assert!(read.meets(&put(b"h")), "{read:?}");
+}
+
+/// A range that ends at a key, or begins at it, has changed when that key alone changed: wherever the key lies
+/// among the branches, the first of a leaf and so a separator included. One that ends just before it may not have.
+#[test]
+fn a_change_at_the_end_or_the_start_of_a_range_is_seen() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    let key = |n: u32| format!("k{n:04}").into_bytes();
+    db.begin().expect("no write is open");
+    for n in 0..600 {
+        db.put(b"t", &key(n), &[7; 40]).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    let mut said_no = 0;
+    for n in (10..590).step_by(3) {
+        let since = db.seq(At::Newest).expect("it is there");
+        db.begin().expect("no write is open");
+        db.put(b"t", &key(n), &[8; 40]).expect("it is put");
+        db.commit().expect("it is committed");
+        let ending = (Bound::Included(key(n - 10)), Bound::Included(key(n)));
+        let starting = (Bound::Included(key(n)), Bound::Included(key(n + 10)));
+        assert_eq!(db.changed_since(At::Newest, b"t", &ending, since), Ok(true), "a range ending at {n}");
+        assert_eq!(db.changed_since(At::Newest, b"t", &starting, since), Ok(true), "a range beginning at {n}");
+        // Far from it, in leaves the commit did not write, nothing changed, and it is said so.
+        let far = (Bound::Included(key((n + 300) % 600)), Bound::Excluded(key((n + 300) % 600 + 5)));
+        said_no += usize::from(db.changed_since(At::Newest, b"t", &far, since) == Ok(false));
+    }
+    assert!(said_no > 100, "only {said_no} ranges far from the change were said unchanged");
+}
+
+/// A tree made, or swapped in, by the commit asked about and left alone after is unchanged since it: what changed
+/// it is that commit, not one after.
+#[test]
+fn a_tree_made_or_swapped_by_the_commit_asked_about_is_unchanged_since_it() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    db.begin().expect("no write is open");
+    db.put(b"made", b"k", b"v").expect("it is put");
+    db.put(b"other", b"k", b"w").expect("it is put");
+    db.commit().expect("it is committed");
+    let made = db.seq(At::Newest).expect("it is there");
+    db.begin().expect("no write is open");
+    db.swap(b"made", b"other").expect("both are there");
+    db.commit().expect("it is committed");
+    let swapped = db.seq(At::Newest).expect("it is there");
+    db.begin().expect("no write is open");
+    db.put(b"elsewhere", b"k", b"v").expect("it is put");
+    db.commit().expect("it is committed");
+    assert_eq!(db.changed_since(At::Newest, b"made", &all, swapped), Ok(false));
+    assert_eq!(db.changed_since(At::Newest, b"made", &all, made), Ok(true), "swapped after");
+    assert_eq!(db.changed_since(At::Newest, b"elsewhere", &all, swapped), Ok(true), "made after");
+    let since_made = db.seq(At::Newest).expect("it is there");
+    assert_eq!(db.changed_since(At::Newest, b"elsewhere", &all, since_made), Ok(false), "made by it");
+}
+
+/// A consumer whose cursor is registered keeps the journal after it through checkpoints, up to the feed's cap: it
+/// reads every commit after its cursor, where without one, or past the cap, it is told the journal no longer holds
+/// them.
+#[test]
+fn a_registered_cursor_keeps_the_journal_after_it_up_to_the_cap() {
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    use hardwood_sim::machine::Machine;
+    // Commits of a segment or more each, a checkpoint after every one: the journal is trimmed as far as it may be.
+    let run = |registered: bool, cap: Option<u64>| {
+        let machine = Machine::new();
+        let mut hold = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
+        if let Some(cap) = cap {
+            hold.set_feed_cap(cap);
+        }
+        let (cursor, ()) = hold.transact(|db| db.put(b"t", b"first", b"v").map(|_| ())).expect("it is committed");
+        if registered {
+            hold.transact(|db| db.advance(b"projection", cursor)).expect("it is committed");
+        }
+        for n in 0..4u8 {
+            hold.transact(|db| {
+                for part in 0..3u8 {
+                    db.put(b"t", &[n, part], &vec![n; 600 << 10])?;
+                }
+                Ok(())
+            })
+            .expect("it is committed");
+            hold.checkpoint().expect("it is taken");
+        }
+        hold.changes(cursor).expect("read").map(|changes| changes.len())
+    };
+    assert_eq!(run(false, None), None, "nothing keeps it: trimmed past the commit after it");
+    assert_eq!(run(true, None), Some(5), "the cursor keeps every commit after it, its own advance among them");
+    assert_eq!(run(true, Some(1)), None, "past the cap, the consumer is told so");
+}

@@ -56,6 +56,7 @@ use crate::lockfile::{LockFile, WAKE, Words};
 use crate::readers::{self, Started};
 use crate::store;
 use crate::system::{Fault, How, Lock, Shared, System};
+use crate::tracked;
 use crate::tree::{self, At, Db};
 
 /// Why a commit was not made, or was made and not known to be.
@@ -220,10 +221,15 @@ pub struct Hold<S: System> {
     lease: u64,
     /// How many blocks of reader slots this process has made.
     blocks: u32,
+    /// How many segments behind its tail the journal is kept for the feed's consumers, at most.
+    feed_cap: u64,
     /// The generation this process attached under. Once the lock file's has moved, a recovery has run with this
     /// process attached, and it is expired: it neither reads nor writes, and attaches again.
     attached: u64,
 }
+
+/// How many segments behind its tail the journal is kept for the feed's consumers unless it is set.
+pub const FEED_CAP: u64 = 64;
 
 /// How long a reader's lease is unless it is set: thirty seconds.
 pub const LEASE: u64 = 30_000;
@@ -250,7 +256,8 @@ impl<S: System> Hold<S> {
         let (lock, journal, tree, epoch) = made?;
         own.transpose()?;
         let attached = lock.generation().number;
-        let mut hold = Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, attached };
+        let mut hold =
+            Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, feed_cap: FEED_CAP, attached };
         hold.begin_epoch(epoch, None)?;
         Ok(hold)
     }
@@ -414,7 +421,8 @@ impl<S: System> Hold<S> {
         own?;
         unlocked?;
         let attached = lock.generation().number;
-        let mut hold = Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, attached };
+        let mut hold =
+            Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, feed_cap: FEED_CAP, attached };
         // Joined a session whose sync has failed: the processes are there, and this one recovers it with them.
         if hold.lock.generation().poisoned {
             hold.recover()?;
@@ -447,7 +455,7 @@ impl<S: System> Hold<S> {
         let (lock, journal, tree, epoch) = Self::joined(&mut system, database, segment, epoch)?;
         system.lock(Lock::Own, How::Exclusive, true)?;
         let attached = lock.generation().number;
-        Ok(Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, attached })
+        Ok(Hold { system, lock, journal, tree, epoch, lease: LEASE, blocks: 0, feed_cap: FEED_CAP, attached })
     }
 
     /// What a process that joins has: the lock file, the journal and the tree, and the session's epoch.
@@ -741,6 +749,51 @@ impl<S: System> Hold<S> {
         }
     }
 
+    /// Each commit published after `after`, in order, and what it says it changed (`tracked::dirty`), as the
+    /// journal has them: what a process that keeps watches reads to know which went stale, its own commits and every
+    /// other process's alike. Nothing if the journal no longer holds every commit after `after`, its segments trimmed
+    /// past them: a process that fell that far behind asks the stamps instead.
+    ///
+    /// It reads the journal from the head of its newest run each time it is asked, and stops at the committed
+    /// number: a record past it is not published, and may yet be written over.
+    ///
+    /// # Errors
+    ///
+    /// What reading the journal refuses.
+    pub fn changes(&mut self, after: Seq) -> Result<Option<Vec<(Seq, tracked::Ranges)>>, Error> {
+        let committed = self.lock.committed();
+        let (database, size) = (self.journal.database(), self.journal.size());
+        let mut journal = Journal::open(&mut self.system, database, size)?;
+        let mut reading = journal.read();
+        let (mut changes, mut parts, mut first) = (Vec::new(), Vec::new(), None);
+        while let Some((_, record)) = reading.next(&mut self.system)? {
+            let done: Vec<tree::Done> = record.ops().filter_map(|op| tree::Done::of(&op)).collect();
+            match record.kind {
+                Kind::Part => parts.extend(done),
+                Kind::Seal { .. } => {}
+                Kind::Commit { seq, .. } if seq <= committed => {
+                    first.get_or_insert(seq);
+                    parts.extend(done);
+                    let all = core::mem::take(&mut parts);
+                    if seq > after {
+                        changes.push((seq, tracked::dirty(&all)));
+                    }
+                }
+                Kind::Commit { .. } => break,
+                _ => parts.clear(),
+            }
+        }
+        // Every commit after `after` is there if the first read is no later than the one after it: the same
+        // commit, an earlier one, the next place of its epoch, or the database's first. Where that cannot be told,
+        // across the end of an epoch, it is answered as not there: the stamps answer instead, which costs more and
+        // misses nothing.
+        let held = match first {
+            None => committed <= after,
+            Some(first) => first <= after || Some(first) == after.next() || first == Seq::new(1, 1),
+        };
+        Ok(held.then_some(changes))
+    }
+
     /// Follow the newest commit, as a writer does: under the writer lock, mending first what a dead writer left.
     ///
     /// # Errors
@@ -929,10 +982,38 @@ impl<S: System> Hold<S> {
         if let Some(below) = below {
             self.locked(|hold| {
                 hold.ready()?;
+                let below = hold.kept_for_cursors(below)?;
                 Ok(hold.journal.trim(&mut hold.system, below)?)
             })?;
         }
         Ok(Some(seq))
+    }
+
+    /// The segment below which a trim may delete, `below` being what the checkpoints allow, kept for the feed's
+    /// consumers (`feed.rs`): from the segment of the first commit after the oldest cursor, as the newest commit
+    /// holds the cursors, but never more than the feed's cap of segments behind the tail.
+    fn kept_for_cursors(&mut self, below: u64) -> Result<u64, Error> {
+        let Some(oldest) = self.tree.cursors(At::Newest)?.into_iter().map(|(_, seq)| seq).min() else {
+            return Ok(below);
+        };
+        let (database, size) = (self.journal.database(), self.journal.size());
+        let mut journal = Journal::open(&mut self.system, database, size)?;
+        let mut reading = journal.read();
+        let mut kept = below;
+        while let Some((place, record)) = reading.next(&mut self.system)? {
+            if let Kind::Commit { seq, .. } = record.kind
+                && seq > oldest
+            {
+                kept = kept.min(place.segment);
+                break;
+            }
+        }
+        Ok(kept.max(self.journal.tail().segment.saturating_sub(self.feed_cap)))
+    }
+
+    /// Keep the journal for the feed's consumers no more than `segments` behind its tail.
+    pub fn set_feed_cap(&mut self, segments: u64) {
+        self.feed_cap = segments;
     }
 
     /// Make every commit made so far durable, as far as this process vouches for it, and say the durable number

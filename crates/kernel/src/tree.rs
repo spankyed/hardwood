@@ -73,6 +73,7 @@ use hardwood_format::{Malformed, PageNumber};
 use crate::space::{Extent, Space};
 use crate::store::{self, Kept, Store};
 use crate::system::File;
+use crate::tracked::Ranges;
 
 /// Bytes: a key, a value or a tree's name.
 pub type Bytes = Vec<u8>;
@@ -381,6 +382,10 @@ pub enum Done {
 /// kernel's, and the door refuses one from a caller.
 pub const EPOCHS: &[u8] = b"\x00epochs";
 
+/// The name of the kernel's own tree of each feed consumer's cursor: its name, and the last commit it processed, as
+/// a sequence number's bytes. A checkpoint keeps the journal for them (`docs/design.md`, Retention).
+pub const CURSORS: &[u8] = b"\x00cursors";
+
 impl Done {
     /// What a journal record's operation did, owned: none for an epoch's end, which is no write's.
     #[must_use]
@@ -468,6 +473,8 @@ pub struct Db<F: File> {
     floor: Option<Seq>,
     /// How many nodes a write has in memory before it spills them.
     bound: usize,
+    /// What reads have touched, if they are being tracked.
+    tracking: Option<Ranges>,
 }
 
 /// Where a commit's pages go. They are counted first, since the smallest free extent that holds them all is
@@ -626,6 +633,7 @@ impl<F: File> Db<F> {
             put_off: 0,
             floor: None,
             bound: BOUND,
+            tracking: None,
         })
     }
 
@@ -651,6 +659,7 @@ impl<F: File> Db<F> {
             put_off: 0,
             floor: None,
             bound: BOUND,
+            tracking: None,
         })
     }
 
@@ -1025,6 +1034,7 @@ impl<F: File> Db<F> {
     ///
     /// [`Error::NoWrite`], [`Error::NoSuchHold`], and what reading a page can answer.
     pub fn trees(&mut self, at: At) -> Result<Vec<Bytes>, Error> {
+        self.record(|read| read.names((Bound::Unbounded, Bound::Unbounded)));
         let commit = self.commit_at(at)?;
         let mut names: Vec<Bytes> = Vec::new();
         if let Some(catalog) = commit.catalog {
@@ -1048,6 +1058,7 @@ impl<F: File> Db<F> {
     ///
     /// As [`Db::trees`].
     pub fn get(&mut self, at: At, tree: &[u8], key: &[u8]) -> Result<Option<Bytes>, Error> {
+        self.record(|read| read.key(tree, key));
         self.reading(at, tree, |db, tree| {
             match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
                 Some((root, height)) => db.get_in(root, height, key),
@@ -1081,6 +1092,18 @@ impl<F: File> Db<F> {
             }
             Ok(rows)
         })
+        .inspect(|rows| {
+            // What it passed over: to the last key it read if it stopped there, and the whole range if it did not.
+            if limit == 0 {
+                return;
+            }
+            let read = match (rows.len() < limit, rows.last(), backward) {
+                (false, Some((last, _)), false) => (range.0.clone(), Bound::Included(last.clone())),
+                (false, Some((last, _)), true) => (Bound::Included(last.clone()), range.1.clone()),
+                _ => range.clone(),
+            };
+            self.record(|ranges| ranges.range(tree, read));
+        })
     }
 
     /// How many keys a range holds.
@@ -1089,6 +1112,7 @@ impl<F: File> Db<F> {
     ///
     /// As [`Db::trees`].
     pub fn count(&mut self, at: At, tree: &[u8], range: &Range) -> Result<u64, Error> {
+        self.record(|read| read.range(tree, range.clone()));
         self.reading(at, tree, |db, tree| {
             match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
                 Some((root, height)) => db.count_in(root, height, range, &[], None),
@@ -1197,6 +1221,7 @@ impl<F: File> Db<F> {
     ///
     /// [`Error::NoSuchSummary`] if the tree keeps no sum, and as [`Db::trees`].
     pub fn sum(&mut self, at: At, tree: &[u8], range: &Range) -> Result<u128, Error> {
+        self.record(|read| read.range(tree, range.clone()));
         Ok(self.summary(at, tree, range, |layout| layout.sum.is_some())?.sum)
     }
 
@@ -1206,6 +1231,7 @@ impl<F: File> Db<F> {
     ///
     /// [`Error::NoSuchSummary`] if the tree keeps neither, and as [`Db::trees`].
     pub fn least_and_greatest(&mut self, at: At, tree: &[u8], range: &Range) -> Result<Option<(u128, u128)>, Error> {
+        self.record(|read| read.range(tree, range.clone()));
         let summary = self.summary(at, tree, range, |layout| layout.least_and_greatest.is_some())?;
         Ok((summary.least <= summary.greatest).then_some((summary.least, summary.greatest)))
     }
@@ -1216,6 +1242,7 @@ impl<F: File> Db<F> {
     ///
     /// As [`Db::trees`].
     pub fn content_hash(&mut self, at: At, tree: &[u8]) -> Result<u128, Error> {
+        self.record(|read| read.tree(tree));
         self.reading(at, tree, |_, tree| Ok(tree.and_then(|tree| tree.root.as_ref()).map_or(0, Self::hash_of)))
     }
 
@@ -1240,6 +1267,111 @@ impl<F: File> Db<F> {
                 None => Ok(None),
             }
         })
+        .inspect(|found| {
+            // Every key up to the one found, whose count before it is what found it; the whole tree if none was.
+            let read = match found {
+                Some((key, _)) => (Bound::Unbounded, Bound::Included(key.clone())),
+                None => (Bound::Unbounded, Bound::Unbounded),
+            };
+            self.record(|ranges| ranges.range(tree, read));
+        })
+    }
+
+    /// Whether the keys of `range` in `tree` may hold other than they held as of commit `since`: no only where they
+    /// cannot (`docs/design.md`, Change detection; the model of stamps, `stamps.rs`). A tree made, swapped or named
+    /// again since has changed. Otherwise every subtree whose page is stamped no later than `since`, and whose entry's
+    /// interval stamp is no later either, is passed over unread, and a leaf that is newer has changed: a leaf is one
+    /// unit, and an entry whose interval moved is one unit, so it may say yes for a range that did not change, which
+    /// costs a read again and nothing else. A tree that is not there, or has no rows, may have changed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::trees`].
+    pub fn changed_since(&mut self, at: At, tree: &[u8], range: &Range, since: Seq) -> Result<bool, Error> {
+        self.reading(at, tree, |db, tree| {
+            let Some(tree) = tree else { return Ok(true) };
+            if tree.created > since || tree.swapped > since {
+                return Ok(true);
+            }
+            match &tree.root {
+                Some(root) => db.changed_under(root, tree.height, range, since),
+                None => Ok(true),
+            }
+        })
+    }
+
+    fn changed_under(&mut self, node: &Node, level: u8, range: &Range, since: Seq) -> Result<bool, Error> {
+        let Node::Page(child) = node else {
+            // In memory: written by the write that is open, after every commit.
+            return Ok(true);
+        };
+        if child.stamp <= since && child.interval <= since {
+            return Ok(false);
+        }
+        if level <= 1 {
+            return Ok(true);
+        }
+        let Node::Branch(entries, _) = self.load(child, level)? else { return Ok(true) };
+        let first = match &range.0 {
+            Bound::Included(key) | Bound::Excluded(key) => Self::under(&entries, key),
+            Bound::Unbounded => 0,
+        };
+        for (at, (separator, entry)) in entries.iter().enumerate().skip(first) {
+            let past = match &range.1 {
+                Bound::Included(end) => at > first && separator > end,
+                Bound::Excluded(end) => at > first && separator >= end,
+                Bound::Unbounded => false,
+            };
+            if past {
+                break;
+            }
+            if self.changed_under(entry, level - 1, range, since)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Put the cursor of the consumer `name` at `seq`, in the write that is open: in the same commit as what the
+    /// consumer derived from the commits up to it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::put`].
+    pub fn advance(&mut self, name: &[u8], seq: Seq) -> Result<(), Error> {
+        self.put(CURSORS, name, &seq.to_bytes()).map(|_| ())
+    }
+
+    /// Every consumer's cursor as of a commit, by name.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::trees`].
+    pub fn cursors(&mut self, at: At) -> Result<Vec<(Bytes, Seq)>, Error> {
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        let rows = match self.scan(at, CURSORS, &all, false, usize::MAX) {
+            Err(Error::NoSuchTree) => return Ok(Vec::new()),
+            rows => rows?,
+        };
+        let seq =
+            |bytes: &[u8]| bytes.try_into().map(Seq::from_bytes).map_err(|_| Error::NotTheTree(Malformed::OverLimit));
+        rows.into_iter().map(|(name, value)| Ok((name, seq(&value)?))).collect()
+    }
+
+    /// Record from here on what every read touches ([`crate::tracked`]), forgetting what was recorded before.
+    pub fn track(&mut self) {
+        self.tracking = Some(Ranges::new());
+    }
+
+    /// What has been recorded since [`Db::track`], and stop recording: nothing if it was not asked.
+    pub fn tracked(&mut self) -> Option<Ranges> {
+        self.tracking.take()
+    }
+
+    fn record(&mut self, what: impl FnOnce(&mut Ranges)) {
+        if let Some(ranges) = self.tracking.as_mut() {
+            what(ranges);
+        }
     }
 
     /// A node of `level` levels that holds nothing.
@@ -1365,12 +1497,18 @@ impl<F: File> Db<F> {
                 (self.committed(newest, name)?, false)
             }
         };
+        let made = held.is_none() && make;
         let Some(mut held) = held.or_else(|| make.then(|| Tree::new(self.making(), Layout::default()))) else {
             return Ok(None);
         };
         let answered = change(self, &mut held);
         if was_the_writes || answered.is_ok() {
             self.set(name, Some(held));
+        }
+        // A tree made by what is put into it is made, as the record says and replay does: the name is new to the
+        // catalog, which a listing of the trees reads.
+        if made && answered.is_ok() {
+            self.did(Done::Create { tree: name.to_vec(), layout: Layout::default() });
         }
         answered.map(Some)
     }
@@ -1527,6 +1665,8 @@ impl<F: File> Db<F> {
             return Err(Error::TreeThere);
         }
         self.set(from, None);
+        // Under its new name it is a root this commit did not write: what was under that name is not what is.
+        let moved = Tree { swapped: self.making(), ..moved };
         self.set(to, Some(moved));
         self.did(Done::Rename { from: from.to_vec(), to: to.to_vec() });
         Ok(())
@@ -1542,8 +1682,10 @@ impl<F: File> Db<F> {
         let (Some(held), Some(others)) = (self.fetch(one)?, self.fetch(other)?) else {
             return Err(Error::NoSuchTree);
         };
-        self.set(one, Some(others));
-        self.set(other, Some(held));
+        // Each name has a root this commit did not write there.
+        let now = self.making();
+        self.set(one, Some(Tree { swapped: now, ..others }));
+        self.set(other, Some(Tree { swapped: now, ..held }));
         self.did(Done::Swap { one: one.to_vec(), other: other.to_vec() });
         Ok(())
     }
