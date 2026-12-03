@@ -1007,3 +1007,43 @@ fn what_passes_the_bound_is_counted_by_the_operation_that_passes_it() {
         assert_eq!(db.held_pages(), 0, "after {before}");
     }
 }
+
+/// Where the epochs ended is rows of one form, four bytes and eight: one of another is damage and not an end, whichever
+/// half of it is too short or too long.
+#[test]
+fn a_row_that_is_not_an_epoch_s_end_is_not_read_as_one() {
+    use hardwood_kernel::tree::{EPOCHS, Error};
+    let end = |key: &[u8], value: &[u8]| {
+        let mut db = made(Sim::new());
+        db.begin().expect("no write is open");
+        db.put(EPOCHS, key, value).expect("it is put");
+        db.commit().expect("it is committed");
+        db.ends(At::Newest)
+    };
+    assert_eq!(end(&[0, 0, 0, 1], &[0, 0, 0, 9, 0, 0, 0, 2]), Ok(vec![(1, 9, 2)]));
+    for (key, value) in [(4, 7), (4, 9), (3, 8), (5, 8), (5, 9), (3, 7), (4, 0)] {
+        let read = end(&vec![1; key], &vec![2; value]);
+        assert!(matches!(read, Err(Error::NotTheTree(_))), "{key} and {value} bytes: {read:?}");
+    }
+}
+
+/// A row written over in a leaf more than half full reads the pages above it and its own, and nothing beside it.
+#[test]
+fn a_change_in_a_leaf_that_is_not_small_reads_no_other_leaf() {
+    let mut db = made(Sim::new());
+    db.begin().expect("no write is open");
+    for n in 0..2000_u32 {
+        db.put(b"t", &n.to_be_bytes(), &[7; 100]).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    for n in (100..1900).step_by(97) {
+        db.forget();
+        let before = db.store().pages_read();
+        db.begin().expect("no write is open");
+        db.put(b"t", &u32::to_be_bytes(n), &[8; 100]).expect("it is put");
+        db.commit().expect("it is committed");
+        // The catalog's, the tree's root and the leaf, and what the commit reads of the space.
+        let read = db.store().pages_read() - before;
+        assert!(read <= 4, "{read} pages read to change row {n}");
+    }
+}
