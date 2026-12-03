@@ -248,6 +248,13 @@ impl Sim {
         self.keeps_crashes = true;
     }
 
+    /// Begin the file's draws afresh from `seed`: the refusals a seed makes, and which sectors a sync that fails as
+    /// Linux does writes and which it drops. Two files told two seeds draw apart.
+    pub fn draw_from(&mut self, seed: u64) {
+        self.refusing.seed = seed;
+        self.kept.get_mut().drawn = seed;
+    }
+
     /// What a sync does when it does not do what it should, from here.
     pub fn sync_as(&mut self, syncing: Syncing) {
         self.syncing = syncing;

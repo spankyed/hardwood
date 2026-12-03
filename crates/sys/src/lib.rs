@@ -15,7 +15,7 @@
 //! and `flock` on the other Unix systems, each of a whole file, held by the open and let go by unlocking it. Every
 //! file is opened close-on-exec, which the standard library does on every Unix system.
 //!
-//! **The lock file's memory** is the `lock` file mapped shared, a word an [`AtomicU64`]: every process that maps the
+//! **The lock file's memory** is the `lock` file mapped shared, a word an `AtomicU64`: every process that maps the
 //! file reaches the same memory, and after the machine restarts it is what the file was last written as, which the
 //! kernel never reads before it has laid it out. **Reader slots** are the same in a process's own file: a header word
 //! that says how many words a block is, and the blocks after it.
