@@ -343,7 +343,18 @@ pub enum Done {
         /// The other.
         other: Bytes,
     },
+    /// Where an epoch ended, put into the epochs tree: what an epoch commit does.
+    Ended {
+        /// The epoch.
+        epoch: u32,
+        /// The place of its last commit in the history.
+        place: u32,
+    },
 }
+
+/// The name of the kernel's own tree of where each epoch ended. A name that begins with a zero byte is the
+/// kernel's, and the door refuses one from a caller.
+pub const EPOCHS: &[u8] = b"\x00epochs";
 
 impl Done {
     /// What a journal record's operation did, owned: none for an epoch's end, which is no write's.
@@ -361,7 +372,7 @@ impl Done {
             Op::Drop { tree } => Done::Drop { tree: owned(tree) },
             Op::Rename { from, to } => Done::Rename { from: owned(from), to: owned(to) },
             Op::Swap { one, other } => Done::Swap { one: owned(one), other: owned(other) },
-            Op::Ended { .. } => return None,
+            Op::Ended { epoch, place } => Done::Ended { epoch, place },
         })
     }
 
@@ -379,6 +390,7 @@ impl Done {
             Done::Drop { tree } => Op::Drop { tree },
             Done::Rename { from, to } => Op::Rename { from, to },
             Done::Swap { one, other } => Op::Swap { one, other },
+            Done::Ended { epoch, place } => Op::Ended { epoch: *epoch, place: *place },
         }
     }
 }
@@ -426,6 +438,9 @@ pub struct Db<F: File> {
     plan: Plan,
     /// How many times a read of what was dropped was put off.
     put_off: u64,
+    /// The oldest commit held from outside this process, if any is: the checkpoint before the newest, which a
+    /// recovery may have to start from.
+    floor: Option<Seq>,
 }
 
 /// Where a commit's pages go. They are counted first, since the smallest free extent that holds them all is
@@ -571,6 +586,7 @@ impl<F: File> Db<F> {
             dropped: Vec::new(),
             plan: Plan::default(),
             put_off: 0,
+            floor: None,
         })
     }
 
@@ -594,6 +610,7 @@ impl<F: File> Db<F> {
             dropped: Vec::new(),
             plan: Plan::default(),
             put_off: 0,
+            floor: None,
         })
     }
 
@@ -717,7 +734,14 @@ impl<F: File> Db<F> {
     fn reclaim_before(&mut self, newest: Seq) {
         // Nothing is held that is newer than the newest commit, so the oldest held is the oldest there is.
         let held = self.held.values().map(|at| self.commits[*at].seq).min();
-        self.space.release(key(held.unwrap_or(newest)));
+        let oldest = [held, self.floor, Some(newest)].into_iter().flatten().min().unwrap_or(newest);
+        self.space.release(key(oldest));
+    }
+
+    /// Hold back, from outside this process, every commit from `floor` on: what it reads is not freed. The
+    /// checkpoint before the newest, which a recovery may start from, is held so. None holds nothing back.
+    pub fn hold_back(&mut self, floor: Option<Seq>) {
+        self.floor = floor;
     }
 
     /// Give up the write that is open, and everything it did.
@@ -1497,8 +1521,50 @@ impl<F: File> Db<F> {
             Op::Drop { tree } => self.drop_tree(tree).map(|_| ()),
             Op::Rename { from, to } => self.rename(from, to),
             Op::Swap { one, other } => self.swap(one, other),
-            Op::Ended { .. } => Err(Error::NotTheTree(Malformed::Reserved)),
+            Op::Ended { epoch, place } => self.ended(epoch, place),
         }
+    }
+
+    /// Say where an epoch ended, in the epochs tree: the place of its last commit, and the epoch of the commit
+    /// that says so, which is this write's. What an epoch commit does, and nothing else.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::put`].
+    pub fn ended(&mut self, epoch: u32, place: u32) -> Result<(), Error> {
+        let mut value = [0; 8];
+        value[..4].copy_from_slice(&place.to_be_bytes());
+        value[4..].copy_from_slice(&self.making().epoch().to_be_bytes());
+        self.changing(EPOCHS, true, |db, held| {
+            let height = held.height.max(1);
+            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
+            let was = db.change(&mut root, height, &epoch.to_be_bytes(), Some(&value));
+            (held.root, held.height) = (Some(root), height);
+            was
+        })?;
+        self.did(Done::Ended { epoch, place });
+        Ok(())
+    }
+
+    /// Where each epoch ended, as a commit has it: the epoch, the place of its last commit, and the epoch of the
+    /// commit that says so. In order of epoch.
+    ///
+    /// # Errors
+    ///
+    /// What reading the tree can answer, and [`Error::NoWrite`] and [`Error::NoSuchHold`].
+    pub fn ends(&mut self, at: At) -> Result<Vec<(u32, u32, u32)>, Error> {
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        let rows = match self.scan(at, EPOCHS, &all, false, usize::MAX) {
+            Err(Error::NoSuchTree) => return Ok(Vec::new()),
+            rows => rows?,
+        };
+        let word = |bytes: &[u8]| bytes.first_chunk::<4>().map(|four| u32::from_be_bytes(*four));
+        rows.iter()
+            .map(|(key, value)| match (word(key), word(value), value.get(4..).and_then(word)) {
+                (Some(epoch), Some(place), Some(by)) if key.len() == 4 && value.len() == 8 => Ok((epoch, place, by)),
+                _ => Err(Error::NotTheTree(Malformed::Reserved)),
+            })
+            .collect()
     }
 
     /// The content hash of every tree as of a commit: the wrapping sum of each tree's, least significant byte
@@ -1513,6 +1579,59 @@ impl<F: File> Db<F> {
             sum = sum.wrapping_add(self.content_hash(at, &tree)?);
         }
         Ok(sum.to_le_bytes())
+    }
+
+    /// Hold the newest commit's tree to what it says of itself, as a recovery holds a checkpoint's: every page
+    /// stamped after `since`, the commit of the checkpoint before it, read against the checksum and the stamp its
+    /// parent holds, and every key or value in pages of its own under one against its hash. A page stamped at or
+    /// before `since` is not read: that is one interval of writes, and not the whole file.
+    ///
+    /// # Errors
+    ///
+    /// What reading a page refuses, which is a page that is not what its parent says: [`Error::Store`] with what
+    /// the store found, and [`Error::NotTheTree`].
+    pub fn verify(&mut self, since: Seq) -> Result<(), Error> {
+        let commit = self.commits[self.commits.len() - 1];
+        let Some(catalog) = commit.catalog else { return Ok(()) };
+        self.verify_under(&catalog.child, commit.height, since)?;
+        for name in self.trees(At::Newest)? {
+            if let Some(Tree { root: Some(Node::Page(root)), height, .. }) = self.committed(commit, &name)? {
+                self.verify_under(&root.child, height, since)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_under(&mut self, child: &Child, level: u8, since: Seq) -> Result<(), Error> {
+        if child.stamp <= since {
+            return Ok(());
+        }
+        let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
+        let (mut spills, mut children) = (Vec::new(), Vec::new());
+        match (page::Header::read(&bytes)?.kind, level) {
+            (Kind::Leaf, 1) => {
+                for cell in Leaf::open(&bytes)?.cells() {
+                    let cell = cell?;
+                    spills.extend(cell.key.rest.into_iter().chain(cell.value.rest));
+                }
+            }
+            (Kind::Branch, 2..) => {
+                for entry in Branch::open(&bytes)?.entries() {
+                    let entry = entry?;
+                    spills.extend(entry.key.rest);
+                    children.push(entry.child);
+                }
+            }
+            (Kind::Leaf, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
+            (Kind::Branch, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
+        }
+        for spill in &spills {
+            self.spilled(spill)?;
+        }
+        for child in &children {
+            self.verify_under(child, level - 1, since)?;
+        }
+        Ok(())
     }
 
     /// Have the newest commit be one another process made and published: its sequence number, its catalog's

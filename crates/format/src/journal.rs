@@ -35,8 +35,10 @@
 //! - **commit** (2): its sequence number (8), the content hash as of it (16), then operations. A transaction's
 //!   last record, and the only one of a small transaction. Its number is of the epoch the record was appended in.
 //! - **checkpoint** (3): the sequence number of the commit it is of (8), that commit's content hash (16), whether
-//!   there is a catalog (1), the catalog's root as a branch entry has a child (50), and how many levels the
-//!   catalog has (1). With no catalog the 51 bytes after the flag are zero.
+//!   there is a catalog (1), the catalog's root as a branch entry has a child (50), how many levels the catalog
+//!   has (1), and where what the commit says of the file's space is, as a value in pages of its own is named:
+//!   how many bytes (8), the first page (6) and their hash (16). With no catalog the 51 bytes after the flag are
+//!   zero, and with no space the last 30.
 //! - **epoch** (4): nothing. A session starts; it numbers nothing.
 //! - **seal** (5): the number of the segment the journal goes on in (8). Whatever the segment holds after it is
 //!   not read.
@@ -67,6 +69,7 @@ use crate::branch::Child;
 use crate::catalog::{Field, Layout};
 use crate::file::Database;
 use crate::hash::{Blake3, Hash128, crc32c};
+use crate::leaf::Spill;
 use crate::seq::Seq;
 use crate::{Malformed, VERSION, first, u16_at, u32_at, u64_at};
 
@@ -147,6 +150,8 @@ pub enum Kind {
         /// The catalog's root as a branch entry has a child, and how many levels the catalog has: none if the
         /// commit had no tree.
         root: Option<(Child, u8)>,
+        /// Where what the commit says of the file's space is written: none for a commit that wrote none.
+        space: Option<Spill>,
     },
     /// A session starts.
     Epoch,
@@ -190,13 +195,16 @@ impl Kind {
                 into[..8].copy_from_slice(&seq.to_bytes());
                 into[8..24].copy_from_slice(&content);
             }
-            Kind::Checkpoint { seq, content, root } => {
+            Kind::Checkpoint { seq, content, root, space } => {
                 into[..8].copy_from_slice(&seq.to_bytes());
                 into[8..24].copy_from_slice(&content);
                 if let Some((child, height)) = root {
                     into[24] = 1;
                     child.write(&mut into[25..25 + Child::BYTES]);
                     into[25 + Child::BYTES] = height;
+                }
+                if let Some(space) = space {
+                    space.write(&mut into[SPACE..SPACE + Spill::BYTES]);
                 }
             }
             Kind::Seal { next } => into[..8].copy_from_slice(&next.to_le_bytes()),
@@ -222,13 +230,19 @@ impl Kind {
                 child.copy_from_slice(&fixed[25..25 + Child::BYTES]);
                 let height = fixed[25 + Child::BYTES];
                 let root = match fixed[24] {
-                    0 if fixed[25..].iter().all(|byte| *byte == 0) => None,
+                    0 if fixed[25..SPACE].iter().all(|byte| *byte == 0) => None,
                     1 if height > 0 && child.iter().take(6).any(|byte| *byte != 0) => {
                         Some((Child::read(&child), height))
                     }
                     _ => return Err(Malformed::Reserved),
                 };
-                Kind::Checkpoint { seq: Seq::from_bytes(u64_at(fixed, 0).to_le_bytes()), content: hash(fixed), root }
+                let spill = fixed[SPACE..].first_chunk::<{ Spill::BYTES }>().expect("a checkpoint's bytes");
+                let space = match spill.iter().all(|byte| *byte == 0) {
+                    true => None,
+                    false => Some(Some(Spill::read(spill)).filter(Spill::is_one).ok_or(Malformed::Reserved)?),
+                };
+                let seq = Seq::from_bytes(u64_at(fixed, 0).to_le_bytes());
+                Kind::Checkpoint { seq, content: hash(fixed), root, space }
             }
             4 => Kind::Epoch,
             5 => Kind::Seal { next: u64_at(need(8)?, 0) },
@@ -239,8 +253,10 @@ impl Kind {
     }
 }
 
+/// Where in what a checkpoint carries its space is named.
+const SPACE: usize = 8 + 16 + 1 + Child::BYTES + 1;
 /// How many bytes a checkpoint carries.
-const CHECKPOINT: usize = 8 + 16 + 1 + Child::BYTES + 1;
+const CHECKPOINT: usize = SPACE + Spill::BYTES;
 
 /// One thing replay does again.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -677,6 +693,7 @@ mod tests {
     use crate::catalog::{Field, Layout};
     use crate::file::Database;
     use crate::hash::{Blake3, crc32c};
+    use crate::leaf::Spill;
     use crate::seq::Seq;
     use crate::{Malformed, PageNumber};
 
@@ -876,6 +893,16 @@ mod tests {
         assert_eq!(DELETE.bytes(), 11);
     }
 
+    /// Where a checkpoint's commit's space is said to be, in the tests.
+    const SPACE_AT: Spill = Spill {
+        len: 8192,
+        page: match PageNumber::new(7) {
+            Some(page) => page,
+            None => panic!("7 is a page"),
+        },
+        hash: [0xE0; 16],
+    };
+
     fn root() -> (Child, u8) {
         let child = Child {
             page: PageNumber::new(9).expect("it is a page"),
@@ -892,7 +919,7 @@ mod tests {
     fn the_bytes_of_a_checkpoint_an_epoch_and_a_seal() {
         let kinds: [(Kind, u8, &[u8]); 4] = [
             (
-                Kind::Checkpoint { seq: Seq::new(1, 2), content: CONTENT, root: Some(root()) },
+                Kind::Checkpoint { seq: Seq::new(1, 2), content: CONTENT, root: Some(root()), space: Some(SPACE_AT) },
                 3,
                 &[
                     2, 0, 0, 0, 1, 0, 0, 0, // of commit 1.2
@@ -906,14 +933,18 @@ mod tests {
                     0xD0, 0xD0, 0xD0, 0xD0, 0xD0, 0xD0, 0xD0, 0xD0, // with this hash
                     0xD0, 0xD0, 0xD0, 0xD0, 0xD0, 0xD0, 0xD0, 0xD0, //
                     3,    // in three levels
+                    0, 0x20, 0, 0, 0, 0, 0, 0, // its space is 8192 bytes
+                    7, 0, 0, 0, 0, 0, // from page 7,
+                    0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, // hashing to this
+                    0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, //
                 ],
             ),
-            (Kind::Checkpoint { seq: Seq::NONE, content: [0; 16], root: None }, 3, &[0; 76]),
+            (Kind::Checkpoint { seq: Seq::NONE, content: [0; 16], root: None, space: None }, 3, &[0; 106]),
             (Kind::Epoch, 4, &[]),
             (Kind::Seal { next: 0x0102 }, 5, &[2, 1, 0, 0, 0, 0, 0, 0]),
         ];
         for (kind, tag, bytes) in kinds {
-            let mut into = [0x5A; 128];
+            let mut into = [0x5A; 160];
             let mut writer = Writer::new(&mut into, kind, 4, Seq::new(3, 3), FOLLOWS).expect("there is room");
             // These carry no operations.
             assert_eq!(writer.push(&DELETE), Err(Refused::NoOps));
@@ -1041,7 +1072,7 @@ mod tests {
         for epoch in [0, 2, 4, u32::MAX] {
             assert_eq!(record(commit, epoch), Err(Malformed::Reserved), "epoch {epoch}");
         }
-        let checkpoint = Kind::Checkpoint { seq: Seq::new(3, 1), content: CONTENT, root: None };
+        let checkpoint = Kind::Checkpoint { seq: Seq::new(3, 1), content: CONTENT, root: None, space: None };
         for epoch in [3, 4, 9] {
             assert_eq!(record(checkpoint, epoch), Ok(checkpoint), "epoch {epoch}");
         }
@@ -1057,20 +1088,21 @@ mod tests {
             Record::read(&into[..len]).map(|record| record.kind)
         };
         assert_eq!(as_kind(2, &[0; 23]), Err(Malformed::TooShort { needs: 24, has: 23 }));
-        assert_eq!(as_kind(3, &[0; 75]), Err(Malformed::TooShort { needs: 76, has: 75 }));
+        assert_eq!(as_kind(3, &[0; 105]), Err(Malformed::TooShort { needs: 106, has: 105 }));
         assert_eq!(as_kind(5, &[0; 7]), Err(Malformed::TooShort { needs: 8, has: 7 }));
         assert_eq!(as_kind(4, &[0]), Err(Malformed::Reserved));
         assert_eq!(as_kind(5, &[0; 9]), Err(Malformed::Reserved));
-        assert_eq!(as_kind(3, &[0; 77]), Err(Malformed::Reserved));
-        assert_eq!(as_kind(3, &[0; 76]), Ok(Kind::Checkpoint { seq: Seq::NONE, content: [0; 16], root: None }));
+        assert_eq!(as_kind(3, &[0; 107]), Err(Malformed::Reserved));
+        let empty = Kind::Checkpoint { seq: Seq::NONE, content: [0; 16], root: None, space: None };
+        assert_eq!(as_kind(3, &[0; 106]), Ok(empty));
         // A commit and a part are followed by operations.
         let mut commit = [0; 25];
         commit[4] = 1; // numbered in epoch 1, as the record is
         assert_eq!(as_kind(2, &commit), Err(Malformed::OpKind(0)));
         assert_eq!(as_kind(1, &[5, 0, 0, 0, 0]), Ok(Kind::Part));
 
-        let checkpoint = |change: &dyn Fn(&mut [u8; 76])| {
-            let mut fixed = [0; 76];
+        let checkpoint = |change: &dyn Fn(&mut [u8; 106])| {
+            let mut fixed = [0; 106];
             let (child, height) = root();
             fixed[24] = 1;
             child.write(&mut fixed[25..75]);
@@ -1079,21 +1111,19 @@ mod tests {
             as_kind(3, &fixed)
         };
         let seq = Seq::NONE;
-        assert_eq!(checkpoint(&|_| ()), Ok(Kind::Checkpoint { seq, content: [0; 16], root: Some(root()) }));
+        let with = |root, space| Ok(Kind::Checkpoint { seq, content: [0; 16], root, space });
+        assert_eq!(checkpoint(&|_| ()), with(Some(root()), None));
         // A catalog has a root that is a page, and at least one level.
         assert_eq!(checkpoint(&|fixed| fixed[25] = 0), Err(Malformed::Reserved));
         assert_eq!(checkpoint(&|fixed| fixed[75] = 0), Err(Malformed::Reserved));
         let far = PageNumber::new(1 << 40).expect("it is a page");
         let far_root = Some((Child { page: far, ..root().0 }, 3));
-        assert_eq!(
-            checkpoint(&|fixed| (fixed[25], fixed[30]) = (0, 1)),
-            Ok(Kind::Checkpoint { seq, content: [0; 16], root: far_root })
-        );
+        assert_eq!(checkpoint(&|fixed| (fixed[25], fixed[30]) = (0, 1)), with(far_root, None));
         // No catalog is said one way.
         assert_eq!(checkpoint(&|fixed| fixed[24] = 0), Err(Malformed::Reserved));
         let none = |at: usize| {
-            checkpoint(&move |fixed: &mut [u8; 76]| {
-                fixed[24..].fill(0);
+            checkpoint(&move |fixed: &mut [u8; 106]| {
+                fixed[24..76].fill(0);
                 fixed[at] = 1;
             })
         };
@@ -1102,6 +1132,12 @@ mod tests {
             assert_eq!(none(at), Err(Malformed::Reserved), "byte {at}");
         }
         assert_eq!(checkpoint(&|fixed| fixed[24] = 2), Err(Malformed::Reserved));
+        // A space is some bytes in pages that are not the file's own, or there is none and all 30 are zero.
+        let named = |fixed: &mut [u8; 106]| SPACE_AT.write(&mut fixed[76..]);
+        assert_eq!(checkpoint(&named), with(Some(root()), Some(SPACE_AT)));
+        assert_eq!(checkpoint(&|fixed| (named(fixed), fixed[84..90].fill(0)).0), Err(Malformed::Reserved));
+        assert_eq!(checkpoint(&|fixed| (named(fixed), fixed[76..84].fill(0)).0), Err(Malformed::Reserved));
+        assert_eq!(checkpoint(&|fixed| fixed[105] = 1), Err(Malformed::Reserved));
     }
 
     #[test]

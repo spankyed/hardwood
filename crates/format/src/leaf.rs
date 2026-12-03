@@ -67,7 +67,7 @@ impl Spill {
     pub const BYTES: usize = 8 + PageNumber::BYTES + 16;
 
     /// Whether it could be one: some bytes, and not in the page the file's header is in.
-    fn is_one(&self) -> bool {
+    pub(crate) fn is_one(&self) -> bool {
         self.len > 0 && self.page.get() > 0
     }
 

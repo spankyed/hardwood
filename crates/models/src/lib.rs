@@ -13,6 +13,7 @@
 //! - [`reclaim`]: when a page may be reused, under readers, leases, the checkpoint and retained roots.
 //! - [`stamps`]: what `changed_since` may conclude from a stamp.
 //! - [`tracked`]: what a tracked read records, against what a commit says it changed.
+//! - [`vouch`]: whose sync says a commit is durable, and a stretch no living process can vouch for.
 //!
 //! A model is in three parts ([`explore::Parted`]): what the system holds, what the checks keep to judge it by,
 //! and how much of a run's bounds is spent. A step of the protocol is given the first alone.
@@ -33,3 +34,4 @@ pub mod session;
 pub mod staging;
 pub mod stamps;
 pub mod tracked;
+pub mod vouch;

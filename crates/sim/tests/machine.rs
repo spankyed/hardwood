@@ -259,3 +259,58 @@ fn what_a_failed_sync_gave_up_on_is_read_as_the_medium_has_it_once_evicted() {
     assert!(after.chunks(512).any(|sector| sector[0] == 0), "no sector was given up on");
     assert!(after.chunks(512).any(|sector| sector[0] == 9), "no sector was written");
 }
+
+/// Reader slots: a process's own blocks, made only by it, read by every other, and found by none once it is
+/// forgotten, though a block handed out goes on being reached.
+#[test]
+fn reader_slots_are_a_processs_own_and_every_others_to_read() {
+    let machine = Machine::new();
+    let (mut reader, mut writer) = (machine.process(), machine.process());
+    let number = reader.me();
+    assert!(writer.slots(number, 0, 8).expect("asked").is_none(), "not made yet");
+    let mine = reader.slots(number, 0, 8).expect("asked").expect("made for itself");
+    assert_eq!(mine.words(), 8);
+    mine.store(3, 42);
+    let theirs = writer.slots(number, 0, 8).expect("asked").expect("there");
+    assert_eq!(theirs.load(3), 42, "one memory for every process");
+    assert!(writer.slots(number, 1, 8).expect("asked").is_none(), "a block not made is not there");
+    assert!(writer.slots(99, 0, 8).expect("asked").is_none(), "a process that is not there has none");
+    assert!(writer.slots(writer.me(), 0, 8).expect("asked").is_some(), "made for itself on asking");
+    assert!(matches!(reader.slots(number, 0, 9), Err(Fault::Words { asked: 9, has: 8 })));
+
+    // Forgotten, its blocks are found by nobody, and the one handed out still reaches what it reached.
+    machine.kill(number);
+    for (lock, process) in machine.held_by_the_dead() {
+        machine.let_go(lock, process);
+    }
+    assert_eq!(writer.lock(Lock::Of(number), How::Shared, false), Ok(true));
+    writer.forget(number).expect("forgotten");
+    assert!(writer.slots(number, 0, 8).expect("asked").is_none());
+    assert_eq!(theirs.load(3), 42);
+}
+
+/// After a restart each word of a block is zero or what it held, as the lock file's memory is.
+#[test]
+fn after_a_restart_reader_slots_hold_zeros_or_what_they_held() {
+    let (mut zeroed, mut kept) = (false, false);
+    for seed in 0..32 {
+        let machine = Machine::new();
+        let mut process = machine.process();
+        let number = process.me();
+        process.sync_directory().expect("synced");
+        let block = process.slots(number, 0, 8).expect("asked").expect("made");
+        for word in 0..8 {
+            block.store(word, 7);
+        }
+        machine.restart(seed);
+        let mut after = machine.process();
+        let Some(block) = after.slots(number, 0, 8).expect("asked") else { continue };
+        for word in 0..8 {
+            let held = block.load(word);
+            assert!(held == 0 || held == 7, "seed {seed}: {held}");
+            zeroed |= held == 0;
+            kept |= held == 7;
+        }
+    }
+    assert!(zeroed && kept);
+}
