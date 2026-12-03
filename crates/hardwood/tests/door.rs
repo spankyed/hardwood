@@ -250,7 +250,7 @@ fn a_feed_consumer_processes_each_commit_once() {
             let had =
                 tx.get(b"derived", b"count")?.map_or(0, |bytes| u64::from_le_bytes(bytes.try_into().expect("a count")));
             tx.put(b"derived", b"count", &(had + n).to_le_bytes())?;
-            tx.advance(b"counter", last)
+            tx.advance(b"counter", cursor, last)
         })
         .expect("it is committed");
         n
@@ -293,7 +293,7 @@ fn a_rebuild_in_a_write_names_the_commit_it_read() {
             let notes = tx.scan(b"notes", &(Bound::Unbounded, Bound::Unbounded), false, usize::MAX)?.len() as u64;
             tx.put(b"derived", b"count", &notes.to_le_bytes())?;
             let at = tx.reads_from()?;
-            tx.advance(b"counter", at)?;
+            tx.advance(b"counter", None, at)?;
             Ok::<_, Error>((notes, at))
         })
         .expect("it is committed");
