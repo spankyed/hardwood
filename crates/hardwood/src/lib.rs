@@ -938,16 +938,11 @@ impl Loading {
     ///
     /// Inside a write.
     pub fn seal(mut self) -> Result<Loaded, Error> {
-        let mut loading = self.loading.take().expect("it is loading until it is sealed");
-        let planted = self.db.staging().loaded(&mut loading);
-        let leases = loading.into_leases();
-        match planted {
-            Ok(planted) => Ok(Loaded { db: self.db.clone(), leases, planted }),
-            Err(why) => {
-                leases.into_iter().for_each(|lease| self.db.inner.let_go(lease));
-                Err(refused(why))
-            }
-        }
+        let loading = self.loading.as_mut().expect("it is loading until it is sealed");
+        // Refused, it is let go with its leases, as a load dropped is.
+        let planted = self.db.staging().loaded(loading).map_err(refused)?;
+        let leases = self.loading.take().expect("it was loading").into_leases();
+        Ok(Loaded { db: self.db.clone(), leases, planted })
     }
 }
 

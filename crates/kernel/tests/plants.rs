@@ -11,6 +11,7 @@ use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold, Loading};
 use hardwood_kernel::journal::{Journal, LEAST};
 use hardwood_kernel::system::System;
+use hardwood_kernel::tracked::Ranges;
 use hardwood_kernel::tree::{self, At, Layout, Planted};
 use hardwood_sim::machine::{Machine, Process};
 
@@ -402,7 +403,14 @@ fn a_tree_planted_has_changed_since_every_commit_before_its_plant() {
     let (_, planted) = loaded(&mut one, &rows);
     let planted = planted.expect("it has rows");
     let after_load = one.transact(|db| db.put(b"other", b"k", b"w").map(|_| ())).expect("it is committed").0;
-    let seq = plant(&mut one, b"t", &planted).expect("it is planted");
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    let (seq, within) = one
+        .transact(|db| {
+            db.plant(b"t", &planted)?;
+            db.changed_since(At::Newest, b"t", &all, after_load)
+        })
+        .expect("it is planted");
+    assert!(within, "in the write that plants it");
     let tree = one.tree();
     let ranges = [
         (Bound::Unbounded, Bound::Unbounded),
@@ -414,4 +422,35 @@ fn a_tree_planted_has_changed_since_every_commit_before_its_plant() {
         }
         assert_eq!(tree.changed_since(At::Newest, b"t", range, seq), Ok(false), "{range:?}");
     }
+}
+
+/// The commit that plants a tree says it changed every key of it and its name: a watch of any of it, or of the name
+/// where there was no tree, is stale.
+#[test]
+fn the_commit_that_plants_a_tree_says_it_changed_all_of_it_and_its_name() {
+    let machine = Machine::new();
+    let mut one = made(&machine);
+    let before = one.transact(|db| db.put(b"other", b"k", b"v").map(|_| ())).expect("it is committed").0;
+    let (_, planted) = loaded(&mut one, &rows(9, 500, 0));
+    let seq = plant(&mut one, b"t", &planted.expect("it has rows")).expect("it is planted");
+    let changes = one.changes(before).expect("they are read").expect("the journal holds them");
+    assert_eq!(changes.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [seq]);
+    let (mut name, mut key, mut other) = (Ranges::new(), Ranges::new(), Ranges::new());
+    name.name(b"t");
+    key.key(b"t", b"any key at all");
+    other.key(b"other", b"k");
+    let said = &changes[0].1;
+    assert!(said.meets(&name) && said.meets(&key), "{said:?}");
+    assert!(!said.meets(&other), "{said:?}");
+}
+
+/// A load begun in a database no commit has been made in is planted by its first commit.
+#[test]
+fn a_load_begun_before_any_commit_is_planted_by_the_first() {
+    let machine = Machine::new();
+    let mut one = made(&machine);
+    let rows = rows(10, 700, 0);
+    let (_, planted) = loaded(&mut one, &rows);
+    plant(&mut one, b"t", &planted.expect("it has rows")).expect("it is planted");
+    assert!(read(&mut one, b"t") == Some(rows));
 }

@@ -277,6 +277,7 @@ impl<F: File> Db<F> {
 mod tests {
     use alloc::rc::Rc;
     use alloc::vec::Vec;
+    use core::cell::Cell;
     use core::ops::Bound;
 
     use super::*;
@@ -317,6 +318,37 @@ mod tests {
 
         fn sync(&mut self) -> Result<(), Fault> {
             Ok(())
+        }
+    }
+
+    /// A file in memory that refuses the next write once it is told to.
+    struct Refusing {
+        file: Memory,
+        refuse: Rc<Cell<bool>>,
+    }
+
+    impl File for Refusing {
+        fn len(&self) -> u64 {
+            self.file.len()
+        }
+
+        fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+            self.file.copy_out(at, into)
+        }
+
+        fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+            match self.refuse.replace(false) {
+                true => Err(Fault::PastTheEnd { at, len: bytes.len() as u64, file: self.len() }),
+                false => self.file.write(at, bytes),
+            }
+        }
+
+        fn grow(&mut self, len: u64) -> Result<(), Fault> {
+            self.file.grow(len)
+        }
+
+        fn sync(&mut self) -> Result<(), Fault> {
+            self.file.sync()
         }
     }
 
@@ -385,7 +417,81 @@ mod tests {
                 }
             }
             assert_eq!(nodes.last().map(Vec::len), Some(1), "{count} rows: one root");
+            // What a branch says of each leaf after the first is the shortest key past the leaf before.
+            let leaves = nodes[0].iter().map(|leaf| match leaf {
+                Node::Leaf(rows, _) => (rows[0].0.clone(), rows[rows.len() - 1].0.clone()),
+                _ => panic!("the lowest level is of leaves"),
+            });
+            let leaves: Vec<_> = leaves.collect();
+            let said = nodes.get(1).into_iter().flatten().flat_map(|branch| match branch {
+                Node::Branch(entries, _) => entries.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(),
+                _ => panic!("the level over leaves is of branches"),
+            });
+            let mut shortest = 0;
+            for (pair, said) in leaves.windows(2).zip(said.skip(1)) {
+                let ((_, before), (first, _)) = (&pair[0], &pair[1]);
+                if !said.is_empty() {
+                    assert_eq!(said, first[..common(before, first) + 1].to_vec(), "{count} rows");
+                    shortest += 1;
+                }
+            }
+            assert!(count < 5000 || shortest > 10, "{count} rows: {shortest} keys of leaves said");
         }
+    }
+
+    /// Rows that fill a leaf to its last byte are one leaf; with one byte more they are two.
+    #[test]
+    fn rows_that_fill_a_leaf_to_its_last_byte_are_one_leaf() {
+        let rows = |count: u8, last: usize| -> Vec<(Vec<u8>, Vec<u8>)> {
+            let len = |n: u8| if n + 1 == count { last } else { 300 };
+            (0..count).map(|n| (alloc::vec![b'a' + n], alloc::vec![n; len(n)])).collect()
+        };
+        let weighs = |rows: &[(Vec<u8>, Vec<u8>)]| {
+            let rows = rows.iter().map(|(key, value)| (key.clone(), Value::Here(value.clone()))).collect();
+            weight(&Node::Leaf(Rc::new(rows), Vec::new()), SIZE, 0)
+        };
+        let (count, last) = (1..20u8)
+            .flat_map(|count| (0..1000).map(move |last| (count, last)))
+            .find(|&(count, last)| weighs(&rows(count, last)) == SIZE)
+            .expect("some rows fill a leaf exactly");
+        assert_eq!(built(&rows(count, last)).1.height, 1, "{count} rows, the last of {last} bytes");
+        assert!(weighs(&rows(count, last + 1)) > SIZE);
+        assert_eq!(built(&rows(count, last + 1)).1.height, 2, "{count} rows, the last of {} bytes", last + 1);
+    }
+
+    /// A load whose store refuses a write is as it was: the row given again goes on, and the tree planted is its rows,
+    /// held to its pages and the extents it names.
+    #[test]
+    fn a_load_whose_write_is_refused_is_as_it_was() {
+        let refuse = Rc::new(Cell::new(false));
+        let file = Refusing { file: Memory::default(), refuse: Rc::clone(&refuse) };
+        let mut db = Db::create(file, SIZE as u32, *b"a database's own").expect("it is made");
+        let first = db.leasable(4000);
+        db.hold_out(&[(first, 4000)]).expect("it is held out");
+        let mut load = Load::new(Layout::default(), Seq::new(0, 1)).expect("the layout is sound");
+        load.give((first, 4000));
+        let rows = rows(1500);
+        let mut refused = 0;
+        for (n, (key, value)) in rows.iter().enumerate() {
+            // The next write the load makes, whatever it is of, is refused.
+            refuse.set(refuse.get() || n % 37 == 0);
+            while db.load_row(&mut load, key, value).is_err() {
+                refused += 1;
+            }
+        }
+        refuse.set(true);
+        let planted = loop {
+            match db.loaded(&mut load) {
+                Ok(planted) => break planted.expect("it has rows"),
+                Err(_) => refused += 1,
+            }
+        };
+        assert!(refused > 20, "{refused} refused");
+        assert_eq!(db.hold_to(&planted), Ok(()));
+        db.begin().expect("no write is open");
+        db.plant(b"t", &planted).expect("it is planted");
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        assert!(db.scan(At::Writing, b"t", &all, false, usize::MAX) == Ok(rows));
     }
 
     /// A tree built aside is held to its pages and to the extents it names: one page more or less of them, a page that
