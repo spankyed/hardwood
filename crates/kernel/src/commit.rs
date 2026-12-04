@@ -1401,7 +1401,11 @@ impl<S: System> Hold<S> {
                 given += lease.pages;
             }
         }
-        self.end_leases(&leases, true)?;
+        // Nothing leased, nothing to end: and a giving back that does not wait leases nothing, so it takes no second
+        // turn, which would wait. Its first turn said whether the session is the one it attached under.
+        if !leases.is_empty() {
+            self.end_leases(&leases, true)?;
+        }
         Ok(Some(given))
     }
 

@@ -119,7 +119,7 @@ fn a_cursor_past_the_cap_is_kept_for_to_the_cap_and_no_further() {
 #[test]
 fn a_cursor_registered_as_a_checkpoint_is_under_way_is_kept_for() {
     // The writer lock is asked for by each of a checkpoint's steps, then by the trim, and last to give back what is free:
-    // the large values freed are punched through leases, which a sixth takes and a seventh ends.
+    // here none is free as many pages together as are given back, so nothing is leased, and no seventh turn ends it.
     let mut kept_for = 0;
     for step in 1..=5 {
         let (machine, mut other) = made();
@@ -141,7 +141,7 @@ fn a_cursor_registered_as_a_checkpoint_is_under_way_is_kept_for() {
         counting.set(true);
         hold.checkpoint().expect("it is taken");
         counting.set(false);
-        assert_eq!(asked.get(), 7, "a checkpoint asks for the writer lock at each of its steps");
+        assert_eq!(asked.get(), 6, "a checkpoint asks for the writer lock at each of its steps");
         let changes = hold.changes(early).expect("read");
         assert!(changes.is_some(), "registered at step {step}");
         kept_for += 1;
