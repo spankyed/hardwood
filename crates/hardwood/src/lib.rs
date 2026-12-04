@@ -34,9 +34,9 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
 use hardwood_format::file::{Database, Header};
+use hardwood_format::leaf::{Limits, Spill};
 pub use hardwood_format::seq::Seq;
 pub use hardwood_kernel::commit::Durability;
-use hardwood_format::leaf::{Limits, Spill};
 use hardwood_kernel::commit::{self, Hold, Lease};
 use hardwood_kernel::journal::LEAST;
 pub use hardwood_kernel::tracked::Ranges;
