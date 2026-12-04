@@ -3691,6 +3691,54 @@ mod tests {
         assert!(fenced(&mut db, root));
     }
 
+    /// The same a level further down, under a branch in memory: a tree of four levels whose first branch's first
+    /// branch comes to hold nothing.
+    #[test]
+    fn a_branch_further_down_that_comes_first_holds_its_parent_s_fence() {
+        let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
+        db.begin().expect("it begins");
+        for key in 0..30_000_u32 {
+            db.put(b"t", &key.to_be_bytes(), &[7; 1000]).expect("it is put");
+        }
+        db.commit().expect("it is committed");
+        let (entries, level) = root_entries(&mut db);
+        assert!(level >= 3, "a tree of four levels or more");
+        let Node::Page(first) = &entries[0].1 else { panic!("a branch read has pages under it") };
+        let (under, _) = entries_of(&mut db, &first.child, level);
+        db.begin().expect("it begins");
+        for key in (0..30_000_u32).map(u32::to_be_bytes).take_while(|key| key[..] < under[1].0[..]) {
+            assert_eq!(db.delete(b"t", &key), Ok(true));
+        }
+        db.commit().expect("it is committed");
+        let (entries, level) = root_entries(&mut db);
+        let Node::Page(first) = &entries[0].1 else { panic!("a branch read has pages under it") };
+        let below = entries_of(&mut db, &first.child, level);
+        assert!(fenced(&mut db, below));
+    }
+
+    /// A leaf that comes first once those before it hold nothing holds no fence, and is kept as it lies.
+    #[test]
+    fn a_leaf_that_comes_first_once_those_before_it_hold_nothing_is_kept_as_it_lies() {
+        let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
+        db.begin().expect("it begins");
+        for key in 0..40_u32 {
+            db.put(b"t", &key.to_be_bytes(), &[7; 1000]).expect("it is put");
+        }
+        db.commit().expect("it is committed");
+        let (entries, level) = root_entries(&mut db);
+        assert!(level == 1 && entries.len() > 2, "a tree of two levels");
+        let Node::Page(second) = &entries[1].1 else { panic!("a branch read has pages under it") };
+        let page = second.page;
+        db.begin().expect("it begins");
+        for key in (0..40_u32).map(u32::to_be_bytes).take_while(|key| key[..] < entries[1].0[..]) {
+            assert_eq!(db.delete(b"t", &key), Ok(true));
+        }
+        db.commit().expect("it is committed");
+        let (entries, _) = root_entries(&mut db);
+        let Node::Page(first) = &entries[0].1 else { panic!("a branch read has pages under it") };
+        assert_eq!(first.page, page);
+    }
+
     /// The same, where the write spills what it has in memory after the deletes: what is spilled is a commit's pages.
     #[test]
     fn a_write_that_spills_writes_such_a_branch_with_its_parent_s_fence() {
