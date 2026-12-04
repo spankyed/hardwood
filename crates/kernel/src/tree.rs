@@ -2219,7 +2219,8 @@ impl<F: File> Db<F> {
         }
         for spill in &spills {
             let bytes = self.spilled(spill)?;
-            if written {
+            // It may be older than its leaf, which carries it on: nothing says which commit wrote it.
+            if again != Seq::NONE {
                 self.store.write_spilled(spill.page, &bytes)?;
             }
         }
