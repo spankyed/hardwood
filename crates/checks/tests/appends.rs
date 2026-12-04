@@ -196,6 +196,14 @@ fn run(seed: u64, lengths: Lengths, first: usize, commits: u64, wrote: &mut Wrot
                 continue;
             }
             let lie = lies(&db, &walked, value);
+            // Merging leaves each run but the first more than twice as long as the next: a run for about each doubling.
+            let value_pages = value.len().div_ceil(PAGE) as u64;
+            assert!(
+                lie.runs.len() as u64 <= 3 + value_pages.ilog2() as u64,
+                "{}: a value of {value_pages} pages lies in {} runs",
+                at(n),
+                lie.runs.len()
+            );
             let of_value = pages(&lie.runs).intersection(&written).count() as u64 + u64::from(lie.head.is_some());
             let added: usize = appended.iter().filter(|(of, _)| *of == key).map(|(_, len)| *len).sum();
             let times = appended.iter().filter(|(of, _)| *of == key).count() as u64;
