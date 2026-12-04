@@ -87,3 +87,50 @@ fn what_a_commit_wrote_of_the_space_is_refused_when_it_is_not_what_its_hash_says
     assert_eq!(db.adopt_space(space), Err(Error::NotTheTree(Malformed::Reserved)));
     assert_eq!(said(&db), before, "the space is as it was");
 }
+
+/// What is held out is given out to nothing and is said to be free, over spaces and leases drawn at random, and against
+/// the pages one at a time.
+#[test]
+fn what_is_held_out_is_free_and_not_given() {
+    let mut at = 7_u64;
+    let mut draw = |below: u64| {
+        at = at.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        (at >> 33) % below
+    };
+    for _ in 0..2_000 {
+        let mut space = Space::new();
+        let mut free: Vec<bool> = (0..40).map(|_| draw(3) > 0).collect();
+        free.iter().enumerate().filter(|(_, free)| **free).for_each(|(page, _)| space.give((page as u64, 1)));
+        for _ in 0..3 {
+            let mut leased = vec![false; 60];
+            let leases: Vec<(u64, u64)> = (0..draw(4)).map(|_| (draw(45), 1 + draw(8))).collect();
+            leases
+                .iter()
+                .for_each(|(first, pages)| (*first..first + pages).for_each(|page| leased[page as usize] = true));
+            space.hold_out(&leases);
+            let extents = |wanted: &dyn Fn(usize) -> bool| {
+                let mut extents: Vec<(u64, u64)> = Vec::new();
+                for page in (0..40).filter(|page| wanted(*page)) {
+                    match extents.last_mut() {
+                        Some((first, pages)) if *first + *pages == page as u64 => *pages += 1,
+                        _ => extents.push((page as u64, 1)),
+                    }
+                }
+                extents
+            };
+            let given = extents(&|page| free[page] && !leased[page]);
+            assert_eq!(space.free().collect::<Vec<_>>(), given);
+            let all = extents(&|page| free[page]);
+            assert_eq!(space.free_and_out(), all);
+            assert!(space.most_free() >= all.len());
+            let pages = 1 + draw(6);
+            let smallest = given.iter().filter(|(_, held)| *held >= pages).min_by_key(|(first, held)| (*held, *first));
+            assert_eq!(space.smallest(pages), smallest.map(|(first, _)| *first));
+            // Something is given back meanwhile, beside what is held out or not.
+            if let Some(page) = (0..40).find(|page| !free[*page] && draw(4) == 0) {
+                space.give((page as u64, 1));
+                free[page] = true;
+            }
+        }
+    }
+}

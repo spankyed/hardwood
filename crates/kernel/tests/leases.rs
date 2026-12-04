@@ -267,6 +267,14 @@ fn a_fill_s_sync_that_fails_ends_the_session() {
     put(&mut one, 0, 1, 10);
     let lease = one.lease(2).expect("it is leased");
     one.fill(&lease, 0, &filled(&lease, 1)).expect("it is filled");
+    // From its second page on, the rest of which is zeros.
+    one.fill(&lease, 1, &[5; 10]).expect("it is filled");
+    let data = machine.bytes(Name::Data).expect("it is there");
+    let at = (lease.first().get() * PAGE) as usize;
+    let mut wanted = vec![1; PAGE as usize];
+    wanted.extend([5; 10]);
+    wanted.resize(2 * PAGE as usize, 0);
+    assert!(data[at..at + 2 * PAGE as usize] == wanted);
     machine.refuse_next_sync(Name::Data);
     assert_eq!(one.sync_fills(), Err(Error::Poisoned));
     assert!(one.lock_file().generation().poisoned);
@@ -370,7 +378,9 @@ fn what_is_leased_is_spared_by_a_mending() {
                     *noted.borrow_mut() = true;
                     std::panic::resume_unwind(Box::new("it died"));
                 },
-                || drop(put(&mut dies, 1, 99, 20_000)),
+                || {
+                    put(&mut dies, 1, 99, 20_000);
+                },
             )
         }));
         if !*died.borrow() {
