@@ -445,10 +445,9 @@ fn damage(world: &mut World, root: Option<u64>) -> bool {
     let mut process = world.machine.process();
     let mut data = process.data().expect("there is data");
     data.write(page * u64::from(PAGE) + 64, &[0x5A; 32]).expect("it is written");
-    // A refusal asked for and not come to yet comes to this sync, which leaves what it was given to the next.
-    if data.sync().is_err() {
-        data.sync().expect("it is synced");
-    }
+    // Each refusal asked for and not come to yet comes to one of these syncs, which leaves what it was given to the next.
+    let synced = (0..16).any(|_| data.sync().is_ok());
+    assert!(synced, "it is synced");
     true
 }
 
