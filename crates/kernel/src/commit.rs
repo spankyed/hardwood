@@ -46,12 +46,12 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use hardwood_format::PageNumber;
 use hardwood_format::file::Database;
 use hardwood_format::hash::Blake3;
 use hardwood_format::journal::{Kind, Op, Record};
 use hardwood_format::leaf::Spill;
 use hardwood_format::seq::Seq;
+use hardwood_format::{Malformed, PageNumber};
 
 use crate::journal::{self, Journal, Place};
 use crate::lockfile::{LEASES, LockFile, WAKE, Words};
@@ -1199,11 +1199,14 @@ impl<S: System> Hold<S> {
 
     /// What has been filled into a lease, as a value that lies in pages of its own: `len` bytes of it, from its first page,
     /// synced and then read back and hashed. What a write links with [`Db::link`](tree::Db::link), in a commit that ends
-    /// the lease.
+    /// the lease. Its last page is read to its end, since a value's pages are filled out with zeros past it
+    /// (`format::leaf::Spill`); what is leased past that page is no part of it, and is free once the lease ends.
     ///
     /// # Errors
     ///
-    /// [`Error::Poisoned`] if the sync fails, as any of the data file does; what reading it back refuses.
+    /// [`Error::Poisoned`] if the sync fails, as any of the data file does; what reading it back refuses; and
+    /// [`tree::Error::NotTheTree`] as [`Error::Tree`] if a byte of its last page past `len` is not zero: what was filled
+    /// past `len` there, which no value is.
     ///
     /// # Panics
     ///
@@ -1221,6 +1224,11 @@ impl<S: System> Hold<S> {
             store.read_spilled(lease.first, at, piece).map_err(tree::Error::from)?;
             hashing.update(piece);
             at += piece.len() as u64;
+        }
+        let mut tail = alloc::vec![0; usize::try_from(len.next_multiple_of(size) - len).expect("less than a page")];
+        store.read_spilled(lease.first, len, &mut tail).map_err(tree::Error::from)?;
+        if tail.iter().any(|byte| *byte != 0) {
+            return Err(Error::Tree(tree::Error::NotTheTree(Malformed::Reserved)));
         }
         Ok(Spill { len, page: lease.first, hash: hashing.finish_128(), head: false })
     }
