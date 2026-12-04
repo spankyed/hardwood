@@ -3739,7 +3739,7 @@ mod tests {
     }
 
     /// And to its own in turn while it is a branch of one: the first branch of more than one is the root, and holds
-    /// the root's fence, though it was kept as a page under a branch that gave way.
+    /// the root's fence, though it was kept as a page under a branch of one, itself kept as a page.
     #[test]
     fn a_branch_a_root_gives_way_to_through_a_branch_of_one_holds_the_root_s_fence() {
         let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
@@ -3749,16 +3749,21 @@ mod tests {
         }
         db.commit().expect("it is committed");
         let (entries, level) = root_entries(&mut db);
-        assert!(level >= 3, "a tree of four levels or more");
-        let Node::Page(last) = &entries.last().expect("it has entries").1 else { panic!("a branch read has pages") };
+        assert!(level >= 3 && entries.len() > 1, "a tree of four levels or more");
+        let (separator, last) = entries.last().expect("it has entries").clone();
+        let Node::Page(last) = last else { panic!("a branch read has pages under it") };
         let (under, _) = entries_of(&mut db, &last.child, level);
         assert!(under.len() > 1, "the last branch has more than one");
         let from = under.last().expect("it has entries").0.clone();
-        db.begin().expect("it begins");
-        for key in (0..30_000_u32).map(u32::to_be_bytes).take_while(|key| key[..] < from[..]) {
-            assert_eq!(db.delete(b"t", &key), Ok(true));
-        }
-        db.commit().expect("it is committed");
+        let delete = |db: &mut Db<Memory>, from: &[u8], to: &[u8]| {
+            db.begin().expect("it begins");
+            let keys = (0..30_000_u32).map(u32::to_be_bytes).filter(|key| key[..] >= *from && key[..] < *to);
+            keys.for_each(|key| assert_eq!(db.delete(b"t", &key), Ok(true)));
+            db.commit().expect("it is committed");
+        };
+        // The last branch left one, which is committed so, and then all before it.
+        delete(&mut db, &separator, &from);
+        delete(&mut db, &[], &separator);
         let (entries, under) = root_entries(&mut db);
         assert_eq!(under, level - 2, "the root gave way twice");
         assert!(entries.len() > 1 && entries[0].0.is_empty(), "its first separator is the root's fence");
