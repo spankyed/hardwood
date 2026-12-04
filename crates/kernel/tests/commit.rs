@@ -154,6 +154,57 @@ fn a_write_more_than_a_record_holds_is_refused_and_one_that_fits_exactly_is_made
     assert_eq!(get(&mut hold, b"k").map(|value| value.len()), Some(fits));
 }
 
+/// The kinds of the records of the transaction committed as `seq`, in order, as read from the journal's files: its
+/// parts and then its commit, and not the seal of a segment it went on past.
+fn records_of(machine: &Machine, seq: Seq) -> Vec<Kind> {
+    let mut process = machine.process();
+    let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    let mut reading = journal.read();
+    let mut since = Vec::new();
+    while let Some((_, record)) = reading.next(&mut process).expect("the system answers") {
+        match record.kind {
+            Kind::Commit { seq: said, .. } if said == seq => {
+                since.push(record.kind);
+                return since;
+            }
+            Kind::Part => since.push(record.kind),
+            Kind::Seal { .. } => {}
+            _ => since.clear(),
+        }
+    }
+    panic!("commit {seq:?} is not recorded")
+}
+
+/// A transaction is cut into more records only where its operations do not fit in one: of many small operations, or of
+/// one that fills a record to its last byte, it is one record, its commit, with no part before it.
+#[test]
+fn a_transaction_that_fits_in_a_record_is_one_record() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    // The tree is made first: its making is an operation too.
+    hold.transact(|db| db.put(b"t", b"a", b"0")).expect("it is committed");
+    // As in the write that fits exactly above: a header, a commit's fields and one put.
+    let fits = Record::MOST - 40 - 24 - (1 + 5 + 5 + 4);
+    let (exactly, _) = hold.transact(|db| db.put(b"t", b"k", &vec![2; fits])).expect("it is committed");
+    // About two thirds of a record, in two thousand operations.
+    let (many, ()) = hold
+        .transact(|db| (0..2000_u32).try_for_each(|n| db.put(b"t", &n.to_be_bytes(), &[3; 300]).map(|_| ())))
+        .expect("it is committed");
+    for seq in [exactly, many] {
+        let kinds = records_of(&machine, seq);
+        assert!(matches!(kinds[..], [Kind::Commit { .. }]), "{seq:?}: {kinds:?}");
+    }
+    // One more operation than a record holds is two records: a part, then the commit.
+    let (over, ()) = hold
+        .transact(|db| {
+            db.put(b"t", b"k", &vec![4; fits])?;
+            db.put(b"t", b"j", b"1").map(|_| ())
+        })
+        .expect("it is committed");
+    let kinds = records_of(&machine, over);
+    assert!(matches!(kinds[..], [Kind::Part, Kind::Commit { .. }]), "{kinds:?}");
+}
+
 #[test]
 fn what_a_hold_and_its_errors_say_of_themselves() {
     let machine = Machine::new();
