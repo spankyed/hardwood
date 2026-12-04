@@ -3541,7 +3541,15 @@ impl<F: File> Db<F> {
     /// Under a `root` that is left one child that holds anything, the root gives way to it, and it to its own while it
     /// has one ([`Db::write_tree`]): what it gives way to is read to be written again only if it is a branch whose first
     /// separator is not the root's fence, which is of no bytes. One that gives way to a leaf is not written at all.
+    ///
+    /// And the first under a branch that was itself fenced anew, kept as a page, is read in too, and so on down: its
+    /// first separator is its parent's, which has changed.
     fn refence(&mut self, node: &mut Node, level: u8, root: bool) -> Result<(), Error> {
+        self.refence_if(node, level, root, false)
+    }
+
+    /// [`Db::refence`], of a node `fenced_anew` if its first separator is to change.
+    fn refence_if(&mut self, node: &mut Node, level: u8, root: bool, fenced_anew: bool) -> Result<(), Error> {
         let Node::Branch(entries, _) = node else { return Ok(()) };
         if level < 3 {
             // What is under it is leaves, which hold no fence.
@@ -3557,17 +3565,19 @@ impl<F: File> Db<F> {
                     Rc::make_mut(entries)[first].1 = self.load(&child, level - 1)?;
                 }
             }
-            return self.refence(&mut Rc::make_mut(entries)[first].1, level - 1, true);
+            let anew = first > 0 || fenced_anew;
+            return self.refence_if(&mut Rc::make_mut(entries)[first].1, level - 1, true, anew);
         }
-        if let Some(first) = first.filter(|first| *first > 0)
+        if let Some(first) = first.filter(|first| *first > 0 || fenced_anew)
             && let Node::Page(under) = &entries[first].1
         {
             let child = under.child;
             Rc::make_mut(entries)[first].1 = self.load(&child, level - 1)?;
         }
         if entries.iter().any(|(_, child)| !matches!(child, Node::Page(_))) {
-            for (_, child) in Rc::make_mut(entries).iter_mut() {
-                self.refence(child, level - 1, false)?;
+            for (at, (_, child)) in Rc::make_mut(entries).iter_mut().enumerate() {
+                let anew = first == Some(at) && (at > 0 || fenced_anew);
+                self.refence_if(child, level - 1, false, anew)?;
             }
         }
         Ok(())
@@ -4093,6 +4103,101 @@ mod tests {
         let Node::Page(first) = &entries[0].1 else { panic!("a branch read has pages under it") };
         let below = entries_of(&mut db, &first.child, level);
         assert!(fenced(&mut db, below));
+    }
+
+    /// A key of 1,200 bytes the same and then the four of `key`: its separators are as long, so a branch holds few
+    /// and a tree of a few thousand keys is tall.
+    fn long(key: u32) -> Vec<u8> {
+        let mut long = vec![0x41; 1200];
+        long.extend_from_slice(&key.to_be_bytes());
+        long
+    }
+
+    /// A tree of seven levels or more, of 40,000 long keys.
+    fn tall() -> Db<Memory> {
+        let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
+        db.begin().expect("it begins");
+        for key in 0..40_000 {
+            db.put(b"t", &long(key), &[7; 8]).expect("it is put");
+        }
+        db.commit().expect("it is committed");
+        assert!(root_entries(&mut db).1 >= 6, "a tree of seven levels or more");
+        db
+    }
+
+    /// Delete, in one write, every long key from `from` and before `to`.
+    fn delete_long(db: &mut Db<Memory>, from: &[u8], to: Option<&[u8]>) {
+        db.begin().expect("it begins");
+        let keys = (0..40_000).map(long).filter(|key| key[..] >= *from && to.is_none_or(|to| key[..] < *to));
+        keys.for_each(|key| assert_eq!(db.delete(b"t", &key), Ok(true)));
+        db.commit().expect("it is committed");
+    }
+
+    /// The branch `depth` first entries down from the root, read from the file, and the level under it.
+    fn first_down(db: &mut Db<Memory>, depth: usize) -> (Vec<(Bytes, Node)>, u8) {
+        let (mut entries, mut level) = root_entries(db);
+        for _ in 0..depth {
+            let Node::Page(first) = &entries[0].1 else { panic!("a branch read has pages under it") };
+            (entries, level) = entries_of(db, &first.child, level);
+        }
+        (entries, level)
+    }
+
+    /// Down the first entries from the root to the leaves, each branch's first separator is the one its parent holds
+    /// for it, and the root's is of no bytes. Say how many branches under the root it held to that.
+    fn fenced_down(db: &mut Db<Memory>) -> usize {
+        let (mut entries, mut level) = root_entries(db);
+        assert!(entries[0].0.is_empty(), "the root's first separator is its fence");
+        let mut depth = 0;
+        while level > 1 {
+            let Node::Page(first) = &entries[0].1 else { panic!("a branch read has pages under it") };
+            let (under, below) = entries_of(db, &first.child, level);
+            assert_eq!(
+                under[0].0, entries[0].0,
+                "{depth} down: a branch's first separator is the one its parent holds"
+            );
+            (entries, level, depth) = (under, below, depth + 1);
+        }
+        depth
+    }
+
+    /// A root gives way to a branch that was not first: the root's fence is that branch's, and every first branch under
+    /// it, kept as a page, is written again to hold it.
+    #[test]
+    fn a_root_gives_way_and_the_branches_down_its_first_entries_hold_the_root_s_fence() {
+        let mut db = tall();
+        let (entries, level) = root_entries(&mut db);
+        delete_long(&mut db, &[], Some(&entries[1].0));
+        assert!(root_entries(&mut db).1 < level, "the root gave way");
+        assert!(fenced_down(&mut db) >= 4);
+    }
+
+    /// A root gives way to a branch that was not first, and it to its own first: the second is fenced anew though it was
+    /// first, and so is each first branch under it.
+    #[test]
+    fn a_root_gives_way_twice_and_the_branches_down_its_first_entries_hold_the_root_s_fence() {
+        let mut db = tall();
+        let (entries, level) = root_entries(&mut db);
+        let (under, _) = {
+            let Node::Page(second) = &entries[1].1 else { panic!("a branch read has pages under it") };
+            entries_of(&mut db, &second.child, level)
+        };
+        delete_long(&mut db, &under[1].0, None);
+        delete_long(&mut db, &[], Some(&entries[1].0));
+        assert!(root_entries(&mut db).1 < level - 1, "the root gave way twice");
+        assert!(fenced_down(&mut db) >= 3);
+    }
+
+    /// Under a root that does not give way, a branch whose first child comes to hold nothing: the branch after it, and
+    /// every first branch under that, is written again to hold the fence, at each depth it is done at.
+    #[test]
+    fn a_branch_that_comes_first_and_the_branches_down_its_first_entries_hold_the_fence() {
+        for depth in 1..=3 {
+            let mut db = tall();
+            let (entries, _) = first_down(&mut db, depth);
+            delete_long(&mut db, &[], Some(&entries[1].0));
+            assert!(fenced_down(&mut db) >= 5, "{depth}");
+        }
     }
 
     /// A branch that was first, and is, is kept as it lies when a write changes only what is after it.
