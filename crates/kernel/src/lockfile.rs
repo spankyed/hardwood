@@ -53,7 +53,7 @@ use crate::journal::Place;
 use crate::system::Shared;
 
 /// What word 0 holds once the memory is laid out: `hwlock`, then the layout's version in the last two bytes.
-pub const LAYOUT: u64 = u64::from_le_bytes(*b"hwlock\x01\x00");
+pub const LAYOUT: u64 = u64::from_le_bytes(*b"hwlock\x02\x00");
 
 const DATABASE: usize = 1;
 const GENERATION: usize = 3;
