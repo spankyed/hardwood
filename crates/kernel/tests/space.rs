@@ -103,7 +103,7 @@ fn what_is_held_out_is_free_and_not_given() {
         let mut free: Vec<bool> = (0..40).map(|_| draw(3) > 0).collect();
         free.iter().enumerate().filter(|(_, free)| **free).for_each(|(page, _)| space.give((page as u64, 1)));
         for _ in 0..3 {
-            let mut leased = vec![false; 60];
+            let mut leased = [false; 60];
             let leases: Vec<(u64, u64)> = (0..draw(4)).map(|_| (draw(45), 1 + draw(8))).collect();
             leases
                 .iter()
