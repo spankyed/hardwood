@@ -59,10 +59,16 @@ pub struct Walked {
 /// What the content hash is a sum of, written here from what the kernel says it is and not by calling it: the
 /// hash of a key's length as eight bytes, the key and the value, as a number.
 fn lift(key: &[u8], value: &[u8]) -> u128 {
+    // A value longer than a cell of the smallest page may hold is there by its own hash, and the top bit of the length
+    // says that it is.
+    let (length, hashed) = match value.len() > 1024 {
+        true => (key.len() as u64 | 1 << 63, Some(Blake3::of(value))),
+        false => (key.len() as u64, None),
+    };
     let mut hash = Blake3::new();
-    hash.update(&(key.len() as u64).to_le_bytes());
+    hash.update(&length.to_le_bytes());
     hash.update(key);
-    hash.update(value);
+    hash.update(hashed.as_ref().map_or(value, |hashed| hashed.as_slice()));
     u128::from_le_bytes(hash.finish_128())
 }
 
