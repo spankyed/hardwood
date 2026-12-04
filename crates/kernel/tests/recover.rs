@@ -5,11 +5,13 @@
 
 use std::collections::BTreeMap;
 
+use hardwood_format::file::Header;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Durability, Error, Hold};
-use hardwood_kernel::journal::{LEAST, Place};
+use hardwood_kernel::journal::{self, LEAST, Place};
+use hardwood_kernel::store;
 use hardwood_kernel::system::{File, System};
-use hardwood_kernel::tree::At;
+use hardwood_kernel::tree::{self, At};
 use hardwood_sim::machine::{Machine, Name, Process};
 
 const WHICH: [u8; 16] = *b"a database's own";
@@ -291,4 +293,61 @@ fn a_maker_that_dies_at_any_call_leaves_a_database_that_opens_or_is_made_again()
         }
     }
     assert!(made > 0 && not > 0, "{made} made, {not} made again");
+}
+
+/// What is there and is not a database not yet made is not made over: a data file that does not read, whatever of it is
+/// changed, and one that is gone or whose header is zeros beside a journal with records. Nothing of it is touched.
+#[test]
+fn what_is_there_is_not_made_over() {
+    let database = || {
+        let machine = Machine::new();
+        let (hold, _) = committed(&machine, 2, 0, 300);
+        drop(hold);
+        machine.restart(0);
+        machine
+    };
+    let made_over = |machine: &Machine, at: &str| {
+        let names = machine.names();
+        let before: Vec<_> = names.iter().map(|name| machine.bytes(*name)).collect();
+        let refused = Hold::make(machine.process(), PAGE, [9; 16], LEAST, 1).map(|_| ());
+        let after: Vec<_> = names.iter().map(|name| machine.bytes(*name)).collect();
+        assert!(before == after && machine.names() == names, "{at}: something is not as it was: {refused:?}");
+        refused.expect_err("it is not made over")
+    };
+    for byte in 0..Header::BYTES as u64 {
+        let machine = database();
+        let mut data = machine.process().data().expect("it is there");
+        let mut was = [0];
+        data.copy_out(byte, &mut was).expect("it is read");
+        data.write(byte, &[was[0] ^ 0x10]).expect("it is written");
+        let refused = made_over(&machine, &format!("byte {byte}"));
+        assert!(matches!(refused, Error::Tree(tree::Error::Store(store::Error::NotADatabase(_)))), "{refused:?}");
+    }
+    let machine = database();
+    let refused = made_over(&machine, "whole");
+    assert_eq!(refused, Error::Tree(tree::Error::Store(store::Error::NotEmpty)));
+    // The header's sector read as zeros, with pages and a journal past it.
+    let machine = database();
+    let mut data = machine.process().data().expect("it is there");
+    data.write(0, &[0; Header::BYTES]).expect("it is written");
+    assert_eq!(made_over(&machine, "zeros"), Error::Journal(journal::Error::Used(0)));
+}
+
+/// A recovery from the empty database lays everything out in the file there is: however many there are, with no checkpoint
+/// between, the file is no longer than it was.
+#[test]
+fn a_recovery_from_the_empty_database_lays_out_the_file_again() {
+    let machine = Machine::new();
+    let (hold, _) = committed(&machine, 40, 0, 900);
+    drop(hold);
+    let mut lengths = Vec::new();
+    for round in 0..6 {
+        machine.restart(round);
+        let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+        assert_eq!(opened.lock_file().checkpoints(), (Seq::NONE, Seq::NONE));
+        opened.transact(|db| db.put(b"t", b"again", &[round as u8; 900]).map(|_| ())).expect("it is committed");
+        opened.sync().expect("it is synced");
+        lengths.push(machine.bytes(Name::Data).expect("it is there").len() / PAGE as usize);
+    }
+    assert!(lengths.iter().all(|pages| *pages == lengths[0]), "{lengths:?} pages");
 }

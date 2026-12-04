@@ -648,3 +648,47 @@ fn a_refused_move_of_a_cursor_is_told_from_any_other_failure() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A data file whose header does not read is not a database that is not there: it is another version's, or damaged, and
+/// opening it says so and leaves every file as it was.
+#[test]
+fn a_database_whose_header_does_not_read_is_refused_and_left_as_it_was() {
+    let files = |dir: &PathBuf| -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .expect("it is listed")
+            .map(|entry| entry.expect("it is there"))
+            .map(|entry| entry.file_name().into_string().expect("a name of ours"))
+            .filter(|name| name == "data" || name.starts_with("journal-"))
+            .map(|name| (name.clone(), std::fs::read(dir.join(&name)).expect("it is read")))
+            .collect();
+        files.sort();
+        files
+    };
+    for at in [0, 8, 12, 20, 33] {
+        let dir = fresh(&format!("header-{at}"));
+        let db = Db::open(&dir).expect("it opens");
+        db.write(|tx| tx.put(b"t", b"k", b"v")).expect("it is committed");
+        drop(db);
+        let mut data = std::fs::read(dir.join("data")).expect("it is read");
+        data[at] ^= 1;
+        std::fs::write(dir.join("data"), &data).expect("it is written");
+        let before = files(&dir);
+        let opened = Db::open(&dir).map(|_| ());
+        assert!(opened.is_err(), "byte {at}: it opened");
+        assert!(files(&dir) == before, "byte {at}: a file is not as it was: {opened:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // And a data file that is gone, beside a journal with commits in it.
+    let dir = fresh("header-gone");
+    let db = Db::open(&dir).expect("it opens");
+    db.write(|tx| tx.put(b"t", b"k", b"v")).expect("it is committed");
+    drop(db);
+    std::fs::remove_file(dir.join("data")).expect("it is removed");
+    let before = files(&dir);
+    let opened = Db::open(&dir).map(|_| ());
+    assert!(opened.is_err(), "it opened");
+    let journal =
+        |files: Vec<(String, Vec<u8>)>| files.into_iter().filter(|(name, _)| name != "data").collect::<Vec<_>>();
+    assert!(journal(files(&dir)) == journal(before), "the journal is not as it was: {opened:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
