@@ -18,7 +18,8 @@
 //!   leftmost spine;
 //! - what a parent says is under a child is under it: how many keys, what they hash to, and the sum and the
 //!   least and greatest of the fields the tree keeps those of;
-//! - bytes in pages of their own, a big value or the rest of a long key, hash to what their cell says;
+//! - bytes in pages of their own, a big value or the rest of a long key, hash to what their cell says, and of a value
+//!   with a head, the head is whole, of that length and hash, and lists runs that hold it;
 //! - no page is reached twice.
 //!
 //! **And of the file as a whole** ([`accounted`]): every page is exactly one of the file's own, reached from the
@@ -30,6 +31,7 @@ use hardwood_format::branch::{Branch, Child};
 use hardwood_format::catalog::{self, Field, Layout};
 use hardwood_format::file;
 use hardwood_format::hash::Blake3;
+use hardwood_format::head::Head;
 use hardwood_format::leaf::{Leaf, Part};
 use hardwood_format::page::{self, Kind};
 
@@ -155,20 +157,30 @@ impl<'f> Walk<'f> {
     fn whole(&mut self, before: &[u8], part: &Part<'_>, what: &str) -> Result<Vec<u8>, String> {
         let mut bytes = [before, part.here].concat();
         if let Some(spill) = part.rest {
-            let pages = spill.len.div_ceil(self.page as u64);
-            let run = self.pages(spill.page.get(), pages, what)?;
+            let at = spill.page.get();
+            let runs: Vec<(u64, u64)> = if spill.head {
+                let page = self.pages(at, 1, "a big value's head")?;
+                let head = Head::read(page).map_err(|why| format!("the head of {what} at page {at}: {why}"))?;
+                if (head.len(), head.hash()) != (spill.len, spill.hash) {
+                    return Err(format!("the head at page {at} is of another length or hash than its cell says"));
+                }
+                head.runs().map(|run| (run.page.get(), run.pages)).collect()
+            } else {
+                vec![(at, spill.len.div_ceil(self.page as u64))]
+            };
+            let mut run = Vec::new();
+            for (first, pages) in runs {
+                run.extend_from_slice(self.pages(first, pages, what)?);
+                self.found.spilled += pages;
+                self.found.runs.push((first, pages));
+            }
             let spilled = &run[..spill.len as usize];
             if Blake3::of(spilled) != spill.hash {
-                return Err(format!("{what} at page {} does not hash to what its cell says", spill.page.get()));
+                return Err(format!("{what} at page {at} does not hash to what its cell says"));
             }
             if run[spill.len as usize..].iter().any(|byte| *byte != 0) {
-                return Err(format!(
-                    "{what} at page {} is not followed by zeros to the end of its last page",
-                    spill.page.get()
-                ));
+                return Err(format!("{what} at page {at} is not followed by zeros to the end of its last page"));
             }
-            self.found.spilled += pages;
-            self.found.runs.push((spill.page.get(), pages));
             bytes.extend_from_slice(spilled);
         }
         Ok(bytes)

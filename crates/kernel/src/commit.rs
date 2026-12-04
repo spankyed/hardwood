@@ -1213,7 +1213,7 @@ impl<S: System> Hold<S> {
         let mut bytes = alloc::vec![0; usize::try_from(len).expect("it was written")];
         let store = self.tree.store_mut();
         store.read_spilled(lease.first, 0, &mut bytes).map_err(tree::Error::from)?;
-        Ok(Spill { len, page: lease.first, hash: Blake3::of(&bytes) })
+        Ok(Spill { len, page: lease.first, hash: Blake3::of(&bytes), head: false })
     }
 
     /// End a lease: what it held is free again, if nothing was linked to it. Nothing of the session is asked, so a process

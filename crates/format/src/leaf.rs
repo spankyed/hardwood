@@ -13,7 +13,7 @@
 //!
 //! | bytes | holds |
 //! | --- | --- |
-//! | 0 | bit 0: the key goes on elsewhere. Bit 1: the value is elsewhere. The rest zero |
+//! | 0 | bit 0: the key goes on elsewhere. Bit 1: the value is elsewhere. Bit 2: the value is elsewhere and has a head ([`crate::head`]). The rest zero |
 //! | 1..3 | how many bytes of the key are here |
 //! | 3..5 | how many bytes of the value are here: none, if it is elsewhere |
 //! | then | those bytes of the key; a [`Spill`] for the rest of it, if it goes on; and those bytes of the value, or a [`Spill`] for all of it |
@@ -48,18 +48,23 @@ const CELL: usize = 5;
 
 const KEY_SPILLS: u8 = 1 << 0;
 const VALUE_SPILLS: u8 = 1 << 1;
+const VALUE_HAS_HEAD: u8 = 1 << 2;
 
 /// Bytes that lie in pages of their own: all of a big value, or what of a long key a cell does not hold.
 ///
-/// They are `len` bytes in whole pages one after another from `page`, the last page filled out with zeros.
+/// They are `len` bytes in whole pages one after another from `page`, the last page filled out with zeros; or, of a
+/// value that has a head, in the runs the head at `page` lists.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Spill {
     /// How many bytes there are.
     pub len: u64,
-    /// The first page they lie in.
+    /// The first page they lie in, or their head.
     pub page: PageNumber,
     /// What they hash to.
     pub hash: Hash128,
+    /// Whether `page` is their head, which says where they lie ([`crate::head`]): a value appended to has one,
+    /// and a key never does. The cell says so, and not these bytes.
+    pub head: bool,
 }
 
 impl Spill {
@@ -82,7 +87,7 @@ impl Spill {
         len.copy_from_slice(&from[..8]);
         page.copy_from_slice(&from[8..14]);
         hash.copy_from_slice(&from[14..]);
-        Spill { len: u64::from_le_bytes(len), page: PageNumber::from_bytes(page), hash }
+        Spill { len: u64::from_le_bytes(len), page: PageNumber::from_bytes(page), hash, head: false }
     }
 }
 
@@ -147,7 +152,7 @@ impl Limits {
     /// elsewhere only from all that may be here.
     pub(crate) fn takes_key(&self, key: &Part<'_>) -> bool {
         match key.rest {
-            Some(rest) => key.here.len() == self.key && rest.is_one(),
+            Some(rest) => key.here.len() == self.key && rest.is_one() && !rest.head,
             None => key.here.len() <= self.key,
         }
     }
@@ -169,8 +174,8 @@ pub enum Refused {
     /// The page has no room for it.
     Full,
     /// It is not a cell a leaf may hold: more of a key or of a value than a cell may have, a key that goes on
-    /// elsewhere from a cell that is not full of it, a value elsewhere that a cell could hold, or a spill of no
-    /// bytes or in the file's first page.
+    /// elsewhere from a cell that is not full of it or with a head, a value elsewhere that a cell could hold, or a
+    /// spill of no bytes or in the file's first page.
     NotACell,
     /// The prefix is longer than a prefix may be.
     PrefixTooLong,
@@ -230,7 +235,11 @@ impl<'p> Writer<'p> {
         let begins = self.low - (cell.bytes() - 2);
         let mut at = begins;
         let flags = if cell.key.rest.is_some() { KEY_SPILLS } else { 0 }
-            | if cell.value.rest.is_some() { VALUE_SPILLS } else { 0 };
+            | match cell.value.rest {
+                Some(Spill { head: true, .. }) => VALUE_SPILLS | VALUE_HAS_HEAD,
+                Some(_) => VALUE_SPILLS,
+                None => 0,
+            };
         self.page[at] = flags;
         self.page[at + 1..at + 3].copy_from_slice(&(cell.key.here.len() as u16).to_le_bytes());
         self.page[at + 3..at + 5].copy_from_slice(&(cell.value.here.len() as u16).to_le_bytes());
@@ -361,7 +370,7 @@ impl<'p> Leaf<'p> {
     /// slots; [`Malformed::OverLimit`] if it holds more of a key or of a value than a cell may;
     /// [`Malformed::Reserved`] if it says what no cell says: a flag there is not, a key that goes on from a cell
     /// not full of it, a value elsewhere that is also here or that a cell could hold, a spill of no bytes or in
-    /// the file's first page.
+    /// the file's first page, a head for a value that is not elsewhere.
     pub fn cell(&self, nth: usize) -> Result<Cell<'p>, Malformed> {
         let page = self.page;
         if nth >= self.len() {
@@ -373,7 +382,9 @@ impl<'p> Leaf<'p> {
         }
         let head = page.get(begins..begins + CELL).ok_or(Malformed::OutOfPage)?;
         let flags = head[0];
-        if flags & !(KEY_SPILLS | VALUE_SPILLS) != 0 {
+        if flags & !(KEY_SPILLS | VALUE_SPILLS | VALUE_HAS_HEAD) != 0
+            || (flags & VALUE_HAS_HEAD != 0 && flags & VALUE_SPILLS == 0)
+        {
             return Err(Malformed::Reserved);
         }
         let (key_here, value_here) = (usize::from(u16_at(head, 1)), usize::from(u16_at(head, 3)));
@@ -395,7 +406,10 @@ impl<'p> Leaf<'p> {
             Ok(Part { here: bytes, rest })
         };
         let key = part(key_here, flags & KEY_SPILLS != 0)?;
-        let value = part(value_here, flags & VALUE_SPILLS != 0)?;
+        let mut value = part(value_here, flags & VALUE_SPILLS != 0)?;
+        if let Some(rest) = &mut value.rest {
+            rest.head = flags & VALUE_HAS_HEAD != 0;
+        }
         let cell = Cell { key, value };
         if limits.takes(&cell) { Ok(cell) } else { Err(Malformed::Reserved) }
     }
@@ -412,6 +426,7 @@ mod tests {
         len: 0x0102_0304_0506,
         page: PageNumber::new(0x0A0B_0C0D_0E0F).expect("it is within 48 bits"),
         hash: [0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF],
+        head: false,
     };
 
     /// A page of 109 bytes, which no file has, so that all of it can be read here. A cell of it holds at most
@@ -552,6 +567,7 @@ mod tests {
         let small = Some(Spill { len: 27, ..ELSEWHERE });
         let of_nothing = Some(Spill { len: 0, ..ELSEWHERE });
         let in_the_header = Some(Spill { page: PageNumber::new(0).expect("it is"), ..ELSEWHERE });
+        let headed = Some(Spill { head: true, ..ELSEWHERE });
         let key = Part::whole(b"k");
         let no_cells = [
             ("more of a key than a cell may hold", Cell { key: Part::whole(&long[..14]), value: Part::whole(b"") }),
@@ -561,6 +577,7 @@ mod tests {
             ("a key that goes on from a cell not full of it", Cell { key: Part { here: b"k", rest }, value: key }),
             ("a spill of nothing", Cell { key, value: Part { here: b"", rest: of_nothing } }),
             ("a spill in the file's first page", Cell { key, value: Part { here: b"", rest: in_the_header } }),
+            ("a key with a head", Cell { key: Part { here: &long[..13], rest: headed }, value: key }),
         ];
         for (what, no_cell) in no_cells {
             assert_eq!(writer.push(&no_cell), Err(Refused::NotACell), "{what}");
@@ -574,6 +591,32 @@ mod tests {
         writer.finish();
         assert_eq!(Leaf::whole(&page).expect("it is a leaf").len(), 1);
         assert_eq!(Writer::new(&mut [0; 19], Seq::NONE, b"").err(), Some(Refused::Full));
+    }
+
+    /// A value with a head is a value elsewhere whose cell says so in its third bit, and the bit is read back. It says
+    /// nothing of a value that is not elsewhere.
+    #[test]
+    fn a_value_with_a_head_is_told_by_the_third_bit_of_its_cell() {
+        let mut page = [0; PAGE];
+        let mut writer = Writer::new(&mut page, Seq::NONE, b"").expect("it has room");
+        let headed = Spill { head: true, ..ELSEWHERE };
+        let cell = Cell { key: Part::whole(b"k"), value: Part { here: b"", rest: Some(headed) } };
+        writer.push(&cell).expect("it has room");
+        writer.finish();
+        let begins = PAGE - (cell.bytes() - 2);
+        assert_eq!(page[begins], 0b110);
+        assert_eq!(Leaf::whole(&page).and_then(|leaf| leaf.cell(0)), Ok(cell));
+        // Without it, the same bytes are the value as it lies.
+        let mut plain = page;
+        plain[begins] = 0b010;
+        let plain = sealed(plain);
+        assert_eq!(Leaf::whole(&plain).and_then(|leaf| leaf.cell(0)).map(|cell| cell.value.rest), Ok(Some(ELSEWHERE)));
+        // A head for a key, or for a value that is here, is no cell.
+        for flags in [0b100, 0b101] {
+            let mut odd = page;
+            odd[begins] = flags;
+            assert!(Leaf::open(&sealed(odd)).and_then(|leaf| leaf.cell(0)).is_err(), "{flags:#b}");
+        }
     }
 
     /// With its checksum made right again, so that what is wrong with it is what it is refused for.

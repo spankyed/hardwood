@@ -12,6 +12,7 @@
 //! - [`mod@file`]: the data file's header.
 //! - [`page`]: what every page begins with, and a page's number.
 //! - [`leaf`]: keys in order and what is under each.
+//! - [`head`]: where a value that has been appended to lies.
 //! - [`catalog`]: what the tree of named trees holds of each tree.
 //! - [`branch`]: separators in order, and the page each leads to with what is known of everything under it.
 //! - [`journal`]: a segment's header, and the records the segments hold.
@@ -23,6 +24,7 @@ pub mod branch;
 pub mod catalog;
 pub mod file;
 pub mod hash;
+pub mod head;
 pub mod journal;
 pub mod leaf;
 pub mod page;
@@ -30,7 +32,7 @@ pub mod seq;
 pub mod space;
 
 /// The version of every layout here together. A file that says another is refused.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// Why bytes are not what they were read as.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

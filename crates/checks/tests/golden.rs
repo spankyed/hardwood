@@ -121,10 +121,16 @@ fn the_bytes_of_a_leaf() {
         Cell { key: Part::whole(b"a"), value: Part::whole(b"one") },
         Cell {
             key: Part::whole(b"b"),
-            value: Part { here: &[], rest: Some(Spill { len: 5000, page: page_number(7), hash: [0x11; 16] }) },
+            value: Part {
+                here: &[],
+                rest: Some(Spill { len: 5000, page: page_number(7), hash: [0x11; 16], head: false }),
+            },
         },
         Cell {
-            key: Part { here: &long, rest: Some(Spill { len: 10, page: page_number(9), hash: [0x22; 16] }) },
+            key: Part {
+                here: &long,
+                rest: Some(Spill { len: 10, page: page_number(9), hash: [0x22; 16], head: false }),
+            },
             value: Part::whole(b"v"),
         },
     ];
@@ -479,7 +485,7 @@ mod journal {
         put(&mut record, 124, &[40, 0, 0, 0, 0, 0]); // from page 40
         put(&mut record, 130, &[0xCD; 16]); // which hash to this
         seal(&mut record);
-        let space = hardwood_format::leaf::Spill { len: 8192, page: page_number(40), hash: [0xCD; 16] };
+        let space = hardwood_format::leaf::Spill { len: 8192, page: page_number(40), hash: [0xCD; 16], head: false };
         let kind = Kind::Checkpoint {
             seq: Seq::new(2, 4),
             content: [0xAB; 16],

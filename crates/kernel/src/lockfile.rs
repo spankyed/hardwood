@@ -262,6 +262,7 @@ impl<S: Shared> LockFile<S> {
                 page: PageNumber::new(page & PAGE).expect("48 bits are a page number"),
                 len: word(15),
                 hash: whole(word(16), word(17)),
+                head: false,
             }),
         };
         Words {

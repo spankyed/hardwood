@@ -504,7 +504,7 @@ mod tests {
         }
     }
 
-    const ELSEWHERE: Spill = Spill { len: 9, page: page(3), hash: [7; 16] };
+    const ELSEWHERE: Spill = Spill { len: 9, page: page(3), hash: [7; 16], head: false };
 
     /// A prefix and two entries of the most an entry may be, each with a separator that goes on elsewhere and the
     /// widest summary, at every size a page is: what is written is what is read.

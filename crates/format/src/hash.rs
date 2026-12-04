@@ -15,7 +15,8 @@ pub type Hash128 = [u8; 16];
 
 const OUT: usize = 32;
 const BLOCK: usize = 64;
-const CHUNK: usize = 1024;
+/// How many bytes a chunk is: what a hash resumed before its last is given again ([`Blake3::resumed`]).
+pub const CHUNK: usize = 1024;
 
 const CHUNK_START: u32 = 1 << 0;
 const CHUNK_END: u32 = 1 << 1;
