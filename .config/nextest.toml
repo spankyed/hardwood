@@ -1,0 +1,7 @@
+# How nextest runs the tests. CI and `cargo xtask check` run them with `cargo test`; nextest is the nightly's, for the
+# mutants (`.github/workflows/nightly.yml`).
+
+# A mutant is caught by the first test that fails, and what is still running is stopped then: the longest checks take
+# minutes, and waiting them out for a mutant already caught is most of what a shard would spend.
+[profile.mutants]
+fail-fast = { max-fail = 1, terminate = "immediate" }
