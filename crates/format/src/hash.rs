@@ -148,6 +148,7 @@ impl Chunk {
                 (self.block, self.held) = ([0; BLOCK], 0);
             }
             let take = (BLOCK - self.held).min(input.len());
+            debug_assert!(take > 0, "what is full was closed, and there is more to take");
             self.block[self.held..self.held + take].copy_from_slice(&input[..take]);
             self.held += take;
             input = &input[take..];
@@ -206,6 +207,7 @@ impl Blake3 {
                 self.chunk = Chunk::new(self.chunk.counter + 1);
             }
             let take = (CHUNK - self.chunk.len()).min(input.len());
+            debug_assert!(take > 0, "what is full was closed, and there is more to take");
             self.chunk.update(&input[..take]);
             input = &input[take..];
         }

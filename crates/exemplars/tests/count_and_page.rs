@@ -6,8 +6,6 @@
 //! more, the same for a table of a thousand rows as for one of twenty thousand, where reading every row reads
 //! every leaf.
 
-#![cfg(unix)]
-
 use std::ops::Bound;
 
 use hardwood::{Db, Error, Row, Snap};
