@@ -5,8 +5,12 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
+use hardwood_format::seq::Seq;
+use hardwood_kernel::commit::{GIVES_BACK, Hold};
+use hardwood_kernel::journal::LEAST;
 use hardwood_kernel::tree::{At, Db, Error, MOVES};
 use hardwood_sim::Sim;
+use hardwood_sim::machine::{Machine, Process};
 
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u64 = 4096;
@@ -255,4 +259,115 @@ fn no_step_is_taken_where_it_would_leave_fewer_to_cut_than_it_moves() {
     assert!(db.ceiling().is_some());
     db.set_moves(1500);
     assert_eq!(db.ceiling(), None);
+}
+
+/// How many pages at or past `page` are not free.
+fn used_past(db: &Db<Sim>, page: u64) -> u64 {
+    let free: u64 = db.space().free().map(|(first, pages)| (first + pages).saturating_sub(first.max(page))).sum();
+    db.store().end() - page - free
+}
+
+/// A step whose commit finds no room below its ceiling with nothing across it, here for a value whose pages are to lie
+/// together and what is free below lies ten pages at a time, is followed by one with no more than half as many pages
+/// past its ceiling; and these end, with none taken.
+#[test]
+fn a_step_that_finds_no_room_with_nothing_across_its_ceiling_is_followed_by_one_half_as_large() {
+    let mut db = made();
+    db.set_moves(64);
+    // Values of ten pages, each with one of a page after it: dropped, they leave holes of ten pages.
+    for nth in 0..200_u32 {
+        committed(&mut db, |db| {
+            assert_eq!(db.put(b"tens", &nth.to_be_bytes(), &vec![1; 10 * PAGE as usize]), Ok(false));
+            assert_eq!(db.put(b"ones", &nth.to_be_bytes(), &vec![2; PAGE as usize]), Ok(false));
+        });
+    }
+    dropped(&mut db, b"tens");
+    committed(&mut db, |db| assert_eq!(db.put(b"long", b"v", &vec![3; 30 * PAGE as usize]), Ok(false)));
+    let before = read(&mut db);
+    let mut tried = Vec::new();
+    while let Some(ceiling) = db.ceiling() {
+        tried.push((ceiling, used_past(&db, ceiling)));
+        db.begin().expect("no write is open");
+        assert!(db.vacuum().expect("it is read") > 0);
+        match db.commit() {
+            Err(Error::NoRoom { .. }) => db.abort().expect("a write is open"),
+            other => panic!("{tried:?}: {other:?}"),
+        }
+        assert!(tried.len() < 8, "{tried:?}");
+    }
+    assert!(tried.len() >= 2 && tried[1].1 <= tried[0].1 / 2, "{tried:?}");
+    assert_eq!(read(&mut db), before);
+}
+
+/// No step where what is leased lies at or past where its ceiling would be: no step moves what is leased.
+#[test]
+fn no_step_is_taken_where_a_lease_reaches_the_ceiling() {
+    let mut db = with_a_hole(|db| rows(db, b"tail", 200, 0x30));
+    let ceiling = db.ceiling().expect("a step is to be taken");
+    let (first, pages) = db.space().free().find(|(first, pages)| first + pages > ceiling).expect("free past it");
+    let last = (first + pages - 1).max(ceiling);
+    db.hold_out(&[(last, 1)]).expect("it is held out");
+    assert_eq!(db.ceiling(), None);
+    db.hold_out(&[]).expect("it is let go");
+    assert_eq!(db.ceiling(), Some(ceiling));
+}
+
+/// Through a hold: rows low in the file, a large tree after them and rows after that, the large tree dropped; and a
+/// tree after those dropped too, if `ended`, so that free pages end the file. Its newest commit.
+fn held_with_a_hole(machine: &Machine, ended: bool) -> (Hold<Process>, Seq) {
+    let mut hold = Hold::make(machine.process(), PAGE as u32, WHICH, LEAST, 1).expect("it is made");
+    let rows = |hold: &mut Hold<Process>, tree: &'static [u8], rows: u32| {
+        hold.transact(|db| (0..rows).try_for_each(|key| db.put(tree, &key.to_be_bytes(), &[7; 1800]).map(|_| ())))
+            .expect("it is committed")
+    };
+    let gone = |hold: &mut Hold<Process>, tree: &'static [u8]| {
+        hold.transact(|db| db.drop_tree(tree).map(|_| ())).expect("it is committed");
+    };
+    rows(&mut hold, b"low", 200);
+    rows(&mut hold, b"hole", 1400);
+    rows(&mut hold, b"tail", 200);
+    gone(&mut hold, b"hole");
+    if ended {
+        // Longer than the hole, so that it lies past the end.
+        rows(&mut hold, b"end", 2000);
+        gone(&mut hold, b"end");
+    }
+    let mut newest = Seq::NONE;
+    for _ in 0..2 {
+        newest = hold.transact(|db| db.put(b"low", b"after", b"it").map(|_| ())).expect("it is committed").0;
+    }
+    (hold, newest)
+}
+
+/// A step a hold takes is a commit that says it maintains: a watch of what an index answers may pass it over.
+#[test]
+fn a_step_is_a_commit_that_maintains() {
+    let machine = Machine::new();
+    let (mut hold, newest) = held_with_a_hole(&machine, false);
+    assert!(hold.vacuum().expect("it is taken") > 0);
+    let changes = hold.changes(newest).expect("it is read").expect("the journal has them");
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].1.maintains());
+}
+
+/// A checkpoint takes a step; but not in a process whose last cut the system refused, since no cut would give back what
+/// it moves. The simulated file cuts nothing short.
+#[test]
+fn a_checkpoint_takes_a_step_unless_the_last_cut_was_refused() {
+    let newest = |hold: &mut Hold<Process>| {
+        hold.catch_up().expect("it follows");
+        hold.tree().seq(At::Newest).expect("it is there")
+    };
+    let machine = Machine::new();
+    let (mut hold, _) = held_with_a_hole(&machine, true);
+    let before = newest(&mut hold);
+    hold.checkpoint().expect("it is taken");
+    assert!(newest(&mut hold) > before, "a step was committed");
+    let machine = Machine::new();
+    let (mut hold, _) = held_with_a_hole(&machine, true);
+    let before = newest(&mut hold);
+    assert!(hold.tree().ceiling().is_some());
+    hold.give_back(GIVES_BACK).expect("it gives back");
+    hold.checkpoint().expect("it is taken");
+    assert_eq!(newest(&mut hold), before, "no step was committed");
 }
