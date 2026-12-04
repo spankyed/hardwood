@@ -186,6 +186,27 @@ fn a_staged_value_let_go_or_linked_gives_its_lease_back() {
 }
 
 #[test]
+fn a_lease_let_go_inside_a_write_is_ended_as_the_database_is_let_go() {
+    let dir = fresh("closed");
+    let db = Db::open(&dir).expect("it opens");
+    let mut staged = db.stage(5000).expect("it is staged");
+    staged.fill(&bytes(1, 5000)).expect("it is filled");
+    let sealed = staged.seal().expect("it is sealed");
+    let given_up = db.write(move |_| {
+        drop(sealed);
+        Err::<(), _>(Error::Reserved)
+    });
+    assert_eq!(given_up.map(|_| ()), Err(Error::Reserved));
+    drop(db);
+    // This process is the same, so nothing but its own letting go ends what it leased.
+    let db = Db::open(&dir).expect("it opens again");
+    let held: Vec<_> = (0..LEASES).map(|_| db.stage(5000).expect("every lease is there")).collect();
+    drop(held);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_sealed_value_is_linked_once() {
     let dir = fresh("once");
     let db = Db::open(&dir).expect("it opens");

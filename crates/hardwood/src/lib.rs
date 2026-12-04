@@ -490,13 +490,14 @@ struct Inner {
     wrote: Cell<bool>,
     /// What the last checkpoint a write took was refused with, if it was.
     checkpoint_failed: RefCell<Option<Error>>,
-    /// Leases of values let go while the database was in use, inside a write: ended when it is next free.
+    /// Leases of values let go while the database was in use, inside a write: ended as the next value is staged, or
+    /// as the database is let go.
     let_go: RefCell<Vec<Lease>>,
 }
 
 impl Inner {
-    /// End a lease of a value let go, now if the database is free and once it is if not. One a commit ended by
-    /// linking it is ended already, and nothing is done.
+    /// End a lease of a value let go: now if the database is free, and if not, as the next value is staged or the
+    /// database is let go. One a commit ended by linking it is ended already, and nothing is done.
     fn let_go(&self, lease: Lease) {
         match self.hold.try_borrow_mut() {
             Ok(mut hold) => {
@@ -642,8 +643,6 @@ impl Db {
                     tree::Error::NoWrite
                 })
             });
-            // What the write let go of staged values, whatever came of it.
-            self.inner.end_let_go(&mut self.inner.hold.borrow_mut());
             match made {
                 Ok((seq, answer)) => {
                     self.inner.wrote.set(true);
