@@ -3883,9 +3883,11 @@ mod tests {
         db.commit().expect("it is committed");
         let (entries, level) = root_entries(&mut db);
         assert!(level >= 2 && entries.len() > 2, "a tree of three levels or more");
-        // Everything under the root's first entry goes, and nothing under the rest is touched.
+        // Everything under the root's first entry goes, a key at a time, and nothing under the rest is read.
         db.begin().expect("it begins");
-        db.delete_range(b"t", &(Bound::Unbounded, Bound::Excluded(entries[1].0.clone()))).expect("they go");
+        for key in (0..2000_u32).map(u32::to_be_bytes).take_while(|key| key[..] < entries[1].0[..]) {
+            assert_eq!(db.delete(b"t", &key), Ok(true));
+        }
         db.commit().expect("it is committed");
         let (entries, level) = root_entries(&mut db);
         let Node::Page(first) = &entries[0].1 else { panic!("a branch read has pages under it") };
