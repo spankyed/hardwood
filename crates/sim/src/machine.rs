@@ -244,6 +244,25 @@ impl Machine {
         state.stored[at].as_mut().expect("named files are kept").file.refuse_next(crate::Call::Sync);
     }
 
+    /// The system writes back what is dirty of the file of this name, of its own accord, and fails, as Linux does:
+    /// some of it is written and the rest marked clean and given up on. It is told to each descriptor open now, by
+    /// that descriptor's next sync, and to none opened after.
+    ///
+    /// # Panics
+    ///
+    /// If there is no file of that name.
+    pub fn write_back_fails(&self, name: Name) {
+        let mut state = self.state();
+        let (at, syncing) = (state.names[&name], state.syncing);
+        let stored = state.stored[at].as_mut().expect("named files are kept");
+        stored.file.sync_as(Syncing::AsLinux);
+        stored.file.refuse_next(crate::Call::Sync);
+        let written = stored.file.sync();
+        assert!(written.is_err(), "a sync asked to be refused was not");
+        stored.file.sync_as(syncing);
+        stored.failures += 1;
+    }
+
     /// Refuse one call to a file whose name `of` says, of whatever kind the call is (a read, a write, a grow or a
     /// sync): the one with `after` such calls before it, counted from now over every file `of` says, those made
     /// later included. `None` takes that back, if it has not come yet. The file refuses it as it refuses any ([`Sim::refuse_next`](crate::Sim::refuse_next)). It
@@ -754,8 +773,9 @@ impl File for Descriptor {
         let Some(taken) = taken else {
             return self.machine.state().file(self.at).file.write(at, bytes);
         };
-        // What lies in the first `taken` sectors the write reaches is written; the process then dies.
-        let end = ((at / sector + taken as u64) * sector).min(at + bytes.len() as u64);
+        // What lies in the first `taken` sectors the write reaches is written; the process then dies. With none
+        // taken, a write that begins inside a sector would end before it begins: nothing of it is written.
+        let end = ((at / sector + taken as u64) * sector).clamp(at, at + bytes.len() as u64);
         let kept = (end - at) as usize;
         {
             let mut state = self.machine.state();

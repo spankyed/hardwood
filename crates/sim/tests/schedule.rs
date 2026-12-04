@@ -109,6 +109,34 @@ fn a_death_inside_a_write_tears_it_where_the_process_left_it() {
     assert!(torn, "no death tore a write");
 }
 
+/// So does one that begins inside a sector: with none of its sectors taken nothing of it is written, and what is
+/// before it in its first sector is as it was.
+#[test]
+fn a_death_inside_a_write_that_begins_inside_a_sector_tears_it_the_same() {
+    let (mut none, mut some) = (0, 0);
+    for seed in 0..300 {
+        let machine = Machine::new();
+        let writer: Part = Box::new(|process: &mut Process| {
+            let mut data = process.data().expect("made");
+            data.grow(4 * 512).expect("grown");
+            let _ = data.write(100, &[9; 3 * 512]);
+        });
+        let outcome = schedule::run(&machine, seed, Deaths::OneIn { one_in: 3, most: 1 }, vec![writer]);
+        let Some(bytes) = machine.bytes(Name::Data) else { continue };
+        assert_eq!(outcome.finding, None, "seed {seed}");
+        if bytes.len() < 4 * 512 || !matches!(outcome.ended.values().next(), Some(Ended::Died(_))) {
+            continue;
+        }
+        assert!(bytes[..100].iter().all(|byte| *byte == 0), "seed {seed}");
+        let written = bytes[100..].iter().take_while(|byte| **byte == 9).count();
+        assert!(bytes[100 + written..].iter().all(|byte| *byte == 0), "seed {seed}");
+        assert!(written == 0 || written == 3 * 512 || (100 + written).is_multiple_of(512), "seed {seed}: {written}");
+        none += usize::from(written == 0);
+        some += usize::from(written > 0 && written < 3 * 512);
+    }
+    assert!(none > 0 && some > 0, "{none} with nothing written, {some} torn");
+}
+
 /// Two processes that each hold one lock and wait for the other's never wake: the run says so and ends.
 #[test]
 fn processes_that_wait_for_each_other_are_found() {

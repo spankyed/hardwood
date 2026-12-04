@@ -505,6 +505,7 @@ mod tests {
         Pages { protocol, ..RUN }
     }
 
+    // holds: checkpoint.vouches-for-its-pages
     #[test]
     fn a_checkpoint_rests_on_no_page_whose_write_back_failed_untold() {
         // Three processes and few commits; two and more, the file's places given out again among them; and more of

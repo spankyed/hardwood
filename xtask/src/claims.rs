@@ -92,6 +92,12 @@ const CLAIMS: &[Claim] = &[
         &[by(0, Model), by(2, Sim)],
     ),
     claim(
+        "checkpoint.vouches-for-its-pages",
+        "A checkpoint rests on no page whose write-back failed and was told to nobody living: what was answered \
+         durable is there after the pages are let go of, whichever process took however many checkpoints since.",
+        &[by(2, Model), by(2, Sim)],
+    ),
+    claim(
         "open.syncs-nothing",
         "An open syncs nothing, and where it has nothing to replay it writes nothing.",
         &[by(0, Model), by(2, Sim)],
