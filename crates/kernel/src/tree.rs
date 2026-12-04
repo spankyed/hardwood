@@ -3716,6 +3716,21 @@ mod tests {
         assert!(fenced(&mut db, below));
     }
 
+    /// A branch that was first, and is, is kept as it lies when a write changes only what is after it.
+    #[test]
+    fn a_branch_that_was_first_is_kept_as_it_lies() {
+        let (mut db, _) = three_levels();
+        let (entries, _) = root_entries(&mut db);
+        let Node::Page(first) = &entries[0].1 else { panic!("a branch read has pages under it") };
+        let page = first.page;
+        db.begin().expect("it begins");
+        db.put(b"t", &1999_u32.to_be_bytes(), b"changed").expect("it is put");
+        db.commit().expect("it is committed");
+        let (entries, _) = root_entries(&mut db);
+        let Node::Page(first) = &entries[0].1 else { panic!("a branch read has pages under it") };
+        assert_eq!(first.page, page);
+    }
+
     /// A leaf that comes first once those before it hold nothing holds no fence, and is kept as it lies.
     #[test]
     fn a_leaf_that_comes_first_once_those_before_it_hold_nothing_is_kept_as_it_lies() {
