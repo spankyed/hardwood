@@ -166,8 +166,8 @@ unsafe impl Sync for Map {}
 
 impl Map {
     /// Map the first `len` bytes of `file`, which it has.
-    fn of(file: &File, len: usize) -> Result<Map, Fault> {
-        os::map(file, len).map(|at| Map { at, len }).map_err(|error| fault(&error))
+    fn of(file: &File, len: usize) -> io::Result<Map> {
+        os::map(file, len).map(|at| Map { at, len })
     }
 
     fn word(&self, word: usize) -> &AtomicU64 {
@@ -278,7 +278,7 @@ impl Directory {
                 Lock::Own => Some(self.file(&self.own_name(), false)?),
                 Lock::Of(other) => match self.file(&own(other), false) {
                     Ok(file) => Some(file),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) if os::gone(&error) => None,
                     Err(error) => return Err(error),
                 },
             };
@@ -310,18 +310,24 @@ fn tidy(dir: &Path, me: u64) -> io::Result<()> {
         let path = dir.join(unnamed(number));
         let file = match os::options().read(true).write(true).open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if os::gone(&error) => continue,
             Err(error) => return Err(error),
         };
         if os::take(&file, true, false)? {
-            match fs::remove_file(&path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {}
-            }
+            tidied(&path)?;
             os::unlock(&file)?;
         }
     }
     Ok(())
+}
+
+/// Remove a gone process's file, if it is there and can be removed: removing it is tidying, and one that cannot be yet,
+/// or that another is removing, is left for the next opener (`docs/design.md`, Concurrency).
+fn tidied(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => Err(error),
+        _ => Ok(()),
+    }
 }
 
 fn own(number: u64) -> String {
@@ -376,14 +382,14 @@ impl System for Directory {
     fn segment(&mut self, number: u64, make: bool) -> Result<Option<Handle>, Fault> {
         match self.file(&segment_name(number), make) {
             Ok(file) => Ok(Some(Handle { file })),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) if os::gone(&error) => Ok(None),
             Err(error) => Err(fault(&error)),
         }
     }
 
     fn delete_segment(&mut self, number: u64) -> Result<(), Fault> {
         match fs::remove_file(self.path(&segment_name(number))) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(fault(&error)),
+            Err(error) if !os::gone(&error) => Err(fault(&error)),
             _ => Ok(()),
         }
     }
@@ -403,7 +409,7 @@ impl System for Directory {
         }
         let map = match &self.lock {
             Some(map) if map.len == words * 8 => Arc::clone(map),
-            _ => Arc::new(Map::of(&file, words * 8)?),
+            _ => Arc::new(Map::of(&file, words * 8).map_err(|error| fault(&error))?),
         };
         self.lock = Some(Arc::clone(&map));
         Ok(Words { map, first: 0, words })
@@ -414,7 +420,7 @@ impl System for Directory {
         let name = if mine { self.own_name() } else { own(of) };
         let file = match self.file(&name, false) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if os::gone(&error) => return Ok(None),
             Err(error) => return Err(fault(&error)),
         };
         let has = file.metadata().map_err(|error| fault(&error))?.len();
@@ -434,7 +440,12 @@ impl System for Directory {
             file.set_len(end).map_err(|error| fault(&error))?;
             os::write_at(&file, &(words as u64).to_le_bytes(), 0).map_err(|error| fault(&error))?;
         }
-        let map = Arc::new(Map::of(&file, end as usize)?);
+        let map = match Map::of(&file, end as usize) {
+            Ok(map) => Arc::new(map),
+            // Opened, and then removed as a gone process's.
+            Err(error) if !mine && os::gone(&error) => return Ok(None),
+            Err(error) => return Err(fault(&error)),
+        };
         Ok(Some(Words { map, first: (HEADER as usize) + block as usize * words, words }))
     }
 
@@ -459,10 +470,7 @@ impl System for Directory {
     }
 
     fn forget(&mut self, other: u64) -> Result<(), Fault> {
-        match fs::remove_file(self.path(&own(other))) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(fault(&error)),
-            _ => Ok(()),
-        }
+        tidied(&self.path(&own(other))).map_err(|error| fault(&error))
     }
 
     fn lock(&mut self, which: Lock, how: How, wait: bool) -> Result<bool, Fault> {

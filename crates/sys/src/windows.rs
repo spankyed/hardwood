@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL, ERROR_INVALID_FUNCTION,
-    ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, HANDLE,
+    ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, HANDLE, NTSTATUS, STATUS_DELETE_PENDING, STATUS_FILE_DELETED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -78,13 +78,33 @@ fn identity(file: &File) -> io::Result<(u32, u32, u32)> {
     Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
 }
 
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// The status this thread's last call that failed was told, which its error code was made from.
+    fn RtlGetLastNtStatus() -> NTSTATUS;
+}
+
+/// Whether a call just made failed because the name it was given is no file's: there is none by it, or the one there is
+/// being deleted. From when a deletion is asked to when the handle it was asked of closes, and on some file systems to
+/// when the last handle does, the name is there and nothing opens it. The system answers that with the code it answers
+/// a user who may not open a file with; the status the code was made from tells them apart.
+pub(crate) fn gone(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::NotFound {
+        return true;
+    }
+    if error.raw_os_error().map(|code| code as u32) != Some(ERROR_ACCESS_DENIED) {
+        return false;
+    }
+    // SAFETY: the call takes nothing and only reads this thread's own.
+    matches!(unsafe { RtlGetLastNtStatus() }, STATUS_DELETE_PENDING | STATUS_FILE_DELETED)
+}
+
 /// Whether `path` names the file `file` is an open of: the same volume and file index. A file deleted while open may
 /// keep its name until its last handle closes, and cannot be opened again under it, which is no name for it.
 pub(crate) fn same(file: &File, path: &Path) -> io::Result<bool> {
     let named = match options().read(true).open(path) {
         Ok(named) => named,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) if error.raw_os_error().map(|code| code as u32) == Some(ERROR_ACCESS_DENIED) => return Ok(false),
+        Err(error) if gone(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
     Ok(identity(&named)? == identity(file)?)
@@ -265,5 +285,90 @@ impl Drop for Waker {
             // SAFETY: each handle was made by `event` and is closed once, here.
             unsafe { CloseHandle(*handle as HANDLE) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+    use std::io;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
+
+    use hardwood_kernel::system::{How, Lock, System};
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+
+    use super::{gone, options, same};
+    use crate::{Directory, own, segment_name, unnamed};
+
+    fn fresh(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hardwood-deleting-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("it is made");
+        dir
+    }
+
+    /// A file whose deletion has been asked and whose handle is open: its name is there, and nothing opens it.
+    fn deleting(path: &Path) -> File {
+        let file = options().access_mode(DELETE).open(path).expect("it opens");
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: the handle is open, and the size is that of what is pointed at.
+        let asked = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const info).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        assert_ne!(asked, 0, "{}", io::Error::last_os_error());
+        file
+    }
+
+    #[test]
+    fn a_name_being_deleted_is_gone_and_one_that_may_not_be_opened_is_not() {
+        let dir = fresh("gone");
+        let path = dir.join("file");
+        let held = File::create(&path).expect("it is made");
+        let asked = deleting(&path);
+        let error = options().read(true).open(&path).expect_err("nothing opens it");
+        assert!(gone(&error), "{error}");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(matches!(same(&held, &path), Ok(false)));
+        drop((asked, held));
+        let error = options().read(true).open(&path).expect_err("it is not there");
+        assert!(gone(&error), "{error}");
+        // A directory opened as a file is refused with the same code.
+        let error = options().read(true).open(&dir).expect_err("it is a directory");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!gone(&error), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every file that may be removed as another process opens the database is being removed: it opens, and finds each
+    /// of them gone.
+    #[test]
+    fn a_database_whose_gone_files_are_being_deleted_is_opened_and_they_are_gone() {
+        let dir = fresh("opens");
+        let names = [unnamed(7), own(7), segment_name(3)];
+        for name in &names {
+            File::create(dir.join(name)).expect("it is made");
+        }
+        let asked: Vec<File> = names.iter().map(|name| deleting(&dir.join(name))).collect();
+        let mut opened = Directory::open(&dir).expect("it opens");
+        assert_eq!(opened.lock(Lock::Own, How::Exclusive, true), Ok(true));
+        assert_eq!(opened.lock(Lock::Of(7), How::Shared, false), Ok(true));
+        assert_eq!(opened.forget(7), Ok(()));
+        assert_eq!(opened.unlock(Lock::Of(7)), Ok(()));
+        assert!(matches!(opened.slots(7, 0, 8), Ok(None)));
+        assert!(matches!(opened.segment(3, false), Ok(None)));
+        assert_eq!(opened.delete_segment(3), Ok(()));
+        drop(asked);
+        assert_eq!(opened.others(), Ok(Vec::new()));
+        drop(opened);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
