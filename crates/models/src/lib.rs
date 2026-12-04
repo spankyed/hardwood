@@ -4,6 +4,7 @@
 //! them and says what must hold; [`explore`] visits every state it can reach and gives the shortest way to one
 //! where that fails.
 //!
+//! - [`giving`]: giving space back to the system, with commits and fills going on.
 //! - [`journal`]: commit, durability, checkpoint and recovery, with a process dying or the power going at any step.
 //! - [`staging`]: a staged value's extents under replay and under a fall back.
 //! - [`linking`]: leases and links in a session that goes on, with a writer dying at any step.
@@ -28,6 +29,7 @@ pub mod epochs;
 pub mod explore;
 pub mod failed_sync;
 pub mod feed;
+pub mod giving;
 pub mod journal;
 pub mod linking;
 pub mod pages;

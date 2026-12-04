@@ -293,6 +293,10 @@ A retained root is a named, durable pin on one snapshot, and it reports how many
 
 **Giving space back**
 
+- **Giving space back is part of no commit**, and needs no journal: what is free is read by nothing, and a hole a loss of power undoes is free again. What can go wrong is that it is no longer free by the time it is given back, and the rules are for that (`giving.rs`, each shown needed).
+  - A hole is punched through a lease: the extent is leased as a value's is, punched outside the writer lock, and the lease ended. Only what is free is leased, and not what waits, which a reader or a fall back reads yet.
+  - The file is cut short under the writer lock, no lower than what is leased. Outside the lock, what is put past where it is cut is cut off with it.
+  - The file grows under the writer lock alone. To grow it is to read its length and set it longer, and set after another process grew it further it is cut short: a fill that grew it would cut off a commit's page. So a lease past its end grows it as it is taken. Its length and how far space has been given out are not the same once it has been cut, and whoever takes space past its end grows it.
 - At a checkpoint, free extents over a threshold are hole-punched: `fallocate` with `PUNCH_HOLE` on Linux, `F_PUNCHHOLE` on APFS, a sparse-file zero range on Windows. Only pages no holder can read are punched.
 - An incremental vacuum moves a few pages per commit from the file's tail into holes, then truncates. Copy-on-write makes a move an ordinary write.
 - Punching under a live mapping is documented for Linux only. On macOS and Windows it is tested before it is enabled; the vacuum works without it.
@@ -383,7 +387,7 @@ Precedent: Lucene and Tantivy segments for text; FreshDiskANN and LanceDB for ve
 
 ## Verification
 
-Every guarantee has a check that fails if the guarantee breaks, and the protocol models are written before the code they model. The models of the journal (commit, checkpoint and recovery), of staged values, of leases and links in a session that goes on, of opening, of recovery after a failed sync and of what such a sync leaves unwritten, of reclamation, of stamps and of tracked reads are in `crates/models`, and each rule above that a model was run without is a test there.
+Every guarantee has a check that fails if the guarantee breaks, and the protocol models are written before the code they model. The models of the journal (commit, checkpoint and recovery), of staged values, of leases and links in a session that goes on, of giving space back, of opening, of recovery after a failed sync and of what such a sync leaves unwritten, of reclamation, of stamps and of tracked reads are in `crates/models`, and each rule above that a model was run without is a test there.
 
 | Guarantee | Held by |
 | --- | --- |
