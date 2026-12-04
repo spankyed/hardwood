@@ -675,7 +675,19 @@ impl Db {
     /// What `read` answered; [`commit::Error::Expired`] as [`Error::Kernel`] if the snapshot expired under it; and
     /// what the kernel refused, after recovering and attaching again.
     pub fn read<T, E: From<Error>>(&self, read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>) -> Result<(T, Seq), E> {
-        self.read_as(false, read).map(|(answer, seq, _)| (answer, seq))
+        self.read_as(false, false, read).map(|(answer, seq, _)| (answer, seq))
+    }
+
+    /// Read one snapshot as [`Db::read`] does, but keep it however long the read takes: no writer, in this process or
+    /// another, expires it, and what it reads is not used again until it ends. A backup is read so
+    /// (`docs/design.md`, Retained roots): it holds back the file's space while it runs, as nothing else does, and
+    /// goes with its process. A recovery run while it reads expires it as it does every read.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::read`]; expired only by a recovery.
+    pub fn read_kept<T, E: From<Error>>(&self, read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>) -> Result<(T, Seq), E> {
+        self.read_as(false, true, read).map(|(answer, seq, _)| (answer, seq))
     }
 
     /// Read one snapshot as [`Db::read`] does, and answer also with every range the read touched
@@ -690,17 +702,20 @@ impl Db {
         &self,
         read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>,
     ) -> Result<(T, Seq, Ranges), E> {
-        self.read_as(true, read).map(|(answer, seq, ranges)| (answer, seq, ranges.unwrap_or_default()))
+        self.read_as(true, false, read).map(|(answer, seq, ranges)| (answer, seq, ranges.unwrap_or_default()))
     }
 
     fn read_as<T, E: From<Error>>(
         &self,
         tracked: bool,
+        kept: bool,
         read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>,
     ) -> Result<(T, Seq, Option<Ranges>), E> {
         let mut reader = None;
         for _ in 0..AGAIN {
-            let started = self.inner.hold.borrow_mut().read();
+            let mut hold = self.inner.hold.borrow_mut();
+            let started = if kept { hold.read_kept() } else { hold.read() };
+            drop(hold);
             match started {
                 Ok(started) => {
                     reader = Some(started);

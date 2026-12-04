@@ -31,6 +31,13 @@
 //! starts again holds a number no older than the newest: so a writer's swap from what it read never marks a
 //! reader that started after it read. A slot is given only by a writer, under the writer lock, so a given slot is
 //! not given again while a writer looks at it.
+//!
+//! **A kept slot** is one whose lease began at [`KEPT`], the end of time: no writer marks it expired, so its
+//! snapshot is held until its reader ends it or its process's lock goes, or a recovery moves the generation on. A
+//! running backup is one (`docs/design.md`, Retained roots). The model has it among its runs, a reader behind the
+//! newest being one that may be expired at any time or never. It is kept only once its reader has taken a snapshot:
+//! a writer that gives a pending slot stores when it gave, and that lease runs as any other until the reader takes
+//! what it was given, storing [`KEPT`] first.
 
 use alloc::vec::Vec;
 
@@ -43,6 +50,9 @@ pub const SLOTS: usize = 32;
 
 /// How many words a block is.
 pub const WORDS: usize = 2 * SLOTS;
+
+/// When a kept slot's lease began: never, for a writer's purpose, so its lease never runs out.
+pub const KEPT: u64 = u64::MAX;
 
 const TAG: u64 = 0b11 << 62;
 const GIVEN: u64 = 0b10 << 62;
@@ -152,7 +162,8 @@ fn look_at<W: Shared>(slots: &W, at: usize, newest: Seq, now: u64, lease: u64) -
         slot @ (Slot::Given(seq) | Slot::Holding(seq)) => {
             // A given slot's lease is from when it was given, whatever it was given; a holder's is from when it
             // took its snapshot, and only one behind the newest is marked.
-            let gone = now.saturating_sub(slots.load(began)) >= lease;
+            let began = slots.load(began);
+            let gone = began != KEPT && now.saturating_sub(began) >= lease;
             let markable = matches!(slot, Slot::Given(_)) || seq < newest;
             match gone && markable && slots.swap(state, word, Slot::Expired.word()).is_ok() {
                 true => None,
@@ -163,7 +174,7 @@ fn look_at<W: Shared>(slots: &W, at: usize, newest: Seq, now: u64, lease: u64) -
 }
 
 /// A reader's start in a slot of its own, `committed` the lock file's committed number: mark, load, swap, and take
-/// what a writer gave it. Say the number it holds.
+/// what a writer gave it. Say the number it holds. Its lease begins `now`, or never if `now` is [`KEPT`].
 ///
 /// # Errors
 ///
