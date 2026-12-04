@@ -15,8 +15,9 @@
 //!
 //! A commit's dirty ranges ([`dirty`]) are the keys it put or took away, the whole range of a range delete, the
 //! whole of every tree it made, dropped, named again or swapped, and the name of each tree it made, dropped, named
-//! again or swapped in the catalog: both names of a rename and of a swap. A commit that said it maintains says so too. Every read records its tree's name, since
-//! its answer is of the tree being there and of its layout, whatever keys it asked of.
+//! again or swapped in the catalog: both names of a rename and of a swap. A commit that said it maintains says so
+//! too. Every read records its tree's name, since its answer is of the tree being there and of its layout, whatever
+//! keys it asked of.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -159,6 +160,9 @@ impl Ranges {
 
     /// Every range of another, put into this.
     pub fn extend(&mut self, other: &Ranges) {
+        // Ranges together maintain only if every one of them did: a watch of what an exact index answers may pass
+        // them over only then.
+        self.maintains &= other.maintains;
         for (tree, ranges) in &other.trees {
             ranges.iter().for_each(|range| self.range(tree, range.clone()));
         }
@@ -290,6 +294,21 @@ mod tests {
         let mut one = Ranges::new();
         one.key(b"t", b"a\0");
         assert!(between.meets(&one));
+    }
+
+    /// Ranges together say they maintain only if both did; and none, which says it does not, says so of any it is
+    /// given.
+    #[test]
+    fn ranges_together_maintain_only_if_every_one_did() {
+        let of = |maintains: bool| Ranges { maintains, ..Ranges::new() };
+        for (one, other) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut ranges = of(one);
+            ranges.extend(&of(other));
+            assert_eq!(ranges.maintains(), one && other, "{one} with {other}");
+        }
+        let mut none = Ranges::new();
+        none.extend(&of(true));
+        assert!(!none.maintains(), "it errs the safe way");
     }
 
     #[test]
