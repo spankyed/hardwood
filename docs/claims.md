@@ -75,13 +75,13 @@ Stage 2 is in progress.
 
 ## Stage 2 · Commit protocol
 
-3 of 19 held.
+4 of 19 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `commit.durable-prefix` | Any crash opens to a committed prefix no older than the last durable acknowledgement, with a writer dying at any step of commit, checkpoint or recovery. | a simulation | `crates/checks/tests/crash.rs` |
 | `commit.durable-after-sync` | No commit is acknowledged durable, or published as durable by a recovery, before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a simulation | nothing yet |
-| `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a simulation | nothing yet |
+| `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a simulation | `crates/checks/tests/leases.rs` |
 | `checkpoint.stalled-blocks-none` | A checkpointer stalled or dead at any step keeps no other process from checkpointing. | a simulation | nothing yet |
 | `open.syncs-nothing` | An open syncs nothing, and where it has nothing to replay it writes nothing. | a simulation | nothing yet |
 | `commit.unfinished-never-replayed` | A transaction whose commit record is missing is never replayed, in whole or in part, and what it wrote to the journal is written over. | a simulation | nothing yet |
