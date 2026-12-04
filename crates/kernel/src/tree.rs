@@ -2478,10 +2478,7 @@ impl<F: File> Db<F> {
     fn pages_of(node: &Node, had: &mut Had) {
         match node {
             Node::Page(child) => drop(had.kept.insert(child.page.get())),
-            Node::Leaf(rows, from) => {
-                had.read.extend(from.iter().map(|page| page.get()));
-                had.carried.extend(Self::carried(rows).map(|spill| spill.page.get()));
-            }
+            Node::Leaf(_, from) => had.read.extend(from.iter().map(|page| page.get())),
             Node::Branch(entries, from) => {
                 had.read.extend(from.iter().map(|page| page.get()));
                 entries.iter().for_each(|(_, child)| Self::pages_of(child, had));
@@ -3250,6 +3247,10 @@ mod tests {
         let in_memory = |node: &Node| in_memory(node, 4096);
         assert_eq!(in_memory(&page), 0);
         assert_eq!((in_memory(&leaf(100)), in_memory(&leaf(50_000))), (100, 50_000));
+        // A value that is not in memory is as much as says where it lies.
+        let spill = Spill { page: PageNumber::new(9).expect("a page"), len: 50_000, hash: [1; 16] };
+        let there = Node::Leaf(Rc::new(vec![(vec![0; 96], Value::There(spill))]), Vec::new());
+        assert_eq!(in_memory(&there), 96 + Spill::BYTES);
         let branch = Node::Branch(
             Rc::new(vec![(Vec::new(), leaf(100)), (vec![1], page.clone()), (vec![2], leaf(5000))]),
             Vec::new(),

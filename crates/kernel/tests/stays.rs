@@ -139,7 +139,7 @@ fn a_damaged_big_value_is_met_by_who_reads_it() {
         put(db, b"c", b"else");
     });
     let at = lies_at(&db, &big(2, 9_000))[0] as u64 * PAGE as u64 + 5_000;
-    let mut file = db.store().file().clone();
+    let file = db.store().file().clone();
     let mut was = [0];
     file.copy_out(at, &mut was).expect("it is read");
     db.store_mut().file_mut().write(at, &[was[0] ^ 1]).expect("it is written");
@@ -153,6 +153,32 @@ fn a_damaged_big_value_is_met_by_who_reads_it() {
     // Put again, it is whole.
     commit(&mut db, |db| put(db, b"b", &big(3, 9_000)));
     assert_eq!(db.get(At::Newest, b"t", b"b").expect("it is read"), Some(big(3, 9_000)));
+}
+
+/// A value whose cell says it lies past what the file has given out is refused as its leaf is read, whoever of it is asked
+/// for: what is carried on is taken on no page's word.
+#[test]
+fn a_value_that_is_not_in_the_file_is_refused_with_its_leaf() {
+    let mut db = made();
+    // Pages low in the file, free again, for everything but the value.
+    commit(&mut db, |db| (0..60_u8).for_each(|n| put(db, &[n], &[n; 1000])));
+    commit(&mut db, |db| {
+        db.delete_range(b"t", &ALL).expect("a write is open");
+    });
+    for n in 0..3 {
+        commit(&mut db, |db| put(db, b"c", &[n; 10]));
+    }
+    commit(&mut db, |db| {
+        put(db, b"a", b"small");
+        put(db, b"b", &big(2, 400_000));
+        db.put(b"u", b"a", b"beside").expect("a write is open");
+    });
+    let (lies, end) = (lies_at(&db, &big(2, 400_000))[0] as u64, db.store().end());
+    db.store_mut().given_out(lies + 50).expect("it is there");
+    assert_eq!(db.get(At::Newest, b"u", b"a").expect("it is read"), Some(b"beside".to_vec()));
+    assert!(db.get(At::Newest, b"t", b"a").is_err());
+    db.store_mut().given_out(end).expect("it is there");
+    assert_eq!(db.get(At::Newest, b"t", b"a").expect("it is read"), Some(b"small".to_vec()));
 }
 
 /// A tree that keeps a summary has the field of a big value in it, whatever is changed beside it.
