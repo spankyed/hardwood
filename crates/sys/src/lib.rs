@@ -201,6 +201,16 @@ pub struct Directory {
     waker: os::Waker,
 }
 
+impl Drop for Directory {
+    /// Each lock is unlocked, and then its file closed: a child being started has a copy of every descriptor until it
+    /// replaces itself, and a lock only closed is held for that long (`docs/design.md`, Concurrency).
+    fn drop(&mut self) {
+        for file in self.opens.values() {
+            let _ = os::unlock(file);
+        }
+    }
+}
+
 impl std::fmt::Debug for Directory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Directory").field("dir", &self.dir).field("me", &self.me).finish_non_exhaustive()
@@ -501,6 +511,38 @@ impl System for Directory {
 
     fn now(&self) -> u64 {
         os::now()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hardwood_kernel::system::{How, Lock, System};
+
+    use super::Directory;
+
+    /// What a process held is free as it closes the database, while a child it is starting has copies of what it had
+    /// open: here, copies of its descriptors.
+    #[test]
+    fn a_closed_database_s_locks_are_free_though_a_copy_of_each_is_open() {
+        let dir = std::env::temp_dir().join(format!("hardwood-unlocks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut closes = Directory::open(&dir).expect("it opens");
+        for which in [Lock::Writer, Lock::Recovery, Lock::Own] {
+            assert_eq!(closes.lock(which, How::Exclusive, true), Ok(true));
+        }
+        let of = closes.me();
+        let copies: Vec<_> = closes.opens.values().map(|file| file.try_clone().expect("it is copied")).collect();
+        assert_eq!(copies.len(), 3);
+        let mut asks = Directory::open(&dir).expect("it opens");
+        assert_eq!(asks.lock(Lock::Of(of), How::Shared, false), Ok(false));
+        drop(closes);
+        for (which, how) in
+            [(Lock::Writer, How::Exclusive), (Lock::Recovery, How::Exclusive), (Lock::Of(of), How::Shared)]
+        {
+            assert_eq!(asks.lock(which, how, false), Ok(true), "{which:?}");
+        }
+        drop((asks, copies));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
