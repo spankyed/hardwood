@@ -22,6 +22,7 @@
 //! | 48 | where the durable number's record ends, as the journal's tail was when that number was noted: the segment in the top 24 bits and how far into it in the low 40; zero for the head of segment 0 |
 //! | 49 | where the newest checkpoint's commit's record ends, as word 48 is laid out |
 //! | 50 | where the record of the commit of the checkpoint before it ends |
+//! | 51 | the first commit a checkpoint was noted to be taken of, or zero for none |
 //!
 //! A copy of the writer's words, from its first:
 //!
@@ -69,6 +70,8 @@ pub const WAKE: usize = 47;
 const DURABLE_AT: usize = 48;
 const CHECKPOINT_AT: usize = 49;
 const PREVIOUS_AT: usize = 50;
+/// The first commit a checkpoint was noted to be taken of.
+const FIRST: usize = 51;
 /// How many of a place's word's bits are how far into its segment it is.
 const AT_BITS: u32 = 40;
 
@@ -132,7 +135,7 @@ pub struct LockFile<S: Shared> {
 
 impl<S: Shared> LockFile<S> {
     /// How many words it is.
-    pub const WORDS: usize = 51;
+    pub const WORDS: usize = 52;
 
     /// The memory a system handed out for [`LockFile::WORDS`] words.
     ///
@@ -400,6 +403,17 @@ impl<S: Shared> LockFile<S> {
     pub fn store_checkpoints(&self, newest: Seq, previous: Seq) {
         self.shared.store(PREVIOUS, u64::from_le_bytes(previous.to_bytes()));
         self.shared.store(CHECKPOINT, u64::from_le_bytes(newest.to_bytes()));
+    }
+
+    /// The first commit a checkpoint was noted to be taken of since the lock file was laid out: what is held until one
+    /// is published.
+    pub fn first_noted(&self) -> Seq {
+        Seq::from_bytes(self.shared.load(FIRST).to_le_bytes())
+    }
+
+    /// Store the first commit a checkpoint is to be taken of.
+    pub fn store_first_noted(&self, seq: Seq) {
+        self.shared.store(FIRST, u64::from_le_bytes(seq.to_bytes()));
     }
 
     /// The session's epoch, and whether its epoch commit is known synced: none before it has one.

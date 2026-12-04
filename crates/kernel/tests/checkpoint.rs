@@ -47,7 +47,8 @@ fn a_checkpoint_record_names_its_commit_s_roots_content_and_space_and_is_of_a_du
     assert!(hold.lock_file().durable() >= seq, "a checkpoint is of a durable commit");
     assert_eq!(hold.lock_file().checkpoints(), (seq, Seq::NONE));
     assert_eq!(hold.lock_file().checkpoint_places().0, words.tail);
-    let expected = Kind::Checkpoint { seq, content: words.content, root: words.catalog, space: words.space };
+    let expected =
+        Kind::Checkpoint { seq, content: words.content, root: words.catalog, space: words.space, before: Seq::NONE };
     assert_eq!(checkpoints(&machine), vec![expected]);
     assert_eq!(hold.tree().content(At::Newest), Ok(words.content));
     // Asked again with nothing newer, it does nothing.

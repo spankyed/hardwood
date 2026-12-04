@@ -424,7 +424,7 @@ mod journal {
     // holds: format.golden
     #[test]
     fn the_bytes_of_a_checkpoint_record_with_a_catalog_and_without() {
-        let mut record = vec![0_u8; 40 + 106];
+        let mut record = vec![0_u8; 40 + 114];
         header(&mut record, 3, 5, [7, 0, 0, 0, 5, 0, 0, 0], [0x44; 16]);
         put(&mut record, 40, &[6, 0, 0, 0, 5, 0, 0, 0]); // of commit 6 of epoch 5
         put(&mut record, 48, &[0x55; 16]); // its content hash
@@ -437,6 +437,7 @@ mod journal {
         put(&mut record, 91, &[3, 0, 0, 0, 0, 0, 0, 0]);
         put(&mut record, 99, &[0x66; 16]);
         record[115] = 2; // two levels
+        put(&mut record, 146, &[2, 0, 0, 0, 5, 0, 0, 0]); // before it is the checkpoint of commit 2 of epoch 5
         seal(&mut record);
         let child = Child {
             page: page_number(12),
@@ -447,14 +448,20 @@ mod journal {
             hash: [0x66; 16],
         };
         // No space named: the 30 bytes after the levels are zero.
-        let kind = Kind::Checkpoint { seq: Seq::new(5, 6), content: [0x55; 16], root: Some((child, 2)), space: None };
+        let kind = Kind::Checkpoint {
+            seq: Seq::new(5, 6),
+            content: [0x55; 16],
+            root: Some((child, 2)),
+            space: None,
+            before: Seq::new(5, 2),
+        };
         held(&record, kind, 5, Seq::new(5, 7), [0x44; 16], &[]);
 
-        // With no catalog and no space: the flag and the 81 bytes after it all zero.
-        let mut empty = vec![0_u8; 40 + 106];
+        // With no catalog, no space and none before it: the flag and the 89 bytes after it all zero.
+        let mut empty = vec![0_u8; 40 + 114];
         header(&mut empty, 3, 1, [0; 8], [0; 16]);
         seal(&mut empty);
-        let kind = Kind::Checkpoint { seq: Seq::NONE, content: [0; 16], root: None, space: None };
+        let kind = Kind::Checkpoint { seq: Seq::NONE, content: [0; 16], root: None, space: None, before: Seq::NONE };
         held(&empty, kind, 1, Seq::NONE, [0; 16], &[]);
     }
 
@@ -463,7 +470,7 @@ mod journal {
     // holds: format.golden
     #[test]
     fn the_bytes_of_a_checkpoint_record_that_names_its_space() {
-        let mut record = vec![0_u8; 40 + 106];
+        let mut record = vec![0_u8; 40 + 114];
         header(&mut record, 3, 2, [4, 0, 0, 0, 2, 0, 0, 0], [0x99; 16]);
         put(&mut record, 40, &[4, 0, 0, 0, 2, 0, 0, 0]); // of commit 4 of epoch 2
         put(&mut record, 48, &[0xAB; 16]);
@@ -473,17 +480,32 @@ mod journal {
         put(&mut record, 130, &[0xCD; 16]); // which hash to this
         seal(&mut record);
         let space = hardwood_format::leaf::Spill { len: 8192, page: page_number(40), hash: [0xCD; 16] };
-        let kind = Kind::Checkpoint { seq: Seq::new(2, 4), content: [0xAB; 16], root: None, space: Some(space) };
+        let kind = Kind::Checkpoint {
+            seq: Seq::new(2, 4),
+            content: [0xAB; 16],
+            root: None,
+            space: Some(space),
+            before: Seq::NONE,
+        };
         held(&record, kind, 2, Seq::new(2, 4), [0x99; 16], &[]);
     }
 
     // holds: format.golden
     #[test]
     fn the_bytes_of_an_epoch_record_and_a_seal() {
-        let mut epoch = vec![0_u8; 40];
+        let mut epoch = vec![0_u8; 56];
         header(&mut epoch, 4, 9, [3, 0, 0, 0, 8, 0, 0, 0], [0x77; 16]);
+        put(&mut epoch, 40, &[1, 0, 0, 0, 8, 0, 0, 0]); // its session stands on the checkpoint of commit 1 of epoch 8
+        put(&mut epoch, 48, &[7, 0, 0, 0, 6, 0, 0, 0]); // before which is that of commit 7 of epoch 6
         seal(&mut epoch);
-        held(&epoch, Kind::Epoch, 9, Seq::new(8, 3), [0x77; 16], &[]);
+        held(
+            &epoch,
+            Kind::Epoch { stands_on: Seq::new(8, 1), before: Seq::new(6, 7) },
+            9,
+            Seq::new(8, 3),
+            [0x77; 16],
+            &[],
+        );
 
         let mut sealed = vec![0_u8; 48];
         header(&mut sealed, 5, 9, [0; 8], [0x88; 16]);
@@ -496,9 +518,10 @@ mod journal {
     /// there is not, a length past what it has.
     #[test]
     fn a_record_with_a_byte_changed_is_not_read() {
-        let mut epoch = vec![0_u8; 40];
+        let mut epoch = vec![0_u8; 56];
         header(&mut epoch, 4, 1, [0; 8], [0; 16]);
         seal(&mut epoch);
+        assert!(Record::read(&epoch).is_ok());
         for at in 0..epoch.len() {
             let mut changed = epoch.clone();
             changed[at] ^= 0x10;
