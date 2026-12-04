@@ -1444,6 +1444,21 @@ impl<S: System> Hold<S> {
     /// [`Error::Poisoned`] if the session is to be recovered, [`Error::Expired`] if the snapshot was marked
     /// expired before its root was read, and what the system and the tree refuse.
     pub fn read(&mut self) -> Result<Reader<S>, Error> {
+        self.begin_read(false)
+    }
+
+    /// Begin a read as [`Hold::read`] does, in a slot that is kept: no writer marks it expired, however far behind
+    /// the newest commit it is and however long it is held, so what it holds is not used again until it ends, its
+    /// process's lock goes, or a recovery moves the generation on (`readers`, a kept slot). A running backup is one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Hold::read`].
+    pub fn read_kept(&mut self) -> Result<Reader<S>, Error> {
+        self.begin_read(true)
+    }
+
+    fn begin_read(&mut self, kept: bool) -> Result<Reader<S>, Error> {
         let generation = self.lock.generation();
         if generation.poisoned {
             return Err(Error::Poisoned);
@@ -1463,7 +1478,8 @@ impl<S: System> Hold<S> {
             unreachable!("there is a block past every one in use")
         };
         let held = loop {
-            if let Started::Holding(held) = readers::start(&slots, at, self.system.now(), || self.lock.committed()) {
+            let now = if kept { readers::KEPT } else { self.system.now() };
+            if let Started::Holding(held) = readers::start(&slots, at, now, || self.lock.committed()) {
                 break held;
             }
         };

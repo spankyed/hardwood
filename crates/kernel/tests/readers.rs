@@ -115,6 +115,55 @@ fn a_reader_behind_the_newest_whose_lease_has_run_out_is_expired_and_reads_nothi
     assert_eq!(newest.read(scan), Ok(rows_of(4)));
 }
 
+/// A kept reader is never marked, behind the newest commit and however long it holds its snapshot, where one with a
+/// lease beside it is; and once it ends what it held is used again.
+#[test]
+fn a_kept_reader_is_never_expired_and_what_it_holds_is_used_again_once_it_ends() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    hold.set_lease(1_000);
+    rewrite(&mut hold, 1);
+    machine.advance(5_000);
+    let mut kept = hold.read_kept().expect("it starts");
+    let mut leased = hold.read().expect("it starts");
+    for n in 2..40 {
+        machine.advance(2_000);
+        rewrite(&mut hold, n);
+    }
+    assert_eq!(leased.read(scan), Err(Error::Expired), "one with a lease");
+    assert_eq!(kept.read(scan), Ok(rows_of(1)), "the kept one");
+    drop((kept, leased));
+    let grown = machine.process().data().expect("it is there").len();
+    for n in 40..80 {
+        rewrite(&mut hold, n);
+    }
+    assert_eq!(machine.process().data().expect("it is there").len(), grown, "pages it held are used again");
+}
+
+/// A kept reader that a writer gave its snapshot as it started is kept from then on: a writer's look, however late
+/// and however short a lease it gives, leaves it holding what it was given.
+#[test]
+fn a_kept_reader_given_its_snapshot_is_never_marked() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let me = process.me();
+    // A process's own file is there once it holds its own lock, as every process that attaches does.
+    process.lock(Lock::Own, How::Exclusive, true).expect("it is taken");
+    let slots = process.slots(me, 0, readers::WORDS).expect("asked").expect("made");
+    let (loaded, given, newest) = (Seq::new(1, 3), Seq::new(1, 4), Seq::new(1, 9));
+    let give = |slots: &dyn Shared| {
+        let _ = slots.swap(0, Slot::Pending.word(), Slot::Given(given).word());
+        loaded
+    };
+    assert_eq!(readers::start(&slots, 0, readers::KEPT, || give(&slots)), readers::Started::Holding(given));
+    assert_eq!(readers::look(&mut process, 1, newest, u64::MAX - 1, 0), Ok(Some(given)));
+    assert_eq!(Slot::read(slots.load(0), newest), Slot::Holding(given));
+    // One with a lease, looked at as late, is marked.
+    assert_eq!(readers::start(&slots, 0, 7, || loaded), readers::Started::Holding(loaded));
+    assert_eq!(readers::look(&mut process, 1, newest, u64::MAX - 1, 0), Ok(None));
+    assert_eq!(Slot::read(slots.load(0), newest), Slot::Expired);
+}
+
 /// A session poisoned, or a recovery run with the process attached (its generation moved): its readers are
 /// expired, and it neither starts a read nor writes, being expired itself.
 #[test]
@@ -123,9 +172,11 @@ fn a_reader_of_an_ended_session_is_expired() {
     let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
     rewrite(&mut hold, 1);
     let mut reader = hold.read().expect("it starts");
+    let mut kept = hold.read_kept().expect("it starts");
     let generation = hold.lock_file().generation();
     hold.lock_file().poison();
     assert_eq!(reader.read(scan), Err(Error::Expired));
+    assert_eq!(kept.read(scan), Err(Error::Expired), "a kept read too");
     assert_eq!(hold.read().map(|_| ()), Err(Error::Poisoned));
     // Recovered by another, the generation one more: this process attached under the one before.
     hold.lock_file().recovered(generation);
@@ -133,7 +184,7 @@ fn a_reader_of_an_ended_session_is_expired() {
     assert_eq!(hold.read().map(|_| ()), Err(Error::Expired));
     assert_eq!(hold.transact(|db| db.put(b"t", b"k", b"v")).map(|_| ()), Err(Error::Expired));
     // A process that attaches now reads and writes.
-    drop((reader, hold));
+    drop((reader, kept, hold));
     let mut again = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
     assert!(again.read().is_ok());
     rewrite(&mut again, 2);

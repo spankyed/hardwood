@@ -157,9 +157,11 @@ fn a_reader_that_takes_its_snapshot_as_the_writer_gives_keeps_it() {
     let (loaded, newest) = (Seq::new(1, 4), Seq::new(1, 9));
     let taken = Rc::new(RefCell::new(false));
     let seen = Rc::clone(&taken);
-    let (_, slots, mut writer) = pair(move |call, words| {
-        // Between the writer's load of the slot and what it makes of it, its note of when it gives, the reader's swap.
-        if call == Call::Store && !*seen.borrow() {
+    let mut calls = 0;
+    let (_, slots, mut writer) = pair(move |_, words| {
+        // Between the writer's load of the slot and whatever it does next, the reader's swap.
+        calls += 1;
+        if calls == 2 {
             *seen.borrow_mut() = true;
             words.swap(0, Slot::Pending.word(), Slot::Holding(loaded).word()).expect("it was pending");
         }
