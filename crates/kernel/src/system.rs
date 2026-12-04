@@ -114,6 +114,40 @@ pub trait File {
     /// has is no fault. [`Fault::Full`] if the system has no room, and the file is then as long as it was.
     fn grow(&mut self, len: u64) -> Result<(), Fault>;
 
+    /// Give the system back the room of the `len` bytes at `at`, which nothing is to read but as zeros: a hole
+    /// punched. The file is as long as it was, and every byte of them reads as zero after, whether or not the system
+    /// gave anything back. Here they are written with zeros, which gives nothing back and is a hole as far as a reader
+    /// can tell; a system that punches holes does that instead.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::PastTheEnd`] if they are not all within the file, and nothing is then done. [`Fault::Io`] if the
+    /// system could not, and some of them may then be zero.
+    fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
+        if at.checked_add(len).is_none_or(|end| end > self.len()) {
+            return Err(Fault::PastTheEnd { at, len, file: self.len() });
+        }
+        let zeros = [0; PIECE];
+        let mut done = 0;
+        while done < len {
+            let now = (len - done).min(PIECE as u64);
+            self.write(at + done, &zeros[..now as usize])?;
+            done += now;
+        }
+        Ok(())
+    }
+
+    /// Make the file `len` bytes long, which is no more than it has: what was past them is gone.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Shrinks`] if the file is never made shorter, as here, and it is then as long as it was: a system that
+    /// can cut a file short does that instead. [`Fault::PastTheEnd`] if `len` is more than the file has. [`Fault::Io`]
+    /// if the system could not.
+    fn cut(&mut self, len: u64) -> Result<(), Fault> {
+        Err(Fault::Shrinks { len, file: self.len() })
+    }
+
     /// Put on the medium everything written to the file before this call.
     ///
     /// # Errors
@@ -142,6 +176,14 @@ impl<F: File + ?Sized> File for &mut F {
 
     fn grow(&mut self, len: u64) -> Result<(), Fault> {
         (**self).grow(len)
+    }
+
+    fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
+        (**self).punch(at, len)
+    }
+
+    fn cut(&mut self, len: u64) -> Result<(), Fault> {
+        (**self).cut(len)
     }
 
     fn sync(&mut self) -> Result<(), Fault> {
