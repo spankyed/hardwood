@@ -390,6 +390,12 @@ mod journal {
         string(&mut ops, b"q");
         ops.push(8); // where epoch 3 ended: at place 41
         ops.extend_from_slice(&[3, 0, 0, 0, 41, 0, 0, 0]);
+        ops.push(9); // link: under "big" in t, a value of 5,000 bytes from page 12, hashing to 0x7C times sixteen
+        string(&mut ops, b"t");
+        string(&mut ops, b"big");
+        ops.extend_from_slice(&[0x88, 0x13, 0, 0, 0, 0, 0, 0]);
+        ops.extend_from_slice(&[12, 0, 0, 0, 0, 0]);
+        ops.extend_from_slice(&[0x7C; 16]);
         ops.push(10); // append
         string(&mut ops, b"t");
         string(&mut ops, b"log");
@@ -414,6 +420,11 @@ mod journal {
             Op::Rename { from: b"x", to: b"y" },
             Op::Swap { one: b"p", other: b"q" },
             Op::Ended { epoch: 3, place: 41 },
+            Op::Link {
+                tree: b"t",
+                key: b"big",
+                value: super::Spill { len: 5_000, page: super::page_number(12), hash: [0x7C; 16], head: false },
+            },
             Op::Append { tree: b"t", key: b"log", bytes: b"more" },
         ];
         let kind = Kind::Commit { seq: Seq::new(4, 10), content: [0x22; 16] };

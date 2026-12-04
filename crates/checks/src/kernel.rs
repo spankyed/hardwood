@@ -28,7 +28,7 @@ use crate::runs::{self, Taken};
 use crate::walk::{self, Said, Walked};
 
 /// The kinds of operation the kernel has: every one there is.
-pub const KINDS: [Kind; 26] = [
+pub const KINDS: [Kind; 27] = [
     Kind::Begin,
     Kind::Commit,
     Kind::Abort,
@@ -42,6 +42,7 @@ pub const KINDS: [Kind; 26] = [
     Kind::Rename,
     Kind::Swap,
     Kind::Put,
+    Kind::Append,
     Kind::InsertIfAbsent,
     Kind::CompareAndPut,
     Kind::Delete,
@@ -379,6 +380,7 @@ impl Kernel {
             Op::Rollback(mark) => answered(db.rollback(*mark), |()| Answer::Done),
             Op::Release(mark) => answered(db.release(*mark), |()| Answer::Done),
             Op::Put { tree, key, value } => answered(db.put(tree, key, value), Answer::Was),
+            Op::Append { tree, key, bytes } => answered(db.append(tree, key, bytes), Answer::Was),
             Op::InsertIfAbsent { tree, key, value } => answered(db.insert_if_absent(tree, key, value), Answer::Did),
             Op::CompareAndPut { tree, key, expected, new } => {
                 answered(db.compare_and_put(tree, key, expected.as_deref(), new.as_deref()), Answer::Did)
