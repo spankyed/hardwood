@@ -15,7 +15,7 @@
 //!
 //! A commit's dirty ranges ([`dirty`]) are the keys it put or took away, the whole range of a range delete, the
 //! whole of every tree it made, dropped, named again or swapped, and the name of each tree it made, dropped, named
-//! again or swapped in the catalog: both names of a rename and of a swap. Every read records its tree's name, since
+//! again or swapped in the catalog: both names of a rename and of a swap. A commit that said it maintains says so too. Every read records its tree's name, since
 //! its answer is of the tree being there and of its layout, whatever keys it asked of.
 
 use alloc::collections::BTreeMap;
@@ -25,11 +25,13 @@ use core::ops::Bound;
 
 use crate::tree::{Bytes, Done, EPOCHS, Range};
 
-/// Ranges of keys of named trees, and of names in the catalog, each kept merged: two that meet or touch are one.
+/// Ranges of keys of named trees, and of names in the catalog, each kept merged: two that meet or touch are one. Of a
+/// commit, also whether it said it maintains.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Ranges {
     trees: BTreeMap<Bytes, Vec<Range>>,
     catalog: Vec<Range>,
+    maintains: bool,
 }
 
 /// Every key there is.
@@ -181,6 +183,14 @@ impl Ranges {
     pub fn of_catalog(&self) -> &[Range] {
         &self.catalog
     }
+
+    /// Whether the commit these are of said it changes how what it wrote is stored and not what it means: a fold or a
+    /// merge of an index ([`crate::tree::Db::maintains`]). What it changed is still every range here, and a watch of
+    /// what an index answers may pass it over; one of how the index is stored may not. Never of a read.
+    #[must_use]
+    pub fn maintains(&self) -> bool {
+        self.maintains
+    }
 }
 
 /// What a commit that did `done` says it changed.
@@ -218,6 +228,7 @@ pub fn dirty(done: &[Done]) -> Ranges {
                 ranges.name(other);
             }
             Done::Ended { epoch, .. } => ranges.key(EPOCHS, &epoch.to_be_bytes()),
+            Done::Maintains => ranges.maintains = true,
         }
     }
     ranges

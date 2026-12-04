@@ -550,6 +550,8 @@ pub enum Done {
         /// The tree.
         planted: Planted,
     },
+    /// The write changes how what it writes is stored and not what it means.
+    Maintains,
 }
 
 /// The extents a write's operation names, each of which it takes out of what is held out: a value's that it links, and
@@ -653,6 +655,7 @@ impl Done {
             Op::Plant { tree, root, extents } => {
                 Done::Plant { tree: owned(tree), planted: Planted::of(&root, extents) }
             }
+            Op::Maintains => Done::Maintains,
         })
     }
 
@@ -674,6 +677,7 @@ impl Done {
             Done::Link { tree, key, value } => Op::Link { tree, key, value: *value },
             Done::Append { tree, key, bytes } => Op::Append { tree, key, bytes },
             Done::Plant { tree, planted } => Op::Plant { tree, root: planted.entry(), extents: planted.named() },
+            Done::Maintains => Op::Maintains,
         }
     }
 }
@@ -1498,6 +1502,17 @@ impl<F: File> Db<F> {
         let commit = self.commit_at(at)?;
         let seen = if at == At::Writing { self.fetch(tree)? } else { self.committed(commit, tree)? };
         read(self, seen.as_ref())
+    }
+
+    /// The commit that made `tree`, if it is there: what an index is known by (`docs/design.md`, The maintainer). It goes
+    /// with the tree when the tree is named again or swapped, and a tree made again, after a drop, is another. A tree
+    /// the open write made was made by its commit. A read of it records the name, as every read does.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`], [`Error::NoSuchHold`], and what reading a page can answer.
+    pub fn made(&mut self, at: At, tree: &[u8]) -> Result<Option<Seq>, Error> {
+        self.reading(at, tree, |_, tree| Ok(tree.map(|tree| tree.created)))
     }
 
     /// The names of the trees there are, in order.
@@ -2478,6 +2493,7 @@ impl<F: File> Db<F> {
             Op::Link { tree, key, value } => self.link(tree, key, value).map(|_| ()),
             Op::Append { tree, key, bytes } => self.append(tree, key, bytes).map(|_| ()),
             Op::Plant { tree, root, extents } => self.plant(tree, &Planted::of(&root, extents)),
+            Op::Maintains => self.maintains(),
         }
     }
 
@@ -2537,6 +2553,22 @@ impl<F: File> Db<F> {
             Some(Tree { root: Some(Node::Page(root)), height: planted.height, created: now, swapped: now, layout }),
         );
         self.did(Done::Plant { tree: tree.to_vec(), planted: planted.clone() });
+        Ok(())
+    }
+
+    /// Say that the write changes how what it writes is stored and not what it means: a fold or a merge of an index
+    /// (`docs/design.md`, Maintenance commits). Its commit says so to whoever reads what it changed
+    /// ([`crate::tracked::Ranges::maintains`]), who may pass it over. Nothing here holds the write to it; said more
+    /// than once, it is said once.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`].
+    pub fn maintains(&mut self) -> Result<(), Error> {
+        let write = self.write.as_ref().ok_or(Error::NoWrite)?;
+        if !write.done.contains(&Done::Maintains) {
+            self.did(Done::Maintains);
+        }
         Ok(())
     }
 

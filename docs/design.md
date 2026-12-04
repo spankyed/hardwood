@@ -384,7 +384,7 @@ Indexes split into two classes by what they cost a commit. Cheap ones are update
 - Text and trigram results are identical to those of a fully folded index.
 - Vector search is approximate in segments and exact in the delta, so a fold can change its results. A fold counts as a change for vector watches.
 
-**Maintenance commits.** A fold or a merge changes how an index is stored, not what it means. Such commits are flagged, and watch fan-out skips them for the exact indexes. The rebuild check below is what earns that flag.
+**Maintenance commits.** A fold or a merge changes how an index is stored, not what it means. Such commits are flagged, and watch fan-out skips them for the exact indexes. The rebuild check below is what earns that flag. The flag is an operation of the commit's own, which replay does nothing for, and a reader of the journal is told it with every range the commit changed: a watch of how an index is stored, or of a vector index, still sees the commit, and only one of what an exact index answers passes it over. Nothing holds a write to it but that check.
 
 **The maintainer.** Any process may run it.
 

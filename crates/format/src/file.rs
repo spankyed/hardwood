@@ -118,11 +118,11 @@ mod tests {
     /// The header of a file of 4 KiB pages, byte for byte.
     const GOLDEN: [u8; 36] = [
         b'h', b'a', b'r', b'd', b'w', b'o', b'o', b'd', // what a data file begins with
-        5, 0, 0, 0, // version 5
+        6, 0, 0, 0, // version 6
         0, 0x10, 0, 0, // pages of 4096 bytes
         0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, // which database,
         0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, // sixteen bytes of it
-        0xEC, 0x3D, 0xCA, 0x97, // CRC32C of the thirty-two bytes before
+        0x8F, 0x0C, 0xF6, 0x5C, // CRC32C of the thirty-two bytes before
     ];
 
     #[test]
@@ -161,7 +161,7 @@ mod tests {
         let mut other = GOLDEN;
         other[0] = b'H';
         assert_eq!(Header::from_bytes(&other), Err(Malformed::NotADataFile));
-        for other in [0, 1, 2, 3, 4, 6] {
+        for other in [0, 1, 2, 3, 4, 5, 7] {
             let mut version = GOLDEN;
             version[8] = other;
             assert_eq!(Header::from_bytes(&sealed(version)), Err(Malformed::UnknownVersion(u32::from(other))));

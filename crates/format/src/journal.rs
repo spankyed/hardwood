@@ -61,10 +61,15 @@
 //! | 9 | link a value staged | tree, key, where the value lies as a leaf cell names it (31) |
 //! | 10 | append to a value | tree, key, the bytes appended |
 //! | 11 | plant a tree built aside | tree, its catalog entry, its extents |
+//! | 12 | the transaction maintains | nothing |
 //!
 //! A tree planted is named by the catalog entry it is to have, as a byte string, with no commit in it: what made it and
 //! last swapped it is the commit's own, and both are zero. Its extents are a byte string of each extent's first page (6)
 //! and how many pages it is (8), in the order they were filled. Every page of each is a page of the tree.
+//!
+//! A transaction that maintains says that what it writes changes how something is stored and not what it means: a fold
+//! or a merge of an index (`docs/design.md`, Maintenance commits). Replay does nothing for it, and a consumer of the
+//! journal may pass the commit over.
 //!
 //! A record is at most [`Record::MOST`] bytes and never spans segments: a transaction larger than that is a
 //! series of part records, the last of which is its commit record. A value too large for one record is staged,
@@ -376,6 +381,8 @@ pub enum Op<'r> {
         /// The extents its pages lie in.
         extents: Extents<'r>,
     },
+    /// The transaction changes how what it writes is stored, and not what it means.
+    Maintains,
 }
 
 /// Extents of a data file, one after another as an operation carries them: each one's first page and how many pages
@@ -446,6 +453,7 @@ impl Op<'_> {
             Op::Drop { tree } => string(tree),
             Op::Rename { from: one, to: other } | Op::Swap { one, other } => string(one) + string(other),
             Op::Ended { .. } => 8,
+            Op::Maintains => 0,
             Op::Link { tree, key, .. } => string(tree) + string(key) + Spill::BYTES,
             Op::Plant { tree, root, extents } => string(tree) + 4 + root.bytes() + string(extents.0),
         }
@@ -464,6 +472,7 @@ impl Op<'_> {
             Op::Link { .. } => 9,
             Op::Append { .. } => 10,
             Op::Plant { .. } => 11,
+            Op::Maintains => 12,
         }
     }
 
@@ -524,6 +533,7 @@ impl Op<'_> {
                 out.string(&entry[..written]);
                 out.string(extents.0);
             }
+            Op::Maintains => {}
         }
         debug_assert_eq!(out.at, out.into.len(), "an operation is the bytes it says it takes");
     }
@@ -635,6 +645,7 @@ impl<'r> Ops<'r> {
                 }
                 Op::Plant { tree, root, extents: Extents::read(self.string()?)? }
             }
+            12 => Op::Maintains,
             other => return Err(Malformed::OpKind(other)),
         })
     }
@@ -924,13 +935,13 @@ mod tests {
             changed[40..].copy_from_slice(&checksum.to_le_bytes());
             Segment::from_bytes(&changed)
         };
-        for other in [0, 1, 2, 3, 4, 6] {
+        for other in [0, 1, 2, 3, 4, 5, 7] {
             let read = resealed(&move |bytes| bytes[8] = other);
             assert_eq!(read, Err(Malformed::UnknownVersion(u32::from(other))));
         }
         assert_eq!(resealed(&|bytes| bytes[15] = 1), Err(Malformed::Reserved));
         // A version this build does not have says nothing of which bytes it keeps zero.
-        assert_eq!(resealed(&|bytes| (bytes[8], bytes[12]) = (6, 1)), Err(Malformed::UnknownVersion(6)));
+        assert_eq!(resealed(&|bytes| (bytes[8], bytes[12]) = (7, 1)), Err(Malformed::UnknownVersion(7)));
         assert_eq!(resealed(&|_| ()), Ok(Segment { database: WHICH, number: u64::MAX }));
     }
 
@@ -1035,7 +1046,8 @@ mod tests {
             at += part.len();
         }
         assert_eq!(at, planted.len());
-        let ops: [(Op<'_>, &[u8]); 12] = [
+        let ops: [(Op<'_>, &[u8]); 13] = [
+            (Op::Maintains, &[12]),
             (
                 Op::DeleteRange { tree: b"t", start: Bound::Included(b"a"), end: Bound::Unbounded },
                 &[3, 1, 0, 0, 0, b't', 1, 1, 0, 0, 0, b'a', 0],
@@ -1399,9 +1411,9 @@ mod tests {
         };
         assert_eq!(read(&[5, 0, 0, 0, 0]), Ok(()));
         assert_eq!(read(&[0]), Err(Malformed::OpKind(0)));
-        assert_eq!(read(&[12]), Err(Malformed::OpKind(12)));
+        assert_eq!(read(&[13]), Err(Malformed::OpKind(13)));
         // An operation after one that is whole is held to the same.
-        assert_eq!(read(&[5, 0, 0, 0, 0, 12]), Err(Malformed::OpKind(12)));
+        assert_eq!(read(&[5, 0, 0, 0, 0, 13]), Err(Malformed::OpKind(13)));
         // A link names a value longer than a cell holds, somewhere past the file's header.
         let link = |len: u64, page: u8| {
             let mut raw = [0; 9 + 30];
