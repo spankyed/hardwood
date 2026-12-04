@@ -140,12 +140,13 @@ minutes from the corpus the nights before left, Miri over the format, the simula
 kernel, the crates that hold `unsafe` under AddressSanitizer, and every mutant of the format and the kernel
 against their tests and the harness's. A gate's pull request names the night it stands on.
 
-**What a night without failure is.** Every job passes, every mutant is run, and each one missed or timed out is
-let stand (`mutants/let-stand.txt`). Two marks are counted by such nights:
+**What a whole run is.** A run of the nightly workflow in which every job passes, every mutant is run, and each one
+missed or timed out is let stand (`mutants/let-stand.txt`). The workflow runs on its schedule and whenever it is
+started by hand (`gh workflow run nightly.yml`), which takes a few hours. Two marks are counted by whole runs:
 
-- **Done** is stage 5's gate passing on Linux, macOS and Windows, and one such night passing at that commit. It is
-  what v3's cutover goes ahead on.
-- **Stable** is seven such nights in a row on master after it. Any job that fails resets the count, a workflow's
+- **Done** is stage 5's gate passing on Linux, macOS and Windows, and one whole run at that commit, started by hand
+  once the gate passes. It is what v3's cutover goes ahead on.
+- **Stable** is seven scheduled nights in a row on master after it, each a whole run. Any job that fails resets the count, a workflow's
   or a runner's included, and a run again does not count. It blocks nothing: it is the mark the kernel is called
   stable at, and a night that fails is a fault to mend, with what it found kept as below.
 
