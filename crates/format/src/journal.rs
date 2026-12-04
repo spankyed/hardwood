@@ -767,7 +767,7 @@ mod tests {
             bytes[..40],
             [
                 b'h', b'w', b'j', b'o', b'u', b'r', b'n', b'l', // what a segment begins with
-                1, 0, 0, 0, // version 1
+                2, 0, 0, 0, // version 2
                 0, 0, 0, 0, // kept zero
                 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, // which database,
                 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, // sixteen bytes of it
@@ -803,10 +803,13 @@ mod tests {
             changed[40..].copy_from_slice(&checksum.to_le_bytes());
             Segment::from_bytes(&changed)
         };
-        assert_eq!(resealed(&|bytes| bytes[8] = 2), Err(Malformed::UnknownVersion(2)));
+        for other in [0, 1, 3] {
+            let read = resealed(&move |bytes| bytes[8] = other);
+            assert_eq!(read, Err(Malformed::UnknownVersion(u32::from(other))));
+        }
         assert_eq!(resealed(&|bytes| bytes[15] = 1), Err(Malformed::Reserved));
         // A version this build does not have says nothing of which bytes it keeps zero.
-        assert_eq!(resealed(&|bytes| (bytes[8], bytes[12]) = (2, 1)), Err(Malformed::UnknownVersion(2)));
+        assert_eq!(resealed(&|bytes| (bytes[8], bytes[12]) = (3, 1)), Err(Malformed::UnknownVersion(3)));
         assert_eq!(resealed(&|_| ()), Ok(Segment { database: WHICH, number: u64::MAX }));
     }
 

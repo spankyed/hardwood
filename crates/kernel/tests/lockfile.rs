@@ -119,7 +119,7 @@ fn memory_is_laid_out_zero_but_for_the_database_and_the_layout_which_is_stored_l
     assert!(lock.is_laid_out_for(WHICH));
     assert!(!lock.is_laid_out_for(*b"another database"));
     let words = all(&lock);
-    assert_eq!(words[0], u64::from_le_bytes(*b"hwlock\x01\x00"));
+    assert_eq!(words[0], u64::from_le_bytes(*b"hwlock\x02\x00"));
     assert_eq!(words[0], LAYOUT);
     assert_eq!((words[1], words[2]), (u64::from_le_bytes(*b"a databa"), u64::from_le_bytes(*b"se's own")));
     assert!(words[3..].iter().all(|word| *word == 0));
