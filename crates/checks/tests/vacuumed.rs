@@ -83,13 +83,15 @@ fn let_go(machine: &Machine) {
     }
 }
 
-/// Every tree, as the newest commit `hold` has caught up to reads it.
+/// Every tree but the kernel's own, whose names begin with a zero byte, as the newest commit `hold` has caught up to
+/// reads it.
 fn read(hold: &mut Hold<Process>, said: &str) -> Trees {
     hold.catch_up().unwrap_or_else(|failed| panic!("{said}: it does not follow: {failed:?}"));
     let db = hold.tree();
     let names = db.trees(At::Newest).unwrap_or_else(|failed| panic!("{said}: {failed:?}"));
     names
         .into_iter()
+        .filter(|name| name.first() != Some(&0))
         .map(|name| match db.scan(At::Newest, &name, &ALL, false, usize::MAX) {
             Ok(rows) => (name, rows),
             Err(failed) => panic!("{said}: {failed:?}"),
@@ -211,7 +213,8 @@ fn one(how: Stop, at: u64, seen: &mut BTreeMap<&'static str, u64>) -> bool {
     // And the steps after it finish what it began: the file is cut short of where it ended, which only moving the rows
     // at its end gives back.
     finished(&mut goes_on, 12, &said);
-    assert_eq!(read(&mut goes_on, &said), before, "{said}: once the steps are done");
+    let after = read(&mut goes_on, &said);
+    assert_eq!(after, before, "{said}: once the steps are done");
     accounted_for(&machine, &mut goes_on, &said);
     let short = machine.bytes(Name::Data).expect("there is data").len() as u64 / PAGE;
     assert!(short < long, "{said}: the file ends at page {short}, where it ended at {long}");
