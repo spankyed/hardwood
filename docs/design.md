@@ -381,7 +381,11 @@ Indexes split into two classes by what they cost a commit. Cheap ones are update
 
 **The maintainer.** Any process may run it.
 
-- Nothing stops two from folding the same slice. The result is installed by compare-and-put of the watermark under the writer lock, so the second finds nothing to install and a stalled one blocks nobody.
+- Nothing stops two from folding the same slice. The result is installed by compare-and-put of the watermark under the writer lock, so the second finds nothing to install and a stalled one blocks nobody. A merge is installed only if the segments it merged are there yet, next to each other.
+- **A fold takes out of the delta only what is as it folded it.** An entity written since has a newer word there, which wins over the segment and stays.
+- **What was read of one index is installed in no other.** An index is known by the commit that made it, and not by its watermark: one built again begins with a watermark of its own, which can be the one a fold read.
+- **A merge keeps the word that an entity is gone** unless the oldest segment is in it. An older one may have the entity.
+- **A build catches up in the commit that installs it**: what was written since it read is written to the index it installs (the model, `folding.rs`, has each of these removed).
 - Segment bytes are written outside the writer lock, as staged big values.
 - When a delta passes a size bound, the next writer folds a bounded slice itself after its commit returns, never on the commit path.
 
@@ -395,7 +399,7 @@ Precedent: Lucene and Tantivy segments for text; FreshDiskANN and LanceDB for ve
 
 ## Verification
 
-Every guarantee has a check that fails if the guarantee breaks, and the protocol models are written before the code they model. The models of the journal (commit, checkpoint and recovery), of staged values, of leases and links in a session that goes on, of giving space back, of which checkpoint records count, of opening, of recovery after a failed sync and of what such a sync leaves unwritten, of reclamation, of stamps and of tracked reads are in `crates/models`, and each rule above that a model was run without is a test there.
+Every guarantee has a check that fails if the guarantee breaks, and the protocol models are written before the code they model. The models of the journal (commit, checkpoint and recovery), of staged values, of leases and links in a session that goes on, of giving space back, of folding an index, of which checkpoint records count, of opening, of recovery after a failed sync and of what such a sync leaves unwritten, of reclamation, of stamps and of tracked reads are in `crates/models`, and each rule above that a model was run without is a test there.
 
 | Guarantee | Held by |
 | --- | --- |
