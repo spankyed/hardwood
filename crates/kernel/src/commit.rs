@@ -46,12 +46,12 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use hardwood_format::{Malformed, PageNumber};
 use hardwood_format::file::Database;
 use hardwood_format::hash::Blake3;
 use hardwood_format::journal::{Kind, Op, Record};
 use hardwood_format::leaf::Spill;
 use hardwood_format::seq::Seq;
+use hardwood_format::{Malformed, PageNumber};
 
 use crate::journal::{self, Journal, Place};
 use crate::lockfile::{LEASES, LockFile, WAKE, Words};
