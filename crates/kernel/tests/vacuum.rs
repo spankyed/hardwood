@@ -8,7 +8,7 @@ use std::ops::Bound;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{GIVES_BACK, Hold};
 use hardwood_kernel::journal::LEAST;
-use hardwood_kernel::tree::{At, Db, Error, MOVES};
+use hardwood_kernel::tree::{At, Db, Error, MOVES, TAIL_STEPS};
 use hardwood_sim::Sim;
 use hardwood_sim::machine::{Machine, Name, Process};
 
@@ -456,6 +456,9 @@ fn a_checkpoint_takes_a_step_unless_the_last_cut_was_refused() {
     assert_eq!(machine.bytes(Name::Data).expect("it is there").len(), long, "the cut was refused");
     hold.checkpoint().expect("it is taken");
     assert_eq!(newest(&mut hold), before, "no step was committed");
+    // Nor one that moves nothing, where no commit is newer than the newest checkpoint.
+    assert_eq!(hold.checkpoint(), Ok(None));
+    assert_eq!(newest(&mut hold), before, "no step was committed");
 }
 
 /// A checkpoint that does not wait for the writer lock, as a close's, takes no step: the step is a write.
@@ -513,4 +516,148 @@ fn no_step_is_taken_where_all_past_a_hole_is_free() {
     rows(&mut db, b"hole", 1400, 0x20);
     dropped(&mut db, b"hole");
     assert_eq!(db.ceiling(), None);
+}
+
+/// After a step, what it stopped using waits past its ceiling, in the free pages that would end the file were it free: a
+/// step that moves nothing is to be taken for it. Not for a reader that holds it, nor once steps move nothing.
+#[test]
+fn a_step_that_moves_nothing_is_to_be_taken_for_what_waits_in_the_tail() {
+    let mut db = with_a_hole(|db| rows(db, b"tail", 200, 0x30));
+    let before = db.seq(At::Newest).expect("it is there");
+    assert!(step(&mut db) > 0);
+    assert!(db.tail(None, GIVES_BACK));
+    assert!(!db.tail(Some(before), GIVES_BACK), "a reader of the commit before the step holds what it stopped using");
+    db.set_moves(0);
+    assert!(!db.tail(None, GIVES_BACK));
+}
+
+/// A step that moves nothing grows the file not at all and leaves every tree as it read; and no more than [`TAIL_STEPS`]
+/// are taken one after another while the file ends where it did. Where nothing waits, none is.
+#[test]
+fn steps_that_move_nothing_grow_nothing_and_are_no_more_than_a_few_one_after_another() {
+    let mut db = with_a_hole(|db| rows(db, b"tail", 200, 0x30));
+    let before = read(&mut db);
+    assert!(step(&mut db) > 0);
+    let end = db.store().end();
+    let mut taken = 0;
+    loop {
+        db.begin().expect("no write is open");
+        if !db.free_the_tail(None, GIVES_BACK).expect("a write is open") {
+            db.abort().expect("a write is open");
+            break;
+        }
+        db.commit().expect("it is committed");
+        taken += 1;
+        assert!(taken <= TAIL_STEPS, "{taken}");
+    }
+    assert_eq!(taken, TAIL_STEPS);
+    assert_eq!(db.store().end(), end, "the file is not grown");
+    assert_eq!(read(&mut db), before);
+    let mut db = made();
+    rows(&mut db, b"low", 200, 0x10);
+    db.begin().expect("no write is open");
+    assert_eq!(db.free_the_tail(None, GIVES_BACK), Ok(false));
+    db.abort().expect("a write is open");
+}
+
+/// The ceiling counts no page a cut has given back: past the last page that is not free the file is cut short, and a step
+/// would then leave fewer pages to be cut off than it moves.
+#[test]
+fn the_ceiling_counts_no_page_a_cut_has_given_back() {
+    let mut db = made();
+    db.set_moves(128);
+    rows(&mut db, b"low", 200, 0x10);
+    rows(&mut db, b"hole", 100, 0x20);
+    rows(&mut db, b"tail", 20, 0x30);
+    rows(&mut db, b"end", 2000, 0x40);
+    committed(&mut db, |db| assert_eq!(db.drop_tree(b"end"), Ok(true)));
+    dropped(&mut db, b"hole");
+    assert!(db.ceiling().is_some());
+    let end = db.store().end();
+    let (first, _) = db.space().free().last().filter(|(first, pages)| first + pages == end).expect("free pages end it");
+    db.store_mut().cut(first).expect("it is cut");
+    assert_eq!(db.file_end(), first);
+    assert_eq!(db.ceiling(), None);
+}
+
+/// Through a hold: rows low in the file and a tree of `rows` rows after them, dropped. Its newest commit, and how many
+/// pages the data file holds.
+fn held_with_a_tree_dropped_at_the_end(machine: &Machine, rows: u32) -> (Hold<Process>, Seq, u64) {
+    let mut hold = Hold::make(machine.process(), PAGE as u32, WHICH, LEAST, 1).expect("it is made");
+    for (tree, count) in [(&b"low"[..], 200), (&b"end"[..], rows)] {
+        hold.transact(|db| (0..count).try_for_each(|key| db.put(tree, &key.to_be_bytes(), &[7; 1800]).map(|_| ())))
+            .expect("it is committed");
+    }
+    let (newest, _) = hold.transact(|db| db.drop_tree(b"end").map(|_| ())).expect("it is committed");
+    let long = machine.bytes(Name::Data).expect("it is there").len() as u64 / PAGE;
+    (hold, newest, long)
+}
+
+fn newest(hold: &mut Hold<Process>) -> Seq {
+    hold.catch_up().expect("it follows");
+    hold.tree().seq(At::Newest).expect("it is there")
+}
+
+/// A tree dropped at the file's end is given back by checkpoints alone, with no step to take and nothing written after:
+/// what it held waits for a commit after a checkpoint newer than the drop, which a checkpoint with no commit newer than the
+/// newest checkpoint makes.
+#[test]
+fn a_tree_dropped_at_the_end_is_given_back_by_checkpoints_alone() {
+    let machine = Machine::new();
+    let (mut hold, dropped, long) = held_with_a_tree_dropped_at_the_end(&machine, 1000);
+    assert_eq!(hold.tree().ceiling(), None);
+    assert_eq!(hold.checkpoint(), Ok(Some(dropped)));
+    assert_eq!(newest(&mut hold), dropped, "no step was taken");
+    assert_eq!(hold.checkpoint(), Ok(None));
+    assert!(newest(&mut hold) > dropped, "a step that moves nothing was taken");
+    quiet(&mut hold);
+    let short = machine.bytes(Name::Data).expect("it is there").len() as u64 / PAGE;
+    assert!(short < long, "the file ends at page {short}, where it ended at {long}");
+}
+
+/// What a reader holds of the tail drives no commits: checkpoints walk what was dropped and then make none, and the file
+/// keeps its length. Once the reader ends, they give the tail back.
+#[test]
+fn a_tail_a_reader_holds_is_given_back_once_it_ends() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE as u32, WHICH, LEAST, 1).expect("it is made");
+    hold.transact(|db| (0..200_u32).try_for_each(|key| db.put(b"low", &key.to_be_bytes(), &[7; 1800]).map(|_| ())))
+        .expect("it is committed");
+    hold.transact(|db| (0..1000_u32).try_for_each(|key| db.put(b"end", &key.to_be_bytes(), &[7; 1800]).map(|_| ())))
+        .expect("it is committed");
+    let reader = hold.read_kept().expect("it reads");
+    hold.transact(|db| db.drop_tree(b"end").map(|_| ())).expect("it is committed");
+    let long = machine.bytes(Name::Data).expect("it is there").len() as u64 / PAGE;
+    quiet(&mut hold);
+    assert!(hold.tree().dropped().next().is_none(), "what was dropped is walked");
+    assert_eq!(machine.bytes(Name::Data).expect("it is there").len() as u64 / PAGE, long);
+    drop(reader);
+    quiet(&mut hold);
+    let short = machine.bytes(Name::Data).expect("it is there").len() as u64 / PAGE;
+    assert!(short < long, "the file ends at page {short}, where it ended at {long}");
+}
+
+/// Checkpoints until three in a row leave the newest commit as it was, and no more than 40.
+fn quiet(hold: &mut Hold<Process>) {
+    let mut seen = vec![newest(hold)];
+    while seen.len() < 4 || seen[seen.len() - 3..].iter().any(|seq| *seq != seen[seen.len() - 1]) {
+        assert!(seen.len() < 40, "commits are still made: {seen:?}");
+        hold.checkpoint().expect("it is taken");
+        seen.push(newest(hold));
+    }
+}
+
+/// Checkpoints alone, with nothing written, take every step there is and give the tail back: what the last steps stopped
+/// using waits for a commit after a checkpoint newer than theirs, which a checkpoint whose step moves nothing makes, or one
+/// with no commit newer than the newest checkpoint. Then they make none.
+#[test]
+fn checkpoints_alone_take_every_step_and_give_back_the_tail_and_then_make_no_commit() {
+    let machine = Machine::new();
+    let (mut hold, _) = held_with_a_hole(&machine, false);
+    hold.tree().set_moves(32);
+    let long = machine.bytes(Name::Data).expect("it is there").len() as u64 / PAGE;
+    quiet(&mut hold);
+    assert_eq!(hold.tree().ceiling(), None);
+    let short = machine.bytes(Name::Data).expect("it is there").len() as u64 / PAGE;
+    assert!(short < long, "the file ends at page {short}, where it ended at {long}");
 }

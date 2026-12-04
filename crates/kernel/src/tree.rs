@@ -80,7 +80,7 @@ use crate::store::{self, Kept, Store};
 use crate::system::File;
 use crate::tracked::Ranges;
 pub use load::Load;
-pub use vacuum::MOVES;
+pub use vacuum::{MOVES, TAIL_STEPS};
 
 /// Bytes: a key, a value or a tree's name.
 pub type Bytes = Vec<u8>;
@@ -481,6 +481,8 @@ struct Write {
     ceiling: Option<u64>,
     /// Where what the step moves whole that begins below its ceiling and lies across it ends, if anything does.
     across: Option<u64>,
+    /// Whether it is a step of the vacuum that moves nothing ([`Db::free_the_tail`]).
+    frees_tail: bool,
 }
 
 /// What a write was when a mark was set: its trees, and how much it had done, spilled, read and passed.
@@ -773,6 +775,9 @@ pub struct Db<F: File> {
     no_room: Option<(u64, u64, u64)>,
     /// Where what a step of the vacuum is moving whole across its ceiling ends, as it reads.
     across: Option<u64>,
+    /// Where the file ended when this process last took a step of the vacuum that moves nothing, and how many it has
+    /// taken there since it last made any other commit.
+    tail_steps: (u64, u8),
     /// What reads have touched, if they are being tracked.
     tracking: Option<Ranges>,
     /// Whether a write was abandoned and no commit has been followed since.
@@ -1010,6 +1015,7 @@ impl<F: File> Db<F> {
             moves: MOVES,
             no_room: None,
             across: None,
+            tail_steps: (0, 0),
             tracking: None,
             abandoned: false,
             brought: 0,
@@ -1042,6 +1048,7 @@ impl<F: File> Db<F> {
             moves: MOVES,
             no_room: None,
             across: None,
+            tail_steps: (0, 0),
             tracking: None,
             abandoned: false,
             brought: 0,
@@ -1134,6 +1141,7 @@ impl<F: File> Db<F> {
             passed: Vec::new(),
             ceiling: None,
             across: None,
+            frees_tail: false,
         });
         Ok(())
     }
@@ -3729,8 +3737,10 @@ impl<F: File> Db<F> {
         // Joining changes where rows lie in memory and nothing a read can see: stopped part-way, the write is
         // what it was to every read.
         let committed = self.join(&mut write).and_then(|()| self.commit_of(&write));
-        if committed.is_err() {
-            self.write = Some(write);
+        match committed {
+            Err(_) => self.write = Some(write),
+            Ok(_) if !write.frees_tail => self.tail_steps = (0, 0),
+            Ok(_) => {}
         }
         committed
     }

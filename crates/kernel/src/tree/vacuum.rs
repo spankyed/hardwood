@@ -14,13 +14,22 @@ use alloc::vec::Vec;
 use core::ops::Bound;
 
 use hardwood_format::catalog;
+use hardwood_format::seq::Seq;
 
-use super::{Bytes, Db, Error, HIGHEST, Node, Value};
+use super::{Bytes, Db, Error, HIGHEST, Node, Value, key};
 use crate::system::File;
 
 /// How many pages a step of the vacuum moves at most, but for one thing that lies across its ceiling: 1 MiB of 4 KiB
 /// pages.
 pub const MOVES: u64 = 256;
+
+/// How many steps of the vacuum that move nothing a process takes one after another while the file ends where it did
+/// ([`Db::tail`]): what it takes for what waits in the tail to come free, with a checkpoint taken between each. The first
+/// is a commit newer than the newest, which the checkpoint after it lets the second free what that one and those before
+/// it stopped using; the first stopped using the newest's space record, which the third frees. Each leaves its own
+/// space record waiting in turn, but where the file holds it: below the tail, or the lowest of it, and a cut then gives
+/// back what is past it.
+pub const TAIL_STEPS: u8 = 3;
 
 /// The first page a tree's pages may be: the file's first is its header.
 const FIRST: u64 = 1;
@@ -29,8 +38,8 @@ impl<F: File> Db<F> {
     /// The ceiling of a step of the vacuum, if one is to be taken: the lowest page with no more than [`MOVES`] pages
     /// ([`Db::set_moves`]) at or past it that are not free, what waits and what is leased among them, and at least twice
     /// as many free below it, to hold what is moved and the paths to it. None if nothing lies at or past it to be moved,
-    /// or it would leave fewer than [`MOVES`] pages past it to be cut off, which is then not worth the step; or if what is
-    /// leased lies at or past it, which no step moves.
+    /// or it would leave fewer than [`MOVES`] pages past it to be cut off before the file ends ([`Db::file_end`]), which is
+    /// then not worth the step; or if what is leased lies at or past it, which no step moves.
     ///
     /// Where the commit of a step found no room below its ceiling, and the file ends where it did, the next ceiling is
     /// past what that step moved whole across its own, or if nothing lay across it, no more than half as many pages lie
@@ -57,7 +66,15 @@ impl<F: File> Db<F> {
         }
         let ceiling = low;
         let leased = self.space.leased().iter().any(|(first, pages)| first + pages > ceiling);
-        (ceiling > FIRST && self.used_past(ceiling) > 0 && end - ceiling >= moves && !leased).then_some(ceiling)
+        let cut = self.file_end().saturating_sub(ceiling) >= moves;
+        (ceiling > FIRST && self.used_past(ceiling) > 0 && cut && !leased).then_some(ceiling)
+    }
+
+    /// Where the file ends: where pages have been given out to, or where it was cut short since, if that is before. What
+    /// lies between is free, and given back already.
+    #[must_use]
+    pub fn file_end(&self) -> u64 {
+        self.store.end().min(self.store.room())
     }
 
     /// How many free pages lie at or past `page`.
@@ -174,6 +191,74 @@ impl<F: File> Db<F> {
                 Ok(moved)
             }
         }
+    }
+
+    /// Whether a step of the vacuum that moves nothing is to be taken ([`Db::free_the_tail`]): `oldest` being the oldest
+    /// commit a reader holds, and `least` the fewest free pages a cut gives back. A page a commit stops using comes free
+    /// at the first commit after a checkpoint newer than that one, and a subtree dropped whole is walked by commits, so a
+    /// file no longer written keeps them until a commit is made for them. One is to be taken:
+    /// - if a subtree dropped whole is yet to be walked, and no page of one has been put off ([`Db::put_off`]): each walks
+    ///   some of it, until all of it is;
+    /// - or if pages lie in the tail that checkpoints alone are waited for, the newest commit's space record among them,
+    ///   which the next commit writes again; the tail being the free pages that would end the file were they free. And
+    ///   either a step is due ([`Db::ceiling`]) or the tail would be at least `least` pages; and this process has taken
+    ///   fewer than [`TAIL_STEPS`] since it last made any other commit or the file last ended elsewhere.
+    ///
+    /// No step is to be taken if steps move nothing ([`Db::set_moves`]).
+    #[must_use]
+    pub fn tail(&self, oldest: Option<Seq>, least: u64) -> bool {
+        if self.moves == 0 {
+            return false;
+        }
+        if !self.dropped.is_empty() && self.put_off == 0 {
+            return true;
+        }
+        let (end, ends) = (self.store.end(), self.file_end());
+        if self.tail_steps.0 == ends && self.tail_steps.1 >= TAIL_STEPS {
+            return false;
+        }
+        let held = self.held.values().map(|at| self.commits[*at].seq).chain(oldest).min().map_or(u64::MAX, key);
+        // What the newest commit says of the space is written again by the next, and the pages it lies in then wait.
+        let size = self.store.page_size() as u64;
+        let said = self.commits[self.commits.len() - 1].space.map(|said| (said.page.get(), said.len.div_ceil(size)));
+        let mut freed = self.space.clone();
+        freed.release(held);
+        freed.give(said.unwrap_or_default());
+        let tail = match freed.free().last() {
+            Some((first, pages)) if first + pages == end => first,
+            _ => end,
+        };
+        let waits = self.space.queued().filter(|&(commit, _)| commit <= held).map(|(_, extent)| extent).chain(said);
+        waits.into_iter().any(|(first, _)| first >= tail)
+            && (ends.saturating_sub(tail) >= least || self.ceiling().is_some())
+    }
+
+    /// Have the write that is open, if a step that moves nothing is to be taken ([`Db::tail`]), say it maintains and put its
+    /// commit's pages where the file holds them, growing it not at all: and answer whether it does. Its commit is refused
+    /// with [`Error::NoRoom`] if what is free does not hold it; no step is then taken until the file's end moves
+    /// ([`Db::ceiling`]), as any that moves something would need more.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`].
+    pub fn free_the_tail(&mut self, oldest: Option<Seq>, least: u64) -> Result<bool, Error> {
+        if self.write.is_none() {
+            return Err(Error::NoWrite);
+        }
+        if !self.tail(oldest, least) {
+            return Ok(false);
+        }
+        let ends = self.file_end();
+        self.tail_steps = match self.tail_steps {
+            (at, taken) if at == ends => (at, taken.saturating_add(1)),
+            _ => (ends, 1),
+        };
+        self.set_ceiling(Some(ends));
+        if let Some(write) = &mut self.write {
+            write.frees_tail = true;
+        }
+        self.maintains()?;
+        Ok(true)
     }
 
     fn set_ceiling(&mut self, ceiling: Option<u64>) {
