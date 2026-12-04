@@ -45,6 +45,11 @@ impl Waker {
     }
 }
 
+/// Whether a call just made failed because the name it was given is no file's.
+pub(crate) fn gone(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+}
+
 /// Whether `path` names the file `file` is an open of: the same device and inode.
 pub(crate) fn same(file: &File, path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;

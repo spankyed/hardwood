@@ -166,8 +166,8 @@ unsafe impl Sync for Map {}
 
 impl Map {
     /// Map the first `len` bytes of `file`, which it has.
-    fn of(file: &File, len: usize) -> Result<Map, Fault> {
-        os::map(file, len).map(|at| Map { at, len }).map_err(|error| fault(&error))
+    fn of(file: &File, len: usize) -> io::Result<Map> {
+        os::map(file, len).map(|at| Map { at, len })
     }
 
     fn word(&self, word: usize) -> &AtomicU64 {
@@ -199,6 +199,16 @@ pub struct Directory {
     named: bool,
     /// What a wait sleeps on and a wake wakes, where the system needs more than the word's address.
     waker: os::Waker,
+}
+
+impl Drop for Directory {
+    /// Each lock is unlocked, and then its file closed: a child being started has a copy of every descriptor until it
+    /// replaces itself, and a lock only closed is held for that long (`docs/design.md`, Concurrency).
+    fn drop(&mut self) {
+        for file in self.opens.values() {
+            let _ = os::unlock(file);
+        }
+    }
 }
 
 impl std::fmt::Debug for Directory {
@@ -268,7 +278,7 @@ impl Directory {
                 Lock::Own => Some(self.file(&self.own_name(), false)?),
                 Lock::Of(other) => match self.file(&own(other), false) {
                     Ok(file) => Some(file),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) if os::gone(&error) => None,
                     Err(error) => return Err(error),
                 },
             };
@@ -300,18 +310,24 @@ fn tidy(dir: &Path, me: u64) -> io::Result<()> {
         let path = dir.join(unnamed(number));
         let file = match os::options().read(true).write(true).open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if os::gone(&error) => continue,
             Err(error) => return Err(error),
         };
         if os::take(&file, true, false)? {
-            match fs::remove_file(&path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {}
-            }
+            tidied(&path)?;
             os::unlock(&file)?;
         }
     }
     Ok(())
+}
+
+/// Remove a gone process's file, if it is there and can be removed: removing it is tidying, and one that cannot be yet,
+/// or that another is removing, is left for the next opener (`docs/design.md`, Concurrency).
+fn tidied(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => Err(error),
+        _ => Ok(()),
+    }
 }
 
 fn own(number: u64) -> String {
@@ -366,14 +382,14 @@ impl System for Directory {
     fn segment(&mut self, number: u64, make: bool) -> Result<Option<Handle>, Fault> {
         match self.file(&segment_name(number), make) {
             Ok(file) => Ok(Some(Handle { file })),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) if os::gone(&error) => Ok(None),
             Err(error) => Err(fault(&error)),
         }
     }
 
     fn delete_segment(&mut self, number: u64) -> Result<(), Fault> {
         match fs::remove_file(self.path(&segment_name(number))) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(fault(&error)),
+            Err(error) if !os::gone(&error) => Err(fault(&error)),
             _ => Ok(()),
         }
     }
@@ -393,7 +409,7 @@ impl System for Directory {
         }
         let map = match &self.lock {
             Some(map) if map.len == words * 8 => Arc::clone(map),
-            _ => Arc::new(Map::of(&file, words * 8)?),
+            _ => Arc::new(Map::of(&file, words * 8).map_err(|error| fault(&error))?),
         };
         self.lock = Some(Arc::clone(&map));
         Ok(Words { map, first: 0, words })
@@ -404,7 +420,7 @@ impl System for Directory {
         let name = if mine { self.own_name() } else { own(of) };
         let file = match self.file(&name, false) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if os::gone(&error) => return Ok(None),
             Err(error) => return Err(fault(&error)),
         };
         let has = file.metadata().map_err(|error| fault(&error))?.len();
@@ -424,7 +440,12 @@ impl System for Directory {
             file.set_len(end).map_err(|error| fault(&error))?;
             os::write_at(&file, &(words as u64).to_le_bytes(), 0).map_err(|error| fault(&error))?;
         }
-        let map = Arc::new(Map::of(&file, end as usize)?);
+        let map = match Map::of(&file, end as usize) {
+            Ok(map) => Arc::new(map),
+            // Opened, and then removed as a gone process's.
+            Err(error) if !mine && os::gone(&error) => return Ok(None),
+            Err(error) => return Err(fault(&error)),
+        };
         Ok(Some(Words { map, first: (HEADER as usize) + block as usize * words, words }))
     }
 
@@ -449,10 +470,7 @@ impl System for Directory {
     }
 
     fn forget(&mut self, other: u64) -> Result<(), Fault> {
-        match fs::remove_file(self.path(&own(other))) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(fault(&error)),
-            _ => Ok(()),
-        }
+        tidied(&self.path(&own(other))).map_err(|error| fault(&error))
     }
 
     fn lock(&mut self, which: Lock, how: How, wait: bool) -> Result<bool, Fault> {
@@ -501,6 +519,38 @@ impl System for Directory {
 
     fn now(&self) -> u64 {
         os::now()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hardwood_kernel::system::{How, Lock, System};
+
+    use super::Directory;
+
+    /// What a process held is free as it closes the database, while a child it is starting has copies of what it had
+    /// open: here, copies of its descriptors.
+    #[test]
+    fn a_closed_database_s_locks_are_free_though_a_copy_of_each_is_open() {
+        let dir = std::env::temp_dir().join(format!("hardwood-unlocks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut closes = Directory::open(&dir).expect("it opens");
+        for which in [Lock::Writer, Lock::Recovery, Lock::Own] {
+            assert_eq!(closes.lock(which, How::Exclusive, true), Ok(true));
+        }
+        let of = closes.me();
+        let copies: Vec<_> = closes.opens.values().map(|file| file.try_clone().expect("it is copied")).collect();
+        assert_eq!(copies.len(), 3);
+        let mut asks = Directory::open(&dir).expect("it opens");
+        assert_eq!(asks.lock(Lock::Of(of), How::Shared, false), Ok(false));
+        drop(closes);
+        for (which, how) in
+            [(Lock::Writer, How::Exclusive), (Lock::Recovery, How::Exclusive), (Lock::Of(of), How::Shared)]
+        {
+            assert_eq!(asks.lock(which, how, false), Ok(true), "{which:?}");
+        }
+        drop((asks, copies));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
