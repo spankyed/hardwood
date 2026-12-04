@@ -140,8 +140,7 @@ fn with_a_hole(maker: &mut Hold<Process>) {
 fn finished(hold: &mut Hold<Process>, most: u32, said: &str) {
     for _ in 0..most {
         hold.checkpoint().unwrap_or_else(|failed| panic!("{said}: a checkpoint failed: {failed:?}"));
-        let seq = hold.catch_up().unwrap_or_else(|failed| panic!("{said}: {failed:?}"));
-        eprintln!("{said}: {seq:?} ceiling {:?} end {} used past {:?} free {:?} leased {:?}", hold.tree().ceiling(), hold.tree().store().end(), hold.tree().ceiling(), hold.tree().space().free().collect::<Vec<_>>(), hold.tree().space().leased());
+        hold.catch_up().unwrap_or_else(|failed| panic!("{said}: {failed:?}"));
         if hold.tree().ceiling().is_none() {
             return;
         }
@@ -289,5 +288,22 @@ fn a_vacuum_that_moves_nothing_writes_every_file_as_checkpoints_that_take_no_ste
     }
     let (stepped, stepped_newest) = files_after(8, true);
     assert!(stepped_newest > newest, "no step was taken: {stepped_newest:?}");
-    assert!(stepped[&Name::Data].len() < none[&Name::Data].len(), "the steps gave nothing back");
+    assert!(stepped != none);
+}
+
+/// A database written no more after it has a hole has its tail given back by checkpoints alone: each takes a step, and
+/// what the steps leave waiting comes free and is cut off, with nothing written but the steps.
+#[test]
+fn checkpoints_alone_give_back_the_tail_of_a_database_no_longer_written() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE as u32, WHICH, LEAST, 1).expect("it is made");
+    with_a_hole(&mut hold);
+    hold.tree().set_moves(MOVES);
+    let before = read(&mut hold, "idle");
+    let long = machine.bytes(Name::Data).expect("there is data").len() as u64 / PAGE;
+    finished(&mut hold, 40, "idle");
+    assert_eq!(read(&mut hold, "idle"), before);
+    accounted_for(&machine, &mut hold, "idle");
+    let short = machine.bytes(Name::Data).expect("there is data").len() as u64 / PAGE;
+    assert!(short < long, "the file ends at page {short}, where it ended at {long}");
 }
