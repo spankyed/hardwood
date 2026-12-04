@@ -153,13 +153,14 @@ impl Space {
         self.hold_out_again();
     }
 
-    /// The free extents, with what is held out among them, for a lease or past a vacuum's ceiling: what a commit says is
-    /// free.
+    /// The free extents, with what is held out among them, whatever holds it out: what a commit says is free. What is
+    /// held out is free and is not among the free extents, which [`Space::give`] holds to.
     #[must_use]
     pub fn free_and_out(&self) -> Vec<Extent> {
         let mut all = self.clone();
-        all.ceiling = None;
-        all.hold_out(&[]);
+        for extent in core::mem::take(&mut all.out) {
+            all.give(extent);
+        }
         all.free().collect()
     }
 
