@@ -736,7 +736,13 @@ impl<S: System> Hold<S> {
         }
         let (mut tree, from) = match taken {
             Some(taken) => taken,
-            None if begins == Place::head(0) => (Db::open(system.data()?)?, Seq::NONE),
+            // Nothing in the file is anybody's: it is all given out again.
+            None if begins == Place::head(0) => {
+                let mut tree = Db::open(system.data()?)?;
+                tree.abandon();
+                tree.follow(Seq::NONE, None, None)?;
+                (tree, Seq::NONE)
+            }
             None => return Err(Error::NoCheckpoint),
         };
         // Pages are reusable up to the checkpoint before the newest. One that did not verify is neither: what is fallen

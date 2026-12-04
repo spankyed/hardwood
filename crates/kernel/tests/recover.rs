@@ -332,3 +332,22 @@ fn what_is_there_is_not_made_over() {
     data.write(0, &[0; Header::BYTES]).expect("it is written");
     assert_eq!(made_over(&machine, "zeros"), Error::Journal(journal::Error::Used(0)));
 }
+
+/// A recovery from the empty database lays everything out in the file there is: however many there are, with no checkpoint
+/// between, the file is no longer than it was.
+#[test]
+fn a_recovery_from_the_empty_database_lays_out_the_file_again() {
+    let machine = Machine::new();
+    let (hold, _) = committed(&machine, 40, 0, 900);
+    drop(hold);
+    let mut lengths = Vec::new();
+    for round in 0..6 {
+        machine.restart(round);
+        let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+        assert_eq!(opened.lock_file().checkpoints(), (Seq::NONE, Seq::NONE));
+        opened.transact(|db| db.put(b"t", b"again", &[round as u8; 900]).map(|_| ())).expect("it is committed");
+        opened.sync().expect("it is synced");
+        lengths.push(machine.bytes(Name::Data).expect("it is there").len() / PAGE as usize);
+    }
+    assert!(lengths.iter().all(|pages| *pages == lengths[0]), "{lengths:?} pages");
+}
