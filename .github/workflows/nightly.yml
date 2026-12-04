@@ -135,11 +135,16 @@ jobs:
             ~/.cargo/bin/cargo-mutants
             ~/.cargo/bin/cargo-nextest
           key: mutants-tools-${{ runner.os }}-cargo-mutants-27.1.0-cargo-nextest-0.9.148
-      # Each test binary is run with its heap held to 8 GiB (`ulimit -d`, which on Linux counts what a process
-      # allocates and not a file it maps, so LMDB's map of 16 GiB is not counted). A mutant that allocates
-      # without end then fails its tests, where in the first run it took the runner down with it.
+      # Each test binary is run with its heap held (`ulimit -d`, which on Linux counts what a process allocates
+      # and not a file it maps, so LMDB's map of 16 GiB is not counted) to three quarters of the runner's memory
+      # shared among the tests nextest runs at once, one to a CPU. A mutant that allocates without end then fails
+      # its tests, where it took the runner down with it: in the first run, and twice on 2026-12-04 under a cap of
+      # 8 GiB each, which four tests at once on a runner of 16 GiB can pass together. A mutant of `begin_read`
+      # that finds no slot free is one: it has the simulator make a block of slots without end.
       - run: |
-          printf '#!/bin/sh\nulimit -d 8388608\nexec "$@"\n' > "$RUNNER_TEMP/capped"
+          cap=$(( $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) * 3 / 4 / $(nproc) ))
+          echo "each test's heap is held to $cap KiB"
+          printf '#!/bin/sh\nulimit -d %s\nexec "$@"\n' "$cap" > "$RUNNER_TEMP/capped"
           chmod +x "$RUNNER_TEMP/capped"
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$RUNNER_TEMP/capped" >> "$GITHUB_ENV"
       - name: mutants
