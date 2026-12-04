@@ -250,3 +250,33 @@ fn a_checkpoint_gives_back_and_one_that_does_not_wait_punches_nothing() {
     hold.checkpoint().expect("it is taken");
     assert!(given.iter().all(|extent| zeros(&data(&machine), *extent)));
 }
+
+/// With more free extents than half the lease entries, the largest are punched, the lowest first of those as large:
+/// as many as half the entries, less those leased already.
+#[test]
+fn the_largest_free_extents_are_punched_through_half_the_lease_entries_at_most() {
+    use hardwood_kernel::lockfile::LEASES;
+    let machine = Machine::new();
+    let mut hold = made(&machine);
+    // Rows of a page each, and every other one deleted: many free extents, of a page or a few.
+    hold.transact(|db| (0..400u16).try_for_each(|key| db.put(b"t", &key.to_be_bytes(), &[1; 1800]).map(|_| ())))
+        .expect("it is committed");
+    hold.transact(|db| (0..400u16).step_by(2).try_for_each(|key| db.delete(b"t", &key.to_be_bytes()).map(|_| ())))
+        .expect("it is committed");
+    put(&mut hold, 1, 1, 600);
+    put(&mut hold, 2, 1, 600);
+    let leased = hold.lease(1).expect("it is leased");
+    let mut free = as_long(&mut hold, &machine, 1);
+    assert!(free.len() > LEASES, "{} free extents", free.len());
+    free.sort_by_key(|&(first, pages)| (std::cmp::Reverse(pages), first));
+    let punched = &free[..LEASES / 2 - 1];
+    let before = data(&machine);
+    let given = hold.give_back(1).expect("it gives back");
+    assert_eq!(given, punched.iter().map(|(_, pages)| pages).sum::<u64>());
+    let after = data(&machine);
+    for extent in &free {
+        let was = &before[(extent.0 * PAGE) as usize..((extent.0 + extent.1) * PAGE) as usize];
+        assert_eq!(zeros(&after, *extent), punched.contains(extent) || was.iter().all(|byte| *byte == 0), "{extent:?}");
+    }
+    hold.end_lease(leased).expect("it ends");
+}

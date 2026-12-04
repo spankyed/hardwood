@@ -1291,19 +1291,20 @@ impl<S: System> Hold<S> {
             hold.end_the_gone_s_leases()?;
             hold.hold_out()?;
             let me = hold.system.me();
-            let leased_to = hold.lock.leases().map(|(_, _, (first, pages))| first + pages).max().unwrap_or(0);
             let store = hold.tree.store_mut();
             let (end, mut file) = (store.end(), store.room());
             let mut free: Vec<Extent> = hold.tree.space().free().collect();
             let mut cut = 0;
             // Free pages that end what was given out, as many as are given back: what else is past them the file grew
-            // by ahead of being asked, and goes with them.
-            if let Some(&(first, _)) = free.last().filter(|(first, pages)| first + pages == end) {
-                let to = first.max(leased_to);
-                if end.saturating_sub(to) >= least && to < file && hold.tree.store_mut().cut(to).is_ok() {
-                    cut = file - to;
-                    file = to;
-                }
+            // by ahead of being asked, and goes with them. They are above all that is leased, which is held out of what
+            // is free and given out past, so the file is cut no lower than what is leased.
+            if let Some(&(to, _)) = free.last().filter(|(first, pages)| first + pages == end)
+                && end - to >= least
+                && to < file
+                && hold.tree.store_mut().cut(to).is_ok()
+            {
+                cut = file - to;
+                file = to;
             }
             // What is past the file is given back already.
             free.iter_mut().for_each(|(first, pages)| *pages = (*pages).min(file.saturating_sub(*first)));
@@ -1311,9 +1312,8 @@ impl<S: System> Hold<S> {
             free.sort_by_key(|&(first, pages)| (core::cmp::Reverse(pages), first));
             let entries = if wait { (LEASES / 2).saturating_sub(hold.lock.leases().count()) } else { 0 };
             let mut leases = Vec::new();
+            // Leased in the lock file, where other processes hold it out. This one gives nothing out until they end.
             for extent in free.into_iter().take(entries) {
-                let all: Vec<Extent> = hold.lock.leases().map(|(_, _, extent)| extent).chain([extent]).collect();
-                hold.tree.hold_out(&all)?;
                 let entry = hold.lock.lease(me, extent).expect("an entry is free");
                 let first = PageNumber::new(extent.0).expect("a free page is a page");
                 leases.push(Lease { entry, first, pages: extent.1 });

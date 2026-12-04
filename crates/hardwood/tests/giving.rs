@@ -63,10 +63,8 @@ fn drop_tree(hold: &mut Hold<Directory>, tree: &[u8]) {
 /// How many rows of `tree` read as [`large`] made them with `with`, and how many rows it has.
 fn rows(hold: &mut Hold<Directory>, tree: &[u8], with: u8) -> (usize, usize) {
     let mut reader = hold.read().expect("it starts");
-    let rows = match reader.read(|db| db.scan(At::Newest, tree, &ALL, false, usize::MAX)) {
-        Ok(rows) => rows,
-        Err(_) => Vec::new(),
-    };
+    // No tree is no rows.
+    let rows = reader.read(|db| db.scan(At::Newest, tree, &ALL, false, usize::MAX)).unwrap_or_default();
     (rows.iter().filter(|(_, value)| value[..] == [with; 1800]).count(), rows.len())
 }
 
@@ -140,6 +138,32 @@ fn the_free_pages_rows_are_kept_after_are_punched() {
     }
     large(&mut hold, b"b", 0xB1);
     assert_eq!(rows(&mut hold, b"b", 0xB1), (ROWS.into(), ROWS.into()));
+    drop(hold);
+    assert_eq!(the_door_reads(&dir), (50, Some(b"it".to_vec())));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The free pages that end the file are cut off where there are as many as are given back, and not where there is one
+/// fewer.
+#[test]
+fn the_free_pages_that_end_the_file_are_cut_off_where_there_are_as_many_as_are_given_back() {
+    let dir = fresh("least");
+    let mut hold = made(&dir);
+    kept(&mut hold);
+    large(&mut hold, b"a", 0xA1);
+    drop_tree(&mut hold, b"a");
+    hold.catch_up().expect("it follows");
+    let end = hold.tree().store().end();
+    let tail = hold.tree().space().free().last().filter(|(first, pages)| first + pages == end);
+    let (first, pages) = tail.expect("free pages end what was given out");
+    let others: Vec<(u64, u64)> = hold.tree().space().free().filter(|extent| extent.0 != first).collect();
+    let punched = |least: u64| others.iter().map(|(_, pages)| pages).filter(|pages| **pages >= least).sum::<u64>();
+    let (page, long) = (u64::from(Header::PAGE), len(&dir));
+    assert_eq!(hold.give_back(pages + 1), Ok(punched(pages + 1)), "one fewer than are given back");
+    assert_eq!(len(&dir), long);
+    // Cut off with what else the file had grown by past them, and counted with it.
+    assert_eq!(hold.give_back(pages), Ok(long / page - first + punched(pages)));
+    assert_eq!(len(&dir), first * page);
     drop(hold);
     assert_eq!(the_door_reads(&dir), (50, Some(b"it".to_vec())));
     let _ = std::fs::remove_dir_all(&dir);

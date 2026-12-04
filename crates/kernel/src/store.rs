@@ -422,9 +422,8 @@ impl<F: File> Store<F> {
         self.live()?;
         let at = self.within(first, pages)?;
         let size = self.page_size() as u64;
-        self.file.punch(at, pages * size)?;
-        (first.get()..first.get() + pages).for_each(|page| self.believe(page, false));
-        Ok(())
+        // What was believed of them is as a freed page's: a page used again is held to what its parent says of it.
+        Ok(self.file.punch(at, pages * size)?)
     }
 
     /// Cut the file short at page `end`, under the writer lock: what is past it is gone, and none of it is anybody's.
