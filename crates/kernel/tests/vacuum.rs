@@ -411,6 +411,26 @@ fn a_step_is_a_commit_that_maintains() {
     assert!(changes[0].1.maintains());
 }
 
+/// What a step's commit says is free is what is free, past its ceiling too, where what is free is held out while it is
+/// made: a process that joins after it has the pages free that the one that took it has.
+#[test]
+fn a_process_that_joins_after_a_step_has_the_same_pages_free() {
+    let machine = Machine::new();
+    let (mut hold, _) = held_with_a_hole(&machine, true);
+    let ceiling = hold.tree().ceiling().expect("a step is to be taken");
+    assert!(hold.tree().space().free().any(|(first, pages)| first + pages > ceiling), "free past the ceiling");
+    assert!(hold.vacuum().expect("it is taken") > 0);
+    let mut joined = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    joined.catch_up().expect("it follows");
+    assert_eq!(joined.tree().space().free_and_out(), hold.tree().space().free_and_out());
+    let waiting = |hold: &mut Hold<Process>| {
+        let mut waiting: Vec<_> = hold.tree().space().queued().collect();
+        waiting.sort_unstable();
+        waiting
+    };
+    assert_eq!(waiting(&mut joined), waiting(&mut hold));
+}
+
 /// A checkpoint takes a step; but not in a process whose last cut the system refused, since no cut would give back what
 /// it moves.
 #[test]

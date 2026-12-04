@@ -1589,11 +1589,12 @@ impl<S: System> Hold<S> {
         // The checkpoint is published whatever these do. A step of the vacuum is a write, which a checkpoint that does not
         // wait does not take; nor one whose moves no cut would give back. It is taken before what is free is punched, so
         // that what it writes into is not punched first.
-        if wait && self.vacuum_due && !self.refuses_cuts {
-            match self.vacuum() {
-                Err(ended @ (Error::Poisoned | Error::Expired | Error::Unknown)) => return Err(ended),
-                _ => {}
-            }
+        if wait
+            && self.vacuum_due
+            && !self.refuses_cuts
+            && let Err(ended @ (Error::Poisoned | Error::Expired | Error::Unknown)) = self.vacuum()
+        {
+            return Err(ended);
         }
         // What it could not give back is free still: what the system refuses is no error, and a session found ended is.
         if let Err(ended @ (Error::Poisoned | Error::Expired)) = self.give_back_if(wait, GIVES_BACK) {
