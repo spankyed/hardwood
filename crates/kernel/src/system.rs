@@ -298,6 +298,54 @@ mod tests {
         }
     }
 
+    /// Bytes that are written, and cut by nothing: what `File`'s defaults are tried on.
+    struct Written(alloc::vec::Vec<u8>);
+
+    impl File for Written {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+            Bytes(&self.0).copy_out(at, into)
+        }
+
+        fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+            if let Some(fault) = Fault::past_the_end(at, bytes.len(), self.len()) {
+                return Err(fault);
+            }
+            self.0[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+
+        fn grow(&mut self, _: u64) -> Result<(), Fault> {
+            Err(Fault::Full)
+        }
+
+        fn sync(&mut self) -> Result<(), Fault> {
+            Ok(())
+        }
+    }
+
+    /// A punch where the system punches no hole is zeros written, more than one write's worth; one that runs past the
+    /// end does nothing; and a file is cut short by nothing.
+    #[test]
+    fn a_hole_is_zeros_where_nothing_punches_one_and_nothing_past_the_end() {
+        let len = 3 * super::ZEROS + 10;
+        let mut file = Written(alloc::vec![7; len]);
+        assert_eq!(file.punch(5, (2 * super::ZEROS + 3) as u64), Ok(()));
+        let zeroed = 5..5 + 2 * super::ZEROS + 3;
+        assert!(file.0.iter().enumerate().all(|(at, byte)| *byte == if zeroed.contains(&at) { 0 } else { 7 }));
+        let before = file.0.clone();
+        // Past the end by a byte, in more than one write's worth.
+        let (at, over) = ((len - super::ZEROS - 4) as u64, (super::ZEROS + 5) as u64);
+        assert_eq!(file.punch(at, over), Err(Fault::PastTheEnd { at, len: over, file: len as u64 }));
+        assert_eq!(file.0, before, "nothing of it is zeros");
+        assert_eq!(file.punch(u64::MAX, 2).map_err(|_| ()), Err(()));
+        assert_eq!(file.cut(4), Err(Fault::Shrinks { len: 4, file: len as u64 }));
+        assert_eq!(file.0, before);
+    }
+
     #[test]
     fn what_is_within_a_file_is_what_ends_at_or_before_its_end() {
         assert_eq!(Fault::past_the_end(0, 0, 0), None);
