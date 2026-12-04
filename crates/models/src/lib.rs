@@ -12,6 +12,7 @@
 //! - [`failed_sync`]: what a sync that fails leaves unwritten, and how nothing is acknowledged on it.
 //! - [`publish`]: how a commit is published in the lock file, with its writer dying at any step.
 //! - [`reclaim`]: when a page may be reused, under readers, leases, the checkpoint and retained roots.
+//! - [`stands`]: which of the journal's checkpoint records a recovery may start from.
 //! - [`stamps`]: what `changed_since` may conclude from a stamp.
 //! - [`tracked`]: what a tracked read records, against what a commit says it changed.
 //! - [`vouch`]: whose sync says a commit is durable, and a stretch no living process can vouch for.
@@ -36,5 +37,6 @@ pub mod reclaim;
 pub mod session;
 pub mod staging;
 pub mod stamps;
+pub mod stands;
 pub mod tracked;
 pub mod vouch;

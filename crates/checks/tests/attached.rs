@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use hardwood_checks::Drawn;
+use hardwood_format::journal::Kind;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Durability, Error, Hold, Reader};
 use hardwood_kernel::journal::{Journal, LEAST};
@@ -1276,7 +1277,7 @@ fn a_checkpoint_rests_on_no_page_whose_write_back_failed_and_was_told_to_nobody_
 /// commits after that: none was published, and the pages of none were held. The ones that were published are still
 /// where a recovery may start, so the database opens after every process dies, or after the power is lost, to every
 /// commit answered durable, however many records of the others the journal has.
-// holds: reclaim.no-reuse-under-holder
+// holds: recovery.finds-what-was-published
 #[test]
 fn a_checkpoint_that_was_never_published_hides_none_that_was() {
     let mut refused = 0;
@@ -1336,7 +1337,7 @@ fn a_checkpoint_that_was_never_published_hides_none_that_was() {
 /// The newest checkpoint does not verify, and a recovery falls back from it, which the contract covers one of. Then a
 /// checkpoint's record is refused its sync and the session is recovered, commits going on. The one the database stood
 /// on throughout is still where a recovery may start, though the journal has two records after it that are of none.
-// holds: reclaim.no-reuse-under-holder
+// holds: recovery.finds-what-was-published
 #[test]
 fn a_checkpoint_that_was_never_published_after_one_that_did_not_verify_hides_none() {
     for commits in [1, 20, 80] {
@@ -1402,4 +1403,79 @@ fn a_checkpoint_that_was_never_published_after_one_that_did_not_verify_hides_non
             }
         }
     }
+}
+
+/// The first checkpoint of a database is stopped at each of its calls in turn, where its process does not hold the
+/// writer lock, and another process commits there, many times, each commit rewriting every row and so wanting pages.
+/// A checkpoint once published is a tree that verifies whole, of the commit it says; and the next, stopped the same,
+/// with one before it, is too.
+// holds: reclaim.no-reuse-under-holder
+#[test]
+fn a_checkpoint_published_after_commits_were_made_as_it_was_taken_is_whole() {
+    let (mut stopped, mut published) = (0, 0);
+    for before in 0..3 {
+        for call in 0.. {
+            let at = format!("{before} before, call {call}");
+            let machine = Machine::new();
+            let by = Stalls::new();
+            let watched = Watched { inner: machine.process(), by: Rc::clone(&by) as Rc<dyn Watcher> };
+            let mut first = Hold::make(watched, PAGE, WHICH, LEAST, 1).expect("it is made");
+            for round in 0..=before {
+                for byte in b'a'..b'd' {
+                    first.transact(|db| fill(db, &[byte + round; 70])).expect("it is committed");
+                }
+                if round < before {
+                    first.checkpoint().expect("a checkpoint");
+                }
+            }
+            let mut other = Hold::open(machine.process(), WHICH, LEAST).expect("it joins");
+            other.catch_up().expect("it follows");
+            let goes_on = move || {
+                for byte in b'p'..b'v' {
+                    other.transact(|db| fill(db, &[byte; 70])).expect("it is committed");
+                }
+                // It stays.
+                std::mem::forget(other);
+            };
+            *by.step.borrow_mut() = Some(Box::new(goes_on));
+            by.made.set(0);
+            by.at.set(call);
+            let taken = first.checkpoint().unwrap_or_else(|failed| panic!("{at}: {failed:?}"));
+            by.at.set(u64::MAX);
+            stopped += u64::from(by.ran.get());
+            let past = by.made.get() <= call;
+            if let Some(of) = taken {
+                published += 1;
+                assert_eq!(first.lock_file().checkpoints().0, of, "{at}");
+                let mut process = machine.process();
+                let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is found");
+                let mut reading = journal.read();
+                let mut found = None;
+                while let Some((_, record)) = reading.next(&mut process).expect("it is read") {
+                    if let Kind::Checkpoint { seq, root, space, .. } = record.kind
+                        && seq == of
+                    {
+                        found = Some((root, space));
+                    }
+                }
+                let (root, space) = found.expect("its record is there");
+                let mut tree = tree::Db::open(process.data().expect("there is data")).expect("it opens");
+                tree.follow(of, root, space).unwrap_or_else(|failed| panic!("{at}: {failed:?}"));
+                tree.verify(Seq::NONE).unwrap_or_else(|failed| panic!("{at}: it is not whole: {failed:?}"));
+            }
+            // And the power is lost: what it stands on is there, or what the journal makes again is.
+            let wanted = {
+                first.sync().expect("it is synced");
+                rows_of(&mut first)
+            };
+            drop(first);
+            machine.restart(call);
+            let mut after = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+            assert!(rows_of(&mut after) == wanted, "{at}: other rows after the power was lost");
+            if past {
+                break;
+            }
+        }
+    }
+    assert!(stopped > 30 && published > 100, "{stopped} stopped, {published} published");
 }

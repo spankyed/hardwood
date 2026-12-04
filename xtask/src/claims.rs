@@ -98,6 +98,13 @@ const CLAIMS: &[Claim] = &[
         &[by(2, Model), by(2, Sim)],
     ),
     claim(
+        "recovery.finds-what-was-published",
+        "While at most one published checkpoint does not verify since the last fall back, a recovery finds one that \
+         does, and starts from none whose pages are another commit's: a checkpoint never published hides none that \
+         was, and is believed by nobody.",
+        &[by(2, Model), by(2, Sim)],
+    ),
+    claim(
         "open.syncs-nothing",
         "An open syncs nothing, and where it has nothing to replay it writes nothing.",
         &[by(0, Model), by(2, Sim)],

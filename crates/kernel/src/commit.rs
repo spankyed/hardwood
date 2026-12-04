@@ -287,8 +287,15 @@ impl<S: System> Hold<S> {
         // next maker writes over, with a segment it makes again. Nothing is committed before the header is on the
         // medium, since the epoch commit comes after this returns.
         // Under the recovery lock, so a second maker waits; and nothing is touched if a maker before has finished.
-        if Db::open(system.data()?).is_ok() {
-            return Err(Error::Tree(tree::Error::Store(store::Error::NotEmpty)));
+        match Db::open(system.data()?) {
+            Ok(_) => return Err(Error::Tree(tree::Error::Store(store::Error::NotEmpty))),
+            Err(tree::Error::Store(store::Error::NotYetMade)) => {}
+            // Something is there, of another version or damaged: it is not made over.
+            Err(refused) => return Err(refused.into()),
+        }
+        // Nothing is written into a journal before its data file has a header.
+        if let Some(number) = Journal::used(system)? {
+            return Err(Error::Journal(journal::Error::Used(number)));
         }
         let journal = Journal::make(system, database, segment)?;
         let mut tree = Db::create(system.data()?, page_size, database)?;
@@ -362,7 +369,9 @@ impl<S: System> Hold<S> {
             return Err(refused.into());
         }
         hold.lock.begin();
-        if let Err(refused) = hold.journal.append(&mut hold.system, Kind::Epoch, epoch, durable, &[]) {
+        let (stands_on, before) = hold.lock.checkpoints();
+        let starts = Kind::Epoch { stands_on, before };
+        if let Err(refused) = hold.journal.append(&mut hold.system, starts, epoch, durable, &[]) {
             hold.lock.poison();
             return Err(refused.into());
         }
@@ -610,7 +619,7 @@ impl<S: System> Hold<S> {
                 false => Err(Error::Expired),
             };
         }
-        let stands_on = self.lock.checkpoints().0;
+        let stands_on = self.lock.checkpoints();
         let (database, size) = (self.journal.database(), self.journal.size());
         let Replayed { journal, tree, words, checkpoints, places, epoch, .. } =
             Self::replayed(&mut self.system, database, size, Some(stands_on))?;
@@ -650,9 +659,10 @@ impl<S: System> Hold<S> {
         system: &mut S,
         database: Database,
         segment: u64,
-        stands_on: Option<Seq>,
+        stands_on: Option<(Seq, Seq)>,
     ) -> Result<Replayed<S>, Error> {
         let mut journal = Journal::open(system, database, segment)?;
+        let begins = journal.tail();
         let mut read: Vec<Read> = Vec::new();
         // The tail is where the last transaction ended: the records of one its writer did not finish are written
         // over, and never stepped past.
@@ -680,44 +690,65 @@ impl<S: System> Hold<S> {
             })
             .collect();
         let ends = |seq: Seq| commits.iter().find(|(at, _)| *at == seq).map(|(_, end)| *end);
-        // The checkpoints whose commit's record was read, newest commit first.
-        let mut checkpoints: Vec<(Seq, Kind)> = read
-            .iter()
-            .filter_map(|record| match record.kind {
-                Kind::Checkpoint { seq, .. } if ends(seq).is_some() && stands_on.is_none_or(|on| seq <= on) => {
-                    Some((seq, record.kind))
+        // The checkpoints whose commit's record was read, newest commit first, but for those a session passed over: one
+        // before an epoch record that stands on an older was published to nobody, or did not verify, and nothing holds it
+        // since.
+        let mut checkpoints: Vec<(Seq, Kind)> = Vec::new();
+        // What the last epoch's session stood on, and what was held before that.
+        let mut stood = None;
+        for record in &read {
+            match record.kind {
+                Kind::Epoch { stands_on, before } => {
+                    checkpoints.retain(|(seq, _)| *seq <= stands_on);
+                    stood = Some((stands_on, before));
                 }
-                _ => None,
-            })
-            .collect();
-        checkpoints.sort_by_key(|(seq, _)| core::cmp::Reverse(*seq));
-        checkpoints.dedup_by_key(|(seq, _)| *seq);
-        let newest = checkpoints.first().map(|(seq, _)| *seq);
-        let before = checkpoints.get(1).map(|(seq, _)| *seq);
-        // The newest, then the one before it, or the empty database if there is none.
-        let mut tried: Vec<Option<(Seq, Kind)>> =
-            checkpoints.iter().take(2).map(|checkpoint| Some(*checkpoint)).collect();
-        if checkpoints.len() < 2 {
-            tried.push(None);
+                Kind::Checkpoint { seq, .. } if ends(seq).is_some() && stands_on.is_none_or(|(on, _)| seq <= on) => {
+                    // Taken again of the same commit, the last is the one whose pages are there: a recovery since the
+                    // other fell back from it.
+                    checkpoints.retain(|(other, _)| *other != seq);
+                    checkpoints.push((seq, record.kind));
+                    stood = stood.filter(|(on, _)| *on != seq);
+                }
+                _ => {}
+            }
         }
+        checkpoints.sort_by_key(|(seq, _)| core::cmp::Reverse(*seq));
+        // What is held before the newest: what its record says, or what the lock file or the last epoch record does of
+        // what a session stands on. The next older may be one nothing holds.
+        let before = match checkpoints.first() {
+            Some((newest, Kind::Checkpoint { before, .. })) => match stands_on.or(stood) {
+                Some((on, held)) if on == *newest => held,
+                _ => *before,
+            },
+            _ => Seq::NONE,
+        };
+        // Each, newest first, and then the empty database if the journal is whole. One whose process died before it
+        // published it counts, and may be held by nothing: so all but the newest are verified whole.
         let mut taken = None;
-        for (at, checkpoint) in tried.into_iter().enumerate() {
+        for (at, (seq, kind)) in checkpoints.iter().enumerate() {
+            let Kind::Checkpoint { root, space, .. } = *kind else { unreachable!("it is a checkpoint's record") };
+            let since = if at == 0 { before } else { Seq::NONE };
             let mut tree = Db::open(system.data()?)?;
-            let Some((seq, Kind::Checkpoint { root, space, .. })) = checkpoint else {
-                taken = Some((tree, Seq::NONE));
-                break;
-            };
-            let since = checkpoints.get(at + 1).map_or(Seq::NONE, |(seq, _)| *seq);
-            if tree.follow(seq, root, space).is_ok() && tree.verify(since).is_ok() {
-                taken = Some((tree, seq));
+            if tree.follow(*seq, root, space).is_ok() && tree.verify(since).is_ok() {
+                taken = Some((tree, *seq));
                 break;
             }
         }
-        let Some((mut tree, from)) = taken else { return Err(Error::NoCheckpoint) };
-        // Pages are reusable up to where they were before the crash: the checkpoint before the newest, which
-        // after a fall back is the one recovery started from.
-        let previous = before.unwrap_or(Seq::NONE);
-        tree.hold_back(held_checkpoint((newest.unwrap_or(Seq::NONE), previous)));
+        let (mut tree, from) = match taken {
+            Some(taken) => taken,
+            // Nothing in the file is anybody's: it is all given out again.
+            None if begins == Place::head(0) => {
+                let mut tree = Db::open(system.data()?)?;
+                tree.abandon();
+                tree.follow(Seq::NONE, None, None)?;
+                (tree, Seq::NONE)
+            }
+            None => return Err(Error::NoCheckpoint),
+        };
+        // Pages are reusable up to the checkpoint before the newest. One that did not verify is neither: what is fallen
+        // back to stands alone.
+        let previous = if checkpoints.first().is_some_and(|(newest, _)| *newest == from) { before } else { Seq::NONE };
+        tree.hold_back(held_checkpoint((from, previous)));
         let mut committed = from;
         // A transaction's parts, read before its commit record: its operations are theirs and then the commit's.
         let mut parts: Vec<tree::Done> = Vec::new();
@@ -763,15 +794,15 @@ impl<S: System> Hold<S> {
             content: tree.content(At::Newest)?,
             space: tree.space_of(At::Newest)?,
         };
-        let place = |seq: Option<Seq>| seq.and_then(ends).unwrap_or(Place::head(0));
+        let place = |seq: Seq| ends(seq).unwrap_or(Place::head(0));
         Ok(Replayed {
             journal,
             tree,
             words,
             durable,
             durable_at: ends(durable).unwrap_or(Place::head(0)),
-            checkpoints: (newest.unwrap_or(Seq::NONE), previous),
-            places: (place(newest), place(Some(previous))),
+            checkpoints: (from, previous),
+            places: (place(from), place(previous)),
             epoch: read.iter().map(|record| record.epoch).max().unwrap_or(0) + 1,
         })
     }
@@ -1008,7 +1039,9 @@ impl<S: System> Hold<S> {
         let now = self.system.now();
         let readers = readers::look(&mut self.system, self.blocks, newest, now, self.lease)?;
         self.oldest_reader = readers;
-        let floor = [held_checkpoint(self.lock.checkpoints()), readers].into_iter().flatten().min();
+        let checkpoint = held_checkpoint(self.lock.checkpoints())
+            .or_else(|| Some(self.lock.first_noted()).filter(|first| *first != Seq::NONE));
+        let floor = [checkpoint, readers].into_iter().flatten().min();
         self.tree.hold_back(floor);
         Ok(())
     }
@@ -1096,6 +1129,10 @@ impl<S: System> Hold<S> {
         let noted = self.locked_if(wait, |hold| {
             let copy = hold.ready()?;
             hold.write_again(&copy)?;
+            // Before there is a checkpoint nothing is held, and what commits are given meanwhile could be its pages.
+            if hold.lock.first_noted() == Seq::NONE {
+                hold.lock.store_first_noted(copy.committed);
+            }
             Ok(copy)
         })?;
         let Some(noted) = noted else { return Ok(None) };
@@ -1110,11 +1147,13 @@ impl<S: System> Hold<S> {
         }
         let appended = self.locked_if(wait, |hold| {
             let copy = hold.ready()?;
-            if hold.lock.checkpoints().0 >= seq {
-                return Ok(false);
+            let (before, _) = hold.lock.checkpoints();
+            if before >= seq {
+                return Ok(None);
             }
             hold.lock.begin();
-            let kind = Kind::Checkpoint { seq, content: noted.content, root: noted.catalog, space: noted.space };
+            let (content, root, space) = (noted.content, noted.catalog, noted.space);
+            let kind = Kind::Checkpoint { seq, content, root, space, before };
             let durable = hold.lock.durable();
             if hold.journal.append(&mut hold.system, kind, hold.epoch, durable, &[]).is_err() {
                 hold.lock.poison();
@@ -1126,27 +1165,28 @@ impl<S: System> Hold<S> {
             hold.lock.write_words(1 - hold.lock.state().in_use, &words);
             hold.lock.switch();
             hold.lock.clear();
-            Ok(true)
+            Ok(Some((before, hold.lock.epoch().map(|(epoch, _)| epoch))))
         })?;
-        if appended != Some(true) {
-            return Ok(None);
-        }
+        let Some(Some((before, appended_in))) = appended else { return Ok(None) };
         if self.journal.sync().is_err() {
             self.lock.poison();
             return Err(Error::Poisoned);
         }
         let below = self.locked_if(wait, |hold| {
+            hold.in_session()?;
             let (newest, _) = hold.lock.checkpoints();
             let (newest_at, _) = hold.lock.checkpoint_places();
-            if seq <= newest {
+            // Another published since its record was appended is what is held before it, which it does not say; and an
+            // epoch begun since stands on an older one, and it is none.
+            if newest != before || hold.lock.epoch().map(|(epoch, _)| epoch) != appended_in {
                 return Ok(None);
             }
             hold.lock.store_checkpoints(seq, newest);
             hold.lock.store_checkpoint_places(noted.tail, newest_at);
             // The journal is kept from the record of the commit of the checkpoint before the newest.
-            Ok((newest != Seq::NONE).then_some(newest_at.segment))
+            Ok(Some((newest != Seq::NONE).then_some(newest_at.segment)))
         })?;
-        let Some(below) = below else { return Ok(None) };
+        let Some(Some(below)) = below else { return Ok(None) };
         if let Some(below) = below {
             self.locked_if(wait, |hold| {
                 hold.ready()?;
