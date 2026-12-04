@@ -583,6 +583,7 @@ mod tests {
         }
     }
 
+    // holds: reclaim.no-reuse-under-holder
     #[test]
     fn no_extent_is_given_twice_or_lost_whoever_dies() {
         // A commit to pass over what is leased; a second, and space given out again; values deleted; and a third
