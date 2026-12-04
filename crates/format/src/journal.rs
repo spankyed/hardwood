@@ -1263,10 +1263,10 @@ mod tests {
         assert_eq!(read(&[5, 0, 0, 0, 0, 10]), Err(Malformed::OpKind(10)));
         // A link names a value longer than a cell holds, somewhere past the file's header.
         let link = |len: u64, page: u8| {
-            let mut raw = alloc::vec![9, 0, 0, 0, 0, 0, 0, 0, 0];
-            raw.extend(len.to_le_bytes());
-            raw.extend([page, 0, 0, 0, 0, 0]);
-            raw.extend([0; 16]);
+            let mut raw = [0; 9 + 30];
+            raw[0] = 9;
+            raw[9..17].copy_from_slice(&len.to_le_bytes());
+            raw[17] = page;
             read(&raw)
         };
         assert_eq!(link(1025, 1), Ok(()));
