@@ -141,9 +141,13 @@ kernel, the crates that hold `unsafe` under AddressSanitizer, and every mutant o
 against their tests and the harness's. A gate's pull request names the night it stands on.
 
 **What a night without failure is.** Every job passes, every mutant is run, and each one missed or timed out is
-let stand (`mutants/let-stand.txt`). The kernel is done when stage 5's gate passes on Linux, macOS and Windows and one
-such night has passed at that commit: one whole night, not a run of them. Nights after it are watched as any check
-is: a night that fails is a fault to mend, and what it found is kept as below, but it does not take back a gate.
+let stand (`mutants/let-stand.txt`). Two marks are counted by such nights:
+
+- **Done** is stage 5's gate passing on Linux, macOS and Windows, and one such night passing at that commit. It is
+  what v3's cutover goes ahead on.
+- **Stable** is seven such nights in a row on master after it. Any job that fails resets the count, a workflow's
+  or a runner's included, and a run again does not count. It blocks nothing: it is the mark the kernel is called
+  stable at, and a night that fails is a fault to mend, with what it found kept as below.
 
 **What ever failed is kept.** A fuzz input that fails is kept as the night's artifact and becomes a case in
 `crates/checks/tests/bytes.rs`; a seed of the harness that fails becomes a case, with the operations it shrank
