@@ -74,17 +74,14 @@ impl Load {
         })
     }
 
-    /// Fill `extent` from here on, and say how many pages of the one it was filling it filled: none, if it was given
-    /// none before or filled nothing of it, which is then no part of the tree.
-    pub fn give(&mut self, extent: Extent) -> u64 {
+    /// Fill `extent` from here on. What it filled of the one it was filling is the tree's; if it filled nothing of it,
+    /// nothing of it is.
+    pub fn give(&mut self, extent: Extent) {
         assert!(extent.1 > 0, "an extent has a page");
-        let was = self.filling.replace((extent, 0));
-        match was {
-            Some(((first, _), used)) if used > 0 => {
-                self.filled.push((first, used));
-                used
-            }
-            _ => 0,
+        if let Some(((first, _), used)) = self.filling.replace((extent, 0))
+            && used > 0
+        {
+            self.filled.push((first, used));
         }
     }
 
@@ -232,7 +229,7 @@ impl<F: File> Db<F> {
             self.pages_written(&leaf).and_then(|pages| self.room(load, pages)).and_then(|()| self.filled(load, leaf));
         match written {
             Ok(written) => {
-                debug_assert_eq!(written.len(), 1, "rows that fit in a leaf are written as one");
+                assert_eq!(written.len(), 1, "rows that fit in a leaf are written as one");
                 load.leaves.extend(written);
                 load.before = rows.last().map(|(key, _)| key.clone());
                 Ok(())
@@ -273,5 +270,193 @@ impl<F: File> Db<F> {
             load.filling = Some(((first, has), has - left));
         }
         written
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::rc::Rc;
+    use alloc::vec::Vec;
+    use core::ops::Bound;
+
+    use super::*;
+    use crate::system::Fault;
+    use crate::tree::{At, Node, weight};
+
+    const SIZE: usize = 4096;
+
+    /// A file in memory.
+    #[derive(Default)]
+    struct Memory(Vec<u8>);
+
+    impl File for Memory {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+            if let Some(fault) = Fault::past_the_end(at, into.len(), self.len()) {
+                return Err(fault);
+            }
+            into.copy_from_slice(&self.0[at as usize..at as usize + into.len()]);
+            Ok(())
+        }
+
+        fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+            if let Some(fault) = Fault::past_the_end(at, bytes.len(), self.len()) {
+                return Err(fault);
+            }
+            self.0[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+
+        fn grow(&mut self, len: u64) -> Result<(), Fault> {
+            self.0.resize(self.0.len().max(len as usize), 0);
+            Ok(())
+        }
+
+        fn sync(&mut self) -> Result<(), Fault> {
+            Ok(())
+        }
+    }
+
+    /// A database in memory with nothing in it, and `rows` built aside in an extent held out for them.
+    fn built(rows: &[(Vec<u8>, Vec<u8>)]) -> (Db<Memory>, Planted) {
+        let mut db = Db::create(Memory::default(), SIZE as u32, *b"a database's own").expect("it is made");
+        let first = db.leasable(4000);
+        db.hold_out(&[(first, 4000)]).expect("it is held out");
+        let mut load = Load::new(Layout::default(), Seq::new(0, 1)).expect("the layout is sound");
+        load.give((first, 4000));
+        for (key, value) in rows {
+            db.load_row(&mut load, key, value).expect("it is loaded");
+        }
+        let planted = db.loaded(&mut load).expect("it is written").expect("it has rows");
+        (db, planted)
+    }
+
+    /// Rows of keys that share prefixes of many lengths, and of values of every length about what a cell holds.
+    fn rows(count: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
+        (0..count)
+            .map(|n| {
+                let shared = [0, 7, 90, 300][(n / 400 % 4) as usize];
+                let key = [alloc::vec![b's'; shared], alloc::format!("{n:07}").into_bytes()].concat();
+                let len = [0, 1, 30, 200, 900, 1023, 1024, 1025, 9000][(n % 9) as usize];
+                (key, alloc::vec![n as u8; len])
+            })
+            .collect::<alloc::collections::BTreeMap<_, _>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// The nodes of each level of a subtree, the lowest first.
+    fn levels(db: &mut Db<Memory>, child: &Child, level: u8, into: &mut Vec<Vec<Node>>) {
+        let node = db.load(child, level).expect("it is read");
+        if let Node::Branch(entries, _) = &node {
+            for (_, below) in entries.iter() {
+                let Node::Page(below) = below else { panic!("a branch read has pages under it") };
+                levels(db, below, level - 1, into);
+            }
+        }
+        into[usize::from(level) - 1].push(node);
+    }
+
+    /// Each leaf holds every row it can: with the first row of the leaf after it, it would weigh more than a page.
+    /// And each branch every entry it can.
+    #[test]
+    fn every_page_but_the_last_of_its_level_holds_as_much_as_fits() {
+        for count in [1, 2, 700, 5000] {
+            let (mut db, planted) = built(&rows(count));
+            let mut nodes = alloc::vec![Vec::new(); usize::from(planted.height)];
+            levels(&mut db, &planted.root, planted.height, &mut nodes);
+            for (level, nodes) in nodes.iter().enumerate() {
+                for pair in nodes.windows(2) {
+                    let with_the_next = match (&pair[0], &pair[1]) {
+                        (Node::Leaf(rows, _), Node::Leaf(next, _)) => {
+                            let rows = rows.iter().chain(next.first()).cloned().collect();
+                            Node::Leaf(Rc::new(rows), Vec::new())
+                        }
+                        (Node::Branch(entries, _), Node::Branch(next, _)) => {
+                            let entries = entries.iter().chain(next.first()).cloned().collect();
+                            Node::Branch(Rc::new(entries), Vec::new())
+                        }
+                        _ => panic!("a level is of one kind"),
+                    };
+                    assert!(weight(&with_the_next, SIZE, 0) > SIZE, "{count} rows: a page at level {level} has room");
+                }
+            }
+            assert_eq!(nodes.last().map(Vec::len), Some(1), "{count} rows: one root");
+        }
+    }
+
+    /// A tree built aside is held to its pages and to the extents it names: one page more or less of them, a page that
+    /// is not what its parent says, or a value that is not what its hash says, and it is refused.
+    #[test]
+    fn a_tree_built_aside_is_held_to_its_pages_and_its_extents() {
+        let rows = rows(1500);
+        let (mut db, planted) = built(&rows);
+        assert_eq!(db.hold_to(&planted), Ok(()));
+        let (first, pages) = planted.extents().next().expect("it lies somewhere");
+        let first = PageNumber::new(first).expect("it is a page");
+        for named in [pages - 1, pages + 1] {
+            let extents = Extents::one(first, named).to_vec();
+            let named = Planted { extents, ..planted.clone() };
+            assert_eq!(db.hold_to(&named), Err(Error::NotTheTree(Malformed::Reserved)), "{named:?}");
+        }
+        // A value's page, written over.
+        let mut spilled = Vec::new();
+        db.pages_under(&planted.root, planted.height, &mut spilled).expect("it is read");
+        let (value, _) = spilled.iter().find(|(_, pages)| *pages > 1).copied().expect("a value spills");
+        db.store_mut().write_spilled(PageNumber::new(value).expect("a page"), &[0xEE; 10]).expect("it is written");
+        assert_eq!(db.hold_to(&planted), Err(Error::NotTheTree(Malformed::Reserved)), "a value");
+        // The root, written over.
+        let (mut db, planted) = built(&rows);
+        db.store_mut().write_spilled(planted.root.page, &[0xEE; SIZE]).expect("it is written");
+        assert!(matches!(db.hold_to(&planted), Err(Error::Store(_))), "a page");
+    }
+
+    /// What a load was given and filled nothing of is no part of it.
+    #[test]
+    fn an_extent_given_and_not_filled_is_no_part_of_the_tree() {
+        let mut db = Db::create(Memory::default(), SIZE as u32, *b"a database's own").expect("it is made");
+        let first = db.leasable(2000);
+        db.hold_out(&[(first, 2000)]).expect("it is held out");
+        let mut load = Load::new(Layout::default(), Seq::new(0, 1)).expect("the layout is sound");
+        load.give((first, 1000));
+        load.give((first + 1000, 1000));
+        for (key, value) in rows(300) {
+            db.load_row(&mut load, &key, &value).expect("it is loaded");
+        }
+        let planted = db.loaded(&mut load).expect("it is written").expect("it has rows");
+        let extents: Vec<_> = planted.extents().collect();
+        assert_eq!(extents.len(), 1);
+        assert_eq!(extents[0].0, first + 1000);
+        assert_eq!(db.hold_to(&planted), Ok(()));
+    }
+
+    /// A write plants a tree whose root is stamped before it and lies in what it names, and no other.
+    #[test]
+    fn a_plant_is_refused_a_root_stamped_at_or_after_its_commit_or_outside_its_extents() {
+        let rows = rows(900);
+        let (mut db, planted) = built(&rows);
+        db.begin().expect("no write is open");
+        let now = db.making();
+        let later = now.next().expect("a number follows");
+        let (first, pages) = planted.extents().next().expect("it lies somewhere");
+        let past = Extents::one(PageNumber::new(first + pages).expect("a page"), 3).to_vec();
+        let stamped = |stamp: Seq| Planted { root: Child { stamp, ..planted.root }, ..planted.clone() };
+        for (bad, why) in [
+            (stamped(Seq::NONE), "stamped at none"),
+            (stamped(now), "stamped at its commit"),
+            (stamped(later), "stamped after it"),
+            (Planted { extents: past, ..planted.clone() }, "outside what it names"),
+        ] {
+            assert_eq!(db.plant(b"t", &bad), Err(Error::NotTheTree(Malformed::Reserved)), "{why}");
+            assert_eq!(db.trees(At::Writing).map(|trees| trees.len()), Ok(0), "{why}: the write is as it was");
+        }
+        let layout =
+            Layout { sum: Some(hardwood_format::catalog::Field { at: 0, width: 9 }), least_and_greatest: None };
+        assert_eq!(db.plant(b"t", &Planted { layout, ..planted.clone() }), Err(Error::FieldUnsound));
+        assert_eq!(db.plant(b"t", &planted), Ok(()));
+        assert_eq!(db.count(At::Writing, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(900));
     }
 }

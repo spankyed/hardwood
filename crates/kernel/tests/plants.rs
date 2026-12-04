@@ -197,7 +197,8 @@ fn a_load_leases_as_it_grows_and_what_it_did_not_fill_is_free_once_planted() {
     let leases = loading.into_leases();
     let pages: u64 = planted.extents().map(|(_, pages)| pages).sum();
     let leased: u64 = leases.iter().map(|lease| lease.pages()).sum();
-    assert!(leases.len() <= 2 + pages.ilog2() as usize, "{} leases for {pages} pages", leases.len());
+    // Sixteen pages at first, and then as many as it has: a lease for each doubling past sixteen, and one more.
+    assert!(leases.len() <= 2 + (pages / 16).ilog2() as usize, "{} leases for {pages} pages", leases.len());
     assert_eq!(most, leases.len());
     // Each lease is filled to within a leaf's worth of its end, but the last.
     let extents: Vec<(u64, u64)> = planted.extents().collect();

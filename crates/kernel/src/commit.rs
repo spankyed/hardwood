@@ -251,7 +251,8 @@ const LOAD_PAGES: u64 = 16;
 #[derive(Debug)]
 pub struct Loading {
     load: tree::Load,
-    /// What it was given, in the order it was given them, but for any it filled nothing of.
+    /// What it was given, in the order it was given them. Each is as many pages as it asked for when it had no room, at
+    /// least, so it fills some of each.
     leases: Vec<Lease>,
 }
 
@@ -1235,12 +1236,7 @@ impl<S: System> Hold<S> {
     /// Lease a tree being built aside an extent of at least `pages` pages, and as many as it has filled.
     fn room(&mut self, loading: &mut Loading, pages: u64) -> Result<(), Error> {
         let lease = self.lease(pages.max(loading.load.pages()).max(LOAD_PAGES))?;
-        // The one it filled nothing of is no part of it.
-        if loading.load.give((lease.first.get(), lease.pages)) == 0
-            && let Some(unused) = loading.leases.pop()
-        {
-            self.end_lease(unused)?;
-        }
+        loading.load.give((lease.first.get(), lease.pages));
         loading.leases.push(lease);
         Ok(())
     }

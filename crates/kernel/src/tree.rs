@@ -578,18 +578,18 @@ pub struct Planted {
 }
 
 impl Planted {
-    /// The tree as a journal record names it.
-    fn of(root: &catalog::Entry<'_>, extents: Extents<'_>) -> Option<Planted> {
-        let (page, checksum, stamp) = root.root?;
+    /// The tree as a journal record names it, which is with a root.
+    fn of(root: &catalog::Entry<'_>, extents: Extents<'_>) -> Planted {
+        let (page, checksum, stamp) = root.root.expect("a tree planted has a root");
         let mut summary = [0; catalog::SUMMARY];
         summary[..root.summary.len()].copy_from_slice(root.summary);
-        Some(Planted {
+        Planted {
             root: Child { page, checksum, stamp, interval: stamp, count: root.count, hash: root.hash },
             height: root.height,
             layout: root.layout,
             summary,
             extents: extents.as_bytes().to_vec(),
-        })
+        }
     }
 
     /// What the catalog is to hold of it, with no commit in it.
@@ -651,7 +651,7 @@ impl Done {
             Op::Link { tree, key, value } => Done::Link { tree: owned(tree), key: owned(key), value },
             Op::Append { tree, key, bytes } => Done::Append { tree: owned(tree), key: owned(key), bytes: owned(bytes) },
             Op::Plant { tree, root, extents } => {
-                Done::Plant { tree: owned(tree), planted: Planted::of(&root, extents)? }
+                Done::Plant { tree: owned(tree), planted: Planted::of(&root, extents) }
             }
         })
     }
@@ -2477,10 +2477,7 @@ impl<F: File> Db<F> {
             Op::Ended { epoch, place } => self.ended(epoch, place),
             Op::Link { tree, key, value } => self.link(tree, key, value).map(|_| ()),
             Op::Append { tree, key, bytes } => self.append(tree, key, bytes).map(|_| ()),
-            Op::Plant { tree, root, extents } => match Planted::of(&root, extents) {
-                Some(planted) => self.plant(tree, &planted),
-                None => Err(Error::NotTheTree(Malformed::Reserved)),
-            },
+            Op::Plant { tree, root, extents } => self.plant(tree, &Planted::of(&root, extents)),
         }
     }
 
