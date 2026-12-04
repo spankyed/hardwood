@@ -60,6 +60,7 @@ fn a_commit_that_maintains_is_told_so_with_every_range_it_changed() {
     segments.key(b"segments", b"1");
     assert!(changes[0].1.meets(&delta) && changes[0].1.meets(&segments), "what it changed is told as any commit's");
     assert!(!Ranges::new().maintains(), "a read's ranges never say it");
+    assert_eq!(writer.tree().maintains(), Err(hardwood_kernel::tree::Error::NoWrite), "said outside a write");
 }
 
 #[test]
