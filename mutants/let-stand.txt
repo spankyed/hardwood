@@ -78,6 +78,11 @@ crates/kernel/src/system.rs: replace < with == in File::compare
     why: Timeout: compared with no bytes, the loop is entered and never left, and the checks do compare with none.
     Where there are bytes it would answer by length alone, which is wrong; the hang comes first.
 
+crates/kernel/src/tree.rs: delete match arm Value::Here(bytes) in Db<F>::summary_of
+    why: Equivalent. A value in a cell then falls to the arms after: of a tree that keeps no summary it is the summary
+    of none, which is what `Summary::of` makes with no field to read; of one that keeps one it is read, which for a
+    value in a cell is its bytes, cloned.
+
 crates/kernel/src/tree.rs: replace != with == in Db<F>::write_tree
     why: Changes only `swapped`, the commit a tree's root was last put in place whole, which is written and which
     nothing reads until `changed_since` at stage 3 (docs/plan.md, Owed). It is held there.
@@ -88,6 +93,21 @@ crates/kernel/src/tree.rs: replace && with || in Db<F>::settle
 
 crates/kernel/src/tree.rs: replace && with || in Db<F>::write_tree
     why: As the one before it: only `swapped` changes, and nothing reads it until stage 3.
+
+crates/kernel/src/tree.rs: replace * with + in Db<F>::did
+    why: A cost. What a write has is then counted each time a page is brought, and not an eighth of the bound: a walk
+    of every row each time. It spills only once what it has is past the bound either way, so it spills only nearer it.
+
+crates/kernel/src/tree.rs: replace * with + in Value::in_memory
+    why: A cost. A value appended to is counted `runs + 12` bytes for the runs it keeps where it was `12 * runs`: 12
+    bytes a run apart at most, and it keeps a run for about each doubling of its length (format/src/head.rs), so a few
+    hundred bytes. Only when a write spills moves, by less than a page a value, and no answer changes.
+
+crates/kernel/src/tree.rs: replace * with / in Db<F>::did
+    why: As `* with +` in it: what a write has is counted each time a page is brought.
+
+crates/kernel/src/tree.rs: replace * with / in Value::in_memory
+    why: As `* with +` in it: a value appended to is counted 12 bytes less for each run it keeps.
 
 crates/kernel/src/tree.rs: replace + with * in Db<F>::settle
     why: A cost. A branch that had another joined to it is settled again as if it were not the end of the tree when
@@ -125,9 +145,26 @@ crates/kernel/src/tree.rs: replace -= with += in Db<F>::runs_apart
     why: A cost. What is still wanted then grows, so every free extent is taken, whole, largest first. The pages go
     into them in the same order and to the same places, and what is over is given back when the commit is made.
 
+crates/kernel/src/tree.rs: replace / with % in Db<F>::did
+    why: As `* with +` in it: what a write has is counted each time a page is brought.
+
 crates/kernel/src/tree.rs: replace < with <= in evened
     why: Equivalent. The cut can fall at the very end only if the last thing weighs more than half of two pages,
     and nothing a cell or an entry may hold is that large.
+
+crates/kernel/src/tree.rs: replace <impl PartialEq for Grown>::eq -> bool with false
+    why: Nothing compares two values: `Value` derives `PartialEq`, nothing uses it, and the workspace and its tests
+    build with it taken out. Grown's `PartialEq` is there for that derive alone.
+
+crates/kernel/src/tree.rs: replace <impl PartialEq for Grown>::eq -> bool with true
+    why: As `-> bool with false`: nothing compares two values.
+
+crates/kernel/src/tree.rs: replace <impl core::fmt::Debug for Grown>::fmt -> core::fmt::Result with Ok(Default::default())
+    why: What a `Db` prints of a value appended to, which its derived `Debug` reaches through the write that is open.
+    It is for whoever reads it, and nothing holds it to a form.
+
+crates/kernel/src/tree.rs: replace == with != in <impl PartialEq for Grown>::eq
+    why: As `-> bool with false` in it: nothing compares two values.
 
 crates/kernel/src/tree.rs: replace > with >= in Db<F>::settle
     why: Equivalent. At the level above the leaves no child is a branch, so the test beside it is false and nothing
@@ -139,3 +176,7 @@ crates/kernel/src/tree.rs: replace > with >= in Db<F>::write_tree
 crates/kernel/src/tree.rs: replace | with ^ in Summary::field
     why: Equivalent. The number has just been shifted up a byte, so its low byte is nothing and `|` and `^` with the
     next byte are one number.
+
+crates/kernel/src/tree.rs: replace | with ^ in lift_hashed
+    why: Equivalent. A key is a slice, which is never 2^63 bytes long, so its length has no bit 63 and `|` and `^` of
+    it and `1 << 63` are one number.

@@ -325,3 +325,123 @@ fn a_value_that_is_not_what_its_hash_says_is_not_appended_to() {
         db.abort().expect("a write is open");
     }
 }
+
+/// The bytes the file's log says were copied out of it since it was last forgotten, by the pages they were in.
+fn read_pages(db: &Db<Sim>) -> BTreeSet<u64> {
+    let mut pages = BTreeSet::new();
+    for (asked, _) in db.store().file().log() {
+        if let hardwood_sim::Asked::CopyOut { at, len } = asked
+            && len > 0
+        {
+            pages.extend(at / PAGE as u64..=(at + len as u64 - 1) / PAGE as u64);
+        }
+    }
+    pages
+}
+
+/// A value made too long for a cell by appends, from nothing or from a cell, is appended to again from its head: the next
+/// append reads its head and its last page, and nothing else of it.
+#[test]
+fn a_value_an_append_made_long_is_appended_to_again_without_reading_it() {
+    for was in [&b""[..], b"in a cell"] {
+        let mut db = made();
+        let mut value = was.to_vec();
+        if !was.is_empty() {
+            commit(&mut db, |db| db.put(b"t", b"v", was).map(|_| ()).expect("a write is open"));
+        }
+        let more = bytes(1, 64 * PAGE);
+        commit(&mut db, |db| assert_eq!(append(db, b"v", &more), !was.is_empty()));
+        value.extend_from_slice(&more);
+        db.forget();
+        db.store_mut().file_mut().forget_log();
+        commit(&mut db, |db| assert!(append(db, b"v", b"more")));
+        value.extend_from_slice(b"more");
+        let read = read_pages(&db);
+        assert!(read.len() <= 8, "{} pages read to append to a value of 64, from {was:?}", read.len());
+        assert_eq!(db.get(At::Newest, b"t", b"v").expect("it is read"), Some(value), "from {was:?}");
+    }
+}
+
+/// A row changed beside a value appended to, in its leaf, carries the value on as it lies: neither the write nor its
+/// commit reads its head or any of its runs, and it reads as it did.
+#[test]
+fn a_value_appended_to_is_carried_beside_a_change_without_being_read() {
+    let mut db = made();
+    let mut value = bytes(1, 3 * PAGE + 10);
+    commit(&mut db, |db| db.put(b"t", b"v", &value).map(|_| ()).expect("a write is open"));
+    commit(&mut db, |db| assert!(append(db, b"v", &bytes(2, 2 * PAGE))));
+    value.extend_from_slice(&bytes(2, 2 * PAGE));
+    let (at, runs) = head(&db, &value);
+    let mut lies = pages_of(&runs);
+    lies.insert(at);
+    db.forget();
+    db.store_mut().file_mut().forget_log();
+    commit(&mut db, |db| assert!(!db.put(b"t", b"w", b"beside").expect("a write is open")));
+    let read = read_pages(&db);
+    assert!(read.is_disjoint(&lies), "read {read:?} of the value's {lies:?}");
+    assert_eq!(db.get(At::Newest, b"t", b"v").expect("it is read"), Some(value));
+}
+
+/// A head is believed no further than the file goes: one whole and of the value, but with a run that begins within the
+/// file and ends past what is given out, is not appended to, though an append reads only the value's last run; and the
+/// write is as it was.
+#[test]
+fn a_head_with_a_run_past_the_file_is_not_appended_to() {
+    let mut db = made();
+    let mut value = bytes(1, 3 * PAGE + 10);
+    commit(&mut db, |db| db.put(b"t", b"v", &value).map(|_| ()).expect("a write is open"));
+    commit(&mut db, |db| assert!(append(db, b"v", &bytes(2, 2 * PAGE))));
+    value.extend_from_slice(&bytes(2, 2 * PAGE));
+    let (at, mut runs) = head(&db, &value);
+    assert!(runs.len() == 2 && runs[0].pages > 1, "{runs:?}");
+    runs[0].page = hardwood_format::PageNumber::new(db.store().end() - 1).expect("a page");
+    let mut page = vec![0; PAGE];
+    db.store().file().copy_out(at * PAGE as u64, &mut page).expect("it is read");
+    let (stamp, stack) = {
+        let head = Head::read(&page).expect("it is a head");
+        (head.header().stamp, head.stack().collect::<Vec<_>>())
+    };
+    hardwood_format::head::write(&mut page, stamp, value.len() as u64, Blake3::of(&value), &runs, &stack)
+        .expect("it is a head");
+    db.store_mut().file_mut().write(at * PAGE as u64, &page).expect("it is written");
+    db.begin().expect("no write is open");
+    let appended = db.append(b"t", b"v", b"more");
+    assert!(matches!(appended, Err(Error::Store(hardwood_kernel::store::Error::NoSuchPage(_)))), "{appended:?}");
+    assert_eq!(db.done().map(<[_]>::len), Ok(0));
+    db.abort().expect("a write is open");
+}
+
+/// What a write appends counts toward its bound as what it puts does: a value appended to past the bound spills.
+#[test]
+fn what_is_appended_counts_toward_the_bound() {
+    let mut db = made();
+    db.set_bound(16);
+    db.begin().expect("no write is open");
+    let value = bytes(1, 32 * PAGE);
+    assert!(!append(&mut db, b"v", &value));
+    assert!(!db.spilled_pages().is_empty(), "{} pages appended and none spilled", 32);
+    db.commit().expect("it is committed");
+    assert_eq!(db.get(At::Newest, b"t", b"v").expect("it is read"), Some(value));
+}
+
+/// A few bytes appended to a value of many runs are what a write holds of it in memory, with where its runs lie: a page's
+/// worth at most, however many pages the value is.
+#[test]
+fn a_few_bytes_appended_to_a_value_of_many_runs_hold_little_in_memory() {
+    let mut db = made();
+    let mut value = bytes(0, 256 * PAGE);
+    commit(&mut db, |db| db.put(b"t", b"v", &value).map(|_| ()).expect("a write is open"));
+    // Each a whole number of pages and less than half the one before: none is merged, and the value ends a page.
+    for (n, pages) in [64, 16, 4, 1].into_iter().enumerate() {
+        let more = bytes(n + 1, pages * PAGE);
+        commit(&mut db, |db| assert!(append(db, b"v", &more)));
+        value.extend_from_slice(&more);
+    }
+    assert_eq!(head(&db, &value).1.len(), 5);
+    db.begin().expect("no write is open");
+    assert!(append(&mut db, b"v", b"x"));
+    assert_eq!(db.held_pages(), 1);
+    db.commit().expect("it is committed");
+    value.push(b'x');
+    assert_eq!(db.get(At::Newest, b"t", b"v").expect("it is read"), Some(value));
+}
