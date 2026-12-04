@@ -7,7 +7,7 @@ use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold};
 use hardwood_kernel::journal::{Journal, LEAST};
 use hardwood_kernel::tree::At;
-use hardwood_sim::machine::{Machine, Process};
+use hardwood_sim::machine::{Machine, Name, Process};
 use hardwood_sim::schedule::{self, Deaths, Ended, Part};
 
 const WHICH: [u8; 16] = *b"a database's own";
@@ -203,6 +203,37 @@ fn a_transaction_that_fits_in_a_record_is_one_record() {
         .expect("it is committed");
     let kinds = records_of(&machine, over);
     assert!(matches!(kinds[..], [Kind::Part, Kind::Commit { .. }]), "{kinds:?}");
+}
+
+/// A process following another's commit that a checkpoint covers, refused a read of the data file at any of its calls,
+/// is told so, and the session goes on: nothing was given up on, and nothing is a recovery's to make again. Once the
+/// system answers, it follows.
+#[test]
+fn a_follow_refused_a_read_of_a_checkpointed_commit_does_not_end_the_session() {
+    let mut refused = 0;
+    for after in 0.. {
+        let machine = Machine::new();
+        let mut one = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+        other.catch_up().expect("it follows");
+        let (last, ()) = one
+            .transact(|db| (0..300_u32).try_for_each(|n| db.put(b"t", &n.to_be_bytes(), &[5; 100]).map(|_| ())))
+            .expect("it is committed");
+        assert_eq!(one.checkpoint(), Ok(Some(last)));
+        machine.refuse_after(|name| matches!(name, Name::Data), Some(after));
+        let followed = other.catch_up();
+        machine.refuse_after(|_| false, None);
+        assert!(!other.lock_file().generation().poisoned, "refused after {after}: {followed:?}");
+        if followed == Ok(last) {
+            break;
+        }
+        assert!(matches!(followed, Err(Error::Tree(_))), "refused after {after}: {followed:?}");
+        refused += 1;
+        assert_eq!(other.catch_up(), Ok(last), "refused after {after}");
+        assert_eq!(get(&mut other, &7_u32.to_be_bytes()), Some(vec![5; 100]), "refused after {after}");
+        assert_eq!(one.transact(|db| db.put(b"t", b"x", b"1")).map(|(seq, _)| seq), Ok(last.next().expect("room")));
+    }
+    assert!(refused > 0);
 }
 
 #[test]
