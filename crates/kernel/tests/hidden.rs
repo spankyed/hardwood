@@ -490,7 +490,7 @@ fn one_never_published_is_not_believed_for_what_was_stamped_since_the_one_before
 }
 
 /// Of the newest, an open walks what was stamped since the one before it, and not the file: a page from before that is
-/// not what it was is not met there.
+/// not what it was is not met there. Of one fallen back to it walks all.
 #[test]
 fn an_open_walks_of_the_newest_what_was_stamped_since_the_one_before() {
     let machine = Machine::new();
@@ -503,11 +503,19 @@ fn an_open_walks_of_the_newest_what_was_stamped_since_the_one_before() {
     put(&mut hold, 0, 2);
     let newest = hold.checkpoint().expect("a checkpoint").expect("there is something newer");
     let second = machine.bytes(Name::Data).expect("it is there");
+    let (at, rows) = (root(&hold), wanted(&mut hold));
     closed(&machine, hold);
     machine.restart(0);
     written_over_where_the_same(&machine, &first, &second);
     let again = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
     assert_eq!(again.lock_file().checkpoints(), (newest, previous));
+    closed(&machine, again);
+    // One that is fallen back to is walked whole, and is met there: the journal is whole, and is replayed from empty.
+    machine.restart(0);
+    lied(&machine, at);
+    let mut again = Hold::open(machine.process(), WHICH, LEAST).expect("the journal is whole");
+    assert_eq!(again.lock_file().checkpoints(), (Seq::NONE, Seq::NONE));
+    assert!(wanted(&mut again) == rows);
 }
 
 /// Rows big enough that the journal goes on into another segment, and the one the database was made in is trimmed for
@@ -789,6 +797,12 @@ fn what_is_held_before_the_newest_is_what_its_record_says() {
     put(&mut again, 0, 3);
     let next = again.checkpoint().expect("a checkpoint").expect("there is something newer");
     closed(&machine, again);
+    let mut again = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+    assert_eq!(again.lock_file().checkpoints(), (next, newest));
+    // Once it has written, its epoch record says the same.
+    put(&mut again, 0, 4);
+    closed(&machine, again);
+    assert_eq!(marks(&machine).last(), Some(&(false, next)));
     let again = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
     assert_eq!(again.lock_file().checkpoints(), (next, newest));
 }
