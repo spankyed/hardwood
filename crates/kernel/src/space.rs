@@ -30,6 +30,8 @@ pub struct Space {
     /// What is leased, and the parts of it that are free: held out, and given to nothing meanwhile.
     leased: Vec<Extent>,
     out: Vec<Extent>,
+    /// The page from which on what is free is held out as what is leased is: a vacuum's ceiling, while its commit is made.
+    ceiling: Option<u64>,
 }
 
 impl Space {
@@ -98,11 +100,24 @@ impl Space {
         self.hold_out_again();
     }
 
+    /// Hold out what is free from `ceiling` on, or comes to be, as well as what is leased; or, with none, let it back.
+    pub fn hold_out_past(&mut self, ceiling: Option<u64>) {
+        self.ceiling = ceiling;
+        self.hold_out_again();
+    }
+
+    /// What is leased.
+    #[must_use]
+    pub fn leased(&self) -> &[Extent] {
+        &self.leased
+    }
+
     fn hold_out_again(&mut self) {
         for extent in core::mem::take(&mut self.out) {
             self.give(extent);
         }
-        for (first, pages) in self.leased.clone() {
+        let past = self.ceiling.map(|ceiling| (ceiling, u64::MAX - ceiling));
+        for (first, pages) in self.leased.clone().into_iter().chain(past) {
             let end = first + pages;
             let over: Vec<Extent> = self.free().filter(|&(at, held)| at < end && first < at + held).collect();
             for (at, held) in over {
@@ -173,7 +188,7 @@ impl Space {
                 self.give(extent);
             }
             // A replay releases what waited in its checkpoint, and some of that is free by the newest commit and leased.
-            if !self.leased.is_empty() {
+            if !self.leased.is_empty() || self.ceiling.is_some() {
                 self.hold_out_again();
             }
         }

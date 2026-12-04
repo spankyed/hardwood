@@ -899,7 +899,7 @@ mod tests {
             bytes[..40],
             [
                 b'h', b'w', b'j', b'o', b'u', b'r', b'n', b'l', // what a segment begins with
-                6, 0, 0, 0, // version 6
+                7, 0, 0, 0, // version 7
                 0, 0, 0, 0, // kept zero
                 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, // which database,
                 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, // sixteen bytes of it
@@ -935,13 +935,13 @@ mod tests {
             changed[40..].copy_from_slice(&checksum.to_le_bytes());
             Segment::from_bytes(&changed)
         };
-        for other in [0, 1, 2, 3, 4, 5, 7] {
+        for other in [0, 1, 2, 3, 4, 5, 6, 8] {
             let read = resealed(&move |bytes| bytes[8] = other);
             assert_eq!(read, Err(Malformed::UnknownVersion(u32::from(other))));
         }
         assert_eq!(resealed(&|bytes| bytes[15] = 1), Err(Malformed::Reserved));
         // A version this build does not have says nothing of which bytes it keeps zero.
-        assert_eq!(resealed(&|bytes| (bytes[8], bytes[12]) = (7, 1)), Err(Malformed::UnknownVersion(7)));
+        assert_eq!(resealed(&|bytes| (bytes[8], bytes[12]) = (8, 1)), Err(Malformed::UnknownVersion(8)));
         assert_eq!(resealed(&|_| ()), Ok(Segment { database: WHICH, number: u64::MAX }));
     }
 
@@ -1016,6 +1016,7 @@ mod tests {
             root: Some((PageNumber::new(0x0A0B).expect("a page"), 0x1122_3344, Seq::from_bytes(5u64.to_le_bytes()))),
             swapped: Seq::from_bytes(swapped.to_le_bytes()),
             height: 2,
+            reach: PageNumber::new(0x0B00 + 0x0101).expect("a page"),
             count: 300,
             hash: [0xCD; 16],
             created: Seq::from_bytes(created.to_le_bytes()),
@@ -1027,19 +1028,20 @@ mod tests {
         extents[Extents::BYTES..].copy_from_slice(&Extents::one(PageNumber::new(0x0B00).expect("a page"), 0x0102));
         let plant =
             Op::Plant { tree: b"t", root: entry(0, 0), extents: Extents::read(&extents).expect("they are extents") };
-        let parts: [&[u8]; 10] = [
-            &[11, 1, 0, 0, 0, b't', 82, 0, 0, 0], // a tree t, its entry 82 bytes:
+        let parts: [&[u8]; 11] = [
+            &[11, 1, 0, 0, 0, b't', 88, 0, 0, 0], // a tree t, its entry 88 bytes:
             &[0x0B, 0x0A, 0, 0, 0, 0, 0x44, 0x33, 0x22, 0x11, 5, 0, 0, 0, 0, 0, 0, 0], // its root,
             &[0; 8],                              // swapped by no commit,
             &[44, 1, 0, 0, 0, 0, 0, 0],           // 300 keys,
             &[0xCD; 16],                          // their hash,
             &[0; 8],                              // made by no commit,
             &[1, 0, 0, 8, 0, 0, 0, 2],            // summing 8 bytes at 0, two levels,
+            &[0x01, 0x0C, 0, 0, 0, 0],            // reaching page 0x0C01,
             &[0xEE; 16],                          // its summary;
             &[28, 0, 0, 0, 0, 0x0A, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0], // in 16 pages from 0x0A00
             &[0, 0x0B, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0], // and 0x0102 from 0x0B00
         ];
-        let mut planted = [0; 124];
+        let mut planted = [0; 130];
         let mut at = 0;
         for part in parts {
             planted[at..at + part.len()].copy_from_slice(part);
@@ -1427,22 +1429,24 @@ mod tests {
         assert_eq!(link(1025, 0), Err(Malformed::Reserved));
         // A plant names a tree with a root and no commit, in whole extents of a page or more past the header's.
         let plant = |entry: &dyn Fn(&mut [u8]), extents: &[u8]| {
-            let mut raw = [0; 9 + 66 + 4 + Extents::BYTES];
-            raw[..9].copy_from_slice(&[11, 0, 0, 0, 0, 66, 0, 0, 0]);
-            let fixed = &mut raw[9..9 + 66];
+            let mut raw = [0; 9 + 72 + 4 + Extents::BYTES];
+            raw[..9].copy_from_slice(&[11, 0, 0, 0, 0, 72, 0, 0, 0]);
+            let fixed = &mut raw[9..9 + 72];
             fixed[0] = 9; // the root's page,
             fixed[26] = 1; // a key,
-            fixed[65] = 1; // a level.
+            fixed[65] = 1; // a level,
+            fixed[66] = 9; // reaching no page past the root.
             entry(fixed);
-            raw[75..79].copy_from_slice(&u32::try_from(extents.len()).expect("it is short").to_le_bytes());
-            raw[79..79 + extents.len()].copy_from_slice(extents);
+            raw[81..85].copy_from_slice(&u32::try_from(extents.len()).expect("it is short").to_le_bytes());
+            raw[85..85 + extents.len()].copy_from_slice(extents);
             let mut into = [0; 256];
-            let len = part_holding(&mut into, &raw[..79 + extents.len()]);
+            let len = part_holding(&mut into, &raw[..85 + extents.len()]);
             Record::read(&into[..len]).map(|_| ())
         };
         let nine = Extents::one(PageNumber::new(9).expect("a page"), 1);
         assert_eq!(plant(&|_| {}, &nine), Ok(()));
         assert_eq!(plant(&|fixed| fixed[..27].fill(0), &nine), Err(Malformed::Reserved), "no root");
+        assert_eq!(plant(&|fixed| fixed[66] = 8, &nine), Err(Malformed::Reserved), "reaching lower than the root");
         assert_eq!(plant(&|fixed| fixed[18] = 1, &nine), Err(Malformed::Reserved), "swapped");
         assert_eq!(plant(&|fixed| fixed[50] = 1, &nine), Err(Malformed::Reserved), "made");
         assert_eq!(plant(&|fixed| fixed[58] = 4, &nine), Err(Malformed::Reserved), "not an entry");

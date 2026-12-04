@@ -178,7 +178,7 @@ impl<F: File> Db<F> {
         for (first, pages) in load.extents() {
             extents.extend_from_slice(&Extents::one(PageNumber::new(first).ok_or(Malformed::Reserved)?, pages));
         }
-        Ok(Some(Planted { root: root.child, height, layout, summary: root.summary, extents }))
+        Ok(Some(Planted { root: root.child, reach: root.reach, height, layout, summary: root.summary, extents }))
     }
 
     /// Hold a tree built aside to what it says of itself, once its pages are synced: every page read back against the
@@ -198,7 +198,13 @@ impl<F: File> Db<F> {
         // Each page once, and in the extents with none of theirs left over.
         let mut at = named.iter().flat_map(|(first, pages)| *first..first + pages);
         let whole = pages.iter().flat_map(|(first, pages)| *first..first + pages).all(|page| at.next() == Some(page));
-        if whole && at.next().is_none() { Ok(()) } else { Err(Error::NotTheTree(Malformed::Reserved)) }
+        // And it reaches the last of them, as far as anything of it lies and no further.
+        let reach = pages.iter().map(|(first, pages)| first + pages - 1).max();
+        if whole && at.next().is_none() && reach == Some(planted.reach.get()) {
+            Ok(())
+        } else {
+            Err(Error::NotTheTree(Malformed::Reserved))
+        }
     }
 
     /// The pages of a subtree, each read back and held to its parent, and the runs of what it spills, each held to its
@@ -274,7 +280,7 @@ impl<F: File> Db<F> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::tree) mod tests {
     use alloc::rc::Rc;
     use alloc::vec::Vec;
     use core::cell::Cell;
@@ -288,7 +294,7 @@ mod tests {
 
     /// A file in memory.
     #[derive(Default)]
-    struct Memory(Vec<u8>);
+    pub(in crate::tree) struct Memory(Vec<u8>);
 
     impl File for Memory {
         fn len(&self) -> u64 {
