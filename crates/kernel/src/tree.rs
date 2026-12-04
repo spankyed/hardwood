@@ -65,16 +65,20 @@ pub use hardwood_format::catalog::{Field, Layout};
 use hardwood_format::file::Database;
 use hardwood_format::hash::{Blake3, CHUNK, Hash128};
 use hardwood_format::head::{self, Head, Run};
-use hardwood_format::journal::Op;
+use hardwood_format::journal::{Extents, Op};
 use hardwood_format::leaf::{self, Cell, Leaf, Limits, Part, Spill};
 use hardwood_format::page::{self, Kind};
 use hardwood_format::seq::Seq;
 use hardwood_format::{Malformed, PageNumber};
 
 use crate::space::{Extent, Space};
+
+mod load;
+
 use crate::store::{self, Kept, Store};
 use crate::system::File;
 use crate::tracked::Ranges;
+pub use load::Load;
 
 /// Bytes: a key, a value or a tree's name.
 pub type Bytes = Vec<u8>;
@@ -116,6 +120,14 @@ pub enum Error {
     ValueLacksField,
     /// The tree would be more than 255 levels.
     TooDeep,
+    /// A key put into a tree being built aside is not past the key put before it.
+    OutOfOrder,
+    /// A tree being built aside is to write this many pages one after another, and what it is filling has fewer left:
+    /// it is to be given more ([`Load::give`]) and asked again.
+    NoRoom {
+        /// How many.
+        pages: u64,
+    },
     /// The feed consumer's cursor is not where it was read: it was lost with what was derived beside it, or another
     /// of the same consumer moved it.
     CursorMoved,
@@ -531,6 +543,84 @@ pub enum Done {
         /// What was put at the end.
         bytes: Bytes,
     },
+    /// A tree built aside, made under a name.
+    Plant {
+        /// The name.
+        tree: Bytes,
+        /// The tree.
+        planted: Planted,
+    },
+}
+
+/// The extents a write's operation names, each of which it takes out of what is held out: a value's that it links, and
+/// those of a tree it plants. Pages of `size` bytes.
+#[must_use]
+pub fn named(done: &Done, size: u64) -> Vec<Extent> {
+    match done {
+        Done::Link { value, .. } => vec![(value.page.get(), value.len.div_ceil(size))],
+        Done::Plant { planted, .. } => planted.extents().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A tree built aside in extents of its own (`load`): its root as the catalog is to hold it, and the extents its pages
+/// lie in, each written and synced already, and every page of each a page of it. What a write makes a tree of with
+/// [`Db::plant`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Planted {
+    /// The root, as a parent would say it. Its interval stamp is its stamp: the commit that plants it says the rest.
+    root: Child,
+    height: u8,
+    layout: Layout,
+    summary: [u8; catalog::SUMMARY],
+    /// The extents, as an operation carries them ([`Extents`]).
+    extents: Bytes,
+}
+
+impl Planted {
+    /// The tree as a journal record names it, which is with a root.
+    fn of(root: &catalog::Entry<'_>, extents: Extents<'_>) -> Planted {
+        let (page, checksum, stamp) = root.root.expect("a tree planted has a root");
+        let mut summary = [0; catalog::SUMMARY];
+        summary[..root.summary.len()].copy_from_slice(root.summary);
+        Planted {
+            root: Child { page, checksum, stamp, interval: stamp, count: root.count, hash: root.hash },
+            height: root.height,
+            layout: root.layout,
+            summary,
+            extents: extents.as_bytes().to_vec(),
+        }
+    }
+
+    /// What the catalog is to hold of it, with no commit in it.
+    fn entry(&self) -> catalog::Entry<'_> {
+        catalog::Entry {
+            root: Some((self.root.page, self.root.checksum, self.root.stamp)),
+            swapped: Seq::NONE,
+            height: self.height,
+            count: self.root.count,
+            hash: self.root.hash,
+            created: Seq::NONE,
+            layout: self.layout,
+            summary: &self.summary[..self.layout.summary()],
+        }
+    }
+
+    /// The extents its pages lie in, as an operation carries them.
+    fn named(&self) -> Extents<'_> {
+        Extents::read(&self.extents).expect("a tree planted lies in extents")
+    }
+
+    /// The extents its pages lie in: each one's first page and how many pages it is.
+    pub fn extents(&self) -> impl Iterator<Item = Extent> + '_ {
+        self.named().iter().map(|(first, pages)| (first.get(), pages))
+    }
+
+    /// How many keys it holds.
+    #[must_use]
+    pub fn count(&self) -> u64 {
+        self.root.count
+    }
 }
 
 /// The name of the kernel's own tree of where each epoch ended. A name that begins with a zero byte is the
@@ -560,6 +650,9 @@ impl Done {
             Op::Ended { epoch, place } => Done::Ended { epoch, place },
             Op::Link { tree, key, value } => Done::Link { tree: owned(tree), key: owned(key), value },
             Op::Append { tree, key, bytes } => Done::Append { tree: owned(tree), key: owned(key), bytes: owned(bytes) },
+            Op::Plant { tree, root, extents } => {
+                Done::Plant { tree: owned(tree), planted: Planted::of(&root, extents) }
+            }
         })
     }
 
@@ -580,6 +673,7 @@ impl Done {
             Done::Ended { epoch, place } => Op::Ended { epoch: *epoch, place: *place },
             Done::Link { tree, key, value } => Op::Link { tree, key, value: *value },
             Done::Append { tree, key, bytes } => Op::Append { tree, key, bytes },
+            Done::Plant { tree, planted } => Op::Plant { tree, root: planted.entry(), extents: planted.named() },
         }
     }
 }
@@ -662,6 +756,8 @@ struct Plan {
     unused: Vec<Extent>,
     /// Pages of the commit before that it stopped using as it wrote, and not by changing them.
     passed: Vec<Extent>,
+    /// Whether what is written is a tree built aside, into `runs` and nowhere else.
+    staging: bool,
 }
 
 /// What a write's trees have of the commit before it.
@@ -2386,6 +2482,7 @@ impl<F: File> Db<F> {
             Op::Ended { epoch, place } => self.ended(epoch, place),
             Op::Link { tree, key, value } => self.link(tree, key, value).map(|_| ()),
             Op::Append { tree, key, bytes } => self.append(tree, key, bytes).map(|_| ()),
+            Op::Plant { tree, root, extents } => self.plant(tree, &Planted::of(&root, extents)),
         }
     }
 
@@ -2415,6 +2512,37 @@ impl<F: File> Db<F> {
         })?;
         self.did(Done::Link { tree: tree.to_vec(), key: key.to_vec(), value });
         Ok(was.unwrap_or(false))
+    }
+
+    /// Make a tree of what was built aside (`load`), under a name no tree has: its pages are not read or written, and
+    /// are the tree's from the commit on, taken out of what is free then wherever they lie, as a value linked is
+    /// ([`Db::link`]). The commit is what made the tree, and the commit that last made its root a page it did not write.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`]; [`Error::TreeThere`]; [`Error::FieldUnsound`]; and [`Error::NotTheTree`] for a root stamped
+    /// at none or at this write's number or after, which its pages were not written before, or that lies in none of the
+    /// extents named. The write is then as it was.
+    pub fn plant(&mut self, tree: &[u8], planted: &Planted) -> Result<(), Error> {
+        if self.there(tree)? {
+            return Err(Error::TreeThere);
+        }
+        if !planted.layout.is_sound() {
+            return Err(Error::FieldUnsound);
+        }
+        let (now, root) = (self.making(), planted.root);
+        let lies = planted.extents().any(|(first, pages)| (first..first + pages).contains(&root.page.get()));
+        if root.stamp == Seq::NONE || root.stamp >= now || !lies {
+            return Err(Error::NotTheTree(Malformed::Reserved));
+        }
+        let root = Under::new(Child { interval: now, ..root }, &planted.summary);
+        let layout = planted.layout;
+        self.set(
+            tree,
+            Some(Tree { root: Some(Node::Page(root)), height: planted.height, created: now, swapped: now, layout }),
+        );
+        self.did(Done::Plant { tree: tree.to_vec(), planted: planted.clone() });
+        Ok(())
     }
 
     /// Say where an epoch ended, in the epochs tree: the place of its last commit, and the epoch of the commit
@@ -2736,6 +2864,8 @@ impl<F: File> Db<F> {
             let first = run.0;
             *run = (run.0 + pages, run.1 - pages);
             first
+        } else if self.plan.staging {
+            return Err(Error::NoRoom { pages });
         } else {
             let first = match self.space.take(pages) {
                 Some(first) => first,
@@ -2981,6 +3111,12 @@ impl<F: File> Db<F> {
         }
         if let Some(root) = before.catalog {
             self.leaves(&root, before.height, &had, &mut left)?;
+        }
+        // A tree planted is had as a tree of the commit before is: what the write no longer reaches of it is left.
+        for done in &write.done {
+            if let Done::Plant { planted, .. } = done {
+                self.leaves(&planted.root, planted.height, &had, &mut left)?;
+            }
         }
         Ok(left)
     }
@@ -3513,13 +3649,17 @@ impl<F: File> Db<F> {
         Ok(self.newest())
     }
 
-    /// Take out of what is held out the pages of each value a write links: they are the tree's.
+    /// Take out of what is held out the pages of each value a write links, and of each tree it plants: they are the
+    /// tree's.
     fn claim_links(&mut self, write: &Write) -> Result<(), Error> {
         let size = self.store.page_size() as u64;
         for done in &write.done {
-            let Done::Link { value, .. } = done else { continue };
             // It is held out, as a lease or as named by a record ahead, which put the end past it.
-            self.space.claim((value.page.get(), value.len.div_ceil(size)));
+            match done {
+                Done::Link { value, .. } => self.space.claim((value.page.get(), value.len.div_ceil(size))),
+                Done::Plant { planted, .. } => planted.extents().for_each(|extent| self.space.claim(extent)),
+                _ => {}
+            }
         }
         Ok(())
     }

@@ -242,6 +242,29 @@ impl Lease {
     }
 }
 
+/// The fewest pages a tree built aside leases at once. Each lease after its first is at least as many pages as it has
+/// filled, so a load leases a few times as often as it doubles and holds back no more than it has filled.
+const LOAD_PAGES: u64 = 16;
+
+/// A tree being built aside ([`Hold::begin_load`]): its rows given in order, written into extents leased to this
+/// process as they fill, and planted by a write once the last is given ([`Hold::loaded`]).
+#[derive(Debug)]
+pub struct Loading {
+    load: tree::Load,
+    /// What it was given, in the order it was given them. Each is as many pages as it asked for when it had no room, at
+    /// least, so it fills some of each.
+    leases: Vec<Lease>,
+}
+
+impl Loading {
+    /// The leases it has, each to be ended if it is let go unplanted, as any lease is: a commit that plants it ends
+    /// them.
+    #[must_use]
+    pub fn into_leases(self) -> Vec<Lease> {
+        self.leases
+    }
+}
+
 /// One process's hold on a database for writing: its system, the lock file, its journal and its tree.
 pub struct Hold<S: System> {
     system: S,
@@ -795,10 +818,7 @@ impl<S: System> Hold<S> {
         // A commit replayed is given nothing a link still ahead names: an ordinary record names no pages, and its pages
         // are chosen again, where the value's bytes may lie (`staging.rs`). Each is claimed as its link is replayed.
         let size = tree.store().page_size() as u64;
-        let named = read.iter().flat_map(|record| &record.ops).filter_map(|done| match done {
-            tree::Done::Link { value, .. } => Some((value.page.get(), value.len.div_ceil(size))),
-            _ => None,
-        });
+        let named = read.iter().flat_map(|record| &record.ops).flat_map(|done| tree::named(done, size));
         let kept: Vec<Extent> = leased.iter().copied().chain(named).collect();
         tree.hold_out(&kept)?;
         let mut committed = from;
@@ -1172,6 +1192,62 @@ impl<S: System> Hold<S> {
         Ok(self.tree.store_mut().fill(page, bytes).map_err(tree::Error::from)?)
     }
 
+    /// Begin to build a tree of `layout` aside, from rows given in order ([`Hold::load`]): its pages go into extents
+    /// leased for it outside the writer lock, which a write plants ([`tree::Db::plant`]). They are stamped with the
+    /// newest commit there is, or the first there can be: a number before any commit's that can plant it.
+    ///
+    /// # Errors
+    ///
+    /// [`tree::Error::FieldUnsound`] for a layout no tree may have.
+    pub fn begin_load(&mut self, layout: tree::Layout) -> Result<Loading, Error> {
+        let stamp = self.lock.committed();
+        Ok(Loading { load: tree::Load::new(layout, stamp)?, leases: Vec::new() })
+    }
+
+    /// Give a tree being built aside a row past every row given before. A leaf it fills is written, into an extent
+    /// leased for it if what it has is full.
+    ///
+    /// # Errors
+    ///
+    /// [`tree::Error::OutOfOrder`] and [`tree::Error::ValueLacksField`]; what [`Hold::lease`] refuses; and what the
+    /// system refuses as a leaf is written. The load is then as it was, and may be given the row again.
+    pub fn load(&mut self, loading: &mut Loading, key: &[u8], value: &[u8]) -> Result<(), Error> {
+        loop {
+            match self.tree.load_row(&mut loading.load, key, value) {
+                Err(tree::Error::NoRoom { pages }) => self.room(loading, pages)?,
+                done => return Ok(done?),
+            }
+        }
+    }
+
+    /// Write the branches of a tree being built aside, sync it, and hold it to what it says of itself
+    /// ([`tree::Db::hold_to`]): the tree, ready to be planted. None if it was given no row.
+    ///
+    /// # Errors
+    ///
+    /// As [`Hold::load`]; [`Error::Poisoned`] if the sync fails, as any of the data file does; and what reading it back
+    /// refuses.
+    pub fn loaded(&mut self, loading: &mut Loading) -> Result<Option<tree::Planted>, Error> {
+        let planted = loop {
+            match self.tree.loaded(&mut loading.load) {
+                Err(tree::Error::NoRoom { pages }) => self.room(loading, pages)?,
+                done => break done?,
+            }
+        };
+        let Some(planted) = planted else { return Ok(None) };
+        self.sync_fills()?;
+        self.tree.hold_to(&planted)?;
+        Ok(Some(planted))
+    }
+
+    /// Lease a tree being built aside an extent of at least `pages` pages, and as many as it has filled.
+    fn room(&mut self, loading: &mut Loading, pages: u64) -> Result<(), Error> {
+        let lease = self.lease(pages.max(loading.load.pages()).max(LOAD_PAGES))?;
+        loading.load.give((lease.first.get(), lease.pages));
+        loading.leases.push(lease);
+        Ok(())
+    }
+
     /// Put on the medium what was written into leased extents. It is a sync of the data file, and one that fails ends the
     /// session as any does.
     ///
@@ -1186,13 +1262,12 @@ impl<S: System> Hold<S> {
         Ok(())
     }
 
-    /// The entries of the leases a write's links are within, which are this process's.
+    /// The entries of the leases a write's links and plants are within, which are this process's: one for each extent.
     fn linked(&self, done: &[tree::Done]) -> Result<Vec<usize>, Error> {
         let (me, size) = (self.system.me(), self.tree.store().page_size() as u64);
         let mut entries = Vec::new();
-        for done in done {
-            let tree::Done::Link { value, .. } = done else { continue };
-            let (first, end) = (value.page.get(), value.page.get() + value.len.div_ceil(size));
+        for (first, pages) in done.iter().flat_map(|done| tree::named(done, size)) {
+            let end = first + pages;
             let within =
                 self.lock.leases().find(|(_, whose, (at, pages))| *whose == me && *at <= first && end <= at + pages);
             match within {

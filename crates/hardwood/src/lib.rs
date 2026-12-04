@@ -236,6 +236,34 @@ impl Tx<'_> {
         }
     }
 
+    /// Make `tree` of what was built aside ([`Db::load`]), where no tree has the name: its pages are not written again,
+    /// and the commit that plants them ends their leases. A load of no rows makes the tree empty. One load is planted
+    /// once: planted twice, by one write or two, the commit is refused. A tree there is taken away first
+    /// ([`Tx::drop_tree`]), in the same write, to be put in its place.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`], and [`tree::Error::TreeThere`] as [`Error::Tree`] if a tree has the name. The commit is refused
+    /// with [`commit::Error::NotLeased`] if the load was planted before.
+    pub fn plant(&mut self, tree: &[u8], loaded: &Loaded) -> Result<(), Error> {
+        named(tree)?;
+        match &loaded.planted {
+            Some(planted) => Ok(self.tree.plant(tree, planted)?),
+            None => Ok(self.tree.create_tree(tree, tree::Layout::default())?),
+        }
+    }
+
+    /// Take `tree` away, with everything in it, and say whether it was there. What it holds is read and given back by
+    /// commits after this one, a little at a time.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn drop_tree(&mut self, tree: &[u8]) -> Result<bool, Error> {
+        named(tree)?;
+        Ok(self.tree.drop_tree(tree)?)
+    }
+
     /// Take away every key of `tree` in `range`, and say how many there were.
     ///
     /// # Errors
@@ -846,6 +874,124 @@ impl Db {
             }
         }
         Err(Error::Kernel(commit::Error::Poisoned))
+    }
+}
+
+impl Db {
+    /// Begin to build a tree aside, from rows given in order ([`Loading::put`]), to be planted by a write
+    /// ([`Tx::plant`]): how a bulk load or a restore is written. Its leaves are written as they fill, at full fill,
+    /// and its branches once the last row is given, into pages leased to this process outside the writer lock; the
+    /// commit that plants it writes none of them again, and no row of it is in the journal. What is let go unplanted
+    /// gives its pages back.
+    ///
+    /// # Panics
+    ///
+    /// Inside a write.
+    #[must_use]
+    pub fn load(&self) -> Loading {
+        let mut hold = self.staging();
+        self.inner.end_let_go(&mut hold);
+        let loading = hold.begin_load(tree::Layout::default()).expect("the default layout is sound");
+        drop(hold);
+        Loading { db: self.clone(), loading: Some(loading) }
+    }
+}
+
+/// A tree being built aside ([`Db::load`]): given its rows in order, and then sealed.
+pub struct Loading {
+    db: Db,
+    loading: Option<commit::Loading>,
+}
+
+impl fmt::Debug for Loading {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Loading").finish_non_exhaustive()
+    }
+}
+
+impl Loading {
+    /// Give it a row past every row given before. A leaf it fills is written.
+    ///
+    /// # Errors
+    ///
+    /// [`tree::Error::OutOfOrder`] as [`Error::Tree`] for a key that is not past the last one given; what the kernel
+    /// refuses as it leases more pages, [`commit::Error::NoLease`] among it, and what the system refuses. Nothing of
+    /// the row is then taken, and it may be given again.
+    ///
+    /// # Panics
+    ///
+    /// Inside a write.
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), Error> {
+        let loading = self.loading.as_mut().expect("it is loading until it is sealed");
+        self.db.staging().load(loading, key, value).map_err(refused)
+    }
+
+    /// Write its branches, sync it all and read it back: the tree, ready to be planted. Refused, it is let go with its
+    /// pages, and loaded again.
+    ///
+    /// # Errors
+    ///
+    /// What [`Loading::put`] refuses as the last leaf and the branches are written; [`commit::Error::Poisoned`] as
+    /// [`Error::Kernel`] if the sync fails, as any of the data file does; and what reading it back refuses.
+    ///
+    /// # Panics
+    ///
+    /// Inside a write.
+    pub fn seal(mut self) -> Result<Loaded, Error> {
+        let loading = self.loading.as_mut().expect("it is loading until it is sealed");
+        // Refused, it is let go with its leases, as a load dropped is.
+        let planted = self.db.staging().loaded(loading).map_err(refused)?;
+        let leases = self.loading.take().expect("it was loading").into_leases();
+        Ok(Loaded { db: self.db.clone(), leases, planted })
+    }
+}
+
+impl Drop for Loading {
+    /// Its pages are given back.
+    fn drop(&mut self) {
+        if let Some(loading) = self.loading.take() {
+            loading.into_leases().into_iter().for_each(|lease| self.db.inner.let_go(lease));
+        }
+    }
+}
+
+/// What a load was refused: what the tree refused as the tree's, as a write has it.
+fn refused(why: commit::Error) -> Error {
+    match why {
+        commit::Error::Tree(why) => why.into(),
+        why => why.into(),
+    }
+}
+
+/// A tree built aside, synced and read back, to be planted by a write ([`Tx::plant`]). Let go unplanted, its pages
+/// are given back; planted, the commit that plants them ends their leases.
+pub struct Loaded {
+    db: Db,
+    leases: Vec<Lease>,
+    /// None if it was given no row.
+    planted: Option<tree::Planted>,
+}
+
+impl Loaded {
+    /// How many rows it holds.
+    #[must_use]
+    pub fn count(&self) -> u64 {
+        self.planted.as_ref().map_or(0, tree::Planted::count)
+    }
+}
+
+impl fmt::Debug for Loaded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Loaded").field("count", &self.count()).finish_non_exhaustive()
+    }
+}
+
+impl Drop for Loaded {
+    /// Its pages are given back, if no commit planted them.
+    fn drop(&mut self) {
+        for lease in self.leases.drain(..) {
+            self.db.inner.let_go(lease);
+        }
     }
 }
 

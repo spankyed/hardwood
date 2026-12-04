@@ -60,10 +60,10 @@ fn page_number(number: u64) -> PageNumber {
 // holds: format.golden
 #[test]
 fn the_bytes_of_the_data_file_s_header() {
-    assert_eq!(VERSION, 4, "these bytes are of version 4: a change of format changes them and the version");
+    assert_eq!(VERSION, 5, "these bytes are of version 5: a change of format changes them and the version");
     let mut bytes = [0_u8; 36];
     put(&mut bytes, 0, b"hardwood");
-    put(&mut bytes, 8, &[4, 0, 0, 0]); // version 4
+    put(&mut bytes, 8, &[5, 0, 0, 0]); // version 5
     put(&mut bytes, 12, &[0x00, 0x10, 0x00, 0x00]); // pages of 4096 bytes
     let database: [u8; 16] =
         [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF];
@@ -295,8 +295,8 @@ mod journal {
     use core::ops::Bound;
 
     use hardwood_format::branch::Child;
-    use hardwood_format::catalog::{Field, Layout};
-    use hardwood_format::journal::{Kind, MAGIC, Op, Record, Segment, Writer};
+    use hardwood_format::catalog::{self, Field, Layout};
+    use hardwood_format::journal::{Extents, Kind, MAGIC, Op, Record, Segment, Writer};
     use hardwood_format::seq::Seq;
 
     use super::{crc32c, page_number, put};
@@ -306,7 +306,7 @@ mod journal {
     fn the_bytes_of_a_segments_header() {
         let mut bytes = [0_u8; 44];
         put(&mut bytes, 0, b"hwjournl");
-        put(&mut bytes, 8, &[4, 0, 0, 0]); // version 4
+        put(&mut bytes, 8, &[5, 0, 0, 0]); // version 5
         // 12..16 zero
         put(&mut bytes, 16, &[0x5A; 16]); // the database
         put(&mut bytes, 32, &[7, 0, 0, 0, 0, 0, 0, 0]); // segment 7
@@ -400,6 +400,21 @@ mod journal {
         string(&mut ops, b"t");
         string(&mut ops, b"log");
         string(&mut ops, b"more");
+        ops.push(11); // plant: a tree "r" built aside, its catalog entry 66 bytes
+        string(&mut ops, b"r");
+        ops.extend_from_slice(&[66, 0, 0, 0]);
+        ops.extend_from_slice(&[20, 0, 0, 0, 0, 0]); // its root at page 20,
+        ops.extend_from_slice(&[0x44, 0x33, 0x22, 0x11]); // carrying this checksum,
+        ops.extend_from_slice(&[9, 0, 0, 0, 4, 0, 0, 0]); // stamped place 9 of epoch 4;
+        ops.extend_from_slice(&[0; 8]); // swapped by no commit,
+        ops.extend_from_slice(&[0xE8, 0x03, 0, 0, 0, 0, 0, 0]); // 1,000 keys,
+        ops.extend_from_slice(&[0x5E; 16]); // their hash,
+        ops.extend_from_slice(&[0; 8]); // made by no commit,
+        ops.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]); // no summaries,
+        ops.push(2); // two levels;
+        ops.extend_from_slice(&[28, 0, 0, 0]); // in two extents:
+        ops.extend_from_slice(&[16, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]); // five pages from page 16,
+        ops.extend_from_slice(&[40, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0]); // ten from page 40
 
         let mut record = vec![0_u8; 40 + 24 + ops.len()];
         header(&mut record, 2, 4, [9, 0, 0, 0, 4, 0, 0, 0], [0x11; 16]);
@@ -410,6 +425,7 @@ mod journal {
 
         let layout =
             Layout { sum: Some(Field { at: 3, width: 2 }), least_and_greatest: Some(Field { at: 0, width: 1 }) };
+        let extents = [Extents::one(page_number(16), 5), Extents::one(page_number(40), 10)].concat();
         let ops = [
             Op::Put { tree: b"t", key: b"key", value: b"value" },
             Op::Delete { tree: b"t", key: b"gone" },
@@ -426,6 +442,20 @@ mod journal {
                 value: super::Spill { len: 5_000, page: super::page_number(12), hash: [0x7C; 16], head: false },
             },
             Op::Append { tree: b"t", key: b"log", bytes: b"more" },
+            Op::Plant {
+                tree: b"r",
+                root: catalog::Entry {
+                    root: Some((page_number(20), 0x1122_3344, Seq::new(4, 9))),
+                    swapped: Seq::NONE,
+                    height: 2,
+                    count: 1000,
+                    hash: [0x5E; 16],
+                    created: Seq::NONE,
+                    layout: Layout::default(),
+                    summary: &[],
+                },
+                extents: Extents::read(&extents).expect("they are extents"),
+            },
         ];
         let kind = Kind::Commit { seq: Seq::new(4, 10), content: [0x22; 16] };
         held(&record, kind, 4, Seq::new(4, 9), [0x11; 16], &ops);
