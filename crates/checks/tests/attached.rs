@@ -91,7 +91,9 @@ impl Watcher for Times {
             }
             _ => {}
         }
-        if matches!(call, Call::Lock(Lock::Writer, _) | Call::Store | Call::Write) && self.hands_on.get() == 0 {
+        if matches!(call, Call::Lock(Lock::Writer, _) | Call::Store | Call::Write | Call::Punch | Call::Cut)
+            && self.hands_on.get() == 0
+        {
             self.hands_on.set(now);
         }
     }

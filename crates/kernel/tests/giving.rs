@@ -2,8 +2,8 @@
 //! zeros after and nothing else changes; what waits, and what is leased, is kept; a hole is punched through a lease, so
 //! that a commit made as it is punched is given none of it; and a checkpoint gives back.
 //!
-//! The simulated file punches a hole by writing zeros, and cuts no file short: a cut is checked over the real system
-//! (`crates/hardwood/tests/giving.rs`).
+//! The simulated file punches a hole and cuts a file short as a crash may leave them (`crates/sim`); the real system's
+//! are checked in `crates/hardwood/tests/giving.rs`.
 
 mod between;
 
@@ -192,7 +192,7 @@ fn what_is_leased_is_not_given_back() {
 /// punched, and reads back whole.
 #[test]
 fn a_commit_made_as_a_hole_is_punched_is_given_none_of_it() {
-    let mut calls = 0;
+    let (mut calls, mut holes) = (0, 0);
     for call in 0.. {
         let machine = Machine::new();
         let process = between::process(&machine);
@@ -201,10 +201,18 @@ fn a_commit_made_as_a_hole_is_punched_is_given_none_of_it() {
         for key in 0..20 {
             put(&mut hold, key, 1, 600);
         }
+        // Two values freed, each with one kept after it: two holes inside the file, punched one after the other and
+        // not cut off its end, so that a commit is tried between the two punches too.
         large(&mut hold, b"a", 0xA1);
+        large(&mut hold, b"b", 0xA2);
+        large(&mut hold, b"d", 0xA4);
+        large(&mut hold, b"e", 0xA5);
         put(&mut hold, 20, 1, 600);
         drop_tree(&mut hold, b"a");
+        drop_tree(&mut hold, b"d");
         put(&mut hold, 21, 1, 600);
+        holes = as_long(&mut hold, &machine, GIVES_BACK).len();
+        assert!(holes >= 2, "two holes are punched");
         let other = Rc::new(RefCell::new(joined(&machine)));
         let (by, committed) = (Rc::clone(&other), Rc::new(std::cell::Cell::new(false)));
         let said = Rc::clone(&committed);
@@ -233,7 +241,8 @@ fn a_commit_made_as_a_hole_is_punched_is_given_none_of_it() {
             break;
         }
     }
-    assert!(calls > 4, "{calls}");
+    // A commit is made after the turn that leases the holes, and after each one is punched.
+    assert!(calls > holes, "{calls} commits made between the calls of giving back {holes} holes");
 }
 
 /// A checkpoint gives back what is free once it is published; one that does not wait for the writer lock cuts the file
@@ -308,14 +317,21 @@ fn the_largest_free_extents_are_punched_through_half_the_lease_entries_at_most()
     put(&mut hold, 1, 1, 600);
     put(&mut hold, 2, 1, 600);
     let leased = hold.lease(1).expect("it is leased");
-    let mut free = as_long(&mut hold, &machine, 1);
+    let before = data(&machine);
+    // The free extent that ends what was given out is cut off the file, and what the file had past it with it.
+    let end = hold.tree().store().end();
+    let tail = hold.tree().space().free().last().filter(|(first, pages)| first + pages == end);
+    let (cut_at, _) = tail.expect("free pages end what was given out");
+    let cut = before.len() as u64 / PAGE - cut_at;
+    let mut free: Vec<(u64, u64)> =
+        as_long(&mut hold, &machine, 1).into_iter().filter(|(first, _)| *first < cut_at).collect();
     assert!(free.len() > LEASES, "{} free extents", free.len());
     free.sort_by_key(|&(first, pages)| (std::cmp::Reverse(pages), first));
     let punched = &free[..LEASES / 2 - 1];
-    let before = data(&machine);
     let given = hold.give_back(1).expect("it gives back");
-    assert_eq!(given, punched.iter().map(|(_, pages)| pages).sum::<u64>());
     let after = data(&machine);
+    assert_eq!(after.len() as u64, cut_at * PAGE, "cut at the free pages that end what was given out");
+    assert_eq!(given, cut + punched.iter().map(|(_, pages)| pages).sum::<u64>());
     for extent in &free {
         let was = &before[(extent.0 * PAGE) as usize..((extent.0 + extent.1) * PAGE) as usize];
         assert_eq!(zeros(&after, *extent), punched.contains(extent) || was.iter().all(|byte| *byte == 0), "{extent:?}");

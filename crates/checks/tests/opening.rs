@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use hardwood_checks::Drawn;
 use hardwood_kernel::commit::Hold;
 use hardwood_kernel::journal::LEAST;
-use hardwood_kernel::system::{How, Lock, System as _};
+use hardwood_kernel::system::{File as _, How, Lock, System as _};
 use hardwood_sim::machine::{Machine, Process};
 use hardwood_sim::schedule::{self, Deaths, Ended, Part};
 use watched::{Call, Watched, Watcher};
@@ -39,7 +39,7 @@ impl Watcher for Counting {
     fn before(&self, call: Call) {
         let mut made = self.0.lock().expect("held");
         match call {
-            Call::Write | Call::Grow => made.writes += 1,
+            Call::Write | Call::Grow | Call::Punch | Call::Cut => made.writes += 1,
             Call::Sync | Call::SyncDirectory => made.syncs += 1,
             _ => {}
         }
@@ -54,6 +54,23 @@ fn put(hold: &mut Hold<Watched<Process>>, n: u64, len: usize) {
 /// process died, and by one after the power was lost. None of them syncs anything. Where every commit is of the
 /// checkpoint, there is nothing to replay, and nothing is written; so is nothing by a process that joins.
 // holds: open.syncs-nothing
+/// A watched file's punch and cut are told as changes to it and made of the file inside: the cut shortens it, where a
+/// file that did not pass it on would refuse.
+#[test]
+fn a_punch_and_a_cut_of_a_watched_file_are_told_and_made() {
+    let machine = Machine::new();
+    let by = Rc::new(Counting::default());
+    let mut process = Watched { inner: machine.process(), by: Rc::clone(&by) as Rc<dyn Watcher> };
+    let mut data = process.data().expect("made");
+    data.grow(8192).expect("grown");
+    data.write(0, &[7; 8192]).expect("written");
+    by.taken();
+    data.punch(0, 4096).expect("punched");
+    data.cut(4096).expect("cut");
+    assert_eq!(by.taken().writes, 2);
+    assert_eq!(machine.bytes(hardwood_sim::machine::Name::Data), Some(vec![0; 4096]));
+}
+
 #[test]
 fn an_open_syncs_nothing_and_with_nothing_to_replay_it_writes_nothing() {
     let (mut replayed, mut whole, mut joined, mut wrote) = (0, 0, 0, 0);

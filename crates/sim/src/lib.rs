@@ -5,13 +5,16 @@
 //! as a seed says. A run of the kernel on it can be made again exactly, and a check can read afterward what the
 //! kernel did and what a sync had covered.
 //!
-//! **Refusing.** A read, a write, a grow or a sync says no and has done nothing, as the seam's contract says a
-//! refused call has, as a seed says or as a check asks.
+//! **Refusing.** A read, a write, a grow, a cut or a sync says no and has done nothing, as the seam's contract says a
+//! refused call has, as a seed says or as a check asks. A punch that says no has zeroed some of what it was asked to,
+//! a sector at a time as the seed says, which is as much as the seam's contract leaves it.
 //!
 //! **Crashing** ([`crash`]). What a crash leaves of a file is what was synced, and of everything written since, any
 //! part a sector at a time: each sector is as the last sync left it or as any write since left it, and the file is
 //! as long as the last sync left it or as any grow since made it. That is what a system promises and no more, and
-//! [`crash::every`] gives each such file where they are few enough, and [`crash::drawn`] one from a seed. A file
+//! [`crash::every`] gives each such file where they are few enough, and [`crash::drawn`] one from a seed. A punch is
+//! a write of zeros to a crash: each sector it reaches is left as it was or zeroed. A cut is a length the file has had:
+//! a crash may leave it as long as it was before, with the bytes it had there. A file
 //! keeps what a crash needs only once told to ([`Sim::keep_crashes`]), so a long run that never syncs keeps nothing
 //! more than it did.
 //!
@@ -52,6 +55,18 @@ pub enum Asked {
         /// How long.
         len: u64,
     },
+    /// `len` bytes from `at` made a hole.
+    Punch {
+        /// Where from.
+        at: u64,
+        /// How many.
+        len: u64,
+    },
+    /// The file cut short to `len` bytes.
+    Cut {
+        /// How long.
+        len: u64,
+    },
     /// Everything written put on the medium.
     Sync,
 }
@@ -65,6 +80,10 @@ pub enum Call {
     Write,
     /// [`File::grow`].
     Grow,
+    /// [`File::punch`].
+    Punch,
+    /// [`File::cut`].
+    Cut,
     /// [`File::sync`].
     Sync,
 }
@@ -76,6 +95,8 @@ impl Asked {
             Asked::CopyOut { .. } => Call::CopyOut,
             Asked::Write { .. } => Call::Write,
             Asked::Grow { .. } => Call::Grow,
+            Asked::Punch { .. } => Call::Punch,
+            Asked::Cut { .. } => Call::Cut,
             Asked::Sync => Call::Sync,
         }
     }
@@ -93,6 +114,10 @@ pub struct Refusing {
     pub write: u32,
     /// Grows.
     pub grow: u32,
+    /// Punches.
+    pub punch: u32,
+    /// Cuts.
+    pub cut: u32,
     /// Syncs.
     pub sync: u32,
 }
@@ -100,7 +125,7 @@ pub struct Refusing {
 impl Refusing {
     /// Every kind of call refused one time in `one_in`.
     pub fn every_call(seed: u64, one_in: u32) -> Refusing {
-        Refusing { seed, copy_out: one_in, write: one_in, grow: one_in, sync: one_in }
+        Refusing { seed, copy_out: one_in, write: one_in, grow: one_in, punch: one_in, cut: one_in, sync: one_in }
     }
 
     fn one_in(&self, call: Call) -> u32 {
@@ -108,6 +133,8 @@ impl Refusing {
             Call::CopyOut => self.copy_out,
             Call::Write => self.write,
             Call::Grow => self.grow,
+            Call::Punch => self.punch,
+            Call::Cut => self.cut,
             Call::Sync => self.sync,
         }
     }
@@ -287,9 +314,26 @@ impl Sim {
         self.bytes[start..end.min(self.bytes.len())].to_vec()
     }
 
+    /// Sectors changed since the last sync, as the file now has them: each is left by a crash as it was or as now.
+    fn written(&mut self, sectors: std::ops::RangeInclusive<u64>) {
+        for sector in sectors {
+            self.dropped.remove(&sector);
+            if self.keeps_crashes {
+                let now = self.sector_now(sector);
+                self.unsynced.entry(sector).or_default().push(now);
+            } else {
+                self.unsynced.entry(sector).or_default();
+            }
+        }
+    }
+
     /// Write `sector`, as the file now has it, to the medium.
     fn put_on_the_medium(&mut self, sector: u64) {
         let (start, end) = self.sector(sector);
+        // A sector a cut left past the end is no part of the file.
+        if start >= self.bytes.len() {
+            return;
+        }
         let end = end.min(self.bytes.len());
         if self.synced.len() < end {
             self.synced.resize(end, 0);
@@ -438,18 +482,53 @@ impl File for Sim {
         if may.is_ok() && !bytes.is_empty() {
             let start = at as usize;
             self.bytes[start..start + bytes.len()].copy_from_slice(bytes);
-            let (first, last) = (at / SECTOR as u64, (at + bytes.len() as u64 - 1) / SECTOR as u64);
-            for sector in first..=last {
-                self.dropped.remove(&sector);
-                if self.keeps_crashes {
-                    let now = self.sector_now(sector);
-                    self.unsynced.entry(sector).or_default().push(now);
-                } else {
-                    self.unsynced.entry(sector).or_default();
-                }
-            }
+            self.written(at / SECTOR as u64..=(at + bytes.len() as u64 - 1) / SECTOR as u64);
         }
         self.did(Asked::Write { at, bytes: bytes.to_vec() }, may)
+    }
+
+    /// Bytes within the file made a hole: zeros, as a write of them would be. Refused, it has zeroed some of its
+    /// sectors as the seed says, and the rest are as they were.
+    fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
+        let at_fault = at.checked_add(len).is_none_or(|end| end > self.len()).then_some(Fault::PastTheEnd {
+            at,
+            len,
+            file: self.len(),
+        });
+        let may = self.may(Call::Punch, at_fault, Fault::Io(EIO));
+        if at_fault.is_none() && len > 0 {
+            let (first, last) = (at / SECTOR as u64, (at + len - 1) / SECTOR as u64);
+            let mut drawn = self.kept.borrow().drawn;
+            for sector in first..=last {
+                if may.is_err() {
+                    drawn = drawn.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    if drawn >> 63 == 0 {
+                        continue;
+                    }
+                }
+                let (start, end) = self.sector(sector);
+                self.bytes[start.max(at as usize)..end.min((at + len) as usize)].fill(0);
+                self.written(sector..=sector);
+            }
+            if may.is_err() {
+                self.kept.get_mut().drawn = drawn;
+            }
+        }
+        self.did(Asked::Punch { at, len }, may)
+    }
+
+    /// The file cut short: what was past `len` is gone, until a crash, which may leave the length it had before and
+    /// what was there.
+    fn cut(&mut self, len: u64) -> Result<(), Fault> {
+        let at_fault = (len > self.len()).then_some(Fault::PastTheEnd { at: len, len: 0, file: self.len() });
+        let may = self.may(Call::Cut, at_fault, Fault::Io(EIO));
+        if may.is_ok() {
+            self.bytes.truncate(len as usize);
+            if self.lengths.last() != Some(&len) {
+                self.lengths.push(len);
+            }
+        }
+        self.did(Asked::Cut { len }, may)
     }
 
     fn grow(&mut self, len: u64) -> Result<(), Fault> {

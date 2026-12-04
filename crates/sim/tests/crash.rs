@@ -167,3 +167,58 @@ fn the_crashing_file_keeps_the_contract() {
         hardwood_sim::contract::holds_for(file, seed, 300);
     }
 }
+
+/// A cut since the sync may be undone by a crash: the file is left as long as it was, with what it had there, or as
+/// short as the cut made it. Synced, the cut is kept.
+#[test]
+fn a_cut_since_the_sync_may_be_undone_with_what_was_past_it() {
+    let mut file = grown(4 * SECTOR);
+    file.write(3 * SECTOR as u64, b"tail").expect("written");
+    file.sync().expect("it syncs");
+    file.cut(SECTOR as u64).expect("it is cut");
+    assert_eq!(file.len(), SECTOR as u64);
+    let every = crash::every(&file, LIMIT).expect("some");
+    let lengths: Vec<usize> = every.iter().map(Vec::len).collect();
+    assert!(lengths.contains(&SECTOR) && lengths.contains(&(4 * SECTOR)), "{lengths:?}");
+    assert!(every.iter().all(|bytes| bytes.len() == SECTOR || bytes[3 * SECTOR..3 * SECTOR + 4] == *b"tail"));
+    file.sync().expect("it syncs");
+    assert_eq!(file.synced().len(), SECTOR, "a cut synced is on the medium");
+    assert_eq!(crash::every(&file, LIMIT).expect("one"), [vec![0; SECTOR]]);
+}
+
+/// A sector written since the sync and then cut away comes back with the length a crash may leave, as any of the
+/// ways it was written; synced, nothing of it is put on the medium.
+#[test]
+fn a_sector_cut_away_before_its_sync_is_never_synced() {
+    let mut file = grown(SECTOR);
+    file.grow(3 * SECTOR as u64).expect("grows");
+    file.write(2 * SECTOR as u64, b"late").expect("written");
+    file.cut(SECTOR as u64).expect("it is cut");
+    let every = crash::every(&file, LIMIT).expect("some");
+    assert!(every.iter().any(|bytes| bytes.len() == 3 * SECTOR && bytes[2 * SECTOR..2 * SECTOR + 4] == *b"late"));
+    file.sync().expect("it syncs");
+    assert_eq!(file.synced(), &[0; SECTOR][..]);
+}
+
+/// A punch since the sync is a write of zeros to a crash: each sector it reaches is left as it was or zeroed, and a
+/// sector it reaches in part keeps the rest of its bytes either way.
+#[test]
+fn a_punch_since_the_sync_leaves_each_sector_as_it_was_or_zeroed() {
+    let mut file = grown(3 * SECTOR);
+    file.write(0, &[7; 3 * SECTOR]).expect("written");
+    file.sync().expect("it syncs");
+    file.punch(SECTOR as u64 - 10, SECTOR as u64 + 20).expect("it is punched");
+    let mut now = vec![7; 3 * SECTOR];
+    now[SECTOR - 10..2 * SECTOR + 10].fill(0);
+    assert_eq!(file.bytes(), &now[..]);
+    let every = crash::every(&file, LIMIT).expect("some");
+    assert_eq!(every.len(), 8, "three sectors, each either way");
+    for bytes in &every {
+        for sector in 0..3 {
+            let (old, new) = (&[7; SECTOR][..], &now[sector * SECTOR..(sector + 1) * SECTOR]);
+            let left = &bytes[sector * SECTOR..(sector + 1) * SECTOR];
+            assert!(left == old || left == new, "sector {sector}");
+        }
+    }
+    assert!(every.contains(&now) && every.contains(&vec![7; 3 * SECTOR]));
+}
