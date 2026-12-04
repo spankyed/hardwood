@@ -331,3 +331,52 @@ fn what_is_leased_past_a_value_is_free_and_a_field_is_asked_of_it() {
     let refused = one.transact(|db| db.link(b"summed", b"k", short).map(|_| ()));
     assert_eq!(refused.map(|_| ()), Err(Error::Tree(hardwood_kernel::tree::Error::ValueLacksField)));
 }
+
+/// A write links a value and then takes it away, puts over it, drops its tree or links another under its key: what it
+/// claimed and its commit does not reach is free at once, as nothing ever read it, and done over and over the file does not
+/// grow. Kept, or gone back to from a savepoint before the link, it is as it should be.
+#[test]
+fn what_a_write_links_and_does_not_keep_is_free() {
+    for how in 0..6 {
+        let machine = Machine::new();
+        let mut one = made(&machine);
+        put(&mut one, 0, 1, 10);
+        let mut lengths = Vec::new();
+        for round in 0..20_u8 {
+            let (first, spill) = staged(&mut one, round, 9_000);
+            let (second, again) = staged(&mut one, round ^ 0x80, 9_000);
+            one.transact(|db| {
+                let mark = db.savepoint()?;
+                db.link(b"v", b"k", spill)?;
+                match how {
+                    0 => drop(db.delete(b"v", b"k")?),
+                    1 => drop(db.put(b"v", b"k", b"short")?),
+                    2 => drop(db.drop_tree(b"v")?),
+                    3 => drop(db.link(b"v", b"k", again)?),
+                    4 => db.rollback(mark)?,
+                    _ => drop(db.put(b"v", b"else", b"kept")?),
+                }
+                // What was not linked is not this process's to keep: its lease ends with the write's others, or here.
+                Ok(())
+            })
+            .expect("it is committed");
+            // What was linked ended its lease with it; ending it again ends nothing of another's.
+            let other = staged(&mut one, 3, 2_000).0;
+            one.end_lease(first).expect("it ends");
+            one.end_lease(second).expect("it ends");
+            assert_eq!(one.lock_file().leases().count(), 1, "{how}, {round}");
+            one.end_lease(other).expect("it ends");
+            put(&mut one, 1, round, 10);
+            match how {
+                3 => assert_eq!(read(&mut one, b"k"), Some(value(round ^ 0x80, 9_000)), "{how}, {round}"),
+                5 => assert_eq!(read(&mut one, b"k"), Some(value(round, 9_000)), "{how}, {round}"),
+                _ => {}
+            }
+            lengths.push(machine.bytes(Name::Data).expect("it is there").len() / PAGE as usize);
+        }
+        // Kept values hold their pages; what was not kept is given out again.
+        if how != 5 {
+            assert!(lengths[19] <= lengths[4], "{how}: {lengths:?}");
+        }
+    }
+}

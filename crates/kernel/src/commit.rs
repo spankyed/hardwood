@@ -1224,7 +1224,14 @@ impl<S: System> Hold<S> {
     /// What the system refuses.
     pub fn end_lease(&mut self, lease: Lease) -> Result<(), Error> {
         self.locked(|hold| {
-            hold.lock.end_lease(lease.entry);
+            // Ended by its link already, its entry may be another's since.
+            let me = hold.system.me();
+            let still = hold.lock.leases().any(|(entry, whose, extent)| {
+                entry == lease.entry && whose == me && extent == (lease.first.get(), lease.pages)
+            });
+            if still {
+                hold.lock.end_lease(lease.entry);
+            }
             Ok(())
         })
     }
