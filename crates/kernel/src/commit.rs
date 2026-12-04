@@ -46,12 +46,12 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use hardwood_format::PageNumber;
 use hardwood_format::file::Database;
 use hardwood_format::hash::Blake3;
 use hardwood_format::journal::{Kind, Op, Record};
 use hardwood_format::leaf::Spill;
 use hardwood_format::seq::Seq;
+use hardwood_format::{Malformed, PageNumber};
 
 use crate::journal::{self, Journal, Place};
 use crate::lockfile::{LEASES, LockFile, WAKE, Words};
@@ -275,6 +275,10 @@ pub const BACKPRESSURE: u64 = 16 << 20;
 
 /// How long a reader's lease is unless it is set: thirty seconds.
 pub const LEASE: u64 = 30_000;
+
+/// The fewest free pages that a checkpoint gives back to the system, as a hole or by cutting the file short: fewer are
+/// left to be used again, since what is cut off a file that is growing is grown again.
+pub const GIVES_BACK: u64 = 256;
 
 impl<S: System> fmt::Debug for Hold<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1066,6 +1070,8 @@ impl<S: System> Hold<S> {
         if let Some(epoch) = self.lock.epoch().map(|(epoch, _)| epoch).or_else(|| self.lock.pending_epoch()) {
             self.epoch = epoch;
         }
+        // Another process that had the lock may have cut the file short since this one last knew how long it is.
+        self.tree.store_mut().measure();
         if self.lock.state().in_progress {
             self.mend()?;
         }
@@ -1144,6 +1150,7 @@ impl<S: System> Hold<S> {
             // The file holds it before it is anybody's.
             let leased: Vec<Extent> = hold.lock.leases().map(|(_, _, extent)| extent).chain([extent]).collect();
             hold.tree.hold_out(&leased)?;
+            hold.tree.store_mut().room_for(first + pages).map_err(tree::Error::from)?;
             let entry = hold.lock.lease(hold.system.me(), extent).expect("an entry is free");
             Ok(Lease { entry, first: page, pages })
         })
@@ -1162,7 +1169,7 @@ impl<S: System> Hold<S> {
         let pages = (bytes.len() as u64).div_ceil(self.tree.store_mut().page_size() as u64);
         assert!(skip.checked_add(pages).is_some_and(|end| end <= lease.pages), "it is written within what is leased");
         let page = PageNumber::new(lease.first.get() + skip).expect("it is within what is leased");
-        Ok(self.tree.store_mut().write_spilled(page, bytes).map_err(tree::Error::from)?)
+        Ok(self.tree.store_mut().fill(page, bytes).map_err(tree::Error::from)?)
     }
 
     /// Put on the medium what was written into leased extents. It is a sync of the data file, and one that fails ends the
@@ -1199,11 +1206,14 @@ impl<S: System> Hold<S> {
 
     /// What has been filled into a lease, as a value that lies in pages of its own: `len` bytes of it, from its first page,
     /// synced and then read back and hashed. What a write links with [`Db::link`](tree::Db::link), in a commit that ends
-    /// the lease.
+    /// the lease. Its last page is read to its end, since a value's pages are filled out with zeros past it
+    /// (`format::leaf::Spill`); what is leased past that page is no part of it, and is free once the lease ends.
     ///
     /// # Errors
     ///
-    /// [`Error::Poisoned`] if the sync fails, as any of the data file does; what reading it back refuses.
+    /// [`Error::Poisoned`] if the sync fails, as any of the data file does; what reading it back refuses; and
+    /// [`tree::Error::NotTheTree`] as [`Error::Tree`] if a byte of its last page past `len` is not zero: what was filled
+    /// past `len` there, which no value is.
     ///
     /// # Panics
     ///
@@ -1222,6 +1232,11 @@ impl<S: System> Hold<S> {
             hashing.update(piece);
             at += piece.len() as u64;
         }
+        let mut tail = alloc::vec![0; usize::try_from(len.next_multiple_of(size) - len).expect("less than a page")];
+        store.read_spilled(lease.first, len, &mut tail).map_err(tree::Error::from)?;
+        if tail.iter().any(|byte| *byte != 0) {
+            return Err(Error::Tree(tree::Error::NotTheTree(Malformed::Reserved)));
+        }
         Ok(Spill { len, page: lease.first, hash: hashing.finish_128(), head: false })
     }
 
@@ -1232,17 +1247,99 @@ impl<S: System> Hold<S> {
     ///
     /// What the system refuses.
     pub fn end_lease(&mut self, lease: Lease) -> Result<(), Error> {
+        self.end_leases(core::slice::from_ref(&lease), false)
+    }
+
+    /// End leases of this process's, and then, if `session`, say whether the session is the one it attached under: they
+    /// are ended either way, since a recovery leaves the leases of a process that lives.
+    fn end_leases(&mut self, leases: &[Lease], session: bool) -> Result<(), Error> {
         self.locked(|hold| {
-            // Ended by its link already, its entry may be another's since.
             let me = hold.system.me();
-            let still = hold.lock.leases().any(|(entry, whose, extent)| {
-                entry == lease.entry && whose == me && extent == (lease.first.get(), lease.pages)
-            });
-            if still {
-                hold.lock.end_lease(lease.entry);
+            for lease in leases {
+                // Ended by its link already, its entry may be another's since.
+                let still = hold.lock.leases().any(|(entry, whose, extent)| {
+                    entry == lease.entry && whose == me && extent == (lease.first.get(), lease.pages)
+                });
+                if still {
+                    hold.lock.end_lease(lease.entry);
+                }
             }
-            Ok(())
+            if session { hold.in_session() } else { Ok(()) }
         })
+    }
+
+    /// Give the system back what is free, where `least` pages or more of it lie together (`docs/design.md`, Giving space
+    /// back), and say how many pages were given back.
+    ///
+    /// 1. Under the writer lock, the file is cut short at the free pages that end what has been given out, if they
+    ///    are as many, but never lower than what is leased: a writer fills that outside the lock. Pages past where
+    ///    it is cut are still given out, and whoever takes one grows the file again.
+    /// 2. Under the same lock, each other free extent as long, largest first, is leased, as far as the file goes:
+    ///    what waits is not free, and is read yet. No more than half the lease entries are taken.
+    /// 3. Outside the lock, each is punched and its lease ended. No commit is given it meanwhile.
+    ///
+    /// What the system will not do is no error: a file that is not cut short, or a hole that is not punched, is as
+    /// it was, and is still free. A punch the system refuses may leave some of it zero, which nothing reads.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Poisoned`] and [`Error::Expired`], and what the system refuses of the lock or of growing the file.
+    ///
+    /// # Panics
+    ///
+    /// If `least` is zero.
+    pub fn give_back(&mut self, least: u64) -> Result<u64, Error> {
+        Ok(self.give_back_if(true, least)?.unwrap_or(0))
+    }
+
+    fn give_back_if(&mut self, wait: bool, least: u64) -> Result<Option<u64>, Error> {
+        assert!(least > 0, "an extent has a page");
+        let leased = self.locked_if(wait, |hold| {
+            hold.ready()?;
+            hold.end_the_gone_s_leases()?;
+            hold.hold_out()?;
+            let me = hold.system.me();
+            let store = hold.tree.store_mut();
+            let (end, mut file) = (store.end(), store.room());
+            let mut free: Vec<Extent> = hold.tree.space().free().collect();
+            let mut cut = 0;
+            // Free pages that end what was given out, as many as are given back: what else is past them the file grew
+            // by ahead of being asked, and goes with them. They are above all that is leased, which is held out of what
+            // is free and given out past, so the file is cut no lower than what is leased.
+            if let Some(&(to, _)) = free.last().filter(|(first, pages)| first + pages == end)
+                && end - to >= least
+                && to < file
+                && hold.tree.store_mut().cut(to).is_ok()
+            {
+                cut = file - to;
+                file = to;
+            }
+            // What is past the file is given back already.
+            free.iter_mut().for_each(|(first, pages)| *pages = (*pages).min(file.saturating_sub(*first)));
+            free.retain(|(_, pages)| *pages >= least);
+            free.sort_by_key(|&(first, pages)| (core::cmp::Reverse(pages), first));
+            let entries = if wait { (LEASES / 2).saturating_sub(hold.lock.leases().count()) } else { 0 };
+            let mut leases = Vec::new();
+            // Leased in the lock file, where other processes hold it out. This one gives nothing out until they end.
+            for extent in free.into_iter().take(entries) {
+                let entry = hold.lock.lease(me, extent).expect("an entry is free");
+                let first = PageNumber::new(extent.0).expect("a free page is a page");
+                leases.push(Lease { entry, first, pages: extent.1 });
+            }
+            Ok((cut, leases))
+        })?;
+        let Some((mut given, leases)) = leased else { return Ok(None) };
+        for lease in &leases {
+            if self.tree.store_mut().punch(lease.first, lease.pages).is_ok() {
+                given += lease.pages;
+            }
+        }
+        // Nothing leased, nothing to end: and a giving back that does not wait leases nothing, so it takes no second
+        // turn, which would wait. Its first turn said whether the session is the one it attached under.
+        if !leases.is_empty() {
+            self.end_leases(&leases, true)?;
+        }
+        Ok(Some(given))
     }
 
     /// Set how long a reader's lease is, in the system's milliseconds: what this process's writes give a reader
@@ -1319,19 +1416,22 @@ impl<S: System> Hold<S> {
     /// does not vouch for of the pages it reaches; sync the data file; once the
     /// commit is durable, under the writer lock and the in-progress word, append its checkpoint record; sync the
     /// journal through it, and publish it, if it is newer than the one published; and delete every segment wholly
-    /// before the record of the commit of the checkpoint before it.
+    /// before the record of the commit of the checkpoint before it. Then give back to the system what is free, as
+    /// [`Hold::give_back`] does, where [`GIVES_BACK`] pages lie together.
     ///
     /// # Errors
     ///
     /// [`Error::Poisoned`] if a sync fails, which poisons; [`Error::Unknown`] if the append is refused; and what
-    /// the system and the journal refuse.
+    /// the system and the journal refuse. [`Error::Poisoned`] or [`Error::Expired`] too if the session is found ended
+    /// as it gives back, the checkpoint perhaps published.
     pub fn checkpoint(&mut self) -> Result<Option<Seq>, Error> {
         self.checkpoint_if(true)
     }
 
     /// [`Hold::checkpoint`], but never waiting for the writer lock: where another process holds it, the checkpoint
     /// goes no further, and is left as one whose checkpointer died there, which blocks nobody and which the next
-    /// makes good. None if it was not published.
+    /// makes good. None if it was not published. It cuts the file short and punches no hole: the lease a hole is
+    /// punched through is ended under the lock, which would be waited for.
     ///
     /// # Errors
     ///
@@ -1404,13 +1504,21 @@ impl<S: System> Hold<S> {
         })?;
         let Some(Some(below)) = below else { return Ok(None) };
         if let Some(below) = below {
-            self.locked_if(wait, |hold| {
+            let trimmed = self.locked_if(wait, |hold| {
                 hold.ready()?;
                 let below = hold.kept_for_cursors(below)?;
                 Ok(hold.journal.trim(&mut hold.system, below)?)
             })?;
+            if trimmed.is_none() {
+                return Ok(Some(seq));
+            }
         }
-        Ok(Some(seq))
+        // The checkpoint is published whatever this does, and what it could not give back is free still: what the system
+        // refuses is no error, and a session found ended is.
+        match self.give_back_if(wait, GIVES_BACK) {
+            Err(ended @ (Error::Poisoned | Error::Expired)) => Err(ended),
+            _ => Ok(Some(seq)),
+        }
     }
 
     /// Under the writer lock, before a checkpoint of the commit `copy` names syncs the data file: what the commit

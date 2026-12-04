@@ -118,11 +118,11 @@ Stage 2 is in progress.
 
 ## Stage 4 · Staged values and space
 
-2 of 7 held.
+3 of 7 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
-| `replay.spares-staged-extents` | Replay never gives a commit an extent a staged value was written into, or one a writer still there is filling, a commit it replays reads what was linked there, a fall back included, and no extent is left held by a writer that is gone. | a simulation | nothing yet |
+| `replay.spares-staged-extents` | Replay never gives a commit an extent a staged value was written into, or one a writer still there is filling, a commit it replays reads what was linked there, a fall back included, and no extent is left held by a writer that is gone. | a simulation | `crates/checks/tests/staged.rs` |
 | `os.punch-hole-under-map.macos` | On macOS, punching a hole in a file leaves a live shared mapping of it valid and every other page as it was. | a run on the system | nothing yet |
 | `os.punch-hole-under-map.windows` | On Windows, zeroing a range of a sparse file leaves a live mapped view of it valid and every other page as it was. | a run on the system | nothing yet |
 | `value.append-writes-its-tail` | An append to a value longer than a cell writes what it adds, the value's last page and a head, and now and then merges runs it wrote before: never the pages the value had before it was first appended to, and over many appends no more than twice the pages added times the logarithm of their number. | a simulation | `crates/checks/tests/appends.rs` |

@@ -104,6 +104,21 @@ impl system::File for Handle {
         self.file.set_len(len).map_err(|error| fault(&error))
     }
 
+    fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
+        if at.checked_add(len).is_none_or(|end| end > self.len()) {
+            return Err(Fault::PastTheEnd { at, len, file: self.len() });
+        }
+        os::punch(&self.file, at, len).map_err(|error| fault(&error))
+    }
+
+    fn cut(&mut self, len: u64) -> Result<(), Fault> {
+        let file = self.len();
+        if len > file {
+            return Err(Fault::PastTheEnd { at: len, len: 0, file });
+        }
+        self.file.set_len(len).map_err(|error| fault(&error))
+    }
+
     fn sync(&mut self) -> Result<(), Fault> {
         self.file.sync_all().map_err(|error| fault(&error))
     }
