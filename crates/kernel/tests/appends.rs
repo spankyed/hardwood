@@ -236,6 +236,31 @@ fn a_value_appended_to_is_summed_and_one_too_short_for_the_field_is_refused() {
 /// What an append reads of a value is held to its hash: a value whose last page or head is not what it was is not
 /// appended to, and the write is as it was. A byte changed in its first run is not read by an append, and is found by the
 /// next read of the value.
+/// A short value appended to in pieces of many pages: from its first append its first run is within reach of a merge and
+/// is never written again, and past several megabytes each append still resumes the value's hash from its head.
+#[test]
+fn a_value_appended_to_in_large_pieces_keeps_its_first_run_and_resumes_its_hash() {
+    let mut db = made();
+    let mut value = bytes(3, 2 * PAGE + 5);
+    commit(&mut db, |db| db.put(b"t", b"v", &value).map(|_| ()).expect("a write is open"));
+    let first = {
+        let file = db.store().file().bytes();
+        (1..file.len() / PAGE).find(|page| file[page * PAGE..].starts_with(&value[..PAGE])).expect("it lies somewhere")
+    };
+    for n in 1..=90 {
+        let more = bytes(n + 10, 16 * PAGE + n * 13);
+        commit(&mut db, |db| assert!(append(db, b"v", &more)));
+        value.extend_from_slice(&more);
+        let (_, runs) = head(&db, &value);
+        assert_eq!((runs[0].page.get(), runs[0].pages), (first as u64, 2), "append {n}");
+        if n % 15 == 0 {
+            assert_eq!(db.get(At::Newest, b"t", b"v").expect("it is read"), Some(value.clone()), "append {n}");
+        }
+    }
+    assert!(value.len() > 5 << 20, "{} bytes", value.len());
+    assert_eq!(db.content_hash(At::Newest, b"t").expect("it is read"), sum(&mut db));
+}
+
 #[test]
 fn a_value_that_is_not_what_its_hash_says_is_not_appended_to() {
     let damage = |db: &mut Db<Sim>, page: u64, at: usize| {
@@ -244,9 +269,14 @@ fn a_value_that_is_not_what_its_hash_says_is_not_appended_to() {
         db.store().file().copy_out(at, &mut was).expect("it is read");
         db.store_mut().file_mut().write(at, &[was[0] ^ 1]).expect("it is written");
     };
-    for (what, raw) in
-        [("its last page", true), ("its last page", false), ("its head's stack", false), ("its first run", false)]
-    {
+    for (what, raw) in [
+        ("its last page", true),
+        ("its last page", false),
+        ("its head's stack", false),
+        ("its head's length", false),
+        ("its head's hash", false),
+        ("its first run", false),
+    ] {
         let mut db = made();
         let mut value = bytes(1, 3 * PAGE + 10);
         commit(&mut db, |db| db.put(b"t", b"v", &value).map(|_| ()).expect("a write is open"));
@@ -263,11 +293,18 @@ fn a_value_that_is_not_what_its_hash_says_is_not_appended_to() {
             head(&db, &value)
         };
         let last = runs.last().map(|run| run.page.get() + run.pages - 1).expect("it has a run");
+        // A head's length is at 16 and its hash at 24: one more byte in the last page, and another hash.
+        let in_the_head = match what {
+            "its head's stack" => Some(40 + 12 * runs.len() + 3),
+            "its head's length" => Some(16),
+            "its head's hash" => Some(24),
+            _ => None,
+        };
         match what {
             "its last page" => damage(&mut db, last, 5),
-            // Whole again, so that what is wrong is the stack it keeps.
-            "its head's stack" => {
-                damage(&mut db, at, 40 + 12 * runs.len() + 3);
+            // Whole again, so that what is wrong is what it keeps.
+            _ if in_the_head.is_some() => {
+                damage(&mut db, at, in_the_head.expect("it is in the head"));
                 let mut page = vec![0; PAGE];
                 db.store().file().copy_out(at * PAGE as u64, &mut page).expect("it is read");
                 page::seal(&mut page).expect("it is a page");
