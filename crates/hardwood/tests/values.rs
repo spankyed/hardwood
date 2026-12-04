@@ -119,11 +119,12 @@ fn a_staged_value_given_more_or_fewer_bytes_than_it_was_staged_as_is_refused_and
     let dir = fresh("length");
     let db = Db::open(&dir).expect("it opens");
     for len in [10_u64, 9000] {
+        let sevens = |n: u64| vec![7; usize::try_from(n).expect("it is short")];
         let mut staged = db.stage(len).expect("it is staged");
+        assert_eq!(staged.fill(&sevens(len + 1)), Err(Error::Length { staged: len, written: len + 1 }));
         staged.fill(&[7; 6]).expect("it is filled");
-        assert_eq!(staged.fill(&[7; 9000]), Err(Error::Length { staged: len, written: 9006 }));
-        let short = len - 6 - 1;
-        staged.fill(&vec![7; usize::try_from(short).expect("it is short")]).expect("what fits is taken");
+        assert_eq!(staged.fill(&sevens(len - 5)), Err(Error::Length { staged: len, written: len + 1 }));
+        staged.fill(&sevens(len - 7)).expect("what fits is taken");
         let mut staged = match staged.seal() {
             Err(Error::Length { staged, written }) => {
                 assert_eq!((staged, written), (len, len - 1));
@@ -131,10 +132,10 @@ fn a_staged_value_given_more_or_fewer_bytes_than_it_was_staged_as_is_refused_and
             }
             other => panic!("sealed one byte short: {other:?}"),
         };
-        staged.fill(&vec![7; usize::try_from(len).expect("it is short")]).expect("it is filled");
+        staged.fill(&sevens(len)).expect("it is filled");
         let sealed = staged.seal().expect("it is sealed");
         db.write(|tx| tx.link(b"t", b"k", &sealed)).expect("it is linked");
-        assert_eq!(read(&db, b"k"), Some(vec![7; usize::try_from(len).expect("it is short")]));
+        assert_eq!(read(&db, b"k"), Some(sevens(len)));
     }
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -144,11 +145,30 @@ fn a_staged_value_given_more_or_fewer_bytes_than_it_was_staged_as_is_refused_and
 fn a_staged_value_let_go_or_linked_gives_its_lease_back() {
     let dir = fresh("leases");
     let db = Db::open(&dir).expect("it opens");
-    // More than there are leases of each way of letting one go: dropped as staged, dropped as sealed, linked and
-    // dropped after the write, and linked and dropped inside it.
+    let sealed = |round: usize| {
+        let mut staged = db.stage(5000).expect("a lease is there");
+        staged.fill(&bytes(round as u64, 5000)).expect("it is filled");
+        staged.seal().expect("it is sealed")
+    };
+    // More than there are leases of each way of letting one go: dropped as staged, refused as it is sealed, dropped
+    // as sealed, outside a write and inside one, linked and dropped after the write, and linked and dropped inside it.
     for round in 0..LEASES + 2 {
         drop(db.stage(5000).expect("a lease is given back when it is let go"));
-        drop(db.stage(5000).expect("a lease is there").seal());
+        assert!(db.stage(5000).expect("a lease is there").seal().is_err(), "it is sealed short");
+        drop(sealed(round));
+        let unlinked = sealed(round);
+        let given_up = db.write(move |_| {
+            drop(unlinked);
+            Err::<(), _>(Error::Reserved)
+        });
+        assert_eq!(given_up.map(|_| ()), Err(Error::Reserved));
+        let mut staged = db.stage(5000).expect("a lease is there");
+        staged.fill(&[1]).expect("it is filled");
+        let given_up = db.write(move |_| {
+            drop(staged);
+            Err::<(), _>(Error::Reserved)
+        });
+        assert_eq!(given_up.map(|_| ()), Err(Error::Reserved));
         let mut staged = db.stage(5000).expect("a lease is there");
         staged.fill(&bytes(round as u64, 5000)).expect("it is filled");
         let sealed = staged.seal().expect("it is sealed");

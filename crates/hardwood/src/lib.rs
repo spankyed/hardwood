@@ -642,6 +642,8 @@ impl Db {
                     tree::Error::NoWrite
                 })
             });
+            // What the write let go of staged values, whatever came of it.
+            self.inner.end_let_go(&mut self.inner.hold.borrow_mut());
             match made {
                 Ok((seq, answer)) => {
                     self.inner.wrote.set(true);
@@ -649,7 +651,6 @@ impl Db {
                     // pass a bound, in the write that passed it. The commit is made whatever it answers, so what it
                     // was refused with is kept to be asked for.
                     let mut hold = self.inner.hold.borrow_mut();
-                    self.inner.end_let_go(&mut hold);
                     if hold.wants_checkpoint() {
                         *self.inner.checkpoint_failed.borrow_mut() = hold.checkpoint().err().map(Error::from);
                     }
@@ -901,22 +902,20 @@ impl Staged {
         // Whole pages are written where they go, so one given again is written again over itself.
         let mut page = (self.written - self.held.len() as u64) / size as u64;
         let mut hold = self.db.staging();
-        let (mut first, mut rest) = (Vec::new(), bytes);
-        if !self.held.is_empty() {
-            let take = (size - self.held.len()).min(rest.len());
-            first = [&self.held[..], &rest[..take]].concat();
-            rest = &rest[take..];
-            if first.len() == size {
-                hold.fill(lease, page, &first)?;
-                page += 1;
-                first.clear();
-            }
+        // The page that was begun is made whole first, if these bytes make it so; they are all taken if they do not.
+        let take = (size - self.held.len()).min(bytes.len());
+        let (mut held, rest) = ([&self.held[..], &bytes[..take]].concat(), &bytes[take..]);
+        if held.len() == size {
+            hold.fill(lease, page, &held)?;
+            page += 1;
+            held.clear();
         }
-        let whole = if first.is_empty() { rest.len() / size * size } else { 0 };
+        let whole = rest.len() / size * size;
         if whole > 0 {
             hold.fill(lease, page, &rest[..whole])?;
         }
-        self.held = if first.is_empty() { rest[whole..].to_vec() } else { first };
+        held.extend_from_slice(&rest[whole..]);
+        self.held = held;
         self.written = written;
         Ok(())
     }
@@ -936,22 +935,19 @@ impl Staged {
         if self.written != self.len {
             return Err(Error::Length { staged: self.len, written: self.written });
         }
-        let Some(lease) = self.lease.take() else {
+        let Some(lease) = &self.lease else {
             return Ok(Sealed { db: self.db.clone(), lease: None, value: Kept::Here(std::mem::take(&mut self.held)) });
         };
         let page = (self.written - self.held.len() as u64) / self.size as u64;
-        let sealed = {
+        // Refused, it is let go with its lease.
+        let spill = {
             let mut hold = self.db.staging();
-            let filled = if self.held.is_empty() { Ok(()) } else { hold.fill(&lease, page, &self.held) };
-            filled.and_then(|()| hold.sealed(&lease, self.len))
-        };
-        match sealed {
-            Ok(spill) => Ok(Sealed { db: self.db.clone(), lease: Some(lease), value: Kept::There(spill) }),
-            Err(refused) => {
-                self.db.inner.let_go(lease);
-                Err(refused.into())
+            if !self.held.is_empty() {
+                hold.fill(lease, page, &self.held)?;
             }
-        }
+            hold.sealed(lease, self.len)?
+        };
+        Ok(Sealed { db: self.db.clone(), lease: self.lease.take(), value: Kept::There(spill) })
     }
 }
 
