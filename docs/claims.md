@@ -22,7 +22,7 @@ Stage 2 is in progress.
 | `page.size` | The page size is chosen from readings at 4, 8 and 16 KiB on Apple Silicon. | a record | `records/page.size.md` |
 | `commit.durable-prefix` | Any crash opens to a committed prefix no older than the last durable acknowledgement, with a writer dying at any step of commit, checkpoint or recovery. | a model | `crates/models/src/journal.rs` |
 | `commit.durable-after-sync` | No commit is acknowledged durable, or published as durable by a recovery, before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a model | `crates/models/src/journal.rs` |
-| `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a model | `crates/models/src/reclaim.rs` |
+| `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a model | `crates/models/src/linking.rs`, `crates/models/src/reclaim.rs` |
 | `stamp.covers-change` | Where `changed_since(range, S)` says no, the range holds what it held at snapshot S, across leaf removal, range delete and root swap. | a model | `crates/models/src/stamps.rs` |
 | `checkpoint.stalled-blocks-none` | A checkpointer stalled or dead at any step keeps no other process from checkpointing. | a model | `crates/models/src/journal.rs` |
 | `open.syncs-nothing` | An open syncs nothing, and where it has nothing to replay it writes nothing. | a model | `crates/models/src/journal.rs` |
