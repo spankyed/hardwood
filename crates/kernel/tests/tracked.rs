@@ -1,6 +1,8 @@
 //! Tracked reads against the commits after them: a read run again after a commit that answers otherwise recorded a
 //! range the commit says it changed (`tracked.misses-nothing`), over reads and commits drawn from a seed.
 
+mod between;
+
 use std::ops::Bound;
 
 use hardwood_kernel::tracked::{Ranges, dirty};
@@ -230,6 +232,104 @@ fn a_journal_that_begins_inside_a_commit_does_not_hold_that_commit() {
     let numbers: Vec<_> =
         watcher.changes(large).expect("read").expect("it is there").iter().map(|(seq, _)| *seq).collect();
     assert_eq!(numbers, vec![after]);
+}
+
+/// A journal trimmed to begin at a checkpoint's record, at the end of a transaction, has whole every commit from its
+/// first on, and none before. The commits after one seen are said if every one of them is there, and only then.
+#[test]
+fn the_commits_after_one_are_said_only_if_the_journal_holds_every_one() {
+    use hardwood_format::journal::{Kind, Record};
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::{Journal, LEAST};
+    use hardwood_sim::machine::{Machine, Name};
+    let machine = Machine::new();
+    let mut writer = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
+    let mut commits = vec![writer.lock_file().committed()];
+    let mut put = |writer: &mut Hold<_>, key: &[u8], len: usize| {
+        let (seq, ()) = writer.transact(|db| db.put(b"notes", key, &vec![1; len]).map(|_| ())).expect("committed");
+        commits.push(seq);
+    };
+    put(&mut writer, b"a", 10);
+    // A put whose record is a segment's but for ten bytes, less than any record: a header, a commit's fields, and the
+    // put of a tree of five bytes, a key of one and the value. It begins a segment, and the checkpoint's record after it
+    // begins the next.
+    put(&mut writer, b"b", Record::MOST - 10 - (40 + 24 + (1 + 9 + 5 + 4)));
+    writer.checkpoint().expect("it is taken");
+    // Two checkpoints more trim the journal to the one before the newest, whose record is in the segment of the first.
+    for key in [b"c", b"d"] {
+        put(&mut writer, key, 10);
+        writer.checkpoint().expect("it is taken");
+    }
+    put(&mut writer, b"e", 10);
+    let mut process = machine.process();
+    let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    let first = journal.read().next(&mut process).expect("it is read").map(|(_, record)| record.kind);
+    assert!(matches!(first, Some(Kind::Checkpoint { .. })), "{first:?}");
+    assert!(!machine.names().contains(&Name::Segment(1)), "the put's segment is trimmed");
+    let mut watcher = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    let mut said = 0;
+    for (at, after) in commits.iter().enumerate() {
+        let Some(changes) = watcher.changes(*after).expect("read") else { continue };
+        let numbers: Vec<_> = changes.iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(numbers, commits[at + 1..], "after {after:?}");
+        said += 1;
+    }
+    // From the large put on, every commit after is there.
+    assert_eq!(said, 4, "{commits:?}");
+}
+
+/// Another process commits and checkpoints at each call of a reading in turn, so that the journal may be trimmed past
+/// every commit the reading is to say before it is opened. What is said is every commit after the one asked about, up
+/// to one no older than the newest committed when the reading began, or nothing: never a list that leaves one out.
+#[test]
+fn a_reading_trimmed_under_says_every_commit_after_or_none() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    use hardwood_kernel::system::System;
+    use hardwood_sim::machine::Machine;
+    let mut none = 0;
+    for at in 0.. {
+        let machine = Machine::new();
+        let mut maker = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
+        let (asked, ()) = maker.transact(|db| db.put(b"t", b"a", b"1").map(|_| ())).expect("it is committed");
+        let (seen, ()) = maker.transact(|db| db.put(b"t", b"b", b"2").map(|_| ())).expect("it is committed");
+        let process = between::process(&machine);
+        let me = process.me();
+        let mut reader = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+        let commits = Rc::new(RefCell::new(vec![seen]));
+        let made = Rc::clone(&commits);
+        let answer = Rc::new(RefCell::new(None));
+        let into = Rc::clone(&answer);
+        let more = between::between(
+            me,
+            at,
+            move || {
+                for n in 0..4u8 {
+                    let (seq, ()) =
+                        maker.transact(|db| db.put(b"t", &[n], &[n; 600 << 10]).map(|_| ())).expect("committed");
+                    made.borrow_mut().push(seq);
+                    maker.checkpoint().expect("it is taken");
+                }
+            },
+            || *into.borrow_mut() = Some(reader.changes(asked)),
+        );
+        let answer = answer.borrow_mut().take().expect("it was read");
+        let commits = commits.borrow();
+        match answer.expect("a reading trimmed under is answered") {
+            None => none += 1,
+            Some(changes) => {
+                let numbers: Vec<_> = changes.iter().map(|(seq, _)| *seq).collect();
+                assert!(!numbers.is_empty() && commits.starts_with(&numbers), "at {at}: {numbers:?} of {commits:?}");
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    assert!(none > 0, "no reading was trimmed under");
 }
 
 /// Where `changed_since(range, S)` says no, the range holds what it held at S, after leaves emptied, ranges cut
