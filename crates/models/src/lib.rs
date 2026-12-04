@@ -28,6 +28,7 @@ pub mod explore;
 pub mod failed_sync;
 pub mod feed;
 pub mod journal;
+pub mod pages;
 pub mod poison;
 pub mod progress;
 pub mod publish;
