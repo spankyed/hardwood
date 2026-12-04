@@ -701,6 +701,7 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
 // holds: durable.answered-by-its-epoch
 // holds: sync.failed-is-not-believed
 // holds: replay.equals-live
+// holds: space.every-page-accounted
 #[test]
 fn what_is_durable_stays_and_what_is_lost_is_lost_through_deaths_power_and_failed_syncs() {
     let mut seen = Seen::default();
