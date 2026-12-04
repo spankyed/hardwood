@@ -321,7 +321,8 @@ fn the_largest_free_extents_are_punched_through_half_the_lease_entries_at_most()
     let tail = hold.tree().space().free().last().filter(|(first, pages)| first + pages == end);
     let (cut_at, _) = tail.expect("free pages end what was given out");
     let cut = before.len() as u64 / PAGE - cut_at;
-    let mut free: Vec<(u64, u64)> = as_long(&mut hold, &machine, 1).into_iter().filter(|(first, _)| *first < cut_at).collect();
+    let mut free: Vec<(u64, u64)> =
+        as_long(&mut hold, &machine, 1).into_iter().filter(|(first, _)| *first < cut_at).collect();
     assert!(free.len() > LEASES, "{} free extents", free.len());
     free.sort_by_key(|&(first, pages)| (std::cmp::Reverse(pages), first));
     let punched = &free[..LEASES / 2 - 1];
