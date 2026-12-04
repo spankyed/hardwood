@@ -326,7 +326,7 @@ impl World {
         let len = filled.pages * PAGE - drawn.below(PAGE - 1_100);
         // Now and then it is sealed first as it was filled, its last page not zero past its end (no fill is of
         // zeros), and the seal refuses it.
-        if len % PAGE != 0 && drawn.once_in(4) {
+        if !len.is_multiple_of(PAGE) && drawn.once_in(4) {
             match live.hold.sealed(&filled.lease, len) {
                 Err(Error::Tree(tree::Error::NotTheTree(hardwood_format::Malformed::Reserved))) => {
                     seen.refused_seals += 1
