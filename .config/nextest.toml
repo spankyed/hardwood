@@ -5,3 +5,9 @@
 # minutes, and waiting them out for a mutant already caught is most of what a shard would spend.
 [profile.mutants]
 fail-fast = { max-fail = 1, terminate = "immediate" }
+
+# The format's and the kernel's own tests first, which take seconds, and then the harness's (`crates/checks`), whose
+# simulations take minutes: most mutants are caught by the first, and are caught at once.
+[[profile.mutants.overrides]]
+filter = "package(hardwood-format) | package(hardwood-kernel)"
+priority = 10
