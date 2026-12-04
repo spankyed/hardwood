@@ -62,9 +62,12 @@ jobs:
         run: |
           cargo install cargo-mutants --version 27.1.0 --locked
           cargo install cargo-nextest --version 0.9.148 --locked
-      # Each test binary's heap held to 8 GiB, as the night holds it (`nightly.yml`, mutants).
+      # Each test binary's heap held to its share of the runner's memory, as the night holds it (`nightly.yml`,
+      # mutants).
       - run: |
-          printf '#!/bin/sh\nulimit -d 8388608\nexec "$@"\n' > "$RUNNER_TEMP/capped"
+          cap=$(( $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) * 3 / 4 / $(nproc) ))
+          echo "each test's heap is held to $cap KiB"
+          printf '#!/bin/sh\nulimit -d %s\nexec "$@"\n' "$cap" > "$RUNNER_TEMP/capped"
           chmod +x "$RUNNER_TEMP/capped"
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$RUNNER_TEMP/capped" >> "$GITHUB_ENV"
       - name: mutants
