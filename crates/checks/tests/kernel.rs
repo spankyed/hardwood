@@ -531,3 +531,37 @@ fn a_load_of_one_new_tree_spills_within_the_bound_and_keeps_every_row() {
         kernel.account().unwrap_or_else(|what| panic!("scattered {scattered}: {what}"));
     }
 }
+
+/// Trees of few keys whose values are most of them too long for a cell, some just short of it and some just past, over
+/// writes that spill and writes that do not, marks set and gone back to, ranges deleted, trees dropped and moved: each
+/// value that is not put again is carried from leaf to leaf, and answered and accounted for as one that is.
+// holds: tree.matches-reference
+// holds: space.every-page-accounted
+#[test]
+fn values_that_are_carried_on_answer_as_the_reference_and_account_for_every_page() {
+    use hardwood_checks::{Subject, draw};
+
+    let long = |names: u64, keys: u64, marks: usize| Drawing {
+        names,
+        keys,
+        marks,
+        value: (900, 9_000),
+        long_key_one_in: 9,
+        unbounded_one_in: 3,
+        ..Drawing::of(&KINDS)
+    };
+    for (names, keys, marks) in [(1, 12, 3), (3, 24, 4), (2, 90, 2)] {
+        let drawing = long(names, keys, marks);
+        hold(|| Kernel::new(4096), &drawing, 1..=20, 400, lift);
+        hold(|| Kernel::bounded(4096, 1), &drawing, 1..=20, 400, lift);
+        hold(|| Kernel::bounded(4096, 3), &drawing, 21..=40, 400, lift);
+        hold(|| Kernel::bounded(16_384, 2), &drawing, 41..=50, 400, lift);
+        for (seed, bound) in (1..=5_u64).flat_map(|seed| [(seed, 1), (seed, 4), (seed, 4_000)]) {
+            let mut kernel = Kernel::bounded(4096, bound);
+            for (step, op) in draw(seed, 400, &drawing, lift).iter().enumerate() {
+                kernel.ask(op).unwrap_or_else(|failed| panic!("seed {seed}, step {step}: {failed}"));
+                kernel.account().unwrap_or_else(|what| panic!("seed {seed}, step {step}, {op:?}: {what}"));
+            }
+        }
+    }
+}
