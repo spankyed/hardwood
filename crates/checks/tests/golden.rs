@@ -60,10 +60,10 @@ fn page_number(number: u64) -> PageNumber {
 // holds: format.golden
 #[test]
 fn the_bytes_of_the_data_file_s_header() {
-    assert_eq!(VERSION, 2, "these bytes are of version 2: a change of format changes them and the version");
+    assert_eq!(VERSION, 3, "these bytes are of version 3: a change of format changes them and the version");
     let mut bytes = [0_u8; 36];
     put(&mut bytes, 0, b"hardwood");
-    put(&mut bytes, 8, &[2, 0, 0, 0]); // version 2
+    put(&mut bytes, 8, &[3, 0, 0, 0]); // version 3
     put(&mut bytes, 12, &[0x00, 0x10, 0x00, 0x00]); // pages of 4096 bytes
     let database: [u8; 16] =
         [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF];
@@ -300,7 +300,7 @@ mod journal {
     fn the_bytes_of_a_segments_header() {
         let mut bytes = [0_u8; 44];
         put(&mut bytes, 0, b"hwjournl");
-        put(&mut bytes, 8, &[2, 0, 0, 0]); // version 2
+        put(&mut bytes, 8, &[3, 0, 0, 0]); // version 3
         // 12..16 zero
         put(&mut bytes, 16, &[0x5A; 16]); // the database
         put(&mut bytes, 32, &[7, 0, 0, 0, 0, 0, 0, 0]); // segment 7

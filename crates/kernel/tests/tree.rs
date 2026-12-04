@@ -223,7 +223,7 @@ fn the_same_key_and_value_cut_at_another_place_is_another_row() {
     assert_eq!(lift(b"a", b"b"), lift(b"a", b"b"));
 }
 
-/// Every kind of call the system gets refused one time in two hundred: often enough that most commits are
+/// Every kind of call the system gets refused one time in a hundred and twenty: often enough that most commits are
 /// refused somewhere, and seldom enough that a commit made again gets through. A put or a commit that is refused
 /// has changed nothing and is made again; what is read at the end is what a database over a system that refuses nothing has.
 #[test]
@@ -231,7 +231,7 @@ fn a_commit_the_system_refuses_is_made_again_and_nothing_is_lost() {
     for seed in 1..=12u64 {
         let mut tries = 0;
         let mut db = loop {
-            match Db::create(Sim::refusing(Refusing::every_call(seed + 1000 * tries, 200)), 4096, WHICH) {
+            match Db::create(Sim::refusing(Refusing::every_call(seed + 1000 * tries, 120)), 4096, WHICH) {
                 Ok(db) => break db,
                 Err(Error::Store(store::Error::System(_))) => tries += 1,
                 Err(other) => panic!("seed {seed}: {other:?}"),
