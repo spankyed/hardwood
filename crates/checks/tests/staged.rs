@@ -239,7 +239,9 @@ impl World {
                 true => format!("v{:02}", drawn.below(40)).into_bytes(),
                 false => format!("k{:03}", drawn.below(160)).into_bytes(),
             };
-            let len = if drawn.once_in(10) { 5_000 + drawn.below(30_000) } else { 1 + drawn.below(300) };
+            // Rows of up to most of a page, so that a commit that writes some again frees leaves a page at a time,
+            // which a lease of a page may then be given; now and then a value of its own pages.
+            let len = if drawn.once_in(10) { 5_000 + drawn.below(30_000) } else { 1 + drawn.below(900) };
             changes.push((key, (!drawn.once_in(4)).then(|| vec![b'a' + drawn.below(26) as u8; len as usize])));
         }
         let done = self.live[which].hold.transact(|db| {
@@ -373,7 +375,7 @@ impl World {
         self.open();
         self.no_lease_of_the_gone(0, seen);
         self.recovered(0, 0, seen);
-        self.after_recovery(0);
+        self.after_recovery(0, seen);
     }
 
     /// Every process goes having made everything durable, and what the newest checkpoint's sync left is not to be
@@ -405,13 +407,20 @@ impl World {
         seen.fell_back += 1;
         self.no_lease_of_the_gone(0, seen);
         self.recovered(0, 1, seen);
-        self.after_recovery(0);
+        self.after_recovery(0, seen);
     }
 
-    /// The recovered session is synced, so that what it holds is where a loss of power comes back to.
-    fn after_recovery(&mut self, which: usize) {
-        let seq = self.live[which].hold.sync().unwrap_or_else(|failed| panic!("{}: {failed:?}", self.at));
-        self.durable(seq);
+    /// The recovered session is synced, so that what it holds is where a loss of power comes back to. A sync refused
+    /// before may come to this one, and the session is recovered from that as from any.
+    fn after_recovery(&mut self, which: usize, seen: &mut Seen) {
+        for _ in 0..3 {
+            match self.live[which].hold.sync() {
+                Ok(seq) => return self.durable(seq),
+                Err(Error::Poisoned) => self.attach_again(which, seen),
+                Err(failed) => panic!("{}: {failed:?}", self.at),
+            }
+        }
+        panic!("{}: the recovered session is never synced", self.at);
     }
 }
 
@@ -464,7 +473,7 @@ fn run(seed: u64, steps: u64) -> Seen {
                 Err(Error::Poisoned | Error::Expired) => world.attach_again(which, seen),
                 Err(failed) => panic!("{}: a checkpoint failed: {failed:?}", world.at),
             },
-            13..=18 => match world.live[which].hold.lease(1 + drawn.below(12)) {
+            13..=18 => match world.live[which].hold.lease(if drawn.once_in(2) { 1 } else { 1 + drawn.below(12) }) {
                 Ok(lease) => {
                     world.no_lease_of_the_gone(which, seen);
                     world.byte = world.byte % 250 + 1;
