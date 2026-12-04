@@ -36,6 +36,8 @@ struct Live {
     me: u64,
     hold: Hold<Process>,
     leases: Vec<Filled>,
+    /// A recovery expired it: it fills what it leased and lets go of it, and then comes again as another.
+    expired: bool,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -51,6 +53,8 @@ struct Seen {
     /// Recoveries made with processes attached, some of which had leases they were filling.
     recovered_attached: u64,
     recovered_under_fills: u64,
+    /// Processes a recovery expired with leases they went on filling.
+    expired_with: u64,
     /// Values linked that a recovery or a fall back read back as they were filled.
     linked_after_recovery: u64,
     /// Of those, the ones linked after the checkpoint it started from, so that its replay made the link.
@@ -70,6 +74,7 @@ impl Seen {
             fell_back: self.fell_back + other.fell_back,
             recovered_attached: self.recovered_attached + other.recovered_attached,
             recovered_under_fills: self.recovered_under_fills + other.recovered_under_fills,
+            expired_with: self.expired_with + other.expired_with,
             linked_after_recovery: self.linked_after_recovery + other.linked_after_recovery,
             replayed_links: self.replayed_links + other.replayed_links,
         }
@@ -96,7 +101,7 @@ impl World {
         let me = process.me();
         let hold = Hold::open(process, WHICH, LEAST)
             .unwrap_or_else(|failed| panic!("{}: it does not open: {failed:?}", self.at));
-        self.live.push(Live { me, hold, leases: Vec::new() });
+        self.live.push(Live { me, hold, leases: Vec::new(), expired: false });
         self.live.last_mut().expect("it was pushed")
     }
 
@@ -203,21 +208,24 @@ impl World {
         self.rows = found;
     }
 
-    /// The sessions' processes are told of a recovery: each recovers, or lets go and comes again with no lease.
+    /// The sessions' processes are told of a recovery: each recovers, or is expired and goes on filling what it leased
+    /// until it lets go of it.
     fn attach_again(&mut self, which: usize, seen: &mut Seen) {
         let filling = self.live.iter().any(|live| !live.leases.is_empty());
-        match self.live[which].hold.recover() {
+        // A sync refused may be the recovery's own, which leaves the session poisoned: it is recovered again.
+        let mut recovered = self.live[which].hold.recover();
+        if recovered == Err(Error::Poisoned) {
+            recovered = self.live[which].hold.recover();
+        }
+        match recovered {
             Ok(_) => {
                 seen.recovered_attached += 1;
                 seen.recovered_under_fills += u64::from(filling);
                 self.no_lease_of_the_gone(which, seen);
             }
             Err(Error::Expired) => {
-                let Live { me, hold, leases } = self.live.remove(which);
-                drop((hold, leases));
-                self.machine.kill(me);
-                self.let_go();
-                self.open();
+                self.live[which].expired = true;
+                seen.expired_with += u64::from(!self.live[which].leases.is_empty());
             }
             Err(failed) => panic!("{}: a recovery failed: {failed:?}", self.at),
         }
@@ -259,6 +267,34 @@ impl World {
             }
             Err(Error::Poisoned | Error::Expired) => self.attach_again(which, seen),
             Err(failed) => panic!("{}: a commit failed: {failed:?}", self.at),
+        }
+    }
+
+    /// What an expired process does: fill more of what it leased, outside any lock and asking nothing of the session;
+    /// let go of one; or, with nothing leased, go, and come again as another.
+    fn expired(&mut self, which: usize, drawn: &mut Drawn) {
+        let live = &mut self.live[which];
+        if live.leases.is_empty() {
+            let Live { me, hold, .. } = self.live.remove(which);
+            drop(hold);
+            self.machine.kill(me);
+            self.let_go();
+            self.open();
+            return;
+        }
+        let one = drawn.below(live.leases.len() as u64) as usize;
+        let left = live.leases[one].lease.pages() - live.leases[one].pages;
+        if left > 0 && !drawn.once_in(3) {
+            let filled = &mut live.leases[one];
+            let more = 1 + drawn.below(left);
+            let bytes = vec![filled.byte; usize::try_from(more * PAGE).expect("it fits")];
+            live.hold
+                .fill(&filled.lease, filled.pages, &bytes)
+                .unwrap_or_else(|failed| panic!("{}: an expired fill failed: {failed:?}", self.at));
+            filled.pages += more;
+        } else {
+            let filled = live.leases.swap_remove(one);
+            live.hold.end_lease(filled.lease).unwrap_or_else(|failed| panic!("{}: {failed:?}", self.at));
         }
     }
 
@@ -320,7 +356,7 @@ impl World {
             }
         }
         let power = !synced || drawn.once_in(2);
-        for Live { me, hold, leases } in std::mem::take(&mut self.live) {
+        for Live { me, hold, leases, .. } in std::mem::take(&mut self.live) {
             if !power {
                 self.machine.kill(me);
             }
@@ -351,7 +387,7 @@ impl World {
             Ok(seq) => self.durable(seq),
             Err(_) => return self.attach_again(which, seen),
         }
-        for Live { me, hold, leases } in std::mem::take(&mut self.live) {
+        for Live { me, hold, leases, .. } in std::mem::take(&mut self.live) {
             drop((hold, leases));
             self.machine.kill(me);
         }
@@ -398,13 +434,18 @@ fn run(seed: u64, steps: u64) -> Seen {
     let maker = world.machine.process();
     let me = maker.me();
     let hold = Hold::make(maker, 4096, WHICH, LEAST, 1).expect("it is made");
-    world.live.push(Live { me, hold, leases: Vec::new() });
+    world.live.push(Live { me, hold, leases: Vec::new(), expired: false });
     for step in 0..steps {
         world.at = format!("seed {seed}, step {step}");
         if world.live.is_empty() {
             world.open();
         }
         let which = drawn.below(world.live.len() as u64) as usize;
+        if world.live[which].expired {
+            world.expired(which, &mut drawn);
+            world.what_is_filled_is_there();
+            continue;
+        }
         match drawn.below(41) {
             0..=9 => world.commit(which, &mut drawn, seen),
             10..=12 => match world.live[which].hold.checkpoint() {
@@ -461,7 +502,7 @@ fn run(seed: u64, steps: u64) -> Seen {
             32..=33 if world.live.len() < 4 => drop(world.open()),
             // One dies, with what it leases.
             34..=35 if world.live.len() > 1 => {
-                let Live { me, hold, leases } = world.live.remove(which);
+                let Live { me, hold, leases, .. } = world.live.remove(which);
                 seen.died_with += u64::from(!leases.is_empty());
                 world.machine.kill(me);
                 drop((hold, leases));
@@ -519,5 +560,5 @@ fn replay_gives_no_commit_a_staged_extent_and_reads_what_was_linked_there_fallin
     eprintln!("{seen:?}");
     assert!(seen.links > 300 && seen.died_with > 30 && seen.checkpoints > 200, "{seen:?}");
     assert!(seen.power_unsynced > 30 && seen.fell_back > 30 && seen.linked_after_recovery > 300, "{seen:?}");
-    assert!(seen.replayed_links > 100 && seen.recovered_under_fills > 30, "{seen:?}");
+    assert!(seen.replayed_links > 100 && seen.recovered_under_fills > 30 && seen.expired_with > 30, "{seen:?}");
 }
