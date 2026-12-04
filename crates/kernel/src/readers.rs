@@ -222,10 +222,13 @@ mod tests {
     use super::*;
     use core::cell::{Cell, RefCell};
 
+    /// A step another process takes on the two words.
+    type Step<'a> = &'a dyn Fn(&[Cell<u64>; 2]);
+
     /// Two words, and a step another process takes right after one of them is loaded: once.
     struct Racing<'a> {
         words: [Cell<u64>; 2],
-        after: RefCell<Option<(usize, &'a dyn Fn(&[Cell<u64>; 2]))>>,
+        after: RefCell<Option<(usize, Step<'a>)>>,
     }
 
     impl Racing<'_> {
