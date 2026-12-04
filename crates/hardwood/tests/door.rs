@@ -213,6 +213,42 @@ fn a_kept_read_is_not_expired_however_long_it_is_held() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A write that says it maintains is told so by the commits a watch reads, with every range it changed; one that does
+/// not is not. And what a maintainer knows an index by: the commit that made its tree.
+#[test]
+fn a_write_that_maintains_is_told_so_and_a_tree_is_known_by_its_making() {
+    let dir = fresh("maintains");
+    let db = Db::open(&dir).expect("it opens");
+    let (_, seen) = db.write(|tx| tx.put(b"delta", b"a", b"1")).expect("it is committed");
+    let (_, folded) = db
+        .write(|tx| {
+            tx.delete(b"delta", b"a")?;
+            tx.put(b"segments", b"1", b"a")?;
+            tx.maintains()
+        })
+        .expect("it is committed");
+    let (_, plain) = db.write(|tx| tx.put(b"delta", b"b", b"2")).expect("it is committed");
+    let changes = db.changes(seen.seq).expect("they are read").expect("the journal holds them");
+    let told: Vec<_> = changes.iter().map(|(seq, changed)| (*seq, changed.maintains())).collect();
+    assert_eq!(told, [(folded.seq, true), (plain.seq, false)]);
+    let mut delta = hardwood::Ranges::new();
+    delta.key(b"delta", b"a");
+    assert!(changes[0].1.meets(&delta));
+    // Each tree is known by the commit that made it, in a write and in a snapshot.
+    assert_eq!(db.read(|snap| snap.made(b"segments")).map(|(made, _)| made), Ok(Some(folded.seq)));
+    let (within, made) = db
+        .write(|tx| {
+            tx.drop_tree(b"delta")?;
+            tx.put(b"delta", b"a", b"1")?;
+            Ok::<_, Error>((tx.made(b"delta")?, tx.made(b"none")?))
+        })
+        .expect("it is committed");
+    assert_eq!(within, (Some(made.seq), None));
+    assert_eq!(db.read(|snap| snap.made(b"\x00epochs")).map(|(made, _)| made), Err(Error::Reserved));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A snapshot that expires under a read is answered as expired, whatever the caller's closure answered: what it
 /// made of pages that may have been used again is not answered.
 #[test]

@@ -58,6 +58,18 @@
 //! | 6 | name a tree again | from, to |
 //! | 7 | swap two trees | one, other |
 //! | 8 | where an epoch ended | epoch, place |
+//! | 9 | link a value staged | tree, key, where the value lies as a leaf cell names it (31) |
+//! | 10 | append to a value | tree, key, the bytes appended |
+//! | 11 | plant a tree built aside | tree, its catalog entry, its extents |
+//! | 12 | the transaction maintains | nothing |
+//!
+//! A tree planted is named by the catalog entry it is to have, as a byte string, with no commit in it: what made it and
+//! last swapped it is the commit's own, and both are zero. Its extents are a byte string of each extent's first page (6)
+//! and how many pages it is (8), in the order they were filled. Every page of each is a page of the tree.
+//!
+//! A transaction that maintains says that what it writes changes how something is stored and not what it means: a fold
+//! or a merge of an index (`docs/design.md`, Maintenance commits). Replay does nothing for it, and a consumer of the
+//! journal may pass the commit over.
 //!
 //! A record is at most [`Record::MOST`] bytes and never spans segments: a transaction larger than that is a
 //! series of part records, the last of which is its commit record. A value too large for one record is staged,
@@ -66,12 +78,12 @@
 use core::ops::Bound;
 
 use crate::branch::Child;
-use crate::catalog::{Field, Layout};
+use crate::catalog::{Entry, Field, Layout};
 use crate::file::Database;
 use crate::hash::{Blake3, Hash128, crc32c};
 use crate::leaf::Spill;
 use crate::seq::Seq;
-use crate::{Malformed, VERSION, first, u16_at, u32_at, u64_at};
+use crate::{Malformed, PageNumber, VERSION, first, u16_at, u32_at, u64_at};
 
 /// What a segment begins with.
 pub const MAGIC: [u8; 8] = *b"hwjournl";
@@ -359,6 +371,67 @@ pub enum Op<'r> {
         /// What goes at the end.
         bytes: &'r [u8],
     },
+    /// Make a tree whose pages are written and synced already, in extents of their own: what was built aside, planted.
+    Plant {
+        /// The tree's name.
+        tree: &'r [u8],
+        /// What the catalog is to hold of it. It has a root, and no commit: what made it and last swapped it is the
+        /// commit that plants it.
+        root: Entry<'r>,
+        /// The extents its pages lie in.
+        extents: Extents<'r>,
+    },
+    /// The transaction changes how what it writes is stored, and not what it means.
+    Maintains,
+}
+
+/// Extents of a data file, one after another as an operation carries them: each one's first page and how many pages
+/// it is. There is at least one, and each is a page or more, past the header's page and short of the last page there
+/// can be.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Extents<'r>(&'r [u8]);
+
+impl<'r> Extents<'r> {
+    /// How many bytes an extent is stored in.
+    pub const BYTES: usize = PageNumber::BYTES + 8;
+
+    /// The extents `bytes` are, each as [`Extents::one`] has it.
+    ///
+    /// # Errors
+    ///
+    /// [`Malformed::Reserved`] for none, for bytes that are not a whole number of extents, and for an extent of no
+    /// pages, at page zero, or past the last page there can be.
+    pub fn read(bytes: &'r [u8]) -> Result<Extents<'r>, Malformed> {
+        let extents = Extents(bytes);
+        let sound = !bytes.is_empty() && bytes.len().is_multiple_of(Extents::BYTES);
+        let each = |(first, pages): (PageNumber, u64)| {
+            first.get() > 0 && pages > 0 && first.get().checked_add(pages).is_some_and(|end| end <= 1 << 48)
+        };
+        if sound && extents.iter().all(each) { Ok(extents) } else { Err(Malformed::Reserved) }
+    }
+
+    /// The bytes of one extent: its first page, then how many pages it is.
+    #[must_use]
+    pub fn one(first: PageNumber, pages: u64) -> [u8; Extents::BYTES] {
+        let mut bytes = [0; Extents::BYTES];
+        bytes[..PageNumber::BYTES].copy_from_slice(&first.to_bytes());
+        bytes[PageNumber::BYTES..].copy_from_slice(&pages.to_le_bytes());
+        bytes
+    }
+
+    /// Each extent: its first page and how many pages it is.
+    pub fn iter(self) -> impl Iterator<Item = (PageNumber, u64)> + 'r {
+        self.0.as_chunks::<{ Extents::BYTES }>().0.iter().map(|extent| {
+            let first = PageNumber::from_bytes(*extent.first_chunk().expect("it is that long"));
+            (first, u64_at(extent, PageNumber::BYTES))
+        })
+    }
+
+    /// Their bytes.
+    #[must_use]
+    pub fn as_bytes(self) -> &'r [u8] {
+        self.0
+    }
 }
 
 impl Op<'_> {
@@ -380,7 +453,9 @@ impl Op<'_> {
             Op::Drop { tree } => string(tree),
             Op::Rename { from: one, to: other } | Op::Swap { one, other } => string(one) + string(other),
             Op::Ended { .. } => 8,
+            Op::Maintains => 0,
             Op::Link { tree, key, .. } => string(tree) + string(key) + Spill::BYTES,
+            Op::Plant { tree, root, extents } => string(tree) + 4 + root.bytes() + string(extents.0),
         }
     }
 
@@ -396,6 +471,8 @@ impl Op<'_> {
             Op::Ended { .. } => 8,
             Op::Link { .. } => 9,
             Op::Append { .. } => 10,
+            Op::Plant { .. } => 11,
+            Op::Maintains => 12,
         }
     }
 
@@ -449,6 +526,14 @@ impl Op<'_> {
                 value.write(&mut spill);
                 out.bytes(&spill);
             }
+            Op::Plant { tree, root, extents } => {
+                out.string(tree);
+                let mut entry = [0; Entry::MOST];
+                let written = root.write(&mut entry).expect("a tree planted is one a catalog may hold");
+                out.string(&entry[..written]);
+                out.string(extents.0);
+            }
+            Op::Maintains => {}
         }
         debug_assert_eq!(out.at, out.into.len(), "an operation is the bytes it says it takes");
     }
@@ -552,6 +637,15 @@ impl<'r> Ops<'r> {
                 Op::Link { tree, key, value: value.ok_or(Malformed::Reserved)? }
             }
             10 => Op::Append { tree: self.string()?, key: self.string()?, bytes: self.string()? },
+            11 => {
+                let (tree, root) = (self.string()?, Entry::read(self.string()?)?);
+                // It has a root, and the commit is what made and swapped it.
+                if root.root.is_none() || root.created != Seq::NONE || root.swapped != Seq::NONE {
+                    return Err(Malformed::Reserved);
+                }
+                Op::Plant { tree, root, extents: Extents::read(self.string()?)? }
+            }
+            12 => Op::Maintains,
             other => return Err(Malformed::OpKind(other)),
         })
     }
@@ -756,9 +850,9 @@ impl<'w> Writer<'w> {
 mod tests {
     use core::ops::Bound;
 
-    use super::{Kind, MAGIC, Op, Record, Refused, Segment, Writer, chain};
+    use super::{Extents, Kind, MAGIC, Op, Record, Refused, Segment, Writer, chain};
     use crate::branch::Child;
-    use crate::catalog::{Field, Layout};
+    use crate::catalog::{Entry, Field, Layout};
     use crate::file::Database;
     use crate::hash::{Blake3, crc32c};
     use crate::leaf::Spill;
@@ -805,7 +899,7 @@ mod tests {
             bytes[..40],
             [
                 b'h', b'w', b'j', b'o', b'u', b'r', b'n', b'l', // what a segment begins with
-                4, 0, 0, 0, // version 4
+                6, 0, 0, 0, // version 6
                 0, 0, 0, 0, // kept zero
                 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, // which database,
                 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, // sixteen bytes of it
@@ -841,13 +935,13 @@ mod tests {
             changed[40..].copy_from_slice(&checksum.to_le_bytes());
             Segment::from_bytes(&changed)
         };
-        for other in [0, 1, 2, 3, 5] {
+        for other in [0, 1, 2, 3, 4, 5, 7] {
             let read = resealed(&move |bytes| bytes[8] = other);
             assert_eq!(read, Err(Malformed::UnknownVersion(u32::from(other))));
         }
         assert_eq!(resealed(&|bytes| bytes[15] = 1), Err(Malformed::Reserved));
         // A version this build does not have says nothing of which bytes it keeps zero.
-        assert_eq!(resealed(&|bytes| (bytes[8], bytes[12]) = (5, 1)), Err(Malformed::UnknownVersion(5)));
+        assert_eq!(resealed(&|bytes| (bytes[8], bytes[12]) = (7, 1)), Err(Malformed::UnknownVersion(7)));
         assert_eq!(resealed(&|_| ()), Ok(Segment { database: WHICH, number: u64::MAX }));
     }
 
@@ -918,7 +1012,42 @@ mod tests {
 
     #[test]
     fn the_bytes_of_each_operation() {
-        let ops: [(Op<'_>, &[u8]); 11] = [
+        let entry = |created: u64, swapped: u64| Entry {
+            root: Some((PageNumber::new(0x0A0B).expect("a page"), 0x1122_3344, Seq::from_bytes(5u64.to_le_bytes()))),
+            swapped: Seq::from_bytes(swapped.to_le_bytes()),
+            height: 2,
+            count: 300,
+            hash: [0xCD; 16],
+            created: Seq::from_bytes(created.to_le_bytes()),
+            layout: Layout { sum: Some(Field { at: 0, width: 8 }), least_and_greatest: None },
+            summary: &[0xEE; 16],
+        };
+        let mut extents = [0; 2 * Extents::BYTES];
+        extents[..Extents::BYTES].copy_from_slice(&Extents::one(PageNumber::new(0x0A00).expect("a page"), 16));
+        extents[Extents::BYTES..].copy_from_slice(&Extents::one(PageNumber::new(0x0B00).expect("a page"), 0x0102));
+        let plant =
+            Op::Plant { tree: b"t", root: entry(0, 0), extents: Extents::read(&extents).expect("they are extents") };
+        let parts: [&[u8]; 10] = [
+            &[11, 1, 0, 0, 0, b't', 82, 0, 0, 0], // a tree t, its entry 82 bytes:
+            &[0x0B, 0x0A, 0, 0, 0, 0, 0x44, 0x33, 0x22, 0x11, 5, 0, 0, 0, 0, 0, 0, 0], // its root,
+            &[0; 8],                              // swapped by no commit,
+            &[44, 1, 0, 0, 0, 0, 0, 0],           // 300 keys,
+            &[0xCD; 16],                          // their hash,
+            &[0; 8],                              // made by no commit,
+            &[1, 0, 0, 8, 0, 0, 0, 2],            // summing 8 bytes at 0, two levels,
+            &[0xEE; 16],                          // its summary;
+            &[28, 0, 0, 0, 0, 0x0A, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0], // in 16 pages from 0x0A00
+            &[0, 0x0B, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0], // and 0x0102 from 0x0B00
+        ];
+        let mut planted = [0; 124];
+        let mut at = 0;
+        for part in parts {
+            planted[at..at + part.len()].copy_from_slice(part);
+            at += part.len();
+        }
+        assert_eq!(at, planted.len());
+        let ops: [(Op<'_>, &[u8]); 13] = [
+            (Op::Maintains, &[12]),
             (
                 Op::DeleteRange { tree: b"t", start: Bound::Included(b"a"), end: Bound::Unbounded },
                 &[3, 1, 0, 0, 0, b't', 1, 1, 0, 0, 0, b'a', 0],
@@ -972,10 +1101,11 @@ mod tests {
                 Op::Append { tree: b"t", key: b"k", bytes: b"more" },
                 &[10, 1, 0, 0, 0, b't', 1, 0, 0, 0, b'k', 4, 0, 0, 0, b'm', b'o', b'r', b'e'],
             ),
+            (plant, &planted[..]),
         ];
         for (op, bytes) in ops {
             assert_eq!(op.bytes(), bytes.len(), "{op:?}");
-            let mut into = [0; 128];
+            let mut into = [0; 256];
             let mut writer = Writer::new(&mut into, Kind::Part, 1, Seq::NONE, FOLLOWS).expect("there is room");
             let room = writer.room();
             writer.push(&op).expect("there is room");
@@ -1281,9 +1411,9 @@ mod tests {
         };
         assert_eq!(read(&[5, 0, 0, 0, 0]), Ok(()));
         assert_eq!(read(&[0]), Err(Malformed::OpKind(0)));
-        assert_eq!(read(&[11]), Err(Malformed::OpKind(11)));
+        assert_eq!(read(&[13]), Err(Malformed::OpKind(13)));
         // An operation after one that is whole is held to the same.
-        assert_eq!(read(&[5, 0, 0, 0, 0, 11]), Err(Malformed::OpKind(11)));
+        assert_eq!(read(&[5, 0, 0, 0, 0, 13]), Err(Malformed::OpKind(13)));
         // A link names a value longer than a cell holds, somewhere past the file's header.
         let link = |len: u64, page: u8| {
             let mut raw = [0; 9 + 30];
@@ -1295,6 +1425,35 @@ mod tests {
         assert_eq!(link(1025, 1), Ok(()));
         assert_eq!(link(1024, 1), Err(Malformed::Reserved));
         assert_eq!(link(1025, 0), Err(Malformed::Reserved));
+        // A plant names a tree with a root and no commit, in whole extents of a page or more past the header's.
+        let plant = |entry: &dyn Fn(&mut [u8]), extents: &[u8]| {
+            let mut raw = [0; 9 + 66 + 4 + Extents::BYTES];
+            raw[..9].copy_from_slice(&[11, 0, 0, 0, 0, 66, 0, 0, 0]);
+            let fixed = &mut raw[9..9 + 66];
+            fixed[0] = 9; // the root's page,
+            fixed[26] = 1; // a key,
+            fixed[65] = 1; // a level.
+            entry(fixed);
+            raw[75..79].copy_from_slice(&u32::try_from(extents.len()).expect("it is short").to_le_bytes());
+            raw[79..79 + extents.len()].copy_from_slice(extents);
+            let mut into = [0; 256];
+            let len = part_holding(&mut into, &raw[..79 + extents.len()]);
+            Record::read(&into[..len]).map(|_| ())
+        };
+        let nine = Extents::one(PageNumber::new(9).expect("a page"), 1);
+        assert_eq!(plant(&|_| {}, &nine), Ok(()));
+        assert_eq!(plant(&|fixed| fixed[..27].fill(0), &nine), Err(Malformed::Reserved), "no root");
+        assert_eq!(plant(&|fixed| fixed[18] = 1, &nine), Err(Malformed::Reserved), "swapped");
+        assert_eq!(plant(&|fixed| fixed[50] = 1, &nine), Err(Malformed::Reserved), "made");
+        assert_eq!(plant(&|fixed| fixed[58] = 4, &nine), Err(Malformed::Reserved), "not an entry");
+        assert_eq!(plant(&|_| {}, &[]), Err(Malformed::Reserved), "no extent");
+        assert_eq!(plant(&|_| {}, &nine[1..]), Err(Malformed::Reserved), "part of one");
+        let extent =
+            |first: u64, pages: u64| plant(&|_| {}, &Extents::one(PageNumber::new(first).expect("a page"), pages));
+        assert_eq!(extent(9, 0), Err(Malformed::Reserved), "of no pages");
+        assert_eq!(extent(0, 1), Err(Malformed::Reserved), "the header's");
+        assert_eq!(extent((1 << 48) - 1, 1), Ok(()));
+        assert_eq!(extent((1 << 48) - 1, 2), Err(Malformed::Reserved), "past the last");
         // What an operation says it holds is within the record.
         assert_eq!(read(&[5, 1, 0, 0, 0]), Err(Malformed::OutOfPage));
         assert_eq!(read(&[5, 0, 0, 0]), Err(Malformed::OutOfPage));

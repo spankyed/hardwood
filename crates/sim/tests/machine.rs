@@ -383,3 +383,41 @@ fn a_refusal_over_a_kind_of_file_is_of_the_nth_call_to_any_of_them() {
     machine.refuse_after(|_| false, None);
     first.sync().expect("taken back, nothing is refused");
 }
+
+/// A cut that is not synced may be undone by a restart, the file as long as it was with what it had there; a punch
+/// that is not synced may be too. Synced, each outlasts every restart.
+#[test]
+fn a_cut_or_a_punch_outlasts_a_restart_only_once_synced() {
+    let (mut long, mut short, mut punched, mut whole) = (false, false, false, false);
+    for seed in 0..64 {
+        let machine = Machine::new();
+        let mut process = machine.process();
+        let mut data = process.data().expect("made");
+        process.sync_directory().expect("synced");
+        data.grow(4096).expect("grown");
+        data.write(0, &[7; 4096]).expect("written");
+        data.sync().expect("synced");
+        data.punch(0, 512).expect("punched");
+        data.cut(1024).expect("cut");
+        machine.restart(seed);
+        let bytes = machine.bytes(Name::Data).expect("there");
+        long |= bytes.len() == 4096 && bytes[1024..] == [7; 3072];
+        short |= bytes.len() == 1024;
+        punched |= bytes[..512] == [0; 512];
+        whole |= bytes[..512] == [7; 512];
+        let machine = Machine::new();
+        let mut process = machine.process();
+        let mut data = process.data().expect("made");
+        process.sync_directory().expect("synced");
+        data.grow(4096).expect("grown");
+        data.write(0, &[7; 4096]).expect("written");
+        data.punch(0, 512).expect("punched");
+        data.cut(1024).expect("cut");
+        data.sync().expect("synced");
+        machine.restart(seed);
+        let bytes = machine.bytes(Name::Data).expect("there");
+        assert_eq!(bytes.len(), 1024, "seed {seed}: a cut synced");
+        assert_eq!(bytes[..512], [0; 512], "seed {seed}: a punch synced");
+    }
+    assert!(long && short && punched && whole, "{long} {short} {punched} {whole}");
+}

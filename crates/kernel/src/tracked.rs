@@ -15,8 +15,9 @@
 //!
 //! A commit's dirty ranges ([`dirty`]) are the keys it put or took away, the whole range of a range delete, the
 //! whole of every tree it made, dropped, named again or swapped, and the name of each tree it made, dropped, named
-//! again or swapped in the catalog: both names of a rename and of a swap. Every read records its tree's name, since
-//! its answer is of the tree being there and of its layout, whatever keys it asked of.
+//! again or swapped in the catalog: both names of a rename and of a swap. A commit that said it maintains says so
+//! too. Every read records its tree's name, since its answer is of the tree being there and of its layout, whatever
+//! keys it asked of.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -25,11 +26,13 @@ use core::ops::Bound;
 
 use crate::tree::{Bytes, Done, EPOCHS, Range};
 
-/// Ranges of keys of named trees, and of names in the catalog, each kept merged: two that meet or touch are one.
+/// Ranges of keys of named trees, and of names in the catalog, each kept merged: two that meet or touch are one. Of a
+/// commit, also whether it said it maintains.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Ranges {
     trees: BTreeMap<Bytes, Vec<Range>>,
     catalog: Vec<Range>,
+    maintains: bool,
 }
 
 /// Every key there is.
@@ -155,8 +158,12 @@ impl Ranges {
         self.names((Bound::Included(name.to_vec()), Bound::Included(name.to_vec())));
     }
 
-    /// Every range of another, put into this.
+    /// Every range of another, put into this. What it gives maintains only if this and `other` both did, so ranges of
+    /// several commits are put together from the first commit's: from [`Ranges::new`], which did not, they never do.
     pub fn extend(&mut self, other: &Ranges) {
+        // Ranges together maintain only if every one of them did: a watch of what an exact index answers may pass
+        // them over only then.
+        self.maintains &= other.maintains;
         for (tree, ranges) in &other.trees {
             ranges.iter().for_each(|range| self.range(tree, range.clone()));
         }
@@ -181,6 +188,14 @@ impl Ranges {
     pub fn of_catalog(&self) -> &[Range] {
         &self.catalog
     }
+
+    /// Whether the commit these are of said it changes how what it wrote is stored and not what it means: a fold or a
+    /// merge of an index ([`crate::tree::Db::maintains`]). What it changed is still every range here, and a watch of
+    /// what an index answers may pass it over; one of how the index is stored may not. Never of a read.
+    #[must_use]
+    pub fn maintains(&self) -> bool {
+        self.maintains
+    }
 }
 
 /// What a commit that did `done` says it changed.
@@ -199,7 +214,8 @@ pub fn dirty(done: &[Done]) -> Ranges {
             // A tree made held nothing before, and a read of it then recorded its name: the name is enough, and what
             // is put into it is told by its keys (the model of tracked reads, `tracked.rs`).
             Done::Create { tree, .. } => ranges.name(tree),
-            Done::Drop { tree } => {
+            // A tree planted holds keys no operation names, where a read found no tree.
+            Done::Drop { tree } | Done::Plant { tree, .. } => {
                 ranges.tree(tree);
                 ranges.name(tree);
             }
@@ -217,6 +233,7 @@ pub fn dirty(done: &[Done]) -> Ranges {
                 ranges.name(other);
             }
             Done::Ended { epoch, .. } => ranges.key(EPOCHS, &epoch.to_be_bytes()),
+            Done::Maintains => ranges.maintains = true,
         }
     }
     ranges
@@ -278,6 +295,21 @@ mod tests {
         let mut one = Ranges::new();
         one.key(b"t", b"a\0");
         assert!(between.meets(&one));
+    }
+
+    /// Ranges together say they maintain only if both did; and none, which says it does not, says so of any it is
+    /// given.
+    #[test]
+    fn ranges_together_maintain_only_if_every_one_did() {
+        let of = |maintains: bool| Ranges { maintains, ..Ranges::new() };
+        for (one, other) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut ranges = of(one);
+            ranges.extend(&of(other));
+            assert_eq!(ranges.maintains(), one && other, "{one} with {other}");
+        }
+        let mut none = Ranges::new();
+        none.extend(&of(true));
+        assert!(!none.maintains(), "it errs the safe way");
     }
 
     #[test]
