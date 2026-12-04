@@ -10,7 +10,7 @@ use hardwood_kernel::commit::{GIVES_BACK, Hold};
 use hardwood_kernel::journal::LEAST;
 use hardwood_kernel::tree::{At, Db, Error, MOVES};
 use hardwood_sim::Sim;
-use hardwood_sim::machine::{Machine, Process};
+use hardwood_sim::machine::{Machine, Name, Process};
 
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u64 = 4096;
@@ -354,7 +354,7 @@ fn a_step_is_a_commit_that_maintains() {
 }
 
 /// A checkpoint takes a step; but not in a process whose last cut the system refused, since no cut would give back what
-/// it moves. The simulated file cuts nothing short.
+/// it moves.
 #[test]
 fn a_checkpoint_takes_a_step_unless_the_last_cut_was_refused() {
     let newest = |hold: &mut Hold<Process>| {
@@ -370,7 +370,12 @@ fn a_checkpoint_takes_a_step_unless_the_last_cut_was_refused() {
     let (mut hold, _) = held_with_a_hole(&machine, true);
     let before = newest(&mut hold);
     assert!(hold.tree().ceiling().is_some());
+    // The data file's next call is the cut, and it is refused.
+    let long = machine.bytes(Name::Data).expect("it is there").len();
+    machine.refuse_after(|name| name == Name::Data, Some(0));
     hold.give_back(GIVES_BACK).expect("it gives back");
+    assert!(!machine.is_to_refuse());
+    assert_eq!(machine.bytes(Name::Data).expect("it is there").len(), long, "the cut was refused");
     hold.checkpoint().expect("it is taken");
     assert_eq!(newest(&mut hold), before, "no step was committed");
 }
