@@ -1,7 +1,7 @@
 //! The tree over the simulated file, against an ordered map: what is read is what was put, at every commit and
 //! in the write that is open, through leaves and branches that split.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use hardwood_format::seq::Seq;
@@ -885,6 +885,138 @@ fn a_write_that_spills_reads_and_commits_the_same() {
     db.forget();
     assert_eq!(db.verify(Seq::NONE), Ok(()));
     assert_eq!(db.count(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(32));
+}
+
+/// The pages the file's log says were written since it was last forgotten.
+fn written(db: &Db<Sim>) -> BTreeSet<u64> {
+    let mut pages = BTreeSet::new();
+    for (asked, _) in db.store().file().log() {
+        if let hardwood_sim::Asked::Write { at, bytes } = asked
+            && !bytes.is_empty()
+        {
+            pages.extend(at / 4096..=(at + bytes.len() as u64 - 1) / 4096);
+        }
+    }
+    pages
+}
+
+/// A write spills once what it has in memory passes the bound, and not while it is at it: with a bound of two pages, five
+/// rows of a thousand bytes are counted at two pages and stay, and ten at three spill.
+#[test]
+fn a_write_at_its_bound_does_not_spill_and_one_past_it_does() {
+    let mut db = made(Sim::new());
+    db.set_bound(2);
+    db.begin().expect("no write is open");
+    // A row is four bytes of key and a thousand of value: five bring 5,020 bytes, past the page a count waits for.
+    for n in 0..5_u32 {
+        db.put(b"t", &n.to_be_bytes(), &[n as u8; 1000]).expect("it is put");
+    }
+    assert_eq!(db.held_pages(), 2);
+    assert!(db.spilled_pages().is_empty(), "a write at its bound spilled");
+    for n in 5..10_u32 {
+        db.put(b"t", &n.to_be_bytes(), &[n as u8; 1000]).expect("it is put");
+    }
+    assert!(!db.spilled_pages().is_empty(), "a write past its bound did not spill");
+    db.commit().expect("it is committed");
+    assert_eq!(db.count(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(10));
+}
+
+/// A spill takes its pages in runs as a commit does, a run for its pages that go one at a time and one for each value of
+/// several pages: in a file with nothing free, the file grows by the pages the spill wrote and by nothing it did not,
+/// and nothing is left free.
+#[test]
+fn a_spill_takes_from_the_end_of_the_file_what_it_writes_and_no_more() {
+    let mut db = made(Sim::new());
+    let end = db.store().end();
+    db.set_bound(2);
+    db.begin().expect("no write is open");
+    for n in 0..4_u32 {
+        db.put(b"t", &n.to_be_bytes(), &[n as u8; 1000]).expect("it is put");
+    }
+    assert!(db.spilled_pages().is_empty());
+    // Three pages of value bring the write past its bound.
+    db.store_mut().file_mut().forget_log();
+    db.put(b"t", b"big", &[9; 3 * 4096 - 100]).expect("it is put");
+    let written = written(&db);
+    assert!(written.len() >= 4, "it spilled the value and a leaf: {written:?}");
+    assert_eq!(db.store().end() - end, written.len() as u64, "the file grew by more than was written: {written:?}");
+    assert_eq!(db.spilled_pages().len(), written.len(), "a page is the write's that it did not write");
+    assert_eq!(db.space().free().count(), 0, "a run was taken and not filled");
+    db.commit().expect("it is committed");
+    assert_eq!(db.get(At::Newest, b"t", b"big"), Ok(Some(vec![9; 3 * 4096 - 100])));
+}
+
+/// A spill with free extents to take puts its pages that go one at a time into them, as a commit does: nothing past the
+/// end of the file, and only pages it writes are the write's.
+#[test]
+fn a_spill_puts_its_single_pages_into_the_free_extents_it_takes() {
+    let mut db = made(Sim::new());
+    db.begin().expect("no write is open");
+    for n in 0..60_u32 {
+        db.put(b"old", &n.to_be_bytes(), &[n as u8; 1000]).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    db.begin().expect("no write is open");
+    assert_eq!(db.drop_tree(b"old"), Ok(true));
+    db.commit().expect("it is committed");
+    // A commit that frees what was dropped.
+    db.begin().expect("no write is open");
+    db.put(b"x", b"k", b"v").expect("it is put");
+    db.commit().expect("it is committed");
+    let free: u64 = db.space().free().map(|(_, pages)| pages).sum();
+    let end = db.store().end();
+    db.set_bound(2);
+    db.begin().expect("no write is open");
+    db.store_mut().file_mut().forget_log();
+    for n in 0..10_u32 {
+        db.put(b"t", &n.to_be_bytes(), &[n as u8; 1000]).expect("it is put");
+    }
+    let written = written(&db);
+    assert!(free >= 4 && !written.is_empty(), "{free} pages free, {written:?} written");
+    assert_eq!(db.store().end(), end, "a spill with {free} pages free grew the file: {written:?}");
+    assert_eq!(db.spilled_pages().len(), written.len(), "a page is the write's that it did not write");
+    db.commit().expect("it is committed");
+    assert_eq!(db.count(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(10));
+}
+
+/// What a checkpointer writes again is what it does not vouch for: of a commit after the last it vouches for, nothing,
+/// not the pages of its trees nor what it says of the space; of those up to it, every page the newest commit reaches.
+#[test]
+fn what_is_written_again_is_what_is_not_vouched_for_and_nothing_else() {
+    let mut db = made(Sim::new());
+    // Each commit's number, and the pages its commit wrote.
+    let mut commits = Vec::new();
+    for (n, tree) in [(0_u32, &b"old"[..]), (1, b"t"), (2, b"u")] {
+        db.begin().expect("no write is open");
+        if n == 1 {
+            assert_eq!(db.drop_tree(b"old"), Ok(true));
+        }
+        for k in 0..40_u32 {
+            db.put(tree, &k.to_be_bytes(), &[n as u8; 300]).expect("it is put");
+        }
+        db.store_mut().file_mut().forget_log();
+        db.commit().expect("it is committed");
+        commits.push((db.seq(At::Newest).expect("it is read"), written(&db)));
+    }
+    let space = db.space_of(At::Newest).expect("it is read").expect("the newest commit says what is free");
+    let space: BTreeSet<u64> = (space.page.get()..space.page.get() + space.len.div_ceil(4096)).collect();
+    let again = |db: &mut Db<Sim>, to: Seq| {
+        db.store_mut().file_mut().forget_log();
+        db.write_again(Seq::NONE, to).expect("it is written again");
+        written(db)
+    };
+    let ((second, wrote_second), (newest, wrote_newest)) = (&commits[1], &commits[2]);
+    assert_eq!(again(&mut db, Seq::NONE), BTreeSet::new(), "everything is vouched for");
+    let all = again(&mut db, *newest);
+    assert!(space.is_subset(&all) && wrote_newest.is_subset(&all), "{all:?}: the newest commit wrote {wrote_newest:?}");
+    let before = again(&mut db, *second);
+    // What the second commit wrote and the newest still reaches is written again, and nothing of the newest.
+    let reached: BTreeSet<u64> = wrote_second.intersection(&all).copied().collect();
+    assert!(
+        !reached.is_empty() && reached.is_subset(&before),
+        "{before:?}: the second wrote {reached:?} still reached"
+    );
+    assert!(before.is_disjoint(wrote_newest), "{before:?}: the newest commit wrote {wrote_newest:?}");
 }
 
 /// A tree of three levels cut down to the rows of one leaf, then spilled: the branches over that leaf give way as
