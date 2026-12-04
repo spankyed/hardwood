@@ -10,7 +10,7 @@ use hardwood_format::journal::{Kind, Op};
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold, Loading};
 use hardwood_kernel::journal::{Journal, LEAST};
-use hardwood_kernel::system::System;
+use hardwood_kernel::system::{File, System};
 use hardwood_kernel::tracked::Ranges;
 use hardwood_kernel::tree::{self, At, Layout, Planted};
 use hardwood_sim::machine::{Machine, Process};
@@ -407,7 +407,7 @@ fn a_tree_planted_has_changed_since_every_commit_before_its_plant() {
     let (seq, within) = one
         .transact(|db| {
             db.plant(b"t", &planted)?;
-            db.changed_since(At::Newest, b"t", &all, after_load)
+            db.changed_since(At::Writing, b"t", &all, after_load)
         })
         .expect("it is planted");
     assert!(within, "in the write that plants it");
@@ -453,4 +453,20 @@ fn a_load_begun_before_any_commit_is_planted_by_the_first() {
     let (_, planted) = loaded(&mut one, &rows);
     plant(&mut one, b"t", &planted.expect("it has rows")).expect("it is planted");
     assert!(read(&mut one, b"t") == Some(rows));
+}
+
+/// A load whose pages are not what it wrote by the time it is sealed is refused its seal, and its leases go with it.
+#[test]
+fn a_load_whose_pages_are_not_what_it_wrote_is_refused_its_seal() {
+    let machine = Machine::new();
+    let mut one = made(&machine);
+    let mut loading = one.begin_load(Layout::default()).expect("the layout is sound");
+    for (key, value) in &rows(11, 3000, 0) {
+        one.load(&mut loading, key, value).expect("it is loaded");
+    }
+    // The first page it filled, written over behind its back.
+    let (_, _, (first, _)) = one.lock_file().leases().next().expect("it leased");
+    let mut data = machine.process().data().expect("it is there");
+    data.write(first * PAGE + 100, &[0xEE; 64]).expect("it is written");
+    assert!(one.loaded(&mut loading).is_err());
 }

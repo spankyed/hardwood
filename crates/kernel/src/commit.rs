@@ -1193,7 +1193,7 @@ impl<S: System> Hold<S> {
     ///
     /// [`tree::Error::FieldUnsound`] for a layout no tree may have.
     pub fn begin_load(&mut self, layout: tree::Layout) -> Result<Loading, Error> {
-        let stamp = self.lock.committed().max(Seq::new(0, 1));
+        let stamp = self.lock.committed();
         Ok(Loading { load: tree::Load::new(layout, stamp)?, leases: Vec::new() })
     }
 

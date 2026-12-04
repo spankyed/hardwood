@@ -439,6 +439,22 @@ mod tests {
         }
     }
 
+    /// What a load writes past what it was given is refused, and none of it goes where it was not given room: a write
+    /// is counted before it is made, and this is what holds if the count falls short.
+    #[test]
+    fn a_load_writes_nothing_past_what_it_was_given() {
+        let mut db = Db::create(Memory::default(), SIZE as u32, *b"a database's own").expect("it is made");
+        let first = db.leasable(10);
+        db.hold_out(&[(first, 10)]).expect("it is held out");
+        let mut load = Load::new(Layout::default(), Seq::new(0, 1)).expect("the layout is sound");
+        load.give((first, 1));
+        let rows: Vec<Row> = alloc::vec![(b"k".to_vec(), Value::Here(alloc::vec![7; 9000]))];
+        let (stamp, layout) = (load.stamp, load.layout);
+        let written = db.filled(&mut load, |db| db.write_leaves(&rows, &[], stamp, layout, true));
+        assert!(matches!(written, Err(Error::NoRoom { .. })), "{written:?}");
+        assert_eq!(load.pages(), 0);
+    }
+
     /// Rows that fill a leaf to its last byte are one leaf; with one byte more they are two.
     #[test]
     fn rows_that_fill_a_leaf_to_its_last_byte_are_one_leaf() {
