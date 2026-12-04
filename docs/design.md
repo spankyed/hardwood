@@ -312,9 +312,16 @@ A retained root is a named, durable pin on one snapshot, and it reports how many
   - A hole is punched through a lease: the extent is leased as a value's is, punched outside the writer lock, and the lease ended. Only what is free is leased, and not what waits, which a reader or a fall back reads yet. A process killed inside the call that punches, or inside one that fills, has its lease ended by whoever finds its own lock free, and the system lets that lock go only once no thread of the process is in a call: so the call is over, whole or not, before another is given the extent. Nothing asynchronous is asked of the system, which could outlive the process that asked.
   - The file is cut short under the writer lock, no lower than what is leased. Outside the lock, what is put past where it is cut is cut off with it.
   - The file grows under the writer lock alone. To grow it is to read its length and set it longer, and set after another process grew it further it is cut short: a fill that grew it would cut off a commit's page. So a lease past its end grows it as it is taken. Its length and how far space has been given out are not the same once it has been cut, and whoever takes space past its end grows it.
-- At a checkpoint, free extents over a threshold are hole-punched: `fallocate` with `PUNCH_HOLE` on Linux, `F_PUNCHHOLE` on APFS, a sparse-file zero range on Windows. Only pages no holder can read are punched.
+  - A process takes how long the file is in each turn it has the writer lock, since another may have cut it short.
+- **At a checkpoint, once it is published**, what is free is given back where 256 pages of it or more lie together (`GIVES_BACK`): fewer are left to be used again, since what is cut off a file that grows is grown again.
+  - The free pages that end what has been given out are cut off, under the writer lock, no lower than what is leased.
+  - Each other such extent is leased, largest first, as far as the file goes and taking no more than half the lease entries. It is punched outside the lock, and the leases are ended in one turn: `fallocate` with `PUNCH_HOLE` on Linux, `F_PUNCHHOLE` on APFS, a sparse-file zero range on Windows.
+  - What a commit stops using is free once no checkpoint a recovery may start from reads it, so a delete is given back at a later checkpoint than the one it forces.
+  - What the system will not do is no error: a file not cut short, or a hole not punched, is free still.
+  - A checkpoint that does not wait for the writer lock, as a close's does, gives back nothing where another holds the lock. It only cuts, and punches no hole, since a hole's lease is ended under the lock and that would be waited for.
+  - A free extent is punched again at each checkpoint while it stays free: a hole punched in a hole costs the call and nothing else.
 - An incremental vacuum moves a few pages per commit from the file's tail into holes, then truncates. Copy-on-write makes a move an ordinary write.
-- Punching under a live mapping is documented for Linux only. On macOS and Windows it is tested before it is enabled; the vacuum works without it.
+- The data file is read and written with `pread` and `pwrite` today, so nothing maps what is punched. Punching under a live mapping is documented for Linux only. On macOS and Windows it is tested before the map is used; the vacuum works without it.
 
 **Savepoints**
 
