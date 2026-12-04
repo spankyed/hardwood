@@ -1,20 +1,19 @@
-//! The kernel on the real system, killed with `SIGKILL` at each of its calls of the system in turn: in a commit, a
+//! The kernel on the real system, killed at each of its calls of the system in turn: in a commit, a
 //! commit larger than a journal record, a checkpoint, a sync, and the recovery of what the last death left; alone,
 //! and with other processes waiting on it. Whatever step it dies at, nothing is left that a person must clear: the
 //! next process opens the database by itself, finds every commit that was acknowledged and no part of one that was
 //! not, and the processes that were waiting go on.
 //!
 //! The kernel is not stopped at a step by a hook of its own. The helper (`hardwood-dies`) makes its calls of the
-//! system through a wrapper that counts them (`src/dying.rs`) and sends itself `SIGKILL` at the one numbered; one
+//! system through a wrapper that counts them (`src/dying.rs`) and kills itself at the one numbered; one
 //! run of the helper that never dies says how many calls a whole life makes, and the probe kills at each.
 
-#![cfg(unix)]
-
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
+
+use hardwood_probes::dying::killed;
 
 /// A run of the helper, killed if the probe ends before it does.
 struct Helper {
@@ -90,7 +89,8 @@ impl Drop for Helper {
     }
 }
 
-/// A directory of the probe's own, empty.
+/// A directory of the probe's own, empty. Each death has one of its own, since a system may take a while to let go
+/// of the files of a process that was killed, and one that is open is not deleted on Windows.
 fn fresh(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&dir);
@@ -110,11 +110,11 @@ fn acked(lines: &[String]) -> Vec<u64> {
         .collect()
 }
 
-/// A life killed at call `n`: it was killed by `SIGKILL`, or it ended well having made fewer calls. Say whether it
+/// A life killed at call `n`: it was killed, or it ended well having made fewer calls. Say whether it
 /// died, and the keys it acknowledged first.
 fn life(dir: &Path, n: u64) -> (bool, Vec<u64>) {
     let (status, lines) = Helper::start(&["life", text(dir), &n.to_string()]).end();
-    let died = status.signal() == Some(libc::SIGKILL);
+    let died = killed(status);
     assert!(died || status.success(), "the life killed at {n} ended with {status}, having said {lines:?}");
     assert_eq!(died, !lines.iter().any(|line| line.starts_with("done")), "at {n}: {lines:?}");
     (died, acked(&lines))
@@ -152,7 +152,7 @@ fn the_kernel_killed_at_each_call_and_its_recovery_killed_at_each_leave_nothing_
     let whole = calls_of_a_life();
     let (mut first_deaths, mut second_deaths) = (0, 0);
     for n in 0.. {
-        let dir = fresh("kill-alone");
+        let dir = fresh(&format!("kill-alone-{n}"));
         // The first life makes the database and dies at call n; the second recovers what it left, and dies at its
         // own call n, which for the first calls is a step of that recovery.
         let (died, mut acknowledged) = life(&dir, n);
@@ -175,7 +175,7 @@ fn the_kernel_killed_at_each_call_and_its_recovery_killed_at_each_leave_nothing_
 fn the_kernel_killed_at_each_call_with_others_waiting_leaves_them_to_go_on() {
     let mut deaths = 0;
     for n in 0.. {
-        let dir = fresh("kill-waiting");
+        let dir = fresh(&format!("kill-waiting-{n}"));
         let (made, mut acknowledged) = life(&dir, u64::MAX);
         assert!(!made);
         // One waits to commit, for the writer lock if the life holds it; one waits to hear a commit.
@@ -185,7 +185,7 @@ fn the_kernel_killed_at_each_call_with_others_waiting_leaves_them_to_go_on() {
         hearer.tell();
         committer.tell();
         let (status, lines) = dying.end();
-        let died = status.signal() == Some(libc::SIGKILL);
+        let died = killed(status);
         assert!(died || status.success(), "the life killed at {n} ended with {status}, having said {lines:?}");
         acknowledged.extend(acked(&lines));
         acknowledged.extend(acked(&committer.finish()));

@@ -350,9 +350,7 @@ const CLAIMS: &[Claim] = &[
         "A process killed at any step of commit, checkpoint or recovery, with others waiting, leaves nothing a person \
          must clear, on Linux, macOS and Windows.",
         &[by(2, Os)],
-    )
-    // The kernel runs on Unix so far (`hardwood-sys`): Windows is owed before the gate of stage 2.
-    .only_where("unix", Some(2)),
+    ),
     // Reads that know what they read.
     claim(
         "tracked.misses-nothing",
