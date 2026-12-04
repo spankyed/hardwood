@@ -423,6 +423,27 @@ fn a_checkpoint_that_does_not_wait_takes_no_step() {
     assert!(hold.tree().ceiling().is_some(), "one is still to be taken");
 }
 
+/// A checkpoint with no step to take begins no write: after a recovery, whose session's epoch is begun by its first
+/// write, the epoch is still to be begun and nothing more is committed.
+#[test]
+fn a_checkpoint_with_no_step_to_take_begins_no_write() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE as u32, WHICH, LEAST, 1).expect("it is made");
+    let (last, ()) = hold
+        .transact(|db| (0..200_u32).try_for_each(|key| db.put(b"t", &key.to_be_bytes(), &[7; 1800]).map(|_| ())))
+        .expect("it is committed");
+    assert_eq!(hold.sync(), Ok(last));
+    drop(hold);
+    machine.restart(0);
+    let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+    let pending = opened.lock_file().pending_epoch();
+    assert!(pending.is_some());
+    assert_eq!(opened.tree().ceiling(), None);
+    assert!(opened.checkpoint().expect("it is taken").is_some(), "it is published");
+    assert_eq!(opened.lock_file().committed(), last);
+    assert_eq!(opened.lock_file().pending_epoch(), pending, "no write began the epoch");
+}
+
 /// The ceiling is the lowest page with no more than a step's pages past it that are not free: exactly as many lie past
 /// it, and one more past the page before it.
 #[test]
