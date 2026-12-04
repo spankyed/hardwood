@@ -817,6 +817,25 @@ impl File for Descriptor {
         state.file(self.at).file.grow(len)
     }
 
+    /// A punch is one call to the system: a process that dies in it has punched all of it or none.
+    fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
+        let mut state = self.machine.state();
+        state.counted(self.at, crate::Call::Punch);
+        state.file(self.at).file.punch(at, len)
+    }
+
+    fn cut(&mut self, len: u64) -> Result<(), Fault> {
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
+        let mut state = self.machine.state();
+        state.counted(self.at, crate::Call::Cut);
+        state.file(self.at).file.cut(len)
+    }
+
     /// A sync that fails is told to the descriptor that asked and to every other open then, each once: a
     /// descriptor that syncs after a failure it has not been told of is told of it, whatever its own sync did.
     fn sync(&mut self) -> Result<(), Fault> {

@@ -137,15 +137,21 @@ pub trait File {
         Ok(())
     }
 
-    /// Make the file `len` bytes long, which is no more than it has: what was past them is gone.
+    /// Make the file `len` bytes long, which is no more than it has: what was past them is gone. Cut to the length it
+    /// has, it is as it was, and that is no fault, as a grow to it is none.
     ///
     /// # Errors
     ///
     /// [`Fault::Shrinks`] if the file is never made shorter, as here, and it is then as long as it was: a system that
-    /// can cut a file short does that instead. [`Fault::PastTheEnd`] if `len` is more than the file has. [`Fault::Io`]
-    /// if the system could not.
+    /// can cut a file short does that instead. [`Fault::PastTheEnd`] if `len` is more than the file has, here too.
+    /// [`Fault::Io`] if the system could not.
     fn cut(&mut self, len: u64) -> Result<(), Fault> {
-        Err(Fault::Shrinks { len, file: self.len() })
+        let file = self.len();
+        match len.cmp(&file) {
+            core::cmp::Ordering::Greater => Err(Fault::PastTheEnd { at: len, len: 0, file }),
+            core::cmp::Ordering::Equal => Ok(()),
+            core::cmp::Ordering::Less => Err(Fault::Shrinks { len, file }),
+        }
     }
 
     /// Put on the medium everything written to the file before this call.

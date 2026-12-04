@@ -1,7 +1,7 @@
 //! The simulated file keeps the seam's contract, records what was asked of it, and refuses as it is told to.
 
 use hardwood_kernel::system::{Fault, File};
-use hardwood_sim::{Asked, Call, EIO, Refusing, Sim, contract};
+use hardwood_sim::{Asked, Call, EIO, Refusing, SECTOR, Sim, contract};
 
 #[test]
 fn the_simulated_file_keeps_the_seam_s_contract() {
@@ -152,6 +152,10 @@ enum How {
     GrowsDirty,
     /// A refused read has filled its buffer first.
     FillsThenRefuses,
+    /// A punch leaves its last byte as it was.
+    PunchesShort,
+    /// A cut says it was done and leaves the file as long as it was.
+    CutsNothing,
 }
 
 impl File for Wrong {
@@ -191,6 +195,20 @@ impl File for Wrong {
         Ok(())
     }
 
+    fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
+        match self.how {
+            How::PunchesShort if len > 1 && at + len <= self.len() => self.sim.punch(at, len - 1),
+            _ => self.sim.punch(at, len),
+        }
+    }
+
+    fn cut(&mut self, len: u64) -> Result<(), Fault> {
+        match self.how {
+            How::CutsNothing if len <= self.len() => Ok(()),
+            _ => self.sim.cut(len),
+        }
+    }
+
     fn sync(&mut self) -> Result<(), Fault> {
         self.sim.sync()
     }
@@ -198,7 +216,9 @@ impl File for Wrong {
 
 #[test]
 fn the_check_of_the_contract_finds_a_system_that_breaks_it() {
-    for how in [How::DropsAByte, How::ReadsShort, How::GrowsDirty, How::FillsThenRefuses] {
+    for how in
+        [How::DropsAByte, How::ReadsShort, How::GrowsDirty, How::FillsThenRefuses, How::PunchesShort, How::CutsNothing]
+    {
         let found = (1..=20).any(|seed| {
             let wrong = Wrong { sim: Sim::new(), how };
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| contract::holds_for(wrong, seed, 300))).is_err()
@@ -221,4 +241,45 @@ fn one_call_is_refused_by_how_many_come_before_it_whatever_kind_it_is() {
     sim.refuse_after(Some(0));
     sim.refuse_after(None);
     assert_eq!(sim.grow(32), Ok(()));
+}
+
+/// A punch and a cut are recorded as asked. A refused cut has done nothing; a refused punch has zeroed some of its
+/// sectors and left the rest, and across seeds some of each.
+#[test]
+fn a_refused_cut_does_nothing_and_a_refused_punch_zeroes_some_of_its_sectors() {
+    let mut sim = Sim::new();
+    sim.grow(8 * SECTOR as u64).expect("it grows");
+    sim.write(0, &[7; 8 * SECTOR]).expect("it is written");
+    sim.forget_log();
+    sim.refuse_next(Call::Cut);
+    assert_eq!(sim.cut(SECTOR as u64), Err(Fault::Io(EIO)));
+    assert_eq!(sim.len(), 8 * SECTOR as u64);
+    assert_eq!(
+        sim.cut(9 * SECTOR as u64),
+        Err(Fault::PastTheEnd { at: 9 * SECTOR as u64, len: 0, file: 8 * SECTOR as u64 })
+    );
+    assert_eq!(
+        sim.punch(4 * SECTOR as u64, 5 * SECTOR as u64),
+        Err(Fault::PastTheEnd { at: 4 * SECTOR as u64, len: 5 * SECTOR as u64, file: 8 * SECTOR as u64 })
+    );
+    assert_eq!(sim.bytes(), &[7; 8 * SECTOR][..], "a punch past the end does nothing");
+    let log: Vec<_> = sim.log().into_iter().map(|(asked, _)| asked).collect();
+    assert_eq!(log[0], Asked::Cut { len: SECTOR as u64 });
+    assert_eq!(log[2], Asked::Punch { at: 4 * SECTOR as u64, len: 5 * SECTOR as u64 });
+    assert_eq!(sim.asked(Call::Cut), (2, 2));
+    let (mut zeroed, mut kept) = (false, false);
+    for seed in 0..16 {
+        let mut sim = Sim::new();
+        sim.grow(8 * SECTOR as u64).expect("it grows");
+        sim.write(0, &[7; 8 * SECTOR]).expect("it is written");
+        sim.draw_from(seed);
+        sim.refuse_next(Call::Punch);
+        assert_eq!(sim.punch(0, 8 * SECTOR as u64), Err(Fault::Io(EIO)));
+        for sector in sim.bytes().chunks(SECTOR) {
+            assert!(sector == [0; SECTOR] || sector == [7; SECTOR], "a sector is zeroed whole or left");
+            zeroed |= sector == [0; SECTOR];
+            kept |= sector == [7; SECTOR];
+        }
+    }
+    assert!(zeroed && kept);
 }
