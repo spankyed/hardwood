@@ -471,6 +471,7 @@ impl Drawn {
             Kind::Rename => Op::Rename { from: tree, to: self.name() },
             Kind::Swap => Op::Swap { one: tree, other: self.name() },
             Kind::Put => Op::Put { tree, key, value },
+            Kind::Append => Op::Append { tree, key, bytes: value },
             Kind::InsertIfAbsent => Op::InsertIfAbsent { tree, key, value },
             Kind::CompareAndPut => {
                 let expected = (self.below(2) == 0).then(|| self.key());

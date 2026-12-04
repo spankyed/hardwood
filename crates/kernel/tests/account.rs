@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use hardwood_format::branch::Branch;
+use hardwood_format::head::Head;
 use hardwood_format::leaf::{Leaf, Part};
 use hardwood_format::page::{self, Kind};
 use hardwood_format::seq::Seq;
@@ -37,6 +38,12 @@ impl Drawn {
             return [vec![b'L'; shared], number.into_bytes()].concat();
         }
         [&b"key/"[..], number.as_bytes()].concat()
+    }
+
+    /// Bytes to append: mostly a few, and one time in ten some pages' worth.
+    fn appended(&mut self) -> Vec<u8> {
+        let len = if self.below(10) == 0 { 1000 + self.below(9000) } else { 1 + self.below(300) };
+        (0..len).map(|_| self.below(256) as u8).collect()
     }
 
     /// A value of up to `most` bytes; one in thirty is too big for a cell, and takes pages of its own.
@@ -85,7 +92,22 @@ fn under(file: &[u8], (number, checksum): (PageNumber, u32), level: u8, is_catal
     let header = page::Header::read(bytes).expect("it has a header");
     into.push((number.get(), header.stamp));
     let mut spilled = |part: &Part<'_>| {
-        if let Some(spill) = part.rest {
+        let Some(spill) = part.rest else { return };
+        if spill.head {
+            // A value appended to: its head, and the runs the head lists.
+            let at = spill.page.get() as usize * PAGE;
+            let head = Head::read(&file[at..at + PAGE]).expect("it is a head");
+            assert_eq!(
+                (head.len(), head.hash()),
+                (spill.len, spill.hash),
+                "the head at {} is the value's",
+                spill.page.get()
+            );
+            into.push((spill.page.get(), header.stamp));
+            for run in head.runs() {
+                into.extend((run.page.get()..run.page.get() + run.pages).map(|page| (page, header.stamp)));
+            }
+        } else {
             let pages = spill.len.div_ceil(PAGE as u64);
             into.extend((spill.page.get()..spill.page.get() + pages).map(|page| (page, header.stamp)));
         }
@@ -216,7 +238,7 @@ fn same(db: &mut Db<Sim>, at: At, trees: &Trees, refusals: &mut u32, said: &str)
     }
 }
 
-/// Puts, deletes, ranges deleted, trees dropped, swapped and named again, committed every so often, with
+/// Puts, appends, deletes, ranges deleted, trees dropped, swapped and named again, committed every so often, with
 /// commits held and let go, and for some seeds a system that refuses one call in three hundred. After every
 /// commit and every hold let go, every page is accounted for; a commit's pages are where free space was or
 /// past the end, in one run when a free extent held them; and what a held commit reads is what it was.
@@ -248,6 +270,7 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
         let mut held: BTreeMap<u64, Trees> = BTreeMap::new();
         let (mut in_one, mut in_more, mut reused, mut let_go, mut dropped_most) = (0, 0, 0u64, 0, 0);
         let mut spilled_commits = 0;
+        let mut appended = 0;
         db.begin().expect("no write is open");
         for step in 0..6000 {
             let said = format!("seed {seed}, step {step}");
@@ -378,6 +401,19 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
                     }
                     db.begin().expect("no write is open");
                 }
+                rest if rest % 4 == 1 => {
+                    // A few keys appended to over and over, so that their values grow over many commits and are
+                    // put again, deleted and carried between them; and now and then any key, whose value may have been
+                    // put whole in pages of its own.
+                    let key = if drawn.below(8) == 0 { key } else { format!("grow/{}", drawn.below(6)).into_bytes() };
+                    let bytes = drawn.appended();
+                    let answered = asked(&mut db, &mut refusals, |db| db.append(name, &key, &bytes));
+                    let rows = now.entry(name.to_vec()).or_default();
+                    let had = rows.contains_key(&key);
+                    rows.entry(key).or_default().extend_from_slice(&bytes);
+                    assert_eq!(answered, Ok(had), "{said}: whether what was appended to was there");
+                    appended += 1;
+                }
                 rest if rest % 4 == 0 => {
                     let was = asked(&mut db, &mut refusals, |db| db.delete(name, &key)).expect("a write is open");
                     let had = now.get_mut(name).is_some_and(|rows| rows.remove(&key).is_some());
@@ -419,6 +455,7 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
             "seed {seed}: {in_one} commits in one run, {in_more} in more, {reused} pages used again, {let_go} holds let go"
         );
         assert!(refusals > 5 || !refusing, "seed {seed}: {refusals} refusals");
+        assert!(appended > 1000, "seed {seed}: {appended} appends");
         eprintln!(
             "account: seed {seed}: {in_one} commits in one run of free space and {in_more} in more, {reused} pages used again, {let_go} holds let go, {dropped_most} subtrees waiting at most, {refusals} refusals, {} pages",
             db.store().end()

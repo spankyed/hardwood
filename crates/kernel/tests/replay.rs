@@ -39,7 +39,7 @@ fn write(db: &mut Db<Sim>, drawn: &mut Drawn, ops: usize) {
     let names: [&[u8]; 3] = [b"a", b"b", b"c"];
     for _ in 0..ops {
         let tree = names[drawn.below(3) as usize];
-        match drawn.below(20) {
+        match drawn.below(23) {
             0..=9 => {
                 let len = drawn.below(300) as usize;
                 let value: Vec<u8> = (0..len).map(|at| (at as u64 * 7 + drawn.below(3)) as u8).collect();
@@ -67,8 +67,14 @@ fn write(db: &mut Db<Sim>, drawn: &mut Drawn, ops: usize) {
             18 => {
                 let _ = db.swap(tree, names[drawn.below(3) as usize]);
             }
-            _ => {
+            19 => {
                 let _ = db.insert_if_absent(tree, &key(drawn.below(400)), b"if absent").expect("a write is open");
+            }
+            _ => {
+                // A few keys appended to, in pieces of a few bytes and of a few pages, over commits.
+                let len = if drawn.below(5) == 0 { 2000 + drawn.below(7000) } else { 1 + drawn.below(200) };
+                let bytes: Vec<u8> = (0..len).map(|at| (at * 13 + drawn.below(5)) as u8).collect();
+                let _ = db.append(tree, &key(drawn.below(6)), &bytes).expect("a write is open");
             }
         }
     }

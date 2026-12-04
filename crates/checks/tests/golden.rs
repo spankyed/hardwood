@@ -60,10 +60,10 @@ fn page_number(number: u64) -> PageNumber {
 // holds: format.golden
 #[test]
 fn the_bytes_of_the_data_file_s_header() {
-    assert_eq!(VERSION, 3, "these bytes are of version 3: a change of format changes them and the version");
+    assert_eq!(VERSION, 4, "these bytes are of version 4: a change of format changes them and the version");
     let mut bytes = [0_u8; 36];
     put(&mut bytes, 0, b"hardwood");
-    put(&mut bytes, 8, &[3, 0, 0, 0]); // version 3
+    put(&mut bytes, 8, &[4, 0, 0, 0]); // version 4
     put(&mut bytes, 12, &[0x00, 0x10, 0x00, 0x00]); // pages of 4096 bytes
     let database: [u8; 16] =
         [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF];
@@ -121,10 +121,16 @@ fn the_bytes_of_a_leaf() {
         Cell { key: Part::whole(b"a"), value: Part::whole(b"one") },
         Cell {
             key: Part::whole(b"b"),
-            value: Part { here: &[], rest: Some(Spill { len: 5000, page: page_number(7), hash: [0x11; 16] }) },
+            value: Part {
+                here: &[],
+                rest: Some(Spill { len: 5000, page: page_number(7), hash: [0x11; 16], head: false }),
+            },
         },
         Cell {
-            key: Part { here: &long, rest: Some(Spill { len: 10, page: page_number(9), hash: [0x22; 16] }) },
+            key: Part {
+                here: &long,
+                rest: Some(Spill { len: 10, page: page_number(9), hash: [0x22; 16], head: false }),
+            },
             value: Part::whole(b"v"),
         },
     ];
@@ -300,7 +306,7 @@ mod journal {
     fn the_bytes_of_a_segments_header() {
         let mut bytes = [0_u8; 44];
         put(&mut bytes, 0, b"hwjournl");
-        put(&mut bytes, 8, &[3, 0, 0, 0]); // version 3
+        put(&mut bytes, 8, &[4, 0, 0, 0]); // version 4
         // 12..16 zero
         put(&mut bytes, 16, &[0x5A; 16]); // the database
         put(&mut bytes, 32, &[7, 0, 0, 0, 0, 0, 0, 0]); // segment 7
@@ -384,6 +390,16 @@ mod journal {
         string(&mut ops, b"q");
         ops.push(8); // where epoch 3 ended: at place 41
         ops.extend_from_slice(&[3, 0, 0, 0, 41, 0, 0, 0]);
+        ops.push(9); // link: under "big" in t, a value of 5,000 bytes from page 12, hashing to 0x7C times sixteen
+        string(&mut ops, b"t");
+        string(&mut ops, b"big");
+        ops.extend_from_slice(&[0x88, 0x13, 0, 0, 0, 0, 0, 0]);
+        ops.extend_from_slice(&[12, 0, 0, 0, 0, 0]);
+        ops.extend_from_slice(&[0x7C; 16]);
+        ops.push(10); // append
+        string(&mut ops, b"t");
+        string(&mut ops, b"log");
+        string(&mut ops, b"more");
 
         let mut record = vec![0_u8; 40 + 24 + ops.len()];
         header(&mut record, 2, 4, [9, 0, 0, 0, 4, 0, 0, 0], [0x11; 16]);
@@ -404,6 +420,12 @@ mod journal {
             Op::Rename { from: b"x", to: b"y" },
             Op::Swap { one: b"p", other: b"q" },
             Op::Ended { epoch: 3, place: 41 },
+            Op::Link {
+                tree: b"t",
+                key: b"big",
+                value: super::Spill { len: 5_000, page: super::page_number(12), hash: [0x7C; 16], head: false },
+            },
+            Op::Append { tree: b"t", key: b"log", bytes: b"more" },
         ];
         let kind = Kind::Commit { seq: Seq::new(4, 10), content: [0x22; 16] };
         held(&record, kind, 4, Seq::new(4, 9), [0x11; 16], &ops);
@@ -479,7 +501,7 @@ mod journal {
         put(&mut record, 124, &[40, 0, 0, 0, 0, 0]); // from page 40
         put(&mut record, 130, &[0xCD; 16]); // which hash to this
         seal(&mut record);
-        let space = hardwood_format::leaf::Spill { len: 8192, page: page_number(40), hash: [0xCD; 16] };
+        let space = hardwood_format::leaf::Spill { len: 8192, page: page_number(40), hash: [0xCD; 16], head: false };
         let kind = Kind::Checkpoint {
             seq: Seq::new(2, 4),
             content: [0xAB; 16],

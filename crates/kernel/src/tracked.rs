@@ -189,7 +189,10 @@ pub fn dirty(done: &[Done]) -> Ranges {
     let mut ranges = Ranges::new();
     for done in done {
         match done {
-            Done::Put { tree, key, .. } | Done::Link { tree, key, .. } | Done::Delete { tree, key } => {
+            Done::Put { tree, key, .. }
+            | Done::Link { tree, key, .. }
+            | Done::Append { tree, key, .. }
+            | Done::Delete { tree, key } => {
                 ranges.key(tree, key);
             }
             Done::DeleteRange { tree, range } => ranges.range(tree, range.clone()),

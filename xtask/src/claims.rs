@@ -391,7 +391,9 @@ const CLAIMS: &[Claim] = &[
     },
     claim(
         "value.append-writes-its-tail",
-        "An append to a big value writes its new bytes and its last chunk, however large the value is.",
+        "An append to a value longer than a cell writes what it adds, the value's last page and a head, and now and \
+         then merges runs it wrote before: never the pages the value had before it was first appended to, and over \
+         many appends no more than twice the pages added times the logarithm of their number.",
         &[by(4, Sim)],
     ),
     // What elmdb needs, each done on the door the way its consumer would: what stands in for a consumer until

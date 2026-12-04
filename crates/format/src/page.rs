@@ -23,6 +23,8 @@ pub enum Kind {
     Leaf,
     /// Separators and the pages they lead to.
     Branch,
+    /// Where a value appended to lies ([`crate::head`]).
+    Head,
 }
 
 impl Kind {
@@ -30,6 +32,7 @@ impl Kind {
         match self {
             Kind::Leaf => 1,
             Kind::Branch => 2,
+            Kind::Head => 3,
         }
     }
 }
@@ -76,6 +79,7 @@ impl Header {
         let kind = match head[0] {
             1 => Kind::Leaf,
             2 => Kind::Branch,
+            3 => Kind::Head,
             other => return Err(Malformed::PageKind(other)),
         };
         if head[1] != 0 {

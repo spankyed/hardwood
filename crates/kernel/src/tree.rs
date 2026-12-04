@@ -63,7 +63,8 @@ use hardwood_format::branch::{self, Branch, Child};
 use hardwood_format::catalog;
 pub use hardwood_format::catalog::{Field, Layout};
 use hardwood_format::file::Database;
-use hardwood_format::hash::{Blake3, Hash128};
+use hardwood_format::hash::{Blake3, CHUNK, Hash128};
+use hardwood_format::head::{self, Head, Run};
 use hardwood_format::journal::Op;
 use hardwood_format::leaf::{self, Cell, Leaf, Limits, Part, Spill};
 use hardwood_format::page::{self, Kind};
@@ -171,11 +172,75 @@ fn lift_hashed(key: &[u8], value: &Hash128) -> u128 {
 }
 
 /// A row's value, in memory: its bytes, or, of one too long for a cell that the write has not changed, where it lies. It is
-/// read there when it is asked for, and carried from leaf to leaf without being read or written.
+/// read there when it is asked for, and carried from leaf to leaf without being read or written. Of one the write has
+/// appended to, what of it stays where it lies and what is new.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Value {
     Here(Bytes),
     There(Spill),
+    Grown(Rc<Grown>),
+}
+
+/// A value the write has appended to: the runs of it that stay where they lie, and its bytes after them, which the
+/// commit writes as a run of their own, with a head that lists them all (`format::head`).
+#[derive(Clone)]
+struct Grown {
+    /// Whole pages of the value as it was, in order. The first is never written again.
+    kept: Vec<Run>,
+    /// Its bytes after them: a copy of its last page if that was not full, and what was appended, and any runs that
+    /// were merged into them.
+    tail: Bytes,
+    /// How many bytes it is.
+    len: u64,
+    /// Its hash as it stands, to be given what is appended next.
+    hashing: Blake3,
+    /// What it hashes to.
+    hash: Hash128,
+}
+
+/// Two are the same value lying the same way: the hash as it is going is what the bytes say.
+impl PartialEq for Grown {
+    fn eq(&self, other: &Grown) -> bool {
+        (&self.kept, &self.tail, self.len, self.hash) == (&other.kept, &other.tail, other.len, other.hash)
+    }
+}
+
+impl Eq for Grown {}
+
+impl core::fmt::Debug for Grown {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Grown")
+            .field("kept", &self.kept)
+            .field("tail", &self.tail.len())
+            .field("len", &self.len)
+            .field("hash", &self.hash)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Grown {
+    /// Bytes that were nowhere but in memory, to be appended to.
+    fn of(bytes: &[u8]) -> Grown {
+        let mut hashing = Blake3::new();
+        hashing.update(bytes);
+        let hash = hashing.finish_128();
+        Grown { kept: Vec::new(), tail: bytes.to_vec(), len: bytes.len() as u64, hashing, hash }
+    }
+
+    /// `bytes` after it.
+    fn push(&mut self, bytes: &[u8]) {
+        self.tail.extend_from_slice(bytes);
+        self.hashing.update(bytes);
+        self.len += bytes.len() as u64;
+        self.hash = self.hashing.finish_128();
+    }
+
+    /// The runs it lies in once its tail lies at `tail`.
+    fn runs(&self, tail: PageNumber, size: usize) -> Vec<Run> {
+        let mut runs = self.kept.clone();
+        runs.push(Run { page: tail, pages: (self.tail.len() as u64).div_ceil(size as u64) });
+        runs
+    }
 }
 
 /// A row in memory.
@@ -190,11 +255,21 @@ impl Value {
         }
     }
 
+    /// How many bytes it is.
+    fn len(&self) -> u64 {
+        match self {
+            Value::Here(bytes) => bytes.len() as u64,
+            Value::There(spill) => spill.len,
+            Value::Grown(grown) => grown.len,
+        }
+    }
+
     /// How many bytes of it are in memory.
     fn in_memory(&self) -> usize {
         match self {
             Value::Here(bytes) => bytes.len(),
             Value::There(_) => Spill::BYTES,
+            Value::Grown(grown) => Spill::BYTES + grown.tail.len() + grown.kept.len() * 12,
         }
     }
 
@@ -203,6 +278,7 @@ impl Value {
         match self {
             Value::Here(bytes) => lift(key, bytes),
             Value::There(spill) => lift_hashed(key, &spill.hash),
+            Value::Grown(grown) => lift_hashed(key, &grown.hash),
         }
     }
 }
@@ -332,9 +408,14 @@ impl Tree {
 
     /// Whether a value of `len` bytes holds every field the tree keeps a summary of.
     fn takes(&self, len: u64) -> bool {
-        let holds = |field: Field| u64::from(field.at) + u64::from(field.width) <= len;
-        [self.layout.sum, self.layout.least_and_greatest].into_iter().flatten().all(holds)
+        takes(self.layout, len)
     }
+}
+
+/// Whether a value of `len` bytes holds every field a tree of `layout` keeps a summary of.
+fn takes(layout: Layout, len: u64) -> bool {
+    let holds = |field: Field| u64::from(field.at) + u64::from(field.width) <= len;
+    [layout.sum, layout.least_and_greatest].into_iter().flatten().all(holds)
 }
 
 /// A write that is open.
@@ -441,6 +522,15 @@ pub enum Done {
         /// The place of its last commit in the history.
         place: u32,
     },
+    /// Bytes put at the end of a key's value.
+    Append {
+        /// The tree.
+        tree: Bytes,
+        /// The key.
+        key: Bytes,
+        /// What was put at the end.
+        bytes: Bytes,
+    },
 }
 
 /// The name of the kernel's own tree of where each epoch ended. A name that begins with a zero byte is the
@@ -469,6 +559,7 @@ impl Done {
             Op::Swap { one, other } => Done::Swap { one: owned(one), other: owned(other) },
             Op::Ended { epoch, place } => Done::Ended { epoch, place },
             Op::Link { tree, key, value } => Done::Link { tree: owned(tree), key: owned(key), value },
+            Op::Append { tree, key, bytes } => Done::Append { tree: owned(tree), key: owned(key), bytes: owned(bytes) },
         })
     }
 
@@ -488,6 +579,7 @@ impl Done {
             Done::Swap { one, other } => Op::Swap { one, other },
             Done::Ended { epoch, place } => Op::Ended { epoch: *epoch, place: *place },
             Done::Link { tree, key, value } => Op::Link { tree, key, value: *value },
+            Done::Append { tree, key, bytes } => Op::Append { tree, key, bytes },
         }
     }
 }
@@ -579,8 +671,13 @@ struct Had {
     kept: BTreeSet<u64>,
     /// The pages their nodes in memory were read from.
     read: BTreeSet<u64>,
-    /// The first page of each value that lies in pages of its own and is carried on, unchanged.
+    /// The first page of each value that lies in pages of its own and is carried on, unchanged, or its head.
     carried: BTreeSet<u64>,
+    /// The runs of values the write appended to that stay where they lie: from the first page of each, how many of
+    /// its pages do. A run's last page may not, when it was the value's last and was not full.
+    runs: BTreeMap<u64, u64>,
+    /// The pages the write spilled.
+    spilled: BTreeSet<u64>,
 }
 
 /// What a commit stops using of the commit before it: pages, and subtrees that went whole, each the root as
@@ -1021,10 +1118,70 @@ impl<F: File> Db<F> {
         let len = usize::try_from(spill.len).map_err(|_| Malformed::OverLimit)?;
         // A length is what a page says, and memory is not taken on a page's word: the bytes are in the file or
         // they are not.
-        self.store.holds(spill.page, spill.len)?;
+        let (runs, _) = self.lying(spill)?;
         let mut bytes = vec![0; len];
-        self.store.read_spilled(spill.page, 0, &mut bytes)?;
+        self.read_runs(&runs, &mut bytes)?;
         if Blake3::of(&bytes) == spill.hash { Ok(bytes) } else { Err(Error::NotTheTree(Malformed::Reserved)) }
+    }
+
+    /// Fill `into` from `runs`, one after another: as many bytes as it is long.
+    fn read_runs(&mut self, runs: &[Run], into: &mut [u8]) -> Result<(), Error> {
+        let size = self.store.page_size() as u64;
+        let mut at = 0;
+        for run in runs {
+            let take = usize::try_from(run.pages * size).unwrap_or(usize::MAX).min(into.len() - at);
+            self.store.read_spilled(run.page, 0, &mut into[at..at + take])?;
+            at += take;
+        }
+        Ok(())
+    }
+
+    /// Where a value that lies in pages of its own lies, in runs the file holds: one, or as its head says. Of one with a
+    /// head, also its hash as it was before its last chunk, to be given that chunk again.
+    fn lying(&mut self, spill: &Spill) -> Result<(Vec<Run>, Option<Blake3>), Error> {
+        let size = self.store.page_size() as u64;
+        if !spill.head {
+            self.store.holds(spill.page, spill.len)?;
+            return Ok((vec![Run { page: spill.page, pages: spill.len.div_ceil(size) }], None));
+        }
+        let page = self.head_of(spill)?;
+        let head = Head::read(&page)?;
+        let runs: Vec<Run> = head.runs().collect();
+        for run in &runs {
+            self.store.holds(run.page, run.pages * size)?;
+        }
+        Ok((runs, Some(head.resumed())))
+    }
+
+    /// A value's head, read from the file and held to the value: whole, a head, and of the length and the hash its
+    /// cell says. It is read where it lies each time, as the value is: a page kept of its number may be another's.
+    fn head_of(&mut self, spill: &Spill) -> Result<Vec<u8>, Error> {
+        let size = self.store.page_size();
+        self.store.holds(spill.page, size as u64)?;
+        let mut page = vec![0; size];
+        self.store.read_spilled(spill.page, 0, &mut page)?;
+        let head = Head::read(&page)?;
+        if (head.len(), head.hash()) != (spill.len, spill.hash) {
+            return Err(Error::NotTheTree(Malformed::Reserved));
+        }
+        Ok(page)
+    }
+
+    /// The pages a value that lies in pages of its own takes: its head, if it has one, and its runs.
+    fn extents(&mut self, spill: &Spill) -> Result<Vec<Extent>, Error> {
+        let (runs, _) = self.lying(spill)?;
+        let head = spill.head.then_some((spill.page.get(), 1));
+        Ok(head.into_iter().chain(runs.iter().map(|run| (run.page.get(), run.pages))).collect())
+    }
+
+    /// The bytes of a value the write appended to, held to its hash.
+    fn grown_bytes(&mut self, grown: &Grown) -> Result<Bytes, Error> {
+        let size = self.store.page_size();
+        let kept: usize = grown.kept.iter().map(|run| run.pages as usize * size).sum();
+        let mut bytes = vec![0; kept];
+        self.read_runs(&grown.kept, &mut bytes)?;
+        bytes.extend_from_slice(&grown.tail);
+        if Blake3::of(&bytes) == grown.hash { Ok(bytes) } else { Err(Error::NotTheTree(Malformed::Reserved)) }
     }
 
     fn whole(&mut self, prefix: &[u8], part: &Part<'_>) -> Result<Bytes, Error> {
@@ -1040,6 +1197,7 @@ impl<F: File> Db<F> {
         match value {
             Value::Here(bytes) => Ok(bytes.clone()),
             Value::There(spill) => self.spilled(spill),
+            Value::Grown(grown) => self.grown_bytes(grown),
         }
     }
 
@@ -1047,8 +1205,8 @@ impl<F: File> Db<F> {
     fn summary_of(&mut self, layout: Layout, value: &Value) -> Result<Summary, Error> {
         match value {
             Value::Here(bytes) => Ok(Summary::of(layout, bytes)),
-            Value::There(_) if layout.summary() == 0 => Ok(Summary::NONE),
-            Value::There(spill) => Ok(Summary::of(layout, &self.spilled(spill)?)),
+            _ if layout.summary() == 0 => Ok(Summary::NONE),
+            value => Ok(Summary::of(layout, &self.value(value)?)),
         }
     }
 
@@ -1065,7 +1223,8 @@ impl<F: File> Db<F> {
                     let value = match cell.value.rest {
                         // Asked of the file and not read: a length is what a page says.
                         Some(rest) => {
-                            self.store.holds(rest.page, rest.len)?;
+                            let size = self.store.page_size() as u64;
+                            self.store.holds(rest.page, if rest.head { size } else { rest.len })?;
                             Value::There(rest)
                         }
                         None => Value::Here(cell.value.here.to_vec()),
@@ -1086,8 +1245,8 @@ impl<F: File> Db<F> {
                 self.brought += bytes.len();
                 Ok(Node::Branch(Rc::new(entries), vec![child.page]))
             }
-            (Kind::Leaf, _) => Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
-            (Kind::Branch, _) => Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
+            (Kind::Leaf, _) | (Kind::Head, 2..) => Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
+            (Kind::Branch | Kind::Head, _) => Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
         }
     }
 
@@ -1134,7 +1293,7 @@ impl<F: File> Db<F> {
                     }
                     let more = match value {
                         Value::Here(bytes) => each(key, bytes),
-                        Value::There(spill) => each(key, &self.spilled(spill)?),
+                        value => each(key, &self.value(value)?),
                     };
                     if !more {
                         return Ok(false);
@@ -1641,6 +1800,17 @@ impl<F: File> Db<F> {
 
     /// Change a node that is in memory, reading it there first if it is a page. Whether the key was there.
     fn change(&mut self, node: &mut Node, level: u8, key: &[u8], value: Option<Value>) -> Result<bool, Error> {
+        self.change_with(node, level, key, |_, _| Ok(value))
+    }
+
+    /// [`Db::change`], to what `with` makes of what is under the key: nothing in the leaf is changed until it has.
+    fn change_with(
+        &mut self,
+        node: &mut Node,
+        level: u8,
+        key: &[u8],
+        with: impl FnOnce(&mut Self, Option<&Value>) -> Result<Option<Value>, Error>,
+    ) -> Result<bool, Error> {
         if let Node::Page(child) = node {
             *node = self.load(child, level)?;
         }
@@ -1648,6 +1818,7 @@ impl<F: File> Db<F> {
             Node::Page(_) => unreachable!("it was read into memory"),
             Node::Leaf(rows, _) => {
                 let found = rows.binary_search_by(|(held, _)| held.as_slice().cmp(key));
+                let value = with(self, found.ok().map(|at| &rows[at].1))?;
                 // What is shared with a mark is copied here, the first time it is changed after the mark.
                 let rows = Rc::make_mut(rows);
                 match (found, value) {
@@ -1665,9 +1836,97 @@ impl<F: File> Db<F> {
                     entries.push((Vec::new(), Self::nothing(level - 1)));
                 }
                 let at = Self::under(entries, key);
-                self.change(&mut entries[at].1, level - 1, key, value)
+                self.change_with(&mut entries[at].1, level - 1, key, with)
             }
         }
+    }
+
+    /// What `was` is with `bytes` after it: in a cell if a cell holds it all, and otherwise grown, with what is new in
+    /// memory and what of it lay in pages of its own left there. Nothing is a change.
+    fn grown(&mut self, was: Option<&Value>, bytes: &[u8]) -> Result<Value, Error> {
+        if bytes.is_empty() {
+            return Ok(was.cloned().unwrap_or(Value::Here(Vec::new())));
+        }
+        let none = Value::Here(Vec::new());
+        let mut grown = match was.unwrap_or(&none) {
+            Value::Here(here) if here.len() + bytes.len() <= Limits::of(self.store.page_size()).value => {
+                return Ok(Value::Here([here, bytes].concat()));
+            }
+            Value::Here(here) => Grown::of(here),
+            Value::There(spill) => self.reopened(spill)?,
+            Value::Grown(grown) => Grown::clone(grown),
+        };
+        grown.push(bytes);
+        self.merge(&mut grown)?;
+        Ok(Value::Grown(Rc::new(grown)))
+    }
+
+    /// A value that lies in pages of its own, to be appended to: its whole pages left where they lie, and its last page
+    /// read into memory, to be written again with what follows if it is not full. Its hash is taken on from its head
+    /// and its last chunk, which lies in its last page; of one with no head, from all of it, read once. Either way it
+    /// is held to what the cell says before anything is put after it.
+    fn reopened(&mut self, spill: &Spill) -> Result<Grown, Error> {
+        let size = self.store.page_size() as u64;
+        let (mut kept, resumed) = self.lying(spill)?;
+        let before = (spill.len - 1) / size * size;
+        let mut last = vec![0; usize::try_from(spill.len - before).expect("it is a page or less")];
+        let run = kept[kept.len() - 1];
+        let page = PageNumber::new(run.page.get() + run.pages - 1).expect("a run is within the file");
+        self.store.read_spilled(page, 0, &mut last)?;
+        let hashing = match resumed {
+            Some(mut hashing) => {
+                let from = head::chunks_before_the_last(spill.len) * CHUNK as u64 - before;
+                hashing.update(&last[usize::try_from(from).expect("it is within a page")..]);
+                hashing
+            }
+            None => {
+                let mut hashing = Blake3::new();
+                let mut piece = vec![0; usize::try_from(size * 256).expect("a megabyte or so")];
+                let mut at = 0;
+                while at < before {
+                    let take = (piece.len() as u64).min(before - at) as usize;
+                    self.store.read_spilled(spill.page, at, &mut piece[..take])?;
+                    hashing.update(&piece[..take]);
+                    at += take as u64;
+                }
+                hashing.update(&last);
+                hashing
+            }
+        };
+        if hashing.finish_128() != spill.hash {
+            return Err(Error::NotTheTree(Malformed::Reserved));
+        }
+        let tail = if spill.len.is_multiple_of(size) {
+            Vec::new()
+        } else {
+            let at = kept.len() - 1;
+            kept[at].pages -= 1;
+            if kept[at].pages == 0 {
+                kept.pop();
+            }
+            last
+        };
+        Ok(Grown { kept, tail, len: spill.len, hashing, hash: spill.hash })
+    }
+
+    /// Merge into a grown value's tail each run before it of no more than twice as many pages as the tail fills whole,
+    /// the first run never. So each run after the first is more than twice the next, counting the last's whole pages:
+    /// a value has a run for about each doubling, and a page is copied again each time the run it is in grows by half. An
+    /// append that fills no page merges nothing, and writes a page and a head.
+    fn merge(&mut self, grown: &mut Grown) -> Result<(), Error> {
+        let size = self.store.page_size();
+        while grown.kept.len() > 1 {
+            let run = grown.kept[grown.kept.len() - 1];
+            if run.pages > 2 * (grown.tail.len() / size) as u64 {
+                break;
+            }
+            let mut bytes = vec![0; usize::try_from(run.pages).expect("it was in memory") * size];
+            self.store.read_spilled(run.page, 0, &mut bytes)?;
+            bytes.extend_from_slice(&grown.tail);
+            grown.tail = bytes;
+            grown.kept.pop();
+        }
+        Ok(())
     }
 
     /// Take every key of `range` out of a node that is in memory, and say how many there were. A page all of
@@ -1803,7 +2062,7 @@ impl<F: File> Db<F> {
     /// Say what the write that is open did.
     fn did(&mut self, done: Done) {
         let Some(write) = self.write.as_mut() else { return };
-        if let Done::Put { key, value, .. } = &done {
+        if let Done::Put { key, value, .. } | Done::Append { key, bytes: value, .. } = &done {
             self.brought += key.len() + value.len();
         }
         write.done.push(done);
@@ -1993,6 +2252,31 @@ impl<F: File> Db<F> {
         Ok(was.unwrap_or(false))
     }
 
+    /// Put `bytes` at the end of what is under a key: the value with them after it, or them alone if the key had none,
+    /// which makes the tree if there is none. Whether the key was there. A value longer than a cell holds is grown: the
+    /// runs it lies in stay where they are, and at the commit what is new is written after a copy of its last page, with
+    /// a head that lists its runs and keeps its hash before its last chunk (`format::head`). So an append writes what it
+    /// adds, a page and a head, and the runs it merges, whatever the length of the value.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::put`]; and [`Error::NotTheTree`] if what the value hashes to on from where it lies is not what its cell
+    /// says. The write is then as it was.
+    pub fn append(&mut self, tree: &[u8], key: &[u8], bytes: &[u8]) -> Result<bool, Error> {
+        let was = self.changing(tree, true, |db, held| {
+            let (height, layout) = (held.height.max(1), held.layout);
+            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
+            let was = db.change_with(&mut root, height, key, |db, was| {
+                let value = db.grown(was, bytes)?;
+                if takes(layout, value.len()) { Ok(Some(value)) } else { Err(Error::ValueLacksField) }
+            });
+            (held.root, held.height) = (Some(root), height);
+            was
+        })?;
+        self.did(Done::Append { tree: tree.to_vec(), key: key.to_vec(), bytes: bytes.to_vec() });
+        Ok(was.unwrap_or(false))
+    }
+
     /// If what is under a key is `expected`, make it `new`: for each, `None` is the key not being there. Whether
     /// anything was done. A key that is not there and is not wanted makes no tree.
     ///
@@ -2096,6 +2380,7 @@ impl<F: File> Db<F> {
             Op::Swap { one, other } => self.swap(one, other),
             Op::Ended { epoch, place } => self.ended(epoch, place),
             Op::Link { tree, key, value } => self.link(tree, key, value).map(|_| ()),
+            Op::Append { tree, key, bytes } => self.append(tree, key, bytes).map(|_| ()),
         }
     }
 
@@ -2109,6 +2394,10 @@ impl<F: File> Db<F> {
     /// [`Error::NoWrite`]; [`Error::ValueLacksField`]; and what reading a page can answer. The write is then as it was. A value
     /// a cell could hold is no value that lies elsewhere, and its commit is refused.
     pub fn link(&mut self, tree: &[u8], key: &[u8], value: Spill) -> Result<bool, Error> {
+        // What is staged lies in one run, and has no head.
+        if value.head {
+            return Err(Error::NotTheTree(Malformed::Reserved));
+        }
         let was = self.changing(tree, true, |db, held| {
             if !held.takes(value.len) {
                 return Err(Error::ValueLacksField);
@@ -2246,8 +2535,8 @@ impl<F: File> Db<F> {
                     children.push(entry.child);
                 }
             }
-            (Kind::Leaf, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
-            (Kind::Branch, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
+            (Kind::Leaf, _) | (Kind::Head, 2..) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
+            (Kind::Branch | Kind::Head, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
         }
         let written = child.stamp <= again;
         if written {
@@ -2257,13 +2546,30 @@ impl<F: File> Db<F> {
             let bytes = self.spilled(spill)?;
             // It may be older than its leaf, which carries it on: nothing says which commit wrote it.
             if again != Seq::NONE {
-                self.store.write_spilled(spill.page, &bytes)?;
+                self.write_spilled_again(spill, &bytes)?;
             }
         }
         for child in &children {
             self.verify_under(child, level - 1, since, again)?;
         }
         Ok(())
+    }
+
+    /// Write again a value that lies in pages of its own, as it was read: its bytes where they lie, and its head.
+    fn write_spilled_again(&mut self, spill: &Spill, bytes: &[u8]) -> Result<(), Error> {
+        if !spill.head {
+            return Ok(self.store.write_spilled(spill.page, bytes)?);
+        }
+        let page = self.head_of(spill)?;
+        let (runs, _) = self.lying(spill)?;
+        let size = self.store.page_size();
+        let mut at = 0;
+        for run in &runs {
+            let take = (usize::try_from(run.pages).unwrap_or(usize::MAX).saturating_mul(size)).min(bytes.len() - at);
+            self.store.write_spilled(run.page, &bytes[at..at + take])?;
+            at += take;
+        }
+        Ok(self.store.write(spill.page, &page)?)
     }
 
     /// Have the newest commit be one another process made and published: its sequence number, its catalog's
@@ -2380,10 +2686,29 @@ impl<F: File> Db<F> {
         let pages = (bytes.len() as u64).div_ceil(self.store.page_size() as u64);
         let page = self.place(pages)?;
         if self.plan.counting {
-            return Ok(Spill { len: bytes.len() as u64, page, hash: [0; 16] });
+            return Ok(Spill { len: bytes.len() as u64, page, hash: [0; 16], head: false });
         }
         self.store.write_spilled(page, bytes)?;
-        Ok(Spill { len: bytes.len() as u64, page, hash: Blake3::of(bytes) })
+        Ok(Spill { len: bytes.len() as u64, page, hash: Blake3::of(bytes), head: false })
+    }
+
+    /// What of a grown value is in memory, written as a run of its own, and its head after it, which lists the runs it
+    /// kept and that one. Counting, they are counted.
+    fn write_grown(&mut self, grown: &Grown, seq: Seq) -> Result<Spill, Error> {
+        let size = self.store.page_size();
+        let tail = self.place((grown.tail.len() as u64).div_ceil(size as u64))?;
+        let at = self.place(1)?;
+        let spill = Spill { len: grown.len, page: at, hash: grown.hash, head: true };
+        if self.plan.counting {
+            return Ok(spill);
+        }
+        self.store.write_spilled(tail, &grown.tail)?;
+        let stack: Vec<[u8; 32]> = grown.hashing.before_the_last_chunk().1.collect();
+        let mut page = vec![0; size];
+        head::write(&mut page, seq, grown.len, grown.hash, &grown.runs(tail, size), &stack)
+            .map_err(|_| Malformed::OverLimit)?;
+        self.out(at, &page)?;
+        Ok(spill)
     }
 
     /// Say where `pages` pages of the commit being made go, one after another. Counting, they are counted
@@ -2481,32 +2806,32 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
-    /// What a page has under it: the runs its keys and values spill into, and its children.
-    fn parts(&mut self, child: &Child, level: u8) -> Result<(Vec<Extent>, Vec<Child>), Error> {
+    /// What a page has under it: where its keys and values lie that lie in pages of their own, and its children. Of a
+    /// value with a head, the head says where its runs are, and is read when they are asked for ([`Db::extents`]).
+    fn parts(&mut self, child: &Child, level: u8) -> Result<(Vec<Spill>, Vec<Child>), Error> {
         let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
-        let size = self.store.page_size() as u64;
-        let run = |part: &Part<'_>| part.rest.map(|spill| (spill.page.get(), spill.len.div_ceil(size)));
-        // Nothing is said to wait or to be free that is not a page of the file.
-        let within = |part: &Part<'_>| part.rest.map_or(Ok(()), |spill| self.store.holds(spill.page, spill.len));
         let (mut spills, mut children) = (Vec::new(), Vec::new());
         match (page::Header::read(&bytes)?.kind, level) {
             (Kind::Leaf, 1) => {
                 for cell in Leaf::open(&bytes)?.cells() {
                     let cell = cell?;
-                    within(&cell.key).and(within(&cell.value))?;
-                    spills.extend(run(&cell.key).into_iter().chain(run(&cell.value)));
+                    spills.extend(cell.key.rest.into_iter().chain(cell.value.rest));
                 }
             }
             (Kind::Branch, 2..) => {
                 for entry in Branch::open(&bytes)?.entries() {
                     let entry = entry?;
-                    within(&entry.key)?;
-                    spills.extend(run(&entry.key));
+                    spills.extend(entry.key.rest);
                     children.push(entry.child);
                 }
             }
-            (Kind::Leaf, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
-            (Kind::Branch, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
+            (Kind::Leaf, _) | (Kind::Head, 2..) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
+            (Kind::Branch | Kind::Head, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
+        }
+        // Nothing is said to wait or to be free that is not a page of the file.
+        let size = self.store.page_size() as u64;
+        for spill in &spills {
+            self.store.holds(spill.page, if spill.head { size } else { spill.len })?;
         }
         Ok((spills, children))
     }
@@ -2523,14 +2848,6 @@ impl<F: File> Db<F> {
         }
     }
 
-    /// Where each value of a leaf in memory lies that is not in memory.
-    fn carried(rows: &[Row]) -> impl Iterator<Item = &Spill> {
-        rows.iter().filter_map(|(_, value)| match value {
-            Value::There(spill) => Some(spill),
-            Value::Here(_) => None,
-        })
-    }
-
     /// What a write's trees reach, as [`Db::pages_of`] says it, and through the pages the write spilled, which are
     /// stamped with its own number: each is read, its pages and what it spilled are `live`, and what it has as
     /// children is asked the same. So a page of the commit before that a spilled page has as a child is kept, and a
@@ -2543,14 +2860,12 @@ impl<F: File> Db<F> {
         had: &mut Had,
         live: &mut BTreeSet<u64>,
     ) -> Result<(), Error> {
-        let pages = self.store.page_size() as u64;
         match node {
             Node::Page(child) if child.stamp == seq => {
                 live.insert(child.page.get());
                 let (spills, children) = self.parts(child, level)?;
-                for (first, pages) in spills {
-                    live.extend(first..first + pages);
-                    had.carried.insert(first);
+                for spill in &spills {
+                    self.carry(spill, had, live)?;
                 }
                 for child in children {
                     self.reached(&Node::Page(Under::new(child, &[])), level - 1, seq, had, live)?;
@@ -2559,10 +2874,22 @@ impl<F: File> Db<F> {
             Node::Page(child) => drop(had.kept.insert(child.page.get())),
             Node::Leaf(rows, from) => {
                 had.read.extend(from.iter().map(|page| page.get()));
-                for spill in Self::carried(rows) {
-                    let first = spill.page.get();
-                    live.extend(first..first + spill.len.div_ceil(pages));
-                    had.carried.insert(first);
+                for (_, value) in rows.iter() {
+                    match value {
+                        Value::Here(_) => {}
+                        // A head the write did not spill is of a commit before, and so is every run it lists: none of
+                        // them is the write's to keep, and the head is not read for them.
+                        Value::There(spill) if spill.head && !had.spilled.contains(&spill.page.get()) => {
+                            had.carried.insert(spill.page.get());
+                        }
+                        Value::There(spill) => self.carry(spill, had, live)?,
+                        Value::Grown(grown) => {
+                            for run in &grown.kept {
+                                live.extend(run.page.get()..run.page.get() + run.pages);
+                                Self::keep(had, (run.page.get(), run.pages));
+                            }
+                        }
+                    }
                 }
             }
             Node::Branch(entries, from) => {
@@ -2573,6 +2900,26 @@ impl<F: File> Db<F> {
             }
         }
         Ok(())
+    }
+
+    /// A value that lies in pages of its own and that a write's trees reach as it lies: everything it lies in is live, and
+    /// it is carried on. Of one with a head, the runs it lists are kept, though the value they were the commit before's
+    /// had another head: the write appended to that value and spilled what it made.
+    fn carry(&mut self, spill: &Spill, had: &mut Had, live: &mut BTreeSet<u64>) -> Result<(), Error> {
+        for (first, pages) in self.extents(spill)? {
+            live.extend(first..first + pages);
+            if spill.head {
+                Self::keep(had, (first, pages));
+            }
+        }
+        had.carried.insert(spill.page.get());
+        Ok(())
+    }
+
+    /// Say that the pages of a run from its first on are kept, as many as the most anything keeps of it.
+    fn keep(had: &mut Had, (first, pages): Extent) {
+        let kept = had.runs.entry(first).or_insert(0);
+        *kept = (*kept).max(pages);
     }
 
     /// What a commit stops using of a subtree the commit before it has. A page the write still has as a page is
@@ -2590,7 +2937,15 @@ impl<F: File> Db<F> {
         }
         let (spills, children) = self.parts(child, level)?;
         left.freed.push((page, 1));
-        left.freed.extend(spills.into_iter().filter(|(first, _)| !had.carried.contains(first)));
+        for spill in spills.iter().filter(|spill| !had.carried.contains(&spill.page.get())) {
+            // Of a value appended to, the runs it keeps stay, and of the last of them, all but the page it copied.
+            for (first, pages) in self.extents(spill)? {
+                let kept = had.runs.get(&first).copied().unwrap_or(0).min(pages);
+                if kept < pages {
+                    left.freed.push((first + kept, pages - kept));
+                }
+            }
+        }
         for child in &children {
             self.leaves(child, level - 1, had, left)?;
         }
@@ -2601,7 +2956,11 @@ impl<F: File> Db<F> {
     /// `catalog`: the pages, and the subtrees that went whole.
     fn left(&mut self, write: &Write, catalog: &Node) -> Result<Left, Error> {
         let before = self.commits[self.commits.len() - 1];
-        let mut had = Had { read: write.read.iter().copied().collect(), ..Had::default() };
+        let mut had = Had {
+            read: write.read.iter().copied().collect(),
+            spilled: write.spilled.iter().copied().collect(),
+            ..Had::default()
+        };
         let mut left = Left::default();
         for tree in write.trees.values().flatten() {
             if let Some(root) = &tree.root {
@@ -2626,13 +2985,17 @@ impl<F: File> Db<F> {
     fn walk_dropped(&mut self) {
         for _ in 0..WALKS {
             let Some((commit, child, level)) = self.dropped.pop() else { break };
-            let Ok((spills, children)) = self.parts(&child, level) else {
+            let read = self.parts(&child, level).and_then(|(spills, children)| {
+                let extents: Result<Vec<Vec<Extent>>, Error> = spills.iter().map(|spill| self.extents(spill)).collect();
+                Ok((extents?, children))
+            });
+            let Ok((extents, children)) = read else {
                 self.dropped.push((commit, child, level));
                 self.put_off += 1;
                 break;
             };
             self.space.queue(commit, (child.page.get(), 1));
-            spills.into_iter().for_each(|run| self.space.queue(commit, run));
+            extents.into_iter().flatten().for_each(|run| self.space.queue(commit, run));
             self.dropped.extend(children.into_iter().map(|child| (commit, child, level - 1)));
         }
     }
@@ -2694,6 +3057,7 @@ impl<F: File> Db<F> {
                         Value::Here(bytes) => Part { here: &[], rest: Some(self.spill(bytes)?) },
                         // It stays where it lies.
                         Value::There(spill) => Part { here: &[], rest: Some(*spill) },
+                        Value::Grown(grown) => Part { here: &[], rest: Some(self.write_grown(grown, seq)?) },
                     };
                     cells.push(Cell { key: key_part, value: value_part });
                     count += 1;
@@ -3111,7 +3475,7 @@ impl<F: File> Db<F> {
         hardwood_format::space::write(&mut bytes, self.store.end(), &free, &waiting, &self.dropped);
         let page = PageNumber::new(first).ok_or(FULL)?;
         self.store.write_spilled(page, &bytes)?;
-        Ok(Spill { len: pages * size, page, hash: Blake3::of(&bytes) })
+        Ok(Spill { len: pages * size, page, hash: Blake3::of(&bytes), head: false })
     }
 
     /// Where a commit's free space is written: none for the database before anything was committed.
@@ -3206,7 +3570,12 @@ mod tests {
     fn a_leaf_weighs_what_it_takes_of_a_page() {
         const SIZE: usize = 4096;
         let limits = Limits::of(SIZE);
-        let spill = |len: usize| Spill { page: PageNumber::new(9).expect("a page"), len: len as u64, hash: [1; 16] };
+        let spill = |len: usize| Spill {
+            page: PageNumber::new(9).expect("a page"),
+            len: len as u64,
+            hash: [1; 16],
+            head: false,
+        };
         assert_eq!(weight(&Node::Leaf(Rc::default(), Vec::new()), SIZE, 0), 0, "nothing is not small");
         let lengths = [0, 1, 40, limits.key - 1, limits.key, limits.key + 1, limits.key + 900];
         let values = [0, 1, 300, limits.value - 1, limits.value, limits.value + 1, 9000];
@@ -3250,7 +3619,12 @@ mod tests {
     fn a_branch_weighs_what_it_takes_of_a_page() {
         const SIZE: usize = 4096;
         let limits = Limits::of(SIZE);
-        let spill = |len: usize| Spill { page: PageNumber::new(9).expect("a page"), len: len as u64, hash: [1; 16] };
+        let spill = |len: usize| Spill {
+            page: PageNumber::new(9).expect("a page"),
+            len: len as u64,
+            hash: [1; 16],
+            head: false,
+        };
         let child = Child {
             page: PageNumber::new(7).expect("a page"),
             checksum: 0,
@@ -3316,7 +3690,7 @@ mod tests {
         assert_eq!(in_memory(&page), 0);
         assert_eq!((in_memory(&leaf(100)), in_memory(&leaf(50_000))), (100, 50_000));
         // A value that is not in memory is as much as says where it lies.
-        let spill = Spill { page: PageNumber::new(9).expect("a page"), len: 50_000, hash: [1; 16] };
+        let spill = Spill { page: PageNumber::new(9).expect("a page"), len: 50_000, hash: [1; 16], head: false };
         let there = Node::Leaf(Rc::new(vec![(vec![0; 96], Value::There(spill))]), Vec::new());
         assert_eq!(in_memory(&there), 96 + Spill::BYTES);
         let branch = Node::Branch(

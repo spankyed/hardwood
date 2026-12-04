@@ -42,7 +42,7 @@ fn a_leaf() -> Vec<u8> {
     let mut page = vec![0; PAGE];
     let long = [b'c'; PAGE / 8];
     let mut writer = leaf::Writer::new(&mut page, Seq::new(2, 9), b"key/").expect("a page takes a leaf");
-    let spill = |len, page, fill| Spill { len, page: page_number(page), hash: [fill; 16] };
+    let spill = |len, page, fill| Spill { len, page: page_number(page), hash: [fill; 16], head: false };
     let mut cells = vec![
         Cell { key: Part::whole(b"a"), value: Part::whole(b"one") },
         Cell { key: Part::whole(b"b"), value: Part { here: &[], rest: Some(spill(5000, 2, 0x11)) } },

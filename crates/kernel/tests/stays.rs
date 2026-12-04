@@ -250,7 +250,7 @@ fn a_refused_commit_gives_back_what_it_claimed() {
         let extent = (first, 3);
         db.hold_out(&[extent]).expect("no write is open");
         let page = hardwood_format::PageNumber::new(first).expect("a page");
-        let spill = Spill { len: 9_000, page, hash: Blake3::of(&bytes) };
+        let spill = Spill { len: 9_000, page, hash: Blake3::of(&bytes), head: false };
         let mut written = false;
         for _ in 0..20 {
             written = written || db.store_mut().write_spilled(page, &bytes).is_ok();

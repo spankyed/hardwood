@@ -102,7 +102,12 @@ fn words() -> Words {
         chain: Some(*b"the chain before"),
         catalog: Some((child(), 255)),
         content: *b"content as of it",
-        space: Some(Spill { page: PageNumber::new(77).expect("it is a page"), len: 8192, hash: *b"the space's hash" }),
+        space: Some(Spill {
+            page: PageNumber::new(77).expect("it is a page"),
+            len: 8192,
+            hash: *b"the space's hash",
+            head: false,
+        }),
     }
 }
 
@@ -347,7 +352,7 @@ fn a_catalog_of_no_level_is_refused() {
 #[test]
 #[should_panic(expected = "the file's own")]
 fn a_space_in_page_zero_is_refused() {
-    let space = Spill { page: PageNumber::new(0).expect("it is a page number"), len: 1, hash: [0; 16] };
+    let space = Spill { page: PageNumber::new(0).expect("it is a page number"), len: 1, hash: [0; 16], head: false };
     laid_out().write_words(0, &Words { space: Some(space), ..words() });
 }
 

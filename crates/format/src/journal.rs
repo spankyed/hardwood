@@ -350,6 +350,15 @@ pub enum Op<'r> {
         /// Where the value lies, how long it is, and what it hashes to.
         value: Spill,
     },
+    /// Put bytes after a key's value: the value with them at its end, or them alone if the key had none.
+    Append {
+        /// The tree's name.
+        tree: &'r [u8],
+        /// The key.
+        key: &'r [u8],
+        /// What goes at the end.
+        bytes: &'r [u8],
+    },
 }
 
 impl Op<'_> {
@@ -362,7 +371,9 @@ impl Op<'_> {
             Bound::Included(key) | Bound::Excluded(key) => 1 + string(key),
         };
         1 + match self {
-            Op::Put { tree, key, value } => string(tree) + string(key) + string(value),
+            Op::Put { tree, key, value } | Op::Append { tree, key, bytes: value } => {
+                string(tree) + string(key) + string(value)
+            }
             Op::Delete { tree, key } => string(tree) + string(key),
             Op::DeleteRange { tree, start, end } => string(tree) + bound(start) + bound(end),
             Op::Create { tree, .. } => string(tree) + LAYOUT,
@@ -384,6 +395,7 @@ impl Op<'_> {
             Op::Swap { .. } => 7,
             Op::Ended { .. } => 8,
             Op::Link { .. } => 9,
+            Op::Append { .. } => 10,
         }
     }
 
@@ -392,7 +404,7 @@ impl Op<'_> {
         let mut out = Out { into, at: 0 };
         out.bytes(&[self.tag()]);
         match *self {
-            Op::Put { tree, key, value } => {
+            Op::Put { tree, key, value } | Op::Append { tree, key, bytes: value } => {
                 out.string(tree);
                 out.string(key);
                 out.string(value);
@@ -539,6 +551,7 @@ impl<'r> Ops<'r> {
                 let value = Some(Spill::read(spill)).filter(|value| value.is_one() && value.len > 1024);
                 Op::Link { tree, key, value: value.ok_or(Malformed::Reserved)? }
             }
+            10 => Op::Append { tree: self.string()?, key: self.string()?, bytes: self.string()? },
             other => return Err(Malformed::OpKind(other)),
         })
     }
@@ -792,7 +805,7 @@ mod tests {
             bytes[..40],
             [
                 b'h', b'w', b'j', b'o', b'u', b'r', b'n', b'l', // what a segment begins with
-                3, 0, 0, 0, // version 3
+                4, 0, 0, 0, // version 4
                 0, 0, 0, 0, // kept zero
                 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, // which database,
                 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, // sixteen bytes of it
@@ -828,13 +841,13 @@ mod tests {
             changed[40..].copy_from_slice(&checksum.to_le_bytes());
             Segment::from_bytes(&changed)
         };
-        for other in [0, 1, 2, 4] {
+        for other in [0, 1, 2, 3, 5] {
             let read = resealed(&move |bytes| bytes[8] = other);
             assert_eq!(read, Err(Malformed::UnknownVersion(u32::from(other))));
         }
         assert_eq!(resealed(&|bytes| bytes[15] = 1), Err(Malformed::Reserved));
         // A version this build does not have says nothing of which bytes it keeps zero.
-        assert_eq!(resealed(&|bytes| (bytes[8], bytes[12]) = (4, 1)), Err(Malformed::UnknownVersion(4)));
+        assert_eq!(resealed(&|bytes| (bytes[8], bytes[12]) = (5, 1)), Err(Malformed::UnknownVersion(5)));
         assert_eq!(resealed(&|_| ()), Ok(Segment { database: WHICH, number: u64::MAX }));
     }
 
@@ -905,7 +918,7 @@ mod tests {
 
     #[test]
     fn the_bytes_of_each_operation() {
-        let ops: [(Op<'_>, &[u8]); 10] = [
+        let ops: [(Op<'_>, &[u8]); 11] = [
             (
                 Op::DeleteRange { tree: b"t", start: Bound::Included(b"a"), end: Bound::Unbounded },
                 &[3, 1, 0, 0, 0, b't', 1, 1, 0, 0, 0, b'a', 0],
@@ -940,7 +953,12 @@ mod tests {
                 Op::Link {
                     tree: b"t",
                     key: b"k",
-                    value: Spill { len: 0x1234, page: PageNumber::new(7).expect("a page"), hash: [0xAB; 16] },
+                    value: Spill {
+                        len: 0x1234,
+                        page: PageNumber::new(7).expect("a page"),
+                        hash: [0xAB; 16],
+                        head: false,
+                    },
                 },
                 &[
                     9, 1, 0, 0, 0, b't', 1, 0, 0, 0, b'k', // linked under k in t,
@@ -949,6 +967,10 @@ mod tests {
                     0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB,
                     0xAB, // hashing to this
                 ],
+            ),
+            (
+                Op::Append { tree: b"t", key: b"k", bytes: b"more" },
+                &[10, 1, 0, 0, 0, b't', 1, 0, 0, 0, b'k', 4, 0, 0, 0, b'm', b'o', b'r', b'e'],
             ),
         ];
         for (op, bytes) in ops {
@@ -976,6 +998,7 @@ mod tests {
             None => panic!("7 is a page"),
         },
         hash: [0xE0; 16],
+        head: false,
     };
 
     fn root() -> (Child, u8) {
@@ -1258,9 +1281,9 @@ mod tests {
         };
         assert_eq!(read(&[5, 0, 0, 0, 0]), Ok(()));
         assert_eq!(read(&[0]), Err(Malformed::OpKind(0)));
-        assert_eq!(read(&[10]), Err(Malformed::OpKind(10)));
+        assert_eq!(read(&[11]), Err(Malformed::OpKind(11)));
         // An operation after one that is whole is held to the same.
-        assert_eq!(read(&[5, 0, 0, 0, 0, 10]), Err(Malformed::OpKind(10)));
+        assert_eq!(read(&[5, 0, 0, 0, 0, 11]), Err(Malformed::OpKind(11)));
         // A link names a value longer than a cell holds, somewhere past the file's header.
         let link = |len: u64, page: u8| {
             let mut raw = [0; 9 + 30];
