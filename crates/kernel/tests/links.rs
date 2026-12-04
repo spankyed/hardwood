@@ -75,10 +75,11 @@ fn closed(machine: &Machine, hold: Hold<Process>) {
 }
 
 /// A value is linked in a commit whose record names where it lies: it reads as it was filled, by another process too, it
-/// is no longer free or leased, and after the database is opened again it is there.
+/// is no longer free or leased, and after the database is opened again it is there. Of a few pages, or of more than a
+/// megabyte and not a whole number of them.
 #[test]
 fn a_linked_value_reads_as_it_was_filled_and_is_the_tree_s() {
-    for len in [1025, 4097, 40_000, 300_000] {
+    for len in [1025, 4097, 40_000, 300_000, (1 << 20) + 5000] {
         let machine = Machine::new();
         let mut one = made(&machine);
         let mut two = joined(&machine);

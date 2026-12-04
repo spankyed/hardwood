@@ -7,7 +7,7 @@ use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold};
 use hardwood_kernel::journal::{Journal, LEAST};
 use hardwood_kernel::tree::At;
-use hardwood_sim::machine::{Machine, Process};
+use hardwood_sim::machine::{Machine, Name, Process};
 use hardwood_sim::schedule::{self, Deaths, Ended, Part};
 
 const WHICH: [u8; 16] = *b"a database's own";
@@ -152,6 +152,88 @@ fn a_write_more_than_a_record_holds_is_refused_and_one_that_fits_exactly_is_made
     assert!(!hold.lock_file().state().in_progress);
     assert_eq!(hold.transact(|db| db.put(b"t", b"k", &vec![2; fits])).map(|(seq, _)| seq), Ok(Seq::new(1, 2)));
     assert_eq!(get(&mut hold, b"k").map(|value| value.len()), Some(fits));
+}
+
+/// The kinds of the records of the transaction committed as `seq`, in order, as read from the journal's files: its
+/// parts and then its commit, and not the seal of a segment it went on past.
+fn records_of(machine: &Machine, seq: Seq) -> Vec<Kind> {
+    let mut process = machine.process();
+    let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    let mut reading = journal.read();
+    let mut since = Vec::new();
+    while let Some((_, record)) = reading.next(&mut process).expect("the system answers") {
+        match record.kind {
+            Kind::Commit { seq: said, .. } if said == seq => {
+                since.push(record.kind);
+                return since;
+            }
+            Kind::Part => since.push(record.kind),
+            Kind::Seal { .. } => {}
+            _ => since.clear(),
+        }
+    }
+    panic!("commit {seq:?} is not recorded")
+}
+
+/// A transaction is cut into more records only where its operations do not fit in one: of many small operations, or of
+/// one that fills a record to its last byte, it is one record, its commit, with no part before it.
+#[test]
+fn a_transaction_that_fits_in_a_record_is_one_record() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    // The tree is made first: its making is an operation too.
+    hold.transact(|db| db.put(b"t", b"a", b"0")).expect("it is committed");
+    // As in the write that fits exactly above: a header, a commit's fields and one put.
+    let fits = Record::MOST - 40 - 24 - (1 + 5 + 5 + 4);
+    let (exactly, _) = hold.transact(|db| db.put(b"t", b"k", &vec![2; fits])).expect("it is committed");
+    // About two thirds of a record, in two thousand operations.
+    let (many, ()) = hold
+        .transact(|db| (0..2000_u32).try_for_each(|n| db.put(b"t", &n.to_be_bytes(), &[3; 300]).map(|_| ())))
+        .expect("it is committed");
+    for seq in [exactly, many] {
+        let kinds = records_of(&machine, seq);
+        assert!(matches!(kinds[..], [Kind::Commit { .. }]), "{seq:?}: {kinds:?}");
+    }
+    // One more operation than a record holds is two records: a part, then the commit.
+    let (over, ()) = hold
+        .transact(|db| {
+            db.put(b"t", b"k", &vec![4; fits])?;
+            db.put(b"t", b"j", b"1").map(|_| ())
+        })
+        .expect("it is committed");
+    let kinds = records_of(&machine, over);
+    assert!(matches!(kinds[..], [Kind::Part, Kind::Commit { .. }]), "{kinds:?}");
+}
+
+/// A process following another's commit that a checkpoint covers, refused a read of the data file at any of its calls,
+/// is told so, and the session goes on: nothing was given up on, and nothing is a recovery's to make again. Once the
+/// system answers, it follows.
+#[test]
+fn a_follow_refused_a_read_of_a_checkpointed_commit_does_not_end_the_session() {
+    let mut refused = 0;
+    for after in 0.. {
+        let machine = Machine::new();
+        let mut one = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+        other.catch_up().expect("it follows");
+        let (last, ()) = one
+            .transact(|db| (0..300_u32).try_for_each(|n| db.put(b"t", &n.to_be_bytes(), &[5; 100]).map(|_| ())))
+            .expect("it is committed");
+        assert_eq!(one.checkpoint(), Ok(Some(last)));
+        machine.refuse_after(|name| matches!(name, Name::Data), Some(after));
+        let followed = other.catch_up();
+        machine.refuse_after(|_| false, None);
+        assert!(!other.lock_file().generation().poisoned, "refused after {after}: {followed:?}");
+        if followed == Ok(last) {
+            break;
+        }
+        assert!(matches!(followed, Err(Error::Tree(_))), "refused after {after}: {followed:?}");
+        refused += 1;
+        assert_eq!(other.catch_up(), Ok(last), "refused after {after}");
+        assert_eq!(get(&mut other, &7_u32.to_be_bytes()), Some(vec![5; 100]), "refused after {after}");
+        assert_eq!(one.transact(|db| db.put(b"t", b"x", b"1")).map(|(seq, _)| seq), Ok(last.next().expect("room")));
+    }
+    assert!(refused > 0);
 }
 
 #[test]

@@ -120,6 +120,48 @@ fn what_was_answered_durable_is_there_after_a_checkpoint_by_one_not_told() {
     assert!(again > 0);
 }
 
+/// The same, of a commit at the last place of its epoch, whose next would be the first of the epoch after: one that opened
+/// the file since vouches for none of it, and its checkpoint, as a recovery finds it, is whole.
+#[test]
+fn a_commit_at_the_last_place_of_its_epoch_is_written_again() {
+    for seed in 0..8 {
+        for before in [false, true] {
+            let machine = Machine::new();
+            let mut gone = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+            if before {
+                fill(&mut gone, 1);
+                gone.checkpoint().expect("it is taken");
+            }
+            // As many commits made as a place holds, but one: the copy in use and the number say so, and the tree
+            // follows them, as it follows another process's commit.
+            let lock = gone.lock_file();
+            let in_use = lock.state().in_use;
+            let mut words = lock.words(in_use);
+            words.committed = Seq::new(1, u32::MAX - 1);
+            lock.write_words(in_use, &words);
+            lock.store_committed(words.committed);
+            let last = fill(&mut gone, 2);
+            assert_eq!(last, Seq::new(1, u32::MAX));
+            gone.sync().expect("it is durable");
+            fails(&machine, seed);
+            let mut late = joined(&machine);
+            drop(gone);
+            assert_eq!(late.checkpoint(), Ok(Some(last)), "seed {seed}, before {before}");
+            let wanted = rows(&mut late);
+            machine.evict(Name::Data);
+            let words = late.lock_file().words(late.lock_file().state().in_use);
+            let mut found = Db::open(machine.process().data().expect("there")).expect("it opens");
+            let said = format!("seed {seed}, before {before}");
+            assert_eq!(found.follow(words.committed, words.catalog, words.space), Ok(()), "{said}");
+            assert_eq!(found.verify(Seq::NONE), Ok(()), "{said}");
+            drop(late);
+            machine.restart(seed);
+            let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+            assert_eq!(rows(&mut opened), wanted, "{said}");
+        }
+    }
+}
+
 /// What was given up on is let go of before the checkpoint is taken: it cannot be written again, and the session is to
 /// be recovered, which makes it again from the journal.
 #[test]
