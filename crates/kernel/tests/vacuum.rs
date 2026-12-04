@@ -170,7 +170,10 @@ fn a_value_with_a_head_keeps_its_runs_below_the_ceiling_and_moves_the_rest() {
     let mut db = grown_across_a_hole();
     let before = read(&mut db);
     // Steps that find no room first, each smaller, as a checkpoint takes them.
+    let mut tries = 0;
     let (ceiling, moved) = loop {
+        tries += 1;
+        assert!(tries < 8, "steps that find no room end");
         let ceiling = db.ceiling().expect("a step is to be taken");
         db.begin().expect("no write is open");
         let moved = db.vacuum().expect("it is read");
@@ -370,4 +373,26 @@ fn a_checkpoint_takes_a_step_unless_the_last_cut_was_refused() {
     hold.give_back(GIVES_BACK).expect("it gives back");
     hold.checkpoint().expect("it is taken");
     assert_eq!(newest(&mut hold), before, "no step was committed");
+}
+
+/// The ceiling is the lowest page with no more than a step's pages past it that are not free: exactly as many lie past
+/// it, and one more past the page before it.
+#[test]
+fn the_ceiling_has_exactly_a_step_s_pages_past_it() {
+    let mut db = with_a_hole(|db| rows(db, b"tail", 120, 0x30));
+    db.set_moves(64);
+    let ceiling = db.ceiling().expect("a step is to be taken");
+    assert_eq!((used_past(&db, ceiling), used_past(&db, ceiling - 1)), (64, 65));
+}
+
+/// No step where nothing that is not free lies past the hole: the free pages that end the file a cut gives back as
+/// they are.
+#[test]
+fn no_step_is_taken_where_all_past_a_hole_is_free() {
+    let mut db = made();
+    db.set_moves(64);
+    rows(&mut db, b"low", 200, 0x10);
+    rows(&mut db, b"hole", 1400, 0x20);
+    dropped(&mut db, b"hole");
+    assert_eq!(db.ceiling(), None);
 }
