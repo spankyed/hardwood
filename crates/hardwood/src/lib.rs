@@ -26,7 +26,7 @@
 
 #![cfg(any(unix, windows))]
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Bound;
@@ -36,7 +36,8 @@ use std::rc::{Rc, Weak};
 use hardwood_format::file::{Database, Header};
 pub use hardwood_format::seq::Seq;
 pub use hardwood_kernel::commit::Durability;
-use hardwood_kernel::commit::{self, Hold};
+use hardwood_format::leaf::{Limits, Spill};
+use hardwood_kernel::commit::{self, Hold, Lease};
 use hardwood_kernel::journal::LEAST;
 pub use hardwood_kernel::tracked::Ranges;
 use hardwood_kernel::tree::{self, At, Db as Tree};
@@ -64,6 +65,13 @@ pub enum Error {
     Kernel(commit::Error),
     /// The system refused, as its error says.
     Io(std::io::ErrorKind),
+    /// A staged value given more bytes than it was staged with, or sealed with fewer. Nothing of the call is done.
+    Length {
+        /// How long it was staged as.
+        staged: u64,
+        /// How many bytes it would have, or has.
+        written: u64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -75,6 +83,7 @@ impl fmt::Display for Error {
             Error::Tree(error) => write!(f, "{error:?}"),
             Error::Kernel(error) => write!(f, "{error}"),
             Error::Io(kind) => write!(f, "{kind}"),
+            Error::Length { staged, written } => write!(f, "a value staged as {staged} bytes would have {written}"),
         }
     }
 }
@@ -198,6 +207,33 @@ impl Tx<'_> {
     pub fn delete(&mut self, tree: &[u8], key: &[u8]) -> Result<bool, Error> {
         named(tree)?;
         Ok(self.tree.delete(tree, key)?)
+    }
+
+    /// Add `bytes` to the end of what is under `key` in `tree`, put as they are if nothing is, and say whether
+    /// something was. A value longer than a cell is not written again: what is added is written with the value's last
+    /// page, and now and then some of the pages added before it (`docs/design.md`, Values).
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`]; and the tree refuses a value that is not what its hash says.
+    pub fn append(&mut self, tree: &[u8], key: &[u8], bytes: &[u8]) -> Result<bool, Error> {
+        named(tree)?;
+        Ok(self.tree.append(tree, key, bytes)?)
+    }
+
+    /// Put the value `sealed` holds under `key` in `tree`, made if it is not there, and say whether a value was there:
+    /// its pages are not written again, and the commit that links them ends their lease. One sealed value is linked
+    /// once: linked twice, by one write or two, the commit is refused.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`]. The commit is refused with [`commit::Error::NotLeased`] if the value was linked before.
+    pub fn link(&mut self, tree: &[u8], key: &[u8], sealed: &Sealed) -> Result<bool, Error> {
+        named(tree)?;
+        match &sealed.value {
+            Kept::Here(bytes) => Ok(self.tree.put(tree, key, bytes)?),
+            Kept::There(spill) => Ok(self.tree.link(tree, key, *spill)?),
+        }
     }
 
     /// Take away every key of `tree` in `range`, and say how many there were.
@@ -454,6 +490,28 @@ struct Inner {
     wrote: Cell<bool>,
     /// What the last checkpoint a write took was refused with, if it was.
     checkpoint_failed: RefCell<Option<Error>>,
+    /// Leases of values let go while the database was in use, inside a write: ended when it is next free.
+    let_go: RefCell<Vec<Lease>>,
+}
+
+impl Inner {
+    /// End a lease of a value let go, now if the database is free and once it is if not. One a commit ended by
+    /// linking it is ended already, and nothing is done.
+    fn let_go(&self, lease: Lease) {
+        match self.hold.try_borrow_mut() {
+            Ok(mut hold) => {
+                let _ = hold.end_lease(lease);
+            }
+            Err(_) => self.let_go.borrow_mut().push(lease),
+        }
+    }
+
+    /// End the leases let go while the database was in use.
+    fn end_let_go(&self, hold: &mut Hold<Directory>) {
+        for lease in self.let_go.take() {
+            let _ = hold.end_lease(lease);
+        }
+    }
 }
 
 impl Drop for Inner {
@@ -463,6 +521,9 @@ impl Drop for Inner {
     /// with it. One not taken, or that fails, leaves the journal to be replayed, which is what a close that was not
     /// clean leaves; and a thread that is unwinding takes none.
     fn drop(&mut self) {
+        for lease in self.let_go.get_mut().drain(..) {
+            let _ = self.hold.get_mut().end_lease(lease);
+        }
         let hold = self.hold.get_mut();
         if self.wrote.get()
             && !std::thread::panicking()
@@ -532,6 +593,7 @@ impl Db {
             hold: RefCell::new(attach(dir)?),
             wrote: Cell::new(false),
             checkpoint_failed: RefCell::new(None),
+            let_go: RefCell::new(Vec::new()),
         });
         OPEN.with(|open| open.borrow_mut().insert(key, Rc::downgrade(&inner)));
         Ok(Db { inner })
@@ -587,6 +649,7 @@ impl Db {
                     // pass a bound, in the write that passed it. The commit is made whatever it answers, so what it
                     // was refused with is kept to be asked for.
                     let mut hold = self.inner.hold.borrow_mut();
+                    self.inner.end_let_go(&mut hold);
                     if hold.wants_checkpoint() {
                         *self.inner.checkpoint_failed.borrow_mut() = hold.checkpoint().err().map(Error::from);
                     }
@@ -742,5 +805,196 @@ impl Db {
             }
         }
         Err(Error::Kernel(commit::Error::Poisoned))
+    }
+
+    /// The database outside a write, for staging.
+    ///
+    /// # Panics
+    ///
+    /// Inside a write: a value is staged outside the writer lock, and sealed before the write that links it.
+    fn staging(&self) -> RefMut<'_, Hold<Directory>> {
+        self.inner.hold.try_borrow_mut().expect("a value is staged outside a write")
+    }
+
+    /// Stage a value of `len` bytes, to be given a piece at a time ([`Staged::fill`]), sealed and linked by a write
+    /// ([`Tx::link`]): how a value written as it arrives, or too large to hold in memory, is put. One longer than a
+    /// cell is written straight to pages leased to this process, outside the writer lock, and its commit writes
+    /// none of it again; a shorter one is held here and put. What is let go unlinked gives its pages back.
+    ///
+    /// # Errors
+    ///
+    /// [`commit::Error::NoLease`] as [`Error::Kernel`] if every lease is taken, and what the kernel refused, after
+    /// recovering and attaching again.
+    ///
+    /// # Panics
+    ///
+    /// Inside a write.
+    pub fn stage(&self, len: u64) -> Result<Staged, Error> {
+        let size = self.staging().tree().store().page_size();
+        let mut staged = Staged { db: self.clone(), len, written: 0, size, lease: None, held: Vec::new() };
+        if len <= in_a_cell(size) {
+            return Ok(staged);
+        }
+        for _ in 0..AGAIN {
+            let mut hold = self.staging();
+            self.inner.end_let_go(&mut hold);
+            let leased = hold.lease(len.div_ceil(size as u64));
+            drop(hold);
+            match leased {
+                Ok(lease) => {
+                    staged.lease = Some(lease);
+                    return Ok(staged);
+                }
+                Err(refused) => self.mend(&refused)?,
+            }
+        }
+        Err(Error::Kernel(commit::Error::Poisoned))
+    }
+}
+
+/// The most bytes of a value a cell holds, for pages of `size` bytes: a longer one lies in pages of its own.
+fn in_a_cell(size: usize) -> u64 {
+    Limits::of(size).value.max(tree::LIFTED) as u64
+}
+
+/// A value being staged ([`Db::stage`]): given its bytes in order, a piece at a time, and then sealed.
+pub struct Staged {
+    db: Db,
+    len: u64,
+    written: u64,
+    size: usize,
+    /// The pages it is written into, if it is longer than a cell.
+    lease: Option<Lease>,
+    /// What is given and not yet written: the bytes after the last whole page, or all of a value a cell holds.
+    held: Vec<u8>,
+}
+
+impl fmt::Debug for Staged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Staged").field("len", &self.len).field("written", &self.written).finish_non_exhaustive()
+    }
+}
+
+impl Staged {
+    /// Give it the bytes after those given before. Each whole page is written as it is made, and what is short of one
+    /// is held until it is made or the value is sealed. A fill that fails may be given again.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Length`] if it would be longer than it was staged as; what the system refuses. Either way nothing of
+    /// it is taken.
+    ///
+    /// # Panics
+    ///
+    /// Inside a write.
+    pub fn fill(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let written = self.written + bytes.len() as u64;
+        if written > self.len {
+            return Err(Error::Length { staged: self.len, written });
+        }
+        let Some(lease) = &self.lease else {
+            self.held.extend_from_slice(bytes);
+            self.written = written;
+            return Ok(());
+        };
+        let size = self.size;
+        // Whole pages are written where they go, so one given again is written again over itself.
+        let mut page = (self.written - self.held.len() as u64) / size as u64;
+        let mut hold = self.db.staging();
+        let (mut first, mut rest) = (Vec::new(), bytes);
+        if !self.held.is_empty() {
+            let take = (size - self.held.len()).min(rest.len());
+            first = [&self.held[..], &rest[..take]].concat();
+            rest = &rest[take..];
+            if first.len() == size {
+                hold.fill(lease, page, &first)?;
+                page += 1;
+                first.clear();
+            }
+        }
+        let whole = if first.is_empty() { rest.len() / size * size } else { 0 };
+        if whole > 0 {
+            hold.fill(lease, page, &rest[..whole])?;
+        }
+        self.held = if first.is_empty() { rest[whole..].to_vec() } else { first };
+        self.written = written;
+        Ok(())
+    }
+
+    /// Write what is held, sync it all and read it back to be hashed: the value, ready to be linked. Refused, nothing
+    /// is staged, and the value is staged again.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Length`] if it was given fewer bytes than it was staged as. [`commit::Error::Poisoned`] as
+    /// [`Error::Kernel`] if the sync fails, as any of the data file does: the next call recovers the session.
+    ///
+    /// # Panics
+    ///
+    /// Inside a write.
+    pub fn seal(mut self) -> Result<Sealed, Error> {
+        if self.written != self.len {
+            return Err(Error::Length { staged: self.len, written: self.written });
+        }
+        let Some(lease) = self.lease.take() else {
+            return Ok(Sealed { db: self.db.clone(), lease: None, value: Kept::Here(std::mem::take(&mut self.held)) });
+        };
+        let page = (self.written - self.held.len() as u64) / self.size as u64;
+        let sealed = {
+            let mut hold = self.db.staging();
+            let filled = if self.held.is_empty() { Ok(()) } else { hold.fill(&lease, page, &self.held) };
+            filled.and_then(|()| hold.sealed(&lease, self.len))
+        };
+        match sealed {
+            Ok(spill) => Ok(Sealed { db: self.db.clone(), lease: Some(lease), value: Kept::There(spill) }),
+            Err(refused) => {
+                self.db.inner.let_go(lease);
+                Err(refused.into())
+            }
+        }
+    }
+}
+
+impl Drop for Staged {
+    /// Its pages are given back.
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            self.db.inner.let_go(lease);
+        }
+    }
+}
+
+/// Where a sealed value is.
+enum Kept {
+    /// Here, as it is short enough for a cell.
+    Here(Vec<u8>),
+    /// In pages of its own, synced.
+    There(Spill),
+}
+
+/// A staged value, synced and hashed, to be linked by a write ([`Tx::link`]). Let go unlinked, its pages are given
+/// back; linked, the commit that links them ends their lease.
+pub struct Sealed {
+    db: Db,
+    lease: Option<Lease>,
+    value: Kept,
+}
+
+impl fmt::Debug for Sealed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = match &self.value {
+            Kept::Here(bytes) => bytes.len() as u64,
+            Kept::There(spill) => spill.len,
+        };
+        f.debug_struct("Sealed").field("len", &len).finish_non_exhaustive()
+    }
+}
+
+impl Drop for Sealed {
+    /// Its pages are given back, if no commit linked them.
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            self.db.inner.let_go(lease);
+        }
     }
 }

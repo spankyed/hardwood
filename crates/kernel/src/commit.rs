@@ -217,6 +217,9 @@ fn held_checkpoint((newest, previous): (Seq, Seq)) -> Option<Seq> {
     [previous, newest].into_iter().find(|seq| *seq != Seq::NONE)
 }
 
+/// The most bytes of a staged value read back at once to be hashed as it is sealed.
+const SEALED_PIECE: u64 = 1 << 20;
+
 /// An extent leased to this process: given to nothing else until the lease ends, whatever a commit says of it.
 #[derive(Debug)]
 pub struct Lease {
@@ -1210,10 +1213,16 @@ impl<S: System> Hold<S> {
         assert!(len <= lease.pages * size, "it is within what is leased");
         assert!(len > tree::LIFTED as u64 && len > size / 4, "it is longer than a cell holds");
         self.sync_fills()?;
-        let mut bytes = alloc::vec![0; usize::try_from(len).expect("it was written")];
-        let store = self.tree.store_mut();
-        store.read_spilled(lease.first, 0, &mut bytes).map_err(tree::Error::from)?;
-        Ok(Spill { len, page: lease.first, hash: Blake3::of(&bytes), head: false })
+        // Read back a piece at a time, so that what is held in memory does not grow with the value.
+        let mut piece = alloc::vec![0; usize::try_from(len.min(SEALED_PIECE)).expect("it is a piece")];
+        let (store, mut hashing, mut at) = (self.tree.store_mut(), Blake3::new(), 0);
+        while at < len {
+            let piece = &mut piece[..usize::try_from((len - at).min(SEALED_PIECE)).expect("it is a piece")];
+            store.read_spilled(lease.first, at, piece).map_err(tree::Error::from)?;
+            hashing.update(piece);
+            at += piece.len() as u64;
+        }
+        Ok(Spill { len, page: lease.first, hash: hashing.finish_128(), head: false })
     }
 
     /// End a lease: what it held is free again, if nothing was linked to it. Nothing of the session is asked, so a process
