@@ -26,6 +26,54 @@ pub(crate) fn write_at(file: &File, bytes: &[u8], at: u64) -> io::Result<()> {
     file.write_all_at(bytes, at)
 }
 
+/// Give back the room of `len` bytes at `at`, the file as long as it was: `fallocate` punching a hole.
+#[cfg(target_os = "linux")]
+pub(crate) fn punch(file: &File, at: u64, len: u64) -> io::Result<()> {
+    let (Ok(at), Ok(len)) = (libc::off_t::try_from(at), libc::off_t::try_from(len)) else {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    };
+    loop {
+        // SAFETY: the descriptor is open for as long as `file` is borrowed, and the call takes nothing else.
+        let done = unsafe {
+            libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, at, len)
+        };
+        if done == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            return Err(error);
+        }
+    }
+}
+
+/// Give back the room of `len` bytes at `at`, the file as long as it was: `F_PUNCHHOLE`, which APFS has.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn punch(file: &File, at: u64, len: u64) -> io::Result<()> {
+    let (Ok(at), Ok(len)) = (libc::off_t::try_from(at), libc::off_t::try_from(len)) else {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    };
+    let hole = libc::fpunchhole_t { fp_flags: 0, reserved: 0, fp_offset: at, fp_length: len };
+    loop {
+        // SAFETY: the descriptor is open for as long as `file` is borrowed, and `hole` is a valid `fpunchhole_t`
+        // that the call only reads.
+        let done = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &raw const hole) };
+        if done == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            return Err(error);
+        }
+    }
+}
+
+/// No other Unix system is asked: it has no call this kernel relies on.
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+pub(crate) fn punch(_: &File, _: u64, _: u64) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
 /// What a wait sleeps on: on Unix the word's own address, so nothing more.
 pub(crate) struct Waker;
 
