@@ -3024,6 +3024,15 @@ impl<F: File> Db<F> {
         let Plan { count: singles, values, .. } = core::mem::take(&mut self.plan);
         let (_, _, catalog) = counted?;
         let Left { freed, dropped, live } = self.left(write, &catalog)?;
+        // What it linked and then took away, put over or dropped is free at once: nothing ever read it.
+        let size = self.store.page_size() as u64;
+        for done in &write.done {
+            if let Done::Link { value, .. } = done
+                && !live.contains(&value.page.get())
+            {
+                self.space.give((value.page.get(), value.len.div_ceil(size)));
+            }
+        }
         let (runs, kept) = self.runs(singles, &values)?;
         let taken = runs.iter().chain(&kept).copied().collect();
         self.plan = Plan { taken, runs, kept, ..Plan::default() };
