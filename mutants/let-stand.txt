@@ -45,6 +45,26 @@ crates/format/src/leaf.rs: replace | with ^ in Writer<'p>::push
 crates/format/src/lib.rs: replace | with ^ in u64_at
     why: The high word is shifted past the low one, so they share no bit and `|` and `^` are one number.
 
+crates/kernel/src/commit.rs: delete match arm Kind::Commit{..} in Hold<S>::changes
+    why: Equivalent. The arm stops the reading at the first commit past the committed number. Without it that
+    commit falls to the last arm and the reading goes on, but nothing after it changes the answer: a commit's record
+    is appended only once every commit before it is published, and what follows a record in the chain was appended
+    after it, so every commit read from there on is past the committed number. None is said, and the first commit
+    read, which only one at or before that number sets, is as it was. It reads further and answers the same.
+
+crates/kernel/src/commit.rs: replace += with *= in Hold<S>::sealed
+    why: Timeout: the place read from starts at nothing and stays there, so the loop reads the first piece for
+    ever, and every check that seals a value hangs. Caught in effect; listed because a hang is not a failure.
+
+crates/kernel/src/commit.rs: replace < with <= in Hold<S>::sealed
+    why: Timeout: once the value is read to its end, the loop reads a piece of no bytes and does not move on, for
+    ever, and every check that seals a value hangs. Caught in effect; listed because a hang is not a failure.
+
+crates/kernel/src/commit.rs: replace > with >= in Hold<S>::joined
+    why: Equivalent. They part only where the epoch being begun is the committed number's own, and the first number
+    of that epoch is then no later than the next number, a later place of it or the first of the epoch after: the
+    later of the two is the next number either way.
+
 crates/kernel/src/store.rs: replace / with * in Store<F>::bit
     why: A cost. Page n's bit is then looked for in word 64n, which is one to one, so no page is believed on
     another's bit. The few pages whose word is within what there is are believed each in a place of its own, and
