@@ -122,7 +122,7 @@ fn what_was_refused_was_asked_again_by_the_hundred() {
 
     let mut kernel = Kernel::refusing(4096, Refusing::every_call(9, 30));
     let mut commits_asked_again = 0;
-    for op in draw(1, 12_000, &Drawing::deep(&KINDS), lift) {
+    for op in draw(1, 16_000, &Drawing::deep(&KINDS), lift) {
         let before = kernel.asked_again();
         kernel.ask(&op).expect("the kernel answers");
         commits_asked_again += u64::from(op == Op::Commit && kernel.asked_again() > before);

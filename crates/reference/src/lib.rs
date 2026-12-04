@@ -157,6 +157,16 @@ pub enum Op {
         /// The value.
         value: Value,
     },
+    /// Put after the value under a key these bytes, or put them under it if nothing is there. Answers [`Answer::Was`]:
+    /// whether the key was there.
+    Append {
+        /// The tree.
+        tree: Name,
+        /// The key.
+        key: Key,
+        /// What is added.
+        bytes: Value,
+    },
     /// Put a value under a key that is not there, and leave one that is. Answers [`Answer::Did`].
     InsertIfAbsent {
         /// The tree.
@@ -291,6 +301,7 @@ pub enum Kind {
     Rename,
     Swap,
     Put,
+    Append,
     InsertIfAbsent,
     CompareAndPut,
     Delete,
@@ -308,7 +319,7 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind, in the order they are declared.
-    pub const ALL: [Kind; 26] = [
+    pub const ALL: [Kind; 27] = [
         Kind::Begin,
         Kind::Commit,
         Kind::Abort,
@@ -322,6 +333,7 @@ impl Kind {
         Kind::Rename,
         Kind::Swap,
         Kind::Put,
+        Kind::Append,
         Kind::InsertIfAbsent,
         Kind::CompareAndPut,
         Kind::Delete,
@@ -360,6 +372,7 @@ impl Op {
             Op::Rename { .. } => Kind::Rename,
             Op::Swap { .. } => Kind::Swap,
             Op::Put { .. } => Kind::Put,
+            Op::Append { .. } => Kind::Append,
             Op::InsertIfAbsent { .. } => Kind::InsertIfAbsent,
             Op::CompareAndPut { .. } => Kind::CompareAndPut,
             Op::Delete { .. } => Kind::Delete,
@@ -718,6 +731,15 @@ impl Reference {
                     return Err(Refusal::ValueLacksField);
                 }
                 Answer::Was(trees.entry(tree.clone()).or_default().rows.insert(key.clone(), value.clone()).is_some())
+            }
+            Op::Append { tree, key, bytes } => {
+                let trees = &mut self.writing()?.trees;
+                let was = trees.get(tree).and_then(|tree| tree.rows.get(key));
+                let value = [was.map_or(&[][..], Vec::as_slice), bytes].concat();
+                if !trees.get(tree).is_none_or(|tree| tree.takes(&value)) {
+                    return Err(Refusal::ValueLacksField);
+                }
+                Answer::Was(trees.entry(tree.clone()).or_default().rows.insert(key.clone(), value).is_some())
             }
             Op::InsertIfAbsent { tree, key, value } => {
                 let expected = None;
