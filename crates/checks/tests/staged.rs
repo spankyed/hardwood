@@ -59,6 +59,8 @@ struct Seen {
     linked_after_recovery: u64,
     /// Of those, the ones linked after the checkpoint it started from, so that its replay made the link.
     replayed_links: u64,
+    /// Values sealed before their last page was written again to end where they do, which the seal refuses.
+    refused_seals: u64,
 }
 
 impl Seen {
@@ -77,6 +79,7 @@ impl Seen {
             expired_with: self.expired_with + other.expired_with,
             linked_after_recovery: self.linked_after_recovery + other.linked_after_recovery,
             replayed_links: self.replayed_links + other.replayed_links,
+            refused_seals: self.refused_seals + other.refused_seals,
         }
     }
 }
@@ -321,6 +324,19 @@ impl World {
         // value's last page is (`format::leaf::Spill`).
         // Longer than a cell holds, which a value of one page that ends early may not be.
         let len = filled.pages * PAGE - drawn.below(PAGE - 1_100);
+        // Now and then it is sealed first as it was filled, its last page not zero past its end (no fill is of
+        // zeros), and the seal refuses it.
+        if len % PAGE != 0 && drawn.once_in(4) {
+            match live.hold.sealed(&filled.lease, len) {
+                Err(Error::Tree(tree::Error::NotTheTree(hardwood_format::Malformed::Reserved))) => {
+                    seen.refused_seals += 1
+                }
+                Err(Error::Poisoned | Error::Expired) => return self.attach_again(which, seen),
+                sealed => {
+                    panic!("{}: a value whose last page is not zero past its end was sealed: {sealed:?}", self.at)
+                }
+            }
+        }
         let last = vec![filled.byte; usize::try_from(len - (filled.pages - 1) * PAGE).expect("it fits")];
         live.hold
             .fill(&filled.lease, filled.pages - 1, &last)
@@ -570,4 +586,5 @@ fn replay_gives_no_commit_a_staged_extent_and_reads_what_was_linked_there_fallin
     assert!(seen.links > 300 && seen.died_with > 30 && seen.checkpoints > 200, "{seen:?}");
     assert!(seen.power_unsynced > 30 && seen.fell_back > 30 && seen.linked_after_recovery > 300, "{seen:?}");
     assert!(seen.replayed_links > 100 && seen.recovered_under_fills > 30 && seen.expired_with > 30, "{seen:?}");
+    assert!(seen.refused_seals > 30, "{seen:?}");
 }
