@@ -490,14 +490,14 @@ struct Inner {
     wrote: Cell<bool>,
     /// What the last checkpoint a write took was refused with, if it was.
     checkpoint_failed: RefCell<Option<Error>>,
-    /// Leases of values let go while the database was in use, inside a write: ended as the next value is staged, or
-    /// as the database is let go.
+    /// Leases of values let go while the database was in use, inside a write: ended as the next value is staged. A
+    /// database let go gives up what it leased with its own lock, and the next to lease ends it.
     let_go: RefCell<Vec<Lease>>,
 }
 
 impl Inner {
-    /// End a lease of a value let go: now if the database is free, and if not, as the next value is staged or the
-    /// database is let go. One a commit ended by linking it is ended already, and nothing is done.
+    /// End a lease of a value let go: now if the database is free, and if not, as the next value is staged. One a
+    /// commit ended by linking it is ended already, and nothing is done.
     fn let_go(&self, lease: Lease) {
         match self.hold.try_borrow_mut() {
             Ok(mut hold) => {
@@ -522,9 +522,6 @@ impl Drop for Inner {
     /// with it. One not taken, or that fails, leaves the journal to be replayed, which is what a close that was not
     /// clean leaves; and a thread that is unwinding takes none.
     fn drop(&mut self) {
-        for lease in self.let_go.get_mut().drain(..) {
-            let _ = self.hold.get_mut().end_lease(lease);
-        }
         let hold = self.hold.get_mut();
         if self.wrote.get()
             && !std::thread::panicking()
@@ -898,8 +895,9 @@ impl Staged {
             return Ok(());
         };
         let size = self.size;
-        // Whole pages are written where they go, so one given again is written again over itself.
-        let mut page = (self.written - self.held.len() as u64) / size as u64;
+        // Whole pages are written where they go, so one given again is written again over itself. What is held is
+        // less than a page.
+        let mut page = self.written / size as u64;
         let mut hold = self.db.staging();
         // The page that was begun is made whole first, if these bytes make it so; they are all taken if they do not.
         let take = (size - self.held.len()).min(bytes.len());
@@ -937,7 +935,7 @@ impl Staged {
         let Some(lease) = &self.lease else {
             return Ok(Sealed { db: self.db.clone(), lease: None, value: Kept::Here(std::mem::take(&mut self.held)) });
         };
-        let page = (self.written - self.held.len() as u64) / self.size as u64;
+        let page = self.written / self.size as u64;
         // Refused, it is let go with its lease.
         let spill = {
             let mut hold = self.db.staging();

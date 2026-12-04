@@ -186,7 +186,7 @@ fn a_staged_value_let_go_or_linked_gives_its_lease_back() {
 }
 
 #[test]
-fn a_lease_let_go_inside_a_write_is_ended_as_the_database_is_let_go() {
+fn a_lease_let_go_inside_a_write_is_given_up_with_the_database() {
     let dir = fresh("closed");
     let db = Db::open(&dir).expect("it opens");
     let mut staged = db.stage(5000).expect("it is staged");
@@ -198,7 +198,7 @@ fn a_lease_let_go_inside_a_write_is_ended_as_the_database_is_let_go() {
     });
     assert_eq!(given_up.map(|_| ()), Err(Error::Reserved));
     drop(db);
-    // This process is the same, so nothing but its own letting go ends what it leased.
+    // What it leased went with its own lock, and is ended by the next to lease.
     let db = Db::open(&dir).expect("it opens again");
     let held: Vec<_> = (0..LEASES).map(|_| db.stage(5000).expect("every lease is there")).collect();
     drop(held);
