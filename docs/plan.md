@@ -5,9 +5,14 @@ is what is being built; [claims.md](claims.md) is each gate as the claims it nee
 
 ## Where it stands
 
-Stages 0 and 1 have passed their gates and stage 2 is in progress. The kernel is a page store, a tree over it with
-counts and summaries, savepoints, and free space. The journal's records and a segment's header are laid out
-(`format::journal`), and the journal is written and read over the system (`kernel::journal`): appended at its
+Stages 0 and 1 have passed their gates. Stages 2 and 3 hold every claim they need, and `cargo xtask gate 2` and
+`gate 3` pass, but neither is passed yet: `working_on` is still 2, since the only whole night the mutants stand on is
+the run of 2026-12-02 at d9fdd34, from before most of what stage 4 wrote, and every night since has failed or been
+cancelled. Both are passed by the change that raises `working_on` to 4 and names a whole night of master after #180,
+the nightly in 48 shards. Stage 4 is being built meanwhile, and holds 3 of its 7 claims.
+
+The kernel is a page store, a tree over it with counts and summaries, savepoints, and free space. The journal's records
+and a segment's header are laid out (`format::journal`), and the journal is written and read over the system (`kernel::journal`): appended at its
 tail, sealed into the next segment, read from the newest run. The lock file's memory is laid out (`kernel::lockfile`).
 A commit by any process is made through them (`kernel::commit`): the writer lock, the in-progress word, the record
 as the commit point, the commit published by a switch, and a dead writer's commit mended; and a sync publishes as durable
@@ -29,9 +34,23 @@ command that checks all of it: [repository.md](repository.md)), the protocol mod
 pass on Linux, macOS and Windows (`crates/probes`), and its nine readings in `records/`:
 [what the readings found](#what-the-readings-found).
 
+Of stage 4, on master: an extent is leased under the writer lock and filled outside it, and a commit links what was
+written there into a tree, which replay never gives to another commit (`crates/checks/tests/staged.rs`). A value
+longer than a cell stays where it lies until it is put again, and one longer than 1,024 bytes is lifted by its own
+hash (the format's version 3). A value appended to lies in runs a head page lists, merged as a binary counter
+carries, and its hash is resumed from the head (version 4). Open as pull requests:
+- a kept read, whose slot no writer expires (#182);
+- a tree built aside and planted by one commit (version 5, #183);
+- a seal that refuses a value whose last page is not zero past its length (#184);
+- a commit that maintains (version 6, #185);
+- giving space back by punching holes and cutting the file short (#186, #187).
+
+The vacuum is not built.
+
 Nothing of the kernel has been benchmarked: it is written to be right before it is fast, and what that leaves is
 in [Owed](#owed). Every speed claim for it is still a consequence of the design. What stage 0 has replaced with
-numbers is the other side of each: what LMDB costs as elmdb v2 uses it.
+numbers is the other side of each: what LMDB costs as elmdb v2 uses it. The data file is read with `pread`: the
+mapped door that design.md's reads in place go through is not built.
 
 The design has had one independent adversarial review, and of its implementation the first stage. That review
 found the first draft unsound in six places: large commits, big values under replay, stamps under structural change, reissued sequence
