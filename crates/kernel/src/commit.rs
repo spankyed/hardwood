@@ -46,13 +46,15 @@
 use alloc::vec::Vec;
 use core::fmt;
 
+use hardwood_format::PageNumber;
 use hardwood_format::file::Database;
 use hardwood_format::journal::{Kind, Op, Record};
 use hardwood_format::seq::Seq;
 
 use crate::journal::{self, Journal, Place};
-use crate::lockfile::{LockFile, WAKE, Words};
+use crate::lockfile::{LEASES, LockFile, WAKE, Words};
 use crate::readers::{self, Started};
+use crate::space::Extent;
 use crate::store;
 use crate::system::{Fault, File, How, Lock, Shared, System};
 use crate::tracked;
@@ -87,6 +89,8 @@ pub enum Error {
     /// may not have been its snapshot's, and is not answered; a process whose generation is over neither reads nor
     /// writes, and attaches again.
     Expired,
+    /// Every entry of the lock file that leases an extent is taken, by processes that are there.
+    NoLease,
 }
 
 impl From<Fault> for Error {
@@ -123,6 +127,7 @@ impl fmt::Display for Error {
             Error::Replayed { seq } => write!(f, "commit {seq:?} replayed is not what its record says"),
             Error::NoCheckpoint => write!(f, "neither the newest checkpoint nor the one before it verifies"),
             Error::Expired => write!(f, "the snapshot expired"),
+            Error::NoLease => write!(f, "every lease is taken"),
         }
     }
 }
@@ -205,6 +210,28 @@ type Parts<S> = (LockFile<<S as System>::Shared>, Journal<<S as System>::File>, 
 /// checkpoint at all, none, since a recovery then replays from the empty database, which reads no page.
 fn held_checkpoint((newest, previous): (Seq, Seq)) -> Option<Seq> {
     [previous, newest].into_iter().find(|seq| *seq != Seq::NONE)
+}
+
+/// An extent leased to this process: given to nothing else until the lease ends, whatever a commit says of it.
+#[derive(Debug)]
+pub struct Lease {
+    entry: usize,
+    first: PageNumber,
+    pages: u64,
+}
+
+impl Lease {
+    /// Its first page.
+    #[must_use]
+    pub fn first(&self) -> PageNumber {
+        self.first
+    }
+
+    /// How many pages it is.
+    #[must_use]
+    pub fn pages(&self) -> u64 {
+        self.pages
+    }
 }
 
 /// One process's hold on a database for writing: its system, the lock file, its journal and its tree.
@@ -563,7 +590,7 @@ impl<S: System> Hold<S> {
     ///    epoch is pending, one more than any the journal holds, for the session's first write to begin.
     fn recovered(system: &mut S, database: Database, segment: u64) -> Result<Parts<S>, Error> {
         let Replayed { mut journal, tree, words, durable, durable_at, checkpoints, places, epoch } =
-            Self::replayed(system, database, segment, None)?;
+            Self::replayed(system, database, segment, None, &[])?;
         let lock = LockFile::new(system.shared(LockFile::<S::Shared>::WORDS)?);
         lock.lay_out(database);
         lock.write_words(0, &words);
@@ -620,9 +647,12 @@ impl<S: System> Hold<S> {
             };
         }
         let stands_on = self.lock.checkpoints();
+        // The processes are there, and one that is filling goes on: its extent is spared. One that is gone is not.
+        self.end_the_gone_s_leases()?;
+        let leased: Vec<Extent> = self.lock.leases().map(|(_, _, extent)| extent).collect();
         let (database, size) = (self.journal.database(), self.journal.size());
         let Replayed { journal, tree, words, checkpoints, places, epoch, .. } =
-            Self::replayed(&mut self.system, database, size, Some(stands_on))?;
+            Self::replayed(&mut self.system, database, size, Some(stands_on), &leased)?;
         (self.journal, self.tree, self.opened_after) = (journal, tree, Seq::NONE);
         let lock = &self.lock;
         lock.write_words(1 - lock.state().in_use, &words);
@@ -660,6 +690,7 @@ impl<S: System> Hold<S> {
         database: Database,
         segment: u64,
         stands_on: Option<(Seq, Seq)>,
+        leased: &[Extent],
     ) -> Result<Replayed<S>, Error> {
         let mut journal = Journal::open(system, database, segment)?;
         let begins = journal.tail();
@@ -749,6 +780,7 @@ impl<S: System> Hold<S> {
         // back to stands alone.
         let previous = if checkpoints.first().is_some_and(|(newest, _)| *newest == from) { before } else { Seq::NONE };
         tree.hold_back(held_checkpoint((from, previous)));
+        tree.hold_out(leased)?;
         let mut committed = from;
         // A transaction's parts, read before its commit record: its operations are theirs and then the commit's.
         let mut parts: Vec<tree::Done> = Vec::new();
@@ -1023,6 +1055,7 @@ impl<S: System> Hold<S> {
         }
         let copy = self.lock.words(self.lock.state().in_use);
         self.follow(&copy)?;
+        self.hold_out()?;
         // Under the lock, with nothing in progress, every record and every page written is of a commit the copy names
         // or before, but for what a dead writer left, which nothing reaches.
         self.journal.since(copy.committed);
@@ -1044,6 +1077,103 @@ impl<S: System> Hold<S> {
         let floor = [checkpoint, readers].into_iter().flatten().min();
         self.tree.hold_back(floor);
         Ok(())
+    }
+
+    /// Have the tree give out nothing that is leased, as the lock file has it.
+    fn hold_out(&mut self) -> Result<(), Error> {
+        let leased: Vec<Extent> = self.lock.leases().map(|(_, _, extent)| extent).collect();
+        Ok(self.tree.hold_out(&leased)?)
+    }
+
+    /// End the leases of processes that are gone, under the writer lock and with nothing left to mend: a dead writer's
+    /// record may be all else that says what it was linking is not free.
+    fn end_the_gone_s_leases(&mut self) -> Result<(), Error> {
+        let me = self.system.me();
+        let others: Vec<(usize, u64)> =
+            self.lock.leases().filter(|(_, whose, _)| *whose != me).map(|(entry, whose, _)| (entry, whose)).collect();
+        for (entry, whose) in others {
+            if self.system.lock(Lock::Of(whose), How::Shared, false)? {
+                self.system.unlock(Lock::Of(whose))?;
+                self.lock.end_lease(entry);
+            }
+        }
+        Ok(())
+    }
+
+    /// Lease an extent of `pages` pages, one after another, to write into outside the writer lock: no commit is given any
+    /// of it until the lease ends. Nothing is journaled, and it goes with this process if that dies. The file is made to
+    /// hold it here, under the lock, so that writing into it never grows the file (`docs/design.md`, Giving space back).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoLease`] if every entry is taken, [`Error::Poisoned`] and [`Error::Expired`], and what the system refuses.
+    ///
+    /// # Panics
+    ///
+    /// If `pages` is zero.
+    pub fn lease(&mut self, pages: u64) -> Result<Lease, Error> {
+        assert!(pages > 0, "an extent has a page");
+        self.locked(|hold| {
+            hold.ready()?;
+            hold.end_the_gone_s_leases()?;
+            hold.hold_out()?;
+            if hold.lock.leases().count() == LEASES {
+                return Err(Error::NoLease);
+            }
+            let first = hold.tree.leasable(pages);
+            let extent = (first, pages);
+            let page = PageNumber::new(first)
+                .filter(|_| first.checked_add(pages).is_some_and(|end| end <= 1 << 48))
+                .ok_or(Error::System(Fault::Full))?;
+            // The file holds it before it is anybody's.
+            let leased: Vec<Extent> = hold.lock.leases().map(|(_, _, extent)| extent).chain([extent]).collect();
+            hold.tree.hold_out(&leased)?;
+            let entry = hold.lock.lease(hold.system.me(), extent).expect("an entry is free");
+            Ok(Lease { entry, first: page, pages })
+        })
+    }
+
+    /// Write bytes into a leased extent, from its page `skip` on, outside any lock. What is left of the last page is zero.
+    ///
+    /// # Errors
+    ///
+    /// What the system refuses: some of the bytes may be written, in pages nothing refers to.
+    ///
+    /// # Panics
+    ///
+    /// If they are more than is leased.
+    pub fn fill(&mut self, lease: &Lease, skip: u64, bytes: &[u8]) -> Result<(), Error> {
+        let pages = (bytes.len() as u64).div_ceil(self.tree.store_mut().page_size() as u64);
+        assert!(skip.checked_add(pages).is_some_and(|end| end <= lease.pages), "it is written within what is leased");
+        let page = PageNumber::new(lease.first.get() + skip).expect("it is within what is leased");
+        Ok(self.tree.store_mut().write_spilled(page, bytes).map_err(tree::Error::from)?)
+    }
+
+    /// Put on the medium what was written into leased extents. It is a sync of the data file, and one that fails ends the
+    /// session as any does.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Poisoned`] if it fails.
+    pub fn sync_fills(&mut self) -> Result<(), Error> {
+        if self.tree.store_mut().sync().is_err() {
+            self.lock.poison();
+            return Err(Error::Poisoned);
+        }
+        Ok(())
+    }
+
+    /// End a lease: what it held is free again, if nothing was linked to it. Nothing of the session is asked, so a process
+    /// a recovery expired may let go of what it had.
+    ///
+    /// # Errors
+    ///
+    /// What the system refuses.
+    pub fn end_lease(&mut self, lease: Lease) -> Result<(), Error> {
+        self.locked(|hold| {
+            hold.lock.end_lease(lease.entry);
+            Ok(())
+        })
     }
 
     /// Set how long a reader's lease is, in the system's milliseconds: what this process's writes give a reader
@@ -1128,6 +1258,7 @@ impl<S: System> Hold<S> {
     fn checkpoint_if(&mut self, wait: bool) -> Result<Option<Seq>, Error> {
         let noted = self.locked_if(wait, |hold| {
             let copy = hold.ready()?;
+            hold.end_the_gone_s_leases()?;
             hold.write_again(&copy)?;
             // Before there is a checkpoint nothing is held, and what commits are given meanwhile could be its pages.
             if hold.lock.first_noted() == Seq::NONE {
@@ -1415,6 +1546,8 @@ impl<S: System> Hold<S> {
         self.lock.store_root(copy.catalog.map(|(child, height)| (child.page, height)));
         self.lock.store_committed(copy.committed);
         self.follow(&copy)?;
+        // A dead writer's lease is there yet, and what it was linking is spared as any lease is.
+        self.hold_out()?;
         // With no place left in its epoch, the next commit is the next epoch's, which this process does not know
         // to be begun: nothing at the tail is a commit, and it is written over.
         let Some(seq) = self.next(copy.committed) else {
