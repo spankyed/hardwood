@@ -1,10 +1,10 @@
 //! The vacuum: what lies in the file's tail moved into free pages below it, by copy-on-write, in a commit of its own
 //! (`docs/design.md`, Giving space back).
 //!
-//! A step has a ceiling: the lowest page with no more than [`MOVES`] pages that are not free at or past it. Every page,
-//! key and value a commit keeps with a page at or past it is read into the write, along with the path to it, and the
-//! commit puts its pages below it: so the tail holds nothing the step's commit keeps, and once what it stopped using
-//! is free, a checkpoint's cut gives the tail back.
+//! A step has a ceiling: the lowest page with no more than [`MOVES`] pages that are not free at or past it, and twice as
+//! many free below it. Every page, key and value a commit keeps with a page at or past it is read into the write, along
+//! with the path to it, and the commit puts its pages below it: so the tail holds nothing the step's commit keeps, and
+//! once what it stopped using is free, a checkpoint's cut gives the tail back.
 //!
 //! What lies past the ceiling is found from the reach each parent says of what is under it (`branch::Entry::reach`),
 //! going down only into what reaches the ceiling. The catalog is read whole, being an entry for each tree.
@@ -28,29 +28,32 @@ const FIRST: u64 = 1;
 
 impl<F: File> Db<F> {
     /// The ceiling of a step of the vacuum, if one is to be taken: the lowest page with no more than [`MOVES`] pages
-    /// ([`Db::set_moves`]) at or past it that are not free, what waits and what is leased among them. None if what is
-    /// free below it is fewer than twice as many pages, which is then too little to be worth the step or to hold what
-    /// it moves and the paths to it; or if what is leased lies at or past it, which no step moves.
+    /// ([`Db::set_moves`]) at or past it that are not free, what waits and what is leased among them, and at least twice
+    /// as many free below it, to hold what is moved and the paths to it. None if nothing lies at or past it to be moved,
+    /// or it would leave fewer than [`MOVES`] pages past it to be cut off, which is then not worth the step; or if what is
+    /// leased lies at or past it, which no step moves.
+    ///
+    /// Of each page, the more pages lie past it the fewer are free past it and the more are free below it, so every page
+    /// past the ceiling holds to both, and it is found by halving.
     #[must_use]
     pub fn ceiling(&self) -> Option<u64> {
         let (end, moves) = (self.store.end(), self.moves);
-        let (mut used, mut at) = (0, end);
-        let mut ceiling = FIRST;
-        for (first, pages) in self.space.free().collect::<Vec<_>>().into_iter().rev() {
-            let gap = at - (first + pages);
-            if used + gap > moves {
-                ceiling = at - (moves - used);
-                break;
-            }
-            (used, at) = (used + gap, first);
+        let free: Vec<(u64, u64)> = self.space.free().collect();
+        let all: u64 = free.iter().map(|(_, pages)| pages).sum();
+        // What is free at or past a page, and so what is not, and what is free below it.
+        let past = |page: u64| -> u64 {
+            free.iter().map(|(first, pages)| (first + pages).saturating_sub(page.max(*first))).sum()
+        };
+        let used = |page: u64| (end - page) - past(page);
+        let holds = |page: u64| used(page) <= moves && all - past(page) >= 2 * used(page);
+        let (mut low, mut high) = (FIRST, end);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if holds(mid) { high = mid } else { low = mid + 1 }
         }
-        if ceiling == FIRST && at > FIRST && used + (at - FIRST) > moves {
-            ceiling = at - (moves - used);
-        }
-        let below: u64 =
-            self.space.free().map(|(first, pages)| (first + pages).min(ceiling).saturating_sub(first)).sum();
+        let ceiling = low;
         let leased = self.space.leased().iter().any(|(first, pages)| first + pages > ceiling);
-        (ceiling > FIRST && below >= 2 * moves && !leased).then_some(ceiling)
+        (ceiling > FIRST && used(ceiling) > 0 && end - ceiling >= moves && !leased).then_some(ceiling)
     }
 
     /// Take a step of the vacuum in the write that is open: read into it what of the newest commit lies at or past the
