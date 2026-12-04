@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hardwood_checks::Drawn;
-use hardwood_checks::walk::{Said, accounted as held, pages_under, walk};
+use hardwood_checks::walk::{Said, Walked, accounted as held, pages_under, walk};
 use hardwood_format::head::Head;
 use hardwood_kernel::tree::{At, Db, LIFTED};
 use hardwood_sim::{Asked, Sim};
@@ -38,12 +38,16 @@ struct Lies {
     head: Option<u64>,
 }
 
+/// The newest commit's tree, walked.
+fn newest(db: &Db<Sim>) -> Walked {
+    let root = db.root(At::Newest).expect("it is read").map(|root| (root.child, root.height));
+    walk(db.store().file().bytes(), root).expect("the tree walks")
+}
+
 /// Where a value lies, by reading the file: a cell's value is the only thing spilled in a run that starts at its first page,
 /// and a head is a page that reads as a head of the value's length.
-fn lies(db: &Db<Sim>, value: &[u8]) -> Lies {
+fn lies(db: &Db<Sim>, walked: &Walked, value: &[u8]) -> Lies {
     let file = db.store().file().bytes();
-    let root = db.root(At::Newest).expect("it is read").map(|root| (root.child, root.height));
-    let walked = walk(file, root).expect("the tree walks");
     let hash = hardwood_format::hash::Blake3::of(value);
     let head = (1..file.len() / PAGE).find(|page| {
         walked.reached.contains(&(*page as u64))
@@ -65,10 +69,8 @@ fn lies(db: &Db<Sim>, value: &[u8]) -> Lies {
 }
 
 /// Every page before the end is the newest commit's, free, or waiting, as the kernel says.
-fn accounted(db: &Db<Sim>) -> Result<(), String> {
+fn accounted(db: &Db<Sim>, newest: &Walked) -> Result<(), String> {
     let file = db.store().file().bytes();
-    let root = db.root(At::Newest).map_err(|why| format!("{why:?}"))?.map(|root| (root.child, root.height));
-    let newest = walk(file, root)?;
     let space = db.space_of(At::Newest).map_err(|why| format!("{why:?}"))?;
     let space = space.map(|space| (space.page.get(), space.len.div_ceil(PAGE as u64)));
     let mut said = Said { end: db.store().end(), free: db.space().free().collect(), waiting: BTreeSet::new(), space };
@@ -78,7 +80,7 @@ fn accounted(db: &Db<Sim>) -> Result<(), String> {
     for (_, child, level) in db.dropped().collect::<Vec<_>>() {
         said.waiting.extend(pages_under(file, &child, level)?);
     }
-    held(&newest, &[], &said)
+    held(newest, &[], &said)
 }
 
 fn pages(runs: &[(u64, u64)]) -> BTreeSet<u64> {
@@ -140,11 +142,12 @@ fn run(seed: u64, lengths: Lengths, first: usize, commits: u64, wrote: &mut Wrot
         db.put(b"t", &[b'r', n], &[n; 20]).expect("it is put");
     }
     db.commit().expect("committed");
+    let walked = newest(&db);
     // The pages each value lay in before it was first appended to, which nothing writes again while it is there.
     let mut before: BTreeMap<Vec<u8>, BTreeSet<u64>> = BTreeMap::new();
     for (key, value) in &values {
         if value.len() > LIFTED {
-            let mut kept = pages(&lies(&db, value).runs);
+            let mut kept = pages(&lies(&db, &walked, value).runs);
             // A last page that is not full is copied by the first append into a run of its own, and is not the value's
             // after; it is not written either.
             if !value.len().is_multiple_of(PAGE) {
@@ -172,10 +175,11 @@ fn run(seed: u64, lengths: Lengths, first: usize, commits: u64, wrote: &mut Wrot
         }
         db.commit().expect("committed");
         let written = written(&db);
+        let walked = newest(&db);
         for (key, value) in &values {
             assert_eq!(db.get(At::Newest, b"t", key).expect("it is read").as_ref(), Some(value), "{}", at(n));
             if let Some(kept) = before.get(key) {
-                let now = pages(&lies(&db, value).runs);
+                let now = pages(&lies(&db, &walked, value).runs);
                 assert!(kept.is_subset(&now), "{}: the pages {:?} lay in before its first append moved", at(n), key);
                 assert!(
                     written.is_disjoint(kept),
@@ -191,7 +195,7 @@ fn run(seed: u64, lengths: Lengths, first: usize, commits: u64, wrote: &mut Wrot
             if value.len() <= LIFTED {
                 continue;
             }
-            let lie = lies(&db, value);
+            let lie = lies(&db, &walked, value);
             let of_value = pages(&lie.runs).intersection(&written).count() as u64 + u64::from(lie.head.is_some());
             let added: usize = appended.iter().filter(|(of, _)| *of == key).map(|(_, len)| *len).sum();
             let times = appended.iter().filter(|(of, _)| *of == key).count() as u64;
@@ -202,32 +206,38 @@ fn run(seed: u64, lengths: Lengths, first: usize, commits: u64, wrote: &mut Wrot
             // What it adds, the page it took on, and a head; or more, where runs were merged.
             assert!(of_value >= (added / PAGE) as u64, "{}: {of_value} pages written for {added} bytes", at(n));
         }
-        accounted(&db).unwrap_or_else(|what| panic!("{}: {what}", at(n)));
+        accounted(&db, &walked).unwrap_or_else(|what| panic!("{}: {what}", at(n)));
     }
 }
 
 // holds: value.append-writes-its-tail
 #[test]
 fn an_append_writes_its_tail_a_head_and_now_and_then_a_merge_and_never_what_lay_before() {
-    for (lengths, first, commits) in [
-        (Lengths::Streamed, 40 * PAGE + 77, 400),
-        (Lengths::Streamed, 300, 400),
-        (Lengths::Edges, 3 * PAGE, 300),
-        (Lengths::Large, 5 * PAGE + 1, 120),
-        (Lengths::Mixed, 2 * PAGE + 5, 300),
-        (Lengths::Mixed, 1, 300),
-    ] {
-        for seed in 1..=4 {
-            let mut wrote = Wrote::default();
-            run(seed, lengths, first, commits, &mut wrote);
-            // Over them all: a page taken on and a head for each, what was added, and merges, each page of which is
-            // written again only as its run grows: within twice the pages added times the logarithm of their number.
-            let added = wrote.added.div_ceil(PAGE as u64).max(2);
-            let merged = wrote.value_pages.saturating_sub(2 * wrote.appends + added);
-            assert!(
-                merged <= 2 * added * u64::from(added.ilog2()),
-                "seed {seed}, {lengths:?}: {wrote:?}, {merged} pages merged for {added} added"
-            );
+    // Each case and seed on a thread of its own: they share nothing.
+    std::thread::scope(|scope| {
+        for (lengths, first, commits) in [
+            (Lengths::Streamed, 40 * PAGE + 77, 400),
+            (Lengths::Streamed, 300, 400),
+            (Lengths::Edges, 3 * PAGE, 300),
+            (Lengths::Large, 5 * PAGE + 1, 120),
+            (Lengths::Mixed, 2 * PAGE + 5, 300),
+            (Lengths::Mixed, 1, 300),
+        ] {
+            for seed in 1..=4 {
+                scope.spawn(move || {
+                    let mut wrote = Wrote::default();
+                    run(seed, lengths, first, commits, &mut wrote);
+                    // Over them all: a page taken on and a head for each, what was added, and merges, each page of
+                    // which is written again only as its run grows: within twice the pages added times the logarithm
+                    // of their number.
+                    let added = wrote.added.div_ceil(PAGE as u64).max(2);
+                    let merged = wrote.value_pages.saturating_sub(2 * wrote.appends + added);
+                    assert!(
+                        merged <= 2 * added * u64::from(added.ilog2()),
+                        "seed {seed}, {lengths:?}: {wrote:?}, {merged} pages merged for {added} added"
+                    );
+                });
+            }
         }
-    }
+    });
 }
