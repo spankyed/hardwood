@@ -17,7 +17,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FlushFileBuffers, GetFileInformationByHandle, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
     UnlockFileEx,
 };
-use windows_sys::Win32::System::IO::OVERLAPPED;
+use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
+use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
 };
@@ -27,6 +28,50 @@ use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, 
 /// Where every lock is taken: one byte, far past anything a file holds. A `LockFileEx` lock refuses reads and writes
 /// of the range it covers to every other handle, and a process's own file is also where its reader slots are.
 const PAST_THE_DATA: u64 = 1 << 62;
+
+/// Give back the room of `len` bytes at `at`, the file as long as it was: the file is made sparse, which once made
+/// it stays, and the range is zeroed, which in a sparse file deallocates what of it is whole allocation units.
+pub(crate) fn punch(file: &File, at: u64, len: u64) -> io::Result<()> {
+    let handle = file.as_raw_handle();
+    let mut returned = 0;
+    // SAFETY: the handle is open for as long as `file` is borrowed; with no buffers the call reads and writes
+    // nothing of this process's but `returned`, and it is synchronous, the file not being opened for overlapped I/O.
+    let sparse = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if sparse == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let end = at.checked_add(len).and_then(|end| i64::try_from(end).ok());
+    let (Ok(from), Some(to)) = (i64::try_from(at), end) else {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    };
+    let zero = FILE_ZERO_DATA_INFORMATION { FileOffset: from, BeyondFinalZero: to };
+    let size = std::mem::size_of::<FILE_ZERO_DATA_INFORMATION>() as u32;
+    // SAFETY: as above, and `zero` is a valid `FILE_ZERO_DATA_INFORMATION` of `size` bytes that the call only reads.
+    let zeroed = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_ZERO_DATA,
+            (&raw const zero).cast(),
+            size,
+            std::ptr::null_mut(),
+            0,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if zeroed == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
 
 /// Whether an error code is the system having no room.
 pub(crate) fn is_full(code: i32) -> bool {

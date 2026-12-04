@@ -132,7 +132,8 @@ impl Kept {
 pub struct Store<F: File> {
     file: F,
     header: file::Header,
-    /// How many pages the file has room for.
+    /// How many pages the file has room for, as this process last knew: the file may be longer, and under the writer lock,
+    /// once it is measured, it is no shorter.
     room: u64,
     /// The first page that has never been given out.
     next: u64,
@@ -352,8 +353,13 @@ impl<F: File> Store<F> {
     /// Have the file hold pages up to `end`. Another process may have grown it further than this one knows, and
     /// further than any commit gives out (a write that spills takes pages a commit may not keep): the file is
     /// asked to grow only if it is still too short as it is now, and never to be shorter. The file grows only
-    /// under the writer lock, so what it is asked here holds until the lock is let go.
-    fn room_for(&mut self, end: u64) -> Result<(), Error> {
+    /// under the writer lock, so what it is asked here holds until the lock is let go: a write grows it, and so does a
+    /// lease, and a fill into what is leased never needs to (`docs/design.md`, Giving space back).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::System`] if the file had to grow and the system refused.
+    pub fn room_for(&mut self, end: u64) -> Result<(), Error> {
         if end <= self.room {
             return Ok(());
         }
@@ -363,23 +369,74 @@ impl<F: File> Store<F> {
             self.file.grow(room * self.page_size() as u64)?;
         }
         self.room = room;
-        self.believed.resize_with(room.div_ceil(64) as usize, || AtomicU64::new(0));
+        if self.believed.len() < room.div_ceil(64) as usize {
+            self.believed.resize_with(room.div_ceil(64) as usize, || AtomicU64::new(0));
+        }
         Ok(())
     }
 
-    /// Have pages given out up to `end`, as what a commit wrote of the file's space says: the file is made to
-    /// have room for them if it has not.
+    /// How many pages the file has room for, as this process last knew.
+    #[must_use]
+    pub fn room(&self) -> u64 {
+        self.room
+    }
+
+    /// Have pages given out up to `end`, as what a commit wrote of the file's space says. The file is not made to
+    /// hold them: what a commit reaches it holds, and what is free past where it was cut short is grown again by the
+    /// write that takes it, under the writer lock. Grown here, by a process following a commit outside the lock, it
+    /// could be set shorter than another process had just grown it.
     ///
     /// # Errors
     ///
-    /// [`Error::System`] if the file cannot be made that long, and [`Fault::Full`] past what a page number holds.
+    /// [`Fault::Full`] past what a page number holds.
     pub fn given_out(&mut self, end: u64) -> Result<(), Error> {
         self.live()?;
         if end > 1 << 48 {
             return Err(Error::System(Fault::Full));
         }
-        self.room_for(end)?;
         self.next = end;
+        // A bit for each page given out that the file holds: what is past it is read by nothing yet.
+        if self.believed.len() < end.div_ceil(64) as usize {
+            let held = end.min(self.file.len() / self.page_size() as u64);
+            if self.believed.len() < held.div_ceil(64) as usize {
+                self.believed.resize_with(held.div_ceil(64) as usize, || AtomicU64::new(0));
+            }
+        }
+        Ok(())
+    }
+
+    /// Take how long the file is now for how much room it has: under the writer lock, where another process that had it
+    /// may have cut the file short since this one last knew.
+    pub fn measure(&mut self) {
+        self.room = self.file.len() / self.page_size() as u64;
+    }
+
+    /// Give the system back the room of `pages` pages from `first`, which read as zeros after: a hole punched, in pages
+    /// nothing reads. The file is as long as it was.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchPage`] if they were not all given out and within the file, and [`Error::System`] if the system
+    /// refused, some of them then perhaps zero.
+    pub fn punch(&mut self, first: PageNumber, pages: u64) -> Result<(), Error> {
+        self.live()?;
+        let at = self.within(first, pages)?;
+        let size = self.page_size() as u64;
+        // What was believed of them is as a freed page's: a page used again is held to what its parent says of it.
+        Ok(self.file.punch(at, pages * size)?)
+    }
+
+    /// Cut the file short at page `end`, under the writer lock: what is past it is gone, and none of it is anybody's.
+    /// How far pages have been given out is as it was, and whoever takes one past the end grows the file again.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::System`] if the system refused, or cuts no file short; the file is then as long as it was, or as long
+    /// as the system left it, which is no shorter than `end`.
+    pub fn cut(&mut self, end: u64) -> Result<(), Error> {
+        self.live()?;
+        self.file.cut(end * self.page_size() as u64)?;
+        self.room = end;
         Ok(())
     }
 
@@ -396,6 +453,7 @@ impl<F: File> Store<F> {
             return Err(Error::NotAPage(bytes.len()));
         }
         let at = self.within(page, 1)?;
+        self.room_for(page.get() + 1)?;
         self.file.write(at, bytes)?;
         // What is read back is held to its checksum again: it is the file that is believed, not what was meant.
         self.believe(page.get(), false);
@@ -409,6 +467,20 @@ impl<F: File> Store<F> {
     /// [`Error::NoSuchPage`] if the pages they need were not all given out, and [`Error::System`]. A refusal
     /// part-way leaves some of the bytes written, in pages nothing refers to yet: the whole is written again.
     pub fn write_spilled(&mut self, first: PageNumber, bytes: &[u8]) -> Result<(), Error> {
+        self.live()?;
+        let pages = (bytes.len() as u64).div_ceil(self.page_size() as u64);
+        self.within(first, pages)?;
+        self.room_for(first.get() + pages)?;
+        self.fill(first, bytes)
+    }
+
+    /// As [`Store::write_spilled`], into pages the file holds already, outside the writer lock: the file is never grown
+    /// here, since a lease made it hold them (`docs/design.md`, Giving space back).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::write_spilled`]; and [`Error::System`] if they are not all within the file.
+    pub fn fill(&mut self, first: PageNumber, bytes: &[u8]) -> Result<(), Error> {
         self.live()?;
         let page = self.page_size();
         let at = self.within(first, (bytes.len() as u64).div_ceil(page as u64))?;
