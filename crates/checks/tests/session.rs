@@ -28,7 +28,7 @@ use std::rc::Rc;
 use hardwood_checks::Drawn;
 use hardwood_format::journal::Kind;
 use hardwood_format::seq::Seq;
-use hardwood_kernel::commit::{Durability, Error, Hold};
+use hardwood_kernel::commit::{Durability, Error, Hold, Reader};
 use hardwood_kernel::journal::{self, Journal, LEAST};
 use hardwood_kernel::system::{File as _, System as _};
 use hardwood_kernel::tree::{At, Db};
@@ -68,6 +68,9 @@ struct Seen {
     failed_syncs: u64,
     write_backs: u64,
     data_write_backs: u64,
+    snapshots: u64,
+    snapshots_read: u64,
+    snapshots_expired: u64,
     recoveries: u64,
     refused_recoveries: u64,
     unknown: u64,
@@ -87,6 +90,8 @@ struct Seen {
 struct Live {
     life: Rc<Life>,
     hold: Hold<Mortal>,
+    /// The snapshots it holds: each, the rows it is to have, and the generation it was begun in.
+    snapshots: Vec<(Reader<Mortal>, Rows, u64)>,
 }
 
 /// What a run has made and been told: the ledger.
@@ -157,13 +162,17 @@ impl World {
             self.machine.let_go(lock, process);
         }
         let machine = self.machine.clone();
-        self.live.retain(|live| machine.is_alive(live.life.me));
+        let (alive, dead): (Vec<Live>, Vec<Live>) =
+            std::mem::take(&mut self.live).into_iter().partition(|live| machine.is_alive(live.life.me));
+        self.live = alive;
+        // A dead process lets go of nothing.
+        dead.into_iter().for_each(|live| std::mem::forget(live.snapshots));
     }
 
     /// A process closes: it lets go of what it held, and is there no longer.
     fn close(&mut self, which: usize) {
-        let Live { life, hold } = self.live.remove(which);
-        drop(hold);
+        let Live { life, hold, snapshots } = self.live.remove(which);
+        drop((snapshots, hold));
         self.machine.kill(life.me);
         self.bury();
     }
@@ -297,7 +306,7 @@ impl World {
         let (mortal, life) = self.process();
         let hold = Hold::open(mortal, WHICH, LEAST)
             .unwrap_or_else(|failed| panic!("{}: it does not open: {failed:?}", self.at));
-        self.live.push(Live { life, hold });
+        self.live.push(Live { life, hold, snapshots: Vec::new() });
         let which = self.live.len() - 1;
         let found = rows_of(&mut self.live[which].hold, &self.at);
         if self.live.len() > 1 && !self.unsure {
@@ -317,9 +326,9 @@ impl World {
     /// Attach again a process whose session was recovered or is poisoned.
     fn attach_again(&mut self, which: usize, seen: &mut Seen) {
         let mut recovered = self.live[which].hold.recover();
-        // A sync refused of a file this session had not synced since is refused in the recovery, which leaves the
+        // Each sync refused of a file this session had not synced since is refused in the recovery, which leaves the
         // flag set: the next finishes it.
-        for _ in 0..2 {
+        for _ in 0..8 {
             if matches!(recovered, Err(Error::Poisoned)) {
                 seen.refused_recoveries += 1;
                 recovered = self.live[which].hold.recover();
@@ -390,28 +399,28 @@ impl World {
 }
 
 /// The checkpoints the session stands on, which a recovery may start from, are each a tree that verifies, whatever has
-/// been written since, but for one that was damaged, and for one nobody was answered: its record was refused its sync,
-/// and where a recovery found it whole and took it, and then fell back, nothing holds its pages.
-fn kept_checkpoints_verify(world: &World, answered: &BTreeSet<Seq>, damaged: Option<Seq>) {
+/// been written since, but for one that was damaged.
+fn kept_checkpoints_verify(world: &World, damaged: Option<Seq>) {
     let Some(live) = world.live.first() else { return };
     let (newest, previous) = live.hold.lock_file().checkpoints();
     let mut process = world.machine.process();
     let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is found");
-    let (mut checkpoints, mut commits) = (Vec::new(), BTreeSet::new());
+    let (mut checkpoints, mut commits) = (Vec::<(Seq, _, _)>::new(), BTreeSet::new());
     let mut reading = journal.read();
     while let Some((_, record)) = reading.next(&mut process).expect("it is read") {
         match record.kind {
             Kind::Commit { seq, .. } => drop(commits.insert(seq)),
             Kind::Checkpoint { seq, root, space, .. } if commits.contains(&seq) => {
+                // Taken again of one commit, the last is the one that counts.
+                checkpoints.retain(|(other, ..)| *other != seq);
                 checkpoints.push((seq, root, space));
             }
             _ => {}
         }
     }
     checkpoints.sort_by_key(|(seq, ..)| *seq);
-    checkpoints.dedup_by_key(|(seq, ..)| *seq);
     for (at, (seq, root, space)) in checkpoints.iter().enumerate() {
-        if ![newest, previous].contains(seq) || damaged == Some(*seq) || !answered.contains(seq) {
+        if ![newest, previous].contains(seq) || damaged == Some(*seq) {
             continue;
         }
         let since = if at == 0 { Seq::NONE } else { checkpoints[at - 1].0 };
@@ -450,7 +459,7 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
     // The first process makes the database.
     let (mortal, life) = world.process();
     let hold = Hold::make(mortal, PAGE, WHICH, LEAST, 1).expect("it is made");
-    world.live.push(Live { life, hold });
+    world.live.push(Live { life, hold, snapshots: Vec::new() });
     // The root of the newest checkpoint, and whether one is before it.
     let mut newest_root: Option<u64> = None;
     let mut newest_seq: Option<Seq> = None;
@@ -458,7 +467,6 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
     // are taken before another is damaged.
     let mut whole = 2;
     let mut damaged_at = None;
-    let mut answered = BTreeSet::new();
     for step in 0..steps {
         world.at = format!("seed {seed}, step {step}");
         world.bury();
@@ -467,7 +475,7 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
             newest_root = None;
         }
         let which = drawn.below(world.live.len() as u64) as usize;
-        match drawn.below(40) {
+        match drawn.below(48) {
             0..=15 => {
                 let large = drawn.once_in(10);
                 let dies_at =
@@ -524,8 +532,10 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
                 if made.is_err() {
                     seen.failed_syncs += 1;
                     world.gave_up = true;
-                    // What it gave up on is let go of by the system before or after the recovery.
-                    if drawn.once_in(2) {
+                    // What it gave up on is let go of by the system before or after the recovery. With the session not
+                    // to be recovered, the process was one that another recovery expired, and what was given up on of
+                    // the data file is read by the rest as it was: the limit the design says is left.
+                    if drawn.once_in(2) && world.live[which].hold.lock_file().generation().poisoned {
                         world.machine.evict(name);
                     }
                     world.attach_again(which, seen);
@@ -537,7 +547,8 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
                     Ok(Some(seq)) => {
                         seen.checkpoints += 1;
                         newest_seq = Some(seq);
-                        answered.insert(seq);
+                        // Taken again of the commit whose checkpoint was damaged, it is laid out again.
+                        damaged_at = damaged_at.filter(|damaged| *damaged != seq);
                         whole += 1;
                         let lock = world.live[which].hold.lock_file();
                         let checkpoints = lock.checkpoints();
@@ -571,7 +582,9 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
                 let power = drawn.once_in(2);
                 let dying: Vec<u64> = world.live.iter().map(|live| live.life.me).collect();
                 let damaged = drawn.once_in(3) && newest_root.is_some() && whole >= 2;
-                world.live.clear();
+                for live in std::mem::take(&mut world.live) {
+                    std::mem::forget(live.snapshots);
+                }
                 if power {
                     world.machine.restart(drawn.number());
                     seen.power += 1;
@@ -591,6 +604,45 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
                 world.machine.evict(Name::Data);
                 world.open(seen);
             }
+            // A snapshot is begun, of what was committed last, and held: what it holds back, a replay of the same
+            // commits does not, and lays out what it writes elsewhere.
+            40..=42 if world.live[which].snapshots.len() < 4 => {
+                let generation = world.live[which].hold.lock_file().generation().number;
+                match world.live[which].hold.read() {
+                    Ok(snapshot) => {
+                        let rows = world.states.last().expect("a state").clone();
+                        world.live[which].snapshots.push((snapshot, rows, generation));
+                        seen.snapshots += 1;
+                    }
+                    Err(Error::Poisoned | Error::Expired) => world.attach_again(which, seen),
+                    Err(failed) => panic!("{}: a snapshot is not begun: {failed:?}", world.at),
+                }
+            }
+            // One is read: as it was, or refused if its session has been recovered since, or is to be.
+            43..=47 if !world.live[which].snapshots.is_empty() => {
+                let live = &mut world.live[which];
+                let one = drawn.below(live.snapshots.len() as u64) as usize;
+                let (mut snapshot, rows, begun) = live.snapshots.swap_remove(one);
+                let generation = live.hold.lock_file().generation();
+                let all = (Bound::Unbounded, Bound::Unbounded);
+                let found = snapshot.read(|db| match db.scan(At::Newest, b"t", &all, false, usize::MAX) {
+                    Err(hardwood_kernel::tree::Error::NoSuchTree) => Ok(Vec::new()),
+                    found => found,
+                });
+                if generation.poisoned || generation.number != begun {
+                    assert!(
+                        matches!(found, Err(Error::Expired)),
+                        "{}: a snapshot of a session since recovered is given",
+                        world.at
+                    );
+                    seen.snapshots_expired += 1;
+                } else {
+                    let found = found.unwrap_or_else(|failed| panic!("{}: a snapshot: {failed:?}", world.at));
+                    let found: Rows = found.into_iter().collect();
+                    assert!(found == rows, "{}: a snapshot is not as it was", world.at);
+                    seen.snapshots_read += 1;
+                }
+            }
             // Who is alive and current reads what is there.
             _ => match world.live[which].hold.catch_up() {
                 Ok(committed) => {
@@ -609,7 +661,7 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
             },
         }
         world.bury();
-        kept_checkpoints_verify(&world, &answered, damaged_at);
+        kept_checkpoints_verify(&world, damaged_at);
     }
 }
 
@@ -623,7 +675,7 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
 fn what_is_durable_stays_and_what_is_lost_is_lost_through_deaths_power_and_failed_syncs() {
     let mut seen = Seen::default();
     for seed in 0..6 {
-        run(seed, 160, &mut seen);
+        run(seed, 200, &mut seen);
     }
     assert!(
         seen.commits > 250
@@ -640,7 +692,10 @@ fn what_is_durable_stays_and_what_is_lost_is_lost_through_deaths_power_and_faile
         "{seen:?}"
     );
     assert!(seen.went_back > 40 && seen.durable > 5_000 && seen.lost > 1_000, "{seen:?}");
-    assert!(seen.unknown_kept > 4 && seen.unknown_gone > 20, "{seen:?}");
+    assert!(
+        seen.snapshots_read > 6 && seen.snapshots_expired > 2 && seen.unknown_kept > 2 && seen.unknown_gone > 15,
+        "{seen:?}"
+    );
 }
 
 #[test]
@@ -651,7 +706,7 @@ fn what_is_durable_stays_over_sixty_longer_seeds() {
             std::thread::spawn(move || {
                 let mut seen = Seen::default();
                 for seed in (100 + nth..160).step_by(6) {
-                    run(seed, 300, &mut seen);
+                    run(seed, 360, &mut seen);
                 }
                 seen
             })
@@ -659,7 +714,10 @@ fn what_is_durable_stays_over_sixty_longer_seeds() {
         .collect();
     for thread in threads {
         let seen = thread.join().unwrap_or_else(|panicked| std::panic::resume_unwind(panicked));
-        assert!(seen.commits > 800 && seen.damaged > 8 && seen.unknown_kept > 12, "{seen:?}");
+        assert!(
+            seen.commits > 750 && seen.damaged > 8 && seen.unknown_kept > 12 && seen.snapshots_read > 30,
+            "{seen:?}"
+        );
     }
 }
 

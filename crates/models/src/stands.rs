@@ -696,6 +696,7 @@ mod tests {
         }
     }
 
+    // holds: recovery.finds-what-was-published
     #[test]
     fn every_open_finds_a_checkpoint_that_is_whole() {
         // All that may happen once; two recoveries with the processes attached; a second lie, once the first has been

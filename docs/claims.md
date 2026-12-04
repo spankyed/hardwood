@@ -75,7 +75,7 @@ Stage 2 is in progress.
 
 ## Stage 2 · Commit protocol
 
-20 of 21 held.
+22 of 23 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -85,6 +85,8 @@ Stage 2 is in progress.
 | `checkpoint.stalled-blocks-none` | A checkpointer stalled or dead at any step keeps no other process from checkpointing. | a simulation | `crates/checks/tests/attached.rs` |
 | `checkpoint.vouches-for-its-pages` | A checkpoint rests on no page whose write-back failed and was told to nobody living: what was answered durable is there after the pages are let go of, whichever process took however many checkpoints since. | a model | `crates/models/src/pages.rs` |
 | `checkpoint.vouches-for-its-pages` | A checkpoint rests on no page whose write-back failed and was told to nobody living: what was answered durable is there after the pages are let go of, whichever process took however many checkpoints since. | a simulation | `crates/checks/tests/attached.rs` |
+| `recovery.finds-what-was-published` | While at most one published checkpoint does not verify since the last fall back, a recovery finds one that does, and starts from none whose pages are another commit's: a checkpoint never published hides none that was, and is believed by nobody. | a model | `crates/models/src/stands.rs` |
+| `recovery.finds-what-was-published` | While at most one published checkpoint does not verify since the last fall back, a recovery finds one that does, and starts from none whose pages are another commit's: a checkpoint never published hides none that was, and is believed by nobody. | a simulation | `crates/checks/tests/attached.rs` |
 | `open.syncs-nothing` | An open syncs nothing, and where it has nothing to replay it writes nothing. | a simulation | `crates/checks/tests/opening.rs` |
 | `commit.unfinished-never-replayed` | A transaction whose commit record is missing is never replayed, in whole or in part, and what it wrote to the journal is written over. | a simulation | `crates/checks/tests/session.rs` |
 | `sequence.never-reissued` | A sequence number is never issued twice, across any recovery. | a simulation | `crates/checks/tests/session.rs` |
