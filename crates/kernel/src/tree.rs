@@ -2493,7 +2493,8 @@ impl<F: File> Db<F> {
             Op::Link { tree, key, value } => self.link(tree, key, value).map(|_| ()),
             Op::Append { tree, key, bytes } => self.append(tree, key, bytes).map(|_| ()),
             Op::Plant { tree, root, extents } => self.plant(tree, &Planted::of(&root, extents)),
-            Op::Maintains => self.maintains(),
+            // What it says is in the record replayed, and nothing of the tree is changed by it.
+            Op::Maintains => Ok(()),
         }
     }
 
