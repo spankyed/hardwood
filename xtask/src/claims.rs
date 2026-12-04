@@ -350,9 +350,7 @@ const CLAIMS: &[Claim] = &[
         "A process killed at any step of commit, checkpoint or recovery, with others waiting, leaves nothing a person \
          must clear, on Linux, macOS and Windows.",
         &[by(2, Os)],
-    )
-    // The kernel runs on Unix so far (`hardwood-sys`): Windows is owed before the gate of stage 2.
-    .only_where("unix", Some(2)),
+    ),
     // Reads that know what they read.
     claim(
         "tracked.misses-nothing",
@@ -389,27 +387,19 @@ const CLAIMS: &[Claim] = &[
         "use.step",
         "An apack-state step, three units nested and undone by an error, is one write with savepoints.",
         &[by(2, Exemplar)],
-    )
-    // The door runs on Unix so far: Windows is owed before the gate of stage 2.
-    .only_where("unix", Some(2)),
+    ),
     claim(
         "use.output-gate",
         "What a step says is held until `durable(seq)` and released by it, with no mode chosen at open.",
         &[by(2, Exemplar)],
-    )
-    // The door runs on Unix so far: Windows is owed before the gate of stage 2.
-    .only_where("unix", Some(2)),
+    ),
     claim(
         "use.several-processes",
         "A writer, readers and a backup in separate processes share one database, and each hears the others' \
          commits without polling.",
         &[by(2, Exemplar)],
-    )
-    // The door runs on Unix so far: Windows is owed before the gate of stage 2.
-    .only_where("unix", Some(2)),
-    claim("use.count-and-page", "A count, an offset and the page after a cursor are each a seek.", &[by(2, Exemplar)])
-        // The door runs on Unix so far: Windows is owed before the gate of stage 2.
-        .only_where("unix", Some(2)),
+    ),
+    claim("use.count-and-page", "A count, an offset and the page after a cursor are each a seek.", &[by(2, Exemplar)]),
     claim(
         "use.live-query",
         "A watch runs again when what it read changed and at no other time, whichever process made the change.",

@@ -2,8 +2,6 @@
 //! came from is durable, and released by `durable(seq)`. The database is opened with no mode: whether a caller
 //! waits for durability is the caller's, call by call, and one that never asks costs the others nothing.
 
-#![cfg(unix)]
-
 use std::collections::VecDeque;
 
 use hardwood::{Db, Durability, Seq};

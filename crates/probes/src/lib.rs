@@ -14,7 +14,6 @@
 use std::fs::File;
 use std::io;
 
-#[cfg(unix)]
 pub mod dying;
 
 /// Take the lock the design uses on this system on `file`, exclusively and without waiting: an

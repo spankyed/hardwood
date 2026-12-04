@@ -154,3 +154,29 @@ fn a_late_opener_s_sync_of_what_it_appended_again_is_told_of_its_failure() {
     assert_eq!(late.sync(), Err(Error::Poisoned));
     assert_eq!(late.lock_file().durable(), Seq::NONE);
 }
+
+/// A process that joins when every commit is durable vouches for what it writes after: it appends nothing again, of
+/// the segment it found or of one another process made since, which it opens once that one's commits are durable.
+#[test]
+fn a_process_vouches_for_what_it_writes_after_all_before_it_is_durable() {
+    let machine = Machine::new();
+    let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    maker.transact(|db| db.put(b"t", b"a", b"1")).expect("it is committed");
+    maker.sync().expect("it syncs");
+    let mut joined = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    let own = joined.transact(|db| db.put(b"t", b"b", b"2")).expect("it is committed").0;
+    assert_eq!(joined.sync(), Ok(own));
+    assert_eq!(joined.journal().appended_again(), 0, "in the segment it found");
+    // The other moves into segments of its own making, and syncs.
+    for n in 0..4u8 {
+        maker.transact(|db| db.put(b"t", &[n], &[n; 600 << 10])).expect("it is committed");
+    }
+    let theirs = maker.sync().expect("it syncs");
+    let (found, tail) = (joined.journal().tail().segment, maker.journal().tail().segment);
+    assert!(tail > found, "in another segment");
+    joined.catch_up().expect("it follows");
+    let own = joined.transact(|db| db.put(b"t", b"c", b"3")).expect("it is committed").0;
+    assert!(own > theirs);
+    assert_eq!(joined.sync(), Ok(own));
+    assert_eq!(joined.journal().appended_again(), 0, "in one made since");
+}
