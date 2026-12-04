@@ -157,7 +157,10 @@ A check too long for every push is marked `#[ignore]` with what it takes said in
 on master by the nightly tier (`.github/workflows/nightly.yml`), which also runs the fuzz target for twenty
 minutes from the corpus the nights before left, Miri over the format, the simulated file and the
 kernel, the crates that hold `unsafe` under AddressSanitizer, and every mutant of the format and the kernel
-against their tests and the harness's. A gate's pull request names the night it stands on.
+against their tests and the harness's. A gate's pull request names the night it stands on. Some of those mutants are also run by hand
+on a runner (`.github/workflows/mutants.yml`): one file's, or those a pattern names in it, against the same tests and
+limits. It is how a mutant a night missed is tried again, and a test written to kill it held to it, without a desk's
+machine running mutants for hours.
 
 **What a whole run is.** A run of the nightly workflow in which every job passes, every mutant is run, and each one
 missed or timed out is let stand (`mutants/let-stand.txt`). The workflow runs on its schedule and whenever it is
