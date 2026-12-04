@@ -303,6 +303,29 @@ fn a_linked_value_put_again_is_free_in_its_turn() {
     assert!(within(&free(&mut one), &spill));
 }
 
+/// A value sealed short of what was filled into its last page is refused: its pages would not be filled out with zeros
+/// past it, as a value's are. Sealed at the end of a page, what was filled past it lies in pages that are not the value's,
+/// and it is sealed, linked and read as it was given.
+#[test]
+fn a_value_sealed_short_of_what_was_filled_into_its_last_page_is_refused() {
+    let machine = Machine::new();
+    let mut one = made(&machine);
+    put(&mut one, 0, 1, 10);
+    let lease = one.lease(3).expect("it is leased");
+    let filled = vec![0xA5; 3 * PAGE as usize];
+    one.fill(&lease, 0, &filled).expect("it is filled");
+    let tree = |why| Err(Error::Tree(hardwood_kernel::tree::Error::NotTheTree(why)));
+    for short in [3 * PAGE - 1, 2 * PAGE + 1, 2 * PAGE - 1] {
+        assert_eq!(one.sealed(&lease, short), tree(hardwood_format::Malformed::Reserved), "{short} bytes");
+    }
+    // Its last page filled again with the one byte, the rest of it zero, the same length is a value.
+    one.fill(&lease, 2, &[0xA5]).expect("it is filled");
+    assert!(one.sealed(&lease, 2 * PAGE + 1).is_ok());
+    let spill = one.sealed(&lease, 2 * PAGE).expect("it ends at a page's end");
+    link(&mut one, b"k", spill).expect("it is linked");
+    assert_eq!(read(&mut one, b"k"), Some(filled[..2 * PAGE as usize].to_vec()));
+}
+
 /// What is leased past the value linked in it is free once the lease ends with the link, and a value too short for a field
 /// the tree keeps a summary of is not linked into it.
 #[test]

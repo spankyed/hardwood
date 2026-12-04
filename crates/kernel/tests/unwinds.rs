@@ -159,15 +159,13 @@ fn a_checkpoint_that_does_not_wait_goes_no_further_than_where_another_writes() {
         counting.set(true);
         let taken = hold.checkpoint_unless_writing();
         counting.set(false);
-        // Its record is published at its fourth step, and its fifth trims.
+        // Its record is published at its fourth step, its fifth trims, and its sixth gives back what is free.
         let wanted = if step >= 5 { Some(last) } else { None };
-        assert_eq!((taken, asked.get()), (Ok(wanted), step.min(5)), "another writes at step {step}");
+        assert_eq!((taken, asked.get()), (Ok(wanted), step), "another writes at step {step}");
         assert_eq!(hold.lock_file().checkpoints().0, wanted.unwrap_or(before), "step {step}");
         let trimmed = machine.process().segments().expect("listed")[0] > first;
         assert_eq!(trimmed, step == 6, "step {step}");
-        if step < 6 {
-            writing.borrow_mut().unlock(Lock::Writer).expect("let go");
-        }
+        writing.borrow_mut().unlock(Lock::Writer).expect("let go");
         // Whatever was left, the next goes on from it.
         let next = put(&mut maker, 10);
         assert_eq!(maker.checkpoint(), Ok(Some(next)), "step {step}");
