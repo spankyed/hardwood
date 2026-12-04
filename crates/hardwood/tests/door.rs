@@ -198,8 +198,8 @@ fn a_kept_read_is_not_expired_however_long_it_is_held() {
             assert_eq!(snap.get(b"t", b"k")?, Some(b"before".to_vec()));
             other.write(|tx| tx.put(b"t", b"k", b"after")).expect("it is committed");
             let mut outside = hardwood_sys::Directory::open(&dir).expect("there");
-            let newest = LockFile::new(outside.shared(LockFile::<hardwood_sys::Words>::WORDS).expect("its memory"))
-                .committed();
+            let newest =
+                LockFile::new(outside.shared(LockFile::<hardwood_sys::Words>::WORDS).expect("its memory")).committed();
             readers::look(&mut outside, 0, newest, u64::MAX - 1, 0).expect("it looks");
             snap.get(b"t", b"k")
         };

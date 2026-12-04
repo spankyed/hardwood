@@ -686,7 +686,10 @@ impl Db {
     /// # Errors
     ///
     /// As [`Db::read`]; expired only by a recovery.
-    pub fn read_kept<T, E: From<Error>>(&self, read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>) -> Result<(T, Seq), E> {
+    pub fn read_kept<T, E: From<Error>>(
+        &self,
+        read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>,
+    ) -> Result<(T, Seq), E> {
         self.read_as(false, true, read).map(|(answer, seq, _)| (answer, seq))
     }
 
