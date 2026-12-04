@@ -231,6 +231,44 @@ impl Blake3 {
         cut
     }
 
+    /// What it has made of every chunk before the last, which is all it needs to go on once it is given that chunk again:
+    /// how many chunks there are before it, and the chaining value of each whole subtree of them, largest first, as
+    /// bytes. The last chunk, of one byte to a whole one, is still open, since it may be the root. Of nothing, nothing.
+    pub fn before_the_last_chunk(&self) -> (u64, impl Iterator<Item = [u8; 32]> + '_) {
+        let bytes = |chaining: &[u32; 8]| {
+            let mut out = [0; 32];
+            for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(chaining) {
+                *bytes = word.to_le_bytes();
+            }
+            out
+        };
+        (self.chunk.counter, self.subtrees[..self.held].iter().map(bytes))
+    }
+
+    /// A hash that has taken `chunks` whole chunks, which come to `stack` as [`Blake3::before_the_last_chunk`] said:
+    /// the bytes from there are to be given it. None if the stack is not one of that many chunks: one value for each
+    /// bit set in their number.
+    #[must_use]
+    pub fn resumed(chunks: u64, stack: &[[u8; 32]]) -> Option<Blake3> {
+        if stack.len() != chunks.count_ones() as usize {
+            return None;
+        }
+        let mut hash = Blake3 { chunk: Chunk::new(chunks), subtrees: [[0; 8]; 54], held: stack.len() };
+        for (held, bytes) in hash.subtrees.iter_mut().zip(stack) {
+            for (word, four) in held.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *word = u32::from_le_bytes(*four);
+            }
+        }
+        Some(hash)
+    }
+
+    #[cfg(test)]
+    fn of_whole(input: &[u8]) -> [u8; OUT] {
+        let mut hash = Blake3::new();
+        hash.update(input);
+        hash.finish()
+    }
+
     /// The hash of `input`, cut to its first sixteen bytes.
     #[must_use]
     pub fn of(input: &[u8]) -> Hash128 {
@@ -293,6 +331,44 @@ mod tests {
         abc.update(b"abc");
         assert_eq!(&hex(&abc.finish()), b"6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85");
         assert_eq!(Blake3::of(b"abc"), abc.finish()[..16]);
+    }
+
+    /// Stopped after any number of bytes and resumed from what it had made of every chunk before the last, given that
+    /// chunk again and what follows, it comes to the hash of all of them: at every length around the ends of chunks and of
+    /// subtrees of them.
+    #[test]
+    fn a_hash_resumed_before_its_last_chunk_is_the_hash_of_everything() {
+        let mut input = [0u8; 9 * CHUNK + 3];
+        for (at, byte) in input.iter_mut().enumerate() {
+            *byte = (at % 251) as u8;
+        }
+        let ends = (0..=input.len()).filter(|len| len % CHUNK < 3 || CHUNK - len % CHUNK < 3 || len % 97 == 0);
+        for stop in ends {
+            let mut hash = Blake3::new();
+            hash.update(&input[..stop]);
+            let (chunks, stack) = hash.before_the_last_chunk();
+            let stack: [[u8; 32]; 4] = {
+                let mut held = [[0; 32]; 4];
+                let mut count = 0;
+                for (at, value) in stack.enumerate() {
+                    held[at] = value;
+                    count += 1;
+                }
+                assert_eq!(count, chunks.count_ones() as usize, "{stop}");
+                held
+            };
+            let stack = &stack[..chunks.count_ones() as usize];
+            // The last chunk is open, from one byte to all of it; there is none of nothing.
+            let from = chunks as usize * CHUNK;
+            assert!(stop == 0 || (from < stop && stop <= from + CHUNK), "{stop}");
+            for more in [0, 1, CHUNK - 1, CHUNK, 3 * CHUNK + 1].into_iter().filter(|more| stop + more <= input.len()) {
+                let mut resumed = Blake3::resumed(chunks, stack).expect("it is one");
+                resumed.update(&input[from..stop + more]);
+                assert_eq!(resumed.finish(), Blake3::of_whole(&input[..stop + more]), "{stop} and {more}");
+            }
+        }
+        assert!(Blake3::resumed(3, &[[0; 32]]).is_none());
+        assert!(Blake3::resumed(4, &[[0; 32]]).is_some());
     }
 
     /// However the bytes are cut into pieces, the hash is the one of them all at once: at every length around
