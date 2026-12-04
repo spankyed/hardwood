@@ -10,7 +10,6 @@
 //! going down only into what reaches the ceiling. The catalog is read whole, being an entry for each tree.
 
 use alloc::rc::Rc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Bound;
 
@@ -33,27 +32,43 @@ impl<F: File> Db<F> {
     /// or it would leave fewer than [`MOVES`] pages past it to be cut off, which is then not worth the step; or if what is
     /// leased lies at or past it, which no step moves.
     ///
+    /// Where the commit of a step found no room below its ceiling, and the file ends where it did, the next ceiling is
+    /// past what that step moved whole across its own, or if nothing lay across it, no more than half as many pages lie
+    /// past the next: what lies across a ceiling is moved whole, and free pages below it may be too broken up to hold a
+    /// run, which only the commit knows. Each such step moves less than the one before, and once none is to be taken,
+    /// none is until the file's end moves.
+    ///
     /// Of each page, the more pages lie past it the fewer are free past it and the more are free below it, so every page
     /// past the ceiling holds to both, and it is found by halving.
     #[must_use]
     pub fn ceiling(&self) -> Option<u64> {
         let (end, moves) = (self.store.end(), self.moves);
-        let free: Vec<(u64, u64)> = self.space.free().collect();
-        let all: u64 = free.iter().map(|(_, pages)| pages).sum();
-        // What is free at or past a page, and so what is not, and what is free below it.
-        let past = |page: u64| -> u64 {
-            free.iter().map(|(first, pages)| (first + pages).saturating_sub(page.max(*first))).sum()
+        let (floor, most) = match self.no_room {
+            Some((at, floor, most)) if at == end => (floor, most),
+            _ => (FIRST, moves),
         };
-        let used = |page: u64| (end - page) - past(page);
-        let holds = |page: u64| used(page) <= moves && all - past(page) >= 2 * used(page);
-        let (mut low, mut high) = (FIRST, end);
+        let all: u64 = self.space.free().map(|(_, pages)| pages).sum();
+        let below = |page: u64| all - self.free_past(page);
+        let holds = |page: u64| self.used_past(page) <= most && below(page) >= 2 * self.used_past(page);
+        let (mut low, mut high) = (floor.min(end), end);
         while low < high {
             let mid = low + (high - low) / 2;
             if holds(mid) { high = mid } else { low = mid + 1 }
         }
         let ceiling = low;
         let leased = self.space.leased().iter().any(|(first, pages)| first + pages > ceiling);
-        (ceiling > FIRST && used(ceiling) > 0 && end - ceiling >= moves && !leased).then_some(ceiling)
+        (ceiling > FIRST && self.used_past(ceiling) > 0 && end - ceiling >= moves && !leased).then_some(ceiling)
+    }
+
+    /// How many free pages lie at or past `page`.
+    fn free_past(&self, page: u64) -> u64 {
+        self.space.free().map(|(first, pages)| (first + pages).saturating_sub(page.max(first))).sum()
+    }
+
+    /// How many pages at or past `page` are not free.
+    pub(super) fn used_past(&self, page: u64) -> u64 {
+        let end = self.store.end();
+        end.saturating_sub(page) - self.free_past(page)
     }
 
     /// Take a step of the vacuum in the write that is open: read into it what of the newest commit lies at or past the
@@ -76,6 +91,7 @@ impl<F: File> Db<F> {
         let Some(root) = newest.catalog else { return Ok(0) };
         // What the write spills as it reads is below the ceiling too.
         self.set_ceiling(Some(ceiling));
+        self.across = None;
         // The catalog's own pages, read here to be counted, and again by the commit, which moves them.
         let mut moved = self.vacuum_node(&mut Node::Page(root), newest.height, ceiling)?;
         let mut entries: Vec<(Bytes, Bytes)> = Vec::new();
@@ -101,6 +117,10 @@ impl<F: File> Db<F> {
             return Ok(0);
         }
         self.maintains()?;
+        let across = self.across.take();
+        if let Some(write) = &mut self.write {
+            write.across = across;
+        }
         Ok(moved)
     }
 
@@ -125,21 +145,23 @@ impl<F: File> Db<F> {
                         continue;
                     }
                     if !spill.head {
+                        if spill.page.get() < ceiling {
+                            self.across = Some(spill.page.get() + spill.len.div_ceil(size));
+                        }
                         moved += spill.len.div_ceil(size);
                         *value = Value::Here(self.spilled(&spill)?);
                         continue;
                     }
-                    // Its runs before the first that lies past the ceiling stay; from it on, it is read and written
-                    // again with its tail, and its head with it.
+                    // Each run that lies past the ceiling is copied below it as the commit writes it, and the head
+                    // written again to list it there, with its last page if that is not full.
                     let mut grown = self.reopened(&spill)?;
-                    let from = grown.kept.iter().position(|run| run.page.get() + run.pages > ceiling);
-                    let runs = grown.kept.split_off(from.unwrap_or(grown.kept.len()));
-                    let pages: u64 = runs.iter().map(|run| run.pages).sum();
-                    let mut bytes = vec![0; usize::try_from(pages * size).map_err(|_| super::FULL)?];
-                    self.read_runs(&runs, &mut bytes)?;
-                    bytes.extend_from_slice(&grown.tail);
-                    grown.tail = bytes;
-                    moved += 1 + (grown.tail.len() as u64).div_ceil(size);
+                    grown.moving =
+                        grown.kept.iter().filter(|run| run.page.get() + run.pages > ceiling).copied().collect();
+                    let pages: u64 = grown.moving.iter().map(|run| run.pages).sum();
+                    if let Some(run) = grown.moving.iter().find(|run| run.page.get() < ceiling) {
+                        self.across = Some(run.page.get() + run.pages);
+                    }
+                    moved += 1 + pages + (grown.tail.len() as u64).div_ceil(size);
                     *value = Value::Grown(Rc::new(grown));
                 }
                 Ok(moved)

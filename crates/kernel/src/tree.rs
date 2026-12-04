@@ -210,12 +210,16 @@ struct Grown {
     hashing: Blake3,
     /// What it hashes to.
     hash: Hash128,
+    /// Runs of `kept` that a step of the vacuum moves: each is copied, as it is written, from where it lies into pages
+    /// the commit gives it, and the head lists it there. What it lies in is the commit before's until the commit is made.
+    moving: Vec<Run>,
 }
 
 /// Two are the same value lying the same way: the hash as it is going is what the bytes say.
 impl PartialEq for Grown {
     fn eq(&self, other: &Grown) -> bool {
-        (&self.kept, &self.tail, self.len, self.hash) == (&other.kept, &other.tail, other.len, other.hash)
+        (&self.kept, &self.tail, self.len, self.hash, &self.moving)
+            == (&other.kept, &other.tail, other.len, other.hash, &other.moving)
     }
 }
 
@@ -238,7 +242,7 @@ impl Grown {
         let mut hashing = Blake3::new();
         hashing.update(bytes);
         let hash = hashing.finish_128();
-        Grown { kept: Vec::new(), tail: bytes.to_vec(), len: bytes.len() as u64, hashing, hash }
+        Grown { kept: Vec::new(), tail: bytes.to_vec(), len: bytes.len() as u64, hashing, hash, moving: Vec::new() }
     }
 
     /// `bytes` after it.
@@ -249,10 +253,13 @@ impl Grown {
         self.hash = self.hashing.finish_128();
     }
 
-    /// The runs it lies in once its tail lies at `tail`.
+    /// The runs it lies in once its tail lies at `tail`: none for a tail of no bytes, as a value a step of the vacuum
+    /// moves has if it ends with a page.
     fn runs(&self, tail: PageNumber, size: usize) -> Vec<Run> {
         let mut runs = self.kept.clone();
-        runs.push(Run { page: tail, pages: (self.tail.len() as u64).div_ceil(size as u64) });
+        if !self.tail.is_empty() {
+            runs.push(Run { page: tail, pages: (self.tail.len() as u64).div_ceil(size as u64) });
+        }
         runs
     }
 }
@@ -472,6 +479,8 @@ struct Write {
     passed: Vec<Extent>,
     /// The page its commit's pages are all to be below, if it is a step of the vacuum.
     ceiling: Option<u64>,
+    /// Where what the step moves whole that begins below its ceiling and lies across it ends, if anything does.
+    across: Option<u64>,
 }
 
 /// What a write was when a mark was set: its trees, and how much it had done, spilled, read and passed.
@@ -759,6 +768,11 @@ pub struct Db<F: File> {
     bound: usize,
     /// How many pages a step of the vacuum moves at most, but for one thing across its ceiling.
     moves: u64,
+    /// When the commit of a step of the vacuum last found no room below its ceiling: where the file ended, the lowest
+    /// page the next ceiling may be, and how many pages not free may lie past it.
+    no_room: Option<(u64, u64, u64)>,
+    /// Where what a step of the vacuum is moving whole across its ceiling ends, as it reads.
+    across: Option<u64>,
     /// What reads have touched, if they are being tracked.
     tracking: Option<Ranges>,
     /// Whether a write was abandoned and no commit has been followed since.
@@ -994,6 +1008,8 @@ impl<F: File> Db<F> {
             floor: None,
             bound: BOUND,
             moves: MOVES,
+            no_room: None,
+            across: None,
             tracking: None,
             abandoned: false,
             brought: 0,
@@ -1024,6 +1040,8 @@ impl<F: File> Db<F> {
             floor: None,
             bound: BOUND,
             moves: MOVES,
+            no_room: None,
+            across: None,
             tracking: None,
             abandoned: false,
             brought: 0,
@@ -1115,6 +1133,7 @@ impl<F: File> Db<F> {
             read: Vec::new(),
             passed: Vec::new(),
             ceiling: None,
+            across: None,
         });
         Ok(())
     }
@@ -2073,7 +2092,7 @@ impl<F: File> Db<F> {
             }
             last
         };
-        Ok(Grown { kept, tail, len: spill.len, hashing, hash: spill.hash })
+        Ok(Grown { kept, tail, len: spill.len, hashing, hash: spill.hash, moving: Vec::new() })
     }
 
     /// Merge into a grown value's tail each run before it of no more than twice as many pages as the tail fills whole,
@@ -2922,20 +2941,50 @@ impl<F: File> Db<F> {
     /// It answers the value as a cell holds it and the last page it lies in.
     fn write_grown(&mut self, grown: &Grown, seq: Seq) -> Result<(Spill, u64), Error> {
         let size = self.store.page_size();
+        // Each run that is moving is given pages of its own first, and copied there.
+        let mut moved = Vec::new();
+        for run in grown.kept.iter().filter(|run| grown.moving.contains(run)) {
+            moved.push((*run, self.place(run.pages)?));
+        }
         let tail = self.place((grown.tail.len() as u64).div_ceil(size as u64))?;
         let at = self.place(1)?;
         let spill = Spill { len: grown.len, page: at, hash: grown.hash, head: true };
-        let runs = grown.runs(tail, size);
+        let mut runs = grown.runs(tail, size);
+        for run in &mut runs {
+            if let Some((_, to)) = moved.iter().find(|(from, _)| from == run) {
+                run.page = *to;
+            }
+        }
         let last = runs.iter().map(|run| run.page.get() + run.pages.max(1) - 1).fold(at.get(), u64::max);
         if self.plan.counting {
             return Ok((spill, last));
         }
-        self.store.write_spilled(tail, &grown.tail)?;
+        for (from, to) in moved {
+            self.copy_run(from, to)?;
+        }
+        if !grown.tail.is_empty() {
+            self.store.write_spilled(tail, &grown.tail)?;
+        }
         let stack: Vec<[u8; 32]> = grown.hashing.before_the_last_chunk().1.collect();
         let mut page = vec![0; size];
         head::write(&mut page, seq, grown.len, grown.hash, &runs, &stack).map_err(|_| Malformed::OverLimit)?;
         self.out(at, &page)?;
         Ok((spill, last))
+    }
+
+    /// Copy a run of a value from where it lies to `to`, a megabyte or so at a time.
+    fn copy_run(&mut self, from: Run, to: PageNumber) -> Result<(), Error> {
+        let size = self.store.page_size() as u64;
+        let mut piece = vec![0; usize::try_from(size * 256).expect("a megabyte or so")];
+        let mut done = 0;
+        while done < from.pages {
+            let pages = (from.pages - done).min(256);
+            let bytes = &mut piece[..usize::try_from(pages * size).expect("it is the piece or less")];
+            self.store.read_spilled(from.page, done * size, bytes)?;
+            self.store.write_spilled(PageNumber::new(to.get() + done).ok_or(FULL)?, bytes)?;
+            done += pages;
+        }
+        Ok(())
     }
 
     /// Say where `pages` pages of the commit being made go, one after another. Counting, they are counted
@@ -3113,7 +3162,8 @@ impl<F: File> Db<F> {
                         }
                         Value::There(spill) => self.carry(spill, had, live)?,
                         Value::Grown(grown) => {
-                            for run in &grown.kept {
+                            // What is moving the commit stops using, as it does what was merged into the tail.
+                            for run in grown.kept.iter().filter(|run| !grown.moving.contains(run)) {
                                 live.extend(run.page.get()..run.page.get() + run.pages);
                                 Self::keep(had, (run.page.get(), run.pages));
                             }
@@ -3690,6 +3740,14 @@ impl<F: File> Db<F> {
         if committed.is_err() {
             self.space = before.0;
             self.store.given_out(before.1)?;
+        }
+        // A step that found no room is followed by a smaller one ([`Db::ceiling`]): past what it moved whole across its
+        // ceiling, or else with half as many pages past it.
+        if let (Some(ceiling), Err(Error::NoRoom { .. })) = (write.ceiling, &committed) {
+            self.no_room = Some(match write.across {
+                Some(across) => (self.store.end(), across, self.moves),
+                None => (self.store.end(), ceiling + 1, self.used_past(ceiling) / 2),
+            });
         }
         committed
     }
