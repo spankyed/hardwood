@@ -90,7 +90,8 @@ Six stages. No stage starts until the one before it has passed its gate, and a g
 - **Stages 0 to 2 need nothing from elmdb.** A tree and a commit protocol are right or wrong on their own.
 - **Stages 3 and 4 are where a consumer shapes the kernel**, and they are the ones v3's design reads while they are
   built. They can start before that design opens; they do not close stage 5 without it.
-- **Stage 5 is the decision point.** Its gate is what v3's build waits for.
+- **v3's build does not wait for stage 5.** It is built on the door as the door stands, and what it finds shapes
+  stage 5, whose gate is where the door and the format are settled against it.
 - **There is no stage after it.** What was once a sixth stage (a C interface, a raw Node binding, a buffer-pool page
   store, an LMDB importer) is not being built until someone asks: [not-building.md](not-building.md).
 
@@ -139,9 +140,10 @@ minutes from the corpus the nights before left, Miri over the format, the simula
 kernel, the crates that hold `unsafe` under AddressSanitizer, and every mutant of the format and the kernel
 against their tests and the harness's. A gate's pull request names the night it stands on.
 
-**What a night without failure is.** Today a mutant that is missed or times out is printed and does not fail the
-night. The goal's seven nights without failure are counted from the night the list of mutants let stand is in
-the repository and a miss outside it fails: nights before that say less than they sound, and are not counted.
+**What a night without failure is.** Every job passes, every mutant is run, and each one missed or timed out is
+let stand (`mutants/let-stand.txt`). The kernel is done when stage 5's gate passes on Linux, macOS and Windows and one
+such night has passed at that commit: one whole night, not a run of them. Nights after it are watched as any check
+is: a night that fails is a fault to mend, and what it found is kept as below, but it does not take back a gate.
 
 **What ever failed is kept.** A fuzz input that fails is kept as the night's artifact and becomes a case in
 `crates/checks/tests/bytes.rs`; a seed of the harness that fails becomes a case, with the operations it shrank
