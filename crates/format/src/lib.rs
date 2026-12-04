@@ -30,7 +30,7 @@ pub mod seq;
 pub mod space;
 
 /// The version of every layout here together. A file that says another is refused.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Why bytes are not what they were read as.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

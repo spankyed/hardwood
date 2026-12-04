@@ -119,6 +119,25 @@ impl Space {
         }
     }
 
+    /// Take an extent out of what is held out: it is the tree's. What else of what held it out is free, unless something
+    /// still leased has it.
+    pub fn claim(&mut self, (first, pages): Extent) {
+        let end = first + pages;
+        let out: Vec<Extent> = core::mem::take(&mut self.out);
+        for (at, held) in out {
+            if at < end && first < at + held {
+                // What of it is not this extent is free, held out again below if it is leased yet.
+                [(at, first.saturating_sub(at).min(held)), (end.max(at), (at + held).saturating_sub(end.max(at)))]
+                    .into_iter()
+                    .filter(|(_, pages)| *pages > 0)
+                    .for_each(|extent| self.give(extent));
+            } else {
+                self.out.push((at, held));
+            }
+        }
+        self.hold_out_again();
+    }
+
     /// The free extents, with what is held out among them: what a commit says is free.
     #[must_use]
     pub fn free_and_out(&self) -> Vec<Extent> {

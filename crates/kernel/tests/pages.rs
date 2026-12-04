@@ -321,3 +321,42 @@ fn a_page_believed_before_it_was_torn_is_not_written_again_as_it_is() {
     late.recover().expect("it recovers");
     assert_eq!(late.tree().get(At::Newest, b"solo", b"k"), Ok(Some(vec![0xA7; 1000])), "made again");
 }
+
+/// The same, and the one that goes on changes a row beside values it did not write: it vouches for the leaf it wrote, and
+/// not for the values that leaf carries on, which lie where the one that is gone put them.
+#[test]
+fn a_value_carried_on_is_written_again_whatever_its_leaf_is() {
+    for seed in 0..8 {
+        for (changes, checkpoints) in [(1, 2), (1, 3), (3, 4)] {
+            let machine = Machine::new();
+            let mut gone = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+            fill(&mut gone, 1);
+            gone.checkpoint().expect("it is taken");
+            fill(&mut gone, 2);
+            gone.sync().expect("it is durable");
+            fails(&machine, seed);
+            let mut late = joined(&machine);
+            drop(gone);
+            for round in 0..checkpoints {
+                // The journal goes on into other segments, and is trimmed past what the values could be made from.
+                for n in 0..5 {
+                    late.transact(|db| db.put(b"pad", &[n], &vec![round; 300 << 10]).map(|_| ())).expect("committed");
+                }
+                for n in 0..changes {
+                    late.transact(|db| db.put(b"large", &[n, round], b"beside").map(|_| ())).expect("committed");
+                }
+                assert!(late.checkpoint().expect("no sync of its own failed").is_some(), "seed {seed}");
+            }
+            let wanted = rows(&mut late);
+            late.sync().expect("it is durable");
+            machine.process().sync_directory().expect("it is synced");
+            assert!(!machine.names().contains(&Name::Segment(0)), "{checkpoints}: it is trimmed");
+            machine.evict(Name::Data);
+            drop(late);
+            machine.restart(seed);
+            let mut opened = Hold::open(machine.process(), WHICH, LEAST)
+                .unwrap_or_else(|refused| panic!("seed {seed}, {changes}: {refused:?}"));
+            assert!(rows(&mut opened) == wanted, "seed {seed}, {changes}");
+        }
+    }
+}

@@ -189,7 +189,9 @@ pub fn dirty(done: &[Done]) -> Ranges {
     let mut ranges = Ranges::new();
     for done in done {
         match done {
-            Done::Put { tree, key, .. } | Done::Delete { tree, key } => ranges.key(tree, key),
+            Done::Put { tree, key, .. } | Done::Link { tree, key, .. } | Done::Delete { tree, key } => {
+                ranges.key(tree, key);
+            }
             Done::DeleteRange { tree, range } => ranges.range(tree, range.clone()),
             // A tree made held nothing before, and a read of it then recorded its name: the name is enough, and what
             // is put into it is told by its keys (the model of tracked reads, `tracked.rs`).

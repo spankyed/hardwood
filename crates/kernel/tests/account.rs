@@ -325,14 +325,19 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
                     let end = db.store().end();
                     // What the write spilled it took before the commit, and the commit may still reach.
                     let spilled: BTreeSet<u64> = db.spilled_pages().iter().copied().collect();
+                    // A value the commit before has is carried on, in a leaf that is written again.
+                    let had: BTreeSet<u64> = reached(&db, At::Newest, &said).into_keys().collect();
                     let number = asked(&mut db, &mut refusals, |db| db.commit()).expect("it is committed");
                     spilled_commits += usize::from(!spilled.is_empty());
                     let newest = accounted(&db, &holds, &said);
                     dropped_most = dropped_most.max(db.dropped().count());
                     // What the commit wrote: the pages it stamped, and what they spilled.
                     let seq = Seq::new(1, number as u32);
-                    let wrote: BTreeSet<u64> =
-                        newest.iter().filter(|(_, stamp)| **stamp == seq).map(|(page, _)| *page).collect();
+                    let wrote: BTreeSet<u64> = newest
+                        .iter()
+                        .filter(|(page, stamp)| **stamp == seq && !had.contains(page))
+                        .map(|(page, _)| *page)
+                        .collect();
                     let was_free =
                         |page: &u64| free.iter().any(|&(first, pages)| (first..first + pages).contains(page));
                     assert!(

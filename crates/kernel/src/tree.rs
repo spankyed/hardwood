@@ -142,16 +142,69 @@ impl From<Malformed> for Error {
     }
 }
 
+/// The longest value that is lifted as it is: no longer than a cell of any page may have one, so that one that lies in
+/// pages of its own is always lifted by its hash.
+pub const LIFTED: usize = Limits::of(4096).value;
+
 /// What the content hash is a sum of: the hash of a key's length, the key and the value, as a number. The
 /// length is there so that a byte at the end of a key and the same byte at the start of its value are not one
-/// row.
+/// row. A value longer than [`LIFTED`] is there by its hash, which whoever has where it lies has without reading it.
 #[must_use]
 pub fn lift(key: &[u8], value: &[u8]) -> u128 {
+    if value.len() > LIFTED {
+        return lift_hashed(key, &Blake3::of(value));
+    }
     let mut hash = Blake3::new();
     hash.update(&(key.len() as u64).to_le_bytes());
     hash.update(key);
     hash.update(value);
     u128::from_le_bytes(hash.finish_128())
+}
+
+/// The same of a long value, whose hash this is. The length says that it is, so that no short value is the same row.
+fn lift_hashed(key: &[u8], value: &Hash128) -> u128 {
+    let mut hash = Blake3::new();
+    hash.update(&(key.len() as u64 | 1 << 63).to_le_bytes());
+    hash.update(key);
+    hash.update(value);
+    u128::from_le_bytes(hash.finish_128())
+}
+
+/// A row's value, in memory: its bytes, or, of one too long for a cell that the write has not changed, where it lies. It is
+/// read there when it is asked for, and carried from leaf to leaf without being read or written.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Value {
+    Here(Bytes),
+    There(Spill),
+}
+
+/// A row in memory.
+type Row = (Bytes, Value);
+
+impl Value {
+    /// How many bytes of a cell it takes.
+    fn in_cell(&self, limits: Limits) -> usize {
+        match self {
+            Value::Here(bytes) if bytes.len() <= limits.value => bytes.len(),
+            _ => Spill::BYTES,
+        }
+    }
+
+    /// How many bytes of it are in memory.
+    fn in_memory(&self) -> usize {
+        match self {
+            Value::Here(bytes) => bytes.len(),
+            Value::There(_) => Spill::BYTES,
+        }
+    }
+
+    /// What its row adds to the content hash.
+    fn lift(&self, key: &[u8]) -> u128 {
+        match self {
+            Value::Here(bytes) => lift(key, bytes),
+            Value::There(spill) => lift_hashed(key, &spill.hash),
+        }
+    }
 }
 
 /// What a parent says of a page under it: the facts every entry has, and the summary of everything under the
@@ -253,7 +306,7 @@ enum Node {
     Page(Under),
     /// Keys in order and what is under each, and the pages they were read from: none if it was made in memory,
     /// and more than one if leaves were joined.
-    Leaf(Rc<Vec<(Bytes, Bytes)>>, Vec<PageNumber>),
+    Leaf(Rc<Vec<Row>>, Vec<PageNumber>),
     /// Separators in order and the node each leads to, and the pages they were read from. The first is the
     /// branch's fence.
     Branch(Rc<Vec<(Bytes, Node)>>, Vec<PageNumber>),
@@ -277,9 +330,9 @@ impl Tree {
         Tree { root: None, height: 0, created, swapped: Seq::NONE, layout }
     }
 
-    /// Whether `value` holds every field the tree keeps a summary of.
-    fn takes(&self, value: &[u8]) -> bool {
-        let holds = |field: Field| usize::from(field.at) + usize::from(field.width) <= value.len();
+    /// Whether a value of `len` bytes holds every field the tree keeps a summary of.
+    fn takes(&self, len: u64) -> bool {
+        let holds = |field: Field| u64::from(field.at) + u64::from(field.width) <= len;
         [self.layout.sum, self.layout.least_and_greatest].into_iter().flatten().all(holds)
     }
 }
@@ -372,6 +425,15 @@ pub enum Done {
         /// The other.
         other: Bytes,
     },
+    /// A value that lies in pages of its own already, put under a key.
+    Link {
+        /// The tree.
+        tree: Bytes,
+        /// The key.
+        key: Bytes,
+        /// Where it lies.
+        value: Spill,
+    },
     /// Where an epoch ended, put into the epochs tree: what an epoch commit does.
     Ended {
         /// The epoch.
@@ -406,6 +468,7 @@ impl Done {
             Op::Rename { from, to } => Done::Rename { from: owned(from), to: owned(to) },
             Op::Swap { one, other } => Done::Swap { one: owned(one), other: owned(other) },
             Op::Ended { epoch, place } => Done::Ended { epoch, place },
+            Op::Link { tree, key, value } => Done::Link { tree: owned(tree), key: owned(key), value },
         })
     }
 
@@ -424,6 +487,7 @@ impl Done {
             Done::Rename { from, to } => Op::Rename { from, to },
             Done::Swap { one, other } => Op::Swap { one, other },
             Done::Ended { epoch, place } => Op::Ended { epoch: *epoch, place: *place },
+            Done::Link { tree, key, value } => Op::Link { tree, key, value: *value },
         }
     }
 }
@@ -508,6 +572,17 @@ struct Plan {
     passed: Vec<Extent>,
 }
 
+/// What a write's trees have of the commit before it.
+#[derive(Default, Debug)]
+struct Had {
+    /// The pages they still have as pages.
+    kept: BTreeSet<u64>,
+    /// The pages their nodes in memory were read from.
+    read: BTreeSet<u64>,
+    /// The first page of each value that lies in pages of its own and is carried on, unchanged.
+    carried: BTreeSet<u64>,
+}
+
 /// What a commit stops using of the commit before it: pages, and subtrees that went whole, each the root as
 /// its parent said it and its level.
 #[derive(Default, Debug)]
@@ -519,8 +594,8 @@ struct Left {
 }
 
 /// How many bytes the rows of a leaf are.
-fn bytes_of(rows: &[(Bytes, Bytes)]) -> usize {
-    rows.iter().map(|(key, value)| key.len() + value.len()).sum()
+fn bytes_of(rows: &[Row]) -> usize {
+    rows.iter().map(|(key, value)| key.len() + value.in_memory()).sum()
 }
 
 /// How many bytes what is in memory under a node is, itself among it: a leaf its rows, however many, since it is not
@@ -535,10 +610,10 @@ fn in_memory(node: &Node, page: usize) -> usize {
 }
 
 /// How many bytes a key takes in a page after a prefix of `prefix` bytes, and a value.
-fn sizes(key: &[u8], value: Option<&[u8]>, prefix: usize, limits: Limits) -> usize {
+fn sizes(key: &[u8], value: Option<&Value>, prefix: usize, limits: Limits) -> usize {
     let key = key.len() - prefix;
     let key = key.min(limits.key) + if key > limits.key { Spill::BYTES } else { 0 };
-    key + value.map_or(0, |value| if value.len() > limits.value { Spill::BYTES } else { value.len() })
+    key + value.map_or(0, |value| value.in_cell(limits))
 }
 
 /// Whether a node in memory holds no row: a leaf with none, or a branch of such nodes. A page holds some.
@@ -559,7 +634,7 @@ fn weight(node: &Node, size: usize, wide: usize) -> usize {
         Node::Leaf(rows, _) => {
             let (Some(first), Some(last)) = (rows.first(), rows.last()) else { return 0 };
             let prefix = shared(&first.0, &last.0);
-            let cell = |(key, value): &(Bytes, Bytes)| 7 + sizes(key, Some(value), prefix, limits);
+            let cell = |(key, value): &Row| 7 + sizes(key, Some(value), prefix, limits);
             18 + prefix + rows.iter().map(cell).sum::<usize>()
         }
         Node::Branch(entries, _) => {
@@ -960,6 +1035,23 @@ impl<F: File> Db<F> {
         Ok(bytes)
     }
 
+    /// A row's value, read where it lies if that is not in memory.
+    fn value(&mut self, value: &Value) -> Result<Bytes, Error> {
+        match value {
+            Value::Here(bytes) => Ok(bytes.clone()),
+            Value::There(spill) => self.spilled(spill),
+        }
+    }
+
+    /// The summary of a row's value, which is read for it only if the tree keeps one.
+    fn summary_of(&mut self, layout: Layout, value: &Value) -> Result<Summary, Error> {
+        match value {
+            Value::Here(bytes) => Ok(Summary::of(layout, bytes)),
+            Value::There(_) if layout.summary() == 0 => Ok(Summary::NONE),
+            Value::There(spill) => Ok(Summary::of(layout, &self.spilled(spill)?)),
+        }
+    }
+
     /// The node a page is, read into memory. A page `level` levels above nothing is a leaf at one and a branch
     /// above that, or it is not the tree's.
     fn load(&mut self, child: &Child, level: u8) -> Result<Node, Error> {
@@ -970,7 +1062,15 @@ impl<F: File> Db<F> {
                 let mut rows = Vec::with_capacity(leaf.len());
                 for cell in leaf.cells() {
                     let cell = cell?;
-                    rows.push((self.whole(leaf.prefix(), &cell.key)?, self.whole(&[], &cell.value)?));
+                    let value = match cell.value.rest {
+                        // Asked of the file and not read: a length is what a page says.
+                        Some(rest) => {
+                            self.store.holds(rest.page, rest.len)?;
+                            Value::There(rest)
+                        }
+                        None => Value::Here(cell.value.here.to_vec()),
+                    };
+                    rows.push((self.whole(leaf.prefix(), &cell.key)?, value));
                 }
                 self.brought += bytes_of(&rows).max(bytes.len());
                 Ok(Node::Leaf(Rc::new(rows), vec![child.page]))
@@ -1003,7 +1103,8 @@ impl<F: File> Db<F> {
                 self.get_in(&node, level, key)
             }
             Node::Leaf(rows, _) => {
-                Ok(rows.binary_search_by(|(held, _)| held.as_slice().cmp(key)).ok().map(|at| rows[at].1.clone()))
+                let found = rows.binary_search_by(|(held, _)| held.as_slice().cmp(key)).ok();
+                found.map(|at| self.value(&rows[at].1)).transpose()
             }
             Node::Branch(entries, _) if entries.is_empty() => Ok(None),
             Node::Branch(entries, _) => self.get_in(&entries[Self::under(entries, key)].1, level - 1, key),
@@ -1026,14 +1127,20 @@ impl<F: File> Db<F> {
                 self.walk(&node, level, range, backward, each)
             }
             Node::Leaf(rows, _) => {
-                let within = |(key, _): &&(Bytes, Bytes)| after_start(range, key) && before_end(range, key);
-                let mut go = |row: &(Bytes, Bytes)| each(&row.0, &row.1);
-                let stopped = if backward {
-                    rows.iter().rev().filter(within).any(|row| !go(row))
-                } else {
-                    rows.iter().filter(within).any(|row| !go(row))
-                };
-                Ok(!stopped)
+                for nth in 0..rows.len() {
+                    let (key, value) = &rows[if backward { rows.len() - 1 - nth } else { nth }];
+                    if !(after_start(range, key) && before_end(range, key)) {
+                        continue;
+                    }
+                    let more = match value {
+                        Value::Here(bytes) => each(key, bytes),
+                        Value::There(spill) => each(key, &self.spilled(spill)?),
+                    };
+                    if !more {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
             Node::Branch(entries, _) => {
                 let order: Vec<usize> =
@@ -1244,7 +1351,7 @@ impl<F: File> Db<F> {
     fn hash_of(node: &Node) -> u128 {
         match node {
             Node::Page(under) => u128::from_le_bytes(under.hash),
-            Node::Leaf(rows, _) => rows.iter().fold(0, |hash, (key, value)| hash.wrapping_add(lift(key, value))),
+            Node::Leaf(rows, _) => rows.iter().fold(0, |hash, (key, value)| hash.wrapping_add(value.lift(key))),
             Node::Branch(entries, _) => {
                 entries.iter().fold(0, |hash, (_, child)| hash.wrapping_add(Self::hash_of(child)))
             }
@@ -1259,7 +1366,10 @@ impl<F: File> Db<F> {
                 let node = self.load(under, level)?;
                 self.select_in(&node, level, n)
             }
-            Node::Leaf(rows, _) => Ok(usize::try_from(n).ok().and_then(|n| rows.get(n)).cloned()),
+            Node::Leaf(rows, _) => match usize::try_from(n).ok().and_then(|n| rows.get(n)) {
+                Some((key, value)) => Ok(Some((key.clone(), self.value(value)?))),
+                None => Ok(None),
+            },
             Node::Branch(entries, _) => {
                 for (_, child) in entries.iter() {
                     let under = Self::count_of(child);
@@ -1294,7 +1404,11 @@ impl<F: File> Db<F> {
             }
             Node::Leaf(rows, _) => {
                 let within = rows.iter().filter(|(key, _)| after_start(range, key) && before_end(range, key));
-                Ok(within.fold(Summary::NONE, |summary, (_, value)| summary.with(Summary::of(layout, value))))
+                let mut summary = Summary::NONE;
+                for (_, value) in within {
+                    summary = summary.with(self.summary_of(layout, value)?);
+                }
+                Ok(summary)
             }
             Node::Branch(entries, _) => {
                 let mut summary = Summary::NONE;
@@ -1526,7 +1640,7 @@ impl<F: File> Db<F> {
     }
 
     /// Change a node that is in memory, reading it there first if it is a page. Whether the key was there.
-    fn change(&mut self, node: &mut Node, level: u8, key: &[u8], value: Option<&[u8]>) -> Result<bool, Error> {
+    fn change(&mut self, node: &mut Node, level: u8, key: &[u8], value: Option<Value>) -> Result<bool, Error> {
         if let Node::Page(child) = node {
             *node = self.load(child, level)?;
         }
@@ -1537,9 +1651,9 @@ impl<F: File> Db<F> {
                 // What is shared with a mark is copied here, the first time it is changed after the mark.
                 let rows = Rc::make_mut(rows);
                 match (found, value) {
-                    (Ok(at), Some(value)) => rows[at].1 = value.to_vec(),
+                    (Ok(at), Some(value)) => rows[at].1 = value,
                     (Ok(at), None) => drop(rows.remove(at)),
-                    (Err(at), Some(value)) => rows.insert(at, (key.to_vec(), value.to_vec())),
+                    (Err(at), Some(value)) => rows.insert(at, (key.to_vec(), value)),
                     (Err(_), None) => {}
                 }
                 Ok(found.is_ok())
@@ -1739,10 +1853,10 @@ impl<F: File> Db<F> {
             })
             .map(|(name, _)| name.clone())
             .collect();
-        let (mut kept, mut read) = (BTreeSet::new(), BTreeSet::new());
+        let mut had = Had::default();
         for name in &names {
             let tree = write.trees[name].as_ref().expect("it is there");
-            Self::pages_of(tree.root.as_ref().expect("it has one"), &mut kept, &mut read);
+            Self::pages_of(tree.root.as_ref().expect("it has one"), &mut had);
         }
         // Counted first, as a commit's pages are, for the runs that hold them.
         self.plan = Plan { counting: true, ..Plan::default() };
@@ -1784,7 +1898,7 @@ impl<F: File> Db<F> {
         }
         plan.runs.into_iter().chain(plan.kept).chain(plan.unused).for_each(|run| self.space.give(run));
         write.passed.extend(plan.passed);
-        write.read.extend(read);
+        write.read.extend(had.read);
         for (name, (root, levels, gave_way)) in names.iter().zip(written) {
             let tree = write.trees.get_mut(name).and_then(Option::as_mut).expect("it is there");
             tree.root = root.map(Node::Page);
@@ -1865,13 +1979,13 @@ impl<F: File> Db<F> {
     pub fn put(&mut self, tree: &[u8], key: &[u8], value: &[u8]) -> Result<bool, Error> {
         // A tree is made by what is put into it, and only once the put is done.
         let was = self.changing(tree, true, |db, held| {
-            if !held.takes(value) {
+            if !held.takes(value.len() as u64) {
                 return Err(Error::ValueLacksField);
             }
             let height = held.height.max(1);
             let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
             // Nothing is changed until the leaf is reached, and a page read on the way is the page it was.
-            let was = db.change(&mut root, height, key, Some(value));
+            let was = db.change(&mut root, height, key, Some(Value::Here(value.to_vec())));
             (held.root, held.height) = (Some(root), height);
             was
         })?;
@@ -1981,7 +2095,32 @@ impl<F: File> Db<F> {
             Op::Rename { from, to } => self.rename(from, to),
             Op::Swap { one, other } => self.swap(one, other),
             Op::Ended { epoch, place } => self.ended(epoch, place),
+            Op::Link { tree, key, value } => self.link(tree, key, value).map(|_| ()),
         }
+    }
+
+    /// Put under a key a value that lies in pages of its own already, written there outside the write and as long as
+    /// `value` says: what was staged, linked. Nothing of it is read or written. Its pages are the tree's from the commit on,
+    /// taken out of what is free then wherever they lie, past the end of what is given out among them; until then they are
+    /// the lease's that keeps them from every write. Whether the key was there.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`]; [`Error::ValueLacksField`]; and what reading a page can answer. The write is then as it was. A value
+    /// a cell could hold is no value that lies elsewhere, and its commit is refused.
+    pub fn link(&mut self, tree: &[u8], key: &[u8], value: Spill) -> Result<bool, Error> {
+        let was = self.changing(tree, true, |db, held| {
+            if !held.takes(value.len) {
+                return Err(Error::ValueLacksField);
+            }
+            let height = held.height.max(1);
+            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
+            let was = db.change(&mut root, height, key, Some(Value::There(value)));
+            (held.root, held.height) = (Some(root), height);
+            was
+        })?;
+        self.did(Done::Link { tree: tree.to_vec(), key: key.to_vec(), value });
+        Ok(was.unwrap_or(false))
     }
 
     /// Say where an epoch ended, in the epochs tree: the place of its last commit, and the epoch of the commit
@@ -1997,7 +2136,7 @@ impl<F: File> Db<F> {
         self.changing(EPOCHS, true, |db, held| {
             let height = held.height.max(1);
             let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
-            let was = db.change(&mut root, height, &epoch.to_be_bytes(), Some(&value));
+            let was = db.change(&mut root, height, &epoch.to_be_bytes(), Some(Value::Here(value.to_vec())));
             (held.root, held.height) = (Some(root), height);
             was
         })?;
@@ -2116,7 +2255,8 @@ impl<F: File> Db<F> {
         }
         for spill in &spills {
             let bytes = self.spilled(spill)?;
-            if written {
+            // It may be older than its leaf, which carries it on: nothing says which commit wrote it.
+            if again != Seq::NONE {
                 self.store.write_spilled(spill.page, &bytes)?;
             }
         }
@@ -2372,45 +2512,63 @@ impl<F: File> Db<F> {
     }
 
     /// The pages a node in memory still has as pages, and the pages its nodes in memory were read from.
-    fn pages_of(node: &Node, kept: &mut BTreeSet<u64>, read: &mut BTreeSet<u64>) {
+    fn pages_of(node: &Node, had: &mut Had) {
         match node {
-            Node::Page(child) => drop(kept.insert(child.page.get())),
-            Node::Leaf(_, from) => read.extend(from.iter().map(|page| page.get())),
+            Node::Page(child) => drop(had.kept.insert(child.page.get())),
+            Node::Leaf(_, from) => had.read.extend(from.iter().map(|page| page.get())),
             Node::Branch(entries, from) => {
-                read.extend(from.iter().map(|page| page.get()));
-                entries.iter().for_each(|(_, child)| Self::pages_of(child, kept, read));
+                had.read.extend(from.iter().map(|page| page.get()));
+                entries.iter().for_each(|(_, child)| Self::pages_of(child, had));
             }
         }
     }
 
+    /// Where each value of a leaf in memory lies that is not in memory.
+    fn carried(rows: &[Row]) -> impl Iterator<Item = &Spill> {
+        rows.iter().filter_map(|(_, value)| match value {
+            Value::There(spill) => Some(spill),
+            Value::Here(_) => None,
+        })
+    }
+
     /// What a write's trees reach, as [`Db::pages_of`] says it, and through the pages the write spilled, which are
     /// stamped with its own number: each is read, its pages and what it spilled are `live`, and what it has as
-    /// children is asked the same. So a page of the commit before that a spilled page has as a child is kept.
+    /// children is asked the same. So a page of the commit before that a spilled page has as a child is kept, and a
+    /// value that a leaf in memory or a spilled one carries on is live, if the write spilled it, and is not freed.
     fn reached(
         &mut self,
         node: &Node,
         level: u8,
         seq: Seq,
-        (kept, read): (&mut BTreeSet<u64>, &mut BTreeSet<u64>),
+        had: &mut Had,
         live: &mut BTreeSet<u64>,
     ) -> Result<(), Error> {
+        let pages = self.store.page_size() as u64;
         match node {
             Node::Page(child) if child.stamp == seq => {
                 live.insert(child.page.get());
                 let (spills, children) = self.parts(child, level)?;
                 for (first, pages) in spills {
                     live.extend(first..first + pages);
+                    had.carried.insert(first);
                 }
                 for child in children {
-                    self.reached(&Node::Page(Under::new(child, &[])), level - 1, seq, (kept, read), live)?;
+                    self.reached(&Node::Page(Under::new(child, &[])), level - 1, seq, had, live)?;
                 }
             }
-            Node::Page(child) => drop(kept.insert(child.page.get())),
-            Node::Leaf(_, from) => read.extend(from.iter().map(|page| page.get())),
+            Node::Page(child) => drop(had.kept.insert(child.page.get())),
+            Node::Leaf(rows, from) => {
+                had.read.extend(from.iter().map(|page| page.get()));
+                for spill in Self::carried(rows) {
+                    let first = spill.page.get();
+                    live.extend(first..first + spill.len.div_ceil(pages));
+                    had.carried.insert(first);
+                }
+            }
             Node::Branch(entries, from) => {
-                read.extend(from.iter().map(|page| page.get()));
+                had.read.extend(from.iter().map(|page| page.get()));
                 for (_, child) in entries.iter() {
-                    self.reached(child, level - 1, seq, (kept, read), live)?;
+                    self.reached(child, level - 1, seq, had, live)?;
                 }
             }
         }
@@ -2419,28 +2577,22 @@ impl<F: File> Db<F> {
 
     /// What a commit stops using of a subtree the commit before it has. A page the write still has as a page is
     /// used, with all under it. A page the write read into memory is written again somewhere else, so it is no
-    /// longer used, nor what it spilled, and each of its children is asked the same. And a page the write
+    /// longer used, nor what it spilled but for a value carried on, and each of its children is asked the same. And a page the write
     /// neither has nor read went with everything under it: it is `dropped`, and nothing of it is read here.
-    fn leaves(
-        &mut self,
-        child: &Child,
-        level: u8,
-        (kept, read): (&BTreeSet<u64>, &BTreeSet<u64>),
-        left: &mut Left,
-    ) -> Result<(), Error> {
+    fn leaves(&mut self, child: &Child, level: u8, had: &Had, left: &mut Left) -> Result<(), Error> {
         let page = child.page.get();
-        if kept.contains(&page) {
+        if had.kept.contains(&page) {
             return Ok(());
         }
-        if !read.contains(&page) {
+        if !had.read.contains(&page) {
             left.dropped.push((*child, level));
             return Ok(());
         }
         let (spills, children) = self.parts(child, level)?;
         left.freed.push((page, 1));
-        left.freed.extend(spills);
+        left.freed.extend(spills.into_iter().filter(|(first, _)| !had.carried.contains(first)));
         for child in &children {
-            self.leaves(child, level - 1, (kept, read), left)?;
+            self.leaves(child, level - 1, had, left)?;
         }
         Ok(())
     }
@@ -2449,22 +2601,22 @@ impl<F: File> Db<F> {
     /// `catalog`: the pages, and the subtrees that went whole.
     fn left(&mut self, write: &Write, catalog: &Node) -> Result<Left, Error> {
         let before = self.commits[self.commits.len() - 1];
-        let (mut kept, mut read) = (BTreeSet::new(), write.read.iter().copied().collect());
+        let mut had = Had { read: write.read.iter().copied().collect(), ..Had::default() };
         let mut left = Left::default();
         for tree in write.trees.values().flatten() {
             if let Some(root) = &tree.root {
-                self.reached(root, tree.height, write.seq, (&mut kept, &mut read), &mut left.live)?;
+                self.reached(root, tree.height, write.seq, &mut had, &mut left.live)?;
             }
         }
-        Self::pages_of(catalog, &mut kept, &mut read);
+        Self::pages_of(catalog, &mut had);
         // A tree's pages are under one name in the commit before, whatever name the write has them under now.
         for name in write.trees.keys() {
             if let Some(Tree { root: Some(Node::Page(root)), height, .. }) = self.committed(before, name)? {
-                self.leaves(&root, height, (&kept, &read), &mut left)?;
+                self.leaves(&root, height, &had, &mut left)?;
             }
         }
         if let Some(root) = before.catalog {
-            self.leaves(&root, before.height, (&kept, &read), &mut left)?;
+            self.leaves(&root, before.height, &had, &mut left)?;
         }
         Ok(left)
     }
@@ -2499,7 +2651,7 @@ impl<F: File> Db<F> {
     /// the parent has for the first.
     fn write_leaves(
         &mut self,
-        rows: &[(Bytes, Bytes)],
+        rows: &[Row],
         fence: &[u8],
         seq: Seq,
         layout: Layout,
@@ -2537,15 +2689,16 @@ impl<F: File> Db<F> {
                 let mut cells = Vec::with_capacity(to - from);
                 for (key, value) in &rows[from..to] {
                     let key_part = self.key_part(key, prefix, limits)?;
-                    let value_part = if value.len() > limits.value {
-                        Part { here: &[], rest: Some(self.spill(value)?) }
-                    } else {
-                        Part::whole(value)
+                    let value_part = match value {
+                        Value::Here(bytes) if bytes.len() <= limits.value => Part::whole(bytes),
+                        Value::Here(bytes) => Part { here: &[], rest: Some(self.spill(bytes)?) },
+                        // It stays where it lies.
+                        Value::There(spill) => Part { here: &[], rest: Some(*spill) },
                     };
                     cells.push(Cell { key: key_part, value: value_part });
                     count += 1;
-                    hash = hash.wrapping_add(lift(key, value));
-                    summary = summary.with(Summary::of(layout, value));
+                    hash = hash.wrapping_add(value.lift(key));
+                    summary = summary.with(self.summary_of(layout, value)?);
                 }
                 let mut writer =
                     leaf::Writer::new(&mut page, seq, &rows[from].0[..prefix]).map_err(|_| Malformed::OverLimit)?;
@@ -2847,6 +3000,17 @@ impl<F: File> Db<F> {
     /// writing that fails leaves every run it took free, which they were: nothing that is read has a page in
     /// them.
     fn commit_of(&mut self, write: &Write) -> Result<u64, Error> {
+        // What is linked is the commit's from here, wherever it lies; refused, the commit leaves it as it found it.
+        let before = (self.space.clone(), self.store.end());
+        let committed = self.claim_links(write).and_then(|()| self.commit_claimed(write));
+        if committed.is_err() {
+            self.space = before.0;
+            self.store.given_out(before.1)?;
+        }
+        committed
+    }
+
+    fn commit_claimed(&mut self, write: &Write) -> Result<u64, Error> {
         // Free what the commits up to the newest stopped using, before this one takes its pages. What this one
         // stops using is read by the newest, which is what every reader and every other writer knows of until
         // this one is published, and whose writer may die before it is: it waits for the next commit.
@@ -2860,6 +3024,15 @@ impl<F: File> Db<F> {
         let Plan { count: singles, values, .. } = core::mem::take(&mut self.plan);
         let (_, _, catalog) = counted?;
         let Left { freed, dropped, live } = self.left(write, &catalog)?;
+        // What it linked and then took away, put over or dropped is free at once: nothing ever read it.
+        let size = self.store.page_size() as u64;
+        for done in &write.done {
+            if let Done::Link { value, .. } = done
+                && !live.contains(&value.page.get())
+            {
+                self.space.give((value.page.get(), value.len.div_ceil(size)));
+            }
+        }
         let (runs, kept) = self.runs(singles, &values)?;
         let taken = runs.iter().chain(&kept).copied().collect();
         self.plan = Plan { taken, runs, kept, ..Plan::default() };
@@ -2904,6 +3077,17 @@ impl<F: File> Db<F> {
         };
         self.commits.push(Commit { seq: write.seq, catalog, height, space: Some(written) });
         Ok(self.newest())
+    }
+
+    /// Take out of what is held out the pages of each value a write links: they are the tree's.
+    fn claim_links(&mut self, write: &Write) -> Result<(), Error> {
+        let size = self.store.page_size() as u64;
+        for done in &write.done {
+            let Done::Link { value, .. } = done else { continue };
+            // It is held out, as a lease or as named by a record ahead, which put the end past it.
+            self.space.claim((value.page.get(), value.len.div_ceil(size)));
+        }
+        Ok(())
     }
 
     /// Write what is now so of the file's space, after everything else the commit wrote. It is given its pages
@@ -3005,7 +3189,7 @@ impl<F: File> Db<F> {
             };
             let mut bytes = [0; catalog::Entry::MOST];
             let len = entry.write(&mut bytes)?;
-            self.change(&mut catalog, height, name, Some(&bytes[..len]))?;
+            self.change(&mut catalog, height, name, Some(Value::Here(bytes[..len].to_vec())))?;
         }
         let (root, height, _) = self.write_tree(&catalog, height, seq, Layout::default())?;
         Ok((root, height, catalog))
@@ -3050,6 +3234,7 @@ mod tests {
                     });
                     // `PREFIX` and what is not room: what is written.
                     let took = SIZE - writer.room();
+                    let rows = rows.into_iter().map(|(key, value)| (key, Value::Here(value))).collect();
                     let node = Node::Leaf(Rc::new(rows), Vec::new());
                     match whole {
                         true => assert_eq!(weight(&node, SIZE, 0), took, "{shared} shared, {long}, {count} rows"),
@@ -3125,10 +3310,15 @@ mod tests {
             hash: [0; 16],
         };
         let page = Node::Page(Under::new(child, &[]));
-        let leaf = |bytes: usize| Node::Leaf(Rc::new(vec![(vec![0; 96], vec![1; bytes - 96])]), Vec::new());
+        let leaf =
+            |bytes: usize| Node::Leaf(Rc::new(vec![(vec![0; 96], Value::Here(vec![1; bytes - 96]))]), Vec::new());
         let in_memory = |node: &Node| in_memory(node, 4096);
         assert_eq!(in_memory(&page), 0);
         assert_eq!((in_memory(&leaf(100)), in_memory(&leaf(50_000))), (100, 50_000));
+        // A value that is not in memory is as much as says where it lies.
+        let spill = Spill { page: PageNumber::new(9).expect("a page"), len: 50_000, hash: [1; 16] };
+        let there = Node::Leaf(Rc::new(vec![(vec![0; 96], Value::There(spill))]), Vec::new());
+        assert_eq!(in_memory(&there), 96 + Spill::BYTES);
         let branch = Node::Branch(
             Rc::new(vec![(Vec::new(), leaf(100)), (vec![1], page.clone()), (vec![2], leaf(5000))]),
             Vec::new(),

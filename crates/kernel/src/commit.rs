@@ -48,7 +48,9 @@ use core::fmt;
 
 use hardwood_format::PageNumber;
 use hardwood_format::file::Database;
+use hardwood_format::hash::Blake3;
 use hardwood_format::journal::{Kind, Op, Record};
+use hardwood_format::leaf::Spill;
 use hardwood_format::seq::Seq;
 
 use crate::journal::{self, Journal, Place};
@@ -91,6 +93,8 @@ pub enum Error {
     Expired,
     /// Every entry of the lock file that leases an extent is taken, by processes that are there.
     NoLease,
+    /// A write links a value that is not within an extent this process leased, or two within one.
+    NotLeased,
 }
 
 impl From<Fault> for Error {
@@ -128,6 +132,7 @@ impl fmt::Display for Error {
             Error::NoCheckpoint => write!(f, "neither the newest checkpoint nor the one before it verifies"),
             Error::Expired => write!(f, "the snapshot expired"),
             Error::NoLease => write!(f, "every lease is taken"),
+            Error::NotLeased => write!(f, "a value linked is not within a lease of this process's"),
         }
     }
 }
@@ -780,7 +785,15 @@ impl<S: System> Hold<S> {
         // back to stands alone.
         let previous = if checkpoints.first().is_some_and(|(newest, _)| *newest == from) { before } else { Seq::NONE };
         tree.hold_back(held_checkpoint((from, previous)));
-        tree.hold_out(leased)?;
+        // A commit replayed is given nothing a link still ahead names: an ordinary record names no pages, and its pages
+        // are chosen again, where the value's bytes may lie (`staging.rs`). Each is claimed as its link is replayed.
+        let size = tree.store().page_size() as u64;
+        let named = read.iter().flat_map(|record| &record.ops).filter_map(|done| match done {
+            tree::Done::Link { value, .. } => Some((value.page.get(), value.len.div_ceil(size))),
+            _ => None,
+        });
+        let kept: Vec<Extent> = leased.iter().copied().chain(named).collect();
+        tree.hold_out(&kept)?;
         let mut committed = from;
         // A transaction's parts, read before its commit record: its operations are theirs and then the commit's.
         let mut parts: Vec<tree::Done> = Vec::new();
@@ -1163,6 +1176,46 @@ impl<S: System> Hold<S> {
         Ok(())
     }
 
+    /// The entries of the leases a write's links are within, which are this process's.
+    fn linked(&self, done: &[tree::Done]) -> Result<Vec<usize>, Error> {
+        let (me, size) = (self.system.me(), self.tree.store().page_size() as u64);
+        let mut entries = Vec::new();
+        for done in done {
+            let tree::Done::Link { value, .. } = done else { continue };
+            let (first, end) = (value.page.get(), value.page.get() + value.len.div_ceil(size));
+            let within =
+                self.lock.leases().find(|(_, whose, (at, pages))| *whose == me && *at <= first && end <= at + pages);
+            match within {
+                Some((entry, ..)) if !entries.contains(&entry) => entries.push(entry),
+                Some(_) => return Err(Error::NotLeased),
+                None => return Err(Error::NotLeased),
+            }
+        }
+        Ok(entries)
+    }
+
+    /// What has been filled into a lease, as a value that lies in pages of its own: `len` bytes of it, from its first page,
+    /// synced and then read back and hashed. What a write links with [`Db::link`](tree::Db::link), in a commit that ends
+    /// the lease.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Poisoned`] if the sync fails, as any of the data file does; what reading it back refuses.
+    ///
+    /// # Panics
+    ///
+    /// If `len` is more than is leased, or no more than a cell may hold, which is not a value that lies elsewhere.
+    pub fn sealed(&mut self, lease: &Lease, len: u64) -> Result<Spill, Error> {
+        let size = self.tree.store().page_size() as u64;
+        assert!(len <= lease.pages * size, "it is within what is leased");
+        assert!(len > tree::LIFTED as u64 && len > size / 4, "it is longer than a cell holds");
+        self.sync_fills()?;
+        let mut bytes = alloc::vec![0; usize::try_from(len).expect("it was written")];
+        let store = self.tree.store_mut();
+        store.read_spilled(lease.first, 0, &mut bytes).map_err(tree::Error::from)?;
+        Ok(Spill { len, page: lease.first, hash: Blake3::of(&bytes) })
+    }
+
     /// End a lease: what it held is free again, if nothing was linked to it. Nothing of the session is asked, so a process
     /// a recovery expired may let go of what it had.
     ///
@@ -1171,7 +1224,14 @@ impl<S: System> Hold<S> {
     /// What the system refuses.
     pub fn end_lease(&mut self, lease: Lease) -> Result<(), Error> {
         self.locked(|hold| {
-            hold.lock.end_lease(lease.entry);
+            // Ended by its link already, its entry may be another's since.
+            let me = hold.system.me();
+            let still = hold.lock.leases().any(|(entry, whose, extent)| {
+                entry == lease.entry && whose == me && extent == (lease.first.get(), lease.pages)
+            });
+            if still {
+                hold.lock.end_lease(lease.entry);
+            }
             Ok(())
         })
     }
@@ -1473,6 +1533,14 @@ impl<S: System> Hold<S> {
             }
         };
         let done: Vec<_> = self.tree.done()?.to_vec();
+        // What is linked is what this process leased: anything else is no value that was staged, or is another's.
+        let linked = match self.linked(&done) {
+            Ok(linked) => linked,
+            Err(refused) => {
+                self.tree.abort()?;
+                return Err(refused);
+            }
+        };
         let ops: Vec<Op<'_>> = done.iter().map(tree::Done::op).collect();
         let Some(ends) = cut(&ops) else {
             // An operation no record holds is a value to be staged, which is stage 4's.
@@ -1498,6 +1566,8 @@ impl<S: System> Hold<S> {
             return Err(Error::Tree(refused));
         }
         self.commit(seq, &ops[from..])?;
+        // A lease ends once its link is published, in the same turn (`linking.rs`).
+        linked.into_iter().for_each(|entry| self.lock.end_lease(entry));
         Ok(answer)
     }
 

@@ -24,8 +24,8 @@
 //! time, commit, take checkpoints in steps, and die. The journal is durable, and kept from the checkpoint before the
 //! newest.
 //!
-//! What it leaves out: the tree above the pages, the pages of the space and of spilled values, which are written again
-//! with the page that names them, and the recovery a poisoned session needs.
+//! What it leaves out: the tree above the pages, the pages of the space, and those of spilled values, which have no stamp
+//! of their own and are written again whenever anything is, whatever the leaf that names them is stamped; and the recovery a poisoned session needs.
 
 use crate::explore::{Parted, Whole};
 
