@@ -549,6 +549,34 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   journal or of pages waiting (`Hold::wants_checkpoint`, design.md's Backpressure) and one when a process that
   wrote closes, so that write pays for a sync of the data file. design.md has a checkpointer in the background.
   Stage 5, where what a commit costs is read.
+- **What v3 asks of the door.** elmdb's seam (spankyed/elmdb#308, `docs/v3/seam.md` at a1f0d697) uses only names the
+  door has, and asks for more. Each is decided here and built where it says; none changes what is built so far.
+  - **A read that becomes a write.** One tracked snapshot at S, held across many reads without the writer; at its
+    first write the writer is taken at W, and the unit is refused if a commit in (S, W] changed a range it read,
+    absent keys and scanned gaps among them: by the journal's ranges while it holds (S, W], and by stamps once it
+    does not. A refusal of its own, which a caller tells from every other. The door builds it from `read_tracked` and
+    `changes`, and the kernel is not changed. Stage 5, with the door's interface.
+  - **Threads, and a wait that ends.** v3 wants worker threads for queries, checks, maintenance and the cross-process
+    wake: a second consumer of the door database that is one thread's (Decisions), with the code index's worker
+    thread. And `wait_for_commit` takes a time it waits no longer than, answering none at it, so that a close stops a
+    thread blocked there by the next time it wakes. A wait that a close interrupts at once is not built: a deadline
+    is a call, and an interrupt is a second wake. Stage 5, with threads.
+  - **Reads without a copy of each row.** A point read and a scan that hand a closure each key and value as bytes of
+    the page's copy for the length of the call, a scan stopped by the closure and started from a key. A borrow kept
+    past the call is not offered: nothing holds a reference into the map (Decisions, the read path), and a closure is
+    what holds to that. Stage 5, with a page searched in its bytes.
+  - **A cursor ended.** A write that removes a feed's cursor, so that the journal is no longer kept for it, beside
+    the compare-and-set that moves it. The journal keeps each commit's number and ranges and nothing more: v3 keeps
+    its own feed's rows in a tree of its own, written in the commit they are of and pruned against its cap. A payload
+    carried by the journal is not offered: the journal would be a second place a commit's data lies, kept by a rule
+    other than the tree's. Stage 5, with the door's interface.
+  - **A read-only open, numbers, the vacuum when asked, and a backup.** An open that makes no file and writes no
+    data: on a directory it can write, an attach, refused where there is no database, whose door refuses every write,
+    and which writes only its reader slots, as every reader does; on one it cannot write, nothing at all, a recovery
+    replayed into memory and no slot, since no process can write there to be held back. `stat`'s numbers: the file's
+    length, pages kept, free and waiting, the journal's length, and readers. `Db::vacuum`, a step taken when asked,
+    once the vacuum is in. And a hot backup is a kept read (`Db::read_kept`) exported, which `export` says. Stage 5,
+    with `verify`, `stat`, `dump` and `export`; the vacuum's call once it lands.
 - **A feed reads the whole journal after its cursor each time.** `changes` takes no limit and gives each commit's
   ranges, not its rows, and reads the journal from its head every time it is asked: a consumer taking 500 at a
   time reads all that follows its cursor for each batch. Stage 5, where what a watch and a feed cost is read.
