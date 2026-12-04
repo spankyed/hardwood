@@ -440,15 +440,26 @@ fn a_checkpoint_a_recovery_passed_over_is_not_tried() {
     assert_eq!(opened.lock_file().checkpoints(), (stands_on, Seq::NONE), "its pages are as they were, and it is none");
 }
 
-/// Every page of the data file written over that is the same in two copies of it, and not all zeros.
-fn written_over_where_the_same(machine: &Machine, one: &[u8], other: &[u8]) {
+/// The pages a commit's words name: its catalog's root, and what says its space.
+fn named(hold: &Hold<Process>) -> Vec<u64> {
+    let words = hold.lock_file().words(hold.lock_file().state().in_use);
+    let space = words.space.map(|space| {
+        let first = space.page.get();
+        first..first + space.len.div_ceil(u64::from(PAGE))
+    });
+    space.into_iter().flatten().chain([root(hold)]).collect()
+}
+
+/// Every page of the data file written over that is the same in two copies of it, and not all zeros, but for some.
+fn written_over_where_the_same(machine: &Machine, one: &[u8], other: &[u8], but: &[u64]) {
     let page = PAGE as usize;
     let mut process = machine.process();
     let mut data = process.data().expect("there is data");
     let mut pages = 0;
     for n in 1..one.len() / page {
         let held = &one[n * page..(n + 1) * page];
-        if other.get(n * page..(n + 1) * page) == Some(held) && held.iter().any(|byte| *byte != 0) {
+        let same = other.get(n * page..(n + 1) * page) == Some(held);
+        if same && held.iter().any(|byte| *byte != 0) && !but.contains(&(n as u64)) {
             data.write(n as u64 * u64::from(PAGE) + 64, &[0x5A; 32]).expect("it is written");
             pages += 1;
         }
@@ -483,7 +494,7 @@ fn one_never_published_is_not_believed_for_what_was_stamped_since_the_one_before
     closed(&machine, hold);
     machine.restart(0);
     lied(&machine, at);
-    written_over_where_the_same(&machine, &held[0], &held[1]);
+    written_over_where_the_same(&machine, &held[0], &held[1], &[]);
     let mut again = Hold::open(machine.process(), WHICH, LEAST).expect("the journal is whole");
     assert_eq!(again.lock_file().checkpoints(), (Seq::NONE, Seq::NONE));
     assert!(wanted(&mut again) == rows);
@@ -499,14 +510,14 @@ fn an_open_walks_of_the_newest_what_was_stamped_since_the_one_before() {
         put(&mut hold, n, 1);
     }
     let previous = hold.checkpoint().expect("a checkpoint").expect("there is something newer");
-    let first = machine.bytes(Name::Data).expect("it is there");
+    let (first, said) = (machine.bytes(Name::Data).expect("it is there"), named(&hold));
     put(&mut hold, 0, 2);
     let newest = hold.checkpoint().expect("a checkpoint").expect("there is something newer");
     let second = machine.bytes(Name::Data).expect("it is there");
     let (at, rows) = (root(&hold), wanted(&mut hold));
     closed(&machine, hold);
     machine.restart(0);
-    written_over_where_the_same(&machine, &first, &second);
+    written_over_where_the_same(&machine, &first, &second, &said);
     let again = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
     assert_eq!(again.lock_file().checkpoints(), (newest, previous));
     closed(&machine, again);
