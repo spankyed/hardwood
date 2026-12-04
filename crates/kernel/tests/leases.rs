@@ -402,3 +402,43 @@ fn what_is_leased_is_spared_by_a_mending() {
     }
     assert!(mended > 5, "{mended}");
 }
+
+/// What waited in the checkpoint a recovery starts from is free by the newest commit, and is leased and filled. The
+/// recovery with its process attached releases it as it replays, and gives it to no commit all the same.
+#[test]
+fn what_a_replay_releases_and_is_leased_is_given_to_nothing() {
+    let mut waited = 0;
+    for after in [1, 5, 20] {
+        let machine = Machine::new();
+        machine.sync_as(Syncing::AsLinux);
+        let mut one = made(&machine);
+        let mut fills = joined(&machine);
+        for round in 0..4 {
+            for n in 0..40 {
+                put(&mut one, n, round, 900);
+            }
+            one.checkpoint().expect("a checkpoint");
+        }
+        // What the commits up to the checkpoint before the newest stopped using waits by the newest, and is free after.
+        let waits: Vec<(u64, u64)> = one.tree().space().queued().map(|(_, extent)| extent).collect();
+        put(&mut one, 0, 8, 900);
+        let mut leases = Vec::new();
+        for _ in 0..20 {
+            let lease = fills.lease(1).expect("it is leased");
+            let at = lease.first().get();
+            waited += u32::from(waits.iter().any(|(first, pages)| *first <= at && at < first + pages));
+            fills.fill(&lease, 0, &filled(&lease, 3)).expect("it is filled");
+            leases.push(lease);
+        }
+        for n in 0..after {
+            put(&mut one, n, 9, 900);
+        }
+        machine.refuse_next_sync(Name::Segment(one.journal().tail().segment));
+        assert_eq!(one.sync(), Err(Error::Poisoned));
+        one.recover().expect("it recovers");
+        for lease in &leases {
+            assert!(holds(&machine, lease, 3), "after {after}: {lease:?}");
+        }
+    }
+    assert!(waited > 10, "{waited}");
+}

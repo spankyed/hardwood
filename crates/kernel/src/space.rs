@@ -27,7 +27,8 @@ pub struct Space {
     sizes: BTreeSet<(u64, u64)>,
     /// What each commit stopped using.
     queued: BTreeMap<u64, Vec<Extent>>,
-    /// What is free and held out: leased, and given to nothing meanwhile.
+    /// What is leased, and the parts of it that are free: held out, and given to nothing meanwhile.
+    leased: Vec<Extent>,
     out: Vec<Extent>,
 }
 
@@ -90,12 +91,18 @@ impl Space {
         Some((first, pages))
     }
 
-    /// Hold out what is free of these extents, and let back what was held out before: none of it is given out.
+    /// Hold out what is free of these extents, or comes to be, and let back what was held out before: none of it is
+    /// given out.
     pub fn hold_out(&mut self, leased: &[Extent]) {
+        self.leased = leased.to_vec();
+        self.hold_out_again();
+    }
+
+    fn hold_out_again(&mut self) {
         for extent in core::mem::take(&mut self.out) {
             self.give(extent);
         }
-        for &(first, pages) in leased {
+        for (first, pages) in self.leased.clone() {
             let end = first + pages;
             let over: Vec<Extent> = self.free().filter(|&(at, held)| at < end && first < at + held).collect();
             for (at, held) in over {
@@ -145,6 +152,10 @@ impl Space {
         while let Some(entry) = self.queued.first_entry().filter(|entry| *entry.key() <= oldest) {
             for extent in entry.remove() {
                 self.give(extent);
+            }
+            // A replay releases what waited in its checkpoint, and some of that is free by the newest commit and leased.
+            if !self.leased.is_empty() {
+                self.hold_out_again();
             }
         }
     }
