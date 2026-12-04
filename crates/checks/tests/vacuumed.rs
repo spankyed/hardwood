@@ -12,10 +12,10 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use hardwood_checks::walk::{Said, Walked, accounted, pages_under, walk};
-use hardwood_kernel::commit::Hold;
+use hardwood_format::seq::Seq;
+use hardwood_kernel::commit::{GIVES_BACK, Hold};
 use hardwood_kernel::journal::LEAST;
 use hardwood_kernel::system::System as _;
-use hardwood_format::seq::Seq;
 use hardwood_kernel::tree::At;
 use hardwood_sim::machine::{Machine, Name, Process, Turns};
 
@@ -121,21 +121,27 @@ fn accounted_for(machine: &Machine, hold: &mut Hold<Process>, said: &str) -> Wal
     newest
 }
 
-/// Rows low in the file, a large tree after them and rows after that, the large tree dropped and two commits made
+/// Rows low in the file, a tree of `hole` rows after them and rows after that, the tree dropped and two commits made
 /// after, so that a hole lies below the rows at the end of the file and nothing holds what lay in it. Synced.
-fn with_a_hole(maker: &mut Hold<Process>) {
+fn with_a_hole_of(maker: &mut Hold<Process>, hole: u32) {
     let rows = |hold: &mut Hold<Process>, tree: &'static [u8], rows: u32| {
         hold.transact(|db| (0..rows).try_for_each(|key| db.put(tree, &key.to_be_bytes(), &[7; 1800]).map(|_| ())))
             .expect("it is committed")
     };
     rows(maker, b"low", 40);
-    rows(maker, b"hole", 240);
+    rows(maker, b"hole", hole);
     rows(maker, b"tail", 40);
     maker.transact(|db| db.drop_tree(b"hole").map(|_| ())).expect("it is committed");
     for n in 0..2_u8 {
         maker.transact(|db| db.put(b"low", b"after", &[n]).map(|_| ())).expect("it is committed");
     }
     maker.sync().expect("it syncs");
+}
+
+/// A hole whose tail, once the rows past it are moved below it, is more than [`GIVES_BACK`] pages, which is what a
+/// checkpoint cuts off: a row of 1,800 bytes is a page of its own.
+fn with_a_hole(maker: &mut Hold<Process>) {
+    with_a_hole_of(maker, 300);
 }
 
 /// Checkpoints that wait, each taking a step if one is due, until none is: no more than `most`.
@@ -212,18 +218,19 @@ fn one(how: Stop, at: u64, seen: &mut BTreeMap<&'static str, u64>) -> bool {
     accounted_for(&machine, &mut goes_on, &said);
     // And the steps after it finish what it began: the file is cut short of where it ended, which only moving the rows
     // at its end gives back.
-    finished(&mut goes_on, 12, &said);
+    finished(&mut goes_on, 40, &said);
     let after = read(&mut goes_on, &said);
     assert_eq!(after, before, "{said}: once the steps are done");
     accounted_for(&machine, &mut goes_on, &said);
     let short = machine.bytes(Name::Data).expect("there is data").len() as u64 / PAGE;
     assert!(short < long, "{said}: the file ends at page {short}, where it ended at {long}");
-    *seen.entry(match how {
-        Stop::Dies => "dies",
-        Stop::DiesBeside => "dies beside",
-        Stop::Power(_) => "power",
-    })
-    .or_default() += 1;
+    *seen
+        .entry(match how {
+            Stop::Dies => "dies",
+            Stop::DiesBeside => "dies beside",
+            Stop::Power(_) => "power",
+        })
+        .or_default() += 1;
     true
 }
 
@@ -307,6 +314,86 @@ fn checkpoints_alone_give_back_the_tail_of_a_database_no_longer_written() {
     finished(&mut hold, 40, "idle");
     assert_eq!(read(&mut hold, "idle"), before);
     accounted_for(&machine, &mut hold, "idle");
+    let short = machine.bytes(Name::Data).expect("there is data").len() as u64 / PAGE;
+    assert!(short < long, "the file ends at page {short}, where it ended at {long}");
+}
+
+/// The newest commit and the data file's bytes after `rounds` more checkpoints that wait, which find nothing to do and so
+/// commit nothing: no step, and no commit to free what a step left, is taken without end.
+fn quiet(machine: &Machine, hold: &mut Hold<Process>, rounds: u32, said: &str) {
+    hold.catch_up().unwrap_or_else(|failed| panic!("{said}: {failed:?}"));
+    let newest = hold.tree().seq(At::Newest).expect("it is there");
+    let file = machine.bytes(Name::Data).expect("there is data");
+    for round in 0..rounds {
+        hold.checkpoint().unwrap_or_else(|failed| panic!("{said}: a checkpoint failed: {failed:?}"));
+        hold.catch_up().unwrap_or_else(|failed| panic!("{said}: {failed:?}"));
+        assert_eq!(hold.tree().seq(At::Newest).expect("it is there"), newest, "{said}: round {round} committed");
+    }
+    assert!(machine.bytes(Name::Data).expect("there is data") == file, "{said}: the data file changed");
+}
+
+/// Once the tail is given back, checkpoints on a database no longer written commit nothing more.
+#[test]
+fn checkpoints_on_a_database_given_back_commit_nothing_more() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE as u32, WHICH, LEAST, 1).expect("it is made");
+    with_a_hole(&mut hold);
+    hold.tree().set_moves(MOVES);
+    finished(&mut hold, 40, "idle");
+    // What the last step left comes free two checkpoints on, and is cut off then.
+    for _ in 0..4 {
+        hold.checkpoint().expect("it is taken");
+    }
+    quiet(&machine, &mut hold, 20, "given back");
+}
+
+/// A tail too short to cut off ([`GIVES_BACK`] pages) is not cut, and checkpoints over it go quiet rather than commit
+/// without end to free it.
+#[test]
+fn a_tail_shorter_than_what_is_given_back_is_kept_and_checkpoints_go_quiet() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE as u32, WHICH, LEAST, 1).expect("it is made");
+    // A hole of fewer pages than are given back at once: its tail, the rows past it moved below, is shorter still.
+    with_a_hole_of(&mut hold, GIVES_BACK as u32 / 2);
+    hold.tree().set_moves(MOVES);
+    let before = read(&mut hold, "short");
+    let long = machine.bytes(Name::Data).expect("there is data").len() as u64 / PAGE;
+    finished(&mut hold, 40, "short");
+    for _ in 0..4 {
+        hold.checkpoint().expect("it is taken");
+    }
+    quiet(&machine, &mut hold, 20, "short");
+    assert_eq!(read(&mut hold, "short"), before);
+    accounted_for(&machine, &mut hold, "short");
+    let after = machine.bytes(Name::Data).expect("there is data").len() as u64 / PAGE;
+    assert_eq!(after, long, "a tail of under {GIVES_BACK} pages was cut");
+}
+
+/// A read held by another process from before the steps keeps what it reads, so the tail cannot come free while it is
+/// held: checkpoints go quiet rather than commit without end for it, and once it ends they give the tail back.
+#[test]
+fn a_held_read_does_not_drive_checkpoints_to_commit_and_its_end_lets_the_tail_go() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE as u32, WHICH, LEAST, 1).expect("it is made");
+    with_a_hole(&mut hold);
+    let before = read(&mut hold, "held");
+    let long = machine.bytes(Name::Data).expect("there is data").len() as u64 / PAGE;
+    let mut other = Hold::open(machine.process(), WHICH, LEAST).expect("it attaches");
+    let reading = other.read().expect("it reads");
+    hold.tree().set_moves(MOVES);
+    // The steps may still move what lies past the ceiling; what they leave waits on the read.
+    for _ in 0..40 {
+        hold.checkpoint().expect("it is taken");
+    }
+    quiet(&machine, &mut hold, 20, "held");
+    drop(reading);
+    drop(other);
+    finished(&mut hold, 40, "held, then let go");
+    for _ in 0..4 {
+        hold.checkpoint().expect("it is taken");
+    }
+    assert_eq!(read(&mut hold, "held"), before);
+    accounted_for(&machine, &mut hold, "held");
     let short = machine.bytes(Name::Data).expect("there is data").len() as u64 / PAGE;
     assert!(short < long, "the file ends at page {short}, where it ended at {long}");
 }
