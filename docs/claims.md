@@ -75,13 +75,13 @@ Stage 2 is in progress.
 
 ## Stage 2 · Commit protocol
 
-4 of 19 held.
+8 of 19 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `commit.durable-prefix` | Any crash opens to a committed prefix no older than the last durable acknowledgement, with a writer dying at any step of commit, checkpoint or recovery. | a simulation | `crates/checks/tests/crash.rs` |
 | `commit.durable-after-sync` | No commit is acknowledged durable, or published as durable by a recovery, before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a simulation | nothing yet |
-| `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a simulation | `crates/checks/tests/leases.rs` |
+| `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a simulation | nothing yet |
 | `checkpoint.stalled-blocks-none` | A checkpointer stalled or dead at any step keeps no other process from checkpointing. | a simulation | nothing yet |
 | `open.syncs-nothing` | An open syncs nothing, and where it has nothing to replay it writes nothing. | a simulation | nothing yet |
 | `commit.unfinished-never-replayed` | A transaction whose commit record is missing is never replayed, in whole or in part, and what it wrote to the journal is written over. | a simulation | nothing yet |
@@ -92,16 +92,16 @@ Stage 2 is in progress.
 | `replay.equals-live` | Recovering from any checkpoint and the journal after it gives the keys and values of the live state. | a simulation | nothing yet |
 | `durable.answered-by-its-epoch` | A sequence number held through any number of recoveries is answered durable if and only if its commit is in the history: a number a recovery lost is never answered durable, nor a kept one lost. | a simulation | nothing yet |
 | `reader.expired-reads-nothing-reused` | A reader whose lease has expired never returns bytes of a page that was reused. | a simulation | `crates/checks/tests/readers.rs` |
-| `death.leaves-nothing` | A process killed at any step of commit, checkpoint or recovery, with others waiting, leaves nothing a person must clear, on Linux, macOS and Windows. | a run on the system | nothing yet, only where `unix`: on every system by stage 2's gate |
+| `death.leaves-nothing` | A process killed at any step of commit, checkpoint or recovery, with others waiting, leaves nothing a person must clear, on Linux, macOS and Windows. | a run on the system | `crates/probes/tests/kill.rs` |
 | `tracked.misses-nothing` | If running a tracked read again after a commit gives a different result, its ranges meet that commit's dirty ranges. | a model | `crates/models/src/tracked.rs` |
-| `use.step` | An apack-state step, three units nested and undone by an error, is one write with savepoints. | an exemplar | nothing yet, only where `unix`: on every system by stage 2's gate |
-| `use.output-gate` | What a step says is held until `durable(seq)` and released by it, with no mode chosen at open. | an exemplar | nothing yet, only where `unix`: on every system by stage 2's gate |
-| `use.several-processes` | A writer, readers and a backup in separate processes share one database, and each hears the others' commits without polling. | an exemplar | nothing yet, only where `unix`: on every system by stage 2's gate |
-| `use.count-and-page` | A count, an offset and the page after a cursor are each a seek. | an exemplar | nothing yet, only where `unix`: on every system by stage 2's gate |
+| `use.step` | An apack-state step, three units nested and undone by an error, is one write with savepoints. | an exemplar | `crates/exemplars/tests/step.rs` |
+| `use.output-gate` | What a step says is held until `durable(seq)` and released by it, with no mode chosen at open. | an exemplar | `crates/exemplars/tests/output_gate.rs` |
+| `use.several-processes` | A writer, readers and a backup in separate processes share one database, and each hears the others' commits without polling. | an exemplar | `crates/exemplars/tests/several_processes.rs` |
+| `use.count-and-page` | A count, an offset and the page after a cursor are each a seek. | an exemplar | `crates/exemplars/tests/count_and_page.rs` |
 
 ## Stage 3 · Reads that know what they read
 
-4 of 6 held.
+6 of 6 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -109,8 +109,8 @@ Stage 2 is in progress.
 | `tracked.misses-nothing` | If running a tracked read again after a commit gives a different result, its ranges meet that commit's dirty ranges. | a simulation | `crates/checks/tests/tracked.rs` |
 | `feed.passes-nothing` | A consumer reading the journal after its cursor is given every commit after it, or is told the journal no longer holds them; none processes a commit twice; and one whose cursor is within the cap is never told so. | a model | `crates/models/src/feed.rs` |
 | `feed.passes-nothing` | A consumer reading the journal after its cursor is given every commit after it, or is told the journal no longer holds them; none processes a commit twice; and one whose cursor is within the cap is never told so. | a simulation | `crates/checks/tests/feed.rs` |
-| `use.live-query` | A watch runs again when what it read changed and at no other time, whichever process made the change. | an exemplar | nothing yet |
-| `use.feed-cursor` | A consumer reads the feed 500 changes at a time and keeps its cursor in the commit that holds what it derived: each change is processed once. | an exemplar | nothing yet |
+| `use.live-query` | A watch runs again when what it read changed and at no other time, whichever process made the change. | an exemplar | `crates/exemplars/tests/live_query.rs` |
+| `use.feed-cursor` | A consumer reads the feed 500 changes at a time and keeps its cursor in the commit that holds what it derived: each change is processed once. | an exemplar | `crates/exemplars/tests/feed_cursor.rs` |
 
 ## Stage 4 · Staged values and space
 
