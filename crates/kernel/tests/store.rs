@@ -531,3 +531,45 @@ fn a_file_lent_is_synced_when_the_borrower_syncs() {
     }
     assert_eq!(file.asked(Call::Sync).0, synced + 1);
 }
+
+/// A store that was just made has room for the pages its file holds, however long the file was.
+#[test]
+fn a_store_made_has_room_for_the_pages_its_file_holds() {
+    assert_eq!(made().room(), GROWS_BY);
+    let mut long = Sim::new();
+    long.grow(100 * PAGE as u64).expect("it grows");
+    let store = Store::create(long, PAGE as u32, WHICH).expect("it holds no database yet");
+    assert_eq!(store.room(), 100);
+}
+
+/// A file another process grew by a chunk is not grown again for pages up to its end: the system is not asked.
+#[test]
+fn a_file_grown_to_an_end_by_another_is_not_grown_again_for_it() {
+    let mut store = made();
+    let end = 2 * GROWS_BY;
+    store.file_mut().grow(end * PAGE as u64).expect("it grows");
+    let grown = store.file().asked(Call::Grow).0;
+    assert_eq!(store.room_for(end), Ok(()));
+    assert_eq!((store.room(), store.file().len()), (end, end * PAGE as u64));
+    assert_eq!(store.file().asked(Call::Grow).0, grown, "the system was asked to grow a file that had room");
+}
+
+/// What is counted as read is each page copied out of the file since the store was opened, and not a page taken
+/// from what a reader kept.
+#[test]
+fn a_page_read_from_the_file_is_counted_and_one_kept_is_not() {
+    let mut store = made();
+    store.take(2).expect("there is room");
+    for page in 1..3 {
+        store.write(number(page), &leaf(page, Seq::NONE)).expect("it was given out");
+    }
+    assert_eq!(store.pages_read(), 0);
+    let mut kept = Kept::new(2);
+    store.page(&mut kept, number(1), None).expect("it is there");
+    assert_eq!(store.pages_read(), 1);
+    store.page(&mut kept, number(1), None).expect("it is kept");
+    assert_eq!(store.pages_read(), 1);
+    store.page(&mut kept, number(2), None).expect("it is there");
+    store.page(&mut Kept::new(1), number(1), None).expect("it is there");
+    assert_eq!(store.pages_read(), 3);
+}
