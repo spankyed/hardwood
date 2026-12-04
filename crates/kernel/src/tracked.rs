@@ -158,7 +158,8 @@ impl Ranges {
         self.names((Bound::Included(name.to_vec()), Bound::Included(name.to_vec())));
     }
 
-    /// Every range of another, put into this.
+    /// Every range of another, put into this. What it gives maintains only if this and `other` both did, so ranges of
+    /// several commits are put together from the first commit's: from [`Ranges::new`], which did not, they never do.
     pub fn extend(&mut self, other: &Ranges) {
         // Ranges together maintain only if every one of them did: a watch of what an exact index answers may pass
         // them over only then.
