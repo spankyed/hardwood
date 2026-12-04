@@ -26,6 +26,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 use hardwood_checks::Drawn;
+use hardwood_checks::walk::{Said, accounted, pages_under, walk};
 use hardwood_format::journal::Kind;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Durability, Error, Hold, Reader};
@@ -438,6 +439,33 @@ fn kept_checkpoints_verify(world: &World, damaged: Option<Seq>) {
     world.machine.kill(me);
 }
 
+/// Every page before the end that has been given out is the newest commit's, or free, or waits to be, and is one of
+/// those alone, as the process that follows that commit has it. A page that is none of them is nobody's, and is never
+/// given out again.
+fn every_page_is_somebodys(world: &mut World, which: usize) {
+    let at = world.at.clone();
+    if world.live[which].hold.catch_up().is_err() {
+        return;
+    }
+    let file = world.machine.bytes(Name::Data).expect("there is data");
+    let hold = &mut world.live[which].hold;
+    let lock = hold.lock_file();
+    let words = lock.words(lock.state().in_use);
+    let newest = walk(&file, words.catalog).unwrap_or_else(|failed| panic!("{at}: {failed}"));
+    let db = hold.tree();
+    let end = db.store().end();
+    let free: Vec<(u64, u64)> = db.space().free().collect();
+    let space = words.space.map(|space| (space.page.get(), space.len.div_ceil(u64::from(PAGE))));
+    let mut said = Said { end, free, waiting: BTreeSet::new(), space };
+    for (_, (first, pages)) in db.space().queued() {
+        said.waiting.extend(first..first + pages);
+    }
+    for (_, child, level) in db.dropped().collect::<Vec<_>>() {
+        said.waiting.extend(pages_under(&file, &child, level).unwrap_or_else(|failed| panic!("{at}: {failed}")));
+    }
+    accounted(&newest, &[], &said).unwrap_or_else(|failed| panic!("{at}: {failed}"));
+}
+
 /// Damage the newest checkpoint's root page, if it and one before it are recorded: what its sync left is not to be
 /// trusted, and the recovery is to take the one before.
 fn damage(world: &mut World, root: Option<u64>) -> bool {
@@ -661,6 +689,9 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
         }
         world.bury();
         kept_checkpoints_verify(&world, damaged_at);
+        if !world.live.is_empty() {
+            every_page_is_somebodys(&mut world, 0);
+        }
     }
 }
 
