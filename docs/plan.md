@@ -104,7 +104,7 @@ Six stages. No stage starts until the one before it has passed its gate, and a g
 | 2 · Commit protocol | Journal, checkpoints, recovery, locks, reader slots and leases, wake, `durable(seq)`, the door | Every crash ordering opens to a durable prefix. `kill -9` at every commit step on three systems. A step, an output gate and several processes each work as an exemplar |
 | 3 · Reads that know what they read | Tracked reads, changed-since, the journal as a feed with cursors | Tracked reads shown to miss nothing. A stamp never hides a change. A watch and a feed consumer each work as an exemplar |
 | 4 · Staged values and space | Leased extents, stream-in and append; bulk load, root swap, maintenance commits; restore and reset as commits; giving space back by punching holes and by the vacuum | Replay never allocates over a staged value. The probes for punching a hole under a live mapping pass on macOS and Windows. A streamed reply and a text index each work as an exemplar |
-| 5 · The kernel, whole | Reads: a page searched in its bytes and not turned into rows, then the mapped door, each page copied out of it as `pread` copies one now, both before any speed is recorded, and kernels that search the map in place only if a speed record asks for them; a reading past memory; the door's interface settled against v3's design; the format specification and golden files; `verify`, `stat`, `dump` and `export`; every baseline read again | Every claim held. Reads no slower and durable commits faster than LMDB's baselines |
+| 5 · The kernel, whole | Reads: a page's checksum summed eight bytes a step, and by the CPU's instruction where the target has one; a page searched in its bytes and not turned into rows, then the mapped door, each page copied out of it as `pread` copies one now, both before any speed is recorded, and kernels that search the map in place only if a speed record asks for them; a snapshot's begin, read on its own; a reading past memory; the door's interface settled against v3's design; the format specification and golden files; `verify`, `stat`, `dump` and `export`; every baseline read again | Every claim held. Reads no slower and durable commits faster than LMDB's baselines |
 
 - **Stages 0 to 2 need nothing from elmdb.** A tree and a commit protocol are right or wrong on their own.
 - **Stages 3 and 4 are where a consumer shapes the kernel**, and they are the ones v3's design reads while they are
@@ -530,12 +530,32 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   journal gives a root from the file: the target then has a second arm, a `Db` opened over such bytes and asked
   every read.
 
-- **A reader opens the data file again and starts with nothing in memory.** Each `Hold::read` takes a descriptor and a tree of its own, and finds a free slot by looking at each of its process's slots in turn. Stage 5, where reads are measured: what a process's readers share is the map (Decisions, the read path).
-- **The tree as first written is right before it is fast.** A read turns each page on its path into rows in
-  memory, every key put together from the page's prefix and every value copied, and searches those: a point
-  read was 78 µs where LMDB's was 1.5 µs (Decisions, the read path). And a changed leaf's content hash is summed again from its rows when it is written.
-  `space.every-page-accounted` says where every page is and nothing of how many a tree should need: no claim
-  says that yet. Stage 5, where reads are held to LMDB's and the format is fixed.
+- **A reader opens the data file again and starts with nothing in memory.** Each `Hold::read` takes a descriptor and
+  a tree of its own, and finds a free slot by looking at each of its process's slots in turn. Beginning a snapshot is
+  a cost of its own, apart from the read: a point read inside one snapshot took 78 µs and one with a snapshot begun
+  around it 343 µs, so about 265 µs went to the begin and to what a reader begun anew has not read, where LMDB's
+  begin cost about 2 µs (3.5 µs and 1.5 µs) (Decisions, the read path). Searching a page in its bytes does not touch
+  it, and the map shares only the bytes: a reader still takes a descriptor, a tree that has read no page, and a slot
+  found by looking. A later scratch reading, of the same shape loaded aside (`Db::load`) and read at another time,
+  had a snapshot begun and ended with nothing read take 101 µs, and a point read with one begun around it read all
+  four levels, 4 pages a get against 1.8 inside one, each summed a byte at a time (the next item). Stage 5 reads the
+  begin on its own, a snapshot begun and ended with no read in it beside LMDB's, and says from that reading what of
+  the three a process's readers share.
+- **The tree as first written is right before it is fast.** A read turns each page on its path into rows in memory,
+  every key put together from the page's prefix and every value copied, and searches those: a point read was 78 µs
+  where LMDB's was 1.5 µs (Decisions, the read path). And a changed leaf's content hash is summed again from its rows
+  when it is written. `space.every-page-accounted` says where every page is and nothing of how many a tree should
+  need: no claim says that yet. Stage 5, where reads are held to LMDB's and the format is fixed.
+- **A page's checksum is summed a byte at a time.** Every page read from the file is held to the checksum its parent
+  says, and `hash::crc32c` takes one byte a step from a table: 10.8 µs for a 4 KiB page, where eight bytes a step
+  from eight tables took 1.9 µs and the CPU's own instruction 0.46 µs, all three agreeing (an M1 Pro, a scratch
+  program, not a record). In a reading of the same point read on that machine, the door took 32 µs inside one
+  snapshot, reading 1.8 pages a get: about 19 µs of it the checksums, about 2 µs `pread`, and about 10 µs the rest,
+  turning pages into rows among it. A search of each page in its bytes over `pread`, four levels with no checksum,
+  took 3.9 µs, and 48 µs with each checked. So the checksum comes before a page searched in its bytes: a page's sum
+  eight bytes a step is safe code and comes first, and the instruction behind each target that is built with it
+  (`crc` on aarch64, SSE4.2 on x86-64), held to the table on every length. A commit's pages are sealed by the same
+  sum, so it is a commit's cost too. Stage 5, first of its reads.
 - **Nothing has been read past memory.** Every reading so far is of a file the system holds whole. A map read past
   memory is where it does worst (Decisions, the read path): the system evicts as it chooses, a fault blocks, and
   an eviction stops every core. Stage 5, a reading of the point read and the scan on a file larger than the
