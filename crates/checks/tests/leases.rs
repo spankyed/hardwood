@@ -252,7 +252,7 @@ fn run(seed: u64, steps: u64, seen: &mut Seen) {
                 seen.died += 1;
                 seen.died_with += u64::from(!leases.is_empty());
                 world.machine.kill(me);
-                std::mem::forget((hold, leases));
+                drop((hold, leases));
                 world.let_go();
             }
             // All of them do, or the power is lost, with everything made durable.
@@ -269,7 +269,7 @@ fn run(seed: u64, steps: u64, seen: &mut Seen) {
                     if !power {
                         world.machine.kill(me);
                     }
-                    std::mem::forget((hold, leases));
+                    drop((hold, leases));
                 }
                 if power {
                     world.machine.restart(drawn.number());

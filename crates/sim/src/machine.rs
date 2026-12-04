@@ -12,7 +12,7 @@
 //! With none, every call runs at once, a call of a process that is dead panics, and a sleep that nothing could
 //! end panics, since with one process running nothing else ever would.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use hardwood_kernel::system::{Fault, File, How, Lock, Shared, System};
@@ -68,7 +68,7 @@ impl Turns for AtOnce {
         // A dead process's code runs again only as its thread is unwound after a run, and then each call does
         // nothing: see `Process`.
         assert!(
-            machine.is_alive(process) || std::thread::panicking(),
+            machine.is_alive(process) || machine.is_buried(process) || std::thread::panicking(),
             "process {process} is dead, and a call of it was run"
         );
     }
@@ -88,6 +88,7 @@ impl Stored {
     fn new(syncing: Syncing) -> Stored {
         let mut file = Sim::new();
         file.keep_crashes();
+        file.keep_no_log();
         file.sync_as(syncing);
         Stored { file, failures: 0 }
     }
@@ -98,7 +99,6 @@ impl Stored {
         stored.file.grow(bytes.len() as u64).expect("a file in memory grows");
         stored.file.write(0, bytes).expect("a file in memory is written");
         stored.file.sync().expect("a file in memory syncs");
-        stored.file.forget_log();
         stored.file.sync_as(syncing);
         stored
     }
@@ -124,6 +124,8 @@ struct State {
     locks: BTreeMap<Held, Vec<(u64, How)>>,
     /// Each process there has been since the last restart, and whether it lives.
     processes: BTreeMap<u64, bool>,
+    /// Those dead and buried: what is left of them may be dropped.
+    buried: BTreeSet<u64>,
     /// The number the next process is given.
     next: u64,
     clock: u64,
@@ -172,6 +174,7 @@ impl Machine {
             woken: BTreeMap::new(),
             locks: BTreeMap::new(),
             processes: BTreeMap::new(),
+            buried: BTreeSet::new(),
             next: 1,
             clock: 0,
             syncing: Syncing::Refused,
@@ -286,6 +289,22 @@ impl Machine {
     /// A process dies. What it held it holds until each lock is [let go](Machine::let_go).
     pub fn kill(&self, process: u64) {
         self.state().processes.insert(process, false);
+    }
+
+    /// What is left of a dead process may be dropped: what that runs of its code makes calls that do nothing, as they
+    /// do of any dead process, and are not taken for a check's mistake.
+    ///
+    /// # Panics
+    ///
+    /// If it lives.
+    pub fn bury(&self, process: u64) {
+        assert!(!self.is_alive(process), "process {process} lives");
+        self.state().buried.insert(process);
+    }
+
+    /// Whether a process is dead and buried.
+    fn is_buried(&self, process: u64) -> bool {
+        self.state().buried.contains(&process)
     }
 
     /// Each lock a dead process holds.
