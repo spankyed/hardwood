@@ -320,7 +320,14 @@ A retained root is a named, durable pin on one snapshot, and it reports how many
   - What the system will not do is no error: a file not cut short, or a hole not punched, is free still.
   - A checkpoint that does not wait for the writer lock, as a close's does, gives back nothing where another holds the lock. It only cuts, and punches no hole, since a hole's lease is ended under the lock and that would be waited for.
   - A free extent is punched again at each checkpoint while it stays free: a hole punched in a hole costs the call and nothing else.
-- An incremental vacuum moves a few pages per commit from the file's tail into holes, then truncates. Copy-on-write makes a move an ordinary write.
+- **The vacuum** moves what lies in the file's tail into free pages below it, and a later checkpoint's cut gives the tail back.
+  - **A move is an ordinary write.** A page loaded into a write is written again where the commit's pages go, and its path to the root with it. A value or key in pages of its own is read and written again the same way. Nothing a key holds changes, and a reader of an older commit reads the pages that were.
+  - **A parent says how far its subtree reaches.** Each branch entry carries the highest page anything under its child lies in: the child's pages, and the pages of its spilled keys and values. Each catalog entry carries the same for its tree's root. So what lies at or past a page is found by going down only into entries that reach it, as a stamp finds what changed: in O(moved × log n), and never by reading the file. A value with a head reaches the last page of the runs its head lists, which a write knows of a value it grew and reads once of one it did not. The catalog's own root says nothing of its reach, and is read.
+  - **A step.** At a checkpoint, after giving back, a step is taken if the free pages below the tail could hold what it moves. Its ceiling is the lowest page with no more than `MOVES` (256) pages of trees, keys and values at or past it. Its write loads every page and reads every spilled key and value at or past the ceiling, along with the path to each. Its commit's pages are placed below the ceiling: what is free at or past it is held out of that commit, as what is leased is.
+  - What it stops using waits, as any page a commit stops using does. The cut of a later checkpoint gives it back.
+  - A tail that holds a lease is not moved, since it is no tree's.
+  - The step's commit says it maintains (`Op::Maintains`), and changes no key, so it has no ranges. `changed_since` may say yes for a range it moved, which its contract allows: it costs a read again.
+  - Replay makes the step's commit with nothing in it.
 - The data file is read and written with `pread` and `pwrite` today, so nothing maps what is punched. Punching under a live mapping is documented for Linux only. On macOS and Windows it is tested before the map is used; the vacuum works without it.
 
 **Savepoints**
