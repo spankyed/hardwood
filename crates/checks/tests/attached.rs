@@ -396,7 +396,7 @@ fn a_recovery_stopped_or_dead_at_any_call_gives_nothing_to_those_attached() {
             let reached = by.ran.get();
             if reached && dies {
                 assert!(!machine.is_alive(me), "{at}");
-                std::mem::forget(first);
+                drop(first);
                 for (lock, of) in machine.held_by_the_dead() {
                     machine.let_go(lock, of);
                 }
@@ -549,11 +549,7 @@ fn a_checkpointer_that_stalls_or_dies_at_any_call_keeps_no_other_from_checkpoint
             assert_eq!(rows_of(&mut other.borrow_mut()), wanted, "call {call}");
             other.borrow_mut().sync().expect("it is synced");
             by.at.set(u64::MAX);
-            if machine.is_alive(me) {
-                drop(first);
-            } else {
-                std::mem::forget(first);
-            }
+            drop(first);
             drop(other);
             machine.restart(call);
             let mut after = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
@@ -681,7 +677,8 @@ fn no_page_that_a_snapshot_or_a_kept_checkpoint_reads_is_reused() {
                         std::mem::take(&mut snapshots).into_iter().partition(|(_, _, of, _)| *of == me);
                     snapshots = kept;
                     machine.kill(me);
-                    std::mem::forget((gone, hold));
+                    machine.bury(me);
+                    drop((gone, hold));
                     for (lock, of) in machine.held_by_the_dead() {
                         machine.let_go(lock, of);
                     }
@@ -782,7 +779,7 @@ fn a_commit_finished_for_a_dead_writer_by_a_process_that_just_joined_reuses_noth
             assert!(matches!(answered, Ok(Ok(_))), "call {call}");
             break;
         }
-        std::mem::forget(writer);
+        drop(writer);
         for (lock, of) in machine.held_by_the_dead() {
             machine.let_go(lock, of);
         }
@@ -949,7 +946,7 @@ fn a_write_back_that_fails_and_is_told_to_nobody_living_is_not_believed() {
                     machine.write_back_fails(Name::Segment(segment));
                     let me = writer.system().me();
                     machine.kill(me);
-                    std::mem::forget(writer);
+                    drop(writer);
                     for (lock, of) in machine.held_by_the_dead() {
                         machine.let_go(lock, of);
                     }
@@ -1070,7 +1067,7 @@ fn a_reader_that_begins_at_any_call_of_a_commit_reads_the_commit_it_says() {
                         machine.kill(me);
                     }
                     assert!(!machine.is_alive(me), "{at}: it did not die");
-                    std::mem::forget(first);
+                    drop(first);
                     for (lock, of) in machine.held_by_the_dead() {
                         machine.let_go(lock, of);
                     }
@@ -1189,7 +1186,7 @@ fn a_process_that_finishes_a_dead_writers_commit_vouches_for_nothing_written_bef
             assert!(matches!(answered, Ok(Ok(_))), "{at}");
             break;
         }
-        std::mem::forget(writer);
+        drop(writer);
         for (lock, of) in machine.held_by_the_dead() {
             machine.let_go(lock, of);
         }
@@ -1244,7 +1241,7 @@ fn a_checkpoint_rests_on_no_page_whose_write_back_failed_and_was_told_to_nobody_
         let me = writer.system().me();
         machine.write_back_fails(Name::Data);
         machine.kill(me);
-        std::mem::forget(writer);
+        drop(writer);
         for (lock, of) in machine.held_by_the_dead() {
             machine.let_go(lock, of);
         }
@@ -1434,8 +1431,8 @@ fn a_checkpoint_published_after_commits_were_made_as_it_was_taken_is_whole() {
                 for byte in b'p'..b'v' {
                     other.transact(|db| fill(db, &[byte; 70])).expect("it is committed");
                 }
-                // It stays.
-                std::mem::forget(other);
+                // Its process stays.
+                drop(other);
             };
             *by.step.borrow_mut() = Some(Box::new(goes_on));
             by.made.set(0);

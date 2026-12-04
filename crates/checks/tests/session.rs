@@ -166,8 +166,9 @@ impl World {
         let (alive, dead): (Vec<Live>, Vec<Live>) =
             std::mem::take(&mut self.live).into_iter().partition(|live| machine.is_alive(live.life.me));
         self.live = alive;
-        // A dead process lets go of nothing.
-        dead.into_iter().for_each(|live| std::mem::forget(live.snapshots));
+        // A dead process lets go of nothing: what is left of it is dropped, and does nothing.
+        dead.iter().for_each(|live| self.machine.bury(live.life.me));
+        drop(dead);
     }
 
     /// A process closes: it lets go of what it held, and is there no longer.
@@ -607,21 +608,20 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
             // Every process dies, or the power is lost, and one opens.
             33..=36 => {
                 let power = drawn.once_in(2);
-                let dying: Vec<u64> = world.live.iter().map(|live| live.life.me).collect();
                 let damaged = drawn.once_in(3) && newest_root.is_some() && whole >= 2;
-                for live in std::mem::take(&mut world.live) {
-                    std::mem::forget(live.snapshots);
-                }
+                let dead = std::mem::take(&mut world.live);
                 if power {
                     world.machine.restart(drawn.number());
                     seen.power += 1;
                 } else {
-                    dying.into_iter().for_each(|process| world.machine.kill(process));
+                    dead.iter().for_each(|live| world.machine.kill(live.life.me));
                     for (lock, process) in world.machine.held_by_the_dead() {
                         world.machine.let_go(lock, process);
                     }
                     seen.died_in += 1;
                 }
+                dead.iter().for_each(|live| world.machine.bury(live.life.me));
+                drop(dead);
                 if damaged && damage(&mut world, newest_root) {
                     seen.damaged += 1;
                     whole = 0;
@@ -789,7 +789,7 @@ fn what_a_transaction_that_died_wrote_is_written_over_whoever_goes_on() {
                 assert!(matches!(answered, Ok(Ok(_))), "{at}");
                 break;
             }
-            std::mem::forget(dies);
+            drop(dies);
             for (lock, process) in world.machine.held_by_the_dead() {
                 world.machine.let_go(lock, process);
             }
