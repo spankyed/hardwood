@@ -356,6 +356,46 @@ mod tests {
         );
     }
 
+    /// A head whose runs and chaining values end at the page's last byte is written and read: 330 runs and three
+    /// chaining values come to 4,096 bytes. One more byte would not fit, and is refused for that.
+    #[test]
+    fn a_head_that_fills_its_page_to_the_last_byte_is_written_and_read() {
+        // 769 pages, so 3,073 chunks before the last, which has three bits set.
+        let len = 3_073 * CHUNK as u64 + 1;
+        assert_eq!(chunks_before_the_last(len).count_ones(), 3);
+        let mut runs: [Run; 331] = core::array::from_fn(|nth| run(1 + nth as u64, 1));
+        runs[329] = run(1_000, 440);
+        let stack = [[0xC1; CHAINING]; 3];
+        let mut page = [0xEE; PAGE];
+        assert!(write(&mut page, Seq::NONE, len, [0x5A; 16], &runs[..330], &stack).is_ok());
+        let head = Head::read(&page).expect("it is a head");
+        assert!(head.runs().eq(runs[..330].iter().copied()) && head.stack().eq(stack));
+        // The same pages in one run more.
+        (runs[329].pages, runs[330]) = (439, run(2_000, 1));
+        assert_eq!(write(&mut page, Seq::NONE, len, [0x5A; 16], &runs, &stack), Err(Refused::Full));
+    }
+
+    /// The head of a value in a page of 64 KiB, the largest a page is, is written and read. A page longer than
+    /// that is no head's, whatever it holds.
+    #[test]
+    fn a_page_of_64_kib_holds_a_head_and_a_longer_one_does_not() {
+        const LARGEST: usize = 1 << 16;
+        let stack = |len: u64| &[[0xC1; CHAINING]; 8][..chunks_before_the_last(len).count_ones() as usize];
+        let len = 3 * LARGEST as u64 - 100;
+        let mut page = [0; LARGEST];
+        assert!(write(&mut page, Seq::NONE, len, [0x5A; 16], &[run(1, 3)], stack(len)).is_ok());
+        assert!(Head::read(&page).is_ok_and(|head| head.len() == len && head.runs().eq([run(1, 3)])));
+        // A value of one page either way, longer than a cell holds in either.
+        let len = 40_000;
+        let mut longer = [0; 2 * LARGEST];
+        assert_eq!(write(&mut longer, Seq::NONE, len, [0x5A; 16], &[run(1, 1)], stack(len)), Err(Refused::Full));
+        write(&mut page, Seq::NONE, len, [0x5A; 16], &[run(1, 1)], stack(len)).expect("it is a head");
+        assert!(Head::read(&page).is_ok());
+        longer[..LARGEST].copy_from_slice(&page);
+        page::seal(&mut longer).expect("it is long enough");
+        assert_eq!(Head::read(&longer).err(), Some(Malformed::OutOfPage));
+    }
+
     #[test]
     fn what_is_no_head_is_not_written() {
         let kept = [[0; CHAINING]];
