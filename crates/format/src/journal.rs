@@ -341,6 +341,15 @@ pub enum Op<'r> {
         /// The place of its last commit.
         place: u32,
     },
+    /// Put under a key a value that lies in pages of its own already, written and synced: what was staged, linked.
+    Link {
+        /// The tree's name.
+        tree: &'r [u8],
+        /// The key.
+        key: &'r [u8],
+        /// Where the value lies, how long it is, and what it hashes to.
+        value: Spill,
+    },
 }
 
 impl Op<'_> {
@@ -360,6 +369,7 @@ impl Op<'_> {
             Op::Drop { tree } => string(tree),
             Op::Rename { from: one, to: other } | Op::Swap { one, other } => string(one) + string(other),
             Op::Ended { .. } => 8,
+            Op::Link { tree, key, .. } => string(tree) + string(key) + Spill::BYTES,
         }
     }
 
@@ -373,6 +383,7 @@ impl Op<'_> {
             Op::Rename { .. } => 6,
             Op::Swap { .. } => 7,
             Op::Ended { .. } => 8,
+            Op::Link { .. } => 9,
         }
     }
 
@@ -418,6 +429,13 @@ impl Op<'_> {
             Op::Ended { epoch, place } => {
                 out.bytes(&epoch.to_le_bytes());
                 out.bytes(&place.to_le_bytes());
+            }
+            Op::Link { tree, key, value } => {
+                out.string(tree);
+                out.string(key);
+                let mut spill = [0; Spill::BYTES];
+                value.write(&mut spill);
+                out.bytes(&spill);
             }
         }
         debug_assert_eq!(out.at, out.into.len(), "an operation is the bytes it says it takes");
@@ -513,6 +531,13 @@ impl<'r> Ops<'r> {
             8 => {
                 let both = self.take(8)?;
                 Op::Ended { epoch: u32_at(both, 0), place: u32_at(both, 4) }
+            }
+            9 => {
+                let (tree, key) = (self.string()?, self.string()?);
+                let spill = self.take(Spill::BYTES)?.first_chunk::<{ Spill::BYTES }>().expect("it is that long");
+                // A value that lies in pages of its own is longer than any cell holds, and somewhere in the file.
+                let value = Some(Spill::read(spill)).filter(|value| value.is_one() && value.len > 1024);
+                Op::Link { tree, key, value: value.ok_or(Malformed::Reserved)? }
             }
             other => return Err(Malformed::OpKind(other)),
         })
@@ -880,7 +905,7 @@ mod tests {
 
     #[test]
     fn the_bytes_of_each_operation() {
-        let ops: [(Op<'_>, &[u8]); 9] = [
+        let ops: [(Op<'_>, &[u8]); 10] = [
             (
                 Op::DeleteRange { tree: b"t", start: Bound::Included(b"a"), end: Bound::Unbounded },
                 &[3, 1, 0, 0, 0, b't', 1, 1, 0, 0, 0, b'a', 0],
@@ -911,10 +936,24 @@ mod tests {
             (Op::Rename { from: b"a", to: b"bc" }, &[6, 1, 0, 0, 0, b'a', 2, 0, 0, 0, b'b', b'c']),
             (Op::Swap { one: b"a", other: b"bc" }, &[7, 1, 0, 0, 0, b'a', 2, 0, 0, 0, b'b', b'c']),
             (Op::Ended { epoch: 0x0102_0304, place: 9 }, &[8, 4, 3, 2, 1, 9, 0, 0, 0]),
+            (
+                Op::Link {
+                    tree: b"t",
+                    key: b"k",
+                    value: Spill { len: 0x1234, page: PageNumber::new(7).expect("a page"), hash: [0xAB; 16] },
+                },
+                &[
+                    9, 1, 0, 0, 0, b't', 1, 0, 0, 0, b'k', // linked under k in t,
+                    0x34, 0x12, 0, 0, 0, 0, 0, 0, // 0x1234 bytes
+                    7, 0, 0, 0, 0, 0, // from page 7,
+                    0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB,
+                    0xAB, // hashing to this
+                ],
+            ),
         ];
         for (op, bytes) in ops {
             assert_eq!(op.bytes(), bytes.len(), "{op:?}");
-            let mut into = [0; 64];
+            let mut into = [0; 128];
             let mut writer = Writer::new(&mut into, Kind::Part, 1, Seq::NONE, FOLLOWS).expect("there is room");
             let room = writer.room();
             writer.push(&op).expect("there is room");
@@ -1219,9 +1258,20 @@ mod tests {
         };
         assert_eq!(read(&[5, 0, 0, 0, 0]), Ok(()));
         assert_eq!(read(&[0]), Err(Malformed::OpKind(0)));
-        assert_eq!(read(&[9]), Err(Malformed::OpKind(9)));
+        assert_eq!(read(&[10]), Err(Malformed::OpKind(10)));
         // An operation after one that is whole is held to the same.
-        assert_eq!(read(&[5, 0, 0, 0, 0, 9]), Err(Malformed::OpKind(9)));
+        assert_eq!(read(&[5, 0, 0, 0, 0, 10]), Err(Malformed::OpKind(10)));
+        // A link names a value longer than a cell holds, somewhere past the file's header.
+        let link = |len: u64, page: u8| {
+            let mut raw = alloc::vec![9, 0, 0, 0, 0, 0, 0, 0, 0];
+            raw.extend(len.to_le_bytes());
+            raw.extend([page, 0, 0, 0, 0, 0]);
+            raw.extend([0; 16]);
+            read(&raw)
+        };
+        assert_eq!(link(1025, 1), Ok(()));
+        assert_eq!(link(1024, 1), Err(Malformed::Reserved));
+        assert_eq!(link(1025, 0), Err(Malformed::Reserved));
         // What an operation says it holds is within the record.
         assert_eq!(read(&[5, 1, 0, 0, 0]), Err(Malformed::OutOfPage));
         assert_eq!(read(&[5, 0, 0, 0]), Err(Malformed::OutOfPage));

@@ -330,9 +330,9 @@ impl Tree {
         Tree { root: None, height: 0, created, swapped: Seq::NONE, layout }
     }
 
-    /// Whether `value` holds every field the tree keeps a summary of.
-    fn takes(&self, value: &[u8]) -> bool {
-        let holds = |field: Field| usize::from(field.at) + usize::from(field.width) <= value.len();
+    /// Whether a value of `len` bytes holds every field the tree keeps a summary of.
+    fn takes(&self, len: u64) -> bool {
+        let holds = |field: Field| u64::from(field.at) + u64::from(field.width) <= len;
         [self.layout.sum, self.layout.least_and_greatest].into_iter().flatten().all(holds)
     }
 }
@@ -425,6 +425,15 @@ pub enum Done {
         /// The other.
         other: Bytes,
     },
+    /// A value that lies in pages of its own already, put under a key.
+    Link {
+        /// The tree.
+        tree: Bytes,
+        /// The key.
+        key: Bytes,
+        /// Where it lies.
+        value: Spill,
+    },
     /// Where an epoch ended, put into the epochs tree: what an epoch commit does.
     Ended {
         /// The epoch.
@@ -459,6 +468,7 @@ impl Done {
             Op::Rename { from, to } => Done::Rename { from: owned(from), to: owned(to) },
             Op::Swap { one, other } => Done::Swap { one: owned(one), other: owned(other) },
             Op::Ended { epoch, place } => Done::Ended { epoch, place },
+            Op::Link { tree, key, value } => Done::Link { tree: owned(tree), key: owned(key), value },
         })
     }
 
@@ -477,6 +487,7 @@ impl Done {
             Done::Rename { from, to } => Op::Rename { from, to },
             Done::Swap { one, other } => Op::Swap { one, other },
             Done::Ended { epoch, place } => Op::Ended { epoch: *epoch, place: *place },
+            Done::Link { tree, key, value } => Op::Link { tree, key, value: *value },
         }
     }
 }
@@ -1629,7 +1640,7 @@ impl<F: File> Db<F> {
     }
 
     /// Change a node that is in memory, reading it there first if it is a page. Whether the key was there.
-    fn change(&mut self, node: &mut Node, level: u8, key: &[u8], value: Option<&[u8]>) -> Result<bool, Error> {
+    fn change(&mut self, node: &mut Node, level: u8, key: &[u8], value: Option<Value>) -> Result<bool, Error> {
         if let Node::Page(child) = node {
             *node = self.load(child, level)?;
         }
@@ -1640,9 +1651,9 @@ impl<F: File> Db<F> {
                 // What is shared with a mark is copied here, the first time it is changed after the mark.
                 let rows = Rc::make_mut(rows);
                 match (found, value) {
-                    (Ok(at), Some(value)) => rows[at].1 = Value::Here(value.to_vec()),
+                    (Ok(at), Some(value)) => rows[at].1 = value,
                     (Ok(at), None) => drop(rows.remove(at)),
-                    (Err(at), Some(value)) => rows.insert(at, (key.to_vec(), Value::Here(value.to_vec()))),
+                    (Err(at), Some(value)) => rows.insert(at, (key.to_vec(), value)),
                     (Err(_), None) => {}
                 }
                 Ok(found.is_ok())
@@ -1968,13 +1979,13 @@ impl<F: File> Db<F> {
     pub fn put(&mut self, tree: &[u8], key: &[u8], value: &[u8]) -> Result<bool, Error> {
         // A tree is made by what is put into it, and only once the put is done.
         let was = self.changing(tree, true, |db, held| {
-            if !held.takes(value) {
+            if !held.takes(value.len() as u64) {
                 return Err(Error::ValueLacksField);
             }
             let height = held.height.max(1);
             let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
             // Nothing is changed until the leaf is reached, and a page read on the way is the page it was.
-            let was = db.change(&mut root, height, key, Some(value));
+            let was = db.change(&mut root, height, key, Some(Value::Here(value.to_vec())));
             (held.root, held.height) = (Some(root), height);
             was
         })?;
@@ -2084,7 +2095,35 @@ impl<F: File> Db<F> {
             Op::Rename { from, to } => self.rename(from, to),
             Op::Swap { one, other } => self.swap(one, other),
             Op::Ended { epoch, place } => self.ended(epoch, place),
+            Op::Link { tree, key, value } => self.link(tree, key, value).map(|_| ()),
         }
+    }
+
+    /// Put under a key a value that lies in pages of its own already, written there outside the write and as long as
+    /// `value` says: what was staged, linked. Nothing of it is read or written. Its pages are the tree's from the commit on,
+    /// taken out of what is free then wherever they lie, past the end of what is given out among them; until then they are
+    /// the lease's that keeps them from every write. Whether the key was there.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`]; [`Error::NotTheTree`] for a value a cell could hold, which is not one that lies elsewhere;
+    /// [`Error::ValueLacksField`]; and what reading a page can answer. The write is then as it was.
+    pub fn link(&mut self, tree: &[u8], key: &[u8], value: Spill) -> Result<bool, Error> {
+        if value.len <= Limits::of(self.store.page_size()).value as u64 || value.len as usize <= LIFTED {
+            return Err(Error::NotTheTree(Malformed::Reserved));
+        }
+        let was = self.changing(tree, true, |db, held| {
+            if !held.takes(value.len) {
+                return Err(Error::ValueLacksField);
+            }
+            let height = held.height.max(1);
+            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
+            let was = db.change(&mut root, height, key, Some(Value::There(value)));
+            (held.root, held.height) = (Some(root), height);
+            was
+        })?;
+        self.did(Done::Link { tree: tree.to_vec(), key: key.to_vec(), value });
+        Ok(was.unwrap_or(false))
     }
 
     /// Say where an epoch ended, in the epochs tree: the place of its last commit, and the epoch of the commit
@@ -2100,7 +2139,7 @@ impl<F: File> Db<F> {
         self.changing(EPOCHS, true, |db, held| {
             let height = held.height.max(1);
             let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
-            let was = db.change(&mut root, height, &epoch.to_be_bytes(), Some(&value));
+            let was = db.change(&mut root, height, &epoch.to_be_bytes(), Some(Value::Here(value.to_vec())));
             (held.root, held.height) = (Some(root), height);
             was
         })?;
@@ -2964,6 +3003,17 @@ impl<F: File> Db<F> {
     /// writing that fails leaves every run it took free, which they were: nothing that is read has a page in
     /// them.
     fn commit_of(&mut self, write: &Write) -> Result<u64, Error> {
+        // What is linked is the commit's from here, wherever it lies; refused, the commit leaves it as it found it.
+        let before = (self.space.clone(), self.store.end());
+        let committed = self.claim_links(write).and_then(|()| self.commit_claimed(write));
+        if committed.is_err() {
+            self.space = before.0;
+            self.store.given_out(before.1)?;
+        }
+        committed
+    }
+
+    fn commit_claimed(&mut self, write: &Write) -> Result<u64, Error> {
         // Free what the commits up to the newest stopped using, before this one takes its pages. What this one
         // stops using is read by the newest, which is what every reader and every other writer knows of until
         // this one is published, and whose writer may die before it is: it waits for the next commit.
@@ -3021,6 +3071,23 @@ impl<F: File> Db<F> {
         };
         self.commits.push(Commit { seq: write.seq, catalog, height, space: Some(written) });
         Ok(self.newest())
+    }
+
+    /// Take out of what is free the pages of each value a write links, and out of what is held out for a lease, past the end
+    /// given out among them.
+    fn claim_links(&mut self, write: &Write) -> Result<(), Error> {
+        let size = self.store.page_size() as u64;
+        for done in &write.done {
+            let Done::Link { value, .. } = done else { continue };
+            let (first, pages) = (value.page.get(), value.len.div_ceil(size));
+            let end = self.store.end();
+            if first + pages > end {
+                self.store.given_out(first + pages)?;
+                self.space.give((end, first + pages - end));
+            }
+            self.space.claim((first, pages));
+        }
+        Ok(())
     }
 
     /// Write what is now so of the file's space, after everything else the commit wrote. It is given its pages
@@ -3122,7 +3189,7 @@ impl<F: File> Db<F> {
             };
             let mut bytes = [0; catalog::Entry::MOST];
             let len = entry.write(&mut bytes)?;
-            self.change(&mut catalog, height, name, Some(&bytes[..len]))?;
+            self.change(&mut catalog, height, name, Some(Value::Here(bytes[..len].to_vec())))?;
         }
         let (root, height, _) = self.write_tree(&catalog, height, seq, Layout::default())?;
         Ok((root, height, catalog))
