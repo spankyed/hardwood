@@ -185,8 +185,9 @@ fn a_step_that_finds_no_room_for_a_value_across_its_ceiling_is_followed_by_one_p
     assert!(db.vacuum().expect("it is read") > 2000, "the value is moved whole");
     assert!(matches!(db.commit(), Err(Error::NoRoom { .. })));
     db.abort().expect("a write is open");
+    // Past the value: all that lies after it, more than half a step, and not half as many as before.
     let next = db.ceiling().expect("a step is to be taken");
-    assert!(next > ceiling, "{ceiling}, then {next}");
+    assert!(next > ceiling && used_past(&db, next) > 64 / 2, "{ceiling}, then {next}: {}", used_past(&db, next));
     assert!(step(&mut db) > 0);
     assert_eq!(kept_past(&db, next), Vec::<u64>::new());
     assert_eq!(read(&mut db), before);
@@ -246,6 +247,34 @@ fn a_step_that_spills_spills_below_the_ceiling() {
     assert!(db.spilled_pages().iter().all(|page| *page < ceiling), "{:?}", db.spilled_pages());
     db.commit().expect("it is committed");
     assert_eq!(kept_past(&db, ceiling), Vec::<u64>::new());
+    assert_eq!(read(&mut db), before);
+}
+
+/// A step whose write spills a value that what is free below the ceiling does not hold in one run is not made, though
+/// a run past the ceiling would hold it: what a step spills is below its ceiling or nowhere.
+#[test]
+fn a_step_whose_spill_finds_no_room_below_the_ceiling_is_not_made() {
+    let mut db = made();
+    db.set_moves(64);
+    // Values of ten pages, each with one of a page after it: dropped, they leave holes of ten pages.
+    for nth in 0..200_u32 {
+        committed(&mut db, |db| {
+            assert_eq!(db.put(b"tens", &nth.to_be_bytes(), &vec![1; 10 * PAGE as usize]), Ok(false));
+            assert_eq!(db.put(b"ones", &nth.to_be_bytes(), &vec![2; PAGE as usize]), Ok(false));
+        });
+    }
+    committed(&mut db, |db| assert_eq!(db.put(b"long", b"v", &vec![3; 30 * PAGE as usize]), Ok(false)));
+    rows(&mut db, b"end", 200, 0x50);
+    dropped(&mut db, b"tens");
+    dropped(&mut db, b"end");
+    let before = read(&mut db);
+    let ceiling = db.ceiling().expect("a step is to be taken");
+    assert!(db.space().free().any(|(first, pages)| first >= ceiling && pages >= 30), "a run past it would hold it");
+    db.set_bound(1);
+    db.begin().expect("no write is open");
+    let made = db.vacuum().and_then(|_| db.commit().map(|_| ()));
+    assert!(matches!(made, Err(Error::NoRoom { .. })), "{made:?}");
+    db.abort().expect("a write is open");
     assert_eq!(read(&mut db), before);
 }
 
