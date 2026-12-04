@@ -366,6 +366,9 @@ fn a_journal_whose_segments_are_not_its_own_or_not_whole_is_refused() {
     made.write(0, &[0x5A; 20]).expect("it is written");
     made.write(20, &[0; 24]).expect("it is written");
     assert!(Journal::open(&mut process, WHICH, LEAST).is_ok());
+    // One that is not the highest was used, though its header and its first record read as zeros.
+    middle.write(0, &[0; Segment::BYTES + 64]).expect("it is written");
+    assert!(matches!(Journal::open(&mut process, WHICH, LEAST), Err(Error::Segment { number: 1, .. })));
     // A segment whose header is only cut short is not read when it is the only one, nor any record in it.
     let machine = Machine::new();
     let mut process = machine.process();
