@@ -23,6 +23,8 @@
 //! | 49 | where the newest checkpoint's commit's record ends, as word 48 is laid out |
 //! | 50 | where the record of the commit of the checkpoint before it ends |
 //! | 51 | the first commit a checkpoint was noted to be taken of, or zero for none |
+//! | 52 | which of the 64 entries are leased, a bit each |
+//! | 53 ..= 244 | the entries, three words each: whose, its extent's first page, and how many pages |
 //!
 //! A copy of the writer's words, from its first:
 //!
@@ -39,8 +41,10 @@
 //! significant byte first. After a restart the memory may hold anything, and nothing here is read before it has
 //! been laid out ([`LockFile::lay_out`]).
 //!
-//! Reader slots are not here: each process's are in its own lock file (`readers`). Staged values' leases are
-//! not laid out yet: they come with staging, and the layout's version with them.
+//! Reader slots are not here: each process's are in its own lock file (`readers`).
+//!
+//! An entry that is leased is three words, whose it is and which extent. They are stored in any order and then its bit, all
+//! under the writer lock, and nothing but the bit says that it is one.
 
 use hardwood_format::PageNumber;
 use hardwood_format::branch::Child;
@@ -50,10 +54,11 @@ use hardwood_format::leaf::Spill;
 use hardwood_format::seq::Seq;
 
 use crate::journal::Place;
+use crate::space::Extent;
 use crate::system::Shared;
 
 /// What word 0 holds once the memory is laid out: `hwlock`, then the layout's version in the last two bytes.
-pub const LAYOUT: u64 = u64::from_le_bytes(*b"hwlock\x02\x00");
+pub const LAYOUT: u64 = u64::from_le_bytes(*b"hwlock\x03\x00");
 
 const DATABASE: usize = 1;
 const GENERATION: usize = 3;
@@ -72,6 +77,10 @@ const CHECKPOINT_AT: usize = 49;
 const PREVIOUS_AT: usize = 50;
 /// The first commit a checkpoint was noted to be taken of.
 const FIRST: usize = 51;
+const LEASED: usize = 52;
+const ENTRIES: usize = 53;
+/// How many extents may be leased at once.
+pub const LEASES: usize = 64;
 /// How many of a place's word's bits are how far into its segment it is.
 const AT_BITS: u32 = 40;
 
@@ -135,7 +144,7 @@ pub struct LockFile<S: Shared> {
 
 impl<S: Shared> LockFile<S> {
     /// How many words it is.
-    pub const WORDS: usize = 52;
+    pub const WORDS: usize = ENTRIES + 3 * LEASES;
 
     /// The memory a system handed out for [`LockFile::WORDS`] words.
     ///
@@ -414,6 +423,34 @@ impl<S: Shared> LockFile<S> {
     /// Store the first commit a checkpoint is to be taken of.
     pub fn store_first_noted(&self, seq: Seq) {
         self.shared.store(FIRST, u64::from_le_bytes(seq.to_bytes()));
+    }
+
+    /// The entries that are leased: each entry's place, whose it is, and its extent.
+    pub fn leases(&self) -> impl Iterator<Item = (usize, u64, Extent)> + '_ {
+        let leased = self.shared.load(LEASED);
+        (0..LEASES).filter(move |entry| leased & 1 << entry != 0).map(|entry| {
+            let word = |nth: usize| self.shared.load(ENTRIES + 3 * entry + nth);
+            (entry, word(0), (word(1), word(2)))
+        })
+    }
+
+    /// Lease an extent in an entry that is not, and say which: none if every entry is. Under the writer lock.
+    pub fn lease(&self, whose: u64, (first, pages): Extent) -> Option<usize> {
+        let leased = self.shared.load(LEASED);
+        let entry = leased.trailing_ones() as usize;
+        if entry == LEASES {
+            return None;
+        }
+        for (nth, word) in [whose, first, pages].into_iter().enumerate() {
+            self.shared.store(ENTRIES + 3 * entry + nth, word);
+        }
+        self.shared.store(LEASED, leased | 1 << entry);
+        Some(entry)
+    }
+
+    /// End an entry's lease, and change nothing else. Under the writer lock.
+    pub fn end_lease(&self, entry: usize) {
+        self.shared.store(LEASED, self.shared.load(LEASED) & !(1 << entry));
     }
 
     /// The session's epoch, and whether its epoch commit is known synced: none before it has one.

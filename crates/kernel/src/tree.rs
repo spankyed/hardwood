@@ -839,6 +839,31 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
+    /// Give out nothing of these extents, which are leased. What is past the end given out is brought before it, and free:
+    /// whatever of it is not leased is given out as any free extent is, and what is leased is free once its lease ends.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WriteOpen`] if a write is open, and what growing the file refuses.
+    pub fn hold_out(&mut self, leased: &[Extent]) -> Result<(), Error> {
+        if self.write.is_some() {
+            return Err(Error::WriteOpen);
+        }
+        let (end, to) = (self.store.end(), leased.iter().map(|(first, pages)| first + pages).max().unwrap_or(0));
+        if to > end {
+            self.store.given_out(to)?;
+            self.space.give((end, to - end));
+        }
+        self.space.hold_out(leased);
+        Ok(())
+    }
+
+    /// Where an extent of `pages` pages may be leased: in the smallest free one that holds it, or past the end.
+    #[must_use]
+    pub fn leasable(&self, pages: u64) -> u64 {
+        self.space.smallest(pages).unwrap_or(self.store.end())
+    }
+
     /// Make free what no commit that is held can read.
     fn reclaim(&mut self) {
         self.reclaim_before(self.commits[self.commits.len() - 1].seq);
@@ -2888,13 +2913,14 @@ impl<F: File> Db<F> {
     fn write_space(&mut self) -> Result<Spill, Error> {
         let size = self.store.page_size() as u64;
         let most =
-            hardwood_format::space::bytes(self.space.free().count(), self.space.queued().count(), self.dropped.len());
+            hardwood_format::space::bytes(self.space.most_free(), self.space.queued().count(), self.dropped.len());
         let pages = (most as u64).div_ceil(size);
         let first = match self.space.take(pages) {
             Some(first) => first,
             None => self.store.take(pages)?.get(),
         };
-        let free: Vec<Extent> = self.space.free().collect();
+        // What is leased is free by what a commit says: its lease is all that keeps it, and may end with no link.
+        let free = self.space.free_and_out();
         let mut waiting: Vec<(u64, Extent)> = self.space.queued().collect();
         waiting.sort_unstable();
         let mut bytes = vec![0; (pages * size) as usize];
