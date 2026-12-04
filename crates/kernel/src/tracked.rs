@@ -199,7 +199,8 @@ pub fn dirty(done: &[Done]) -> Ranges {
             // A tree made held nothing before, and a read of it then recorded its name: the name is enough, and what
             // is put into it is told by its keys (the model of tracked reads, `tracked.rs`).
             Done::Create { tree, .. } => ranges.name(tree),
-            Done::Drop { tree } => {
+            // A tree planted holds keys no operation names, where a read found no tree.
+            Done::Drop { tree } | Done::Plant { tree, .. } => {
                 ranges.tree(tree);
                 ranges.name(tree);
             }
