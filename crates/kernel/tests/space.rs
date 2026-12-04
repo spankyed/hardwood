@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use hardwood_format::Malformed;
 use hardwood_format::branch::Child;
 use hardwood_format::leaf::Spill;
+use hardwood_kernel::space::Space;
 use hardwood_kernel::system::File;
 use hardwood_kernel::tree::{At, Db, Error};
 use hardwood_sim::Sim;
