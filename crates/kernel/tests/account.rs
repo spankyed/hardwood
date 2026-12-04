@@ -84,9 +84,17 @@ fn page(file: &[u8], number: PageNumber, checksum: u32) -> &[u8] {
     bytes
 }
 
+/// The highest page of a subtree's own: its pages, and those its keys and values spill into. Of the catalog, not the
+/// trees it names.
+fn reach(file: &[u8], child: (PageNumber, u32), level: u8) -> u64 {
+    let mut pages = Vec::new();
+    under(file, child, level, false, &mut pages);
+    pages.iter().map(|(page, _)| *page).max().expect("a subtree has a page")
+}
+
 /// Every page under a page, itself with them, each with the stamp of the page of the tree it belongs to: a
 /// page a key or a value spilled into belongs to the page that names it. A catalog's leaves name trees, whose
-/// pages are under the catalog.
+/// pages are under the catalog. Each entry's reach is the highest page of what is under it.
 fn under(file: &[u8], (number, checksum): (PageNumber, u32), level: u8, is_catalog: bool, into: &mut Vec<(u64, Seq)>) {
     let bytes = page(file, number, checksum);
     let header = page::Header::read(bytes).expect("it has a header");
@@ -121,7 +129,11 @@ fn under(file: &[u8], (number, checksum): (PageNumber, u32), level: u8, is_catal
                 spilled(&cell.value);
                 if is_catalog {
                     let entry = catalog::Entry::read(cell.value.here).expect("it is an entry");
-                    below.extend(entry.root.map(|(page, checksum, _)| ((page, checksum), entry.height, false)));
+                    if let Some((page, checksum, _)) = entry.root {
+                        let reached = reach(file, (page, checksum), entry.height);
+                        assert_eq!(entry.reach.get(), reached, "the reach of the tree whose root is {}", page.get());
+                        below.push(((page, checksum), entry.height, false));
+                    }
                 }
             }
         }
@@ -129,7 +141,16 @@ fn under(file: &[u8], (number, checksum): (PageNumber, u32), level: u8, is_catal
             for entry in Branch::open(bytes).expect("it is a branch").entries() {
                 let entry = entry.expect("it is an entry");
                 spilled(&entry.key);
-                below.push(((entry.child.page, entry.child.checksum), level - 1, is_catalog));
+                let child = (entry.child.page, entry.child.checksum);
+                let reached = reach(file, child, level - 1);
+                assert_eq!(
+                    entry.reach.get(),
+                    reached,
+                    "the reach of page {}'s entry for {}",
+                    number.get(),
+                    child.0.get()
+                );
+                below.push((child, level - 1, is_catalog));
             }
         }
         (kind, level) => panic!("page {} is a {kind:?} at level {level}", number.get()),
@@ -263,6 +284,8 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
         if seed % 2 == 1 {
             db.set_bound(16);
         }
+        // Steps of the vacuum small enough for the file's size, so that they are taken.
+        db.set_moves([8, 16, 12][(seed % 3) as usize]);
         let names: [&[u8]; 3] = [b"a", b"b", &[b'n'; 1500]];
         let mut now = Trees::new();
         // What each handle holds: the commit's number, and what the trees were.
@@ -271,6 +294,7 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
         let (mut in_one, mut in_more, mut reused, mut let_go, mut dropped_most) = (0, 0, 0u64, 0, 0);
         let mut spilled_commits = 0;
         let mut appended = 0;
+        let (mut vacuumed, mut moved_most, mut no_room) = (0, 0, 0);
         db.begin().expect("no write is open");
         for step in 0..6000 {
             let said = format!("seed {seed}, step {step}");
@@ -400,6 +424,32 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
                         held.insert(handle, now.clone());
                     }
                     db.begin().expect("no write is open");
+                    // Now and then a step of the vacuum, a commit of its own: every page the commit reaches is below
+                    // its ceiling, and what is read is as it was.
+                    if let Some(ceiling) = db.ceiling().filter(|_| drawn.below(2) == 0) {
+                        let moved = asked(&mut db, &mut refusals, |db| db.vacuum()).expect("it is read");
+                        if moved > 0 {
+                            match asked(&mut db, &mut refusals, |db| db.commit()) {
+                                Ok(number) => {
+                                    let seq = Seq::new(1, number as u32);
+                                    let newest = accounted(&db, &holds, &said);
+                                    assert!(newest.values().any(|stamp| *stamp == seq), "{said}: nothing written");
+                                    let past = newest.keys().find(|page| **page >= ceiling);
+                                    assert_eq!(past, None, "{said}: a page at or past {ceiling}");
+                                    let space = db.space_of(At::Newest).expect("it is there").expect("it has a space");
+                                    assert!(space.page.get() < ceiling, "{said}: its space past {ceiling}");
+                                    same(&mut db, At::Newest, &now, &mut refusals, &said);
+                                    (vacuumed, moved_most) = (vacuumed + 1, moved_most.max(moved));
+                                }
+                                Err(Error::NoRoom { .. }) => {
+                                    db.abort().expect("a write is open");
+                                    no_room += 1;
+                                }
+                                Err(other) => panic!("{said}: {other:?}"),
+                            }
+                            db.begin().expect("no write is open");
+                        }
+                    }
                 }
                 rest if rest % 4 == 1 => {
                     // A few keys appended to over and over, so that their values grow over many commits and are
@@ -456,8 +506,9 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
         );
         assert!(refusals > 5 || !refusing, "seed {seed}: {refusals} refusals");
         assert!(appended > 1000, "seed {seed}: {appended} appends");
+        assert!(vacuumed > 10, "seed {seed}: {vacuumed} steps of the vacuum");
         eprintln!(
-            "account: seed {seed}: {in_one} commits in one run of free space and {in_more} in more, {reused} pages used again, {let_go} holds let go, {dropped_most} subtrees waiting at most, {refusals} refusals, {} pages",
+            "account: seed {seed}: {in_one} commits in one run of free space and {in_more} in more, {reused} pages used again, {let_go} holds let go, {dropped_most} subtrees waiting at most, {refusals} refusals, {vacuumed} steps of the vacuum moving {moved_most} at most and {no_room} with no room, {} pages",
             db.store().end()
         );
     }

@@ -28,29 +28,29 @@ const FIRST: u64 = 1;
 
 impl<F: File> Db<F> {
     /// The ceiling of a step of the vacuum, if one is to be taken: the lowest page with no more than [`MOVES`] pages
-    /// at or past it that are not free, what waits and what is leased among them. None if what is free below it is
-    /// fewer than twice as many pages, which is then too little to be worth the step or to hold what it moves and the
-    /// paths to it; or if what is leased lies at or past it, which no step moves.
+    /// ([`Db::set_moves`]) at or past it that are not free, what waits and what is leased among them. None if what is
+    /// free below it is fewer than twice as many pages, which is then too little to be worth the step or to hold what
+    /// it moves and the paths to it; or if what is leased lies at or past it, which no step moves.
     #[must_use]
     pub fn ceiling(&self) -> Option<u64> {
-        let end = self.store.end();
+        let (end, moves) = (self.store.end(), self.moves);
         let (mut used, mut at) = (0, end);
         let mut ceiling = FIRST;
         for (first, pages) in self.space.free().collect::<Vec<_>>().into_iter().rev() {
             let gap = at - (first + pages);
-            if used + gap > MOVES {
-                ceiling = at - (MOVES - used);
+            if used + gap > moves {
+                ceiling = at - (moves - used);
                 break;
             }
             (used, at) = (used + gap, first);
         }
-        if ceiling == FIRST && at > FIRST && used + (at - FIRST) > MOVES {
-            ceiling = at - (MOVES - used);
+        if ceiling == FIRST && at > FIRST && used + (at - FIRST) > moves {
+            ceiling = at - (moves - used);
         }
         let below: u64 =
             self.space.free().map(|(first, pages)| (first + pages).min(ceiling).saturating_sub(first)).sum();
         let leased = self.space.leased().iter().any(|(first, pages)| first + pages > ceiling);
-        (ceiling > FIRST && below >= 2 * MOVES && !leased).then_some(ceiling)
+        (ceiling > FIRST && below >= 2 * moves && !leased).then_some(ceiling)
     }
 
     /// Take a step of the vacuum in the write that is open: read into it what of the newest commit lies at or past the
@@ -71,6 +71,8 @@ impl<F: File> Db<F> {
         let Some(ceiling) = self.ceiling() else { return Ok(0) };
         let newest = self.commits[self.commits.len() - 1];
         let Some(root) = newest.catalog else { return Ok(0) };
+        // What the write spills as it reads is below the ceiling too.
+        self.set_ceiling(Some(ceiling));
         // The catalog's own pages, read here to be counted, and again by the commit, which moves them.
         let mut moved = self.vacuum_node(&mut Node::Page(root), newest.height, ceiling)?;
         let mut entries: Vec<(Bytes, Bytes)> = Vec::new();
@@ -92,12 +94,10 @@ impl<F: File> Db<F> {
             })?;
         }
         if moved == 0 {
+            self.set_ceiling(None);
             return Ok(0);
         }
         self.maintains()?;
-        if let Some(write) = &mut self.write {
-            write.ceiling = Some(ceiling);
-        }
         Ok(moved)
     }
 
@@ -148,6 +148,12 @@ impl<F: File> Db<F> {
                 }
                 Ok(moved)
             }
+        }
+    }
+
+    fn set_ceiling(&mut self, ceiling: Option<u64>) {
+        if let Some(write) = &mut self.write {
+            write.ceiling = ceiling;
         }
     }
 

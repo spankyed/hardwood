@@ -757,13 +757,16 @@ pub struct Db<F: File> {
     floor: Option<Seq>,
     /// How many pages' worth a write has in memory before it spills it.
     bound: usize,
+    /// How many pages a step of the vacuum moves at most, but for one thing across its ceiling.
+    moves: u64,
     /// What reads have touched, if they are being tracked.
     tracking: Option<Ranges>,
     /// Whether a write was abandoned and no commit has been followed since.
     abandoned: bool,
     /// How many bytes have been brought into memory, put or read there, since what a write has was last counted.
     brought: usize,
-    /// The ceiling of the commit being made, if it is a step of the vacuum: nothing is given out at or past it.
+    /// The ceiling of the spill or commit being made, if it is of a step of the vacuum: nothing is given out at or past
+    /// it.
     ceiling: Option<u64>,
 }
 
@@ -990,6 +993,7 @@ impl<F: File> Db<F> {
             put_off: 0,
             floor: None,
             bound: BOUND,
+            moves: MOVES,
             tracking: None,
             abandoned: false,
             brought: 0,
@@ -1019,6 +1023,7 @@ impl<F: File> Db<F> {
             put_off: 0,
             floor: None,
             bound: BOUND,
+            moves: MOVES,
             tracking: None,
             abandoned: false,
             brought: 0,
@@ -1228,6 +1233,11 @@ impl<F: File> Db<F> {
     /// Have a write spill what it has in memory once it has more than `bound` pages' worth there.
     pub fn set_bound(&mut self, bound: usize) {
         self.bound = bound;
+    }
+
+    /// Have a step of the vacuum move no more than `moves` pages, but for one thing across its ceiling ([`MOVES`]).
+    pub fn set_moves(&mut self, moves: u64) {
+        self.moves = moves;
     }
 
     /// The pages the write that is open has spilled, which are its own: none outside one. For a check to account
@@ -2254,7 +2264,9 @@ impl<F: File> Db<F> {
     /// What the store refuses. Every page the spill took is then free, and the write is as it was.
     fn spill_write(&mut self) -> Result<(), Error> {
         let mut write = self.write.take().ok_or(Error::NoWrite)?;
+        self.hold_below(write.ceiling);
         let spilled = self.spill_write_of(&mut write);
+        self.hold_below(None);
         self.write = Some(write);
         spilled
     }
@@ -3642,16 +3654,9 @@ impl<F: File> Db<F> {
     fn commit_of(&mut self, write: &Write) -> Result<u64, Error> {
         // What is linked is the commit's from here, wherever it lies; refused, the commit leaves it as it found it.
         let before = (self.space.clone(), self.store.end());
-        // A step of the vacuum puts its pages below its ceiling: what is free from there on is held out, and the file is
-        // not grown.
-        self.ceiling = write.ceiling;
-        if write.ceiling.is_some() {
-            self.space.hold_out_past(write.ceiling);
-        }
+        self.hold_below(write.ceiling);
         let committed = self.claim_links(write).and_then(|()| self.commit_claimed(write));
-        if self.ceiling.take().is_some() {
-            self.space.hold_out_past(None);
-        }
+        self.hold_below(None);
         if committed.is_err() {
             self.space = before.0;
             self.store.given_out(before.1)?;
@@ -3741,6 +3746,15 @@ impl<F: File> Db<F> {
             }
         }
         Ok(())
+    }
+
+    /// Have every page taken until it is said again be below `ceiling`, as a step of the vacuum's are, spilled and
+    /// committed: what is free from there on is held out, and the file is not grown. None takes pages anywhere again.
+    fn hold_below(&mut self, ceiling: Option<u64>) {
+        if self.ceiling != ceiling {
+            self.ceiling = ceiling;
+            self.space.hold_out_past(ceiling);
+        }
     }
 
     /// Write what is now so of the file's space, after everything else the commit wrote. It is given its pages
