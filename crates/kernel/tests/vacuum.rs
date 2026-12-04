@@ -163,6 +163,35 @@ fn a_step_that_finds_no_room_is_followed_by_one_past_what_lay_across_its_ceiling
     assert_eq!(db.ceiling(), Some(ceiling));
 }
 
+/// A step whose commit finds no room below its ceiling for a value in pages of its own that lies across it, longer than
+/// the hole, is followed by one whose ceiling is past that value, and that one is made: what lies after the value is
+/// moved into the hole.
+#[test]
+fn a_step_that_finds_no_room_for_a_value_across_its_ceiling_is_followed_by_one_past_it_that_is_made() {
+    let mut db = made();
+    db.set_moves(64);
+    rows(&mut db, b"low", 200, 0x10);
+    rows(&mut db, b"hole", 1400, 0x20);
+    let value = vec![0x40; 2000 * PAGE as usize];
+    committed(&mut db, |db| assert_eq!(db.put(b"value", b"v", &value), Ok(false)));
+    rows(&mut db, b"tail", 40, 0x30);
+    // Free pages end the file, so that a step past the value leaves enough to cut.
+    rows(&mut db, b"end", 400, 0x50);
+    dropped(&mut db, b"end");
+    dropped(&mut db, b"hole");
+    let before = read(&mut db);
+    let ceiling = db.ceiling().expect("a step is to be taken");
+    db.begin().expect("no write is open");
+    assert!(db.vacuum().expect("it is read") > 2000, "the value is moved whole");
+    assert!(matches!(db.commit(), Err(Error::NoRoom { .. })));
+    db.abort().expect("a write is open");
+    let next = db.ceiling().expect("a step is to be taken");
+    assert!(next > ceiling, "{ceiling}, then {next}");
+    assert!(step(&mut db) > 0);
+    assert_eq!(kept_past(&db, next), Vec::<u64>::new());
+    assert_eq!(read(&mut db), before);
+}
+
 /// A value appended to over many commits has a head that lists its runs: those that lie below the ceiling stay where
 /// they are, and those past it are moved, with the head.
 #[test]
@@ -378,6 +407,20 @@ fn a_checkpoint_takes_a_step_unless_the_last_cut_was_refused() {
     assert_eq!(machine.bytes(Name::Data).expect("it is there").len(), long, "the cut was refused");
     hold.checkpoint().expect("it is taken");
     assert_eq!(newest(&mut hold), before, "no step was committed");
+}
+
+/// A checkpoint that does not wait for the writer lock, as a close's, takes no step: the step is a write.
+#[test]
+fn a_checkpoint_that_does_not_wait_takes_no_step() {
+    let machine = Machine::new();
+    let (mut hold, _) = held_with_a_hole(&machine, true);
+    hold.catch_up().expect("it follows");
+    let before = hold.tree().seq(At::Newest).expect("it is there");
+    assert!(hold.tree().ceiling().is_some());
+    assert!(hold.checkpoint_unless_writing().expect("it is taken").is_some(), "it is published");
+    hold.catch_up().expect("it follows");
+    assert_eq!(hold.tree().seq(At::Newest).expect("it is there"), before, "no step was committed");
+    assert!(hold.tree().ceiling().is_some(), "one is still to be taken");
 }
 
 /// The ceiling is the lowest page with no more than a step's pages past it that are not free: exactly as many lie past
