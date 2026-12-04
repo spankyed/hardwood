@@ -100,9 +100,11 @@ jobs:
   # that breaks the build of the tests, or tests that fail unmutated, do. `survivors` is what refuses a miss.
   #
   # In 48 shards, of about 54 mutants each. A mutant costs its build, about a minute and a half on a runner, and
-  # its tests, which nextest runs side by side and stops at the first that fails: 2,592 mutants in sixteen shards
-  # ran past their limit on 2026-12-04 with 1,422 tested, when the tests were run a binary at a time and took 560
-  # seconds unmutated. More shards than run at once wait their turn.
+  # its tests, which nextest runs side by side under its `mutants` profile (`.config/nextest.toml`): the format's
+  # and the kernel's first, the harness's after, and everything stopped at the first that fails. 2,592 mutants in
+  # sixteen shards ran past their limit on 2026-12-04 with 1,422 tested, when the tests were run a binary at a time
+  # and took 560 seconds unmutated; a mutant caught by a test of the kernel waited out every binary before it. More
+  # shards than run at once wait their turn.
   mutants:
     strategy:
       fail-fast: false
@@ -145,11 +147,12 @@ jobs:
           # A check that fails says so at once and does not first make its list small: a mutant is wrong
           # everywhere, and shrinking under one is what a timeout was in this job's first run.
           HARDWOOD_NO_SHRINK: "1"
+          NEXTEST_PROFILE: mutants
         # The limit on a mutant's tests is set and not taken from the baseline: a shard's baseline may test only
         # the packages its own mutants are in, which for a shard of the format's is a tenth of a second, and the
         # first run timed out 448 mutants whose tests were only still running. The three packages' tests, run by
-        # nextest, take about four minutes on a runner; ten minutes is a mutant that does not end. They have no
-        # doctests, which nextest would not run.
+        # nextest on four threads, take under four minutes on a laptop; ten minutes is a mutant that does not end.
+        # They have no doctests, which nextest would not run.
         run: |
           set +e
           cargo mutants --package hardwood-format --package hardwood-kernel \
