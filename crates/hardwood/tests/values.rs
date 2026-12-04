@@ -35,7 +35,6 @@ fn read(db: &Db, key: &[u8]) -> Option<Vec<u8>> {
 /// The sizes of the appends: a byte, less than a page, a page and a little, many pages, and back down.
 const APPENDS: [usize; 9] = [1, 700, 4097, 3, 40_000, 12, 4096, 300_000, 5];
 
-// holds: value.append-through-the-door
 #[test]
 fn a_value_appended_to_in_many_writes_reads_as_its_bytes_and_again_once_opened_again() {
     let dir = fresh("append");
@@ -77,7 +76,6 @@ fn a_value_appended_to_in_many_writes_reads_as_its_bytes_and_again_once_opened_a
 /// way there is, short of it, on it and past it.
 const PIECES: [usize; 7] = [1, 4095, 4096, 4097, 3, 8192, 10_000];
 
-// holds: value.staged-through-the-door
 #[test]
 fn a_value_staged_a_piece_at_a_time_is_sealed_linked_and_read_as_its_bytes() {
     let dir = fresh("staged");
