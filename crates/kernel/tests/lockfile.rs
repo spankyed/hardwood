@@ -25,7 +25,7 @@ struct Recorded {
 
 impl Recorded {
     fn new() -> Recorded {
-        Recorded { words: RefCell::new(vec![0; 51]), stores: RefCell::new(Vec::new()), between: RefCell::new(None) }
+        Recorded { words: RefCell::new(vec![0; 245]), stores: RefCell::new(Vec::new()), between: RefCell::new(None) }
     }
 }
 
@@ -111,7 +111,7 @@ fn memory_is_laid_out_zero_but_for_the_database_and_the_layout_which_is_stored_l
     let lock = LockFile::new(Recorded::new());
     assert!(!lock.is_laid_out_for(WHICH));
     // Whatever it held before a restart.
-    for word in 0..51 {
+    for word in 0..245 {
         lock.shared().store(word, 0x5A5A_5A5A_5A5A_5A5A ^ word as u64);
     }
     lock.shared().stores.borrow_mut().clear();
@@ -119,7 +119,7 @@ fn memory_is_laid_out_zero_but_for_the_database_and_the_layout_which_is_stored_l
     assert!(lock.is_laid_out_for(WHICH));
     assert!(!lock.is_laid_out_for(*b"another database"));
     let words = all(&lock);
-    assert_eq!(words[0], u64::from_le_bytes(*b"hwlock\x01\x00"));
+    assert_eq!(words[0], u64::from_le_bytes(*b"hwlock\x03\x00"));
     assert_eq!(words[0], LAYOUT);
     assert_eq!((words[1], words[2]), (u64::from_le_bytes(*b"a databa"), u64::from_le_bytes(*b"se's own")));
     assert!(words[3..].iter().all(|word| *word == 0));
@@ -127,8 +127,8 @@ fn memory_is_laid_out_zero_but_for_the_database_and_the_layout_which_is_stored_l
     // The layout word is cleared first and stored last, so memory laid out part-way is not taken as laid out.
     let stores = lock.shared().stores.borrow();
     assert_eq!((stores.first(), stores.last()), (Some(&0), Some(&0)));
-    // Word 0 cleared, the 50 others zeroed, the database's two, and the layout.
-    assert_eq!(stores.len(), 1 + 50 + 2 + 1);
+    // Word 0 cleared, the 244 others zeroed, the database's two, and the layout.
+    assert_eq!(stores.len(), 1 + 244 + 2 + 1);
 }
 
 #[test]
@@ -207,6 +207,8 @@ fn each_number_is_its_word() {
     assert_eq!(lock.durable(), Seq::new(2, 1));
     assert_eq!(changed(&lock, |lock| lock.store_checkpoints(Seq::new(2, 1), Seq::new(1, 9))), [44, 45]);
     assert_eq!(lock.checkpoints(), (Seq::new(2, 1), Seq::new(1, 9)));
+    assert_eq!(changed(&lock, |lock| lock.store_first_noted(Seq::new(1, 4))), [51]);
+    assert_eq!(lock.first_noted(), Seq::new(1, 4));
     assert_eq!(changed(&lock, |lock| lock.store_epoch(2, true)), [46]);
     assert_eq!((lock.epoch(), all(&lock)[46]), (Some((2, true)), 2 | 1 << 32));
     lock.store_epoch(u32::MAX, false);
@@ -353,4 +355,26 @@ fn a_space_in_page_zero_is_refused() {
 #[should_panic(expected = "epoch 0 is no session's")]
 fn epoch_zero_is_refused() {
     laid_out().store_epoch(0, false);
+}
+
+#[test]
+fn a_lease_is_three_words_and_then_its_bit() {
+    let lock = laid_out();
+    assert_eq!(changed(&lock, |lock| assert_eq!(lock.lease(9, (40, 3)), Some(0))), [52, 53, 54, 55]);
+    assert_eq!(*lock.shared().stores.borrow(), [53, 54, 55, 52]);
+    assert_eq!((all(&lock)[52], &all(&lock)[53..56]), (1, &[9, 40, 3][..]));
+    assert_eq!(lock.lease(8, (50, 1)), Some(1));
+    assert_eq!(lock.lease(7, (60, 2)), Some(2));
+    assert_eq!(lock.leases().collect::<Vec<_>>(), [(0, 9, (40, 3)), (1, 8, (50, 1)), (2, 7, (60, 2))]);
+    // The end of one changes its bit and nothing else, and the first that is free is taken next.
+    assert_eq!(changed(&lock, |lock| lock.end_lease(1)), [52]);
+    assert_eq!(lock.leases().collect::<Vec<_>>(), [(0, 9, (40, 3)), (2, 7, (60, 2))]);
+    assert_eq!(lock.lease(6, (70, 5)), Some(1));
+    for entry in 3..64 {
+        assert_eq!(lock.lease(5, (100 + entry as u64, 1)), Some(entry));
+    }
+    assert_eq!(changed(&lock, |lock| assert_eq!(lock.lease(4, (1, 1)), None)), [0; 0]);
+    assert_eq!(lock.leases().count(), 64);
+    assert_eq!(lock.leases().last(), Some((63, 5, (163, 1))));
+    assert_eq!(all(&lock).len(), 53 + 3 * 64);
 }

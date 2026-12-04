@@ -4,14 +4,18 @@
 //! them and says what must hold; [`explore`] visits every state it can reach and gives the shortest way to one
 //! where that fails.
 //!
+//! - [`folding`]: folding an index's delta into segments, with rows written and the index built again meanwhile.
+//! - [`giving`]: giving space back to the system, with commits and fills going on.
 //! - [`journal`]: commit, durability, checkpoint and recovery, with a process dying or the power going at any step.
 //! - [`staging`]: a staged value's extents under replay and under a fall back.
+//! - [`linking`]: leases and links in a session that goes on, with a writer dying at any step.
 //! - [`session`]: which process recovers at open and which joins, under two locks.
 //! - [`poison`]: recovery after a failed sync, with processes still attached.
 //! - [`feed`]: the journal as a feed, consumers with cursors, and a trim that keeps it for them up to a cap.
 //! - [`failed_sync`]: what a sync that fails leaves unwritten, and how nothing is acknowledged on it.
 //! - [`publish`]: how a commit is published in the lock file, with its writer dying at any step.
 //! - [`reclaim`]: when a page may be reused, under readers, leases, the checkpoint and retained roots.
+//! - [`stands`]: which of the journal's checkpoint records a recovery may start from.
 //! - [`stamps`]: what `changed_since` may conclude from a stamp.
 //! - [`tracked`]: what a tracked read records, against what a commit says it changed.
 //! - [`vouch`]: whose sync says a commit is durable, and a stretch no living process can vouch for.
@@ -27,7 +31,11 @@ pub mod epochs;
 pub mod explore;
 pub mod failed_sync;
 pub mod feed;
+pub mod folding;
+pub mod giving;
 pub mod journal;
+pub mod linking;
+pub mod pages;
 pub mod poison;
 pub mod progress;
 pub mod publish;
@@ -35,5 +43,6 @@ pub mod reclaim;
 pub mod session;
 pub mod staging;
 pub mod stamps;
+pub mod stands;
 pub mod tracked;
 pub mod vouch;

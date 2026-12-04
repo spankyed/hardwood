@@ -9,6 +9,8 @@
 //! transaction, waiting for the writer lock if another holds it, and says `acked <key>`.
 //! `hardwood-dies hear <dir>` opens the database, says `ready`, and once it reads a line waits for a commit after
 //! the newest it knew of, and says `heard`.
+//! `hardwood-dies together <dir> <rounds>` opens the database, commits one small transaction, saying `acked <key>`, and
+//! closes it, so many times, saying `ready` before the first once it reads a line.
 //! `hardwood-dies verify <dir>` opens the database and says `rows <n>` if its rows are the keys 0 to n - 1, and
 //! each transaction's whole; it fails otherwise.
 //!
@@ -43,8 +45,15 @@ fn main() -> ExitCode {
         },
         ["commit", dir] => commit(Path::new(dir)),
         ["hear", dir] => hear(Path::new(dir)),
+        ["together", dir, rounds] => match rounds.parse() {
+            Ok(rounds) => together(Path::new(dir), rounds),
+            Err(_) => Err("how many rounds is a number".into()),
+        },
         ["verify", dir] => verify(Path::new(dir)),
-        _ => Err("hardwood-dies life <dir> <n> | commit <dir> | hear <dir> | verify <dir>".into()),
+        _ => {
+            Err("hardwood-dies life <dir> <n> | commit <dir> | hear <dir> | together <dir> <rounds> | verify <dir>"
+                .into())
+        }
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -132,6 +141,16 @@ fn hear(dir: &Path) -> Result<(), String> {
     told()?;
     hold.wait_for(knew).map_err(kernel)?;
     say("heard");
+    Ok(())
+}
+
+fn together(dir: &Path, rounds: u64) -> Result<(), String> {
+    say("ready");
+    told()?;
+    for round in 0..rounds {
+        let mut hold = attach(dir, directory(dir)?).map_err(|failed| format!("round {round}: {failed}"))?;
+        put(&mut hold, 1, 0).map_err(|failed| format!("round {round}: {failed}"))?;
+    }
     Ok(())
 }
 

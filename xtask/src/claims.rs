@@ -92,6 +92,19 @@ const CLAIMS: &[Claim] = &[
         &[by(0, Model), by(2, Sim)],
     ),
     claim(
+        "checkpoint.vouches-for-its-pages",
+        "A checkpoint rests on no page whose write-back failed and was told to nobody living: what was answered \
+         durable is there after the pages are let go of, whichever process took however many checkpoints since.",
+        &[by(2, Model), by(2, Sim)],
+    ),
+    claim(
+        "recovery.finds-what-was-published",
+        "While at most one published checkpoint does not verify since the last fall back, a recovery finds one that \
+         does, and starts from none whose pages are another commit's: a checkpoint never published hides none that \
+         was, and is believed by nobody.",
+        &[by(2, Model), by(2, Sim)],
+    ),
+    claim(
         "open.syncs-nothing",
         "An open syncs nothing, and where it has nothing to replay it writes nothing.",
         &[by(0, Model), by(2, Sim)],

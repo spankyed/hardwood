@@ -50,12 +50,12 @@ fn a_new_database_begins_its_first_epoch_with_its_record_and_its_commit() {
     assert_eq!(hold.tree().ends(At::Newest), Ok(Vec::new()));
     let all = records(&machine);
     assert_eq!(all.len(), 2, "{all:?}");
-    assert_eq!(all[0].0, Kind::Epoch);
+    assert!(matches!(all[0].0, Kind::Epoch { .. }));
     assert!(matches!(all[1].0, Kind::Commit { seq, .. } if seq == Seq::new(1, 1)), "{all:?}");
     assert!(all[1].1.is_empty(), "the first epoch ends none before it");
     // The epoch record is on the medium before anything is committed in the epoch.
     machine.restart(1);
-    assert_eq!(records(&machine).first().map(|record| record.0), Some(Kind::Epoch));
+    assert!(matches!(records(&machine).first().map(|record| record.0), Some(Kind::Epoch { .. })));
 }
 
 #[test]
@@ -96,7 +96,7 @@ fn a_number_of_an_earlier_epoch_is_answered_by_where_its_epoch_ended_once_that_i
     let all = records(&machine);
     let at = all.iter().position(|(kind, _)| matches!(kind, Kind::Commit { seq, .. } if *seq == Seq::new(2, 1)));
     let at = at.expect("the epoch commit is there");
-    assert_eq!(all[at - 1].0, Kind::Epoch);
+    assert!(matches!(all[at - 1].0, Kind::Epoch { .. }));
     assert_eq!(all[at].1, first_end(1, 2));
 }
 
@@ -196,7 +196,7 @@ fn a_writer_that_dies_beginning_an_epoch_leaves_it_begun_whole_or_not_at_all() {
             let first = all.iter().position(|(kind, _)| commit_of(kind) == Some(Seq::new(2, 1)));
             let first = first.unwrap_or_else(|| panic!("call {call}: no epoch commit: {all:?}"));
             assert_eq!(all[first].1, first_end(1, 2), "call {call}");
-            assert_eq!(all[first - 1].0, Kind::Epoch, "call {call}: {all:?}");
+            assert!(matches!(all[first - 1].0, Kind::Epoch { .. }), "call {call}: {all:?}");
             if after_death.iter().any(|(kind, _)| commit_of(kind) == Some(Seq::new(2, 1))) {
                 begun += 1;
             } else {
@@ -238,7 +238,7 @@ fn a_session_whose_epoch_has_no_place_left_begins_the_next_where_it_stands() {
     let all = records(&machine);
     let at = all.iter().position(|(kind, _)| matches!(kind, Kind::Commit { seq, .. } if *seq == Seq::new(2, 1)));
     let at = at.expect("the epoch commit is there");
-    assert_eq!(all[at - 1].0, Kind::Epoch);
+    assert!(matches!(all[at - 1].0, Kind::Epoch { .. }));
     // The epochs' tree is made by the first epoch that ends, and is recorded as made.
     let made = Op::Create { tree: b"\0epochs", layout: Default::default() };
     let ended = Op::Ended { epoch: 1, place: u32::MAX };

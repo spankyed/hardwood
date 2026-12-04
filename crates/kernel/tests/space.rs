@@ -98,3 +98,60 @@ fn an_extent_of_no_pages_does_not_wait() {
     space.queue(3, (10, 1));
     assert_eq!(space.queued().collect::<Vec<_>>(), vec![(3, (10, 1))]);
 }
+
+/// The runs of the pages that are free, without those that are leased or with them.
+fn extents(free: &[bool], leased: &[bool], without: bool) -> Vec<(u64, u64)> {
+    let mut extents: Vec<(u64, u64)> = Vec::new();
+    for page in (0..free.len()).filter(|page| free[*page] && !(without && leased[*page])) {
+        match extents.last_mut() {
+            Some((first, pages)) if *first + *pages == page as u64 => *pages += 1,
+            _ => extents.push((page as u64, 1)),
+        }
+    }
+    extents
+}
+
+/// What is held out is given out to nothing and is said to be free, over spaces and leases drawn at random, and against
+/// the pages one at a time.
+#[test]
+fn what_is_held_out_is_free_and_not_given() {
+    let mut at = 7_u64;
+    let mut draw = |below: u64| {
+        at = at.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        (at >> 33) % below
+    };
+    for _ in 0..2_000 {
+        let mut space = Space::new();
+        let mut free: Vec<bool> = (0..40).map(|_| draw(3) > 0).collect();
+        free.iter().enumerate().filter(|(_, free)| **free).for_each(|(page, _)| space.give((page as u64, 1)));
+        for _ in 0..3 {
+            let mut leased = [false; 60];
+            let leases: Vec<(u64, u64)> = (0..draw(4)).map(|_| (draw(45), 1 + draw(8))).collect();
+            leases
+                .iter()
+                .for_each(|(first, pages)| (*first..first + pages).for_each(|page| leased[page as usize] = true));
+            space.hold_out(&leases);
+            let given = extents(&free, &leased, true);
+            assert_eq!(space.free().collect::<Vec<_>>(), given);
+            let all = extents(&free, &leased, false);
+            assert_eq!(space.free_and_out(), all);
+            assert!(space.most_free() >= all.len());
+            let pages = 1 + draw(6);
+            let smallest = given.iter().filter(|(_, held)| *held >= pages).min_by_key(|(first, held)| (*held, *first));
+            assert_eq!(space.smallest(pages), smallest.map(|(first, _)| *first));
+            // Something that waited is released, leased or not: what is leased of it is held out too.
+            if let Some(page) = (0..40).find(|page| !free[*page] && draw(4) == 0) {
+                space.queue(1, (page as u64, 1));
+                space.release(1);
+                free[page] = true;
+                assert_eq!(space.free().collect::<Vec<_>>(), extents(&free, &leased, true));
+                assert_eq!(space.free_and_out(), extents(&free, &leased, false));
+            }
+            // Something is given back meanwhile, beside what is held out or not.
+            if let Some(page) = (0..40).find(|page| !free[*page] && draw(4) == 0) {
+                space.give((page as u64, 1));
+                free[page] = true;
+            }
+        }
+    }
+}

@@ -22,7 +22,7 @@ Stage 2 is in progress.
 | `page.size` | The page size is chosen from readings at 4, 8 and 16 KiB on Apple Silicon. | a record | `records/page.size.md` |
 | `commit.durable-prefix` | Any crash opens to a committed prefix no older than the last durable acknowledgement, with a writer dying at any step of commit, checkpoint or recovery. | a model | `crates/models/src/journal.rs` |
 | `commit.durable-after-sync` | No commit is acknowledged durable, or published as durable by a recovery, before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a model | `crates/models/src/journal.rs` |
-| `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a model | `crates/models/src/reclaim.rs` |
+| `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a model | `crates/models/src/linking.rs`, `crates/models/src/reclaim.rs` |
 | `stamp.covers-change` | Where `changed_since(range, S)` says no, the range holds what it held at snapshot S, across leaf removal, range delete and root swap. | a model | `crates/models/src/stamps.rs` |
 | `checkpoint.stalled-blocks-none` | A checkpointer stalled or dead at any step keeps no other process from checkpointing. | a model | `crates/models/src/journal.rs` |
 | `open.syncs-nothing` | An open syncs nothing, and where it has nothing to replay it writes nothing. | a model | `crates/models/src/journal.rs` |
@@ -64,7 +64,7 @@ Stage 2 is in progress.
 | `tree.matches-reference` | The tree answers as an ordered map does on any sequence of operations, savepoints and rollbacks included. | a simulation | `crates/checks/tests/kernel.rs` |
 | `tree.matches-lmdb` | The tree answers as LMDB does on any sequence of operations both have. | a simulation | `crates/checks/tests/lmdb.rs`, only where `unix`: on every system by stage 5's gate |
 | `summary.exact` | Counts and registered summaries equal a plain scan after any sequence of operations. | a simulation | `crates/checks/tests/kernel.rs` |
-| `space.every-page-accounted` | Every page is exactly one of the file's own, reached from the newest commit, waiting, or free, and no page a held commit reaches is free. | a simulation | `crates/checks/tests/kernel.rs` |
+| `space.every-page-accounted` | Every page is exactly one of the file's own, reached from the newest commit, waiting, or free, and no page a held commit reaches is free. | a simulation | `crates/checks/tests/kernel.rs`, `crates/checks/tests/session.rs` |
 | `space.commit-in-runs` | A commit's pages are taken from free space in runs: all in one where a free extent holds them, and in no more than the free space forces where none does. | a simulation | `crates/checks/tests/kernel.rs` |
 | `hash.official-vectors` | BLAKE3 and CRC32C as the kernel has them give what their official test vectors give, at every length the vectors have. | a simulation | `crates/checks/tests/hashes.rs` |
 | `file.any-bytes-safe` | No file contents cause a panic, undefined behaviour or an allocation the file's size does not bound. | a fuzz target | `fuzz/fuzz_targets/any_bytes.rs` |
@@ -75,22 +75,26 @@ Stage 2 is in progress.
 
 ## Stage 2 · Commit protocol
 
-8 of 19 held.
+23 of 23 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `commit.durable-prefix` | Any crash opens to a committed prefix no older than the last durable acknowledgement, with a writer dying at any step of commit, checkpoint or recovery. | a simulation | `crates/checks/tests/crash.rs` |
-| `commit.durable-after-sync` | No commit is acknowledged durable, or published as durable by a recovery, before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a simulation | nothing yet |
-| `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a simulation | nothing yet |
-| `checkpoint.stalled-blocks-none` | A checkpointer stalled or dead at any step keeps no other process from checkpointing. | a simulation | nothing yet |
-| `open.syncs-nothing` | An open syncs nothing, and where it has nothing to replay it writes nothing. | a simulation | nothing yet |
-| `commit.unfinished-never-replayed` | A transaction whose commit record is missing is never replayed, in whole or in part, and what it wrote to the journal is written over. | a simulation | nothing yet |
-| `sequence.never-reissued` | A sequence number is never issued twice, across any recovery. | a simulation | nothing yet |
-| `open.recovers-or-joins` | A process has the database open only after a recovery that finished on a machine that has not restarted since, and no recovery runs while another process has it open, whatever the order of opens, deaths and restarts. | a simulation | nothing yet |
-| `poison.recovers-with-processes-attached` | After a sync fails, recovery runs with every process still attached: no read is given that it had its hands on, no commit is made by a process attached before it or to a state it is part-way through, and it waits for no process that is idle. | a simulation | nothing yet |
-| `sync.failed-is-not-believed` | Nothing is acknowledged durable on the strength of a sync of bytes an earlier sync failed on: after a failed sync, every page since the last checkpoint and the journal's unsynced stretch are written again before a sync of them counts. | a simulation | nothing yet |
-| `replay.equals-live` | Recovering from any checkpoint and the journal after it gives the keys and values of the live state. | a simulation | nothing yet |
-| `durable.answered-by-its-epoch` | A sequence number held through any number of recoveries is answered durable if and only if its commit is in the history: a number a recovery lost is never answered durable, nor a kept one lost. | a simulation | nothing yet |
+| `commit.durable-after-sync` | No commit is acknowledged durable, or published as durable by a recovery, before its journal record is synced, and a snapshot gives its sequence number, so output can be held until what it read is durable. | a simulation | `crates/checks/tests/attached.rs`, `crates/checks/tests/session.rs` |
+| `reclaim.no-reuse-under-holder` | No page is reused while a holder can read it: a reader, a lease, a checkpoint or a retained root. | a simulation | `crates/checks/tests/attached.rs`, `crates/checks/tests/leases.rs` |
+| `checkpoint.stalled-blocks-none` | A checkpointer stalled or dead at any step keeps no other process from checkpointing. | a simulation | `crates/checks/tests/attached.rs` |
+| `checkpoint.vouches-for-its-pages` | A checkpoint rests on no page whose write-back failed and was told to nobody living: what was answered durable is there after the pages are let go of, whichever process took however many checkpoints since. | a model | `crates/models/src/pages.rs` |
+| `checkpoint.vouches-for-its-pages` | A checkpoint rests on no page whose write-back failed and was told to nobody living: what was answered durable is there after the pages are let go of, whichever process took however many checkpoints since. | a simulation | `crates/checks/tests/attached.rs` |
+| `recovery.finds-what-was-published` | While at most one published checkpoint does not verify since the last fall back, a recovery finds one that does, and starts from none whose pages are another commit's: a checkpoint never published hides none that was, and is believed by nobody. | a model | `crates/models/src/stands.rs` |
+| `recovery.finds-what-was-published` | While at most one published checkpoint does not verify since the last fall back, a recovery finds one that does, and starts from none whose pages are another commit's: a checkpoint never published hides none that was, and is believed by nobody. | a simulation | `crates/checks/tests/attached.rs` |
+| `open.syncs-nothing` | An open syncs nothing, and where it has nothing to replay it writes nothing. | a simulation | `crates/checks/tests/opening.rs` |
+| `commit.unfinished-never-replayed` | A transaction whose commit record is missing is never replayed, in whole or in part, and what it wrote to the journal is written over. | a simulation | `crates/checks/tests/session.rs` |
+| `sequence.never-reissued` | A sequence number is never issued twice, across any recovery. | a simulation | `crates/checks/tests/session.rs` |
+| `open.recovers-or-joins` | A process has the database open only after a recovery that finished on a machine that has not restarted since, and no recovery runs while another process has it open, whatever the order of opens, deaths and restarts. | a simulation | `crates/checks/tests/opening.rs` |
+| `poison.recovers-with-processes-attached` | After a sync fails, recovery runs with every process still attached: no read is given that it had its hands on, no commit is made by a process attached before it or to a state it is part-way through, and it waits for no process that is idle. | a simulation | `crates/checks/tests/attached.rs` |
+| `sync.failed-is-not-believed` | Nothing is acknowledged durable on the strength of a sync of bytes an earlier sync failed on: after a failed sync, every page since the last checkpoint and the journal's unsynced stretch are written again before a sync of them counts. | a simulation | `crates/checks/tests/attached.rs`, `crates/checks/tests/session.rs` |
+| `replay.equals-live` | Recovering from any checkpoint and the journal after it gives the keys and values of the live state. | a simulation | `crates/checks/tests/session.rs` |
+| `durable.answered-by-its-epoch` | A sequence number held through any number of recoveries is answered durable if and only if its commit is in the history: a number a recovery lost is never answered durable, nor a kept one lost. | a simulation | `crates/checks/tests/attached.rs`, `crates/checks/tests/session.rs` |
 | `reader.expired-reads-nothing-reused` | A reader whose lease has expired never returns bytes of a page that was reused. | a simulation | `crates/checks/tests/readers.rs` |
 | `death.leaves-nothing` | A process killed at any step of commit, checkpoint or recovery, with others waiting, leaves nothing a person must clear, on Linux, macOS and Windows. | a run on the system | `crates/probes/tests/kill.rs` |
 | `tracked.misses-nothing` | If running a tracked read again after a commit gives a different result, its ranges meet that commit's dirty ranges. | a model | `crates/models/src/tracked.rs` |

@@ -160,6 +160,8 @@ pub struct Sim {
     /// Whether every write since a sync is kept, for a crash to choose among. Off, a crash cannot be asked of
     /// the file, and a run that never syncs keeps nothing it does not need.
     keeps_crashes: bool,
+    /// Whether what is asked is kept.
+    keeps_log: bool,
     refusing: Refusing,
     /// Whether refusing by the seed is held off for now.
     held_off: bool,
@@ -189,6 +191,7 @@ impl Sim {
             dropped: BTreeSet::new(),
             syncing: Syncing::default(),
             keeps_crashes: false,
+            keeps_log: true,
             refusing,
             held_off: false,
             kept: RefCell::new(kept),
@@ -345,6 +348,13 @@ impl Sim {
         of_kind.fold((0, 0), |(asked, refused), (_, did)| (asked + 1, refused + usize::from(did.is_err())))
     }
 
+    /// Keep nothing of what is asked from here: a machine's files are asked for as long as its run lasts, and what a
+    /// write was asked to write is as much again as the file.
+    pub fn keep_no_log(&mut self) {
+        self.keeps_log = false;
+        self.kept.get_mut().log = Vec::new();
+    }
+
     /// Forget what was asked so far. What is refused next does not change.
     pub fn forget_log(&mut self) {
         self.kept.get_mut().log.clear();
@@ -389,7 +399,9 @@ impl Sim {
 
     /// Record a call and what came of it, and give that back.
     fn did(&self, asked: Asked, did: Result<(), Fault>) -> Result<(), Fault> {
-        self.kept.borrow_mut().log.push((asked, did));
+        if self.keeps_log {
+            self.kept.borrow_mut().log.push((asked, did));
+        }
         did
     }
 

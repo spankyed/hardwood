@@ -27,6 +27,9 @@ pub struct Space {
     sizes: BTreeSet<(u64, u64)>,
     /// What each commit stopped using.
     queued: BTreeMap<u64, Vec<Extent>>,
+    /// What is leased, and the parts of it that are free: held out, and given to nothing meanwhile.
+    leased: Vec<Extent>,
+    out: Vec<Extent>,
 }
 
 impl Space {
@@ -88,6 +91,55 @@ impl Space {
         Some((first, pages))
     }
 
+    /// Hold out what is free of these extents, or comes to be, and let back what was held out before: none of it is
+    /// given out.
+    pub fn hold_out(&mut self, leased: &[Extent]) {
+        self.leased = leased.to_vec();
+        self.hold_out_again();
+    }
+
+    fn hold_out_again(&mut self) {
+        for extent in core::mem::take(&mut self.out) {
+            self.give(extent);
+        }
+        for (first, pages) in self.leased.clone() {
+            let end = first + pages;
+            let over: Vec<Extent> = self.free().filter(|&(at, held)| at < end && first < at + held).collect();
+            for (at, held) in over {
+                self.remove(at, held);
+                let (from, to) = (first.max(at), end.min(at + held));
+                if at < from {
+                    self.insert(at, from - at);
+                }
+                if to < at + held {
+                    self.insert(to, at + held - to);
+                }
+                self.out.push((from, to - from));
+            }
+        }
+    }
+
+    /// The free extents, with what is held out among them: what a commit says is free.
+    #[must_use]
+    pub fn free_and_out(&self) -> Vec<Extent> {
+        let mut all = self.clone();
+        all.hold_out(&[]);
+        all.free().collect()
+    }
+
+    /// How many extents [`Space::free_and_out`] can come to, at most.
+    #[must_use]
+    pub fn most_free(&self) -> usize {
+        self.free.len() + self.out.len()
+    }
+
+    /// The first page of the smallest free extent that holds `pages` pages, the lowest of those that are as small, if one
+    /// does. It stays free.
+    #[must_use]
+    pub fn smallest(&self, pages: u64) -> Option<u64> {
+        self.sizes.range((pages, 0)..).next().map(|&(_, first)| first)
+    }
+
     /// Have pages wait that `commit` stopped using.
     pub fn queue(&mut self, commit: u64, extent: Extent) {
         if extent.1 > 0 {
@@ -100,6 +152,10 @@ impl Space {
         while let Some(entry) = self.queued.first_entry().filter(|entry| *entry.key() <= oldest) {
             for extent in entry.remove() {
                 self.give(extent);
+            }
+            // A replay releases what waited in its checkpoint, and some of that is free by the newest commit and leased.
+            if !self.leased.is_empty() {
+                self.hold_out_again();
             }
         }
     }

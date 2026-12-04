@@ -77,7 +77,8 @@ pub enum Error {
     System(Fault),
     /// There is no segment whose header is whole: the journal was never made, or its making was cut short.
     NoJournal,
-    /// A segment of the run, not the highest, has a header that is not one.
+    /// A segment of the run has a header that is not one, and it is not the highest, its making cut short: one whose
+    /// header is whole and of another version, or that has a record, was made.
     Segment {
         /// Its number.
         number: u64,
@@ -91,6 +92,8 @@ pub enum Error {
         /// The number its header says.
         says: u64,
     },
+    /// A segment has a record, and the data file is as one not yet made: what is there is not to be made over.
+    Used(u64),
     /// A segment is of another database.
     OtherDatabase {
         /// Its number.
@@ -130,6 +133,9 @@ impl fmt::Display for Error {
             Error::System(fault) => write!(f, "{fault}"),
             Error::NoJournal => write!(f, "there is no journal segment whose header is whole"),
             Error::Segment { number, why } => write!(f, "journal segment {number}: {why}"),
+            Error::Used(number) => {
+                write!(f, "journal segment {number} has a record, and the data file has no header")
+            }
             Error::Misnumbered { number, says } => write!(f, "journal segment {number} says it is {says}"),
             Error::OtherDatabase { number, .. } => write!(f, "journal segment {number} is of another database"),
             Error::Seal { number, next } => write!(f, "a seal in journal segment {number} names segment {next}"),
@@ -196,6 +202,17 @@ fn make<S: System>(system: &mut S, database: Database, number: u64, size: u64) -
     Ok(file)
 }
 
+/// Whether a segment has a record, whole or not: its header was whole once, since nothing is written into one whose making
+/// was cut short, and what is past the header of one that was made and not written into is zeros.
+fn has_a_record<F: File>(file: &F) -> Result<bool, Fault> {
+    let mut first = [0; 4];
+    match file.copy_out(Place::head(0).at, &mut first) {
+        Ok(()) => Ok(first != [0; 4]),
+        Err(Fault::PastTheEnd { .. }) => Ok(false),
+        Err(fault) => Err(fault),
+    }
+}
+
 /// What a segment's header says, or why it is not one.
 fn header<F: File>(file: &F) -> Result<Segment, Result<Malformed, Fault>> {
     let mut bytes = [0; Segment::BYTES];
@@ -241,8 +258,8 @@ impl<F: File> Journal<F> {
     ///
     /// # Errors
     ///
-    /// [`Error::NoJournal`] if no segment has a whole header, [`Error::Segment`] for one of the run other than
-    /// the highest whose header is not whole, [`Error::Misnumbered`] and [`Error::OtherDatabase`] for one whose
+    /// [`Error::NoJournal`] if no segment has a whole header, [`Error::Segment`] for one of the run whose header is
+    /// not whole and whose making was not cut short, [`Error::Misnumbered`] and [`Error::OtherDatabase`] for one whose
     /// header says what it should not, [`Error::Missing`] if every segment listed is gone when it is
     /// opened, as many times as it is listed ([`LISTINGS`]), and what the system refused.
     pub fn open<S: System<File = F>>(system: &mut S, database: Database, size: u64) -> Result<Journal<F>, Error> {
@@ -290,9 +307,13 @@ impl<F: File> Journal<F> {
                     journal.segments.insert(number, Some(file));
                     journal.opened_after.insert(number, NOTHING);
                 }
-                // A segment whose making was cut short: nothing was written into it.
-                Err(Ok(_)) if number == highest => {}
-                Err(Ok(why)) => return Err(Error::Segment { number, why }),
+                Err(Ok(why)) => {
+                    // A segment whose making was cut short is the highest, with no header and nothing written into it.
+                    let made = matches!(why, Malformed::UnknownVersion(_) | Malformed::Reserved);
+                    if number != highest || made || has_a_record(&file)? {
+                        return Err(Error::Segment { number, why });
+                    }
+                }
                 Err(Err(fault)) => return Err(Error::System(fault)),
             }
         }
@@ -302,6 +323,22 @@ impl<F: File> Journal<F> {
         };
         journal.tail = Place::head(first);
         Ok(Ok(journal))
+    }
+
+    /// A segment that has a record, of whatever database and version, if one does.
+    ///
+    /// # Errors
+    ///
+    /// What the system refused.
+    pub fn used<S: System<File = F>>(system: &mut S) -> Result<Option<u64>, Error> {
+        for number in system.segments()? {
+            if let Some(file) = system.segment(number, false)?
+                && has_a_record(&file)?
+            {
+                return Ok(Some(number));
+            }
+        }
+        Ok(None)
     }
 
     fn new(database: Database, size: u64) -> Journal<F> {
@@ -360,12 +397,12 @@ impl<F: File> Journal<F> {
 
     /// This process's descriptor of a segment, opened if it has none.
     fn file<S: System<File = F>>(&mut self, system: &mut S, number: u64) -> Result<&mut F, Error> {
-        let held = self.segments.entry(number).or_insert(None);
-        if held.is_none() {
-            *held = Some(system.segment(number, false)?.ok_or(Error::Missing(number))?);
+        if !matches!(self.segments.get(&number), Some(Some(_))) {
+            let file = system.segment(number, false)?.ok_or(Error::Missing(number))?;
+            self.segments.insert(number, Some(file));
             self.opened_after.insert(number, self.opening);
         }
-        Ok(held.as_mut().expect("it was just opened"))
+        Ok(self.segments.get_mut(&number).and_then(Option::as_mut).expect("it was just opened"))
     }
 
     /// Make the segment after the tail's ready to be moved into, if this process has not.
@@ -617,13 +654,15 @@ impl<F: File> Reading<'_, F> {
     /// Read the record at `self.at` into the buffer, if it is whole and follows: how long it is.
     fn whole<S: System<File = F>>(&mut self, system: &mut S) -> Result<Option<usize>, Error> {
         let Place { segment, at } = self.at;
-        // A seal names a segment that was made ready before it was appended; one that is not of the run was
-        // never written into, or not past its head.
-        if !self.journal.segments.contains_key(&segment) {
-            return Ok(None);
-        }
         let journal = &mut *self.journal;
-        journal.file(system, segment)?;
+        // A seal names a segment that was made ready before it was appended, by whichever process: one this process
+        // has not opened was made since it opened the journal, and one that is not there was never written into, or
+        // not past its head.
+        match journal.file(system, segment) {
+            Ok(_) => {}
+            Err(Error::Missing(_)) => return Ok(None),
+            Err(refused) => return Err(refused),
+        }
         let file = journal.segments.get(&segment).and_then(Option::as_ref).expect("it was just opened");
         let mut head = [0; 4];
         let len = match file.copy_out(at, &mut head) {
