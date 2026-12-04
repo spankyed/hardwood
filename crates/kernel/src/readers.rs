@@ -31,6 +31,15 @@
 //! starts again holds a number no older than the newest: so a writer's swap from what it read never marks a
 //! reader that started after it read. A slot is given only by a writer, under the writer lock, so a given slot is
 //! not given again while a writer looks at it.
+//!
+//! **A kept slot** is one whose lease began at [`KEPT`], the end of time: no writer marks it expired, so its
+//! snapshot is held until its reader ends it or its process's lock goes, or a recovery moves the generation on. A
+//! running backup is one (`docs/design.md`, Retained roots). The model has it among its runs, a reader behind the
+//! newest being one that may be expired at any time or never. A writer that gives a pending slot stores when it gave,
+//! but never over [`KEPT`], and by a swap from the time it read: the reader's own swap may have gone first, and the
+//! slot be held, or ended and taken by a kept reader since. So a kept slot given its snapshot never runs out either,
+//! which costs nothing: its reader is in its start, and takes it at once, and a dead process's slots go with its
+//! lock.
 
 use alloc::vec::Vec;
 
@@ -43,6 +52,9 @@ pub const SLOTS: usize = 32;
 
 /// How many words a block is.
 pub const WORDS: usize = 2 * SLOTS;
+
+/// When a kept slot's lease began: never, for a writer's purpose, so its lease never runs out.
+pub const KEPT: u64 = u64::MAX;
 
 const TAG: u64 = 0b11 << 62;
 const GIVEN: u64 = 0b10 << 62;
@@ -144,7 +156,12 @@ fn look_at<W: Shared>(slots: &W, at: usize, newest: Seq, now: u64, lease: u64) -
     match Slot::read(word, newest) {
         Slot::Empty | Slot::Expired => None,
         Slot::Pending => {
-            slots.store(began, now);
+            // When it gave, unless the reader is kept: by a swap, since a slot read pending may be another's since, and
+            // kept, by the time this is stored.
+            let was = slots.load(began);
+            if was != KEPT {
+                let _ = slots.swap(began, was, now);
+            }
             // Refused, the reader's own swap went first: it holds what it loaded, which is no older than `newest`,
             // or it has ended. Either way it holds nothing older.
             slots.swap(state, word, Slot::Given(newest).word()).ok().map(|_| newest)
@@ -152,7 +169,8 @@ fn look_at<W: Shared>(slots: &W, at: usize, newest: Seq, now: u64, lease: u64) -
         slot @ (Slot::Given(seq) | Slot::Holding(seq)) => {
             // A given slot's lease is from when it was given, whatever it was given; a holder's is from when it
             // took its snapshot, and only one behind the newest is marked.
-            let gone = now.saturating_sub(slots.load(began)) >= lease;
+            let began = slots.load(began);
+            let gone = began != KEPT && now.saturating_sub(began) >= lease;
             let markable = matches!(slot, Slot::Given(_)) || seq < newest;
             match gone && markable && slots.swap(state, word, Slot::Expired.word()).is_ok() {
                 true => None,
@@ -163,7 +181,7 @@ fn look_at<W: Shared>(slots: &W, at: usize, newest: Seq, now: u64, lease: u64) -
 }
 
 /// A reader's start in a slot of its own, `committed` the lock file's committed number: mark, load, swap, and take
-/// what a writer gave it. Say the number it holds.
+/// what a writer gave it. Say the number it holds. Its lease begins `now`, or never if `now` is [`KEPT`].
 ///
 /// # Errors
 ///
@@ -202,6 +220,98 @@ pub enum Started {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::{Cell, RefCell};
+
+    /// A step another process takes on the two words.
+    type Step<'a> = &'a dyn Fn(&[Cell<u64>; 2]);
+
+    /// Two words, and a step another process takes right after one of them is loaded: once.
+    struct Racing<'a> {
+        words: [Cell<u64>; 2],
+        after: RefCell<Option<(usize, Step<'a>)>>,
+    }
+
+    impl Racing<'_> {
+        fn new(state: Slot, began: u64) -> Self {
+            Racing { words: [Cell::new(state.word()), Cell::new(began)], after: RefCell::new(None) }
+        }
+    }
+
+    impl Shared for Racing<'_> {
+        fn words(&self) -> usize {
+            2
+        }
+
+        fn load(&self, word: usize) -> u64 {
+            let was = self.words[word].get();
+            let step = self.after.borrow_mut().take_if(|(after, _)| *after == word);
+            if let Some((_, step)) = step {
+                step(&self.words);
+            }
+            was
+        }
+
+        fn store(&self, word: usize, value: u64) {
+            self.words[word].set(value);
+        }
+
+        fn swap(&self, word: usize, current: u64, new: u64) -> Result<u64, u64> {
+            let was = self.words[word].get();
+            if was == current {
+                self.words[word].set(new);
+                Ok(was)
+            } else {
+                Err(was)
+            }
+        }
+
+        fn add(&self, word: usize, more: u64) -> u64 {
+            let was = self.words[word].get();
+            self.words[word].set(was.wrapping_add(more));
+            was
+        }
+    }
+
+    /// A kept reader whose swap to holding goes right after a writer reads its slot pending keeps its mark: the
+    /// writer's look stores no time over it, and no later look marks it expired.
+    #[test]
+    fn a_kept_reader_that_takes_its_slot_as_a_writer_looks_is_kept() {
+        let (loaded, newest) = (Seq::new(1, 3), Seq::new(1, 9));
+        let slots = Racing::new(Slot::Pending, KEPT);
+        let holds = |words: &[Cell<u64>; 2]| words[0].set(Slot::Holding(loaded).word());
+        *slots.after.borrow_mut() = Some((0, &holds));
+        assert_eq!(look_at(&slots, 0, newest, 100, 1_000), None, "the reader's swap went first");
+        assert_eq!(Slot::read(slots.load(0), newest), Slot::Holding(loaded));
+        assert_eq!(slots.load(1), KEPT);
+        assert_eq!(look_at(&slots, 0, newest, 1_000_000, 1_000), Some(loaded), "a kept reader is never expired");
+    }
+
+    /// A slot read pending of an ordinary reader, which then holds, ends, and is taken by a kept reader before the
+    /// writer stores when it gave: the time read is gone, and the kept mark stays.
+    #[test]
+    fn a_slot_taken_by_a_kept_reader_after_a_writer_reads_it_pending_is_kept() {
+        let (loaded, newest) = (Seq::new(1, 3), Seq::new(1, 9));
+        let slots = Racing::new(Slot::Pending, 40);
+        let kept = |words: &[Cell<u64>; 2]| {
+            words[1].set(KEPT);
+            words[0].set(Slot::Holding(loaded).word());
+        };
+        *slots.after.borrow_mut() = Some((1, &kept));
+        assert_eq!(look_at(&slots, 0, newest, 100, 1_000), None);
+        assert_eq!(slots.load(1), KEPT);
+        assert_eq!(look_at(&slots, 0, newest, 1_000_000, 1_000), Some(loaded), "a kept reader is never expired");
+    }
+
+    /// A writer that gives an ordinary pending slot stores when it gave, and the lease runs from then.
+    #[test]
+    fn a_writer_that_gives_a_pending_slot_stores_when_it_gave() {
+        let newest = Seq::new(1, 9);
+        let slots = Racing::new(Slot::Pending, 40);
+        assert_eq!(look_at(&slots, 0, newest, 100, 1_000), Some(newest));
+        assert_eq!(slots.load(1), 100);
+        assert_eq!(look_at(&slots, 0, newest, 1_099, 1_000), Some(newest));
+        assert_eq!(look_at(&slots, 0, newest, 1_100, 1_000), None, "its lease ran out");
+    }
 
     /// Every state is the word it was, and a held number's epoch is the newest with its low bits that is not past
     /// the newest commit's.

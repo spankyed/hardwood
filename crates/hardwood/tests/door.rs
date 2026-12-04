@@ -182,6 +182,37 @@ fn a_seek_reads_a_few_pages_and_a_walk_reads_them_all() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A kept read is let alone by a writer whose look comes after any lease has run out, where a read is expired by it:
+/// a commit is made while each reads, and then a writer in another process looks, far later and with no lease at all.
+#[test]
+fn a_kept_read_is_not_expired_however_long_it_is_held() {
+    use hardwood_kernel::lockfile::LockFile;
+    use hardwood_kernel::readers;
+    use hardwood_kernel::system::System;
+    let dir = fresh("kept");
+    let db = Db::open(&dir).expect("it opens");
+    let other = Db::open(&dir).expect("it opens again");
+    for kept in [false, true] {
+        db.write(|tx| tx.put(b"t", b"k", b"before")).expect("it is committed");
+        let reading = |snap: &mut hardwood::Snap<'_>| {
+            assert_eq!(snap.get(b"t", b"k")?, Some(b"before".to_vec()));
+            other.write(|tx| tx.put(b"t", b"k", b"after")).expect("it is committed");
+            let mut outside = hardwood_sys::Directory::open(&dir).expect("there");
+            let newest =
+                LockFile::new(outside.shared(LockFile::<hardwood_sys::Words>::WORDS).expect("its memory")).committed();
+            readers::look(&mut outside, 0, newest, u64::MAX - 1, 0).expect("it looks");
+            snap.get(b"t", b"k")
+        };
+        let answer = if kept { db.read_kept(reading) } else { db.read(reading) }.map(|(value, _)| value);
+        match kept {
+            true => assert_eq!(answer, Ok(Some(b"before".to_vec()))),
+            false => assert_eq!(answer, Err(Error::Kernel(hardwood_kernel::commit::Error::Expired))),
+        }
+    }
+    drop((db, other));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A write that says it maintains is told so by the commits a watch reads, with every range it changed; one that does
 /// not is not. And what a maintainer knows an index by: the commit that made its tree.
 #[test]
