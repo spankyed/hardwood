@@ -119,10 +119,10 @@ impl Space {
         }
     }
 
-    /// Take an extent out of what is free and out of what is held out, and out of what is leased: it is the tree's.
+    /// Take an extent out of what is held out: it is the tree's. What else of what held it out is free, unless something
+    /// still leased has it.
     pub fn claim(&mut self, (first, pages): Extent) {
         let end = first + pages;
-        self.leased.retain(|(at, held)| !(*at < end && first < at + held));
         let out: Vec<Extent> = core::mem::take(&mut self.out);
         for (at, held) in out {
             if at < end && first < at + held {
@@ -133,16 +133,6 @@ impl Space {
                     .for_each(|extent| self.give(extent));
             } else {
                 self.out.push((at, held));
-            }
-        }
-        let over: Vec<Extent> = self.free().filter(|&(at, held)| at < end && first < at + held).collect();
-        for (at, held) in over {
-            self.remove(at, held);
-            if at < first {
-                self.insert(at, first - at);
-            }
-            if end < at + held {
-                self.insert(end, at + held - end);
             }
         }
         self.hold_out_again();

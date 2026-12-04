@@ -224,3 +224,57 @@ fn a_long_value_is_lifted_by_its_hash() {
     assert_eq!(lift(b"k", &long), by(1 | 1 << 63, b"k", &hash));
     assert_eq!(lift(b"k", &long[1..]), by(1, b"k", &long[1..]));
 }
+
+/// A commit that links a value and is refused by the system leaves the space as it found it: what it claimed is held out
+/// again, and is free once nothing holds it out.
+#[test]
+fn a_refused_commit_gives_back_what_it_claimed() {
+    use hardwood_format::hash::Blake3;
+    use hardwood_format::leaf::Spill;
+    use hardwood_sim::Refusing;
+    let mut refused = 0;
+    for seed in 0..200_u64 {
+        let mut db = match Db::create(Sim::refusing(Refusing::every_call(seed, 7)), PAGE as u32, WHICH) {
+            Ok(db) => db,
+            Err(_) => continue,
+        };
+        for _ in 0..30 {
+            db.begin().expect("no write is open");
+            let _ = db.put(b"t", b"a", &[1; 100]);
+            if db.commit().is_err() {
+                db.abort().expect("a write is open");
+            }
+        }
+        let bytes = big(4, 9_000);
+        let first = db.leasable(3);
+        let extent = (first, 3);
+        db.hold_out(&[extent]).expect("no write is open");
+        let page = hardwood_format::PageNumber::new(first).expect("a page");
+        let spill = Spill { len: 9_000, page, hash: Blake3::of(&bytes) };
+        let mut written = false;
+        for _ in 0..20 {
+            written = written || db.store_mut().write_spilled(page, &bytes).is_ok();
+        }
+        if !written {
+            continue;
+        }
+        let before = (db.space().free().collect::<Vec<_>>(), db.space().free_and_out());
+        db.begin().expect("no write is open");
+        if db.link(b"v", b"k", spill).is_err() {
+            db.abort().expect("a write is open");
+            continue;
+        }
+        match db.commit() {
+            Ok(_) => continue,
+            Err(_) => {
+                refused += 1;
+                db.abort().expect("a write is open");
+                assert_eq!((db.space().free().collect::<Vec<_>>(), db.space().free_and_out()), before, "seed {seed}");
+                db.hold_out(&[]).expect("no write is open");
+                let free: Vec<(u64, u64)> = db.space().free().collect();
+                assert!(free.iter().any(|(at, pages)| *at <= first && first + 3 <= at + pages), "seed {seed}");
+            }
+        }
+    }
+    assert!(refused > 5, "{refused}");
+}

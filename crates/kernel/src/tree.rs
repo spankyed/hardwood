@@ -2106,12 +2106,9 @@ impl<F: File> Db<F> {
     ///
     /// # Errors
     ///
-    /// [`Error::NoWrite`]; [`Error::NotTheTree`] for a value a cell could hold, which is not one that lies elsewhere;
-    /// [`Error::ValueLacksField`]; and what reading a page can answer. The write is then as it was.
+    /// [`Error::NoWrite`]; [`Error::ValueLacksField`]; and what reading a page can answer. The write is then as it was. A value
+    /// a cell could hold is no value that lies elsewhere, and its commit is refused.
     pub fn link(&mut self, tree: &[u8], key: &[u8], value: Spill) -> Result<bool, Error> {
-        if value.len <= Limits::of(self.store.page_size()).value as u64 || value.len as usize <= LIFTED {
-            return Err(Error::NotTheTree(Malformed::Reserved));
-        }
         let was = self.changing(tree, true, |db, held| {
             if !held.takes(value.len) {
                 return Err(Error::ValueLacksField);
@@ -3073,19 +3070,13 @@ impl<F: File> Db<F> {
         Ok(self.newest())
     }
 
-    /// Take out of what is free the pages of each value a write links, and out of what is held out for a lease, past the end
-    /// given out among them.
+    /// Take out of what is held out the pages of each value a write links: they are the tree's.
     fn claim_links(&mut self, write: &Write) -> Result<(), Error> {
         let size = self.store.page_size() as u64;
         for done in &write.done {
             let Done::Link { value, .. } = done else { continue };
-            let (first, pages) = (value.page.get(), value.len.div_ceil(size));
-            let end = self.store.end();
-            if first + pages > end {
-                self.store.given_out(first + pages)?;
-                self.space.give((end, first + pages - end));
-            }
-            self.space.claim((first, pages));
+            // It is held out, as a lease or as named by a record ahead, which put the end past it.
+            self.space.claim((value.page.get(), value.len.div_ceil(size)));
         }
         Ok(())
     }

@@ -302,3 +302,32 @@ fn a_linked_value_put_again_is_free_in_its_turn() {
     put(&mut one, 1, 2, 10);
     assert!(within(&free(&mut one), &spill));
 }
+
+/// What is leased past the value linked in it is free once the lease ends with the link, and a value too short for a field
+/// the tree keeps a summary of is not linked into it.
+#[test]
+fn what_is_leased_past_a_value_is_free_and_a_field_is_asked_of_it() {
+    let machine = Machine::new();
+    let mut one = made(&machine);
+    put(&mut one, 0, 1, 10);
+    let lease = one.lease(8).expect("it is leased");
+    one.fill(&lease, 0, &value(1, 9_000)).expect("it is filled");
+    let spill = one.sealed(&lease, 9_000).expect("it is sealed");
+    link(&mut one, b"k", spill).expect("it is linked");
+    put(&mut one, 1, 2, 10);
+    // The commit after takes a page of it, at most.
+    let rest = lease.first().get() + 3..lease.first().get() + 8;
+    let free = free(&mut one);
+    let freed = rest.clone().filter(|page| free.iter().any(|(at, pages)| (*at..at + pages).contains(page))).count();
+    assert!(freed >= 4, "{rest:?} of {free:?}");
+    assert_eq!(read(&mut one, b"k"), Some(value(1, 9_000)));
+    // A field past what the value holds.
+    let layout = hardwood_format::catalog::Layout {
+        sum: Some(hardwood_format::catalog::Field { at: 9_000, width: 4 }),
+        ..Default::default()
+    };
+    one.transact(|db| db.create_tree(b"summed", layout)).expect("it is made");
+    let (_, short) = staged(&mut one, 2, 8_000);
+    let refused = one.transact(|db| db.link(b"summed", b"k", short).map(|_| ()));
+    assert_eq!(refused.map(|_| ()), Err(Error::Tree(hardwood_kernel::tree::Error::ValueLacksField)));
+}
