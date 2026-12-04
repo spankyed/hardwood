@@ -264,6 +264,18 @@ impl Tx<'_> {
         Ok(self.tree.drop_tree(tree)?)
     }
 
+    /// Say that this write changes how what it writes is stored and not what it means: a fold or a merge of an index
+    /// (`docs/design.md`, Maintenance commits). Its commit is told so by [`Db::changes`] ([`Ranges::maintains`]), with
+    /// every range it changed, and a watch of what the index answers may pass it over. Nothing holds the write to it:
+    /// what earns it is that the index rebuilt aside answers the same.
+    ///
+    /// # Errors
+    ///
+    /// None the caller can cause.
+    pub fn maintains(&mut self) -> Result<(), Error> {
+        Ok(self.tree.maintains()?)
+    }
+
     /// Take away every key of `tree` in `range`, and say how many there were.
     ///
     /// # Errors
@@ -297,6 +309,18 @@ impl Tx<'_> {
         limit: usize,
     ) -> Result<Vec<Row>, Error> {
         scan(self.tree, At::Writing, tree, range, reverse, limit)
+    }
+
+    /// The commit that made `tree`, as the write has it, if it is there: what an index is known by (`docs/design.md`, The
+    /// maintainer). It goes with the tree when the tree is named again or swapped; a tree made again after a drop is
+    /// another, and one this write made was made by its commit.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn made(&mut self, tree: &[u8]) -> Result<Option<Seq>, Error> {
+        named(tree)?;
+        Ok(self.tree.made(At::Writing, tree)?)
     }
 
     /// How many keys `tree` has, as the write has them.
@@ -434,6 +458,16 @@ impl Snap<'_> {
         limit: usize,
     ) -> Result<Vec<Row>, Error> {
         scan(self.tree, At::Newest, tree, range, reverse, limit)
+    }
+
+    /// The commit that made `tree`, if it is there: what an index is known by. As [`Tx::made`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Snap::get`].
+    pub fn made(&mut self, tree: &[u8]) -> Result<Option<Seq>, Error> {
+        named(tree)?;
+        Ok(self.tree.made(At::Newest, tree)?)
     }
 
     /// How many keys `tree` has: a seek, not a walk.
