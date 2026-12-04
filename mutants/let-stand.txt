@@ -33,6 +33,10 @@ crates/format/src/hash.rs: replace | with ^ in Chunk::node
 crates/format/src/hash.rs: replace | with ^ in Node::root
     why: No node's flags hold ROOT before this sets it, so `|` and `^` give one number.
 
+crates/format/src/head.rs: replace Head<'p>::is_empty -> bool with false
+    why: Equivalent. A head is had only from `Head::read`, which refuses a length a cell could hold, so no head there
+    is is of no bytes.
+
 crates/format/src/leaf.rs: replace << with >>
     why: `1 << 0` and `1 >> 0` are both 1: the flag's value is the same either way.
 
@@ -44,6 +48,40 @@ crates/format/src/leaf.rs: replace | with ^ in Writer<'p>::push
 
 crates/format/src/lib.rs: replace | with ^ in u64_at
     why: The high word is shifted past the low one, so they share no bit and `|` and `^` are one number.
+
+crates/kernel/src/commit.rs: replace << with >>
+    why: Timeout: `SEALED_PIECE` is then `1 >> 20`, zero, so `sealed` reads back pieces of no bytes and never comes to
+    the end of the value. The checks that seal a staged value hang. That is caught in effect; it is listed because a
+    hang is not a failure.
+
+crates/kernel/src/lockfile.rs: replace | with ^ in LockFile<S>::lease
+    why: The entry is the first whose bit is not set (`trailing_ones`), so its bit and `leased` share none and `|` and
+    `^` of them are one number.
+
+crates/kernel/src/readers.rs: replace | with ^ in Slot::read
+    why: `newest & !EPOCH` keeps the top two bits of the epoch and `low` is the low 30, so they share no bit and `|`
+    and `^` of them are one number.
+
+crates/kernel/src/readers.rs: replace | with ^ in Slot::word (x3)
+    why: No two terms share a bit: the place is the low 32 bits, the epoch's 30 bits are above it and below the top
+    two, and GIVEN and HOLDING are the top two. So `|` and `^` of them are one number.
+
+crates/kernel/src/space.rs: replace && with || in Space::claim
+    why: Equivalent. What claim keeps held out it lets back at once all the same: `hold_out_again` gives every extent
+    held out back and holds out again what of the free pages is leased. An extent clear of the claim that the mutant
+    gives back itself is given the same way, and the free pages come out the same.
+
+crates/kernel/src/space.rs: replace < with <= in Space::claim (x2)
+    why: Equivalent, for the reason `&&` with `||` is: an extent held out that only touches the claim is given back
+    whole and held out again, as `hold_out_again` does to it anyway.
+
+crates/kernel/src/space.rs: replace < with <= in Space::hold_out_again (x2)
+    why: A cost. A free extent that only touches a lease is taken out and put back as it was, and an extent of no
+    pages is held out for it, which nothing gives or claims. `most_free` counts it, so what a commit writes of the
+    space may be given room for one more extent than it says, which `most_free` allows: it is at most.
+
+crates/kernel/src/space.rs: replace > with >= in Space::claim
+    why: Equivalent. The parts of no pages it lets through are given, and `give` returns at once for no pages.
 
 crates/kernel/src/store.rs: replace / with * in Store<F>::bit
     why: A cost. Page n's bit is then looked for in word 64n, which is one to one, so no page is believed on
