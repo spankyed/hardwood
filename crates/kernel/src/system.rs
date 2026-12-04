@@ -127,10 +127,10 @@ pub trait File {
         if at.checked_add(len).is_none_or(|end| end > self.len()) {
             return Err(Fault::PastTheEnd { at, len, file: self.len() });
         }
-        let zeros = [0; PIECE];
+        let zeros = alloc::vec![0; ZEROS];
         let mut done = 0;
         while done < len {
-            let now = (len - done).min(PIECE as u64);
+            let now = (len - done).min(ZEROS as u64);
             self.write(at + done, &zeros[..now as usize])?;
             done += now;
         }
@@ -193,6 +193,9 @@ impl<F: File + ?Sized> File for &mut F {
 
 /// How many bytes an answer copies out at a time.
 pub const PIECE: usize = 64;
+
+/// How many zeros [`File::punch`] writes at a time where the system punches no hole.
+const ZEROS: usize = 64 << 10;
 
 /// Why a system refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

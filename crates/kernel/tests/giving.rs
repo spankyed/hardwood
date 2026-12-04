@@ -1,0 +1,252 @@
+//! Giving space back to the system (`docs/design.md`, Giving space back): free pages as many as are given back read as
+//! zeros after and nothing else changes; what waits, and what is leased, is kept; a hole is punched through a lease, so
+//! that a commit made as it is punched is given none of it; and a checkpoint gives back.
+//!
+//! The simulated file punches a hole by writing zeros, and cuts no file short: a cut is checked over the real system
+//! (`crates/hardwood/tests/giving.rs`).
+
+mod between;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use hardwood_format::seq::Seq;
+use hardwood_kernel::commit::{GIVES_BACK, Hold};
+use hardwood_kernel::journal::LEAST;
+use hardwood_kernel::system::{How, Lock, System};
+use hardwood_kernel::tree::At;
+use hardwood_sim::machine::{Machine, Name, Process};
+
+const WHICH: [u8; 16] = *b"a database's own";
+const PAGE: u64 = 4096;
+/// Rows of a large tree, two to a leaf: more pages than a checkpoint gives back.
+const ROWS: u16 = 600;
+/// The fewest pages a large tree has.
+const LARGE: u64 = ROWS as u64 / 2;
+
+fn made(machine: &Machine) -> Hold<Process> {
+    Hold::make(machine.process(), PAGE as u32, WHICH, LEAST, 1).expect("it is made")
+}
+
+fn joined(machine: &Machine) -> Hold<Process> {
+    Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins")
+}
+
+fn put(hold: &mut Hold<Process>, key: u8, with: u8, size: usize) -> Seq {
+    hold.transact(|db| db.put(b"t", &[key], &vec![with; size]).map(|_| ())).expect("it is committed").0
+}
+
+/// A tree of [`ROWS`] rows, each of 1800 bytes of `with`.
+fn large(hold: &mut Hold<Process>, tree: &[u8], with: u8) -> Seq {
+    let (seq, ()) = hold
+        .transact(|db| (0..ROWS).try_for_each(|key| db.put(tree, &key.to_be_bytes(), &[with; 1800]).map(|_| ())))
+        .expect("it is committed");
+    seq
+}
+
+fn drop_tree(hold: &mut Hold<Process>, tree: &[u8]) -> Seq {
+    hold.transact(|db| db.drop_tree(tree).map(|_| ())).expect("it is committed").0
+}
+
+/// Whether a tree reads as [`large`] made it, through a reader of `hold`'s newest commit.
+fn whole(hold: &mut Hold<Process>, tree: &[u8], with: u8) -> bool {
+    let mut reader = hold.read().expect("it starts");
+    is_large(&mut reader, tree, with)
+}
+
+fn is_large(reader: &mut hardwood_kernel::commit::Reader<Process>, tree: &[u8], with: u8) -> bool {
+    let all = (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+    let rows = reader.read(|db| db.scan(At::Newest, tree, &all, false, usize::MAX)).expect("it is read");
+    rows.len() == usize::from(ROWS) && rows.iter().all(|(_, value)| value[..] == [with; 1800])
+}
+
+fn data(machine: &Machine) -> Vec<u8> {
+    machine.bytes(Name::Data).expect("it is there")
+}
+
+/// The free extents of the newest commit.
+fn free(hold: &mut Hold<Process>) -> Vec<(u64, u64)> {
+    hold.catch_up().expect("it follows");
+    hold.tree().space().free_and_out()
+}
+
+/// Whether every page of an extent reads as zeros.
+fn zeros(bytes: &[u8], (first, pages): (u64, u64)) -> bool {
+    bytes[(first * PAGE) as usize..((first + pages) * PAGE) as usize].iter().all(|byte| *byte == 0)
+}
+
+/// A database with two large values and rows around them, the first value then deleted: its pages are free once the
+/// commit after the delete is made, since nothing holds the commits before.
+fn with_a_large_value_freed(machine: &Machine) -> Hold<Process> {
+    let mut hold = made(machine);
+    for key in 0..20 {
+        put(&mut hold, key, 1, 600);
+    }
+    large(&mut hold, b"a", 0xA1);
+    large(&mut hold, b"b", 0xA2);
+    put(&mut hold, 20, 1, 600);
+    drop_tree(&mut hold, b"a");
+    put(&mut hold, 21, 1, 600);
+    hold
+}
+
+/// The free extents as long as `least`, as far as the file goes, and not what is leased: what is given back.
+fn as_long(hold: &mut Hold<Process>, machine: &Machine, least: u64) -> Vec<(u64, u64)> {
+    let file = data(machine).len() as u64 / PAGE;
+    hold.catch_up().expect("it follows");
+    let free: Vec<(u64, u64)> = hold.tree().space().free().collect();
+    free.into_iter()
+        .map(|(first, pages)| (first, pages.min(file.saturating_sub(first))))
+        .filter(|(_, pages)| *pages >= least)
+        .collect()
+}
+
+#[test]
+fn free_pages_as_many_as_are_given_back_read_as_zeros_and_nothing_else_changes() {
+    let machine = Machine::new();
+    let mut hold = with_a_large_value_freed(&machine);
+    let given = as_long(&mut hold, &machine, GIVES_BACK);
+    assert!(given.iter().map(|(_, pages)| pages).sum::<u64>() >= LARGE, "{given:?}");
+    let before = data(&machine);
+    assert!(given.iter().any(|extent| !zeros(&before, *extent)), "what was in them is there before");
+    let pages: u64 = given.iter().map(|(_, pages)| pages).sum();
+    assert_eq!(hold.give_back(GIVES_BACK), Ok(pages));
+    let after = data(&machine);
+    assert_eq!(after.len(), before.len(), "the simulated file is cut short by nothing");
+    for page in 0..after.len() as u64 / PAGE {
+        let range = (page * PAGE) as usize..((page + 1) * PAGE) as usize;
+        let punched = given.iter().any(|(first, pages)| (*first..first + pages).contains(&page));
+        assert!(if punched { zeros(&after, (page, 1)) } else { after[range.clone()] == before[range] }, "page {page}");
+    }
+    assert_eq!(hold.lock_file().leases().count(), 0, "every lease it punched through is ended");
+    assert!(whole(&mut hold, b"b", 0xA2));
+    // What was given back is free still, and used again.
+    assert_eq!(free(&mut hold), {
+        let mut again = with_a_large_value_freed(&Machine::new());
+        free(&mut again)
+    });
+    large(&mut hold, b"c", 0xA3);
+    assert!(whole(&mut hold, b"c", 0xA3) && whole(&mut hold, b"b", 0xA2));
+}
+
+#[test]
+fn fewer_free_pages_together_than_are_given_back_are_left_as_they_are() {
+    let machine = Machine::new();
+    let mut hold = with_a_large_value_freed(&machine);
+    let longest = free(&mut hold).into_iter().map(|(_, pages)| pages).max().expect("something is free");
+    let before = data(&machine);
+    assert_eq!(hold.give_back(longest + 1), Ok(0));
+    assert_eq!(data(&machine), before);
+    assert_eq!(hold.give_back(longest), Ok(longest));
+}
+
+/// Pages a reader holds wait, and are given back once it lets them go and they are free.
+#[test]
+fn what_waits_is_not_given_back_until_nothing_holds_it() {
+    let machine = Machine::new();
+    let mut hold = made(&machine);
+    large(&mut hold, b"a", 0xA1);
+    let mut reader = hold.read().expect("it starts");
+    drop_tree(&mut hold, b"a");
+    for key in 0..4 {
+        put(&mut hold, key, 1, 600);
+    }
+    let pages = |free: &[(u64, u64)]| free.iter().map(|(_, pages)| pages).sum::<u64>();
+    let free_then = pages(&free(&mut hold));
+    hold.give_back(1).expect("it gives back");
+    assert!(is_large(&mut reader, b"a", 0xA1), "what the reader holds is not punched");
+    drop(reader);
+    put(&mut hold, 9, 1, 600);
+    let free_now = as_long(&mut hold, &machine, GIVES_BACK);
+    assert!(pages(&free(&mut hold)) >= free_then + LARGE, "what the reader held is free now");
+    let before = data(&machine);
+    assert!(free_now.iter().any(|extent| !zeros(&before, *extent)));
+    hold.give_back(GIVES_BACK).expect("it gives back");
+    let after = data(&machine);
+    assert!(free_now.iter().all(|extent| zeros(&after, *extent)));
+}
+
+/// What this process or another leases of a free extent is filled outside the lock, and kept: the rest of the extent is
+/// given back.
+#[test]
+fn what_is_leased_is_not_given_back() {
+    let machine = Machine::new();
+    let mut hold = with_a_large_value_freed(&machine);
+    let mut other = joined(&machine);
+    let mine = hold.lease(100).expect("it is leased");
+    let theirs = other.lease(100).expect("it is leased");
+    hold.fill(&mine, 0, &vec![0xB1; 100 * PAGE as usize]).expect("it is filled");
+    other.fill(&theirs, 0, &vec![0xB2; 100 * PAGE as usize]).expect("it is filled");
+    let given = as_long(&mut hold, &machine, GIVES_BACK);
+    hold.give_back(GIVES_BACK).expect("it gives back");
+    let after = data(&machine);
+    for (lease, with) in [(&mine, 0xB1), (&theirs, 0xB2)] {
+        let at = (lease.first().get() * PAGE) as usize;
+        assert!(after[at..at + 100 * PAGE as usize].iter().all(|byte| *byte == with), "{lease:?}");
+    }
+    assert!(given.iter().all(|extent| zeros(&after, *extent)));
+    assert_eq!(hold.lock_file().leases().count(), 2, "the leases it punched through are ended, and none other");
+}
+
+/// Another process commits between any two of the calls of one giving back: what it commits is given none of what is
+/// punched, and reads back whole.
+#[test]
+fn a_commit_made_as_a_hole_is_punched_is_given_none_of_it() {
+    let mut calls = 0;
+    for call in 0.. {
+        let machine = Machine::new();
+        let process = between::process(&machine);
+        let me = process.me();
+        let mut hold = Hold::make(process, PAGE as u32, WHICH, LEAST, 1).expect("it is made");
+        for key in 0..20 {
+            put(&mut hold, key, 1, 600);
+        }
+        large(&mut hold, b"a", 0xA1);
+        put(&mut hold, 20, 1, 600);
+        drop_tree(&mut hold, b"a");
+        put(&mut hold, 21, 1, 600);
+        let other = Rc::new(RefCell::new(joined(&machine)));
+        let (by, committed) = (Rc::clone(&other), Rc::new(std::cell::Cell::new(false)));
+        let said = Rc::clone(&committed);
+        let mut answered = None;
+        let more = between::between(
+            me,
+            call,
+            move || {
+                let mut by = by.borrow_mut();
+                // Where the giving process holds the writer lock, the commit would wait for it.
+                if !by.system().lock(Lock::Writer, How::Exclusive, false).expect("it is asked") {
+                    return;
+                }
+                by.system().unlock(Lock::Writer).expect("it is let go");
+                large(&mut by, b"c", 0xC1);
+                said.set(true);
+            },
+            || answered = Some(hold.give_back(GIVES_BACK)),
+        );
+        assert!(matches!(answered, Some(Ok(_))), "call {call}: {answered:?}");
+        if committed.get() {
+            assert!(whole(&mut other.borrow_mut(), b"c", 0xC1) && whole(&mut hold, b"c", 0xC1), "call {call}");
+            calls += 1;
+        }
+        if !more {
+            break;
+        }
+    }
+    assert!(calls > 4, "{calls}");
+}
+
+/// A checkpoint gives back what is free once it is published; one that does not wait for the writer lock cuts the file
+/// short and punches nothing, since ending the lease of a hole would wait.
+#[test]
+fn a_checkpoint_gives_back_and_one_that_does_not_wait_punches_nothing() {
+    let machine = Machine::new();
+    let mut hold = with_a_large_value_freed(&machine);
+    let given = as_long(&mut hold, &machine, GIVES_BACK);
+    let before = data(&machine);
+    assert!(hold.checkpoint_unless_writing().expect("it is taken").is_some());
+    assert!(given.iter().all(|extent| zeros(&data(&machine), *extent) == zeros(&before, *extent)));
+    put(&mut hold, 22, 1, 600);
+    hold.checkpoint().expect("it is taken");
+    assert!(given.iter().all(|extent| zeros(&data(&machine), *extent)));
+}
