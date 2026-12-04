@@ -288,6 +288,11 @@ pub struct Hold<S: System> {
     /// The generation this process attached under. Once the lock file's has moved, a recovery has run with this
     /// process attached, and it is expired: it neither reads nor writes, and attaches again.
     attached: u64,
+    /// Whether the file, last asked to be cut short, would not be: then the vacuum moves nothing, which no cut would
+    /// give back.
+    refuses_cuts: bool,
+    /// Whether, as the last checkpoint began, a step of the vacuum was to be taken.
+    vacuum_due: bool,
 }
 
 /// How many segments behind its tail the journal is kept for the feed's consumers unless it is set.
@@ -336,6 +341,8 @@ impl<S: System> Hold<S> {
             feed_cap: FEED_CAP,
             oldest_reader: None,
             opened_after,
+            refuses_cuts: false,
+            vacuum_due: false,
             attached,
         };
         hold.begin_epoch(epoch, None)?;
@@ -528,6 +535,8 @@ impl<S: System> Hold<S> {
             feed_cap: FEED_CAP,
             oldest_reader: None,
             opened_after,
+            refuses_cuts: false,
+            vacuum_due: false,
             attached,
         };
         // Joined a session whose sync has failed: the processes are there, and this one recovers it with them. If
@@ -586,6 +595,8 @@ impl<S: System> Hold<S> {
             feed_cap: FEED_CAP,
             oldest_reader: None,
             opened_after,
+            refuses_cuts: false,
+            vacuum_due: false,
             attached,
         })
     }
@@ -1384,10 +1395,12 @@ impl<S: System> Hold<S> {
             if let Some(&(to, _)) = free.last().filter(|(first, pages)| first + pages == end)
                 && end - to >= least
                 && to < file
-                && hold.tree.store_mut().cut(to).is_ok()
             {
-                cut = file - to;
-                file = to;
+                hold.refuses_cuts = hold.tree.store_mut().cut(to).is_err();
+                if !hold.refuses_cuts {
+                    cut = file - to;
+                    file = to;
+                }
             }
             // What is past the file is given back already.
             free.iter_mut().for_each(|(first, pages)| *pages = (*pages).min(file.saturating_sub(*first)));
@@ -1520,6 +1533,7 @@ impl<S: System> Hold<S> {
             let copy = hold.ready()?;
             hold.end_the_gone_s_leases()?;
             hold.write_again(&copy)?;
+            hold.vacuum_due = hold.tree.ceiling().is_some();
             // Before there is a checkpoint nothing is held, and what commits are given meanwhile could be its pages.
             if hold.lock.first_noted() == Seq::NONE {
                 hold.lock.store_first_noted(copy.committed);
@@ -1588,11 +1602,40 @@ impl<S: System> Hold<S> {
                 return Ok(Some(seq));
             }
         }
-        // The checkpoint is published whatever this does, and what it could not give back is free still: what the system
-        // refuses is no error, and a session found ended is.
-        match self.give_back_if(wait, GIVES_BACK) {
-            Err(ended @ (Error::Poisoned | Error::Expired)) => Err(ended),
-            _ => Ok(Some(seq)),
+        // The checkpoint is published whatever these do. A step of the vacuum is a write, which a checkpoint that does not
+        // wait does not take; nor one whose moves no cut would give back. It is taken before what is free is punched, so
+        // that what it writes into is not punched first.
+        if wait
+            && self.vacuum_due
+            && !self.refuses_cuts
+            && let Err(ended @ (Error::Poisoned | Error::Expired | Error::Unknown)) = self.vacuum()
+        {
+            return Err(ended);
+        }
+        // What it could not give back is free still: what the system refuses is no error, and a session found ended is.
+        if let Err(ended @ (Error::Poisoned | Error::Expired)) = self.give_back_if(wait, GIVES_BACK) {
+            return Err(ended);
+        }
+        Ok(Some(seq))
+    }
+
+    /// Take a step of the vacuum ([`Db::vacuum`]) in a commit of its own, which says it maintains and changes nothing a
+    /// key holds, and say how many pages it read to be written again: none if no step was to be taken, or what is free
+    /// below its ceiling did not hold its commit, which is then not made. A checkpoint that waits takes one before it gives
+    /// back.
+    ///
+    /// # Errors
+    ///
+    /// As [`Hold::transact`].
+    pub fn vacuum(&mut self) -> Result<u64, Error> {
+        let step = self.transact(|db| match db.vacuum()? {
+            0 => Err(tree::Error::NoRoom { pages: 0 }),
+            moved => Ok(moved),
+        });
+        match step {
+            Ok((_, moved)) => Ok(moved),
+            Err(Error::Tree(tree::Error::NoRoom { .. })) => Ok(0),
+            Err(refused) => Err(refused),
         }
     }
 

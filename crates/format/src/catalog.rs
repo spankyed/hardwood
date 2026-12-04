@@ -13,7 +13,8 @@
 //! | 59..61, 61 | where in a value the summed field begins, and how many bytes it is: one to eight |
 //! | 62..64, 64 | the same of the field a least and a greatest are kept of: one to sixteen |
 //! | 65 | how many levels the tree has: none if it holds nothing, one if its root is a leaf |
-//! | 66.. | the summary of the whole tree: sixteen bytes of sum if it keeps one, then sixteen of the least and sixteen of the greatest if it keeps those |
+//! | 66..72 | the reach: the highest page anything of the tree lies in, as a branch's entry says of a child. No lower than the root's page, and zero if it holds nothing |
+//! | 72.. | the summary of the whole tree: sixteen bytes of sum if it keeps one, then sixteen of the least and sixteen of the greatest if it keeps those |
 //!
 //! It is what a branch's entry is for a child, said of a root, with what only a tree has: when it was made, when
 //! its root was last put in place whole, and its layout. The layout says which summaries the tree carries and of
@@ -78,6 +79,9 @@ pub struct Entry<'s> {
     pub swapped: Seq,
     /// How many levels the tree has: none if it has no root, one if its root is a leaf.
     pub height: u8,
+    /// The highest page anything of the tree lies in: its pages and the pages of its keys and values that go on
+    /// elsewhere. No lower than the root's page, and zero if it has no root.
+    pub reach: PageNumber,
     /// How many keys the tree holds.
     pub count: u64,
     /// The tree's content hash.
@@ -95,7 +99,7 @@ const LEAST_AND_GREATEST: u8 = 1 << 1;
 
 impl<'s> Entry<'s> {
     /// How many bytes one is before its summary.
-    pub const FIXED: usize = 66;
+    pub const FIXED: usize = 72;
 
     /// The most bytes one is.
     pub const MOST: usize = Entry::FIXED + SUMMARY;
@@ -109,9 +113,9 @@ impl<'s> Entry<'s> {
     /// Whether it is one a catalog may hold, and written the one way it can be.
     fn is_one(&self) -> bool {
         let rooted = match self.root {
-            Some((page, ..)) => page.get() > 0 && self.count > 0 && self.height > 0,
+            Some((page, ..)) => page.get() > 0 && self.count > 0 && self.height > 0 && self.reach >= page,
             None => {
-                let nothing = self.count == 0 && self.height == 0 && self.hash == [0; 16];
+                let nothing = self.count == 0 && self.height == 0 && self.hash == [0; 16] && self.reach.get() == 0;
                 nothing && self.summary.iter().all(|byte| *byte == 0)
             }
         };
@@ -149,6 +153,7 @@ impl<'s> Entry<'s> {
             }
         }
         into[65] = self.height;
+        into[66..72].copy_from_slice(&self.reach.to_bytes());
         into[Entry::FIXED..].copy_from_slice(self.summary);
         Ok(needs)
     }
@@ -160,7 +165,7 @@ impl<'s> Entry<'s> {
     /// [`Malformed::TooShort`] for fewer bytes than an entry has before its summary; [`Malformed::Reserved`] for
     /// what no entry says: a flag there is not, a field of a width it may not be or said of a summary the tree
     /// does not keep, a summary not of the width the layout gives, a root with no keys or no height, or keys or
-    /// a height with no root.
+    /// a height or a reach with no root, a reach lower than the root.
     pub fn read(from: &'s [u8]) -> Result<Entry<'s>, Malformed> {
         let (needs, has) = (Entry::FIXED, from.len());
         let fixed = from.get(..needs).ok_or(Malformed::TooShort { needs, has })?;
@@ -186,10 +191,13 @@ impl<'s> Entry<'s> {
         }
         let mut hash = [0; 16];
         hash.copy_from_slice(&fixed[34..50]);
+        let mut reach = [0; PageNumber::BYTES];
+        reach.copy_from_slice(&fixed[66..72]);
         let entry = Entry {
             root: (page.get() > 0).then_some(rooted),
             swapped: Seq::from_bytes(u64_at(fixed, 18).to_le_bytes()),
             height: fixed[65],
+            reach: PageNumber::from_bytes(reach),
             count: u64_at(fixed, 26),
             hash,
             created: Seq::from_bytes(u64_at(fixed, 50).to_le_bytes()),
@@ -221,6 +229,7 @@ mod tests {
             root: Some((PageNumber::new(0x0A0B_0C0D_0E0F).expect("it is within 48 bits"), 0x1122_3344, Seq::new(2, 9))),
             swapped: Seq::new(2, 3),
             height: 3,
+            reach: PageNumber::new(0x0A0B_0C0D_0F00).expect("it is within 48 bits"),
             count: 0x0102_0304_0506_0708,
             hash: [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF],
             created: Seq::new(1, 1),
@@ -234,7 +243,7 @@ mod tests {
 
     /// A tree with a root and both summaries, byte for byte, before its forty-eight bytes of summary.
     #[rustfmt::skip]
-    const GOLDEN: [u8; 66] = [
+    const GOLDEN: [u8; 72] = [
         0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A,             // the root's page
         0x44, 0x33, 0x22, 0x11,                         // its checksum
         9, 0, 0, 0, 2, 0, 0, 0,                         // its stamp: place 9 of epoch 2
@@ -247,17 +256,18 @@ mod tests {
         0x02, 0x01, 8,                                  // the sum is of eight bytes at 0x0102
         0x04, 0x03, 16,                                 // the other of sixteen at 0x0304
         3,                                              // three levels
+        0x00, 0x0F, 0x0D, 0x0C, 0x0B, 0x0A,             // the highest page anything of it lies in
     ];
 
     #[test]
     fn the_bytes_of_a_catalog_entry() {
         let entry = rooted();
         let mut bytes = [0xEE; Entry::MOST];
-        assert_eq!(entry.write(&mut bytes), Ok(114));
-        assert_eq!(bytes[..66], GOLDEN);
-        assert_eq!(bytes[66..], SUMMARY);
+        assert_eq!(entry.write(&mut bytes), Ok(120));
+        assert_eq!(bytes[..72], GOLDEN);
+        assert_eq!(bytes[72..], SUMMARY);
         assert_eq!(Entry::read(&bytes), Ok(entry));
-        assert_eq!(entry.write(&mut bytes[..113]), Err(Malformed::TooShort { needs: 114, has: 113 }));
+        assert_eq!(entry.write(&mut bytes[..119]), Err(Malformed::TooShort { needs: 120, has: 119 }));
     }
 
     #[test]
@@ -266,14 +276,15 @@ mod tests {
             root: None,
             swapped: Seq::NONE,
             height: 0,
+            reach: PageNumber::new(0).expect("it is within 48 bits"),
             count: 0,
             hash: [0; 16],
             created: Seq::new(1, 7),
             layout: Layout::default(),
             summary: &[],
         };
-        let mut bytes = [0xEE; 66];
-        assert_eq!(empty.write(&mut bytes), Ok(66));
+        let mut bytes = [0xEE; 72];
+        assert_eq!(empty.write(&mut bytes), Ok(72));
         assert!(
             bytes[..50].iter().all(|byte| *byte == 0) && bytes[50] == 7 && bytes[58..].iter().all(|byte| *byte == 0)
         );
@@ -281,21 +292,25 @@ mod tests {
         // With a summary kept, of nothing: zeros of its width.
         let layout = Layout { sum: Some(Field { at: 0, width: 4 }), least_and_greatest: None };
         let summed = Entry { layout, summary: &[0; 16], ..empty };
-        let mut bytes = [0xEE; 82];
-        assert_eq!(summed.write(&mut bytes), Ok(82));
+        let mut bytes = [0xEE; 88];
+        assert_eq!(summed.write(&mut bytes), Ok(88));
         assert_eq!(Entry::read(&bytes), Ok(summed));
     }
 
     #[test]
     fn what_is_no_entry_is_not_written() {
         let entry = rooted();
-        let empty = Entry { root: None, height: 0, count: 0, hash: [0; 16], summary: &[0; 48], ..entry };
+        let zero = PageNumber::new(0).expect("it is within 48 bits");
+        let empty = Entry { root: None, height: 0, reach: zero, count: 0, hash: [0; 16], summary: &[0; 48], ..entry };
+        let below = PageNumber::new(0x0A0B_0C0D_0E0E).expect("it is within 48 bits");
         let wide = Layout { sum: Some(Field { at: 0, width: 9 }), ..entry.layout };
         let none = Layout { least_and_greatest: Some(Field { at: 0, width: 0 }), ..entry.layout };
         let no_entries = [
             ("a root with no keys", Entry { count: 0, ..entry }),
             ("a root with no height", Entry { height: 0, ..entry }),
             ("a height with no root", Entry { height: 1, ..empty }),
+            ("a reach with no root", Entry { reach: below, ..empty }),
+            ("a reach lower than the root", Entry { reach: below, ..entry }),
             ("keys with no root", Entry { count: 1, ..empty }),
             ("a hash of something with no root", Entry { hash: [1; 16], ..empty }),
             ("a summary of something with no root", Entry { summary: &SUMMARY, ..empty }),
@@ -308,12 +323,12 @@ mod tests {
             assert_eq!(no_entry.write(&mut bytes), Err(Malformed::Reserved), "{what}");
             assert!(bytes.iter().all(|byte| *byte == 0xEE), "{what}");
         }
-        assert_eq!(empty.write(&mut bytes), Ok(114));
+        assert_eq!(empty.write(&mut bytes), Ok(120));
     }
 
     #[test]
     fn what_is_no_entry_is_refused_when_read() {
-        let mut golden = [0; 114];
+        let mut golden = [0; 120];
         rooted().write(&mut golden).expect("it is one");
         let with = |at: usize, byte: u8| {
             let mut bytes = golden;
@@ -326,35 +341,43 @@ mod tests {
             ("a summed field of nine bytes", 61, 9),
             ("a field of no bytes", 64, 0),
             ("a field said of a summary the tree does not keep", 58, 1),
+            ("a reach lower than the root", 67, 0x0E),
         ];
         for (what, at, byte) in refused {
             assert_eq!(Entry::read(&with(at, byte)), Err(Malformed::Reserved), "{what}");
         }
-        assert_eq!(Entry::read(&golden[..113]), Err(Malformed::Reserved), "a summary of another width");
-        assert_eq!(Entry::read(&golden[..65]), Err(Malformed::TooShort { needs: 66, has: 65 }));
-        // A root's page of zero with a checksum, and with keys.
+        assert_eq!(Entry::read(&golden[..119]), Err(Malformed::Reserved), "a summary of another width");
+        assert_eq!(Entry::read(&golden[..71]), Err(Malformed::TooShort { needs: 72, has: 71 }));
+        // A root's page of zero with a checksum, and with keys, and with a reach.
         let mut unrooted = golden;
         unrooted[..6].fill(0);
         assert_eq!(Entry::read(&unrooted), Err(Malformed::Reserved));
         unrooted[6..18].fill(0);
         assert_eq!(Entry::read(&unrooted), Err(Malformed::Reserved));
+        unrooted[26..34].fill(0);
+        unrooted[34..50].fill(0);
+        unrooted[65] = 0;
+        unrooted[72..].fill(0);
+        assert_eq!(Entry::read(&unrooted), Err(Malformed::Reserved), "a reach with no root");
+        unrooted[66..72].fill(0);
+        assert!(Entry::read(&unrooted).is_ok(), "and with none, it is a tree that holds nothing");
     }
 
     /// Every byte of an entry made every value it can be: what is read is an entry that writes back to the same
     /// bytes, or a reason.
     #[test]
     fn what_is_read_as_an_entry_is_written_as_the_bytes_it_was_read_from() {
-        let mut golden = [0; 114];
+        let mut golden = [0; 120];
         rooted().write(&mut golden).expect("it is one");
         let (mut entries, mut refused) = (0, 0);
-        for at in 0..114 {
+        for at in 0..120 {
             for byte in 0..=255u8 {
                 let mut bytes = golden;
                 bytes[at] = byte;
                 match Entry::read(&bytes) {
                     Ok(entry) => {
-                        let mut again = [0xEE; 114];
-                        assert_eq!(entry.write(&mut again), Ok(114));
+                        let mut again = [0xEE; 120];
+                        assert_eq!(entry.write(&mut again), Ok(120));
                         assert_eq!(again, bytes, "{at} {byte}");
                         entries += 1;
                     }

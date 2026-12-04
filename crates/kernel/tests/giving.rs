@@ -246,7 +246,8 @@ fn a_commit_made_as_a_hole_is_punched_is_given_none_of_it() {
 }
 
 /// A checkpoint gives back what is free once it is published; one that does not wait for the writer lock cuts the file
-/// short and punches nothing, since ending the lease of a hole would wait.
+/// short and punches nothing, since ending the lease of a hole would wait. What is given back is what is free after the
+/// step of the vacuum the checkpoint takes first, which may write into some of it.
 #[test]
 fn a_checkpoint_gives_back_and_one_that_does_not_wait_punches_nothing() {
     let machine = Machine::new();
@@ -257,7 +258,8 @@ fn a_checkpoint_gives_back_and_one_that_does_not_wait_punches_nothing() {
     assert!(given.iter().all(|extent| zeros(&data(&machine), *extent) == zeros(&before, *extent)));
     put(&mut hold, 22, 1, 600);
     hold.checkpoint().expect("it is taken");
-    assert!(given.iter().all(|extent| zeros(&data(&machine), *extent)));
+    let given = as_long(&mut hold, &machine, GIVES_BACK);
+    assert!(!given.is_empty() && given.iter().all(|extent| zeros(&data(&machine), *extent)), "{given:?}");
 }
 
 /// A checkpoint that does not wait never waits for the writer lock, whichever of its calls another process takes it

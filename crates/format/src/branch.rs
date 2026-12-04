@@ -24,6 +24,7 @@
 //! | 8 | the interval stamp: the commit that last changed which keys this entry covers |
 //! | 8 | how many keys are under the child |
 //! | 16 | the content hash of everything under the child |
+//! | 6 bytes | the reach: the highest page anything under the child lies in, its pages and the pages its keys and values are in when they go on elsewhere. No lower than the child's page |
 //! | then | the summary of everything under the child, of the width the page says |
 //!
 //! An entry covers the keys from its separator up to the next entry's. **The first separator is a fence**: it is
@@ -36,6 +37,11 @@
 //! **Why every entry carries a count and a content hash.** They are not for reads. A range delete cuts whole
 //! subtrees without visiting them, and has to say how many keys went and take what they hashed to out of the
 //! tree's total; a drop needs the same. It has those from the entries of what it cut.
+//!
+//! **Why every entry carries a reach.** A vacuum moves what lies past a page into free pages below it. A page of
+//! the tree is found from its parent, but a key or value that goes on elsewhere is found only from the leaf or
+//! branch that holds it. With the reach, what lies at or past a page is found by going down into only the entries
+//! that reach it.
 //!
 //! What a summary's bytes mean is the tree's layout, in its catalog entry. Here they are bytes of one width for
 //! the whole page, so that a page can be read with nothing but itself.
@@ -109,6 +115,9 @@ pub struct Entry<'p> {
     pub key: Part<'p>,
     /// The child it leads to.
     pub child: Child,
+    /// The highest page anything under the child lies in: the child's own pages and the pages of its keys and
+    /// values that go on elsewhere. No lower than the child's page.
+    pub reach: PageNumber,
     /// The summary of everything under the child.
     pub summary: &'p [u8],
 }
@@ -117,7 +126,7 @@ impl Entry<'_> {
     /// How many bytes of a page it takes, its slot included.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        2 + ENTRY + self.key.bytes() + Child::BYTES + self.summary.len()
+        2 + ENTRY + self.key.bytes() + Child::BYTES + PageNumber::BYTES + self.summary.len()
     }
 }
 
@@ -126,8 +135,8 @@ impl Entry<'_> {
 pub enum Refused {
     /// The page has no room for it.
     Full,
-    /// Its separator is not one an entry may hold, its summary is not of the page's width, or its child is the
-    /// file's first page.
+    /// Its separator is not one an entry may hold, its summary is not of the page's width, its child is the file's
+    /// first page, or it reaches lower than its child.
     NotAnEntry,
     /// The prefix is longer than a prefix may be.
     PrefixTooLong,
@@ -183,7 +192,8 @@ impl<'p> Writer<'p> {
     pub fn push(&mut self, entry: &Entry<'_>) -> Result<(), Refused> {
         let is_one = Limits::of(self.page.len()).takes_key(&entry.key)
             && entry.summary.len() == self.summary
-            && entry.child.page.get() > 0;
+            && entry.child.page.get() > 0
+            && entry.reach >= entry.child.page;
         if !is_one {
             return Err(Refused::NotAnEntry);
         }
@@ -203,6 +213,8 @@ impl<'p> Writer<'p> {
         }
         entry.child.write(&mut self.page[at..at + Child::BYTES]);
         at += Child::BYTES;
+        self.page[at..at + PageNumber::BYTES].copy_from_slice(&entry.reach.to_bytes());
+        at += PageNumber::BYTES;
         self.page[at..at + self.summary].copy_from_slice(entry.summary);
         let slot = PREFIX + self.prefix + 2 * self.entries;
         self.page[slot..slot + 2].copy_from_slice(&(begins as u16).to_le_bytes());
@@ -333,7 +345,7 @@ impl<'p> Branch<'p> {
     /// the slots; [`Malformed::OverLimit`] if it holds more of a separator than an entry may;
     /// [`Malformed::Reserved`] if it says what no entry says: a flag there is not, a separator that goes on from
     /// an entry not full of it, a spill of no bytes or in the file's first page, a child that is the file's first
-    /// page.
+    /// page, a reach lower than the child.
     pub fn entry(&self, nth: usize) -> Result<Entry<'p>, Malformed> {
         let page = self.page;
         if nth >= self.len() {
@@ -367,11 +379,14 @@ impl<'p> Branch<'p> {
         let child = page.get(at..at + Child::BYTES).and_then(|child| child.first_chunk());
         let child = Child::read(child.ok_or(Malformed::OutOfPage)?);
         at += Child::BYTES;
+        let reach = page.get(at..at + PageNumber::BYTES).and_then(|reach| reach.first_chunk());
+        let reach = PageNumber::from_bytes(*reach.ok_or(Malformed::OutOfPage)?);
+        at += PageNumber::BYTES;
         let summary = page.get(at..at + self.summary).ok_or(Malformed::OutOfPage)?;
-        if !limits.takes_key(&key) || child.page.get() == 0 {
+        if !limits.takes_key(&key) || child.page.get() == 0 || reach < child.page {
             return Err(Malformed::Reserved);
         }
-        Ok(Entry { key, child, summary })
+        Ok(Entry { key, child, reach, summary })
     }
 }
 
@@ -405,8 +420,15 @@ mod tests {
         hash: [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF],
     };
 
-    /// A page of 137 bytes, which no file has, so that all of it can be read here.
-    const PAGE: usize = 137;
+    /// How far each reaches.
+    const LOWER_REACH: PageNumber = page(9);
+    const UPPER_REACH: PageNumber = page(0x0A0B_0C0D_0F00);
+    /// The highest page there is, and one below the lower child.
+    const HIGHEST: PageNumber = page((1 << 48) - 1);
+    const BELOW_LOWER: PageNumber = page(6);
+
+    /// A page of 149 bytes, which no file has, so that all of it can be read here.
+    const PAGE: usize = 149;
 
     /// A branch of two entries whose separators begin `k:`, each with two bytes of summary. The first has no more
     /// separator than that, and the second's is `k:m`.
@@ -417,7 +439,7 @@ mod tests {
         5, 0, 0, 0, 1, 0, 0, 0,             // written by place 5 of epoch 1
         2, 0, 2, 0,                         // a prefix of two bytes, two bytes of summary an entry, a zero
         b'k', b':',
-        82, 0, 26, 0,                       // the entries begin at 82 and at 26
+        88, 0, 26, 0,                       // the entries begin at 88 and at 26
         // at 26, the second entry: one byte of separator, all of it
         0, 1, 0, b'm',
         0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A, // its child's page
@@ -427,8 +449,9 @@ mod tests {
         0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // how many keys are under it
         0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, // their content hash
         0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF,
+        0x00, 0x0F, 0x0D, 0x0C, 0x0B, 0x0A, // the highest page under it
         0xD3, 0xD4,                         // and their summary
-        // at 82, the first entry: no separator past the prefix
+        // at 88, the first entry: no separator past the prefix
         0, 0, 0,
         7, 0, 0, 0, 0, 0,
         0x44, 0x33, 0x22, 0x11,
@@ -437,11 +460,12 @@ mod tests {
         0x2C, 0x01, 0, 0, 0, 0, 0, 0,
         0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
         0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF,
+        9, 0, 0, 0, 0, 0,
         0xD1, 0xD2,
     ];
 
     /// The checksum of that page.
-    const SUM: u32 = 0x9F01_6E44;
+    const SUM: u32 = 0x7755_DA25;
 
     fn golden() -> [u8; PAGE] {
         let mut page = GOLDEN;
@@ -450,8 +474,8 @@ mod tests {
     }
 
     fn entries() -> [Entry<'static>; 2] {
-        let first = Entry { key: Part::whole(b""), child: LOWER, summary: &[0xD1, 0xD2] };
-        [first, Entry { key: Part::whole(b"m"), child: UPPER, summary: &[0xD3, 0xD4] }]
+        let first = Entry { key: Part::whole(b""), child: LOWER, reach: LOWER_REACH, summary: &[0xD1, 0xD2] };
+        [first, Entry { key: Part::whole(b"m"), child: UPPER, reach: UPPER_REACH, summary: &[0xD3, 0xD4] }]
     }
 
     /// As a leaf: a branch is whole only as the writer lays it.
@@ -460,7 +484,8 @@ mod tests {
         let mut page = [0xEE; 4096];
         let mut writer = Writer::new(&mut page, Seq::new(1, 5), b"k:", 2).expect("it has room");
         for key in [&b""[..], b"m", b"t"] {
-            writer.push(&Entry { key: Part::whole(key), child: LOWER, summary: &[0xD1, 0xD2] }).expect("it has room");
+            let entry = Entry { key: Part::whole(key), child: LOWER, reach: LOWER_REACH, summary: &[0xD1, 0xD2] };
+            writer.push(&entry).expect("it has room");
         }
         writer.finish();
         assert!(Branch::whole(&page).is_ok());
@@ -517,7 +542,7 @@ mod tests {
             let limits = Limits::of(size);
             let mut writer = Writer::new(page, Seq::NONE, &long[..limits.prefix], 255).expect("it has room");
             let key = Part { here: &long[..limits.key], rest: Some(ELSEWHERE) };
-            let most = Entry { key, child: UPPER, summary: &long[..255] };
+            let most = Entry { key, child: UPPER, reach: HIGHEST, summary: &long[..255] };
             for _ in 0..2 {
                 writer.push(&most).expect("two fit");
             }
@@ -530,26 +555,32 @@ mod tests {
     #[test]
     fn what_is_no_entry_is_refused_and_so_is_one_there_is_no_room_for() {
         let mut page = [0; PAGE];
-        let long = [7u8; 18];
+        let long = [7u8; 19];
         assert_eq!(Writer::new(&mut page, Seq::NONE, &long, 0).err(), Some(Refused::PrefixTooLong));
         assert_eq!(Writer::new(&mut [0; 21], Seq::NONE, b"", 0).err(), Some(Refused::Full));
         let mut writer = Writer::new(&mut page, Seq::NONE, b"", 2).expect("it has room");
         let summary: &[u8] = &[1, 2];
         let rest = Some(ELSEWHERE);
         let header = Child { page: page_zero(), ..LOWER };
+        let reach = LOWER_REACH;
+        let k = Part::whole(b"k");
         let no_entries = [
-            ("more of a separator than an entry may hold", Entry { key: Part::whole(&long), child: LOWER, summary }),
+            (
+                "more of a separator than an entry may hold",
+                Entry { key: Part::whole(&long), child: LOWER, reach, summary },
+            ),
             (
                 "a separator that goes on from an entry not full of it",
-                Entry { key: Part { here: b"k", rest }, child: LOWER, summary },
+                Entry { key: Part { here: b"k", rest }, child: LOWER, reach, summary },
             ),
-            ("a summary of another width", Entry { key: Part::whole(b"k"), child: LOWER, summary: &[1] }),
-            ("a child that is the file's first page", Entry { key: Part::whole(b"k"), child: header, summary }),
+            ("a summary of another width", Entry { key: k, child: LOWER, reach, summary: &[1] }),
+            ("a child that is the file's first page", Entry { key: k, child: header, reach, summary }),
+            ("a reach lower than the child", Entry { key: k, child: LOWER, reach: BELOW_LOWER, summary }),
         ];
         for (what, no_entry) in no_entries {
             assert_eq!(writer.push(&no_entry), Err(Refused::NotAnEntry), "{what}");
         }
-        let one = Entry { key: Part::whole(b"k"), child: LOWER, summary };
+        let one = Entry { key: k, child: LOWER, reach, summary };
         let room = writer.room();
         writer.push(&one).expect("it has room");
         writer.push(&one).expect("it has room");
@@ -577,18 +608,19 @@ mod tests {
             sealed(page)
         };
         assert_eq!(Branch::open(&with(0, 1)).err(), Some(Malformed::NotA(Kind::Branch)));
-        assert_eq!(Branch::open(&with(16, 18)).err(), Some(Malformed::OverLimit));
+        assert_eq!(Branch::open(&with(16, 19)).err(), Some(Malformed::OverLimit));
         assert_eq!(Branch::open(&with(19, 1)).err(), Some(Malformed::Reserved));
         assert_eq!(Branch::open(&with(2, 80)).err(), Some(Malformed::OutOfPage));
         let refused = [
             ("a slot that points into the slots", 22, 25, 0, Malformed::OutOfPage),
             ("a slot that points past the page", 22, PAGE as u8, 0, Malformed::OutOfPage),
-            ("an entry that runs off the end", 83, 9, 0, Malformed::OutOfPage),
+            ("an entry that runs off the end", 89, 9, 0, Malformed::OutOfPage),
             ("a summary wider than what is left", 18, 3, 0, Malformed::OutOfPage),
-            ("more of a separator than an entry may hold", 27, 18, 1, Malformed::OverLimit),
-            ("a flag there is not", 82, 2, 0, Malformed::Reserved),
+            ("more of a separator than an entry may hold", 27, 19, 1, Malformed::OverLimit),
+            ("a flag there is not", 88, 2, 0, Malformed::Reserved),
             ("a separator that goes on from an entry not full of it", 26, 1, 1, Malformed::Reserved),
-            ("a child that is the file's first page", 85, 0, 0, Malformed::Reserved),
+            ("a child that is the file's first page", 91, 0, 0, Malformed::Reserved),
+            ("a reach lower than the child", 141, 6, 0, Malformed::Reserved),
         ];
         for (what, at, byte, nth, why) in refused {
             let page = with(at, byte);
@@ -622,7 +654,9 @@ mod tests {
                     match entry {
                         Ok(entry) => {
                             entries += 1;
-                            let is_one = Limits::of(PAGE).takes_key(&entry.key) && entry.child.page.get() > 0;
+                            let is_one = Limits::of(PAGE).takes_key(&entry.key)
+                                && entry.child.page.get() > 0
+                                && entry.reach >= entry.child.page;
                             assert!(is_one && entry.summary.len() == branch.summary());
                         }
                         Err(_) => refused += 1,

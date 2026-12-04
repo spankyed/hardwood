@@ -75,7 +75,8 @@ fn a_branch() -> Vec<u8> {
             hash: [0x33; 16],
         };
         let summary = (1000 * nth as u128).to_le_bytes();
-        writer.push(&branch::Entry { key: Part::whole(key), child, summary: &summary }).expect("the entry fits");
+        let reach = page_number(5 + nth as u64);
+        writer.push(&branch::Entry { key: Part::whole(key), child, reach, summary: &summary }).expect("the entry fits");
     }
     writer.finish();
     page

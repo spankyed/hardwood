@@ -48,16 +48,17 @@ fn a_catalog_entry_whose_root_is_page_zero_is_not_written() {
         root,
         swapped: Seq::NONE,
         height: 1,
+        reach: PageNumber::new(1).expect("a page number"),
         count: 1,
         hash: [1; 16],
         created: Seq::new(1, 1),
         layout: Layout::default(),
         summary: &[],
     };
-    assert_eq!(entry.write(&mut [0; 66]), Err(Malformed::Reserved));
+    assert_eq!(entry.write(&mut [0; 72]), Err(Malformed::Reserved));
     let at_one =
         catalog::Entry { root: root.map(|(_, sum, seq)| (PageNumber::new(1).expect("one"), sum, seq)), ..entry };
-    assert_eq!(at_one.write(&mut [0; 66]), Ok(66));
+    assert_eq!(at_one.write(&mut [0; 72]), Ok(72));
 }
 
 /// Every way bytes can be wrong says what it is, so that an error a caller sees can be read.
