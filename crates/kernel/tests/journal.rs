@@ -331,6 +331,44 @@ fn a_journal_whose_segments_are_not_its_own_or_not_whole_is_refused() {
     // Its header saying another number.
     middle.write(0, &Segment { database: WHICH, number: 5 }.to_bytes()).expect("it is written");
     assert_eq!(Journal::open(&mut process, WHICH, LEAST).map(|_| ()), Err(Error::Misnumbered { number: 1, says: 5 }));
+    // The highest, its header damaged with records in it, or whole and of another version with none: it was made, and is
+    // not passed over as one whose making was cut short.
+    middle.write(0, &Segment { database: WHICH, number: 1 }.to_bytes()).expect("it is written");
+    let highest = journal.tail().segment;
+    let mut last = process.segment(highest, false).expect("the system answers").expect("it is there");
+    let whole = Segment { database: WHICH, number: highest }.to_bytes();
+    for at in 0..whole.len() {
+        let mut damaged = whole;
+        damaged[at] ^= 0x10;
+        last.write(0, &damaged).expect("it is written");
+        let opened = Journal::open(&mut process, WHICH, LEAST).map(|_| ());
+        assert!(matches!(opened, Err(Error::Segment { number, .. }) if number == highest), "byte {at}: {opened:?}");
+    }
+    last.write(0, &[0; Segment::BYTES]).expect("it is written");
+    assert!(matches!(Journal::open(&mut process, WHICH, LEAST), Err(Error::Segment { .. })));
+    last.write(0, &whole).expect("it is written");
+    assert!(Journal::open(&mut process, WHICH, LEAST).is_ok());
+    let next = highest + 1;
+    let mut made = process.segment(next, true).expect("the system answers").expect("it is made");
+    made.grow(LEAST).expect("it grows");
+    let mut other = Segment { database: WHICH, number: next }.to_bytes();
+    for (at, to) in [(8, 9), (12, 1)] {
+        let was = other[at];
+        other[at] = to;
+        let checksum = hardwood_format::hash::crc32c(0, &other[..40]).to_le_bytes();
+        other[40..].copy_from_slice(&checksum);
+        made.write(0, &other).expect("it is written");
+        let opened = Journal::open(&mut process, WHICH, LEAST).map(|_| ());
+        assert!(matches!(opened, Err(Error::Segment { number, .. }) if number == next), "byte {at}: {opened:?}");
+        other[at] = was;
+    }
+    // Its header torn and nothing in it, it was cut short.
+    made.write(0, &[0x5A; 20]).expect("it is written");
+    made.write(20, &[0; 24]).expect("it is written");
+    assert!(Journal::open(&mut process, WHICH, LEAST).is_ok());
+    // One that is not the highest was used, though its header and its first record read as zeros.
+    middle.write(0, &[0; Segment::BYTES + 64]).expect("it is written");
+    assert!(matches!(Journal::open(&mut process, WHICH, LEAST), Err(Error::Segment { number: 1, .. })));
     // A segment whose header is only cut short is not read when it is the only one, nor any record in it.
     let machine = Machine::new();
     let mut process = machine.process();

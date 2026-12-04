@@ -287,8 +287,15 @@ impl<S: System> Hold<S> {
         // next maker writes over, with a segment it makes again. Nothing is committed before the header is on the
         // medium, since the epoch commit comes after this returns.
         // Under the recovery lock, so a second maker waits; and nothing is touched if a maker before has finished.
-        if Db::open(system.data()?).is_ok() {
-            return Err(Error::Tree(tree::Error::Store(store::Error::NotEmpty)));
+        match Db::open(system.data()?) {
+            Ok(_) => return Err(Error::Tree(tree::Error::Store(store::Error::NotEmpty))),
+            Err(tree::Error::Store(store::Error::NotYetMade)) => {}
+            // Something is there, of another version or damaged: it is not made over.
+            Err(refused) => return Err(refused.into()),
+        }
+        // Nothing is written into a journal before its data file has a header.
+        if let Some(number) = Journal::used(system)? {
+            return Err(Error::Journal(journal::Error::Used(number)));
         }
         let journal = Journal::make(system, database, segment)?;
         let mut tree = Db::create(system.data()?, page_size, database)?;
