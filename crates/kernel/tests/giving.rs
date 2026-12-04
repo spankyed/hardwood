@@ -251,6 +251,46 @@ fn a_checkpoint_gives_back_and_one_that_does_not_wait_punches_nothing() {
     assert!(given.iter().all(|extent| zeros(&data(&machine), *extent)));
 }
 
+/// A checkpoint that does not wait never waits for the writer lock, whichever of its calls another process takes it
+/// before.
+#[test]
+fn a_checkpoint_that_does_not_wait_never_waits_whenever_another_takes_the_lock() {
+    let mut calls = 0;
+    for call in 0.. {
+        let machine = Machine::new();
+        let process = between::process(&machine);
+        let me = process.me();
+        let mut hold = Hold::make(process, PAGE as u32, WHICH, LEAST, 1).expect("it is made");
+        for key in 0..20u8 {
+            put(&mut hold, key, 1, 600);
+        }
+        let other = Rc::new(RefCell::new(joined(&machine)));
+        let by = Rc::clone(&other);
+        let taken = Rc::new(std::cell::Cell::new(false));
+        let said = Rc::clone(&taken);
+        let mut answered = None;
+        let more = between::between(
+            me,
+            call,
+            move || {
+                if by.borrow_mut().system().lock(Lock::Writer, How::Exclusive, false).expect("it is asked") {
+                    said.set(true);
+                }
+            },
+            || answered = Some(hold.checkpoint_unless_writing()),
+        );
+        assert!(matches!(answered, Some(Ok(_))), "call {call}: {answered:?}");
+        if taken.get() {
+            other.borrow_mut().system().unlock(Lock::Writer).expect("it is let go");
+            calls += 1;
+        }
+        if !more {
+            break;
+        }
+    }
+    assert!(calls > 4, "{calls}");
+}
+
 /// With more free extents than half the lease entries, the largest are punched, the lowest first of those as large:
 /// as many as half the entries, less those leased already.
 #[test]
