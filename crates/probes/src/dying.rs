@@ -123,6 +123,16 @@ impl<F: File> File for DyingFile<F> {
         self.inner.grow(len)
     }
 
+    fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
+        self.calls.call();
+        self.inner.punch(at, len)
+    }
+
+    fn cut(&mut self, len: u64) -> Result<(), Fault> {
+        self.calls.call();
+        self.inner.cut(len)
+    }
+
     fn sync(&mut self) -> Result<(), Fault> {
         self.calls.call();
         self.inner.sync()
@@ -234,5 +244,65 @@ impl<S: System> System for Dying<S> {
 
     fn now(&self) -> u64 {
         self.inner.now()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// A file that keeps what it was asked to punch and cut, and cuts.
+    #[derive(Default)]
+    struct Asked {
+        len: u64,
+        asked: RefCell<Vec<(&'static str, u64, u64)>>,
+    }
+
+    impl File for Asked {
+        fn len(&self) -> u64 {
+            self.len
+        }
+
+        fn copy_out(&self, _: u64, _: &mut [u8]) -> Result<(), Fault> {
+            Ok(())
+        }
+
+        fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+            self.asked.borrow_mut().push(("write", at, bytes.len() as u64));
+            Ok(())
+        }
+
+        fn grow(&mut self, len: u64) -> Result<(), Fault> {
+            self.len = len;
+            Ok(())
+        }
+
+        fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
+            self.asked.borrow_mut().push(("punch", at, len));
+            Ok(())
+        }
+
+        fn cut(&mut self, len: u64) -> Result<(), Fault> {
+            self.asked.borrow_mut().push(("cut", len, 0));
+            self.len = len;
+            Ok(())
+        }
+
+        fn sync(&mut self) -> Result<(), Fault> {
+            Ok(())
+        }
+    }
+
+    /// A punch and a cut are each one call, counted, and made of the file inside: not zeros written, and not refused.
+    #[test]
+    fn a_punch_and_a_cut_are_counted_and_asked_of_the_file_inside() {
+        let calls = Calls::new(u64::MAX);
+        let mut file = DyingFile { inner: Asked { len: 8192, ..Asked::default() }, calls: Arc::clone(&calls) };
+        assert_eq!(file.punch(4096, 4096), Ok(()));
+        assert_eq!(file.cut(4096), Ok(()));
+        assert_eq!(calls.made(), 2);
+        assert_eq!(*file.inner.asked.borrow(), [("punch", 4096, 4096), ("cut", 4096, 0)]);
     }
 }

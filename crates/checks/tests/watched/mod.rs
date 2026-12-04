@@ -12,6 +12,8 @@ pub enum Call {
     Read,
     Write,
     Grow,
+    Punch,
+    Cut,
     Sync,
     SyncDirectory,
     Load,
@@ -70,6 +72,14 @@ impl<F: File> File for WatchedFile<F> {
 
     fn grow(&mut self, len: u64) -> Result<(), Fault> {
         told(&self.by, Call::Grow, || self.inner.grow(len))
+    }
+
+    fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
+        told(&self.by, Call::Punch, || self.inner.punch(at, len))
+    }
+
+    fn cut(&mut self, len: u64) -> Result<(), Fault> {
+        told(&self.by, Call::Cut, || self.inner.cut(len))
     }
 
     fn sync(&mut self) -> Result<(), Fault> {

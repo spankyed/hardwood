@@ -36,7 +36,7 @@ pub fn holds_for<F: File>(mut file: F, seed: u64, steps: usize) {
         let at = drawn.below(len + 4);
         let many = drawn.below(48) as usize;
         let past = Fault::past_the_end(at, many, len);
-        match drawn.below(8) {
+        match drawn.below(10) {
             0 | 1 => {
                 let grown = len + drawn.below(200);
                 assert_eq!(file.grow(grown), Ok(()), "{}", said("a file grows, and to the length it has"));
@@ -75,6 +75,40 @@ pub fn holds_for<F: File>(mut file: F, seed: u64, steps: usize) {
                         Some(fault) => assert_eq!(answered, Err(fault), "{}", said("a compare past the end")),
                         None => assert_eq!(answered, Ok(there.cmp(with)), "{}", said("a compare where the bytes lie")),
                     }
+                }
+            }
+            7 => {
+                // A hole within the file reads as zeros after, and the file is as long as it was.
+                let many = many as u64;
+                let did = file.punch(at, many);
+                let past = at.checked_add(many).is_none_or(|end| end > len).then_some(Fault::PastTheEnd {
+                    at,
+                    len: many,
+                    file: len,
+                });
+                assert_eq!(did.err(), past, "{}", said("a punch is refused only past the end"));
+                if past.is_none() {
+                    kept[at as usize..(at + many) as usize].fill(0);
+                }
+            }
+            8 => {
+                // Cut to a length the file has or less, it is that long, or, of a system that never makes a file
+                // shorter, refused as that and as long as it was; cut past the end, refused as past it.
+                let to = drawn.below(len + 4);
+                match (file.cut(to), to.cmp(&len)) {
+                    (Ok(()), core::cmp::Ordering::Less | core::cmp::Ordering::Equal) => kept.truncate(to as usize),
+                    (Err(Fault::Shrinks { len: asked, file: was }), core::cmp::Ordering::Less) => {
+                        assert_eq!((asked, was), (to, len), "{}", said("why a cut was refused"));
+                    }
+                    (Err(fault), core::cmp::Ordering::Greater) => {
+                        assert_eq!(
+                            fault,
+                            Fault::PastTheEnd { at: to, len: 0, file: len },
+                            "{}",
+                            said("a cut past the end")
+                        );
+                    }
+                    (did, _) => panic!("{}", said(&format!("a cut from {len} to {to} bytes answered {did:?}"))),
                 }
             }
             _ => {}

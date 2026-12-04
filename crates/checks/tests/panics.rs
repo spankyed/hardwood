@@ -81,6 +81,16 @@ impl<F: File> File for PanickingFile<F> {
         self.inner.grow(len)
     }
 
+    fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
+        self.calls.call();
+        self.inner.punch(at, len)
+    }
+
+    fn cut(&mut self, len: u64) -> Result<(), Fault> {
+        self.calls.call();
+        self.inner.cut(len)
+    }
+
     fn sync(&mut self) -> Result<(), Fault> {
         self.calls.call();
         self.inner.sync()
@@ -314,6 +324,22 @@ fn hold_again(hold: &mut Hold<Panicking<Process>>, write: &Write, step: u8, at: 
         Ok(())
     })
     .unwrap_or_else(|failed| panic!("{at}, after recovering: {failed:?}"));
+}
+
+/// A punch and a cut are each a call a panic may come at, and are made of the file inside: the cut shortens it.
+#[test]
+fn a_punch_and_a_cut_are_calls_and_are_made() {
+    let calls = Calls::new();
+    let mut file = PanickingFile { inner: hardwood_sim::Sim::new(), calls: Arc::clone(&calls) };
+    file.grow(8192).expect("grown");
+    calls.panic_after(1);
+    file.punch(0, 4096).expect("punched");
+    let cut = catch_unwind(AssertUnwindSafe(|| file.cut(4096)));
+    assert!(cut.is_err(), "the panic came at the cut");
+    file.cut(4096).expect("cut");
+    assert_eq!(file.inner.asked(hardwood_sim::Call::Punch), (1, 0));
+    assert_eq!(file.inner.asked(hardwood_sim::Call::Cut), (1, 0));
+    assert_eq!(file.inner.len(), 4096);
 }
 
 #[test]
