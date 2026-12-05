@@ -6,7 +6,8 @@ name: mutants
 # repository: what it missed, timed out on and caught is printed in the log and kept as an artifact.
 #
 # Run on a branch with `gh workflow run mutants.yml --ref <branch> -f file=<path> -f re=<pattern>`. A change to this
-# file runs it on the pull request that makes the change, over the header's mutants, so that it is never merged unrun.
+# file runs it on the pull request that makes the change, over the two mutants of the header's `is_empty`, so that it is
+# never merged unrun: all of the header's 120, at up to ten minutes each, do not finish on one runner in its limit.
 on:
   pull_request:
     paths: [.github/workflows/mutants.yml]
@@ -75,7 +76,7 @@ jobs:
           HARDWOOD_NO_SHRINK: "1"
           NEXTEST_PROFILE: mutants
           FILE: ${{ inputs.file || 'crates/format/src/head.rs' }}
-          RE: ${{ inputs.re }}
+          RE: ${{ github.event_name == 'pull_request' && 'is_empty' || inputs.re }}
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ inputs.shards || '1' }}
         # The night's packages, tests, tool and limit (`nightly.yml`, mutants), over one file.
