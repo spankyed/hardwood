@@ -74,6 +74,10 @@ crates/kernel/src/commit.rs: replace > with >= in Hold<S>::joined
     of that epoch is then no later than the next number, a later place of it or the first of the epoch after: the
     later of the two is the next number either way.
 
+crates/kernel/src/commit.rs: replace Hold<S>::room -> Result<(), Error> with Ok(())
+    why: Timeout: a load told there is no room is given none, so `load` asks again for ever, and every check that
+    loads past its first lease hangs. Caught in effect; listed because a hang is not a failure.
+
 crates/kernel/src/lockfile.rs: replace | with ^ in LockFile<S>::lease
     why: The entry is the first whose bit is not set (`trailing_ones`), so its bit and `leased` share none and `|` and
     `^` of them are one number.
