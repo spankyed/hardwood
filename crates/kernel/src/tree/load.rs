@@ -366,11 +366,12 @@ mod tests {
         (db, planted)
     }
 
-    /// Rows of keys that share prefixes of many lengths, and of values of every length about what a cell holds.
+    /// Rows of keys that share prefixes of many lengths, a quarter of them each, and of values of every length about
+    /// what a cell holds.
     fn rows(count: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
         (0..count)
             .map(|n| {
-                let shared = [0, 7, 90, 300][(n / 400 % 4) as usize];
+                let shared = [0, 7, 90, 300][(n * 4 / count) as usize];
                 let key = [alloc::vec![b's'; shared], alloc::format!("{n:07}").into_bytes()].concat();
                 let len = [0, 1, 30, 200, 900, 1023, 1024, 1025, 9000][(n % 9) as usize];
                 (key, alloc::vec![n as u8; len])
@@ -466,9 +467,12 @@ mod tests {
             let rows = rows.iter().map(|(key, value)| (key.clone(), Value::Here(value.clone()))).collect();
             weight(&Node::Leaf(Rc::new(rows), Vec::new()), SIZE, 0)
         };
+        // A leaf weighs more with each byte of its last value, so the last length that fills it is searched by halves.
         let (count, last) = (1..20u8)
-            .flat_map(|count| (0..1000).map(move |last| (count, last)))
-            .find(|&(count, last)| weighs(&rows(count, last)) == SIZE)
+            .find_map(|count| {
+                let fills = (0..1000).collect::<Vec<usize>>().partition_point(|&last| weighs(&rows(count, last)) < SIZE);
+                (fills < 1000 && weighs(&rows(count, fills)) == SIZE).then_some((count, fills))
+            })
             .expect("some rows fill a leaf exactly");
         assert_eq!(built(&rows(count, last)).1.height, 1, "{count} rows, the last of {last} bytes");
         assert!(weighs(&rows(count, last + 1)) > SIZE);
@@ -486,11 +490,12 @@ mod tests {
         db.hold_out(&[(first, 4000)]).expect("it is held out");
         let mut load = Load::new(Layout::default(), Seq::new(0, 1)).expect("the layout is sound");
         load.give((first, 4000));
-        let rows = rows(1500);
+        // Fewer under Miri, which runs each row hundreds of times slower, and refused more often for as many refusals.
+        let (rows, every) = if cfg!(miri) { (rows(300), 7) } else { (rows(1500), 37) };
         let mut refused = 0;
         for (n, (key, value)) in rows.iter().enumerate() {
             // The next write the load makes, whatever it is of, is refused.
-            refuse.set(refuse.get() || n % 37 == 0);
+            refuse.set(refuse.get() || n % every == 0);
             while db.load_row(&mut load, key, value).is_err() {
                 refused += 1;
             }
@@ -558,7 +563,9 @@ mod tests {
     /// A write plants a tree whose root is stamped before it and lies in what it names, and no other.
     #[test]
     fn a_plant_is_refused_a_root_stamped_at_or_after_its_commit_or_outside_its_extents() {
-        let rows = rows(900);
+        // Fewer under Miri, which runs each row hundreds of times slower: enough for a tree of more than one level.
+        let many = if cfg!(miri) { 200 } else { 900 };
+        let rows = rows(many);
         let (mut db, planted) = built(&rows);
         db.begin().expect("no write is open");
         let now = db.making();
@@ -579,6 +586,6 @@ mod tests {
             Layout { sum: Some(hardwood_format::catalog::Field { at: 0, width: 9 }), least_and_greatest: None };
         assert_eq!(db.plant(b"t", &Planted { layout, ..planted.clone() }), Err(Error::FieldUnsound));
         assert_eq!(db.plant(b"t", &planted), Ok(()));
-        assert_eq!(db.count(At::Writing, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(900));
+        assert_eq!(db.count(At::Writing, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(many));
     }
 }
