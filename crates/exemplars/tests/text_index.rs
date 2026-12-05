@@ -87,7 +87,8 @@ fn bm25(postings: &[Vec<(u64, u32)>], lengths: &BTreeMap<u64, u32>, n: u64, tota
 /// The answer to `query` as the index has it at the read's snapshot: each term's postings from the segments, oldest
 /// first and each newer over it, then the delta over them all; an empty value is a word taken out.
 fn answer(snap: &mut Snap<'_>, query: &[&str]) -> Result<Vec<(u64, u64)>, hardwood::Error> {
-    let segments: Vec<Vec<u8>> = snap.scan(SEGMENTS, &ALL, false, usize::MAX)?.into_iter().map(|(_, name)| name).collect();
+    let segments: Vec<Vec<u8>> =
+        snap.scan(SEGMENTS, &ALL, false, usize::MAX)?.into_iter().map(|(_, name)| name).collect();
     let mut lengths = BTreeMap::new();
     let mut total = 0;
     for (doc, value) in snap.scan(DOCS, &ALL, false, usize::MAX)? {
