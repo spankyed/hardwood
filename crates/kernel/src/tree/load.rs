@@ -355,15 +355,23 @@ mod tests {
     /// A database in memory with nothing in it, and `rows` built aside in an extent held out for them.
     fn built(rows: &[(Vec<u8>, Vec<u8>)]) -> (Db<Memory>, Planted) {
         let mut db = Db::create(Memory::default(), SIZE as u32, *b"a database's own").expect("it is made");
-        let first = db.leasable(4000);
-        db.hold_out(&[(first, 4000)]).expect("it is held out");
+        let room = sized(4000, 400);
+        let first = db.leasable(room);
+        db.hold_out(&[(first, room)]).expect("it is held out");
         let mut load = Load::new(Layout::default(), Seq::new(0, 1)).expect("the layout is sound");
-        load.give((first, 4000));
+        load.give((first, room));
         for (key, value) in rows {
             db.load_row(&mut load, key, value).expect("it is loaded");
         }
         let planted = db.loaded(&mut load).expect("it is written").expect("it has rows");
         (db, planted)
+    }
+
+    /// `full`, or `miri` under Miri, where each row loaded costs about two seconds, most of it the checksums of the pages
+    /// it fills: as many as run every path the test takes, which is what Miri looks at, with every size left to the run
+    /// without it.
+    const fn sized(full: u64, miri: u64) -> u64 {
+        if cfg!(miri) { miri } else { full }
     }
 
     /// Rows of keys that share prefixes of many lengths, a quarter of them each, and of values of every length about
@@ -397,7 +405,7 @@ mod tests {
     /// And each branch every entry it can.
     #[test]
     fn every_page_but_the_last_of_its_level_holds_as_much_as_fits() {
-        for count in [1, 2, 700, 5000] {
+        for count in [1, 2, sized(700, 40), sized(5000, 120)] {
             let (mut db, planted) = built(&rows(count));
             let mut nodes = alloc::vec![Vec::new(); usize::from(planted.height)];
             levels(&mut db, &planted.root, planted.height, &mut nodes);
@@ -486,12 +494,13 @@ mod tests {
         let refuse = Rc::new(Cell::new(false));
         let file = Refusing { file: Memory::default(), refuse: Rc::clone(&refuse) };
         let mut db = Db::create(file, SIZE as u32, *b"a database's own").expect("it is made");
-        let first = db.leasable(4000);
-        db.hold_out(&[(first, 4000)]).expect("it is held out");
+        let room = sized(4000, 400);
+        let first = db.leasable(room);
+        db.hold_out(&[(first, room)]).expect("it is held out");
         let mut load = Load::new(Layout::default(), Seq::new(0, 1)).expect("the layout is sound");
-        load.give((first, 4000));
-        // Fewer under Miri, which runs each row hundreds of times slower, and refused more often for as many refusals.
-        let (rows, every) = if cfg!(miri) { (rows(300), 7) } else { (rows(1500), 37) };
+        load.give((first, room));
+        // Under Miri fewer rows, refused more often for as many refusals.
+        let (rows, every) = (rows(sized(1500, 120)), sized(37, 3) as usize);
         let mut refused = 0;
         for (n, (key, value)) in rows.iter().enumerate() {
             // The next write the load makes, whatever it is of, is refused.
@@ -519,7 +528,7 @@ mod tests {
     /// is not what its parent says, or a value that is not what its hash says, and it is refused.
     #[test]
     fn a_tree_built_aside_is_held_to_its_pages_and_its_extents() {
-        let rows = rows(1500);
+        let rows = rows(sized(1500, 100));
         let (mut db, planted) = built(&rows);
         assert_eq!(db.hold_to(&planted), Ok(()));
         let (first, pages) = planted.extents().next().expect("it lies somewhere");
@@ -545,26 +554,26 @@ mod tests {
     #[test]
     fn an_extent_given_and_not_filled_is_no_part_of_the_tree() {
         let mut db = Db::create(Memory::default(), SIZE as u32, *b"a database's own").expect("it is made");
-        let first = db.leasable(2000);
-        db.hold_out(&[(first, 2000)]).expect("it is held out");
+        let half = sized(1000, 100);
+        let first = db.leasable(2 * half);
+        db.hold_out(&[(first, 2 * half)]).expect("it is held out");
         let mut load = Load::new(Layout::default(), Seq::new(0, 1)).expect("the layout is sound");
-        load.give((first, 1000));
-        load.give((first + 1000, 1000));
-        for (key, value) in rows(300) {
+        load.give((first, half));
+        load.give((first + half, half));
+        for (key, value) in rows(sized(300, 30)) {
             db.load_row(&mut load, &key, &value).expect("it is loaded");
         }
         let planted = db.loaded(&mut load).expect("it is written").expect("it has rows");
         let extents: Vec<_> = planted.extents().collect();
         assert_eq!(extents.len(), 1);
-        assert_eq!(extents[0].0, first + 1000);
+        assert_eq!(extents[0].0, first + half);
         assert_eq!(db.hold_to(&planted), Ok(()));
     }
 
     /// A write plants a tree whose root is stamped before it and lies in what it names, and no other.
     #[test]
     fn a_plant_is_refused_a_root_stamped_at_or_after_its_commit_or_outside_its_extents() {
-        // Fewer under Miri, which runs each row hundreds of times slower: enough for a tree of more than one level.
-        let many = if cfg!(miri) { 200 } else { 900 };
+        let many = sized(900, 60);
         let rows = rows(many);
         let (mut db, planted) = built(&rows);
         db.begin().expect("no write is open");
