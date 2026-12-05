@@ -775,9 +775,8 @@ pub struct Db<F: File> {
     no_room: Option<(u64, u64, u64)>,
     /// Where what a step of the vacuum is moving whole across its ceiling ends, as it reads.
     across: Option<u64>,
-    /// Where the file ended when this process last took a step of the vacuum that moves nothing, and how many it has
-    /// taken there since it last made any other commit.
-    tail_steps: (u64, u8),
+    /// How many steps of the vacuum that move nothing this process has taken since it last made any other commit.
+    tail_steps: u8,
     /// What reads have touched, if they are being tracked.
     tracking: Option<Ranges>,
     /// Whether a write was abandoned and no commit has been followed since.
@@ -1015,7 +1014,7 @@ impl<F: File> Db<F> {
             moves: MOVES,
             no_room: None,
             across: None,
-            tail_steps: (0, 0),
+            tail_steps: 0,
             tracking: None,
             abandoned: false,
             brought: 0,
@@ -1048,7 +1047,7 @@ impl<F: File> Db<F> {
             moves: MOVES,
             no_room: None,
             across: None,
-            tail_steps: (0, 0),
+            tail_steps: 0,
             tracking: None,
             abandoned: false,
             brought: 0,
@@ -3739,7 +3738,7 @@ impl<F: File> Db<F> {
         let committed = self.join(&mut write).and_then(|()| self.commit_of(&write));
         match committed {
             Err(_) => self.write = Some(write),
-            Ok(_) if !write.frees_tail => self.tail_steps = (0, 0),
+            Ok(_) if !write.frees_tail => self.tail_steps = 0,
             Ok(_) => {}
         }
         committed
@@ -3826,7 +3825,7 @@ impl<F: File> Db<F> {
         // What is read of what was dropped waits under the commit that dropped it, which may be one nothing holds.
         self.walk_dropped();
         self.reclaim_before(newest);
-        let written = match self.write_space() {
+        let written = match self.write_space(write.frees_tail) {
             Ok(written) => written,
             Err(refused) => {
                 // Nothing the commit wrote is reached. The space is as it was before the commit took anything,
@@ -3869,12 +3868,16 @@ impl<F: File> Db<F> {
     /// first, as many as it needs as the space is before it takes them, from the smallest free extent that holds
     /// them or else the end of the file: taking them only shortens an extent or uses one up, so it then needs no
     /// more, and what it says is so with its own pages taken. The rest of its last page is zeros.
-    fn write_space(&mut self) -> Result<Spill, Error> {
+    ///
+    /// That of a step of the vacuum that moves nothing is given the lowest free pages that hold it instead, so that it
+    /// lies below the file's tail, or at the bottom of it, and not in what is free there to be given back.
+    fn write_space(&mut self, lowest: bool) -> Result<Spill, Error> {
         let size = self.store.page_size() as u64;
         let most =
             hardwood_format::space::bytes(self.space.most_free(), self.space.queued().count(), self.dropped.len());
         let pages = (most as u64).div_ceil(size);
-        let first = match self.space.take(pages) {
+        let taken = if lowest { self.space.take_lowest(pages) } else { self.space.take(pages) };
+        let first = match taken {
             Some(first) => first,
             None => self.past_the_end(pages)?,
         };

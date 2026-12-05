@@ -23,12 +23,10 @@ use crate::system::File;
 /// pages.
 pub const MOVES: u64 = 256;
 
-/// How many steps of the vacuum that move nothing a process takes one after another while the file ends where it did
+/// How many steps of the vacuum that move nothing a process takes one after another, with no other commit between
 /// ([`Db::tail`]): what it takes for what waits in the tail to come free, with a checkpoint taken between each. The first
-/// is a commit newer than the newest, which the checkpoint after it lets the second free what that one and those before
-/// it stopped using; the first stopped using the newest's space record, which the third frees. Each leaves its own
-/// space record waiting in turn, but where the file holds it: below the tail, or the lowest of it, and a cut then gives
-/// back what is past it.
+/// is a commit newer than the newest, a checkpoint of which lets the second free what that one and those before it
+/// stopped using; the first stopped using the newest's space record, which the third frees.
 pub const TAIL_STEPS: u8 = 3;
 
 /// The first page a tree's pages may be: the file's first is its header.
@@ -202,7 +200,7 @@ impl<F: File> Db<F> {
     /// - or if pages lie in the tail that checkpoints alone are waited for, the newest commit's space record among them,
     ///   which the next commit writes again; the tail being the free pages that would end the file were they free. And
     ///   either a step is due ([`Db::ceiling`]) or the tail would be at least `least` pages; and this process has taken
-    ///   fewer than [`TAIL_STEPS`] since it last made any other commit or the file last ended elsewhere.
+    ///   fewer than [`TAIL_STEPS`] since it last made a commit that is neither this nor one that walks what was dropped.
     ///
     /// No step is to be taken if steps move nothing ([`Db::set_moves`]).
     #[must_use]
@@ -213,10 +211,10 @@ impl<F: File> Db<F> {
         if !self.dropped.is_empty() && self.put_off == 0 {
             return true;
         }
-        let (end, ends) = (self.store.end(), self.file_end());
-        if self.tail_steps.0 == ends && self.tail_steps.1 >= TAIL_STEPS {
+        if self.tail_steps >= TAIL_STEPS {
             return false;
         }
+        let (end, ends) = (self.store.end(), self.file_end());
         let held = self.held.values().map(|at| self.commits[*at].seq).chain(oldest).min().map_or(u64::MAX, key);
         // What the newest commit says of the space is written again by the next, and the pages it lies in then wait.
         let size = self.store.page_size() as u64;
@@ -248,12 +246,11 @@ impl<F: File> Db<F> {
         if !self.tail(oldest, least) {
             return Ok(false);
         }
-        let ends = self.file_end();
-        self.tail_steps = match self.tail_steps {
-            (at, taken) if at == ends => (at, taken.saturating_add(1)),
-            _ => (ends, 1),
-        };
-        self.set_ceiling(Some(ends));
+        // One that walks what was dropped is bounded by what is left to walk, and does not count.
+        if self.dropped.is_empty() {
+            self.tail_steps = self.tail_steps.saturating_add(1);
+        }
+        self.set_ceiling(Some(self.file_end()));
         if let Some(write) = &mut self.write {
             write.frees_tail = true;
         }

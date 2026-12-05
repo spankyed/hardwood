@@ -637,11 +637,11 @@ fn a_tail_a_reader_holds_is_given_back_once_it_ends() {
     assert!(short < long, "the file ends at page {short}, where it ended at {long}");
 }
 
-/// Checkpoints until three in a row leave the newest commit as it was, and no more than 40.
+/// Checkpoints until three in a row leave the newest commit as it was, and no more than 100.
 fn quiet(hold: &mut Hold<Process>) {
     let mut seen = vec![newest(hold)];
     while seen.len() < 4 || seen[seen.len() - 3..].iter().any(|seq| *seq != seen[seen.len() - 1]) {
-        assert!(seen.len() < 40, "commits are still made: {seen:?}");
+        assert!(seen.len() < 100, "commits are still made: {seen:?}");
         hold.checkpoint().expect("it is taken");
         seen.push(newest(hold));
     }
@@ -660,4 +660,119 @@ fn checkpoints_alone_take_every_step_and_give_back_the_tail_and_then_make_no_com
     assert_eq!(hold.tree().ceiling(), None);
     let short = machine.bytes(Name::Data).expect("it is there").len() as u64 / PAGE;
     assert!(short < long, "the file ends at page {short}, where it ended at {long}");
+}
+
+fn data_pages(machine: &Machine) -> u64 {
+    machine.bytes(Name::Data).expect("it is there").len() as u64 / PAGE
+}
+
+/// A subtree dropped whole and yet to be walked has a step that moves nothing taken for it, whatever lies in the tail,
+/// since each walks some of it; but not once a read of one has been put off, which the next could put off again.
+#[test]
+fn a_step_that_moves_nothing_is_to_be_taken_while_what_was_dropped_is_yet_to_be_walked() {
+    let mut db = made();
+    committed(&mut db, |db| {
+        for n in 0..30_000 {
+            db.put(b"big", format!("row/{n:08}").as_bytes(), &[n as u8; 200]).expect("it is put");
+        }
+    });
+    committed(&mut db, |db| assert_eq!(db.drop_tree(b"big"), Ok(true)));
+    assert!(db.dropped().next().is_some());
+    assert!(db.tail(None, u64::MAX));
+    db.begin().expect("no write is open");
+    db.store_mut().file_mut().refuse_next(hardwood_sim::Call::CopyOut);
+    db.commit().expect("it is committed");
+    assert_eq!(db.put_off(), 1);
+    assert!(db.dropped().next().is_some());
+    assert!(!db.tail(None, u64::MAX));
+}
+
+/// A tree dropped whole, too large for a commit to walk at once, is walked and given back by checkpoints alone.
+#[test]
+fn a_large_tree_dropped_is_walked_and_given_back_by_checkpoints_alone() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE as u32, WHICH, LEAST, 1).expect("it is made");
+    hold.transact(|db| (0..200_u32).try_for_each(|key| db.put(b"low", &key.to_be_bytes(), &[7; 1800]).map(|_| ())))
+        .expect("it is committed");
+    hold.transact(|db| {
+        (0..30_000_u32).try_for_each(|n| db.put(b"big", format!("row/{n:08}").as_bytes(), &[n as u8; 200]).map(|_| ()))
+    })
+    .expect("it is committed");
+    hold.transact(|db| db.drop_tree(b"big").map(|_| ())).expect("it is committed");
+    assert!(hold.tree().dropped().next().is_some());
+    let long = data_pages(&machine);
+    quiet(&mut hold);
+    assert!(hold.tree().dropped().next().is_none(), "what was dropped is walked");
+    let short = data_pages(&machine);
+    assert!(short < long / 4, "the file ends at page {short}, where it ended at {long}");
+}
+
+/// A process whose last cut was refused takes no step that moves nothing either: no cut would give back what it frees.
+#[test]
+fn no_step_that_moves_nothing_is_taken_once_a_cut_is_refused() {
+    let machine = Machine::new();
+    let (mut hold, dropped, _) = held_with_a_tree_dropped_at_the_end(&machine, 1000);
+    assert_eq!(hold.checkpoint(), Ok(Some(dropped)));
+    // A lease let go past the end leaves free pages there, and their cut is refused.
+    let lease = hold.lease(2 * GIVES_BACK).expect("it is leased");
+    hold.end_lease(lease).expect("it ends");
+    let long = data_pages(&machine);
+    machine.refuse_after(|name| name == Name::Data, Some(0));
+    hold.give_back(GIVES_BACK).expect("it gives back");
+    assert!(!machine.is_to_refuse());
+    assert_eq!(data_pages(&machine), long, "the cut was refused");
+    assert_eq!(hold.checkpoint(), Ok(None));
+    assert_eq!(newest(&mut hold), dropped, "no step was taken");
+}
+
+/// Where the newest commit's space record lies past free pages that end the file, nothing else in the way, a step that
+/// moves nothing writes it again below them, and the cut gives them back: here a lease let go, the record grown past it.
+#[test]
+fn a_space_record_past_free_pages_at_the_end_is_written_again_below_them() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE as u32, WHICH, LEAST, 1).expect("it is made");
+    // Values in pages of their own, and rows after them that stay.
+    hold.transact(|db| (0..600_u32).try_for_each(|key| db.put(b"vals", &key.to_be_bytes(), &[3; 5000]).map(|_| ())))
+        .expect("it is committed");
+    hold.transact(|db| (0..20_u32).try_for_each(|key| db.put(b"keep", &key.to_be_bytes(), &[7; 1800]).map(|_| ())))
+        .expect("it is committed");
+    let lease = hold.lease(2 * GIVES_BACK).expect("it is leased");
+    // Every value taken away: the record that says so is longer than any free extent, and lies past the lease.
+    hold.transact(|db| db.drop_tree(b"vals").map(|_| ())).expect("it is committed");
+    for _ in 0..2 {
+        hold.transact(|db| db.put(b"keep", b"after", b"it").map(|_| ())).expect("it is committed");
+    }
+    hold.end_lease(lease).expect("it ends");
+    let long = data_pages(&machine);
+    quiet(&mut hold);
+    let short = data_pages(&machine);
+    assert!(short + GIVES_BACK <= long, "the file ends at page {short}, where it ended at {long}");
+}
+
+/// What waits with nothing but free pages past it is the tail's first: a long value at the end taken away and freed,
+/// the space record before it lying just below, and the newest below that.
+#[test]
+fn what_waits_first_in_the_tail_has_a_step_that_moves_nothing_taken_for_it() {
+    let mut db = made();
+    rows(&mut db, b"low", 200, 0x10);
+    rows(&mut db, b"pad", 200, 0x20);
+    rows(&mut db, b"mid", 20, 0x30);
+    dropped(&mut db, b"pad");
+    for _ in 0..4 {
+        committed(&mut db, |_| {});
+    }
+    committed(&mut db, |db| assert_eq!(db.put(b"v", b"long", &vec![5; 300 * PAGE as usize]), Ok(false)));
+    committed(&mut db, |db| assert_eq!(db.delete(b"v", b"long"), Ok(true)));
+    committed(&mut db, |_| {});
+    let end = db.store().end();
+    let waits: Vec<_> = db.space().queued().map(|(_, extent)| extent).collect();
+    let [(first, pages)] = waits[..] else { panic!("one extent waits: {waits:?}") };
+    assert_eq!(
+        db.space().free().last(),
+        Some((first + pages, end - first - pages)),
+        "it is followed by free pages alone"
+    );
+    let said = db.space_of(At::Newest).expect("it is read").expect("it is said").page.get();
+    assert!(said < first, "the newest says the space below it: {said} against {first}");
+    assert!(db.tail(None, GIVES_BACK));
 }

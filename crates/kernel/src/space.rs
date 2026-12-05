@@ -85,6 +85,17 @@ impl Space {
         Some(first)
     }
 
+    /// Take `pages` pages one after another from the lowest free extent that holds them, and say which is the first: or
+    /// nothing, if no extent holds them.
+    pub fn take_lowest(&mut self, pages: u64) -> Option<u64> {
+        let (first, held) = self.free().find(|&(_, held)| held >= pages)?;
+        self.remove(first, held);
+        if held > pages {
+            self.insert(first + pages, held - pages);
+        }
+        Some(first)
+    }
+
     /// Take the largest free extent, whole, the lowest of those that are as large: or nothing, if nothing is free.
     pub fn take_largest(&mut self) -> Option<Extent> {
         let &(pages, _) = self.sizes.iter().next_back()?;

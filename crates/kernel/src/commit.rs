@@ -1616,13 +1616,12 @@ impl<S: System> Hold<S> {
         // The checkpoint is published whatever these do. A step of the vacuum is a write, which a checkpoint that does not
         // wait does not take; nor one whose moves no cut would give back. It is taken before what is free is punched, so
         // that what it writes into is not punched first.
-        // One that moves nothing frees what waits in the tail, if that is all that lies past its ceiling.
-        if wait && self.vacuum_due && !self.refuses_cuts {
-            match self.vacuum() {
-                Err(ended @ (Error::Poisoned | Error::Expired | Error::Unknown)) => return Err(ended),
-                Ok(0) => drop(self.free_the_tail()?),
-                _ => {}
-            }
+        if wait
+            && self.vacuum_due
+            && !self.refuses_cuts
+            && let Err(ended @ (Error::Poisoned | Error::Expired | Error::Unknown)) = self.vacuum()
+        {
+            return Err(ended);
         }
         // What it could not give back is free still: what the system refuses is no error, and a session found ended is.
         if let Err(ended @ (Error::Poisoned | Error::Expired)) = self.give_back_if(wait, GIVES_BACK) {
@@ -1653,8 +1652,8 @@ impl<S: System> Hold<S> {
 
     /// Take a step of the vacuum that moves nothing ([`Db::free_the_tail`]) if one is to be taken ([`Db::tail`]), and none
     /// in a process whose last cut was refused: and say whether it was made. A checkpoint that waits takes one where no
-    /// commit is newer than the newest checkpoint, or where the step it takes moves nothing. The next checkpoint is of its
-    /// commit, and the commit after that frees what waited in the tail: a step, or this again.
+    /// commit is newer than the newest checkpoint. The next checkpoint is of its commit, and the commit after that frees
+    /// what waited in the tail: a step, or this again.
     fn free_the_tail(&mut self) -> Result<bool, Error> {
         let oldest = self.oldest_reader;
         if self.refuses_cuts || !self.tree.tail(oldest, GIVES_BACK) {
