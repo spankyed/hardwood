@@ -288,6 +288,8 @@ pub struct Hold<S: System> {
     /// The generation this process attached under. Once the lock file's has moved, a recovery has run with this
     /// process attached, and it is expired: it neither reads nor writes, and attaches again.
     attached: u64,
+    /// The commit this process's open came back to, if its recovery found a write cut short past the journal's tail.
+    restored: Option<Seq>,
 }
 
 /// How many segments behind its tail the journal is kept for the feed's consumers unless it is set.
@@ -337,6 +339,7 @@ impl<S: System> Hold<S> {
             oldest_reader: None,
             opened_after,
             attached,
+            restored: None,
         };
         hold.begin_epoch(epoch, None)?;
         Ok(hold)
@@ -430,6 +433,11 @@ impl<S: System> Hold<S> {
             hold.lock.poison();
             return Err(refused.into());
         }
+        // What lies past where an open looked may be what a write cut short left, in the tail's segment or past a
+        // seal in the next, and the session's records would reach it: zeroed before the record, whose sync puts on
+        // the medium the zeros of its own segment. Those of a later one go with that one's sync.
+        let tail = hold.journal.tail();
+        let _ = hold.journal.zero_past(&mut hold.system, tail);
         hold.lock.begin();
         let (stands_on, before) = hold.lock.checkpoints();
         let starts = Kind::Epoch { stands_on, before };
@@ -501,10 +509,10 @@ impl<S: System> Hold<S> {
     pub fn open(mut system: S, database: Database, segment: u64) -> Result<Hold<S>, Error> {
         system.lock(Lock::Recovery, How::Exclusive, true)?;
         let parts = Self::anybody(&mut system).and_then(|anybody| match anybody {
-            true => Self::joined(&mut system, database, segment, 1),
+            true => Self::joined(&mut system, database, segment, 1).map(|parts| (parts, None)),
             false => Self::recovered(&mut system, database, segment),
         });
-        let (lock, journal, tree, epoch, opened_after) = match parts {
+        let ((lock, journal, tree, epoch, opened_after), restored) = match parts {
             Ok(parts) => parts,
             Err(refused) => {
                 let _ = system.unlock(Lock::Recovery);
@@ -529,6 +537,7 @@ impl<S: System> Hold<S> {
             oldest_reader: None,
             opened_after,
             attached,
+            restored,
         };
         // Joined a session whose sync has failed: the processes are there, and this one recovers it with them. If
         // another does as it waits, it joins the session as it is then, which may have failed again.
@@ -587,6 +596,7 @@ impl<S: System> Hold<S> {
             oldest_reader: None,
             opened_after,
             attached,
+            restored: None,
         })
     }
 
@@ -623,9 +633,18 @@ impl<S: System> Hold<S> {
     ///    commit, or the durable number the last record read carries if that is later. The checkpoint before the
     ///    newest the journal records is held, which after a fall back is the one recovery started from. The
     ///    epoch is pending, one more than any the journal holds, for the session's first write to begin.
-    fn recovered(system: &mut S, database: Database, segment: u64) -> Result<Parts<S>, Error> {
+    /// 5. If anything but zeros lies within a record's most past where reading stopped, a write was cut short there:
+    ///    say the commit replay came to, and zero the journal past that place, the rest of its segment and every
+    ///    segment after it, so that the next open finds it again only if another crash cuts another write short.
+    ///    The zeros are not synced: they reach the medium with the segment's next sync, or as the process closes.
+    fn recovered(system: &mut S, database: Database, segment: u64) -> Result<(Parts<S>, Option<Seq>), Error> {
         let Replayed { mut journal, tree, words, durable, durable_at, checkpoints, places, epoch } =
             Self::replayed(system, database, segment, None, &[])?;
+        let restored = journal.cut_past(system, words.tail)?.then_some(words.committed);
+        if restored.is_some() {
+            // Zeroed as well as the system lets: what it refuses, the session's first write zeros again.
+            let _ = journal.zero_past(system, words.tail);
+        }
         let lock = LockFile::new(system.shared(LockFile::<S::Shared>::WORDS)?);
         lock.lay_out(database);
         lock.write_words(0, &words);
@@ -640,7 +659,7 @@ impl<S: System> Hold<S> {
         // Every record read was written before this process opened the journal.
         journal.since(words.committed);
         // What is stamped since the newest checkpoint this process wrote, replaying.
-        Ok((lock, journal, tree, epoch, Seq::NONE))
+        Ok(((lock, journal, tree, epoch, Seq::NONE), restored))
     }
 
     /// Recover the session after a failed sync, with every process still attached (design.md, Recovery because of
@@ -882,6 +901,31 @@ impl<S: System> Hold<S> {
     /// The tree, as this process last followed it.
     pub fn tree(&mut self) -> &mut Db<S::File> {
         &mut self.tree
+    }
+
+    /// The commit this process's open came back to, if its recovery found a write cut short past the journal's tail:
+    /// nothing for an open that joined a session, or that found zeros there, as a clean close leaves (`docs/plan.md`,
+    /// What an open says it restored). Evidence is all it goes by: a loss that left no trace there is not said.
+    #[must_use]
+    pub fn restored(&self) -> Option<Seq> {
+        self.restored
+    }
+
+    /// What a clean close does, never waiting for a writer, so that the next open finds nothing to replay, or at
+    /// least nothing a loss of power cut short (`docs/design.md`, Recovery): a checkpoint of the newest commit if
+    /// this process `wrote` and none as new is there; else, or if it was not taken, a sync of the journal if the newest
+    /// commit is not durable, which puts on the medium what it replayed of a writer that died or what one that is gone
+    /// left unsynced; and a sync of what it zeroed of the journal and has not synced since. A process that is writing
+    /// checkpoints in its turn, and a close that waited would hang with it. What is not taken, or fails, leaves what a
+    /// close that was not clean leaves.
+    pub fn close(&mut self, wrote: bool) {
+        if wrote && self.lock.committed() > self.lock.checkpoints().0 {
+            let _ = self.checkpoint_unless_writing();
+        }
+        if self.lock.committed() > self.lock.durable() {
+            let _ = self.sync_if(false);
+        }
+        let _ = self.journal.sync_zeros();
     }
 
     /// The journal, as this process has it.
@@ -1732,6 +1776,8 @@ impl<S: System> Hold<S> {
         seq: Seq,
         write: impl FnOnce(&mut Db<S::File>) -> Result<T, tree::Error>,
     ) -> Result<T, Error> {
+        // Where the transaction begins: what it appends is given up from here if it does not commit.
+        let began = (self.journal.tail(), self.journal.chain());
         self.tree.begin_as(seq)?;
         let answer = match write(&mut self.tree) {
             Ok(answer) => answer,
@@ -1764,12 +1810,14 @@ impl<S: System> Hold<S> {
             if let Err(refused) =
                 self.journal.append(&mut self.system, Kind::Part, self.epoch, durable, &ops[from..end])
             {
+                let _ = self.journal.give_up(&mut self.system, began.0, began.1);
                 self.tree.abort()?;
                 return Err(refused.into());
             }
             from = end;
         }
         if let Err(refused) = self.tree.commit() {
+            let _ = self.journal.give_up(&mut self.system, began.0, began.1);
             self.tree.abort()?;
             return Err(Error::Tree(refused));
         }
@@ -1829,6 +1877,8 @@ impl<S: System> Hold<S> {
         // With no place left in its epoch, the next commit is the next epoch's, which this process does not know
         // to be begun: nothing at the tail is a commit, and it is written over.
         let Some(seq) = self.next(copy.committed) else {
+            // Zeroed with what follows it, since nothing says where what the dead writer cut short ends.
+            let _ = self.journal.zero_past(&mut self.system, copy.tail);
             self.lock.clear();
             return Ok(());
         };
@@ -1855,7 +1905,9 @@ impl<S: System> Hold<S> {
         };
         let (end, chain) = reading.end();
         let Some(content) = found else {
-            // Nothing whole is there: what is, is written over by the next append.
+            // Nothing whole is there: what is, is written over by the next append, and zeroed with what follows it,
+            // since nothing says where what the dead writer cut short ends.
+            let _ = self.journal.zero_past(&mut self.system, copy.tail);
             self.lock.clear();
             return Ok(());
         };
