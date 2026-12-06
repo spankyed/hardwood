@@ -58,6 +58,11 @@ crates/kernel/src/commit.rs: replace += with *= in Hold<S>::sealed
     why: Timeout: the place read from starts at nothing and stays there, so the loop reads the first piece for
     ever, and every check that seals a value hangs. Caught in effect; listed because a hang is not a failure.
 
+crates/kernel/src/commit.rs: replace < with <= in Hold<S>::give_back_if
+    why: A cost. It parts from `<` only where the free pages that end what was given out begin where the file ends
+    already, as a giving back that cut it there leaves it until a write grows it again. The system is then asked to
+    cut the file to the length it has, which leaves it as it was, and the pages counted as cut are none.
+
 crates/kernel/src/commit.rs: replace < with <= in Hold<S>::sealed
     why: Timeout: once the value is read to its end, the loop reads a piece of no bytes and does not move on, for
     ever, and every check that seals a value hangs. Caught in effect; listed because a hang is not a failure.
@@ -105,13 +110,48 @@ crates/kernel/src/space.rs: replace < with <= in Space::hold_out_again (x2)
 crates/kernel/src/space.rs: replace > with >= in Space::claim
     why: Equivalent. The parts of no pages it lets through are given, and `give` returns at once for no pages.
 
+crates/kernel/src/store.rs: replace / with % in Store<F>::given_out
+    why: A cost. A file is a whole number of pages long, so what it holds counts as no page and no bit is added
+    here: a page another process's commit gave out past the room this one knew is believed only once this one grows
+    the file, and until then is held to its checksum at every read from the file.
+
 crates/kernel/src/store.rs: replace / with * in Store<F>::bit
     why: A cost. Page n's bit is then looked for in word 64n, which is one to one, so no page is believed on
     another's bit. The few pages whose word is within what there is are believed each in a place of its own, and
     the rest never, so those are held to their checksum at every read from the file.
 
+crates/kernel/src/store.rs: replace / with * in Store<F>::given_out
+    why: A cost. What the file holds is counted a page's size times over, so a bit is kept for every page given out
+    up to the end a commit says, past the file too: memory for pages nothing reads yet. A bit is set only for a page
+    read from the file, so none is believed that would not be.
+
 crates/kernel/src/store.rs: replace < with <= in Store<F>::create
     why: Equivalent. A file that is exactly as long as a new database begins is then grown to the length it has.
+
+crates/kernel/src/store.rs: replace < with <= in Store<F>::given_out (x2)
+    why: Equivalent. Where the bits are as many as the outer test asks, the inner finds them enough, held being no
+    further than the end; and where they are as many as the inner asks, they are resized to the length they have.
+
+crates/kernel/src/store.rs: replace < with <= in Store<F>::room_for
+    why: Equivalent. Where the bits are as many as the room asks, they are resized to the length they have.
+
+crates/kernel/src/store.rs: replace < with == in Store<F>::given_out (x2)
+    why: A cost. Bits are then added here only where there are as many as asked already, which is none added: as with
+    `/ with %` in it, pages given out past the room this process knew are held to their checksum at every read.
+
+crates/kernel/src/store.rs: replace < with == in Store<F>::room_for
+    why: A cost. The bits are then never grown with the file, as many as asked being as many as they are: a page past
+    the room the store was opened with is never believed, and is held to its checksum at every read from the file.
+
+crates/kernel/src/store.rs: replace < with > in Store<F>::given_out (x2)
+    why: A cost. No bit is added here, as with `/ with %` in it; and where the inner test, turned, lets through, the
+    bits are cut down to the pages the file holds, so a page past where another process cut the file is believed no
+    longer, and is held to its checksum if it is read again.
+
+crates/kernel/src/store.rs: replace < with > in Store<F>::room_for
+    why: A cost. The bits are then never grown with the file, as with `< with ==` in it, and are cut down to the room
+    where they are more than it asks, as after the file was cut short: a page past it is believed no longer, and is
+    held to its checksum if it is read again.
 
 crates/kernel/src/store.rs: replace << with >> in Store<F>::bit
     why: A cost. The bit is then nothing for every page whose number is not a multiple of 64, so those are never

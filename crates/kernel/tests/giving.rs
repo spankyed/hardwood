@@ -336,3 +336,51 @@ fn the_largest_free_extents_are_punched_through_half_the_lease_entries_at_most()
     }
     hold.end_lease(leased).expect("it ends");
 }
+
+/// A database whose last tree, dropped, leaves free pages that end what was given out, with rows kept before them.
+fn with_free_pages_at_the_end(machine: &Machine) -> Hold<Process> {
+    let mut hold = made(machine);
+    for key in 0..20 {
+        put(&mut hold, key, 1, 600);
+    }
+    large(&mut hold, b"a", 0xA1);
+    drop_tree(&mut hold, b"a");
+    put(&mut hold, 20, 1, 600);
+    put(&mut hold, 21, 1, 600);
+    hold
+}
+
+/// The free pages that end what was given out are cut off the file where there are as many as are given back, and not
+/// where there is one fewer.
+#[test]
+fn the_free_pages_that_end_the_file_are_cut_off_where_there_are_as_many_as_are_given_back() {
+    let machine = Machine::new();
+    let mut hold = with_free_pages_at_the_end(&machine);
+    hold.catch_up().expect("it follows");
+    let end = hold.tree().store().end();
+    let tail = hold.tree().space().free().last().filter(|(first, pages)| first + pages == end);
+    let (first, pages) = tail.expect("free pages end what was given out");
+    assert!(pages > 1, "{pages}");
+    let long = data(&machine).len() as u64;
+    hold.give_back(pages + 1).expect("it gives back");
+    assert_eq!(data(&machine).len() as u64, long, "one fewer than are given back");
+    hold.give_back(pages).expect("it gives back");
+    assert_eq!(data(&machine).len() as u64, first * PAGE);
+}
+
+/// A holder that knew the file longer than another cut it writes past where it was cut, and grows it again: what it
+/// writes reads back, to the one that cut it too.
+#[test]
+fn a_holder_that_knew_the_file_longer_grows_it_again_where_it_was_cut() {
+    let machine = Machine::new();
+    let mut hold = with_free_pages_at_the_end(&machine);
+    let mut other = joined(&machine);
+    let long = data(&machine).len();
+    assert!(hold.give_back(GIVES_BACK).expect("it gives back") >= LARGE);
+    let short = data(&machine).len();
+    assert!(short < long, "{long} to {short}");
+    large(&mut other, b"b", 0xB1);
+    large(&mut other, b"c", 0xC1);
+    assert!(data(&machine).len() > short);
+    assert!(whole(&mut hold, b"b", 0xB1) && whole(&mut hold, b"c", 0xC1));
+}
