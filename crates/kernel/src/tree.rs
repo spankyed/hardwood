@@ -3982,6 +3982,15 @@ mod tests {
         assert_eq!(db.get(At::Writing, b"t", b"long"), Ok(None));
     }
 
+    /// A value too long for a record, put with no write open, is refused, and takes no page: the file does not grow.
+    #[test]
+    fn a_long_value_put_with_no_write_open_is_refused() {
+        let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
+        let end = db.store.end();
+        assert_eq!(db.put(b"t", b"long", &vec![7; 2 << 20]), Err(Error::NoWrite));
+        assert_eq!(db.store.end(), end);
+    }
+
     /// The entries of a root that is a branch, read from the file, and the level under it.
     fn entries_of(db: &mut Db<Memory>, root: &Child, height: u8) -> (Vec<(Bytes, Node)>, u8) {
         let Node::Branch(entries, _) = db.load(root, height).expect("it is read") else { panic!("it is a branch") };
