@@ -622,9 +622,10 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     its first write takes the writer and checks what it read against `Hold::changes`, or the stamps where those are
     gone, as the live query's exemplar does a watch. `Db::write` is a unit that writes from its start. `Db::read` and
     `Db::read_tracked` are a unit that never writes, by the same reader, and are not rebuilt on the `Unit` value: what
-    one would add is a snapshot that cannot write, which they are already. `crates/hardwood/tests/unit.rs` and four
-    checks of `crates/kernel/tests/commit.rs` hold what is built; a unit's snapshot expiring is held by the model and
-    not yet run, the door having no lease shorter than thirty seconds to run it under.
+    one would add is a snapshot that cannot write, which they are already. A unit's first write takes the writer and
+    then asks whether its slot holds its snapshot still, so that no look expires it after the answer.
+    `crates/hardwood/tests/unit.rs` and four checks of `crates/kernel/tests/commit.rs` hold what is built: a unit's
+    snapshot expired by a later look, its session poisoned, and its session recovered by another thread, among them.
   - **Reads inside a write, cursors, and lists.** The door's database borrows the kernel for each call and not for a
     whole closure, so a read begun inside a write is a snapshot of the newest commit, beside the write, and does not
     panic. What the write reads of its own is the unit's: every read a snapshot has, a feed's cursor among them, and

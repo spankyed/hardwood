@@ -203,3 +203,85 @@ fn a_panic_while_a_unit_writes_lets_the_writer_go() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Have a writer in another process look far later, with no lease at all: every snapshot older than the newest commit
+/// is expired by it.
+fn looked_at_much_later(dir: &std::path::Path) {
+    use hardwood_kernel::lockfile::LockFile;
+    use hardwood_kernel::readers;
+    use hardwood_kernel::system::System;
+    let mut outside = hardwood_sys::Directory::open(dir).expect("there");
+    let newest = LockFile::new(outside.shared(LockFile::<hardwood_sys::Words>::WORDS).expect("its memory")).committed();
+    readers::look(&mut outside, 0, newest, u64::MAX - 1, 0).expect("it looks");
+}
+
+/// A unit whose snapshot expires before it writes is refused as expired, at its next read or at its first write,
+/// whichever comes first, and is ended: what it read may be of pages used again. The caller begins again.
+#[test]
+fn a_unit_whose_snapshot_expires_is_refused_at_its_next_read_or_first_write() {
+    let (dir, db) = made("expires");
+    let expired = Error::Kernel(hardwood_kernel::commit::Error::Expired);
+    for read_next in [true, false] {
+        let mut unit = db.begin().expect("it begins");
+        assert_eq!(unit.read(|snap| snap.get(b"t", b"a")), Ok(Some(b"1".to_vec())));
+        db.write(|tx| tx.put(b"t", b"b", b"2")).expect("another write commits");
+        looked_at_much_later(&dir);
+        if read_next {
+            assert_eq!(unit.read(|snap| snap.get(b"t", b"a")), Err(expired.clone()));
+            assert_eq!(unit.write(|tx| tx.put(b"t", b"x", b"1")), Err(Error::Tree(hardwood_ended())));
+        } else {
+            assert_eq!(unit.write(|tx| tx.put(b"t", b"x", b"1")), Err(expired.clone()));
+        }
+        let mut again = db.begin().expect("it begins again");
+        again.write(|tx| tx.put(b"t", b"x", b"2")).expect("it writes");
+        again.commit().expect("it commits");
+        assert_eq!(get(&db, b"x"), Some(b"2".to_vec()));
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A unit whose session is poisoned before it writes, as a failed sync elsewhere would, is refused as expired at its
+/// first write, since the recovery may lose what it read; the next write recovers the session, and is made.
+#[test]
+fn a_unit_whose_session_is_poisoned_before_it_writes_is_refused_as_expired() {
+    use hardwood_kernel::lockfile::LockFile;
+    use hardwood_kernel::system::System;
+    let (dir, db) = made("poisoned");
+    let mut unit = db.begin().expect("it begins");
+    assert_eq!(unit.read(|snap| snap.get(b"t", b"a")), Ok(Some(b"1".to_vec())));
+    let mut other = hardwood_sys::Directory::open(&dir).expect("there");
+    LockFile::new(other.shared(LockFile::<hardwood_sys::Words>::WORDS).expect("its memory")).poison();
+    assert_eq!(unit.write(|tx| tx.put(b"t", b"x", b"1")), Err(Error::Kernel(hardwood_kernel::commit::Error::Expired)));
+    db.write(|tx| tx.put(b"t", b"after", b"1")).expect("the session was recovered");
+    assert_eq!((get(&db, b"x"), get(&db, b"after")), (None, Some(b"1".to_vec())));
+    drop(unit);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A unit whose session another thread recovered before it writes is refused as expired at its first write: the
+/// recovery may have lost what it read. The next write attaches again, and is made.
+#[test]
+fn a_unit_whose_session_was_recovered_before_it_writes_is_refused_as_expired() {
+    use hardwood_kernel::lockfile::LockFile;
+    use hardwood_kernel::system::System;
+    let (dir, db) = made("recovered");
+    let mut unit = db.begin().expect("it begins");
+    assert_eq!(unit.read(|snap| snap.get(b"t", b"a")), Ok(Some(b"1".to_vec())));
+    let mut other = hardwood_sys::Directory::open(&dir).expect("there");
+    LockFile::new(other.shared(LockFile::<hardwood_sys::Words>::WORDS).expect("its memory")).poison();
+    let elsewhere = dir.clone();
+    std::thread::spawn(move || {
+        let db = Db::open(&elsewhere).expect("it opens on another thread");
+        db.write(|tx| tx.put(b"t", b"b", b"2")).expect("the session is recovered and written");
+    })
+    .join()
+    .expect("the other thread ends");
+    assert_eq!(unit.write(|tx| tx.put(b"t", b"x", b"1")), Err(Error::Kernel(hardwood_kernel::commit::Error::Expired)));
+    db.write(|tx| tx.put(b"t", b"after", b"1")).expect("it attaches again");
+    assert_eq!((get(&db, b"x"), get(&db, b"b"), get(&db, b"after")), (None, Some(b"2".to_vec()), Some(b"1".to_vec())));
+    drop(unit);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -749,21 +749,24 @@ impl Unit<'_> {
         let Is::Reading { mut reader, marks } = core::mem::replace(&mut self.is, Is::Ended) else {
             unreachable!("a unit reading was matched")
         };
-        // What it read was of its snapshot only if the slot holds it still.
-        let read = reader.read(|tree| Ok(tree.tracked().unwrap_or_default()))?;
-        let since = reader.seq();
         let mut hold = self.db.inner.hold.borrow_mut();
         if let Err(refused) = hold.begin() {
-            drop(hold);
-            return match refused {
-                // A recovery or an expiry since the unit began expired its snapshot too.
-                commit::Error::Poisoned | commit::Error::Expired => {
-                    self.db.mend(&refused)?;
-                    Err(Error::Kernel(commit::Error::Expired))
-                }
-                refused => Err(refused.into()),
-            };
+            return Err(match refused {
+                // A recovery to be run expires its snapshot, as one since the unit began does. The next call mends it.
+                commit::Error::Poisoned => Error::Kernel(commit::Error::Expired),
+                refused => refused.into(),
+            });
         }
+        // What it read was of its snapshot only if the slot holds it still; with the writer held, no look expires it
+        // after this.
+        let read = match reader.read(|tree| Ok(tree.tracked().unwrap_or_default())) {
+            Ok(read) => read,
+            Err(refused) => {
+                let _ = hold.give_up();
+                return Err(refused.into());
+            }
+        };
+        let since = reader.seq();
         drop(reader);
         let changed = match hold.changes(since) {
             Ok(Some(commits)) => Ok(commits.iter().any(|(_, changed)| read.meets(changed))),
