@@ -118,7 +118,7 @@ Stage 2 is in progress.
 
 ## Stage 4 · Staged values and space
 
-4 of 7 held.
+5 of 7 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -128,7 +128,7 @@ Stage 2 is in progress.
 | `value.append-writes-its-tail` | An append to a value longer than a cell writes what it adds, the value's last page and a head, and now and then merges runs it wrote before: never the pages the value had before it was first appended to, and over many appends no more than twice the pages added times the logarithm of their number. | a simulation | `crates/checks/tests/appends.rs` |
 | `use.streamed-reply` | A streamed reply is 240 appends to one value that ends at 19 KiB, each a commit that writes its new bytes. | an exemplar | `crates/exemplars/tests/streamed_reply.rs` |
 | `use.text-index` | A text-indexed write adds small keys to a delta tree, a fold moves them into a segment, and every answer is the same bits before the fold and after. | an exemplar | `crates/exemplars/tests/text_index.rs` |
-| `use.restore-while-open` | Backup, restore, reset and bulk load each run while other processes have the database open. | an exemplar | nothing yet |
+| `use.restore-while-open` | Backup, restore, reset and bulk load each run while other processes have the database open. | an exemplar | `crates/exemplars/tests/restore_while_open.rs` |
 
 ## Stage 5 · The kernel, whole
 
