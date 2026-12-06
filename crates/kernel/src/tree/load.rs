@@ -441,12 +441,12 @@ mod tests {
         (db, planted)
     }
 
-    /// A database in memory whose free extents are 100 pages at 10, 300 at 200 and 1000 at 600, the file given out to
-    /// page 2000, with a write open.
+    /// A database in memory whose free extents are 100 pages at 10, 1000 at 200 and 300 at 1300, the file given out to
+    /// page 2000, with a write open: the lowest that holds a few hundred pages is not the smallest.
     fn with_holes() -> Db<Memory> {
         let mut db = Db::create(Memory::default(), SIZE as u32, *b"a database's own").expect("it is made");
         db.store.given_out(2000).expect("it is given out");
-        [(10, 100), (200, 300), (600, 1000)].into_iter().for_each(|extent| db.space.give(extent));
+        [(10, 100), (200, 1000), (1300, 300)].into_iter().for_each(|extent| db.space.give(extent));
         db.begin().expect("no write is open");
         db
     }
@@ -462,7 +462,7 @@ mod tests {
             db.load_row(&mut load, key, value).expect("it is loaded");
         }
         let planted = db.loaded(&mut load).expect("it is sealed").expect("it has rows");
-        let taken = [(200, 256), (600, 256), (856, 256), (1112, 256), (2000, 256)];
+        let taken = [(200, 256), (456, 256), (712, 256), (1300, 256), (2000, 256)];
         assert_eq!(&db.loads_taken()[..5], &taken);
         db.plant(b"t", &planted).expect("it is planted");
         let all = (Bound::Unbounded, Bound::Unbounded);
@@ -478,7 +478,7 @@ mod tests {
         // A leaf and a value of 1,400,000 bytes: 342 pages after the leaf.
         db.load_row(&mut load, b"k", &alloc::vec![7; 1_400_000]).expect("it is loaded");
         db.loaded(&mut load).expect("it is sealed").expect("it has rows");
-        assert_eq!(db.loads_taken(), &[(600, 343)]);
+        assert_eq!(db.loads_taken(), &[(200, 343)]);
     }
 
     /// A load inside a write is that write's: given a row once the write is committed, it is refused; and one in the

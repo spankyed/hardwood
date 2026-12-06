@@ -115,8 +115,8 @@ fn a_write_plants_trees_it_built_inside_it_with_no_lease() {
 }
 
 /// What a write took for its loads is free once it ends, but for what a plant it commits names: whether it plants one
-/// of two, plants both and rolls back to before the second, or is given up. The commit's account of its own space may
-/// take a page or two of it.
+/// of two, plants both and rolls back to before the second, or is given up. The commit's account of its own space,
+/// written last, may lie in it.
 #[test]
 fn what_a_write_took_for_its_loads_and_planted_none_of_is_free_once_it_ends() {
     for how in 0..3 {
@@ -141,11 +141,13 @@ fn what_a_write_took_for_its_loads_and_planted_none_of_is_free_once_it_ends() {
             named.clear();
         }
         let free = free(&mut one);
+        let space = one.tree().space_of(At::Newest).expect("it is there").expect("it has one");
+        named.push((space.page.get(), space.len.div_ceil(u64::from(PAGE))));
         assert!(named.iter().all(|extent| none_free(&free, *extent)), "{how}: what it planted is the tree's");
         let pages = taken.iter().flat_map(|&(first, pages)| first..first + pages);
         let rest: Vec<u64> = pages.filter(|page| !named.iter().any(|(at, n)| (*at..at + n).contains(page))).collect();
-        let held = rest.iter().filter(|page| !is_free(&free, (**page, 1))).count();
-        assert!(held <= 2 && rest.len() > LOAD_EXTENT as usize, "{how}: {held} of {} not free", rest.len());
+        let held: Vec<&u64> = rest.iter().filter(|page| !is_free(&free, (**page, 1))).collect();
+        assert!(held.is_empty() && rest.len() > LOAD_EXTENT as usize, "{how}: {held:?} of {} not free", rest.len());
         assert_eq!(read(&mut one, b"u"), None, "{how}");
         assert_eq!(read(&mut one, b"t").is_some(), how != 2, "{how}");
     }
