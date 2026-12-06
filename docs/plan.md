@@ -680,23 +680,19 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     of what it filled runs outside the lock: if that sync fails it may mark the restore's pages clean unwritten, so the
     restore's own sync succeeds without writing them, its read-back verifies from the cache, and its plant would name
     extents holding what was there before. A load outside a write is covered by the look its plant's turn begins with,
-    and a value staged inside a write (above) by the same second look as a load. `staging.rs` has it whole, with the
-    page cache and the disk apart: a write holds the writer lock from a value's lease to its link, a sync that fails
-    meanwhile marks what it filled clean though the disk does not have it, the recovery waits for the lock, and the
-    value is read back before its link. Without the second look the value is linked, the recovery replays the link, and
-    after a power loss it is not there, in ten steps; with it, about 3.3 million states in two sizes hold. `linking.rs`
-    has another process's sync of what it filled fail while a write held open holds its turn, marking what that write
-    filled and has not synced clean: without the second look a restore plants it in nine steps, and a write that staged
-    a value inside it links it in ten. A load takes the lowest free extent of at least 256 pages (1 MiB), cut to what it
-    asks, and grows the file only when none is free below: a restore of hundreds of MB placed smallest-first would fill
-    the free pages of the tail the vacuum is emptying, and one whose asks double, as a lease's do, would pass over every
-    smaller hole below with its late asks and grow the file on a database that is not. Its extents lie apart in any
-    case, so they need not double: a tree of 300 MB lies in 300 extents at most, 4 KB of its plant at 14 bytes each, and
-    a plant within a record holds about 74,000, a tree of 73 GB on a file in holes of 1 MiB. Free extents of fewer than
-    256 pages are left to ordinary writes. It is not held below a ceiling, which a write has only while a step is made,
-    since a restore larger than what is free below must grow the file. A mend in a session that goes on does not yet: it
-    holds out the dead writer's leases and nothing its record names, since a link's lease is there yet (`linking.rs`).
-    So a mend holds out what the record names, as replay does; `linking.rs` holds a link with that rule alone, and now a
+    and a value staged inside a write (above) by the same second look as a load. `linking.rs` has another process's sync
+    of what it filled fail while a write held open holds its turn, marking what that write filled and has not synced
+    clean: without the second look a restore plants it in nine steps, and a write that staged a value inside it links it
+    in ten. A load takes the lowest free extent of at least 256 pages (1 MiB), cut to what it asks, and grows the file
+    only when none is free below: a restore of hundreds of MB placed smallest-first would fill the free pages of the
+    tail the vacuum is emptying, and one whose asks double, as a lease's do, would pass over every smaller hole below
+    with its late asks and grow the file on a database that is not. Its extents lie apart in any case, so they need not
+    double: a tree of 300 MB lies in 300 extents at most, 4 KB of its plant at 14 bytes each, and a plant within a
+    record holds about 74,000, a tree of 73 GB on a file in holes of 1 MiB. Free extents of fewer than 256 pages are
+    left to ordinary writes. It is not held below a ceiling, which a write has only while a step is made, since a
+    restore larger than what is free below must grow the file. A mend in a session that goes on does not yet: it holds
+    out the dead writer's leases and nothing its record names, since a link's lease is there yet (`linking.rs`). So a
+    mend holds out what the record names, as replay does; `linking.rs` holds a link with that rule alone, and now a
     restore: a write held open that loads two values with no lease, each filled and read back, and plants both in its
     one commit, over about 1.9 million states in six sizes with dead writers, deletes, commits and leases beside it.
     Without the rule a dead writer's plant is mended over in nine steps; with a load from what the write took, its value
