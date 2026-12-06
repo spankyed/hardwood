@@ -546,6 +546,15 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   changed leaf's content hash is summed again from its rows when it is written.
   `space.every-page-accounted` says where every page is and nothing of how many a tree should need: no claim
   says that yet. Stage 5, where reads are held to LMDB's and the format is fixed.
+- **A check by stamps is as fine as the root's entries, not a leaf.** Every page a commit writes is given its
+  commit's number for its interval stamp as well as its stamp, so below a root no entry is newer by its stamp and
+  not by its interval, and `changed_since` answers at the root's entries without reading below them. In a tree of
+  three levels, one key changed answers changed for keys some thirty leaves away, everything under the same entry
+  of the root (found reviewing #224's let-stand of `- with +` in `Db::changed_under`, which this makes equivalent).
+  It is sound, and costs a unit refused past the journal, or a watch run again, for a change anywhere under that
+  entry. design.md's Changed-since says a leaf is the unit. The entry's interval is to be kept where its page is
+  written again over the keys it covered, and moved only where those keys change, a split, a join or a neighbour
+  emptied, modelled in `stamps.rs` first. Stage 5, after the door's unit.
 - **Nothing has been read past memory.** Every reading so far is of a file the system holds whole. A map read past
   memory is where it does worst (Decisions, the read path): the system evicts as it chooses, a fault blocks, and
   an eviction stops every core. Stage 5, a reading of the point read and the scan on a file larger than the
