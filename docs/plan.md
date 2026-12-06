@@ -649,7 +649,11 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   - **A write's own number.** `Tx::seq` is the number the write commits as, if it commits: the kernel has it before
     the write is run. Reading a commit after the one read from, as the spike does, is wrong at the end of an epoch.
     `Seq::to_be_bytes` and `Seq::from_be_bytes` are a number as a key, in big-endian bytes, which order as the
-    numbers do, epoch first. `Seq::to_bytes` stays little-endian, as the format stores it.
+    numbers do, epoch first. `Seq::to_bytes` stays little-endian, as the format stores it. Built (2026-12-06):
+    `Tx::seq` asks the tree what its write is to be committed as, which the kernel gave it as the write began, after
+    any epoch commit; inside a write it is always the one after `Tx::reads_from`, and what is wrong is a number worked
+    out before the write. `a_write_asked_what_it_commits_as_says_so_at_an_epoch_s_end` (`crates/kernel/tests/epochs.rs`)
+    and `a_write_says_the_number_it_commits_as` (`crates/hardwood/tests/unit.rs`) hold it.
   - **Errors a caller can tell apart.** The door's `Error` has a variant of its own for each refusal a caller acts on:
     an outcome unknown, no lease to be had, a value too large, a tree already there, rows out of order, a unit refused
     for what a commit changed (above), a write already open (above), a snapshot expired (begin again), a database

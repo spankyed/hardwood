@@ -316,3 +316,34 @@ fn past_the_journal_a_unit_that_found_a_tree_absent_is_refused_only_once_it_is_m
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A write asked what it commits as says the number it commits as, a closure's and a unit's alike; put as a key in
+/// big-endian bytes, the numbers order as the commits do.
+#[test]
+fn a_write_says_the_number_it_commits_as() {
+    let (dir, db) = made("seq");
+    let (said, committed) = db
+        .write(|tx| {
+            let seq = tx.seq()?;
+            tx.put(b"by", &seq.to_be_bytes(), b"closure")?;
+            Ok::<_, Error>(seq)
+        })
+        .expect("it is committed");
+    assert_eq!(said, committed.seq);
+    let mut unit = db.begin().expect("it begins");
+    let said = unit
+        .write(|tx| {
+            let seq = tx.seq()?;
+            tx.put(b"by", &seq.to_be_bytes(), b"unit")?;
+            Ok::<_, Error>(seq)
+        })
+        .expect("it writes");
+    assert_eq!(said, unit.commit().expect("it commits").seq);
+    let all = (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+    let keys = db.read(|snap| snap.scan(b"by", &all, false, usize::MAX)).expect("read").0;
+    let numbers: Vec<_> =
+        keys.iter().map(|(key, _)| hardwood::Seq::from_be_bytes(key[..].try_into().expect("8 bytes"))).collect();
+    assert!(numbers.is_sorted() && numbers.len() == 2, "{numbers:?}");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

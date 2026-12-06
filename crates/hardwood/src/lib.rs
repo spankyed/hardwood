@@ -428,6 +428,18 @@ impl Tx<'_> {
         Ok(self.tree.seq(At::Newest)?)
     }
 
+    /// The number this write commits as, if it commits: given as it began, under the writer lock. A number worked out
+    /// from one read before the write is not it: another process may commit between, and at the end of an epoch the
+    /// one after has no place, the next epoch's own commit coming before this one. A row that says which commit wrote
+    /// it puts this, as a key with [`Seq::to_be_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// What the tree refuses.
+    pub fn seq(&self) -> Result<Seq, Error> {
+        Ok(self.tree.seq(At::Writing)?)
+    }
+
     /// A nested unit: what `unit` does is kept if it answers `Ok`, and undone if it answers `Err`, and the write
     /// goes on either way. Units nest as deep as the caller nests them.
     ///
