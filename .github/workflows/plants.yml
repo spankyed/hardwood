@@ -1,0 +1,25 @@
+name: plants
+
+# Throwaway: the hand plants of #194's tail, run on this pull request only. Never merged.
+on:
+  pull_request:
+    paths: [.github/workflows/plants.yml, .github/plants/**]
+
+permissions:
+  contents: read
+
+jobs:
+  plants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: cargo test --release -p hardwood-kernel -p hardwood-checks --test vacuum --test plants --test vacuumed --no-run
+      - run: .github/plants/plants.sh ${{ matrix.shard }} 4 | tee plants.txt
+      - run: "! grep -qE \"^(SURVIVED|ERROR)\" plants.txt"

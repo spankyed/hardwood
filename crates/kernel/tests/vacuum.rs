@@ -457,9 +457,6 @@ fn a_checkpoint_takes_a_step_unless_the_last_cut_was_refused() {
     assert_eq!(machine.bytes(Name::Data).expect("it is there").len(), long, "the cut was refused");
     hold.checkpoint().expect("it is taken");
     assert_eq!(newest(&mut hold), before, "no step was committed");
-    // Nor one that moves nothing, where no commit is newer than the newest checkpoint.
-    assert_eq!(hold.checkpoint(), Ok(None));
-    assert_eq!(newest(&mut hold), before, "no step was committed");
 }
 
 /// A checkpoint that does not wait for the writer lock, as a close's, takes no step: the step is a write.
@@ -474,6 +471,44 @@ fn a_checkpoint_that_does_not_wait_takes_no_step() {
     hold.catch_up().expect("it follows");
     assert_eq!(hold.tree().seq(At::Newest).expect("it is there"), before, "no step was committed");
     assert!(hold.tree().ceiling().is_some(), "one is still to be taken");
+}
+
+/// A step published by a checkpoint that took none, with nothing written since, is taken by the next checkpoint that
+/// waits: no commit is newer for it to publish, and the step is not left for a write that may never come.
+#[test]
+fn a_step_still_to_be_taken_is_taken_by_a_checkpoint_with_nothing_new_to_publish() {
+    let machine = Machine::new();
+    let (mut hold, _) = held_with_a_hole(&machine, true);
+    assert!(hold.checkpoint_unless_writing().expect("it is taken").is_some(), "it is published");
+    hold.catch_up().expect("it follows");
+    let published = hold.tree().seq(At::Newest).expect("it is there");
+    assert!(hold.tree().ceiling().is_some(), "a step is to be taken");
+    assert_eq!(hold.checkpoint().expect("it is taken"), None, "nothing is newer to publish");
+    hold.catch_up().expect("it follows");
+    let changes = hold.changes(published).expect("it is read").expect("the journal has them");
+    assert_eq!(changes.len(), 1, "one step was committed");
+    assert!(changes[0].1.maintains());
+}
+
+/// Nor is it taken by one once the last cut was refused, since no cut would give back what it moves.
+#[test]
+fn a_step_still_to_be_taken_is_not_taken_by_a_checkpoint_with_nothing_new_once_a_cut_is_refused() {
+    let machine = Machine::new();
+    let (mut hold, _) = held_with_a_hole(&machine, true);
+    assert!(hold.checkpoint_unless_writing().expect("it is taken").is_some(), "it is published");
+    let published = newest(&mut hold);
+    assert!(hold.tree().ceiling().is_some(), "a step is to be taken");
+    // A lease longer than the file lies past its end; let go, it leaves free pages there, and their cut is refused.
+    let lease = hold.lease(data_pages(&machine)).expect("it is leased");
+    hold.end_lease(lease).expect("it ends");
+    let long = data_pages(&machine);
+    machine.refuse_after(|name| name == Name::Data, Some(0));
+    hold.give_back(GIVES_BACK).expect("it gives back");
+    assert!(!machine.is_to_refuse());
+    assert_eq!(data_pages(&machine), long, "the cut was refused");
+    assert_eq!(hold.checkpoint(), Ok(None));
+    assert_eq!(newest(&mut hold), published, "no step was taken");
+    assert!(hold.tree().ceiling().is_some());
 }
 
 /// A checkpoint with no step to take begins no write: after a recovery, whose session's epoch is begun by its first
