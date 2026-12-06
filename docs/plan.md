@@ -465,6 +465,22 @@ Not claims yet: each needs a decision before it can be one.
 
 What a stage left for a later one on purpose, each with the stage whose gate it is paid by.
 
+- **A unit that writes holds off every sync.** `Hold::sync` notes the committed number and where its record ends
+  under the writer lock, so while a unit holds the writer every other thread's and process's `wait_durable` waits for
+  it, and on the unit's own thread is refused `WriteOpen`. A closure's write held the lock for its own run; a unit
+  holds it across its caller's calls, an await among them. apack-state's durability gate is what meets it: it lets
+  out at D with one group sync while steps go on, so step N+1's unit is open while step N waits for D, and waits as
+  long as that unit is held (found reviewing #225). LMDB's writer holds off writers, not syncs. What is noted is the
+  last commit and its record's end, which an open write does not move, so a sync is to note them without waiting
+  for the writer: under the lock this thread holds where its own unit writes, appending again what it cannot vouch
+  for no later than where the open write began (`Open.began`, from which the write is given up), and elsewhere
+  without the lock where nothing is to be appended again. Modelled first, as durability with a write held open: a
+  sync while it is open, then its commit or its abort. Stage 5's gate waits on it.
+- **A unit that writes holds off staging.** `Hold::lease` and `Hold::end_lease` take the writer lock, so a value is
+  staged, or one let go is ended, on the unit's own thread only before its first write or after it ends, and other
+  threads and processes wait for the unit to end to stage. elmdb's write path stages its large values first, which
+  is so ordered; `Db::begin` says it. Whether a lease is taken without the writer is decided with the sync above.
+  Stage 5.
 - **The real system does not wake on macOS before 14.4.** A wait sleeps on a futex on Linux, on the wait on an
   address on macOS from 14.4, and on a named event on Windows. On an older macOS it sleeps a millisecond and
   returns, which the contract allows and costs a commit's waiters that much: design.md's mailbox for it is to
