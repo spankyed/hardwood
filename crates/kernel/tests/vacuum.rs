@@ -8,6 +8,7 @@ use std::ops::Bound;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{GIVES_BACK, Hold};
 use hardwood_kernel::journal::LEAST;
+use hardwood_kernel::tracked::Ranges;
 use hardwood_kernel::tree::{At, Db, Error, MOVES, TAIL_STEPS};
 use hardwood_sim::Sim;
 use hardwood_sim::machine::{Machine, Name, Process};
@@ -660,6 +661,27 @@ fn checkpoints_alone_take_every_step_and_give_back_the_tail_and_then_make_no_com
     assert_eq!(hold.tree().ceiling(), None);
     let short = machine.bytes(Name::Data).expect("it is there").len() as u64 / PAGE;
     assert!(short < long, "the file ends at page {short}, where it ended at {long}");
+}
+
+/// The steps that free the tail, those that walk what was dropped among them, each say they maintain and change no key
+/// and no name: a read of every tree and every name, made before them, meets none of them.
+#[test]
+fn steps_that_move_nothing_meet_no_read() {
+    let machine = Machine::new();
+    let (mut hold, dropped, _) = held_with_a_tree_dropped_at_the_end(&machine, 300);
+    quiet(&mut hold);
+    let changes = hold.changes(dropped).expect("it is read").expect("the journal has them");
+    assert!(!changes.is_empty(), "steps were taken");
+    let mut read = Ranges::new();
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    for tree in [&b"low"[..], b"end"] {
+        read.range(tree, all.clone());
+    }
+    read.names(all);
+    for (seq, ranges) in &changes {
+        assert!(ranges.maintains(), "{seq:?} maintains");
+        assert!(!read.meets(ranges) && !ranges.meets(&read), "{seq:?} meets no read");
+    }
 }
 
 fn data_pages(machine: &Machine) -> u64 {
