@@ -37,14 +37,12 @@ Of stage 4, on master: an extent is leased under the writer lock and filled outs
 written there into a tree, which replay never gives to another commit (`crates/checks/tests/staged.rs`). A value
 longer than a cell stays where it lies until it is put again, and one longer than 1,024 bytes is lifted by its own
 hash (the format's version 3). A value appended to lies in runs a head page lists, merged as a binary counter
-carries, and its hash is resumed from the head (version 4). Open as pull requests:
-- a kept read, whose slot no writer expires (#182);
-- a tree built aside and planted by one commit (version 5, #183);
-- a seal that refuses a value whose last page is not zero past its length (#184);
-- a commit that maintains (version 6, #185);
-- giving space back by punching holes and cutting the file short (#186, #187).
-
-The vacuum is not built.
+carries, and its hash is resumed from the head (version 4). A kept read holds a slot no writer expires; a tree is built
+aside and planted by one commit (version 5); a seal refuses a value whose last page is not zero past its length; a
+commit may say it maintains (version 6); and space is given back by punching holes and cutting the file short. The
+vacuum moves what lies in the file's tail into free pages below it at a checkpoint, a commit of its own, and the
+checkpoint's cut gives the tail back (version 7); a database left alone takes steps that move nothing until what
+waits in its tail is given back too.
 
 Nothing of the kernel has been benchmarked: it is written to be right before it is fast, and what that leaves is
 in [Owed](#owed). Every speed claim for it is still a consequence of the design. What stage 0 has replaced with
