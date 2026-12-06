@@ -14,5 +14,6 @@ t = open(path).read()
 assert t.count(new) == 1
 open(path, 'w').write(t.replace(new, old, 1))
 fails = [l for l in out.splitlines() if "FAILED" in l or l.startswith("error") or "panicked" in l or "TIMEOUT" in l]
-print("CAUGHT" if code != 0 else "SURVIVED", "|", old[:60].replace("\n", " "), "->", new[:60].replace("\n", " "))
+failed = "TIMEOUT" in out or "test result: FAILED" in out or "panicked" in out
+print("CAUGHT" if failed else ("ERROR" if code != 0 else "SURVIVED"), "|", old[:60].replace("\n", " "), "->", new[:60].replace("\n", " "))
 for l in fails[:4]: print("   ", l[:160])

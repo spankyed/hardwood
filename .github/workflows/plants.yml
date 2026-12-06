@@ -22,4 +22,4 @@ jobs:
           persist-credentials: false
       - run: cargo test --release -p hardwood-kernel -p hardwood-checks --test vacuum --test plants --test vacuumed --no-run
       - run: .github/plants/plants.sh ${{ matrix.shard }} 4 | tee plants.txt
-      - run: "! grep -q SURVIVED plants.txt"
+      - run: "! grep -qE \"^(SURVIVED|ERROR)\" plants.txt"
