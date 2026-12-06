@@ -548,11 +548,12 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   reaches read as zeros, and are told as damaged, poisoning the store, where `pread` says they are past the end.
   No read a snapshot makes reaches them, since a cut takes only what is free and no lower than what is leased, so
   what differs is how a read that should not have been made is named. Stage 5, with the door's interface.
-- **The map's handler is held by hand on one system.** The handler and the copy (`crates/sys/src/mapped.rs`) are
-  run by `crates/sys/tests/mapped.rs` on each system CI runs, which reads and faults through them; Linux on Arm,
-  whose signal context is read by a branch of its own, is built and run nowhere. No plant of the handler, the
-  copy's way out or the chaining to the handler before has been run: they raise real signals, and are run in CI,
-  not on a machine of ours. Stage 5.
+- **The map's handler is not planted, and runs on two of its four targets.** The handler and the copy
+  (`crates/sys/src/mapped.rs`) are run by `crates/sys/tests/mapped.rs`, which reads and faults through them, on
+  Linux on x86 and macOS on Arm, where CI runs. Linux on Arm and macOS on x86, whose signal contexts are read by
+  branches of their own, were compiled and assembled by hand and are run nowhere. No plant of the handler, the
+  copy's way out or the chaining to the handler before has been run: they raise real signals, and are run by the
+  mutants workflow in CI, not on a machine of ours. Stage 5.
 - **Windows reads with `pread`.** The map there reserves address space and maps the file in sections as it
   grows, a path design.md's One reservation calls unverified, with its own fault handling (an in-page exception
   and a vectored handler). Stage 5.
