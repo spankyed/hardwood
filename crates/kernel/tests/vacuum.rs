@@ -849,8 +849,7 @@ fn what_waits_first_in_the_tail_has_a_step_that_moves_nothing_taken_for_it() {
 /// How many pages run down from `end` that are free, wait, or hold what the newest commit says of the space (which the
 /// next writes again): the most a step that moves nothing gives back, with no snapshot held.
 fn given_back_below(db: &Db<Sim>, end: u64) -> u64 {
-    let said =
-        db.space_of(At::Newest).expect("it is read").map(|said| (said.page.get(), said.len.div_ceil(PAGE as u64)));
+    let said = db.space_of(At::Newest).expect("it is read").map(|said| (said.page.get(), said.len.div_ceil(PAGE)));
     let extents: Vec<_> = db.space().free().chain(db.space().queued().map(|(_, extent)| extent)).chain(said).collect();
     let back = |page: u64| extents.iter().any(|&(at, n)| (at..at + n).contains(&page));
     (0..end).rev().take_while(|&page| back(page)).count() as u64
