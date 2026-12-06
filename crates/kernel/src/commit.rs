@@ -1142,7 +1142,7 @@ impl<S: System> Hold<S> {
         })
     }
 
-    /// Let go of the write that is open as a thread that unwinds does ([`Locked`]): the tree's write is dropped and the
+    /// Let go of the write that is open as a thread that unwinds does: the tree's write is dropped and the
     /// lock let go, and the in-progress word left as it is, for the next writer to mend as a dead writer's.
     pub fn abandon(&mut self) {
         if self.open.take().is_some() {
