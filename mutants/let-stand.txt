@@ -31,7 +31,7 @@ crates/format/src/hash.rs: replace | with ^ in Node::root
 
 crates/format/src/head.rs: replace Head<'p>::is_empty -> bool with false
     why: Equivalent. A head is had only from `Head::read`, which refuses a length a cell could hold, so no head there
-    is is of no bytes.
+    is of no bytes.
 
 crates/format/src/leaf.rs: replace << with >>
     why: `1 << 0` and `1 >> 0` are both 1: the flag's value is the same either way.
