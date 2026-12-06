@@ -22,6 +22,12 @@
 //! - **Space past the end is leased too**, and the end is in what a commit says of the space. A commit that takes a page
 //!   past what is leased, or past what a record it replays names, says what it passed over is free: if the lease ends
 //!   with no link, nothing else would ever say so.
+//! - **A write held open leases too** (`docs/plan.md`, long values inside a write). The door stages a value longer than a
+//!   record inside a unit held across calls: it leases under the writer lock its write holds, fills, and links in the
+//!   write's own commit. The write has taken pages by then, which what the newest commit says still calls free, so its
+//!   lease is from what is free and not from what the write has taken. Its end is published with the link, as any
+//!   lease's is; and a write given up, by an abort, a refusal or a unit dropped, ends it, since its process lives on
+//!   and its entry is left by every other.
 //!
 //! What it leaves out: what a recovery does, checkpoints and readers and how long a freed extent waits for them, the
 //! sync of what is filled, how a commit is published (`publish.rs`), and extents of more than one unit.
@@ -44,6 +50,10 @@ pub struct Protocol {
     pub what_is_passed_over_is_free: bool,
     /// A link ends its lease once it is published, and not before.
     pub a_lease_ends_once_its_link_is_published: bool,
+    /// A lease taken while a write is open is from what is free and not from what the write has taken.
+    pub a_lease_in_a_write_passes_over_what_it_took: bool,
+    /// A write given up ends the lease it took.
+    pub a_write_given_up_ends_its_lease: bool,
 }
 
 impl Protocol {
@@ -55,6 +65,8 @@ impl Protocol {
         a_live_process_s_entry_is_left: true,
         what_is_passed_over_is_free: true,
         a_lease_ends_once_its_link_is_published: true,
+        a_lease_in_a_write_passes_over_what_it_took: true,
+        a_write_given_up_ends_its_lease: true,
     };
 }
 
@@ -78,6 +90,9 @@ pub struct Linking {
     pub deletes: u8,
     /// Processes that die.
     pub deaths: u8,
+    /// Writes held open across calls, as a unit is: each may take its page, lease, fill and link before it commits, or
+    /// be given up.
+    pub opens: u8,
     /// Processes, at most three.
     pub processes: usize,
 }
@@ -123,6 +138,8 @@ pub enum What {
 /// How far a turn is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Stage {
+    /// A write held open, and the page it has taken, if it has: nothing is appended, and the writer lock is held.
+    Open(Option<u8>),
     /// Its page is written.
     Written(u8),
     /// Its record is whole.
@@ -138,6 +155,8 @@ struct Turn {
     what: What,
     stage: Stage,
     mends: bool,
+    /// It was a write held open.
+    opened: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -182,6 +201,12 @@ pub struct Ghost {
     again: bool,
     /// The extents a lease ended on with no link, a bit each.
     given_up: u8,
+    /// A value was linked by a write held open, which leased it.
+    linked_in_a_write: bool,
+    /// A write held open leased after it took its page.
+    leased_after_its_page: bool,
+    /// A write held open that leased was given up.
+    given_up_with_a_lease: bool,
 }
 
 /// How much of what a run may do has been done.
@@ -191,6 +216,7 @@ pub struct Spent {
     values: u8,
     deletes: u8,
     deaths: u8,
+    opens: u8,
 }
 
 /// The three together.
@@ -219,6 +245,12 @@ pub enum Action {
     End(usize),
     /// It clears the entry of an extent.
     Clear(usize, u8),
+    /// It opens a write, and holds the writer lock until the write is committed or given up.
+    Open(usize),
+    /// Its open write takes a page, in this extent.
+    Take(usize, u8),
+    /// Its open write is given up.
+    Abort(usize),
     /// It dies.
     Dies(usize),
 }
@@ -251,6 +283,28 @@ impl Linking {
         }
         system.end = system.end.max(extent + 1);
         system.held[usize::from(extent)] = held;
+    }
+
+    /// What a write held open may do: take its page, lease and fill, commit, or be given up.
+    fn in_a_write(&self, system: &System, spent: &Spent, who: usize, page: Option<u8>, actions: &mut Vec<Action>) {
+        if page.is_none() {
+            actions.extend(self.given(system, None).into_iter().map(|extent| Action::Take(who, extent)));
+        }
+        let process = system.processes[who];
+        if process == Process::Idle && spent.values < self.values {
+            let keeps = page.filter(|_| self.protocol.a_lease_in_a_write_passes_over_what_it_took);
+            actions.extend(self.given(system, keeps).into_iter().map(|extent| Action::Lease(who, extent)));
+        }
+        let what = match process {
+            Process::Idle => Some(What::Commit),
+            Process::Leased { extent, value, filled: true } => Some(What::Link { extent, value }),
+            Process::Leased { filled: false, .. } | Process::Linked { .. } => None,
+        };
+        if let Some(what) = what {
+            let pages = page.map_or_else(|| self.given(system, None), |page| vec![page]);
+            actions.extend(pages.into_iter().map(|extent| Action::Write(who, what, extent)));
+        }
+        actions.push(Action::Abort(who));
     }
 
     /// Whether a process may begin a turn that is not a mending.
@@ -318,6 +372,9 @@ impl Parted for Linking {
                 if spent.commits < self.commits {
                     actions.extend(write(What::Commit));
                 }
+                if spent.opens < self.opens && system.processes[who] == Process::Idle {
+                    actions.push(Action::Open(who));
+                }
                 if let Process::Leased { extent, value, filled: true } = system.processes[who] {
                     actions.extend(write(What::Link { extent, value }));
                 }
@@ -343,6 +400,7 @@ impl Parted for Linking {
                     }
                 },
                 Some(turn) if turn.who == who => match turn.stage {
+                    Stage::Open(page) => self.in_a_write(system, spent, who, page, &mut actions),
                     Stage::Written(_) if !turn.mends => actions.push(Action::Append(who)),
                     Stage::Written(_) | Stage::Appended(_) => actions.push(Action::Publish(who)),
                     Stage::Published => actions.push(Action::End(who)),
@@ -383,12 +441,32 @@ impl Parted for Linking {
                 {
                     system.leases[usize::from(extent)] = None;
                 }
-                system.turn = Some(Turn { who, what, stage: Stage::Written(extent), mends: false });
+                let opened = system.turn.is_some_and(|turn| turn.opened);
+                system.turn = Some(Turn { who, what, stage: Stage::Written(extent), mends: false, opened });
+            }
+            Action::Open(who) => {
+                let turn = Turn { who, what: What::Commit, stage: Stage::Open(None), mends: false, opened: true };
+                system.turn = Some(turn);
+            }
+            Action::Take(_, extent) => {
+                system.bytes[usize::from(extent)] = Bytes::Page(commit);
+                let turn = system.turn.as_mut().expect("a write is open");
+                turn.stage = Stage::Open(Some(extent));
+            }
+            Action::Abort(who) => {
+                if let Process::Leased { extent, .. } = system.processes[who]
+                    && self.protocol.a_write_given_up_ends_its_lease
+                    && system.leases[usize::from(extent)] == Some(Owner::Process(who))
+                {
+                    system.leases[usize::from(extent)] = None;
+                }
+                system.processes[who] = Process::Idle;
+                system.turn = None;
             }
             Action::Mend(who, extent) => {
                 let what = system.tail.expect("a whole record is there");
                 system.bytes[usize::from(extent)] = Bytes::Page(commit);
-                system.turn = Some(Turn { who, what, stage: Stage::Written(extent), mends: true });
+                system.turn = Some(Turn { who, what, stage: Stage::Written(extent), mends: true, opened: false });
             }
             Action::Clean(_) => system.in_progress = false,
             Action::Append(_) => {
@@ -455,17 +533,26 @@ impl Parted for Linking {
             before.leases[at].is_some() && after.leases[at].is_none() && !matches!(after.held[at], Held::Linked(_))
         };
         match *action {
-            Action::GivesUp(_) | Action::Clear(..) => {
+            Action::GivesUp(_) | Action::Clear(..) | Action::Abort(_) => {
+                if let Action::Abort(who) = *action {
+                    ghost.given_up_with_a_lease |= matches!(before.processes[who], Process::Leased { .. });
+                }
                 ghost.given_up |=
                     (0..self.extents).filter(|extent| ended(*extent)).fold(0, |all, extent| all | 1 << extent);
             }
-            Action::Write(_, _, extent) | Action::Lease(_, extent) | Action::Mend(_, extent) => {
+            Action::Write(_, _, extent)
+            | Action::Lease(_, extent)
+            | Action::Mend(_, extent)
+            | Action::Take(_, extent) => {
+                ghost.leased_after_its_page |= matches!(action, Action::Lease(..))
+                    && before.turn.is_some_and(|turn| matches!(turn.stage, Stage::Open(Some(_))));
                 ghost.again |= ghost.given_up & 1 << extent != 0;
                 ghost.passed |= (before.end..extent).any(|passed| before.leases[usize::from(passed)].is_some());
             }
             Action::Publish(_) => {
                 let turn = before.turn.expect("a turn is under way");
                 ghost.mended |= turn.mends && matches!(turn.what, What::Link { .. });
+                ghost.linked_in_a_write |= turn.opened && matches!(turn.what, What::Link { .. });
             }
             _ => {}
         }
@@ -479,6 +566,7 @@ impl Parted for Linking {
             Action::Write(_, What::Commit, _) => spent.commits += 1,
             Action::Write(_, What::Delete { .. }, _) => spent.deletes += 1,
             Action::Dies(_) => spent.deaths += 1,
+            Action::Open(_) => spent.opens += 1,
             _ => {}
         }
         spent
@@ -500,16 +588,21 @@ pub mod holds {
     }
 
     /// What a live writer is filling, or has filled and not linked, is leased to it, and nothing the newest commit
-    /// reaches.
+    /// reaches, nor the page of a commit being made.
     pub fn what_is_being_filled_is_its_writer_s(state: &State) -> bool {
         let system = &state.system;
+        let page = system.turn.and_then(|turn| match turn.stage {
+            Stage::Open(page) => page,
+            Stage::Written(page) | Stage::Appended(page) => Some(page),
+            Stage::Published => None,
+        });
         system.processes.iter().enumerate().all(|(who, process)| match process {
             Process::Leased { extent, .. } => {
                 let at = usize::from(*extent);
                 let links = system.turn.is_some_and(|turn| turn.who == who && matches!(turn.what, What::Link { .. }));
                 let reached =
                     at < usize::from(system.end) && matches!(system.held[at], Held::Page(_) | Held::Linked(_));
-                !reached && (links || system.leases[at] == Some(Owner::Process(who)))
+                !reached && page != Some(*extent) && (links || system.leases[at] == Some(Owner::Process(who)))
             }
             Process::Idle | Process::Linked { .. } => true,
         })
@@ -523,6 +616,18 @@ pub mod holds {
     /// Nothing is under way and nothing is left to mend.
     pub fn at_rest(state: &State) -> bool {
         state.system.turn.is_none() && !state.system.in_progress
+    }
+
+    /// An entry a live process owns is for the value it is leasing or has linked: none is left by a write given up.
+    pub fn no_lease_outlives_its_write(state: &State) -> bool {
+        let system = &state.system;
+        (0u8..).zip(&system.leases).all(|(extent, lease)| match *lease {
+            Some(Owner::Process(who)) => match system.processes[who] {
+                Process::Leased { extent: leased, .. } | Process::Linked { extent: leased } => leased == extent,
+                Process::Idle => false,
+            },
+            Some(Owner::Gone) | None => true,
+        })
     }
 
     /// No extent is held by a process that is gone.
@@ -545,6 +650,21 @@ pub mod holds {
         state.ghost.again
     }
 
+    /// A write held open leased a value, filled it, and linked it in its own commit.
+    pub fn a_value_is_linked_in_a_write(state: &State) -> bool {
+        state.ghost.linked_in_a_write
+    }
+
+    /// A write held open leased after it had taken its page.
+    pub fn a_write_leases_after_its_page(state: &State) -> bool {
+        state.ghost.leased_after_its_page
+    }
+
+    /// A write held open that leased was given up.
+    pub fn a_write_that_leased_is_given_up(state: &State) -> bool {
+        state.ghost.given_up_with_a_lease
+    }
+
     /// A writer has published its link and not ended its lease, and is the one that does.
     pub fn a_link_is_published_under_its_lease(state: &State) -> bool {
         state.system.turn.is_some_and(|turn| turn.stage == Stage::Published)
@@ -557,8 +677,18 @@ mod tests {
     use super::{Linking, Protocol};
     use crate::explore::{Check, Finding};
 
-    const RUN: Linking =
-        Linking { protocol: Protocol::DESIGN, extents: 5, commits: 1, values: 2, deletes: 0, deaths: 2, processes: 2 };
+    const RUN: Linking = Linking {
+        protocol: Protocol::DESIGN,
+        extents: 5,
+        commits: 1,
+        values: 2,
+        deletes: 0,
+        deaths: 2,
+        opens: 0,
+        processes: 2,
+    };
+    /// Writes held open in place of ordinary commits.
+    const OPEN: Linking = Linking { commits: 0, opens: 1, ..RUN };
 
     fn check(model: &Linking) -> Check<'_, Linking> {
         Check::new(model)
@@ -567,13 +697,18 @@ mod tests {
             .always("what is reached is what was written", holds::what_is_reached_is_what_was_written)
             .always("what is being filled is its writer's", holds::what_is_being_filled_is_its_writer_s)
             .always("no extent is lost", holds::no_extent_is_lost)
+            .always("no lease outlives its write", holds::no_lease_outlives_its_write)
             .ends("no lease outlives its process", holds::no_lease_outlives_its_process)
     }
 
     fn broken(rule: impl FnOnce(&mut Protocol)) -> String {
+        broken_in(RUN, rule)
+    }
+
+    fn broken_in(model: Linking, rule: impl FnOnce(&mut Protocol)) -> String {
         let mut protocol = Protocol::DESIGN;
         rule(&mut protocol);
-        let report = check(&Linking { protocol, ..RUN }).run();
+        let report = check(&Linking { protocol, ..model }).run();
         match &report.finding {
             Finding::Broken { property, trace } => {
                 eprintln!("linking: broken: {property}, in {} steps", trace.steps.len());
@@ -607,6 +742,51 @@ mod tests {
             .sometimes("a link is published under its lease", holds::a_link_is_published_under_its_lease)
             .run()
             .assert_holds();
+    }
+
+    // holds: reclaim.no-reuse-under-holder
+    #[test]
+    fn a_write_held_open_leases_and_links_with_no_extent_given_twice_or_lost() {
+        // An ordinary commit beside it, to pass over what it leases; two, one after another, and a value given up by
+        // the first given out to the second; a delete; and a third process.
+        let sizes = [
+            OPEN,
+            Linking { commits: 1, ..OPEN },
+            Linking { opens: 2, deaths: 1, values: 3, ..OPEN },
+            Linking { commits: 1, deletes: 1, ..OPEN },
+            Linking { deaths: 1, processes: 3, ..OPEN },
+            Linking { opens: 2, commits: 1, ..OPEN },
+            Linking { opens: 2, deaths: 2, processes: 3, ..OPEN },
+        ];
+        for model in sizes {
+            let report = check(&model).run();
+            report.assert_holds();
+            eprintln!("linking, writes held open: {} states, depth {}", report.states, report.depth);
+        }
+        check(&Linking { commits: 1, ..OPEN })
+            .sometimes("a value is linked in a write", holds::a_value_is_linked_in_a_write)
+            .sometimes("a write leases after its page", holds::a_write_leases_after_its_page)
+            .sometimes("a write that leased is given up", holds::a_write_that_leased_is_given_up)
+            .sometimes("a link is mended", holds::a_link_is_mended)
+            .sometimes("a lease is passed over", holds::a_lease_is_passed_over)
+            .sometimes("what was given up is given out", holds::what_was_given_up_is_given_out)
+            .run()
+            .assert_holds();
+    }
+
+    /// A write takes its page, and then leases that page as free, since no commit has said it is not: the value is
+    /// filled over the commit's page.
+    #[test]
+    fn a_lease_in_a_write_over_what_it_took_is_filled_over_its_page() {
+        let found = broken_in(OPEN, |rules| rules.a_lease_in_a_write_passes_over_what_it_took = false);
+        assert_eq!(found, "what is being filled is its writer's");
+    }
+
+    /// A write that leased is given up and its lease is not ended: its process lives on, so nobody else clears it.
+    #[test]
+    fn a_write_given_up_with_its_lease_left_holds_the_extent_for_good() {
+        let found = broken_in(OPEN, |rules| rules.a_write_given_up_ends_its_lease = false);
+        assert_eq!(found, "no lease outlives its write");
     }
 
     #[test]
