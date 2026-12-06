@@ -914,8 +914,10 @@ impl Shared for Words {
         self.with(word, (), |held| *held = value);
     }
 
+    /// A dead process sees every word as 0, as its loads do: a swap from 0 is answered as made and changes nothing,
+    /// so that a loop of loads and swaps ends.
     fn swap(&self, word: usize, current: u64, new: u64) -> Result<u64, u64> {
-        self.with(word, Err(0), |held| {
+        self.with(word, if current == 0 { Ok(0) } else { Err(0) }, |held| {
             if *held == current {
                 *held = new;
                 Ok(current)
