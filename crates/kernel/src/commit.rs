@@ -1574,9 +1574,9 @@ impl<S: System> Hold<S> {
         })?;
         let (before, appended_in) = match appended {
             Some(Some(appended)) => appended,
-            // No commit is newer than the newest checkpoint, and none will be until something is written: what waits in
-            // the file's tail is freed by one taken here.
-            Some(None) if wait && self.free_the_tail()? => {
+            // No commit is newer than the newest checkpoint, and none will be until something is written: a step of the
+            // vacuum that is due is taken here, or what waits in the file's tail is freed by one that moves nothing.
+            Some(None) if wait && self.idle_step()? => {
                 if let Err(ended @ (Error::Poisoned | Error::Expired)) = self.give_back_if(wait, GIVES_BACK) {
                     return Err(ended);
                 }
@@ -1648,6 +1648,18 @@ impl<S: System> Hold<S> {
             Err(Error::Tree(tree::Error::NoRoom { .. })) => Ok(0),
             Err(refused) => Err(refused),
         }
+    }
+
+    /// Take a step where no commit is newer than the newest checkpoint, and say whether one was made: of the vacuum
+    /// if one is due, since the step a checkpoint takes after it publishes is otherwise never taken (a process that
+    /// died before taking it, its checkpoint published, leaves a database that is not written to with the step
+    /// still to be taken); or else one that moves nothing. A step of the vacuum that finds no room is followed by a
+    /// smaller one, so these end.
+    fn idle_step(&mut self) -> Result<bool, Error> {
+        if self.vacuum_due && !self.refuses_cuts && self.vacuum()? > 0 {
+            return Ok(true);
+        }
+        self.free_the_tail()
     }
 
     /// Take a step of the vacuum that moves nothing ([`Db::free_the_tail`]) if one is to be taken ([`Db::tail`]), and none
