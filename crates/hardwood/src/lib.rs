@@ -236,15 +236,27 @@ impl Tx<'_> {
         }
     }
 
-    /// Make `tree` of what was built aside ([`Db::load`]), where no tree has the name: its pages are not written again,
-    /// and the commit that plants them ends their leases. A load of no rows makes the tree empty. One load is planted
-    /// once: planted twice, by one write or two, the commit is refused. A tree there is taken away first
-    /// ([`Tx::drop_tree`]), in the same write, to be put in its place.
+    /// Begin to build a tree aside inside this write, to be planted by it ([`Tx::plant`]): how a restore of many trees is
+    /// written in its one commit. Its pages are the write's own, as those it writes for a put are, in extents of 1 MiB
+    /// or more taken from what is free, the lowest first, or past the end of the file; it leases none, so however many
+    /// trees the write loads it holds no lease for them, where one built outside a write ([`Db::load`]) leases as it
+    /// grows. Other writes wait for this one while it loads, as for any write. Sealed, it is synced and read back. What
+    /// of it no plant this write commits names is free once the write is committed or given up.
+    pub fn load(&mut self) -> TxLoading<'_> {
+        let load = self.tree.load_inside(tree::Layout::default()).expect("a write is open, and the layout is sound");
+        TxLoading { tree: self.tree, load }
+    }
+
+    /// Make `tree` of what was built aside ([`Db::load`], [`Tx::load`]), where no tree has the name: its pages are not
+    /// written again, and the commit that plants them ends their leases, if they have any. A load of no rows makes the
+    /// tree empty. One load is planted once: planted twice, by one write or two, the commit is refused; and so is one
+    /// built inside another write. A tree there is taken away first ([`Tx::drop_tree`]), in the same write, to be put
+    /// in its place.
     ///
     /// # Errors
     ///
     /// As [`Tx::put`], and [`tree::Error::TreeThere`] as [`Error::Tree`] if a tree has the name. The commit is refused
-    /// with [`commit::Error::NotLeased`] if the load was planted before.
+    /// with [`commit::Error::NotLeased`] if the load was planted before, or built inside another write.
     pub fn plant(&mut self, tree: &[u8], loaded: &Loaded) -> Result<(), Error> {
         named(tree)?;
         match &loaded.planted {
@@ -1004,7 +1016,7 @@ impl Loading {
         // Refused, it is let go with its leases, as a load dropped is.
         let planted = self.db.staging().loaded(loading).map_err(refused)?;
         let leases = self.loading.take().expect("it was loading").into_leases();
-        Ok(Loaded { db: self.db.clone(), leases, planted })
+        Ok(Loaded { db: Some(self.db.clone()), leases, planted })
     }
 }
 
@@ -1014,6 +1026,43 @@ impl Drop for Loading {
         if let Some(loading) = self.loading.take() {
             loading.into_leases().into_iter().for_each(|lease| self.db.inner.let_go(lease));
         }
+    }
+}
+
+/// A tree being built aside inside a write ([`Tx::load`]): given its rows in order, and then sealed.
+pub struct TxLoading<'t> {
+    tree: &'t mut Tree<Handle>,
+    load: tree::Load,
+}
+
+impl fmt::Debug for TxLoading<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TxLoading").finish_non_exhaustive()
+    }
+}
+
+impl TxLoading<'_> {
+    /// Give it a row past every row given before. A leaf it fills is written.
+    ///
+    /// # Errors
+    ///
+    /// [`tree::Error::OutOfOrder`] as [`Error::Tree`] for a key that is not past the last one given, and what the
+    /// system refuses as a leaf is written or the file grows. Nothing of the row is then taken, and it may be given
+    /// again.
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), Error> {
+        Ok(self.tree.load_row(&mut self.load, key, value)?)
+    }
+
+    /// Write its branches, sync it all and read it back: the tree, ready to be planted by the write it is in.
+    ///
+    /// # Errors
+    ///
+    /// What [`TxLoading::put`] refuses as the last leaf and the branches are written, what the sync refuses, and what
+    /// reading it back refuses. A sync that fails ends the session, as any failed sync of the data file does: the write
+    /// is refused [`commit::Error::Poisoned`] whatever its closure answers, and the next is recovered first.
+    pub fn seal(mut self) -> Result<Loaded, Error> {
+        let planted = self.tree.loaded(&mut self.load)?;
+        Ok(Loaded { db: None, leases: Vec::new(), planted })
     }
 }
 
@@ -1028,7 +1077,8 @@ fn refused(why: commit::Error) -> Error {
 /// A tree built aside, synced and read back, to be planted by a write ([`Tx::plant`]). Let go unplanted, its pages
 /// are given back; planted, the commit that plants them ends their leases.
 pub struct Loaded {
-    db: Db,
+    /// The database it leased from: none for one built inside a write, which leased nothing.
+    db: Option<Db>,
     leases: Vec<Lease>,
     /// None if it was given no row.
     planted: Option<tree::Planted>,
@@ -1051,8 +1101,8 @@ impl fmt::Debug for Loaded {
 impl Drop for Loaded {
     /// Its pages are given back, if no commit planted them.
     fn drop(&mut self) {
-        for lease in self.leases.drain(..) {
-            self.db.inner.let_go(lease);
+        if let Some(db) = &self.db {
+            self.leases.drain(..).for_each(|lease| db.inner.let_go(lease));
         }
     }
 }

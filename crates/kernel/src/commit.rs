@@ -1274,16 +1274,17 @@ impl<S: System> Hold<S> {
     /// As [`Hold::load`]; [`Error::Poisoned`] if the sync fails, as any of the data file does; and what reading it back
     /// refuses.
     pub fn loaded(&mut self, loading: &mut Loading) -> Result<Option<tree::Planted>, Error> {
-        let planted = loop {
+        loop {
             match self.tree.loaded(&mut loading.load) {
                 Err(tree::Error::NoRoom { pages }) => self.room(loading, pages)?,
-                done => break done?,
+                // Its sync is a sync of the data file, and one that fails ends the session as any does.
+                _ if self.tree.sync_failed() => {
+                    self.lock.poison();
+                    return Err(Error::Poisoned);
+                }
+                done => return Ok(done?),
             }
-        };
-        let Some(planted) = planted else { return Ok(None) };
-        self.sync_fills()?;
-        self.tree.hold_to(&planted)?;
-        Ok(Some(planted))
+        }
     }
 
     /// Lease a tree being built aside an extent of at least `pages` pages, and as many as it has filled.
@@ -1309,17 +1310,31 @@ impl<S: System> Hold<S> {
     }
 
     /// The entries of the leases a write's links and plants are within, which are this process's: one for each extent.
+    /// What a plant names may be within what the write took for its loads instead, each page once.
     fn linked(&self, done: &[tree::Done]) -> Result<Vec<usize>, Error> {
         let (me, size) = (self.system.me(), self.tree.store().page_size() as u64);
+        let (taken, mut planted) = (self.tree.loads_taken(), Vec::<Extent>::new());
         let mut entries = Vec::new();
-        for (first, pages) in done.iter().flat_map(|done| tree::named(done, size)) {
-            let end = first + pages;
-            let within =
-                self.lock.leases().find(|(_, whose, (at, pages))| *whose == me && *at <= first && end <= at + pages);
-            match within {
-                Some((entry, ..)) if !entries.contains(&entry) => entries.push(entry),
-                Some(_) => return Err(Error::NotLeased),
-                None => return Err(Error::NotLeased),
+        for done in done {
+            let plant = matches!(done, tree::Done::Plant { .. });
+            for (first, pages) in tree::named(done, size) {
+                let end = first + pages;
+                if plant && taken.iter().any(|(at, pages)| *at <= first && end <= at + pages) {
+                    if planted.iter().any(|(at, pages)| *at < end && first < at + pages) {
+                        return Err(Error::NotLeased);
+                    }
+                    planted.push((first, pages));
+                    continue;
+                }
+                let within = self
+                    .lock
+                    .leases()
+                    .find(|(_, whose, (at, pages))| *whose == me && *at <= first && end <= at + pages);
+                match within {
+                    Some((entry, ..)) if !entries.contains(&entry) => entries.push(entry),
+                    Some(_) => return Err(Error::NotLeased),
+                    None => return Err(Error::NotLeased),
+                }
             }
         }
         Ok(entries)
@@ -1781,7 +1796,15 @@ impl<S: System> Hold<S> {
         // Where the transaction begins: what it appends is given up from here if it does not commit.
         let began = (self.journal.tail(), self.journal.chain());
         self.tree.begin_as(seq)?;
-        let answer = match write(&mut self.tree) {
+        let answer = write(&mut self.tree);
+        // A sync of what a load inside it filled that failed ends the session, as any failed sync of the data file does:
+        // the system may have marked pages clean that it did not write, this write's or another's.
+        if self.tree.sync_failed() {
+            self.tree.abort()?;
+            self.lock.poison();
+            return Err(Error::Poisoned);
+        }
+        let answer = match answer {
             Ok(answer) => answer,
             Err(refused) => {
                 self.tree.abort()?;
@@ -1803,6 +1826,14 @@ impl<S: System> Hold<S> {
             self.tree.abort()?;
             return Err(Error::TooLarge);
         };
+        // A write that loaded inside its turn looks at the flag again before its first record: another process's sync
+        // of what it filled may have failed meanwhile and marked what the loads filled clean unwritten, so that their
+        // own sync wrote nothing and their reading back passed from the cache (`linking.rs`). A recovery's commit is
+        // made with the flag set, and loads nothing.
+        if !self.tree.loads_taken().is_empty() && self.lock.generation().poisoned {
+            self.tree.abort()?;
+            return Err(Error::Poisoned);
+        }
         // Every record but the last is a part, appended before anything is committed: one refused leaves the
         // transaction with no commit record, so nothing is committed, and what was appended is written over from
         // where the transaction began, which is where the next follow puts the tail.
@@ -1874,7 +1905,8 @@ impl<S: System> Hold<S> {
         self.lock.store_root(copy.catalog.map(|(child, height)| (child.page, height)));
         self.lock.store_committed(copy.committed);
         self.follow(&copy)?;
-        // A dead writer's lease is there yet, and what it was linking is spared as any lease is.
+        // A dead writer's lease is there yet, and what it was linking is spared as any lease is; what its record names
+        // is held out as well, below, once the record is read.
         self.hold_out()?;
         // With no place left in its epoch, the next commit is the next epoch's, which this process does not know
         // to be begun: nothing at the tail is a commit, and it is written over.
@@ -1915,6 +1947,12 @@ impl<S: System> Hold<S> {
         };
         // The dead writer's commit is this process's to make, and holds back what any commit does.
         self.look(copy.committed)?;
+        // What its record names is held out with the leases, as replay holds it out: a load inside the dead writer's
+        // write leased nothing, and what it filled is free by the commit followed (`linking.rs`).
+        let size = self.tree.store().page_size() as u64;
+        let named = ops.iter().flat_map(|done| tree::named(done, size));
+        let kept: Vec<Extent> = self.lock.leases().map(|(_, _, extent)| extent).chain(named).collect();
+        self.tree.hold_out(&kept)?;
         self.tree.begin_as(seq)?;
         for done in &ops {
             if let Err(refused) = self.tree.apply(&done.op()) {
@@ -1948,6 +1986,10 @@ struct Locked<'h, S: System> {
 impl<S: System> Drop for Locked<'_, S> {
     fn drop(&mut self) {
         if self.unwinding {
+            // A sync of what a load inside the write filled that failed ends the session whatever came after it.
+            if self.hold.tree.sync_failed() {
+                self.hold.lock.poison();
+            }
             self.hold.tree.abandon();
             let _ = self.hold.system.unlock(Lock::Writer);
         }

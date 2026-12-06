@@ -732,7 +732,21 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     at most 20 for 32 GB. Not chosen: more entries, which every take passes over and which no bound fits as packs are
     added; one entry for a load's extents, which lie apart, so the entry would name a list in pages every writer reads
     at each turn; and leases ended into a commit of their own that the plant names, which is a commit of space no tree
-    holds, with a rule of its own to clear it after a crash.
+    holds, with a rule of its own to clear it after a crash. Built: `Tx::load` and `TxLoading` at the door, over the
+    tree's `Db::load_inside`, whose `load_row` and `loaded` take each extent as the write's own when what the load has
+    is full (`tree::LOAD_EXTENT`, the space's `take_lowest`, and the end of the file); every load's seal now syncs and
+    reads back in the tree, and a sync that fails there is kept for the kernel (`Db::sync_failed`), which poisons the
+    session after the write's closure, whatever it answered, and as a write unwinds. The extents are given back by an
+    abort, and by the commit for what no plant it makes names; a plant is let through by what the write took, each
+    page of it once, and a load sealed in one write and planted by another is refused `NotLeased`. A write that loaded
+    looks at the flag again before its first record; one that did not does not, since a recovery with processes
+    attached makes its commit with the flag set. A mend holds out what the dead writer's record names with the leases
+    before it applies it. `crates/kernel/tests/restores.rs` and the tree's own cases hold it: a write that plants three
+    trees, one over several extents, with no lease, read by another process and after a replay; what it took and
+    planted none of free after a commit, a rollback past a plant and an abort; a plant once and by that write; a
+    failed sync answered, ignored and unwound past; the second look; where the extents are taken; and a writer that
+    dies at each call of a write that loads, plants and puts beside it, mended where its record is whole. The door's
+    case restores 70 trees, more than there are leases, in one write.
 - **A feed reads the whole journal after its cursor each time.** `changes` takes no limit and gives each commit's
   ranges, not its rows, and reads the journal from its head every time it is asked: a consumer taking 500 at a
   time reads all that follows its cursor for each batch. Stage 5, where what a watch and a feed cost is read.
