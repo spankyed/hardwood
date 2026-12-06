@@ -846,17 +846,29 @@ fn what_waits_first_in_the_tail_has_a_step_that_moves_nothing_taken_for_it() {
     assert!(db.tail(None, GIVES_BACK));
 }
 
-/// What waits, once the file is cut short where the free pages after it begin: the tail is what waits, and no more,
-/// since what was cut off is given back already. A step that moves nothing is to be taken for as many pages as wait,
-/// and not for one more.
+/// How many pages run down from `end` that are free, wait, or hold what the newest commit says of the space (which the
+/// next writes again): the most a step that moves nothing gives back, with no snapshot held.
+fn given_back_below(db: &Db<Sim>, end: u64) -> u64 {
+    let said =
+        db.space_of(At::Newest).expect("it is read").map(|said| (said.page.get(), said.len.div_ceil(PAGE as u64)));
+    let extents: Vec<_> = db.space().free().chain(db.space().queued().map(|(_, extent)| extent)).chain(said).collect();
+    let back = |page: u64| extents.iter().any(|&(at, n)| (at..at + n).contains(&page));
+    (0..end).rev().take_while(|&page| back(page)).count() as u64
+}
+
+/// What waits, once the file is cut short where the free pages after it begin: the tail runs down from where the file
+/// ends, and no more is counted, since what was cut off is given back already. A step that moves nothing is to be
+/// taken for as many pages as that run, and not for one more.
 #[test]
 fn what_a_cut_gave_back_is_no_part_of_the_tail() {
     let (mut db, first, pages) = waits_first_in_the_tail(200, 300);
     db.store_mut().cut(first + pages).expect("it is cut");
     assert_eq!(db.file_end(), first + pages);
     assert_eq!(db.ceiling(), None);
-    assert!(db.tail(None, pages), "{pages} pages wait at the file's end");
-    assert!(!db.tail(None, pages + 1), "what was cut off is not counted");
+    let run = given_back_below(&db, first + pages);
+    assert!(run >= pages && run < pages + 300, "what waits, and what lies free below it, and nothing cut off: {run}");
+    assert!(db.tail(None, run), "{run} pages wait at the file's end, or lie free below what does");
+    assert!(!db.tail(None, run + 1), "what was cut off is not counted");
 }
 
 /// A step that moves nothing, in a file cut short, puts its commit's pages below where the file ends, and its commit is
