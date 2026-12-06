@@ -4591,10 +4591,10 @@ mod tests {
 
     /// Pages written by hand, each sealed: keys said twice, separators said twice, a separator and a leaf's one key
     /// whose rest does not hold its hash, a fence past the separator after it, a key held whole that is all of the
-    /// next key's cell, and a leaf's one cell whose key's rest does not hold its hash and whose value lies past the
-    /// file. A key searched for in each is found, not found or refused exactly as when the page is turned into rows:
-    /// the first four and the last refused, the last as its value is, which is held before its key; the other two
-    /// answered.
+    /// next key's cell, two keys that lie in part elsewhere whose cells are in order and whose rests are not, and a
+    /// leaf's one cell whose key's rest does not hold its hash and whose value lies past the file. A key searched for
+    /// in each is found, not found or refused exactly as when the page is turned into rows: the first four and the
+    /// last refused, the last as its value is, which is held before its key; the other three answered.
     #[test]
     fn a_page_written_by_hand_is_searched_as_its_rows_are() {
         let (file, _, leaves, _) = searched_tree();
@@ -4630,6 +4630,9 @@ mod tests {
             bytes
         };
         let value = Part::whole(b"v");
+        let a =
+            Spill { len: 1, page: place(&[b"a".as_slice(), &[0; 4095]].concat()), hash: Blake3::of(b"a"), head: false };
+        let after = [&full[..limit - 1], b"l"].concat();
         let bad = Spill { hash: [0; 16], ..z };
         let far = PageNumber::new(1 << 30).expect("past the header");
         let len = Limits::of(4096).value as u64 + 1;
@@ -4649,6 +4652,15 @@ mod tests {
                 true,
                 None,
             ),
+            (
+                1,
+                leaf(&[
+                    Cell { key: Part { here: &full, rest: Some(z) }, value },
+                    Cell { key: Part { here: &after, rest: Some(a) }, value },
+                ]),
+                true,
+                None,
+            ),
             (1, leaf(&[Cell { key: Part { here: &full, rest: Some(bad) }, value: past }]), false, Some(far)),
         ];
         let written: Vec<_> = pages
@@ -4658,7 +4670,11 @@ mod tests {
         let opened = || Db::open(file.clone()).expect("it is opened");
         let probes =
             [b"".to_vec(), b"a".to_vec(), b"m".to_vec(), b"n".to_vec(), b"r".to_vec(), b"zz".to_vec(), full.clone()];
-        let probes = probes.into_iter().chain([[full.as_slice(), b"z"].concat(), [full.as_slice(), b"y"].concat()]);
+        let probes = probes.into_iter().chain([
+            [full.as_slice(), b"z"].concat(),
+            [full.as_slice(), b"y"].concat(),
+            [after.as_slice(), b"a"].concat(),
+        ]);
         for probe in probes {
             for (page, level, bytes, answers, past) in &written {
                 let header = page::Header::read(bytes).expect("it has one");
