@@ -691,7 +691,9 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     newest commit is not durable (Decisions). `crates/kernel/tests/restored.rs` holds it over a writer that dies at each
     call of a transaction of several records across seals, one refused at each of its calls to the journal, the mend of
     each, and a mend where the epoch has no place left; with each zeroing and each sync of the close left out, a case of
-    it fails. The door's case punches a real file.
+    it fails. The door's case punches a real file. Once segments grow by preallocated chunks (design.md's Disk full
+    row), punching the rest of a segment hands the chunk back, so the zeroing must then keep the allocation: write
+    zeros, or zero a range without punching it.
   - **A restore of many trees** (hardwood#204, 2026-12-06). A whole-database restore plants 30 to 60 trees in its one
     commit, growing to 80 to 100, the largest 200 to 300 MB. Leasing as it grows, a load of 300 MB holds 14 leases until
     its plant, and a restore holds every tree's against 64 for every process together: it is refused `NoLease`. This is

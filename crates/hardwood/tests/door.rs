@@ -760,6 +760,9 @@ fn a_database_whose_header_does_not_read_is_refused_and_left_as_it_was() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The block a hole is punched in.
+const BLOCK: u64 = 4096;
+
 /// The newest journal segment of the database in `dir`.
 fn newest_segment(dir: &std::path::Path) -> PathBuf {
     let names = std::fs::read_dir(dir).expect("it is listed").map(|entry| entry.expect("listed").path());
@@ -769,8 +772,9 @@ fn newest_segment(dir: &std::path::Path) -> PathBuf {
 }
 
 /// An open after a clean close says it restored nothing. One that finds anything but zeros within a record's most past
-/// where reading stops, as a write cut short leaves, says the commit it came back to, and zeros it, punching what it
-/// can: the open after a clean close says nothing again.
+/// where reading stops, as a write cut short leaves, says the commit it came back to, and zeros it: a whole block of it
+/// punched, which the system does here, and the rest written with zeros. The open after a clean close says nothing
+/// again.
 #[test]
 fn an_open_says_what_it_restored_and_nothing_after_a_clean_close() {
     use std::io::{Seek, SeekFrom, Write};
@@ -783,15 +787,21 @@ fn an_open_says_what_it_restored_and_nothing_after_a_clean_close() {
     let db = Db::open(&dir).expect("it opens");
     assert_eq!(db.restored(), None, "after a clean close");
     drop(db);
-    // The segment's last byte is within a record's most of where reading stops, which is a little past its header.
+    // Where reading stops is a little past the segment's header, and a record's most past it reaches nearly to the
+    // segment's end: a whole block well within that, and the block after it, are a write cut short.
     let segment = newest_segment(&dir);
+    let cut = 4 * BLOCK..6 * BLOCK;
     let mut file = std::fs::OpenOptions::new().write(true).open(&segment).expect("it opens");
-    file.seek(SeekFrom::End(-1)).expect("it seeks");
-    file.write_all(&[7]).expect("it is written");
+    file.seek(SeekFrom::Start(cut.start)).expect("it seeks");
+    file.write_all(&[7; 2 * BLOCK as usize]).expect("it is written");
     drop(file);
     let db = Db::open(&dir).expect("it opens");
     assert_eq!(db.restored(), Some(commit), "a write cut short");
-    assert_eq!(std::fs::read(&segment).expect("it is read").last(), Some(&0), "zeroed");
+    let bytes = std::fs::read(&segment).expect("it is read");
+    let at = |range: std::ops::Range<u64>| {
+        &bytes[usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap()]
+    };
+    assert!(at(cut).iter().all(|byte| *byte == 0), "zeroed");
     drop(db);
     let db = Db::open(&dir).expect("it opens");
     assert_eq!(db.restored(), None, "after a clean close, once more");

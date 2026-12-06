@@ -724,8 +724,9 @@ impl Db {
     /// The commit this database came back to, if the recovery its open ran found a write cut short: a crash cut it,
     /// every process dying or the power going, and what it was writing is not there. Nothing for an open that joined
     /// processes that have it open, or after a clean close, whatever came before it. A database this thread had open
-    /// already is the same one, and says what it said. It goes by what the journal shows past where reading stopped, so a crash that left no trace
-    /// there is not said, and a number a caller holds is answered by [`Db::durable`], as ever.
+    /// already is the same one, and says what it said. It goes by what the journal shows past where reading stopped,
+    /// so a crash that left no trace there is not said, and a number a caller holds is answered by [`Db::durable`], as
+    /// ever.
     #[must_use]
     pub fn restored(&self) -> Option<Commit> {
         self.inner.restored.map(|seq| Commit { seq })

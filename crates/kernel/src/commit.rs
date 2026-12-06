@@ -637,10 +637,12 @@ impl<S: System> Hold<S> {
     ///    say the commit replay came to, and zero the journal past that place, the rest of its segment and every
     ///    segment after it, so that the next open finds it again only if another crash cuts another write short.
     ///    The zeros are not synced: they reach the medium with the segment's next sync, or as the process closes.
+    ///    A read past where reading stopped that the system refuses says nothing, as a trace that is not there does:
+    ///    the open goes by evidence, and replay has read what it needs; and a zeroing it refuses is let go likewise.
     fn recovered(system: &mut S, database: Database, segment: u64) -> Result<(Parts<S>, Option<Seq>), Error> {
         let Replayed { mut journal, tree, words, durable, durable_at, checkpoints, places, epoch } =
             Self::replayed(system, database, segment, None, &[])?;
-        let restored = journal.cut_past(system, words.tail)?.then_some(words.committed);
+        let restored = journal.cut_past(system, words.tail).unwrap_or(false).then_some(words.committed);
         if restored.is_some() {
             // Zeroed as well as the system lets: what it refuses, the session's first write zeros again.
             let _ = journal.zero_past(system, words.tail);
