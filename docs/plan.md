@@ -615,6 +615,16 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     not given up holds the writer with nobody to let it go, in three. The first write after an expiry is refused as
     well as the read, though the reads before it were of the snapshot while it held: the model does not need it, and
     it is kept so that a unit's snapshot is whole or the unit begins again, which is all a caller has to know.
+    Built (2026-12-06): the kernel's `Hold::transact` is a write opened under the writer lock and closed, committed or
+    given up, and `Hold::begin`, `Hold::commit`, `Hold::give_up` and `Hold::abandon` are the same two halves with the
+    lock held between calls; while a write is open, whatever else of the process would take the lock is refused
+    `WriteOpen` rather than waiting on it. The door's `Unit` reads through its snapshot's reader with tracking on, and at
+    its first write takes the writer and checks what it read against `Hold::changes`, or the stamps where those are
+    gone, as the live query's exemplar does a watch. `Db::write` is a unit that writes from its start. `Db::read` and
+    `Db::read_tracked` are a unit that never writes, by the same reader, and are not rebuilt on the `Unit` value: what
+    one would add is a snapshot that cannot write, which they are already. `crates/hardwood/tests/unit.rs` and four
+    checks of `crates/kernel/tests/commit.rs` hold what is built; a unit's snapshot expiring is held by the model and
+    not yet run, the door having no lease shorter than thirty seconds to run it under.
   - **Reads inside a write, cursors, and lists.** The door's database borrows the kernel for each call and not for a
     whole closure, so a read begun inside a write is a snapshot of the newest commit, beside the write, and does not
     panic. What the write reads of its own is the unit's: every read a snapshot has, a feed's cursor among them, and

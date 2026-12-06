@@ -1,0 +1,205 @@
+//! A unit the caller holds (`Db::begin`), over the real system in a temporary directory: read at its snapshot,
+//! checked at its first write against the commits since, by the journal and by stamps; marks set before and after it
+//! writes; refused rather than waiting while another unit of the database writes; and given up when dropped.
+
+#![cfg(any(unix, windows))]
+
+use std::path::PathBuf;
+
+use hardwood::{Db, Error};
+
+fn fresh(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("hardwood-unit-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+/// A database with `t` holding `a` and `b`.
+fn made(name: &str) -> (PathBuf, Db) {
+    let dir = fresh(name);
+    let db = Db::open(&dir).expect("it opens");
+    db.write(|tx| {
+        tx.put(b"t", b"a", b"1")?;
+        tx.put(b"t", b"b", b"1")
+    })
+    .expect("it is committed");
+    (dir, db)
+}
+
+fn get(db: &Db, key: &[u8]) -> Option<Vec<u8>> {
+    db.read(|snap| snap.get(b"t", key)).expect("read").0
+}
+
+/// A unit reads at its snapshot, and writes over a commit since that changed nothing it read; once it writes, it reads
+/// its write, which is over the newest commit. (That what it reads before is its snapshot is
+/// `a_unit_whose_read_was_changed_is_refused_at_its_first_write`'s, since such a read is one a commit changed.)
+#[test]
+fn a_unit_reads_its_snapshot_and_then_its_write() {
+    let (dir, db) = made("snapshot");
+    let mut unit = db.begin().expect("it begins");
+    db.write(|tx| tx.put(b"t", b"b", b"2")).expect("another write commits");
+    assert_eq!(unit.read(|snap| snap.get(b"t", b"a")), Ok(Some(b"1".to_vec())));
+    unit.write(|tx| tx.put(b"t", b"c", b"1")).expect("it writes: it read nothing that changed");
+    assert_eq!(unit.read(|snap| snap.get(b"t", b"b")), Ok(Some(b"2".to_vec())), "the newest, under its write");
+    assert_eq!(unit.read(|snap| snap.get(b"t", b"c")), Ok(Some(b"1".to_vec())), "what it wrote");
+    let committed = unit.commit().expect("it commits");
+    assert_eq!(db.committed(), committed.seq);
+    assert_eq!(get(&db, b"c"), Some(b"1".to_vec()));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A unit whose read a commit since its snapshot changed is refused at its first write, and ended: nothing of it is
+/// committed. One whose reads no commit changed is not refused for another key's change.
+#[test]
+fn a_unit_whose_read_was_changed_is_refused_at_its_first_write() {
+    let (dir, db) = made("changed");
+    let mut changed = db.begin().expect("it begins");
+    let mut untouched = db.begin().expect("it begins");
+    assert_eq!(untouched.read(|snap| snap.get(b"t", b"b")), Ok(Some(b"1".to_vec())));
+    db.write(|tx| tx.put(b"t", b"a", b"2")).expect("another write commits");
+    assert_eq!(changed.read(|snap| snap.get(b"t", b"a")), Ok(Some(b"1".to_vec())), "its snapshot");
+    assert_eq!(changed.write(|tx| tx.put(b"t", b"x", b"1")), Err(Error::Changed));
+    assert_eq!(changed.read(|snap| snap.get(b"t", b"a")).map(|_| ()), Err(Error::Tree(hardwood_ended())));
+    untouched.write(|tx| tx.put(b"t", b"y", b"1")).expect("what it read is as it was");
+    untouched.commit().expect("it commits");
+    assert_eq!((get(&db, b"x"), get(&db, b"y")), (None, Some(b"1".to_vec())));
+    drop(changed);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a unit that has ended answers.
+fn hardwood_ended() -> hardwood_kernel::tree::Error {
+    hardwood_kernel::tree::Error::NoWrite
+}
+
+/// A key a unit found absent is a read: a commit that puts it refuses the unit.
+#[test]
+fn a_unit_that_read_a_key_absent_is_refused_once_it_is_put() {
+    let (dir, db) = made("absent");
+    let mut unit = db.begin().expect("it begins");
+    assert_eq!(unit.read(|snap| snap.get(b"t", b"new")), Ok(None));
+    db.write(|tx| tx.put(b"t", b"new", b"1")).expect("another write commits");
+    assert_eq!(unit.write(|tx| tx.put(b"t", b"new", b"2")), Err(Error::Changed));
+    assert_eq!(get(&db, b"new"), Some(b"1".to_vec()));
+    drop(unit);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 36 MiB of values in a tree of their own, past twice the journal's bound: the journal no longer holds every commit
+/// after one made before them.
+fn past_the_journal(db: &Db) {
+    for n in 0..120u32 {
+        db.write(|tx| tx.put(b"big", &n.to_be_bytes(), &[n as u8; 300 << 10])).expect("it is committed");
+    }
+}
+
+/// Once the journal no longer holds every commit since a unit's snapshot, its first write is checked by stamps: one
+/// that read a tree no commit since changed writes, and one that read a tree a commit changed is refused.
+#[test]
+fn past_the_journal_a_unit_s_first_write_is_checked_by_stamps() {
+    let (dir, db) = made("stamps");
+    db.write(|tx| tx.put(b"u", b"a", b"1")).expect("it is committed");
+    let read_at = db.committed();
+    let (mut untouched, mut changed) = (db.begin().expect("it begins"), db.begin().expect("it begins"));
+    assert_eq!(untouched.read(|snap| snap.get(b"u", b"a")), Ok(Some(b"1".to_vec())));
+    assert_eq!(changed.read(|snap| snap.get(b"t", b"b")), Ok(Some(b"1".to_vec())));
+    db.write(|tx| tx.put(b"t", b"b", b"2")).expect("another write commits");
+    past_the_journal(&db);
+    assert_eq!(db.changes(read_at).expect("read"), None, "the journal no longer holds them");
+    assert_eq!(changed.write(|tx| tx.put(b"t", b"x", b"1")), Err(Error::Changed));
+    untouched.write(|tx| tx.put(b"u", b"y", b"1")).expect("the stamps say its tree is as it was");
+    untouched.commit().expect("it commits");
+    assert_eq!(db.read(|snap| snap.get(b"u", b"y")).expect("read").0, Some(b"1".to_vec()));
+    drop(changed);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A unit that never wrote commits nothing, and answers with the commit it read.
+#[test]
+fn a_unit_that_never_wrote_commits_nothing() {
+    let (dir, db) = made("nothing");
+    let before = db.committed();
+    let mut unit = db.begin().expect("it begins");
+    assert_eq!(unit.read(|snap| snap.count(b"t")), Ok(2));
+    assert_eq!(unit.commit().map(|commit| commit.seq), Ok(before));
+    assert_eq!(db.committed(), before);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A unit that writes while another of the same database holds the writer is refused, and does not wait; so is a
+/// closure's write. Once the first ends, either writes.
+#[test]
+fn a_second_writer_of_a_database_is_refused_while_a_unit_writes() {
+    let (dir, db) = made("second");
+    let mut first = db.begin().expect("it begins");
+    let mut second = db.begin().expect("it begins");
+    first.write(|tx| tx.put(b"t", b"x", b"1")).expect("it writes");
+    assert_eq!(second.write(|tx| tx.put(b"t", b"y", b"1")), Err(Error::WriteOpen));
+    assert_eq!(db.write(|tx| tx.put(b"t", b"z", b"1")).map(|_| ()), Err(Error::WriteOpen));
+    first.commit().expect("it commits");
+    db.write(|tx| tx.put(b"t", b"z", b"1")).expect("a closure's write is made");
+    assert_eq!((get(&db, b"x"), get(&db, b"y"), get(&db, b"z")), (Some(b"1".to_vec()), None, Some(b"1".to_vec())));
+    drop(second);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A unit dropped while it writes is given up, and lets the writer go; one aborted is too.
+#[test]
+fn a_unit_dropped_or_aborted_is_given_up() {
+    let (dir, db) = made("dropped");
+    let mut dropped = db.begin().expect("it begins");
+    dropped.write(|tx| tx.put(b"t", b"x", b"1")).expect("it writes");
+    drop(dropped);
+    let mut aborted = db.begin().expect("it begins");
+    aborted.write(|tx| tx.put(b"t", b"y", b"1")).expect("the writer was let go");
+    aborted.abort().expect("it is given up");
+    db.write(|tx| tx.put(b"t", b"z", b"1")).expect("the writer was let go");
+    assert_eq!((get(&db, b"x"), get(&db, b"y"), get(&db, b"z")), (None, None, Some(b"1".to_vec())));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A mark set before a unit writes is a mark at its first write: rolled back to, nothing the unit wrote is kept.
+/// One set after is the write's own.
+#[test]
+fn marks_set_before_and_after_a_unit_writes() {
+    let (dir, db) = made("marks");
+    let mut unit = db.begin().expect("it begins");
+    let before = unit.savepoint().expect("it is set");
+    unit.write(|tx| tx.put(b"t", b"x", b"1")).expect("it writes");
+    let after = unit.savepoint().expect("it is set");
+    unit.write(|tx| tx.put(b"t", b"y", b"1")).expect("it writes");
+    unit.rollback(after).expect("it goes back");
+    assert_eq!(unit.read(|snap| snap.get(b"t", b"y")), Ok(None));
+    assert_eq!(unit.read(|snap| snap.get(b"t", b"x")), Ok(Some(b"1".to_vec())));
+    unit.rollback(before).expect("it goes back");
+    assert_eq!(unit.read(|snap| snap.get(b"t", b"x")), Ok(None));
+    assert_eq!(unit.rollback(before), Err(Error::Tree(hardwood_kernel::tree::Error::NoSuchMark)));
+    unit.write(|tx| tx.put(b"t", b"z", b"1")).expect("it writes");
+    unit.commit().expect("it commits");
+    assert_eq!((get(&db, b"x"), get(&db, b"z")), (None, Some(b"1".to_vec())));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A panic while a unit writes, caught, lets the writer go as a panic inside a closure's write does.
+#[test]
+fn a_panic_while_a_unit_writes_lets_the_writer_go() {
+    let (dir, db) = made("panic");
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut unit = db.begin().expect("it begins");
+        unit.write(|tx| tx.put(b"t", b"lost", b"x")).expect("it writes");
+        panic!("a bug in the caller's");
+    }));
+    assert!(caught.is_err());
+    db.write(|tx| tx.put(b"t", b"after", b"1")).expect("this thread writes again");
+    assert_eq!((get(&db, b"lost"), get(&db, b"after")), (None, Some(b"1".to_vec())));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
