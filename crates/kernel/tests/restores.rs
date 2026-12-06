@@ -264,3 +264,31 @@ fn a_mend_holds_out_what_a_dead_writer_s_plant_names() {
     }
     assert!(mended > 10, "{mended}");
 }
+
+/// Trees loaded inside the write that plants them are on the medium before its record: committed and made durable,
+/// then the power cut, leaving of each file any of what a crash may, each tree is read back whole once the database
+/// is opened.
+#[test]
+fn trees_loaded_inside_a_write_are_on_the_medium_before_its_record() {
+    let trees: Vec<Rows> = [(10, 3000), (11, 20_000)].iter().map(|&(seed, count)| rows(seed, count)).collect();
+    for seed in 0..8 {
+        let machine = Machine::new();
+        let mut one = made(&machine);
+        one.transact(|db| {
+            for (n, rows) in trees.iter().enumerate() {
+                let planted = loaded(db, rows)?.expect("it has rows");
+                db.plant(&[b't', b'0' + n as u8], &planted)?;
+            }
+            Ok(())
+        })
+        .expect("it is committed");
+        one.sync().expect("it is durable");
+        drop(one);
+        machine.restart(seed);
+        let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+        for (n, rows) in trees.iter().enumerate() {
+            assert!(read(&mut opened, &[b't', b'0' + n as u8]).as_ref() == Some(rows), "seed {seed}: {n}");
+        }
+        opened.tree().verify(Seq::NONE).expect("it is what it says");
+    }
+}

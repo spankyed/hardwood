@@ -322,3 +322,20 @@ fn a_link_inside_a_write_names_no_page_but_what_it_took() {
         }
     }
 }
+
+/// A long value put inside a write is on the medium before its commit's record: committed and made durable, then the
+/// power cut, leaving of each file any of what a crash may, the value is read back whole once the database is opened.
+#[test]
+fn a_long_value_put_inside_a_write_is_on_the_medium_before_its_record() {
+    let value = bytes(12, LONG);
+    for seed in 0..8 {
+        let machine = Machine::new();
+        let mut one = made(&machine);
+        one.transact(|db| db.put(b"t", b"long", &value).map(|_| ())).expect("it is committed");
+        one.sync().expect("it is durable");
+        drop(one);
+        machine.restart(seed);
+        let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+        assert!(get(&mut opened, b"t", b"long") == Some(value.clone()), "seed {seed}");
+    }
+}
