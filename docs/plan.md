@@ -552,9 +552,15 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   three levels, one key changed answers changed for keys some thirty leaves away, everything under the same entry
   of the root (found reviewing #224's let-stand of `- with +` in `Db::changed_under`, which this makes equivalent).
   It is sound, and costs a unit refused past the journal, or a watch run again, for a change anywhere under that
-  entry. design.md's Changed-since says a leaf is the unit. The entry's interval is to be kept where its page is
-  written again over the keys it covered, and moved only where those keys change, a split, a join or a neighbour
-  emptied, modelled in `stamps.rs` first. Stage 5, after the door's unit.
+  entry. It falls short of design.md, which says a leaf is one unit and so is an entry whose interval moved, so
+  stage 5's gate waits on it. The entry's interval is to be kept where its page is written again over the keys it
+  covered, and moved only where those keys change: a split, a join, a neighbour emptied, a range delete cutting a
+  subtree, a root giving way. `stamps.rs` models it first, and states the bound as well as soundness: a yes for a
+  range at S means the range meets a leaf written since S or an entry whose interval moved since S. Files written
+  before carry their commit's number for every interval, which stays sound under the rule and is only coarse until
+  those pages are written again, so the format's version does not move. A check in `crates/checks` holds the bound
+  (one key changed, a split, a range delete) and kills `- with +` and `- with /` in `Db::changed_under`. Stage 5,
+  after the door's unit, `Tx::seq` and the absent tree.
 - **Nothing has been read past memory.** Every reading so far is of a file the system holds whole. A map read past
   memory is where it does worst (Decisions, the read path): the system evicts as it chooses, a fault blocks, and
   an eviction stops every core. Stage 5, a reading of the point read and the scan on a file larger than the
