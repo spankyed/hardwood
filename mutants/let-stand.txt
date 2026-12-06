@@ -12,10 +12,6 @@ crates/format/src/catalog.rs: replace << with >>
 crates/format/src/catalog.rs: replace | with ^ in Entry<'s>::read
     why: The two flags have no bit in common, so `|` and `^` of them are one number.
 
-crates/format/src/hash.rs: delete ! in Blake3::update
-    why: Timeout: with the `!` gone, an update of no bytes loops for ever, and the checks of the official vectors give
-    empty updates, so they hang. That is caught in effect; it is listed because a hang is not a failure.
-
 crates/format/src/hash.rs: replace << with >>
     why: `1 << 0` and `1 >> 0` are both 1: the flag's value is the same either way.
 
@@ -40,11 +36,13 @@ crates/format/src/head.rs: replace Head<'p>::is_empty -> bool with false
 crates/format/src/leaf.rs: replace << with >>
     why: `1 << 0` and `1 >> 0` are both 1: the flag's value is the same either way.
 
-crates/format/src/leaf.rs: replace | with ^ in Leaf<'p>::cell
-    why: The two flags have no bit in common, so `|` and `^` of them are one number.
+crates/format/src/leaf.rs: replace | with ^ in Leaf<'p>::cell (x2)
+    why: Both are of the three flags, which have no bit in common: the key's, the value's and its head's together, so
+    `|` and `^` of them are one number.
 
-crates/format/src/leaf.rs: replace | with ^ in Writer<'p>::push
-    why: Each term is one flag or zero and no two share a bit, so `|` and `^` of them are one number.
+crates/format/src/leaf.rs: replace | with ^ in Writer<'p>::push (x2)
+    why: Each term is one flag or zero and no two share a bit, so `|` and `^` of them are one number: the key's flag or
+    none with what the value has, and the value's flag with its head's.
 
 crates/format/src/lib.rs: replace | with ^ in u64_at
     why: The high word is shifted past the low one, so they share no bit and `|` and `^` are one number.
@@ -160,25 +158,17 @@ crates/kernel/src/tree.rs: replace * with + in Db<F>::did
     why: A cost. What a write has is then counted each time a page is brought, and not an eighth of the bound: a walk
     of every row each time. It spills only once what it has is past the bound either way, so it spills only nearer it.
 
-crates/kernel/src/tree.rs: replace * with + in Value::in_memory
-    why: A cost. A value appended to is counted `runs + 12` bytes for the runs it keeps where it was `12 * runs`: 12
-    bytes a run apart at most, and it keeps a run for about each doubling of its length (format/src/head.rs), so a few
-    hundred bytes. Only when a write spills moves, by less than a page a value, and no answer changes.
-
 crates/kernel/src/tree.rs: replace * with / in Db<F>::did
     why: As `* with +` in it: what a write has is counted each time a page is brought.
 
 crates/kernel/src/tree.rs: replace * with / in Value::in_memory
-    why: As `* with +` in it: a value appended to is counted 12 bytes less for each run it keeps.
+    why: A cost. A value appended to is counted 12 bytes less for each run it keeps, and it keeps a run for about each
+    doubling of its length (format/src/head.rs), so a few hundred bytes at most. Only when a write spills moves, by
+    less than a page a value, and no answer changes.
 
 crates/kernel/src/tree.rs: replace + with * in Db<F>::settle
     why: A cost. A branch that had another joined to it is settled again as if it were not the end of the tree when
     it is, so the tree's last leaf may be joined to the one before it once: a leaf read and written again.
-
-crates/kernel/src/tree.rs: replace + with * in Db<F>::weight (x3)
-    why: A cost. A branch in memory then weighs more than it would take of a page, so it counts as small less often
-    and is joined to the one before it less often: a branch page more than there need be. No answer changes.
-    account.rs holds a tree thinned all through to the pages its rows need and half again, which this stays in.
 
 crates/kernel/src/tree.rs: replace + with * in Db<F>::write_branches (x2)
     why: As in write_leaves: one equivalent, a branch begun with no entry and given its first by the loop; one a
@@ -192,10 +182,6 @@ crates/kernel/src/tree.rs: replace + with * in evened
     why: A cost. The cut between the last two pages falls one thing earlier, so one page is a row fuller and the
     other a row emptier, or the two are left as they were packed. account.rs holds how full pages are within a
     band this stays in.
-
-crates/kernel/src/tree.rs: replace + with - in Db<F>::weight
-    why: A cost. A branch in memory weighs less than it would take, so it counts as small a little more often and is
-    joined a little more often. No answer changes, and two that do not fit one page are cut in halves again.
 
 crates/kernel/src/tree.rs: replace += with *= in Db<F>::cut
     why: Timeout: the place in the branch does not move on, so the loop over its entries never ends.
@@ -213,11 +199,19 @@ crates/kernel/src/tree.rs: replace - with + in Db<F>::commit_claimed
     `commit_of` puts the space and the end of the file back as they were before the commit took anything, over what
     this gave.
 
+crates/kernel/src/tree.rs: replace - with + in Db<F>::refence_if (x2)
+    why: Equivalent. The two are the level a child is read at to be written again, both where the root gives way and
+    where a branch is first anew. Nothing is read so below level 3, so the child is a branch, and `load` holds a
+    branch page to no level but that it is 2 or more: one above reads the same branch.
+
 crates/kernel/src/tree.rs: replace - with / in Db<F>::changed_under
     why: As `- with +` there: `level / 1` is the parent's level, and the level given a child is never read.
 
 crates/kernel/src/tree.rs: replace - with / in Db<F>::commit_claimed
     why: As `- with +` there: what is given back at the refusal is put over by `commit_of`.
+
+crates/kernel/src/tree.rs: replace - with / in Db<F>::refence_if (x2)
+    why: As `- with +` there: `level / 1` is the parent's level, one above the child's, and the same branch is read.
 
 crates/kernel/src/tree.rs: replace -= with += in Db<F>::runs_apart
     why: A cost. What is still wanted then grows, so every free extent is taken, whole, largest first. The pages go
@@ -254,6 +248,10 @@ crates/kernel/src/tree.rs: replace > with >= in Db<F>::changed_under
     parent has for it, which the parent did not find past the range. So it is past the end only of a range that ends
     before it begins, which holds no key, and no is as true of that as yes.
 
+crates/kernel/src/tree.rs: replace > with >= in Db<F>::gives_way_fenced
+    why: A cost. Down a branch of one whose child is a leaf, the walk reads that leaf at level 1 before it answers, and
+    answers true of it, as it does without reading it: a page read, and not written.
+
 crates/kernel/src/tree.rs: replace > with >= in Db<F>::settle
     why: Equivalent. At the level above the leaves no child is a branch, so the test beside it is false and nothing
     is gone down into either way.
@@ -268,3 +266,8 @@ crates/kernel/src/tree.rs: replace | with ^ in Summary::field
 crates/kernel/src/tree.rs: replace | with ^ in lift_hashed
     why: Equivalent. A key is a slice, which is never 2^63 bytes long, so its length has no bit 63 and `|` and `^` of
     it and `1 << 63` are one number.
+
+crates/kernel/src/tree/load.rs: replace > with >= in Load::extents
+    why: Equivalent. A load says its extents only once `loaded` has written its last leaf or its branches into the
+    extent it is filling, so that extent has a page filled; and one given and filled with nothing is dropped when the
+    next is given.

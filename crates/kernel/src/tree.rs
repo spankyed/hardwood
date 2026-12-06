@@ -4072,6 +4072,133 @@ mod tests {
         }
     }
 
+    /// Every page of the newest commit's tree `t`, but those of keys and values in pages of their own.
+    fn tree_pages(db: &mut Db<Memory>) -> BTreeSet<PageNumber> {
+        let newest = db.commits[db.commits.len() - 1];
+        let tree = db.committed(newest, b"t").expect("it is read").expect("it is there");
+        let Some(Node::Page(root)) = tree.root else { panic!("a tree committed is a page") };
+        let mut pages = BTreeSet::from([root.child.page]);
+        let (mut children, mut level) = (vec![root.child], tree.height);
+        while level > 1 {
+            let mut below = Vec::new();
+            for child in &children {
+                for (_, entry) in entries_of(db, child, level).0 {
+                    let Node::Page(entry) = entry else { panic!("a branch read has pages under it") };
+                    pages.insert(entry.child.page);
+                    below.push(entry.child);
+                }
+            }
+            (children, level) = (below, level - 1);
+        }
+        pages
+    }
+
+    /// How many pages of tree `t` a write makes anew: those it has that the commit before did not.
+    fn written_anew(db: &mut Db<Memory>, write: impl FnOnce(&mut Db<Memory>)) -> usize {
+        let before = tree_pages(db);
+        db.begin().expect("it begins");
+        write(db);
+        db.commit().expect("it is committed");
+        tree_pages(db).difference(&before).count()
+    }
+
+    /// The last long key before `next`, or the last of all.
+    fn last_before(next: Option<&[u8]>) -> Vec<u8> {
+        let before = (0..40_000).map(long).take_while(|key| next.is_none_or(|next| key[..] < *next));
+        before.last().expect("there is a key before it")
+    }
+
+    /// A row put writes again the pages on the way down to it and no others: down the last entries, and down the first
+    /// and then the last.
+    #[test]
+    fn a_row_put_writes_again_only_the_pages_on_its_way_down() {
+        let mut db = tall();
+        let (entries, level) = root_entries(&mut db);
+        for key in [last_before(None), last_before(Some(&entries[1].0))] {
+            let anew = written_anew(&mut db, |db| assert_eq!(db.put(b"t", &key, &[8; 8]), Ok(true)));
+            assert_eq!(anew, usize::from(level) + 1);
+        }
+    }
+
+    /// Under a root that does not give way, a branch after its first whose own first child comes to hold nothing: the
+    /// branch it has after that child, kept as a page, is written again to hold its fence, as the root's first is.
+    #[test]
+    fn a_branch_under_the_root_s_last_entry_whose_first_child_holds_nothing_holds_its_fence() {
+        let mut db = tall();
+        let (root, level) = root_entries(&mut db);
+        let Some((separator, Node::Page(last))) = root.last() else { panic!("a branch read has pages under it") };
+        let (under, _) = entries_of(&mut db, &last.child, level);
+        delete_long(&mut db, separator, Some(&under[1].0));
+        let (root, level) = root_entries(&mut db);
+        let Some((separator, Node::Page(last))) = root.last() else { panic!("a branch read has pages under it") };
+        let (under, below) = entries_of(&mut db, &last.child, level);
+        assert_eq!(&under[0].0, separator, "a branch's first separator is the one its parent holds");
+        let Node::Page(first) = &under[0].1 else { panic!("a branch read has pages under it") };
+        let (first_under, _) = entries_of(&mut db, &first.child, below);
+        assert_eq!(first_under[0].0, under[0].0, "and so is its first branch's");
+    }
+
+    /// A root left one child, a branch of one leaf kept as a page, gives way through it to the leaf: the tree is that
+    /// leaf, and holds what it did.
+    #[test]
+    fn a_root_gives_way_through_a_branch_of_one_down_to_a_leaf() {
+        let (mut db, _) = three_levels();
+        let (entries, level) = root_entries(&mut db);
+        assert_eq!(level, 2, "a tree of three levels");
+        let Some((separator, Node::Page(last))) = entries.last() else { panic!("a branch read has pages under it") };
+        let (under, _) = entries_of(&mut db, &last.child, level);
+        let delete = |db: &mut Db<Memory>, from: &[u8], to: &[u8]| {
+            db.begin().expect("it begins");
+            let keys = (0..2000_u32).map(u32::to_be_bytes).filter(|key| key[..] >= *from && key[..] < *to);
+            keys.for_each(|key| assert_eq!(db.delete(b"t", &key), Ok(true)));
+            db.commit().expect("it is committed");
+        };
+        // The last branch left one leaf, which is committed so, and then all before it.
+        delete(&mut db, &under[1].0, &[0xFF; 5]);
+        delete(&mut db, &[], separator);
+        let newest = db.commits[db.commits.len() - 1];
+        let tree = db.committed(newest, b"t").expect("it is read").expect("it is there");
+        assert_eq!(tree.height, 1, "the tree is a leaf");
+        let held =
+            (0..2000_u32).map(u32::to_be_bytes).filter(|key| key[..] >= separator[..] && key[..] < under[1].0[..]);
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        assert_eq!(db.count(At::Newest, b"t", &all), Ok(held.count() as u64));
+    }
+
+    /// A root that gives way to its first child, which the write changed below, writes again what it changed and no
+    /// more: that child was first, and its first separator, the root's fence, is as it was.
+    #[test]
+    fn a_root_that_gives_way_to_its_first_child_writes_again_only_what_was_changed() {
+        let mut db = tall();
+        let (entries, level) = root_entries(&mut db);
+        let key = last_before(Some(&entries[1].0));
+        let anew = written_anew(&mut db, |db| {
+            assert_eq!(db.put(b"t", &key, &[8; 8]), Ok(true));
+            let keys = (0..40_000).map(long).filter(|key| key[..] >= entries[1].0[..]);
+            keys.for_each(|key| assert_eq!(db.delete(b"t", &key), Ok(true)));
+        });
+        assert_eq!(root_entries(&mut db).1, level - 1, "the root gave way");
+        assert_eq!(anew, usize::from(level));
+    }
+
+    /// A branch whose first child comes to hold nothing, and all of whose children the write changed: the branch after
+    /// that child, and every first branch under it, is written again to hold the fence.
+    #[test]
+    fn a_branch_that_comes_first_among_children_all_changed_holds_the_fence() {
+        let mut db = tall();
+        let (root, _) = root_entries(&mut db);
+        let (entries, _) = first_down(&mut db, 1);
+        assert!(entries.len() > 2, "the branch is not left one child");
+        let next = |nth: usize| entries.get(nth + 1).map_or(&root[1].0, |(separator, _)| separator);
+        let changed: Vec<_> = (1..entries.len()).map(|nth| last_before(Some(next(nth)))).collect();
+        db.begin().expect("it begins");
+        let first = (0..40_000).map(long).take_while(|key| key[..] < entries[1].0[..]);
+        first.for_each(|key| assert_eq!(db.delete(b"t", &key), Ok(true)));
+        changed.iter().for_each(|key| assert_eq!(db.put(b"t", key, &[8; 8]), Ok(true)));
+        db.commit().expect("it is committed");
+        assert!(fenced_down(&mut db) >= 5);
+    }
+
     /// A branch that was first, and is, is kept as it lies when a write changes only what is after it.
     #[test]
     fn a_branch_that_was_first_is_kept_as_it_lies() {
@@ -4274,6 +4401,10 @@ mod tests {
         let spill = Spill { page: PageNumber::new(9).expect("a page"), len: 50_000, hash: [1; 16], head: false };
         let there = Node::Leaf(Rc::new(vec![(vec![0; 96], Value::There(spill))]), Vec::new());
         assert_eq!(in_memory(&there), 96 + Spill::BYTES);
+        // A value appended to, none of it kept as pages, is its bytes and as much as says where it lies.
+        let grown = Value::Grown(Rc::new(Grown::of(&[1; 5000])));
+        let grown = Node::Leaf(Rc::new(vec![(vec![0; 96], grown)]), Vec::new());
+        assert_eq!(in_memory(&grown), 96 + Spill::BYTES + 5000);
         let branch = Node::Branch(
             Rc::new(vec![(Vec::new(), leaf(100)), (vec![1], page.clone()), (vec![2], leaf(5000))]),
             Vec::new(),

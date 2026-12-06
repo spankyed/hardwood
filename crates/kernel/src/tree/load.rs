@@ -464,6 +464,22 @@ mod tests {
         assert_eq!(load.pages(), 0);
     }
 
+    /// A load refused for want of room says how many pages it needs: its leaf and the pages of a value too long for a
+    /// cell. Given an extent of that many, it goes on, and fills all of it.
+    #[test]
+    fn a_load_refused_for_want_of_room_asks_for_the_pages_it_then_fills() {
+        let mut db = Db::create(Memory::default(), SIZE as u32, *b"a database's own").expect("it is made");
+        let first = db.leasable(10);
+        db.hold_out(&[(first, 10)]).expect("it is held out");
+        let mut load = Load::new(Layout::default(), Seq::new(0, 1)).expect("the layout is sound");
+        load.give((first, 1));
+        db.load_row(&mut load, b"k", &[7; 9000]).expect("it is loaded");
+        let Err(Error::NoRoom { pages }) = db.loaded(&mut load) else { panic!("a leaf and its value need more room") };
+        load.give((first + 1, pages));
+        assert!(db.loaded(&mut load).is_ok_and(|planted| planted.is_some()));
+        assert_eq!(load.pages(), pages);
+    }
+
     /// Rows that fill a leaf to its last byte are one leaf; with one byte more they are two.
     #[test]
     fn rows_that_fill_a_leaf_to_its_last_byte_are_one_leaf() {
@@ -478,7 +494,8 @@ mod tests {
         // A leaf weighs more with each byte of its last value, so the last length that fills it is searched by halves.
         let (count, last) = (1..20u8)
             .find_map(|count| {
-                let fills = (0..1000).collect::<Vec<usize>>().partition_point(|&last| weighs(&rows(count, last)) < SIZE);
+                let fills =
+                    (0..1000).collect::<Vec<usize>>().partition_point(|&last| weighs(&rows(count, last)) < SIZE);
                 (fills < 1000 && weighs(&rows(count, fills)) == SIZE).then_some((count, fills))
             })
             .expect("some rows fill a leaf exactly");
