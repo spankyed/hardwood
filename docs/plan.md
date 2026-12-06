@@ -603,12 +603,12 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     the write is run. Reading a commit after the one read from, as the spike does, is wrong at the end of an epoch.
     `Seq::to_be_bytes` and `Seq::from_be_bytes` are a number as a key, in big-endian bytes, which order as the
     numbers do, epoch first. `Seq::to_bytes` stays little-endian, as the format stores it.
-  - **Errors a caller can tell apart.** The door's `Error` has a variant of its own for each refusal a caller acts
-    on: an outcome unknown, no lease to be had, a value too large, a tree already there, rows out of order, a unit
-    refused for what a commit changed (above), a write already open (above), a snapshot expired (begin again), a
-    database poisoned that the door could not recover (open it again), and a database that does not verify. What else the kernel refuses is
-    one variant that says what it was and is not matched further. The kernel's error types are not re-exported, as
-    that would make every variant the kernel adds part of the door. The enum is `#[non_exhaustive]`.
+  - **Errors a caller can tell apart.** The door's `Error` has a variant of its own for each refusal a caller acts on:
+    an outcome unknown, no lease to be had, a value too large, a tree already there, rows out of order, a unit refused
+    for what a commit changed (above), a write already open (above), a snapshot expired (begin again), a database
+    poisoned that the door could not recover (open it again), and a database that does not verify. What else the kernel
+    refuses is one variant that says what it was and is not matched further. The kernel's error types are not
+    re-exported, as that would make every variant the kernel adds part of the door. The enum is `#[non_exhaustive]`.
   - **Commits that maintain, at a unit's check.** A unit that becomes a write passes over a commit that says it
     maintains (`Ranges::maintains`) if the unit said when begun that it reads what an index answers and not how the
     index is stored. A fold changes no answer, so v3's units, which read through an index, are not refused by its
@@ -619,21 +619,21 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     commits since the snapshot, a step of the vacuum moves pages and changes their stamps: a unit may be refused
     there that the journal would have passed, which costs it a try again and never passes a write that should be
     refused.
-  - **An absent tree, at a check by stamps.** `changed_since` answers for a tree that is not there or holds nothing
-    by its name's entry in the catalog, which holds the tree's root: any commit that changes the tree writes a new
-    root, so writes the entry again, one that empties it, makes, drops, renames, swaps or plants it among them. It is
-    changed only if that entry is. A check holds a tree emptied after the snapshot to be answered changed. A range of names (`Ranges::of_catalog`) is answered from the
-    catalog's pages, as any tree's keys are, the catalog being a tree. So a unit or a watch that read a tree that was
-    not there is not answered changed at every check by stamps.
-  - **A write that changes nothing commits nothing.** A write that did nothing, or whose units rolled back all it
-    did, is given up: no number is taken, no record appended, and nothing woken. The door answers the number its
-    reads were of: the newest commit for a closure write, whose reads are under the lock; for a unit, S, the number
-    it read at, if it never wrote, and W, where it took the writer, if it wrote and rolled it all back. A unit that
-    never wrote is not checked against (S, W]: it read one snapshot and changed nothing, so it is serializable at S
-    as it is. One that wrote was checked at its first write, and its reads after are of the write. v2's contract is that an empty unit does not advance the number, and
-    a commit of nothing costs a record and a wake. The kernel tells it by what the write did (`done`), which a
-    rollback cuts back. A write that says it maintains is not empty, so the vacuum's steps and the steps that move
-    nothing are made.
+  - **An absent tree, at a check by stamps.** `changed_since` answers for a tree that is not there or holds nothing by
+    its name's entry in the catalog, which holds the tree's root: any commit that changes the tree writes a new root, so
+    writes the entry again, one that empties it, makes, drops, renames, swaps or plants it among them. It is changed
+    only if that entry is. A check holds a tree emptied after the snapshot to be answered changed. A range of names
+    (`Ranges::of_catalog`) is answered from the catalog's pages, as any tree's keys are, the catalog being a tree. So a
+    unit or a watch that read a tree that was not there is not answered changed at every check by stamps.
+  - **A write that changes nothing commits nothing.** A write that did nothing, or whose units rolled back all it did,
+    is given up: no number is taken, no record appended, and nothing woken. The door answers the number its reads were
+    of: the newest commit for a closure write, whose reads are under the lock; for a unit, S, the number it read at, if
+    it never wrote, and W, where it took the writer, if it wrote and rolled it all back. A unit that never wrote is not
+    checked against (S, W]: it read one snapshot and changed nothing, so it is serializable at S as it is. One that
+    wrote was checked at its first write, and its reads after are of the write. v2's contract is that an empty unit does
+    not advance the number, and a commit of nothing costs a record and a wake. The kernel tells it by what the write did
+    (`done`), which a rollback cuts back. A write that says it maintains is not empty, so the vacuum's steps and the
+    steps that move nothing are made.
   - **What reads with a closure do.** As the reads without a copy above: on a snapshot and on a unit, the unit's
     seeing what it wrote; forward and in reverse; between bounds each included or excluded as given; a value spilled
     to pages of its own given whole, read into one buffer for the call, the only copy made; and a tracked read
