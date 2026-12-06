@@ -25,9 +25,23 @@
 //! in-progress word, and its record can be torn by a death or a loss of power like any. The next holder of the
 //! lock writes over a torn one and leaves a whole one, which publishes nothing by being there.
 //!
+//! **What an open says it restored** (`Db::restored`, `docs/plan.md`). A recovering open says it restored when it
+//! finds what a write cut short past where reading stopped: anything but zeros within [`Database::window`]
+//! positions. A record written over another may be shorter than it and leave the end of it after, so the model
+//! has a write over anything but zeros or its own first part leave what follows not zeros. The journal is kept
+//! zeros past the tail wherever no write is cut short: a recovering open that found a cut zeros the journal past
+//! where reading stopped, a mend zeros it past the tail, a writer that gives up zeros what it wrote, a session's
+//! first write zeros past its tail before its epoch record, and the last process to close syncs zeros it has not.
+//! A sync puts on disk the zeros that were there as it began. The checks: an open after the last process closed
+//! with nothing under way says nothing, whatever came before and whether or not the power went after; an open
+//! says it restored only when a crash since the last open cut a write short, or the power took zeros not yet on
+//! disk; and an open after every process died, cutting a write short, says it restored. Each with one position
+//! looked at and with the rest of the segment, the two ends of what a record's most can be.
+//!
 //! What it leaves out: what a commit holds (a commit is its place in a history), page reuse (`reclaim.rs`), staged
 //! values (`staging.rs`), a failed write, a sync of the journal that lies, and damage to the medium. A sync of the
-//! data file that lies is in: it is the fault the previous checkpoint is kept for.
+//! data file that lies is in: it is the fault the previous checkpoint is kept for. A writer that gives up is in,
+//! for what it leaves past the tail.
 //!
 //! What the checks keep apart from all that: what a caller was told is durable and what a reader released, which
 //! outlast every crash; how many records each transaction wrote, which a reader of the journal can only count;
@@ -98,6 +112,14 @@ enum Slot {
     Whole(Record),
     /// Part of a record, or nothing that verifies.
     Torn,
+    /// Zeros: what a segment holds where nothing has been written into it, and where what was written has been
+    /// zeroed.
+    Zero,
+}
+
+/// Whether a position holds zeros: one past the end of what a segment holds does.
+fn zeros(slot: Option<&Slot>) -> bool {
+    matches!(slot, None | Some(Slot::Zero))
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -159,6 +181,22 @@ pub struct Protocol {
     /// Recovery starts only from a checkpoint whose tree verifies: no writer has reused its pages. In the kernel
     /// that is every page held to the checksum its parent has.
     pub checkpoint_tree_verified: bool,
+    /// A recovering open that found a write cut short past where reading stopped zeros the journal past there,
+    /// before it is handed out: the rest of that segment, and every segment after it.
+    pub an_open_zeroes_what_it_found_cut: bool,
+    /// A mend that goes back over a dead writer's records, or over a record at the tail that is not whole, zeros
+    /// the journal past the tail: the rest of its segment, and every segment after it.
+    pub a_mend_zeroes_what_it_writes_over: bool,
+    /// A writer that gives up part-way goes back to where it began and zeros what it wrote, to the furthest place
+    /// it wrote.
+    pub a_give_up_zeroes_what_it_wrote: bool,
+    /// The last process to close, having zeroed and not synced since, syncs the journal.
+    pub a_close_syncs_its_zeros: bool,
+    /// A session's first write zeros the journal past the tail, the rest of its segment and every segment after
+    /// it, before it appends its epoch record, whose sync puts the zeros on disk: what lies past where an open
+    /// looked may be what a write cut short left, in that segment or in the next, and the session's records would
+    /// reach it.
+    pub a_session_zeroes_past_its_tail_before_its_first_record: bool,
 }
 
 impl Protocol {
@@ -181,6 +219,11 @@ impl Protocol {
         numbered_once_the_epoch_is_durable: true,
         checkpoints_tried_by_commit: true,
         checkpoint_tree_verified: true,
+        an_open_zeroes_what_it_found_cut: true,
+        a_mend_zeroes_what_it_writes_over: true,
+        a_give_up_zeroes_what_it_wrote: true,
+        a_close_syncs_its_zeros: true,
+        a_session_zeroes_past_its_tail_before_its_first_record: true,
     };
 }
 
@@ -203,6 +246,10 @@ pub struct Bounds {
     pub segments: u8,
     /// Records written by transactions before their commit records.
     pub parts: u8,
+    /// Transactions a writer gives up part-way, having written some of their records.
+    pub give_ups: u8,
+    /// Times the last process closes the database with nothing under way.
+    pub clean_closes: u8,
 }
 
 /// The database under one protocol and one set of bounds.
@@ -214,7 +261,14 @@ pub struct Database {
     pub bounds: Bounds,
     /// How many processes may checkpoint at once: one or two.
     pub checkpointers: usize,
+    /// How many positions past where reading stopped an open looks at for what a write cut short left there,
+    /// within that segment: [`ALL`] for the rest of it. The kernel looks at a record's most, which is one position
+    /// when the record there is as long as a record can be, and many when the records there are short.
+    pub window: usize,
 }
+
+/// A window of the whole rest of the segment.
+pub const ALL: usize = usize::MAX;
 
 /// How much of the [`Bounds`] has happened.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -227,6 +281,8 @@ pub struct Spent {
     lying_syncs: u8,
     segments: u8,
     parts: u8,
+    give_ups: u8,
+    clean_closes: u8,
 }
 
 /// The lock file's shared memory.
@@ -312,6 +368,8 @@ struct Recovering {
     fell_back: bool,
     /// The durable number the last record read carries.
     durable: Id,
+    /// It found what a write cut short past where reading stopped: what it says it restored.
+    restored: bool,
 }
 
 /// One thing that can happen.
@@ -333,6 +391,13 @@ pub enum Action {
     Publish,
     /// The in-progress word is cleared and the lock released (commit step 4).
     ClearWord,
+    /// The writer gives up part-way, with some of its records written: the tail goes back to where it began, and
+    /// it lets the lock go.
+    GiveUp,
+    /// The last process closes the database with nothing under way. Its checkpoint, if there is anything newer to
+    /// take one of, syncs the journal; the record itself is left out, since what it changes is what the next open
+    /// replays.
+    CleanClose,
     /// The next writer does one thing toward mending what a dead writer left.
     Mend,
     /// A process notes the committed sequence number and starts a sync of the journal.
@@ -399,8 +464,10 @@ pub struct System {
     pages_disk: u8,
     lock: Lock,
     writer: Writer,
-    /// The commit a running sync noted.
+    /// The commit a running sync noted, and where the zeros were that were not yet on disk as it began: the segment's
+    /// number and the position.
     syncer: Option<Id>,
+    syncer_zeros: Vec<(u8, usize)>,
     /// For each checkpointer: the commit it noted, and how many steps it has done.
     checkpointers: [Option<(Id, u8)>; 2],
     /// The commit at which a reader of this session last released what it read.
@@ -451,6 +518,16 @@ pub struct Ghost {
     started_from_a_reused_tree: bool,
     /// What the recovery under way found as it read.
     found: Found,
+    /// Since the last open, a crash cut a write short: what was written of a transaction with no commit record, or
+    /// a record not whole, was there as every process died or the power went; or the power took a record that was
+    /// written.
+    cut: bool,
+    /// The last crash was every process dying, and it cut a write short.
+    cut_as_all_died: bool,
+    /// Since the last open, the power took zeros that were not on disk.
+    zeros_lost: bool,
+    /// The last process closed with nothing under way, and no open has been made since.
+    closed_clean: bool,
 }
 
 /// What a recovery found on the way, for the checks that it did.
@@ -657,55 +734,173 @@ impl System {
         history
     }
 
-    /// The journal positions whose content in the cache is not what the disk has.
+    /// The journal positions whose content in the cache is not what the disk has: past the end of what the cache
+    /// holds, it holds zeros.
     fn unsynced(&self) -> Vec<(usize, usize)> {
         let mut unsynced = Vec::new();
         for (segment, held) in self.segments.iter().enumerate() {
             unsynced.extend(
-                (0..held.cache.len()).filter(|&at| held.disk.get(at) != Some(&held.cache[at])).map(|at| (segment, at)),
+                (0..held.cache.len().max(held.disk.len()))
+                    .filter(|&at| match held.cache.get(at) {
+                        None | Some(Slot::Zero) => !zeros(held.disk.get(at)),
+                        slot => held.disk.get(at) != slot,
+                    })
+                    .map(|at| (segment, at)),
             );
         }
         unsynced
     }
 
-    fn sync_position(&mut self, (segment, at): (usize, usize)) {
-        let held = &mut self.segments[segment];
-        if held.disk.len() <= at {
-            held.disk.resize(at + 1, Slot::Torn);
-        }
-        held.disk[at] = held.cache[at];
+    /// What the cache holds at a position: zeros past the end of what it holds.
+    fn cached(&self, (segment, at): (usize, usize)) -> Slot {
+        self.segments[segment].cache.get(at).copied().unwrap_or(Slot::Zero)
     }
 
-    /// Put the journal on disk through a position: every earlier segment whole, and that one up to it.
+    fn sync_position(&mut self, (segment, at): (usize, usize)) {
+        let slot = self.cached((segment, at));
+        let held = &mut self.segments[segment];
+        if held.disk.len() <= at {
+            held.disk.resize(at + 1, Slot::Zero);
+        }
+        held.disk[at] = slot;
+    }
+
+    /// Put the journal's records on disk through a position: every earlier segment whole, and that one up to it.
+    /// Zeros are put on disk by what syncs them ([`System::sync_zeros`]), which is what was there as a sync began.
     fn sync_through(&mut self, (segment, position): (usize, usize)) {
         for earlier in 0..segment {
             for at in 0..self.segments[earlier].cache.len() {
-                self.sync_position((earlier, at));
+                if self.segments[earlier].cache[at] != Slot::Zero {
+                    self.sync_position((earlier, at));
+                }
             }
         }
-        for at in 0..=position {
-            self.sync_position((segment, at));
+        for at in 0..(position + 1).min(self.segments[segment].cache.len()) {
+            if self.segments[segment].cache[at] != Slot::Zero {
+                self.sync_position((segment, at));
+            }
         }
     }
 
-    /// Write a slot at the tail, over whatever is there.
-    fn write(&mut self, slot: Slot) {
+    /// The zeros in the cache that the disk does not have, by segment number and position.
+    fn zeros_unsynced(&self) -> Vec<(u8, usize)> {
+        self.unsynced()
+            .into_iter()
+            .filter(|&(segment, at)| self.cached((segment, at)) == Slot::Zero)
+            .map(|(segment, at)| (self.segments[segment].number, at))
+            .collect()
+    }
+
+    /// Put these zeros on disk, those of them still in a segment there is and not written over since: a sync of
+    /// the segment, which puts all that it held dirty as it began. What was written over them since is newer than
+    /// the zeros, and the sync leaves it as it is.
+    fn sync_zeros(&mut self, zeroed: &[(u8, usize)]) {
+        for &(number, at) in zeroed {
+            if let Some(held) = self.segments.iter_mut().find(|held| held.number == number)
+                && at < held.disk.len()
+                && zeros(held.cache.get(at))
+            {
+                held.disk[at] = Slot::Zero;
+            }
+        }
+    }
+
+    /// Put the whole journal on disk, zeros and all.
+    fn sync_all(&mut self) {
+        for at in self.unsynced() {
+            self.sync_position(at);
+        }
+    }
+
+    /// Write a slot at the tail, over whatever is there. A record written over one that is not its own may be
+    /// shorter than what it is written over, and leave the end of it after: unless what was there was zeros or
+    /// its own first part, what follows is not zeros.
+    fn write(&mut self, slot: Slot, over_its_own: bool) {
         let (segment, position) = self.lock.tail;
         let cache = &mut self.segments[segment].cache;
-        match cache.get_mut(position) {
-            Some(over) => *over = slot,
-            None => cache.push(slot),
+        if cache.len() <= position {
+            cache.resize(position + 1, Slot::Zero);
+        }
+        let was = std::mem::replace(&mut cache[position], slot);
+        if !over_its_own && was != Slot::Zero && zeros(cache.get(position + 1)) {
+            if cache.len() <= position + 1 {
+                cache.push(Slot::Torn);
+            } else {
+                cache[position + 1] = Slot::Torn;
+            }
         }
     }
 
-    /// Append a record at the tail, chained to the head, and move both past it.
-    fn append(&mut self, kind: Kind) {
+    /// Append a record at the tail, chained to the head, and move both past it. `over_its_own`: the rest of a record
+    /// whose first part is at the tail.
+    fn append(&mut self, kind: Kind, over_its_own: bool) {
         self.serials += 1;
         let epoch = self.lock.epoch.expect("the session has started");
         let durable = if self.carries_durable { self.lock.journal_durable } else { 0 };
-        self.write(Slot::Whole(Record { serial: self.serials, follows: self.lock.head, epoch, durable, kind }));
+        let record = Record { serial: self.serials, follows: self.lock.head, epoch, durable, kind };
+        self.write(Slot::Whole(record), over_its_own);
         self.lock.tail.1 += 1;
         self.lock.head = self.serials;
+    }
+
+    /// Zero the journal past a place, in the cache: the rest of its segment, and every segment after it.
+    fn zero_rest(&mut self, (segment, from): (usize, usize)) {
+        for (number, held) in self.segments.iter_mut().enumerate().skip(segment) {
+            let from = if number == segment { from } else { 0 };
+            for at in from..held.cache.len() {
+                held.cache[at] = Slot::Zero;
+            }
+        }
+    }
+
+    /// Zero a segment from a position to the end of what it holds, in the cache, and no further.
+    fn zero_in(&mut self, (segment, from): (usize, usize)) {
+        if let Some(held) = self.segments.get_mut(segment) {
+            for at in from..held.cache.len() {
+                held.cache[at] = Slot::Zero;
+            }
+        }
+    }
+
+    /// Zero the journal in the cache from one place to another, through it: the rest of the first place's
+    /// segment, every segment between whole, and the last up to it.
+    fn zero_between(&mut self, from: (usize, usize), (segment, through): (usize, usize)) {
+        if from.0 == segment {
+            for at in from.1..=through {
+                if let Some(slot) = self.segments[segment].cache.get_mut(at) {
+                    *slot = Slot::Zero;
+                }
+            }
+            return;
+        }
+        self.zero_in(from);
+        for between in from.0 + 1..segment {
+            self.zero_in((between, 0));
+        }
+        for at in 0..=through {
+            if let Some(slot) = self.segments[segment].cache.get_mut(at) {
+                *slot = Slot::Zero;
+            }
+        }
+    }
+
+    /// Whether, past a place, within `window` positions of its segment, anything is not zeros.
+    fn cut_past(&self, (segment, at): (usize, usize), window: usize) -> bool {
+        self.segments
+            .get(segment)
+            .is_some_and(|held| held.cache.iter().skip(at).take(window).any(|slot| *slot != Slot::Zero))
+    }
+
+    /// Zeros at the end of what a segment holds are what is past its end: drop them, so that a state has one form.
+    fn tidy(&mut self) {
+        for held in self.segments.iter_mut().chain(self.deleted.iter_mut()) {
+            while held.cache.last() == Some(&Slot::Zero) {
+                held.cache.pop();
+            }
+            while held.disk.last() == Some(&Slot::Zero) {
+                held.disk.pop();
+            }
+        }
     }
 
     /// Let pages be reused up to `commit`, and delete the segments wholly before its record.
@@ -716,6 +911,8 @@ impl System {
         if let Some((segment, _)) = self.find_commit(commit) {
             self.deleted.extend(self.segments.drain(..segment));
             self.lock.tail.0 -= segment;
+            // Where a transaction under way began is after the commit's record too.
+            self.lock.began.0.0 = self.lock.began.0.0.saturating_sub(segment);
         }
     }
 
@@ -786,13 +983,15 @@ impl Database {
                 system.lock.in_progress = self.protocol.in_progress_word;
                 system.lock.began = (system.lock.tail, system.lock.head);
             }
-            CheckpointStep::AppendStart => system.write(Slot::Torn),
-            CheckpointStep::AppendFinish => system.append(Kind::Checkpoint(noted)),
+            CheckpointStep::AppendStart => system.write(Slot::Torn, false),
+            CheckpointStep::AppendFinish => system.append(Kind::Checkpoint(noted), true),
             CheckpointStep::Unlock => system.lock.in_progress = false,
             CheckpointStep::SyncJournal => {
                 if let Some(at) = system.find(Kind::Checkpoint(noted)) {
                     system.sync_through(at);
                 }
+                let zeroed = system.zeros_unsynced();
+                system.sync_zeros(&zeroed);
                 // Its record follows the commit's, so the sync covers both.
                 if system.within(system.lock.journal_durable, noted) {
                     system.lock.journal_durable = noted;
@@ -869,6 +1068,7 @@ impl Database {
                     epoch: reading.history.epoch,
                     fell_back: reading.fell_back,
                     durable: reading.history.durable,
+                    restored: system.cut_past(reading.history.end, self.window),
                 });
             }
             RecoveryStep::Open => {
@@ -901,6 +1101,9 @@ impl Database {
                     ready: false,
                 };
                 system.recovery = None;
+                if at.restored && self.protocol.an_open_zeroes_what_it_found_cut {
+                    system.zero_rest(at.end);
+                }
             }
         }
     }
@@ -911,9 +1114,13 @@ impl Database {
             None => {
                 // The newest epoch any record carries, read again by whoever starts the session.
                 let newest = system.history(false).epoch;
+                // What an open did not look at past where reading stopped may be what a write cut short left.
+                if self.protocol.a_session_zeroes_past_its_tail_before_its_first_record {
+                    system.zero_rest(system.lock.tail);
+                }
                 if self.protocol.epoch_per_session {
                     system.lock.epoch = Some(newest + 1);
-                    system.append(Kind::Epoch);
+                    system.append(Kind::Epoch, false);
                     // Without the rule, the epoch commit is appended with the record, numbered in an epoch that is
                     // not yet durable, and published.
                     if !self.protocol.numbered_once_the_epoch_is_durable {
@@ -921,7 +1128,7 @@ impl Database {
                         let seq = Seq { epoch: newest + 1, number: system.born(prev).seq.number + 1 };
                         system.commits.push(Born { seq, prev });
                         let id = system.commits.len() as Id;
-                        system.append(Kind::Commit(id));
+                        system.append(Kind::Commit(id), false);
                         system.pages |= bit(id);
                         system.lock.committed = id;
                     }
@@ -936,6 +1143,8 @@ impl Database {
                 let record = system.find(Kind::Epoch).expect("the session's record was appended");
                 let at = system.find_commit(system.lock.committed).map_or(record, |commit| commit.max(record));
                 system.sync_through(at);
+                let zeroed = system.zeros_unsynced();
+                system.sync_zeros(&zeroed);
                 // Everything recovery replayed is before that record, so the sync covers it.
                 if system.within(system.lock.journal_durable, system.lock.committed) {
                     system.lock.journal_durable = system.lock.committed;
@@ -973,12 +1182,51 @@ impl Database {
                 system.pages |= bit(orphan);
                 system.writer = Writer::Recorded(orphan);
             }
-            // It has no commit record: the tail goes back to where the transaction began.
-            Mending::GoesBack => (system.lock.tail, system.lock.head) = system.lock.began,
+            // It has no commit record: the tail goes back to where the transaction began, and what it wrote is zeroed.
+            Mending::GoesBack => {
+                (system.lock.tail, system.lock.head) = system.lock.began;
+                if self.protocol.a_mend_zeroes_what_it_writes_over {
+                    system.zero_rest(system.lock.tail);
+                }
+            }
             // Without the rule, the tail stays past what the dead writer wrote and steps over what is not whole.
             Mending::StepsOver => system.lock.tail.1 += 1,
-            Mending::Clears => system.lock.in_progress = false,
+            // A record at the tail that is not whole is zeroed with what follows it.
+            Mending::Clears => {
+                if self.protocol.a_mend_zeroes_what_it_writes_over && system.at_tail() == Some(Slot::Torn) {
+                    system.zero_rest(system.lock.tail);
+                }
+                system.lock.in_progress = false;
+            }
         }
+    }
+
+    /// Whether a crash now would cut a write short: what is written of a transaction with no commit record, or a
+    /// record at the tail that is not whole, under the in-progress word.
+    fn cut_short(&self, system: &System) -> bool {
+        system.recovery.is_none()
+            && system.lock.in_progress
+            && (self.mending(system) == Mending::GoesBack || system.at_tail() == Some(Slot::Torn))
+    }
+
+    /// Where the furthest a writer has written is: the first part of a record at the tail, or the last record
+    /// before it, which is a seal in the segment before when the tail has just moved.
+    fn furthest_written(system: &System) -> (usize, usize) {
+        let (segment, position) = system.lock.tail;
+        if matches!(system.writer, Writer::Appending(_)) {
+            return (segment, position);
+        }
+        if position > 0 {
+            return (segment, position - 1);
+        }
+        let before = segment - 1;
+        let head = system.lock.began.1;
+        let at = system.segments[before]
+            .cache
+            .iter()
+            .rposition(|slot| matches!(slot, Slot::Whole(record) if record.serial > head))
+            .expect("the writer wrote a seal into the segment it left");
+        (before, at)
     }
 
     fn power_loss(&self, system: &mut System, journal: u16, pages: u8, back: u8, made: u8) {
@@ -1017,6 +1265,7 @@ impl Database {
         system.lock = CLOSED;
         system.writer = Writer::Idle;
         system.syncer = None;
+        system.syncer_zeros = Vec::new();
         system.checkpointers = [None; 2];
         system.reader = 0;
         system.recovery = Some(Recovering {
@@ -1029,6 +1278,7 @@ impl Database {
             epoch: 0,
             fell_back: false,
             durable: 0,
+            restored: false,
         });
     }
 }
@@ -1072,6 +1322,7 @@ impl Parted for Database {
             lock: Lock { tail: (0, 1), head: 1, epoch: Some(0), ready: true, ..CLOSED },
             writer: Writer::Idle,
             syncer: None,
+            syncer_zeros: Vec::new(),
             checkpointers: [None; 2],
             reader: 0,
             recovery: None,
@@ -1115,6 +1366,16 @@ impl Parted for Database {
         if spent.die_alls < bounds.die_alls && system.recovery.is_none_or(|at| at.read) {
             actions.push(Action::AllDie);
         }
+        // A session started and not yet ready has its epoch record appended and not synced, under the writer lock.
+        let nothing_under_way = system.recovery.is_none()
+            && system.writer == Writer::Idle
+            && !lock.in_progress
+            && (lock.epoch.is_none() || lock.ready)
+            && system.syncer.is_none()
+            && system.checkpointers.iter().all(Option::is_none);
+        if spent.clean_closes < bounds.clean_closes && nothing_under_way {
+            actions.push(Action::CleanClose);
+        }
 
         if let Some(at) = system.recovery {
             // Recovery holds the recovery lock: nothing else runs until it opens.
@@ -1143,6 +1404,11 @@ impl Parted for Database {
             Writer::Appending(_) => actions.push(Action::AppendFinish),
             Writer::Recorded(_) => actions.push(Action::Publish),
             Writer::Published => actions.push(Action::ClearWord),
+        }
+        let has_written =
+            matches!(system.writer, Writer::Paged(parts) if parts > 0) || matches!(system.writer, Writer::Appending(_));
+        if spent.give_ups < bounds.give_ups && has_written {
+            actions.push(Action::GiveUp);
         }
         match system.syncer {
             None if lock.committed != lock.journal_durable => actions.push(Action::SyncBegin),
@@ -1219,12 +1485,12 @@ impl Parted for Database {
             }
             Action::AppendPart => {
                 let Writer::Paged(parts) = system.writer else { wrong(&system) };
-                system.append(Kind::Part);
+                system.append(Kind::Part, false);
                 system.writer = Writer::Paged(parts + 1);
             }
             Action::AppendStart => {
                 let Writer::Paged(parts) = system.writer else { wrong(&system) };
-                system.write(Slot::Torn);
+                system.write(Slot::Torn, false);
                 system.writer = Writer::Appending(parts);
             }
             Action::AppendFinish => {
@@ -1234,7 +1500,7 @@ impl Parted for Database {
                 let seq = Seq { epoch, number: system.born(prev).seq.number + 1 };
                 system.commits.push(Born { seq, prev });
                 let id = system.commits.len() as Id;
-                system.append(Kind::Commit(id));
+                system.append(Kind::Commit(id), true);
                 // Its pages were written before it had a record.
                 system.pages |= bit(id);
                 system.writer = Writer::Recorded(id);
@@ -1248,10 +1514,33 @@ impl Parted for Database {
                 system.lock.in_progress = false;
                 system.writer = Writer::Idle;
             }
+            Action::GiveUp => {
+                if self.protocol.a_give_up_zeroes_what_it_wrote {
+                    let furthest = Self::furthest_written(&system);
+                    system.zero_between(system.lock.began.0, furthest);
+                }
+                (system.lock.tail, system.lock.head) = system.lock.began;
+                system.lock.in_progress = false;
+                system.writer = Writer::Idle;
+            }
+            Action::CleanClose => {
+                if system.lock.committed != system.lock.checkpoint {
+                    system.sync_all();
+                } else if self.protocol.a_close_syncs_its_zeros {
+                    let zeroed = system.zeros_unsynced();
+                    system.sync_zeros(&zeroed);
+                }
+                self.close(&mut system);
+            }
             Action::Mend => self.mend(&mut system),
-            Action::SyncBegin => system.syncer = Some(system.lock.committed),
+            Action::SyncBegin => {
+                system.syncer = Some(system.lock.committed);
+                system.syncer_zeros = system.zeros_unsynced();
+            }
             Action::SyncEnd => {
                 let noted = system.syncer.take().expect("a sync is running");
+                let zeroed = std::mem::take(&mut system.syncer_zeros);
+                system.sync_zeros(&zeroed);
                 // Everything written before the sync began is on disk. What was appended since may be or not.
                 if let Some(at) = system.find_commit(noted) {
                     system.sync_through(at);
@@ -1282,7 +1571,7 @@ impl Parted for Database {
             }
             Action::Roll => {
                 if self.protocol.segment_sealed_before_roll {
-                    system.append(Kind::Seal);
+                    system.append(Kind::Seal, false);
                 }
                 // The tail starts again at the head of the next segment, over whatever that segment holds.
                 system.lock.tail = (system.lock.tail.0 + 1, 0);
@@ -1299,6 +1588,7 @@ impl Parted for Database {
                 self.recover(&mut system, at, step);
             }
         }
+        system.tidy();
         system
     }
 
@@ -1353,8 +1643,33 @@ impl Parted for Database {
                     && lock.committed != lock.checkpoint
                     && before.within(lock.checkpoint, lock.committed);
             }
-            Action::AllDie => ghost.found = Found::default(),
-            Action::PowerLoss { back, made, .. } => {
+            Action::AllDie => {
+                ghost.found = Found::default();
+                if before.recovery.is_none() {
+                    let cut = self.cut_short(before);
+                    ghost.cut |= cut;
+                    ghost.cut_as_all_died = cut;
+                }
+            }
+            Action::CleanClose => ghost.closed_clean = true,
+            Action::PowerLoss { journal, back, made, .. } => {
+                // What was written and is not on disk is cut short by the power; zeros not on disk are lost with it.
+                ghost.cut |= self.cut_short(before);
+                ghost.cut_as_all_died = false;
+                for (bit, (segment, at)) in before.unsynced().into_iter().enumerate() {
+                    if journal & (1 << bit) == 0 {
+                        match before.cached((segment, at)) {
+                            Slot::Zero => ghost.zeros_lost = true,
+                            _ => ghost.cut = true,
+                        }
+                    }
+                }
+                // A segment whose creation was not on disk and is gone takes what was written into it.
+                for (unmade, held) in before.segments.iter().filter(|held| !held.on_disk).enumerate() {
+                    if made & (1 << unmade) == 0 && held.cache.iter().any(|slot| *slot != Slot::Zero) {
+                        ghost.cut = true;
+                    }
+                }
                 let steps = self.checkpoint_steps();
                 ghost.power_lost_mid_checkpoint_record |= before
                     .checkpointers
@@ -1388,6 +1703,7 @@ impl Parted for Database {
             }
             Action::Checkpoint(_, CheckpointStep::Publish) => ghost.published |= bit(after.lock.checkpoint),
             Action::Recover(RecoveryStep::Open) => {
+                (ghost.cut, ghost.cut_as_all_died, ghost.zeros_lost, ghost.closed_clean) = (false, false, false, false);
                 ghost.unsynced_since_recovery = true;
                 ghost.seen = after.lock.committed;
                 ghost.found = Found::default();
@@ -1404,6 +1720,7 @@ impl Parted for Database {
             | Action::DataSyncLies(_)
             | Action::MakeSegment
             | Action::SyncDirectory
+            | Action::GiveUp
             | Action::WriterDies => {}
         }
         ghost
@@ -1419,6 +1736,8 @@ impl Parted for Database {
             Action::MakeSegment => spent.segments += 1,
             Action::WriterDies | Action::CheckpointerDies(_) => spent.deaths += 1,
             Action::AllDie => spent.die_alls += 1,
+            Action::GiveUp => spent.give_ups += 1,
+            Action::CleanClose => spent.clean_closes += 1,
             Action::PowerLoss { .. } => spent.power_losses += 1,
             _ => {}
         }
@@ -1428,6 +1747,7 @@ impl Parted for Database {
 
 /// What must hold, and what must be reached for the rest to mean anything.
 pub mod holds {
+    use super::RecoveryStep::{Open, Read};
     use super::{Action, Kind, Record, RecoveryStep, Slot, State, Writer};
 
     /// The database is open, with no process mid-step: the only states that may have nothing left to do.
@@ -1498,14 +1818,72 @@ pub mod holds {
             || after.system.within(before.system.lock.committed, after.system.lock.committed)
     }
 
-    /// An open puts nothing on disk and changes nothing in the journal, and where it has nothing to replay it
-    /// writes no page either.
+    /// An open puts nothing on disk and changes nothing in the journal, but to zero in the cache what a write it
+    /// found cut short left past where reading stopped; and where it has nothing to replay it writes no page either.
     pub fn an_open_syncs_nothing(before: &State, action: &Action, after: &State) -> bool {
         let Action::Recover(_) = action else { return true };
         let replayed = before.ghost.found.replayed || after.ghost.found.replayed;
+        let mut zeroed = before.system.clone();
+        if let Some(at) = before.system.recovery.filter(|at| at.restored && *action == Action::Recover(Open)) {
+            zeroed.zero_rest(at.end);
+            zeroed.tidy();
+        }
         before.system.on_disk() == after.system.on_disk()
-            && before.system.segments == after.system.segments
+            && (before.system.segments == after.system.segments || zeroed.segments == after.system.segments)
             && (replayed || before.system.pages == after.system.pages)
+    }
+
+    fn says_it_restored(action: &Action, after: &State) -> bool {
+        *action == Action::Recover(Read) && after.system.recovery.is_some_and(|at| at.restored)
+    }
+
+    /// An open after the last process closed with nothing under way says it restored nothing, whatever came
+    /// before the close, and whether or not the power went after it.
+    pub fn an_open_after_a_clean_close_says_nothing(before: &State, action: &Action, after: &State) -> bool {
+        !(before.ghost.closed_clean && says_it_restored(action, after))
+    }
+
+    /// An open says it restored only when a crash since the last open cut a write short, or the power took zeros
+    /// that were not yet on disk and brought back what they were written over.
+    pub fn an_open_says_it_restored_only_what_a_crash_cut(before: &State, action: &Action, after: &State) -> bool {
+        !says_it_restored(action, after) || before.ghost.cut || before.ghost.zeros_lost
+    }
+
+    /// An open after every process died, cutting a write short, says it restored.
+    pub fn a_write_cut_short_as_every_process_died_is_said(before: &State, action: &Action, after: &State) -> bool {
+        *action != Action::Recover(Read)
+            || after.system.recovery.is_none()
+            || !before.ghost.cut_as_all_died
+            || says_it_restored(action, after)
+    }
+
+    fn read_and_restored(state: &State) -> bool {
+        state.system.recovery.is_some_and(|at| at.read && at.restored)
+    }
+
+    /// An open has read the journal and says it restored what every process dying cut.
+    pub fn an_open_says_it_restored_what_every_process_dying_cut(state: &State) -> bool {
+        read_and_restored(state) && state.ghost.cut_as_all_died
+    }
+
+    /// An open has read the journal and says it restored what the power cut.
+    pub fn an_open_says_it_restored_what_the_power_cut(state: &State) -> bool {
+        read_and_restored(state) && state.ghost.cut && !state.ghost.cut_as_all_died
+    }
+
+    /// An open has read the journal after the last process closed with nothing under way.
+    pub fn an_open_comes_after_a_clean_close(state: &State) -> bool {
+        state.system.recovery.is_some_and(|at| at.read) && state.ghost.closed_clean
+    }
+
+    /// A writer gave up part-way.
+    pub fn a_writer_gives_up(state: &State) -> bool {
+        state.spent.give_ups > 0
+    }
+
+    /// The power took zeros that were not on disk.
+    pub fn the_power_takes_zeros(state: &State) -> bool {
+        state.ghost.zeros_lost
     }
 
     /// A writer died at each step of a commit, each left for the next writer to find.
@@ -1670,11 +2048,11 @@ pub mod holds {
             && (1..=state.system.commits.len() as u8).any(|id| !state.system.within(id, state.system.lock.committed))
     }
 
-    /// A whole commit record lies at or past the tail: one the chain no longer reaches, not yet written over.
+    /// A whole commit record lies at or past the tail of an open database: one the chain no longer reaches, not yet
+    /// zeroed or written over. A session's first write zeros it, so it is there between an open and that write.
     pub fn a_dead_record_lies_past_the_tail(state: &State) -> bool {
         let (tail, end) = state.system.lock.tail;
         state.system.recovery.is_none()
-            && state.system.lock.ready
             && state.system.segments.iter().enumerate().skip(tail).any(|(segment, held)| {
                 let from = if segment == tail { end } else { 0 };
                 held.cache
@@ -1718,7 +2096,7 @@ pub mod holds {
 #[cfg(test)]
 mod tests {
     use super::holds::{self, a_writer_died};
-    use super::{Action, Bounds, Database, Protocol, State};
+    use super::{ALL, Action, Bounds, Database, Protocol, State};
     use crate::explore::{Check, Finding, Report};
 
     const NONE: Bounds = Bounds {
@@ -1730,6 +2108,8 @@ mod tests {
         lying_syncs: 0,
         segments: 0,
         parts: 0,
+        give_ups: 0,
+        clean_closes: 0,
     };
 
     /// The most states a run here visits.
@@ -1749,12 +2129,15 @@ mod tests {
     ];
 
     /// And of every move.
-    const STEPS: [(&str, OfStep); 5] = [
+    const STEPS: [(&str, OfStep); 8] = [
         ("no acknowledged commit is lost", holds::no_acknowledged_commit_is_lost),
         ("nothing released is lost", holds::nothing_released_is_lost),
         ("only a power loss loses a commit", holds::only_a_power_loss_loses_a_commit),
         ("a published commit is not taken back", holds::a_published_commit_is_not_taken_back),
         ("an open syncs nothing", holds::an_open_syncs_nothing),
+        ("an open after a clean close says nothing", holds::an_open_after_a_clean_close_says_nothing),
+        ("an open says it restored only what a crash cut", holds::an_open_says_it_restored_only_what_a_crash_cut),
+        ("a write cut short as every process died is said", holds::a_write_cut_short_as_every_process_died_is_said),
     ];
 
     /// Everything the claims say, of one database.
@@ -1765,7 +2148,7 @@ mod tests {
     }
 
     fn design(bounds: Bounds) -> Database {
-        Database { protocol: Protocol::DESIGN, bounds, checkpointers: 1 }
+        Database { protocol: Protocol::DESIGN, bounds, checkpointers: 1, window: 1 }
     }
 
     /// The design, but recovery publishes the checkpoint's commit as durable and no record carries the durable
@@ -1824,7 +2207,7 @@ mod tests {
     fn without(rule: fn(&mut Protocol), bounds: Bounds) -> Database {
         let mut protocol = Protocol { durable_from_the_last_record: false, ..Protocol::DESIGN };
         rule(&mut protocol);
-        Database { protocol, bounds, checkpointers: 1 }
+        Database { protocol, bounds, checkpointers: 1, window: 1 }
     }
 
     // holds: commit.durable-prefix
@@ -2139,10 +2522,16 @@ mod tests {
         assert_eq!(alone(&database, property), property);
     }
 
+    /// Without the zeroing a session's first write does past its tail, too: that zeroing takes away the dead records
+    /// as well at these bounds, and the seal does not rest on it.
     #[test]
     fn a_segment_left_without_a_seal_hides_the_next_one_behind_what_did_not_verify() {
         let bounds = Bounds { commits: 3, power_losses: 1, segments: 1, ..NONE };
-        let database = without(|rules| rules.segment_sealed_before_roll = false, bounds);
+        let neither = |rules: &mut Protocol| {
+            rules.segment_sealed_before_roll = false;
+            rules.a_session_zeroes_past_its_tail_before_its_first_record = false;
+        };
+        let database = without(neither, bounds);
         let property = "what is acknowledged durable is on disk";
         assert_eq!(alone(&database, property), property);
     }
@@ -2222,5 +2611,143 @@ mod tests {
         let bounds = Bounds { commits: 2, power_losses: 2, ..NONE };
         let database = without(|rules| rules.numbered_once_the_epoch_is_durable = false, bounds);
         assert_eq!(broken(check(&database).run()), "no sequence number is issued twice");
+    }
+
+    /// What an open says it restored, with every way a write is cut short or left behind beside it: a writer that
+    /// dies with records written, one that gives up, every process dying, the power going, and the last process
+    /// closing with nothing under way. Looked at one position past where reading stops, and the whole rest of the
+    /// segment: the kernel looks at a record's most, which is somewhere between.
+    #[test]
+    fn an_open_says_it_restored_exactly_when_a_crash_cut_a_write_short() {
+        let bounds = Bounds {
+            commits: 2,
+            parts: 1,
+            deaths: 1,
+            die_alls: 1,
+            power_losses: 1,
+            give_ups: 1,
+            clean_closes: 1,
+            ..NONE
+        };
+        for window in [1, ALL] {
+            let report = check(&Database { window, ..carrying_nothing(design(bounds)) })
+                .sometimes(
+                    "an open says it restored what every process dying cut",
+                    holds::an_open_says_it_restored_what_every_process_dying_cut,
+                )
+                .sometimes(
+                    "an open says it restored what the power cut",
+                    holds::an_open_says_it_restored_what_the_power_cut,
+                )
+                .sometimes("an open comes after a clean close", holds::an_open_comes_after_a_clean_close)
+                .sometimes("a writer gives up", holds::a_writer_gives_up)
+                .run();
+            held(if window == 1 { "restored, one position" } else { "restored, the rest of the segment" }, report);
+        }
+    }
+
+    /// The same with two power losses and a checkpoint, where zeros not yet on disk are taken and a recovery is cut
+    /// short.
+    #[test]
+    fn an_open_says_it_restored_exactly_when_a_crash_cut_a_write_short_with_two_power_losses() {
+        let bounds = Bounds { commits: 2, parts: 1, checkpoints: 1, power_losses: 2, clean_closes: 1, ..NONE };
+        for window in [1, ALL] {
+            let report = check(&Database { window, ..carrying_nothing(design(bounds)) })
+                .sometimes(
+                    "an open says it restored what the power cut",
+                    holds::an_open_says_it_restored_what_the_power_cut,
+                )
+                .sometimes("an open comes after a clean close", holds::an_open_comes_after_a_clean_close)
+                .sometimes("the power takes zeros", holds::the_power_takes_zeros)
+                .run();
+            held(if window == 1 { "restored, two power losses" } else { "restored, two power losses, wide" }, report);
+        }
+    }
+
+    /// The same across a segment's seal.
+    #[test]
+    fn an_open_says_it_restored_exactly_when_a_crash_cut_a_write_short_across_segments() {
+        let bounds =
+            Bounds { commits: 2, parts: 1, power_losses: 1, segments: 1, give_ups: 1, clean_closes: 1, ..NONE };
+        for window in [1, ALL] {
+            let report = check(&Database { window, ..carrying_nothing(design(bounds)) })
+                .sometimes(
+                    "an open says it restored what the power cut",
+                    holds::an_open_says_it_restored_what_the_power_cut,
+                )
+                .sometimes("an open comes after a clean close", holds::an_open_comes_after_a_clean_close)
+                .run();
+            held(if window == 1 { "restored, two segments" } else { "restored, two segments, wide" }, report);
+        }
+    }
+
+    /// The property a design without one of the zeroing rules breaks, alone, one position past where reading stops.
+    fn without_zeroing(rule: fn(&mut Protocol), bounds: Bounds, property: &str) -> String {
+        alone(&without(rule, bounds), property)
+    }
+
+    /// Without zeroing what it found cut, an open that said it restored says so again after a session that only
+    /// read, and a clean close.
+    #[test]
+    fn an_open_that_leaves_what_it_found_cut_says_it_again_after_a_clean_close() {
+        let bounds = Bounds { commits: 1, parts: 1, die_alls: 1, clean_closes: 1, ..NONE };
+        let found = without_zeroing(
+            |rules| rules.an_open_zeroes_what_it_found_cut = false,
+            bounds,
+            "an open after a clean close says nothing",
+        );
+        assert_eq!(found, "an open after a clean close says nothing");
+    }
+
+    /// Without zeroing what it writes over, a mend of a dead writer's records leaves the end of them past a shorter
+    /// record, and an open after a clean close says it restored.
+    #[test]
+    fn a_mend_that_leaves_what_it_writes_over_has_an_open_after_a_clean_close_say_it_restored() {
+        let bounds = Bounds { commits: 2, parts: 1, deaths: 1, clean_closes: 1, ..NONE };
+        let found = without_zeroing(
+            |rules| rules.a_mend_zeroes_what_it_writes_over = false,
+            bounds,
+            "an open after a clean close says nothing",
+        );
+        assert_eq!(found, "an open after a clean close says nothing");
+    }
+
+    /// Without zeroing what it wrote, a writer that gives up leaves it past the next record, and an open after a
+    /// clean close says it restored.
+    #[test]
+    fn a_give_up_that_leaves_what_it_wrote_has_an_open_after_a_clean_close_say_it_restored() {
+        let bounds = Bounds { commits: 2, parts: 1, give_ups: 1, clean_closes: 1, ..NONE };
+        let found = without_zeroing(
+            |rules| rules.a_give_up_zeroes_what_it_wrote = false,
+            bounds,
+            "an open after a clean close says nothing",
+        );
+        assert_eq!(found, "an open after a clean close says nothing");
+    }
+
+    /// Without the close syncing them, the zeros an open wrote over what it found cut are lost to a power loss
+    /// after a clean close, and the next open says it restored again.
+    #[test]
+    fn a_close_that_leaves_its_zeros_unsynced_has_an_open_after_it_say_it_restored() {
+        let bounds = Bounds { commits: 1, parts: 1, power_losses: 2, clean_closes: 1, ..NONE };
+        let found = without_zeroing(
+            |rules| rules.a_close_syncs_its_zeros = false,
+            bounds,
+            "an open after a clean close says nothing",
+        );
+        assert_eq!(found, "an open after a clean close says nothing");
+    }
+
+    /// Without zeroing past its tail, a session's records reach what a write the power cut left past where the
+    /// open looked, and the next open, after every process dies with nothing cut, says it restored.
+    #[test]
+    fn a_session_that_does_not_zero_past_its_tail_reaches_what_an_open_did_not_look_at() {
+        let bounds = Bounds { commits: 2, power_losses: 1, die_alls: 1, ..NONE };
+        let found = without_zeroing(
+            |rules| rules.a_session_zeroes_past_its_tail_before_its_first_record = false,
+            bounds,
+            "an open says it restored only what a crash cut",
+        );
+        assert_eq!(found, "an open says it restored only what a crash cut");
     }
 }
