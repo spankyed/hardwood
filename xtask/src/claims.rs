@@ -106,7 +106,7 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "open.syncs-nothing",
-        "An open syncs nothing, and where it has nothing to replay it writes nothing.",
+        "An open syncs nothing, and where it has nothing to replay it writes nothing but zeros past where reading stopped, over what a write it found cut short left there.",
         &[by(0, Model), by(2, Sim)],
     ),
     claim(

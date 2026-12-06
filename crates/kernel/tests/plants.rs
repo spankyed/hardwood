@@ -13,7 +13,7 @@ use hardwood_kernel::journal::{Journal, LEAST};
 use hardwood_kernel::system::{File, System};
 use hardwood_kernel::tracked::Ranges;
 use hardwood_kernel::tree::{self, At, Layout, Planted};
-use hardwood_sim::machine::{Machine, Process};
+use hardwood_sim::machine::{Machine, Name, Process};
 
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u64 = 4096;
@@ -469,4 +469,18 @@ fn a_load_whose_pages_are_not_what_it_wrote_is_refused_its_seal() {
     let mut data = machine.process().data().expect("it is there");
     data.write(first * PAGE + 100, &[0xEE; 64]).expect("it is written");
     assert!(one.loaded(&mut loading).is_err());
+}
+
+/// A load whose seal's sync fails ends the session, as any failed sync of the data file does.
+#[test]
+fn a_load_whose_sync_fails_poisons_the_session() {
+    let machine = Machine::new();
+    let mut one = made(&machine);
+    let mut loading = one.begin_load(Layout::default()).expect("the layout is sound");
+    for (key, value) in &rows(11, 300, 0) {
+        one.load(&mut loading, key, value).expect("it is loaded");
+    }
+    machine.refuse_next_sync(Name::Data);
+    assert_eq!(one.loaded(&mut loading), Err(Error::Poisoned));
+    assert!(one.lock_file().generation().poisoned);
 }
