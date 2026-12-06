@@ -245,11 +245,6 @@ crates/kernel/src/tree.rs: replace - with + in Db<F>::changed_under
     not, and below a root no child is so: a page is written with both stamps its commit's, and an entry's interval
     only moves on after that. A child that is newer is answered by its interval before its level is used.
 
-crates/kernel/src/tree.rs: replace - with + in Db<F>::commit_claimed
-    why: Equivalent. It is what is given back when the space cannot be written, and the commit is then refused:
-    `commit_of` puts the space and the end of the file back as they were before the commit took anything, over what
-    this gave.
-
 crates/kernel/src/tree.rs: replace - with + in Db<F>::refence_if (x2)
     why: Equivalent. The two are the level a child is read at to be written again, both where the root gives way and
     where a branch is first anew. Nothing is read so below level 3, so the child is a branch, and `load` holds a
@@ -257,9 +252,6 @@ crates/kernel/src/tree.rs: replace - with + in Db<F>::refence_if (x2)
 
 crates/kernel/src/tree.rs: replace - with / in Db<F>::changed_under
     why: As `- with +` there: `level / 1` is the parent's level, and the level given a child is never read.
-
-crates/kernel/src/tree.rs: replace - with / in Db<F>::commit_claimed
-    why: As `- with +` there: what is given back at the refusal is put over by `commit_of`.
 
 crates/kernel/src/tree.rs: replace - with / in Db<F>::refence_if (x2)
     why: As `- with +` there: `level / 1` is the parent's level, one above the child's, and the same branch is read.
@@ -279,19 +271,9 @@ crates/kernel/src/tree.rs: replace < with <= in evened
     why: Equivalent. The cut can fall at the very end only if the last thing weighs more than half of two pages,
     and nothing a cell or an entry may hold is that large.
 
-crates/kernel/src/tree.rs: replace <impl PartialEq for Grown>::eq -> bool with false
-    why: Nothing compares two values: `Value` derives `PartialEq`, nothing uses it, and the workspace and its tests
-    build with it taken out. Grown's `PartialEq` is there for that derive alone.
-
-crates/kernel/src/tree.rs: replace <impl PartialEq for Grown>::eq -> bool with true
-    why: As `-> bool with false`: nothing compares two values.
-
 crates/kernel/src/tree.rs: replace <impl core::fmt::Debug for Grown>::fmt -> core::fmt::Result with Ok(Default::default())
     why: What a `Db` prints of a value appended to, which its derived `Debug` reaches through the write that is open.
     It is for whoever reads it, and nothing holds it to a form.
-
-crates/kernel/src/tree.rs: replace == with != in <impl PartialEq for Grown>::eq
-    why: As `-> bool with false` in it: nothing compares two values.
 
 crates/kernel/src/tree.rs: replace > with >= in Db<F>::changed_under
     why: Equivalent. The two part only at the entry a range with an included end begins in. Its separator is not
