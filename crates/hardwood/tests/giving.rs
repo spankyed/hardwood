@@ -3,7 +3,8 @@
 //! are punched, and the system holds less of the file; and what is kept reads back through the door once it is opened.
 //!
 //! Through the kernel's hold, since the door gives back at a checkpoint, and what a commit frees waits for the checkpoint
-//! after the next: here no checkpoint is taken, and what is freed is free at the next commit.
+//! after the next: here no checkpoint is taken, and what is freed is free at the next commit, but where checkpoints take
+//! steps of the vacuum, which move rows past a hole into it until the file is cut short below them.
 
 #![cfg(any(unix, windows))]
 
@@ -165,6 +166,33 @@ fn the_free_pages_that_end_the_file_are_cut_off_where_there_are_as_many_as_are_g
     assert_eq!(hold.give_back(pages), Ok(long / page - first + punched(pages)));
     assert_eq!(len(&dir), first * page);
     drop(hold);
+    assert_eq!(the_door_reads(&dir), (50, Some(b"it".to_vec())));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Rows written past a hole are moved into it by the steps of the vacuum checkpoints take, and a later checkpoint cuts
+/// the file short below where they lay: every row reads as it did, and through the door once it is opened.
+#[test]
+fn checkpoints_move_rows_past_a_hole_into_it_and_cut_the_file_short() {
+    let dir = fresh("vacuum");
+    let mut hold = made(&dir);
+    kept(&mut hold);
+    large(&mut hold, b"a", 0xA1);
+    hold.transact(|db| (0..300u16).try_for_each(|key| db.put(b"b", &key.to_be_bytes(), &[0xB1; 1800]).map(|_| ())))
+        .expect("it is committed");
+    drop_tree(&mut hold, b"a");
+    let long = len(&dir);
+    // Each step moves no more than MOVES pages, and what it stops using is given back at the checkpoint after the next.
+    for _ in 0..24 {
+        hold.transact(|db| db.put(b"kept", b"after", b"it").map(|_| ())).expect("it is committed");
+        hold.checkpoint().expect("it is taken");
+    }
+    let page = u64::from(Header::PAGE);
+    assert!(len(&dir) + LARGE * page <= long, "{long} to {}", len(&dir));
+    let mut reader = hold.read().expect("it starts");
+    let b = reader.read(|db| db.scan(At::Newest, b"b", &ALL, false, usize::MAX)).expect("it is read");
+    assert!(b.len() == 300 && b.iter().all(|(_, value)| value[..] == [0xB1; 1800]));
+    drop((reader, hold));
     assert_eq!(the_door_reads(&dir), (50, Some(b"it".to_vec())));
     let _ = std::fs::remove_dir_all(&dir);
 }

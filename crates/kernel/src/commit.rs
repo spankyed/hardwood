@@ -288,6 +288,11 @@ pub struct Hold<S: System> {
     /// The generation this process attached under. Once the lock file's has moved, a recovery has run with this
     /// process attached, and it is expired: it neither reads nor writes, and attaches again.
     attached: u64,
+    /// Whether the file, last asked to be cut short, would not be: then the vacuum moves nothing, which no cut would
+    /// give back.
+    refuses_cuts: bool,
+    /// Whether, as the last checkpoint began, a step of the vacuum was to be taken.
+    vacuum_due: bool,
 }
 
 /// How many segments behind its tail the journal is kept for the feed's consumers unless it is set.
@@ -336,6 +341,8 @@ impl<S: System> Hold<S> {
             feed_cap: FEED_CAP,
             oldest_reader: None,
             opened_after,
+            refuses_cuts: false,
+            vacuum_due: false,
             attached,
         };
         hold.begin_epoch(epoch, None)?;
@@ -528,6 +535,8 @@ impl<S: System> Hold<S> {
             feed_cap: FEED_CAP,
             oldest_reader: None,
             opened_after,
+            refuses_cuts: false,
+            vacuum_due: false,
             attached,
         };
         // Joined a session whose sync has failed: the processes are there, and this one recovers it with them. If
@@ -586,6 +595,8 @@ impl<S: System> Hold<S> {
             feed_cap: FEED_CAP,
             oldest_reader: None,
             opened_after,
+            refuses_cuts: false,
+            vacuum_due: false,
             attached,
         })
     }
@@ -1384,10 +1395,12 @@ impl<S: System> Hold<S> {
             if let Some(&(to, _)) = free.last().filter(|(first, pages)| first + pages == end)
                 && end - to >= least
                 && to < file
-                && hold.tree.store_mut().cut(to).is_ok()
             {
-                cut = file - to;
-                file = to;
+                hold.refuses_cuts = hold.tree.store_mut().cut(to).is_err();
+                if !hold.refuses_cuts {
+                    cut = file - to;
+                    file = to;
+                }
             }
             // What is past the file is given back already.
             free.iter_mut().for_each(|(first, pages)| *pages = (*pages).min(file.saturating_sub(*first)));
@@ -1520,6 +1533,7 @@ impl<S: System> Hold<S> {
             let copy = hold.ready()?;
             hold.end_the_gone_s_leases()?;
             hold.write_again(&copy)?;
+            hold.vacuum_due = hold.tree.ceiling().is_some();
             // Before there is a checkpoint nothing is held, and what commits are given meanwhile could be its pages.
             if hold.lock.first_noted() == Seq::NONE {
                 hold.lock.store_first_noted(copy.committed);
@@ -1558,7 +1572,18 @@ impl<S: System> Hold<S> {
             hold.lock.clear();
             Ok(Some((before, hold.lock.epoch().map(|(epoch, _)| epoch))))
         })?;
-        let Some(Some((before, appended_in))) = appended else { return Ok(None) };
+        let (before, appended_in) = match appended {
+            Some(Some(appended)) => appended,
+            // No commit is newer than the newest checkpoint, and none will be until something is written: a step of the
+            // vacuum that is due is taken here, or what waits in the file's tail is freed by one that moves nothing.
+            Some(None) if wait && self.idle_step()? => {
+                if let Err(ended @ (Error::Poisoned | Error::Expired)) = self.give_back_if(wait, GIVES_BACK) {
+                    return Err(ended);
+                }
+                return Ok(None);
+            }
+            _ => return Ok(None),
+        };
         if self.journal.sync().is_err() {
             self.lock.poison();
             return Err(Error::Poisoned);
@@ -1588,11 +1613,72 @@ impl<S: System> Hold<S> {
                 return Ok(Some(seq));
             }
         }
-        // The checkpoint is published whatever this does, and what it could not give back is free still: what the system
-        // refuses is no error, and a session found ended is.
-        match self.give_back_if(wait, GIVES_BACK) {
-            Err(ended @ (Error::Poisoned | Error::Expired)) => Err(ended),
-            _ => Ok(Some(seq)),
+        // The checkpoint is published whatever these do. A step of the vacuum is a write, which a checkpoint that does not
+        // wait does not take; nor one whose moves no cut would give back. It is taken before what is free is punched, so
+        // that what it writes into is not punched first.
+        if wait
+            && self.vacuum_due
+            && !self.refuses_cuts
+            && let Err(ended @ (Error::Poisoned | Error::Expired | Error::Unknown)) = self.vacuum()
+        {
+            return Err(ended);
+        }
+        // What it could not give back is free still: what the system refuses is no error, and a session found ended is.
+        if let Err(ended @ (Error::Poisoned | Error::Expired)) = self.give_back_if(wait, GIVES_BACK) {
+            return Err(ended);
+        }
+        Ok(Some(seq))
+    }
+
+    /// Take a step of the vacuum ([`Db::vacuum`]) in a commit of its own, which says it maintains and changes nothing a
+    /// key holds, and say how many pages it read to be written again: none if no step was to be taken, or what is free
+    /// below its ceiling did not hold its commit, which is then not made. A checkpoint that waits takes one before it gives
+    /// back.
+    ///
+    /// # Errors
+    ///
+    /// As [`Hold::transact`].
+    pub fn vacuum(&mut self) -> Result<u64, Error> {
+        let step = self.transact(|db| match db.vacuum()? {
+            0 => Err(tree::Error::NoRoom { pages: 0 }),
+            moved => Ok(moved),
+        });
+        match step {
+            Ok((_, moved)) => Ok(moved),
+            Err(Error::Tree(tree::Error::NoRoom { .. })) => Ok(0),
+            Err(refused) => Err(refused),
+        }
+    }
+
+    /// Take a step where no commit is newer than the newest checkpoint, and say whether one was made: of the vacuum
+    /// if one is due, since the step a checkpoint takes after it publishes is otherwise never taken (a process that
+    /// died before taking it, its checkpoint published, leaves a database that is not written to with the step
+    /// still to be taken); or else one that moves nothing. A step of the vacuum that finds no room is followed by a
+    /// smaller one, so these end.
+    fn idle_step(&mut self) -> Result<bool, Error> {
+        if self.vacuum_due && !self.refuses_cuts && self.vacuum()? > 0 {
+            return Ok(true);
+        }
+        self.free_the_tail()
+    }
+
+    /// Take a step of the vacuum that moves nothing ([`Db::free_the_tail`]) if one is to be taken ([`Db::tail`]), and none
+    /// in a process whose last cut was refused: and say whether it was made. A checkpoint that waits takes one where no
+    /// commit is newer than the newest checkpoint. The next checkpoint is of its commit, and the commit after that frees
+    /// what waited in the tail: a step, or this again.
+    fn free_the_tail(&mut self) -> Result<bool, Error> {
+        let oldest = self.oldest_reader;
+        if self.refuses_cuts || !self.tree.tail(oldest, GIVES_BACK) {
+            return Ok(false);
+        }
+        let step = self.transact(|db| match db.free_the_tail(oldest, GIVES_BACK)? {
+            true => Ok(()),
+            false => Err(tree::Error::NoRoom { pages: 0 }),
+        });
+        match step {
+            Ok(_) => Ok(true),
+            Err(ended @ (Error::Poisoned | Error::Expired | Error::Unknown)) => Err(ended),
+            Err(_) => Ok(false),
         }
     }
 

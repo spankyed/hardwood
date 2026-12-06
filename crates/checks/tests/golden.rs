@@ -60,10 +60,10 @@ fn page_number(number: u64) -> PageNumber {
 // holds: format.golden
 #[test]
 fn the_bytes_of_the_data_file_s_header() {
-    assert_eq!(VERSION, 6, "these bytes are of version 6: a change of format changes them and the version");
+    assert_eq!(VERSION, 7, "these bytes are of version 7: a change of format changes them and the version");
     let mut bytes = [0_u8; 36];
     put(&mut bytes, 0, b"hardwood");
-    put(&mut bytes, 8, &[6, 0, 0, 0]); // version 6
+    put(&mut bytes, 8, &[7, 0, 0, 0]); // version 7
     put(&mut bytes, 12, &[0x00, 0x10, 0x00, 0x00]); // pages of 4096 bytes
     let database: [u8; 16] =
         [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF];
@@ -159,29 +159,31 @@ fn a_branch() -> Vec<u8> {
     put(&mut page, 8, &[9, 0, 0, 0, 2, 0, 0, 0]); // place 9 of epoch 2
     put(&mut page, 16, &[0, 0]); // no prefix
     put(&mut page, 18, &[16, 0]); // sixteen bytes of summary an entry; a byte kept zero
-    put(&mut page, 20, &[0xBB, 0x0F]); // the first entry begins at 4027
-    put(&mut page, 22, &[0x75, 0x0F]); // the second at 3957
+    put(&mut page, 20, &[0xB5, 0x0F]); // the first entry begins at 4021
+    put(&mut page, 22, &[0x69, 0x0F]); // the second at 3945
 
-    // The fence: a separator of no bytes, and page 3 under it. Sixty-nine bytes, the last of the page.
-    put(&mut page, 4027, &[0x00, 0, 0]); // nothing elsewhere; no bytes of separator
-    put(&mut page, 4030, &[3, 0, 0, 0, 0, 0]); // the child's page
-    put(&mut page, 4036, &[0xDD, 0xCC, 0xBB, 0xAA]); // the checksum that page carries
-    put(&mut page, 4040, &[5, 0, 0, 0, 2, 0, 0, 0]); // its stamp: place 5 of epoch 2
-    put(&mut page, 4048, &[4, 0, 0, 0, 2, 0, 0, 0]); // the interval stamp: place 4 of epoch 2
-    put(&mut page, 4056, &[7, 0, 0, 0, 0, 0, 0, 0]); // seven keys under it
-    put(&mut page, 4064, &[0x33; 16]); // their content hash
+    // The fence: a separator of no bytes, and page 3 under it. Seventy-five bytes, the last of the page.
+    put(&mut page, 4021, &[0x00, 0, 0]); // nothing elsewhere; no bytes of separator
+    put(&mut page, 4024, &[3, 0, 0, 0, 0, 0]); // the child's page
+    put(&mut page, 4030, &[0xDD, 0xCC, 0xBB, 0xAA]); // the checksum that page carries
+    put(&mut page, 4034, &[5, 0, 0, 0, 2, 0, 0, 0]); // its stamp: place 5 of epoch 2
+    put(&mut page, 4042, &[4, 0, 0, 0, 2, 0, 0, 0]); // the interval stamp: place 4 of epoch 2
+    put(&mut page, 4050, &[7, 0, 0, 0, 0, 0, 0, 0]); // seven keys under it
+    put(&mut page, 4058, &[0x33; 16]); // their content hash
+    put(&mut page, 4074, &[6, 0, 0, 0, 0, 0]); // nothing under it past page 6
     put(&mut page, 4080, &[0xE8, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // a sum of 1,000
 
-    // The separator `m`, and page 4 under it: seventy bytes below the first.
-    put(&mut page, 3957, &[0x00, 1, 0]);
-    put(&mut page, 3960, b"m");
-    put(&mut page, 3961, &[4, 0, 0, 0, 0, 0]);
-    put(&mut page, 3967, &[0x04, 0x03, 0x02, 0x01]);
-    put(&mut page, 3971, &[9, 0, 0, 0, 2, 0, 0, 0]); // place 9 of epoch 2
-    put(&mut page, 3979, &[1, 0, 0, 0, 1, 0, 0, 0]); // place 1 of epoch 1
-    put(&mut page, 3987, &[0x2C, 0x01, 0, 0, 0, 0, 0, 0]); // three hundred keys
-    put(&mut page, 3995, &[0x44; 16]);
-    put(&mut page, 4011, &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]); // a sum of 2^64
+    // The separator `m`, and page 4 under it: seventy-six bytes below the first.
+    put(&mut page, 3945, &[0x00, 1, 0]);
+    put(&mut page, 3948, b"m");
+    put(&mut page, 3949, &[4, 0, 0, 0, 0, 0]);
+    put(&mut page, 3955, &[0x04, 0x03, 0x02, 0x01]);
+    put(&mut page, 3959, &[9, 0, 0, 0, 2, 0, 0, 0]); // place 9 of epoch 2
+    put(&mut page, 3967, &[1, 0, 0, 0, 1, 0, 0, 0]); // place 1 of epoch 1
+    put(&mut page, 3975, &[0x2C, 0x01, 0, 0, 0, 0, 0, 0]); // three hundred keys
+    put(&mut page, 3983, &[0x44; 16]);
+    put(&mut page, 3999, &[4, 0, 0, 0, 0, 0]); // nothing under it past its own page
+    put(&mut page, 4005, &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]); // a sum of 2^64
     seal(&mut page);
     page
 }
@@ -202,6 +204,7 @@ fn the_bytes_of_a_branch() {
                 count: 7,
                 hash: [0x33; 16],
             },
+            reach: page_number(6),
             summary: &first,
         },
         branch::Entry {
@@ -214,6 +217,7 @@ fn the_bytes_of_a_branch() {
                 count: 300,
                 hash: [0x44; 16],
             },
+            reach: page_number(4),
             summary: &second,
         },
     ];
@@ -239,7 +243,7 @@ fn the_bytes_of_a_branch() {
 // holds: format.golden
 #[test]
 fn the_bytes_of_a_catalog_entry() {
-    let mut bytes = [0_u8; 82];
+    let mut bytes = [0_u8; 88];
     put(&mut bytes, 0, &[5, 0, 0, 0, 0, 0]); // the root is page 5
     put(&mut bytes, 6, &[0xEF, 0xBE, 0xAD, 0xDE]); // the checksum it carries
     put(&mut bytes, 10, &[9, 0, 0, 0, 2, 0, 0, 0]); // its stamp: place 9 of epoch 2
@@ -251,13 +255,15 @@ fn the_bytes_of_a_catalog_entry() {
     put(&mut bytes, 59, &[2, 0, 4]); // of the four bytes that begin two bytes into a value
     put(&mut bytes, 62, &[0, 0, 0]); // no field for a least and greatest
     put(&mut bytes, 65, &[3]); // three levels
-    put(&mut bytes, 66, &[0x40, 0x42, 0x0F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // a sum of a million
+    put(&mut bytes, 66, &[0x10, 0, 0, 0, 0, 0]); // nothing of it past page 16
+    put(&mut bytes, 72, &[0x40, 0x42, 0x0F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // a sum of a million
 
     let sum = 1_000_000_u128.to_le_bytes();
     let entry = catalog::Entry {
         root: Some((page_number(5), 0xDEAD_BEEF, Seq::new(2, 9))),
         swapped: Seq::new(2, 3),
         height: 3,
+        reach: page_number(16),
         count: 10_000,
         hash: [0x55; 16],
         created: Seq::new(1, 1),
@@ -265,17 +271,18 @@ fn the_bytes_of_a_catalog_entry() {
         summary: &sum,
     };
     assert_eq!(catalog::Entry::read(&bytes), Ok(entry));
-    let mut written = [0xEE_u8; 82];
-    assert_eq!(entry.write(&mut written), Ok(82));
+    let mut written = [0xEE_u8; 88];
+    assert_eq!(entry.write(&mut written), Ok(88));
     assert_eq!(written, bytes);
 
-    // A tree that holds nothing: sixty-six bytes, all zero but when it was made.
-    let mut empty = [0_u8; 66];
+    // A tree that holds nothing: seventy-two bytes, all zero but when it was made.
+    let mut empty = [0_u8; 72];
     put(&mut empty, 50, &[1, 0, 0, 0, 1, 0, 0, 0]);
     let none = catalog::Entry {
         root: None,
         swapped: Seq::NONE,
         height: 0,
+        reach: page_number(0),
         count: 0,
         hash: [0; 16],
         created: Seq::new(1, 1),
@@ -283,8 +290,8 @@ fn the_bytes_of_a_catalog_entry() {
         summary: &[],
     };
     assert_eq!(catalog::Entry::read(&empty), Ok(none));
-    let mut written = [0xEE_u8; 66];
-    assert_eq!(none.write(&mut written), Ok(66));
+    let mut written = [0xEE_u8; 72];
+    assert_eq!(none.write(&mut written), Ok(72));
     assert_eq!(written, empty);
 }
 
@@ -306,7 +313,7 @@ mod journal {
     fn the_bytes_of_a_segments_header() {
         let mut bytes = [0_u8; 44];
         put(&mut bytes, 0, b"hwjournl");
-        put(&mut bytes, 8, &[6, 0, 0, 0]); // version 6
+        put(&mut bytes, 8, &[7, 0, 0, 0]); // version 7
         // 12..16 zero
         put(&mut bytes, 16, &[0x5A; 16]); // the database
         put(&mut bytes, 32, &[7, 0, 0, 0, 0, 0, 0, 0]); // segment 7
@@ -400,9 +407,9 @@ mod journal {
         string(&mut ops, b"t");
         string(&mut ops, b"log");
         string(&mut ops, b"more");
-        ops.push(11); // plant: a tree "r" built aside, its catalog entry 66 bytes
+        ops.push(11); // plant: a tree "r" built aside, its catalog entry 72 bytes
         string(&mut ops, b"r");
-        ops.extend_from_slice(&[66, 0, 0, 0]);
+        ops.extend_from_slice(&[72, 0, 0, 0]);
         ops.extend_from_slice(&[20, 0, 0, 0, 0, 0]); // its root at page 20,
         ops.extend_from_slice(&[0x44, 0x33, 0x22, 0x11]); // carrying this checksum,
         ops.extend_from_slice(&[9, 0, 0, 0, 4, 0, 0, 0]); // stamped place 9 of epoch 4;
@@ -411,7 +418,8 @@ mod journal {
         ops.extend_from_slice(&[0x5E; 16]); // their hash,
         ops.extend_from_slice(&[0; 8]); // made by no commit,
         ops.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]); // no summaries,
-        ops.push(2); // two levels;
+        ops.push(2); // two levels,
+        ops.extend_from_slice(&[49, 0, 0, 0, 0, 0]); // nothing of it past page 49;
         ops.extend_from_slice(&[28, 0, 0, 0]); // in two extents:
         ops.extend_from_slice(&[16, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]); // five pages from page 16,
         ops.extend_from_slice(&[40, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0]); // ten from page 40
@@ -449,6 +457,7 @@ mod journal {
                     root: Some((page_number(20), 0x1122_3344, Seq::new(4, 9))),
                     swapped: Seq::NONE,
                     height: 2,
+                    reach: page_number(49),
                     count: 1000,
                     hash: [0x5E; 16],
                     created: Seq::NONE,
