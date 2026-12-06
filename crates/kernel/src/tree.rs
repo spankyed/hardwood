@@ -4838,10 +4838,8 @@ mod tests {
             ),
             (1, leaf(&[Cell { key: Part { here: &full, rest: Some(bad) }, value: past }]), false, Some(far)),
         ];
-        let written: Vec<_> = pages
-            .iter()
-            .map(|(level, bytes, answers, past)| (place(bytes), *level, bytes, *answers, *past))
-            .collect();
+        let written: Vec<_> =
+            pages.iter().map(|(level, bytes, answers, past)| (place(bytes), *level, bytes, *answers, *past)).collect();
         let opened = || Db::open(file.clone()).expect("it is opened");
         let probes =
             [b"".to_vec(), b"a".to_vec(), b"m".to_vec(), b"n".to_vec(), b"r".to_vec(), b"zz".to_vec(), full.clone()];
@@ -4865,7 +4863,12 @@ mod tests {
                 assert_eq!(searched, rows, "page {}, {probe:?}", page.get());
                 assert_eq!(rows.is_ok(), *answers, "page {}, {probe:?}: {rows:?}", page.get());
                 if let Some(past) = past {
-                    assert_eq!(rows, Err(Error::Store(store::Error::NoSuchPage(*past))), "page {}, {probe:?}", page.get());
+                    assert_eq!(
+                        rows,
+                        Err(Error::Store(store::Error::NoSuchPage(*past))),
+                        "page {}, {probe:?}",
+                        page.get()
+                    );
                 }
             }
         }
