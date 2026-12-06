@@ -1075,7 +1075,8 @@ fn refused(why: commit::Error) -> Error {
 }
 
 /// A tree built aside, synced and read back, to be planted by a write ([`Tx::plant`]). Let go unplanted, its pages
-/// are given back; planted, the commit that plants them ends their leases.
+/// are given back; planted, the commit that plants them ends their leases. One built inside a write ([`Tx::load`])
+/// has none: its pages are the write's, and those no plant it commits names are free once it ends.
 pub struct Loaded {
     /// The database it leased from: none for one built inside a write, which leased nothing.
     db: Option<Db>,
