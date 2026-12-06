@@ -648,49 +648,47 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     refusal or a unit dropped, so that its extent is not held until the process is found gone. The model of leases
     holds both (`linking.rs`, writes held open; Decisions, 2026-12-06); the code is still to come.
   - **What an open says it restored** (hardwood#204, 2026-12-06). `Db::restored` is the commit a recovery in this
-    process's open came back to, if it found a write cut short past the journal's tail: the bytes where reading
-    stopped, and up to a record's most (1 MiB and its header) past them, are not all zeros. It is nothing for an open
-    that joined a session, and for one that found zeros there, as a clean close leaves. Evidence is all it goes by: a
-    loss that left no trace in that stretch is not reported, and a number a caller holds is answered durable, lost or
-    not yet by its own epoch, as before. For an open after a clean close to find zeros, whatever was written before,
-    the stretch past the tail is zeros whenever no write is cut short. Today dead bytes stay past the tail until they
-    are written over (design.md, The journal's files), so a recovery followed by a shorter write would leave the end
-    of the longer one there to be reported again. So each place the tail goes back zeros what lies past it to the end
-    of what is dead, by punching or by writing zeros where a punch is refused: a recovering open that found a write cut
-    short zeros to the end of its segment, before it is handed out, and so does a mend that writes over parts with no
-    commit or a record that is not whole, since neither knows where what was cut short ends; a writer that goes back
-    over its own transaction given up zeros to the furthest byte it wrote. None of it is synced when it is written: it
-    reaches the disk with the next sync of that segment, which comes before any record after it is durable, and a
-    process that zeroed and has not synced the segment since syncs it as it closes. So a clean close after a recovery
-    that wrote nothing else leaves the zeros on the disk, and a power loss after it does not bring the cut back to be
-    reported again; one before the close does, as the crash it is. An open that finds nothing cut short writes
-    nothing still; `open.syncs-nothing` is said again with that exception when the code lands. The journal model is
-    extended before the code: a recovering open says it restored exactly when a write was cut short, and an open
-    after a clean close says nothing, after any history of crashes, power losses, recoveries that wrote nothing,
-    and shorter writes before it.
-  - **A restore of many trees** (hardwood#204, 2026-12-06). A whole-database restore plants 30 to 60 trees in its
-    one commit, growing to 80 to 100, the largest 200 to 300 MB. Leasing as it grows, a load of 300 MB holds 14
-    leases until its plant, and a restore holds every tree's against 64 for every process together: it is refused
-    `NoLease`. This is the case Decisions (2026-12-04, a tree built aside) named: a restore's loads run inside the
-    write that plants them, which holds the writer lock, and take their extents from the write's own space as a
-    spill does, leasing none. No other writer can be given them while the write holds the lock, and once its record
-    is appended replay holds them out by the plant's record, as it does a link's. As a load outside a write is, each
-    is synced and read back before the plant's record is appended. A load takes the lowest free extent that holds
-    what it asks, as a step of the vacuum's moves are placed, and grows the file only when none does: a restore of
-    hundreds of MB placed smallest-first would fill the free pages of the tail the vacuum is emptying. It is not held
-    below a ceiling, which a write has only while a step is made, since a restore larger than what is free below
-    must grow the file. A mend in a session that goes on
-    does not yet: it holds out the dead writer's leases and nothing its record names, since a link's lease is there
-    yet (`linking.rs`). So a mend holds out what the record names, as replay does; the model has that rule
+    process's open came back to, if it found a write cut short past the journal's tail: the bytes where reading stopped,
+    and up to a record's most (1 MiB and its header) past them, are not all zeros. It is nothing for an open that joined
+    a session, and for one that found zeros there, as a clean close leaves. Evidence is all it goes by: a loss that left
+    no trace in that stretch is not reported, and a number a caller holds is answered durable, lost or not yet by its
+    own epoch, as before. For an open after a clean close to find zeros, whatever was written before, the stretch past
+    the tail is zeros whenever no write is cut short. Today dead bytes stay past the tail until they are written over
+    (design.md, The journal's files), so a recovery followed by a shorter write would leave the end of the longer one
+    there to be reported again. So each place the tail goes back zeros what lies past it to the end of what is dead, by
+    punching or by writing zeros where a punch is refused: a recovering open that found a write cut short zeros to the
+    end of its segment, before it is handed out, and so does a mend that writes over parts with no commit or a record
+    that is not whole, since neither knows where what was cut short ends; a writer that goes back over its own
+    transaction given up zeros to the furthest byte it wrote. None of it is synced when it is written: it reaches the
+    disk with the next sync of that segment, which comes before any record after it is durable, and a process that
+    zeroed and has not synced the segment since syncs it as it closes. So a clean close after a recovery that wrote
+    nothing else leaves the zeros on the disk, and a power loss after it does not bring the cut back to be reported
+    again; one before the close does, as the crash it is. An open that finds nothing cut short writes nothing still;
+    `open.syncs-nothing` is said again with that exception when the code lands. The journal model is extended before the
+    code: a recovering open says it restored exactly when a write was cut short, and an open after a clean close says
+    nothing, after any history of crashes, power losses, recoveries that wrote nothing, and shorter writes before it.
+  - **A restore of many trees** (hardwood#204, 2026-12-06). A whole-database restore plants 30 to 60 trees in its one
+    commit, growing to 80 to 100, the largest 200 to 300 MB. Leasing as it grows, a load of 300 MB holds 14 leases until
+    its plant, and a restore holds every tree's against 64 for every process together: it is refused `NoLease`. This is
+    the case Decisions (2026-12-04, a tree built aside) named: a restore's loads run inside the write that plants them,
+    which holds the writer lock, and take their extents from the write's own space as a spill does, leasing none. No
+    other writer can be given them while the write holds the lock, and once its record is appended replay holds them out
+    by the plant's record, as it does a link's. As a load outside a write is, each is synced and read back before the
+    plant's record is appended. A load takes the lowest free extent that holds what it asks, as a step of the vacuum's
+    moves are placed, and grows the file only when none does: a restore of hundreds of MB placed smallest-first would
+    fill the free pages of the tail the vacuum is emptying. It is not held below a ceiling, which a write has only while
+    a step is made, since a restore larger than what is free below must grow the file. A mend in a session that goes on
+    does not yet: it holds out the dead writer's leases and nothing its record names, since a link's lease is there yet
+    (`linking.rs`). So a mend holds out what the record names, as replay does; the model has that rule
     (`mending_keeps_what_the_record_names`) and holds with it alone, and is extended to a load inside a write, which
-    leases nothing, and filled, synced and read back before its record, before the code. A restore holds the writer
-    lock while it loads, so other writes and checkpoints that wait wait for it, as the writes would be undone by it;
-    reads go on, and a checkpoint a close takes, which does not wait, goes no further. A process that dies part-way leaves nothing: what its write took is
-    free by the newest commit, and no entry is left to clear. `Db::load` outside a write keeps its leases, at most
-    20 for 32 GB. Not chosen: more entries, which every take passes over and which no bound fits as packs are added;
-    one entry for a load's extents, which lie apart, so the entry would name a list in pages every writer reads at
-    each turn; and leases ended into a commit of their own that the plant names, which is a commit of space no tree
-    holds, with a rule of its own to clear it after a crash.
+    leases nothing, and filled, synced and read back before its record, before the code. A restore holds the writer lock
+    while it loads, so other writes and checkpoints that wait wait for it, as the writes would be undone by it; reads go
+    on, and a checkpoint a close takes, which does not wait, goes no further. A process that dies part-way leaves
+    nothing: what its write took is free by the newest commit, and no entry is left to clear. `Db::load` outside a write
+    keeps its leases, at most 20 for 32 GB. Not chosen: more entries, which every take passes over and which no bound
+    fits as packs are added; one entry for a load's extents, which lie apart, so the entry would name a list in pages
+    every writer reads at each turn; and leases ended into a commit of their own that the plant names, which is a commit
+    of space no tree holds, with a rule of its own to clear it after a crash.
 - **A feed reads the whole journal after its cursor each time.** `changes` takes no limit and gives each commit's
   ranges, not its rows, and reads the journal from its head every time it is asked: a consumer taking 500 at a
   time reads all that follows its cursor for each batch. Stage 5, where what a watch and a feed cost is read.
