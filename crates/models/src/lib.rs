@@ -18,7 +18,7 @@
 //! - [`stands`]: which of the journal's checkpoint records a recovery may start from.
 //! - [`stamps`]: what `changed_since` may conclude from a stamp.
 //! - [`tracked`]: what a tracked read records, against what a commit says it changed.
-//! - [`unit`]: a unit held across calls, read at a snapshot and checked as it becomes a write.
+//! - [`mod@unit`]: a unit held across calls, read at a snapshot and checked as it becomes a write.
 //! - [`vouch`]: whose sync says a commit is durable, and a stretch no living process can vouch for.
 //!
 //! A model is in three parts ([`explore::Parted`]): what the system holds, what the checks keep to judge it by,
