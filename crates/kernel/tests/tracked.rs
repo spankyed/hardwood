@@ -292,6 +292,143 @@ fn where_changed_since_says_no_the_range_holds_what_it_held() {
     assert!(unchanged > asked / 10 && unchanged < asked, "{unchanged} of {asked} said unchanged");
 }
 
+/// A name among enough trees that the catalog has many leaves, some of them never made: long, so that a leaf holds few.
+fn named(n: u64) -> Vec<u8> {
+    format!("tree {n:03} {}", "-".repeat(90)).into_bytes()
+}
+
+/// What a tree's name says at a commit: whether it is there, which tree it is, and every row it holds.
+type Named = (Result<Option<hardwood_format::seq::Seq>, Error>, Result<Vec<(Vec<u8>, Vec<u8>)>, Error>);
+
+fn as_named(db: &mut Db<Sim>, at: At, name: &[u8]) -> Named {
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    (db.made(at, name), db.scan(at, name, &all, false, usize::MAX))
+}
+
+/// Where `changed_since` says no of a tree that is not there or holds nothing, or `names_changed_since` of a range of
+/// names, what they name is as it was at S: the same trees, each the one it was, holding what it held. Over hundreds of
+/// trees, made, emptied, dropped, named again and swapped by commits drawn from a seed, every name asked of each commit
+/// held. A name's entry in the catalog is the unit; the catalog is many leaves, so most names are not written again.
+#[test]
+fn where_the_catalog_says_no_the_names_hold_what_they_held() {
+    let (mut unchanged, mut asked) = (0, 0);
+    for seed in 1..=12u64 {
+        let mut drawn = Drawn(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+        db.begin().expect("no write is open");
+        // Every other name is made, with one row; the rest are not there.
+        for n in (0..300).step_by(2) {
+            db.put(&named(n), b"k", b"v").expect("it is put");
+        }
+        db.commit().expect("it is committed");
+        let mut held = Vec::new();
+        for _ in 0..12 {
+            held.push((db.hold(), db.seq(At::Newest).expect("it is there")));
+            db.begin().expect("no write is open");
+            for _ in 0..1 + drawn.below(3) {
+                let (tree, other) = (named(drawn.below(300)), named(drawn.below(300)));
+                let _ = match drawn.below(6) {
+                    0 | 1 => db.put(&tree, b"k", &[drawn.below(9) as u8]).map(|_| ()),
+                    2 => db.delete(&tree, b"k").map(|_| ()),
+                    3 => db.drop_tree(&tree).map(|_| ()),
+                    4 => db.rename(&tree, &other),
+                    _ => db.swap(&tree, &other),
+                };
+            }
+            db.commit().expect("it is committed");
+        }
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        for (handle, since) in &held {
+            for _ in 0..40 {
+                let name = named(drawn.below(300));
+                asked += 1;
+                if db.changed_since(At::Newest, &name, &all, *since).expect("it answers") {
+                    continue;
+                }
+                unchanged += 1;
+                let (then, now) = (as_named(&mut db, At::Held(*handle), &name), as_named(&mut db, At::Newest, &name));
+                assert_eq!(then, now, "seed {seed}: {name:?} since {since:?} said unchanged");
+            }
+            for _ in 0..10 {
+                let (first, last) = (drawn.below(300), drawn.below(300));
+                let names = (Bound::Included(named(first.min(last))), Bound::Included(named(first.max(last))));
+                asked += 1;
+                if db.names_changed_since(At::Newest, &names, *since).expect("it answers") {
+                    continue;
+                }
+                unchanged += 1;
+                for n in first.min(last)..=first.max(last) {
+                    let (then, now) =
+                        (as_named(&mut db, At::Held(*handle), &named(n)), as_named(&mut db, At::Newest, &named(n)));
+                    assert_eq!(then, now, "seed {seed}: {n} in {first}..={last} since {since:?} said unchanged");
+                }
+            }
+        }
+    }
+    // It says no often enough to be worth asking, and not always.
+    assert!(unchanged > asked / 10 && unchanged < asked, "{unchanged} of {asked} said unchanged");
+}
+
+/// A tree that is not there, or holds nothing, is answered by its name's entry: unchanged while no commit writes the
+/// catalog's leaf that holds it, changed once one makes it, empties it, drops it, or names another as it. And inside
+/// the open write, a name it touched has changed.
+#[test]
+fn a_tree_that_is_not_there_or_holds_nothing_is_answered_by_its_name() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    db.begin().expect("no write is open");
+    for n in (0..300).step_by(2) {
+        db.put(&named(n), b"k", b"v").expect("it is put");
+    }
+    db.delete(&named(298), b"k").expect("it is deleted");
+    db.commit().expect("it is committed");
+    let since = db.seq(At::Newest).expect("it is there");
+    let far = |db: &mut Db<Sim>| {
+        db.begin().expect("no write is open");
+        db.put(&named(0), b"k", b"w").expect("it is put");
+        db.commit().expect("it is committed");
+    };
+    far(&mut db);
+    assert_eq!(db.changed_since(At::Newest, &named(299), &all, since), Ok(false), "never made");
+    assert_eq!(db.changed_since(At::Newest, &named(298), &all, since), Ok(false), "holds nothing");
+    let ends = (Bound::Included(named(290)), Bound::Unbounded);
+    assert_eq!(db.names_changed_since(At::Newest, &ends, since), Ok(false), "the names past 290");
+    let changes: [(&str, fn(&mut Db<Sim>)); 4] = [
+        ("made", |db| db.put(&named(299), b"k", b"v").map(|_| ()).expect("it is put")),
+        ("emptied", |db| db.delete(&named(296), b"k").map(|_| ()).expect("it is deleted")),
+        ("dropped", |db| db.drop_tree(&named(298)).map(|_| ()).expect("it is dropped")),
+        ("named", |db| db.rename(&named(294), &named(297)).expect("it is named again")),
+    ];
+    for (what, change) in changes {
+        let since = db.seq(At::Newest).expect("it is there");
+        db.begin().expect("no write is open");
+        change(&mut db);
+        assert_eq!(db.names_changed_since(At::Writing, &ends, since), Ok(true), "{what}, in the write");
+        db.commit().expect("it is committed");
+        far(&mut db);
+        assert_eq!(db.names_changed_since(At::Newest, &ends, since), Ok(true), "{what}");
+    }
+    assert_eq!(db.changed_since(At::Newest, &named(299), &all, since), Ok(true), "made since");
+    assert_eq!(db.changed_since(At::Newest, &named(298), &all, since), Ok(true), "dropped since");
+}
+
+/// Once every tree is dropped the catalog names nothing, and a tree there before is answered changed.
+#[test]
+fn a_tree_dropped_with_every_other_has_changed() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    db.begin().expect("no write is open");
+    db.put(b"t", b"k", b"v").expect("it is put");
+    db.commit().expect("it is committed");
+    let since = db.seq(At::Newest).expect("it is there");
+    db.begin().expect("no write is open");
+    db.drop_tree(b"t").expect("it is dropped");
+    db.commit().expect("it is committed");
+    assert_eq!(db.trees(At::Newest), Ok(vec![]));
+    assert_eq!(db.changed_since(At::Newest, b"t", &all, since), Ok(true));
+    assert_eq!(db.names_changed_since(At::Newest, &all, since), Ok(true));
+}
+
 /// A scan that stops at its limit recorded what it passed over and no more: a key put past the last it read does not
 /// meet it, one put among what it read does, and one that read to the end of its range recorded all of it.
 #[test]

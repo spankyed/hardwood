@@ -656,7 +656,15 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     writes the entry again, one that empties it, makes, drops, renames, swaps or plants it among them. It is changed
     only if that entry is. A check holds a tree emptied after the snapshot to be answered changed. A range of names
     (`Ranges::of_catalog`) is answered from the catalog's pages, as any tree's keys are, the catalog being a tree. So a
-    unit or a watch that read a tree that was not there is not answered changed at every check by stamps.
+    unit or a watch that read a tree that was not there is not answered changed at every check by stamps. Built
+    (2026-12-06): the kernel's `changed_since` answers a tree with no root by `names_changed_since` over its one name,
+    which asks the catalog's pages from its root with the root's interval passed over (the root covers every name, and
+    is written by every commit that changes a tree); what the open write touched has changed, and a commit with no
+    catalog has changed every name. The door's `Snap::names_changed_since` asks it, and a unit's check by stamps asks it
+    of every name it read but those of trees whose keys it read, which their keys answer.
+    `where_the_catalog_says_no_the_names_hold_what_they_held` (`crates/kernel/tests/tracked.rs`) holds it sound over
+    hundreds of trees drawn from seeds; `past_the_journal_a_unit_that_found_a_tree_absent_is_refused_only_once_it_is_made`
+    holds it at the door.
   - **A write that changes nothing commits nothing.** A write that did nothing, or whose units rolled back all it did,
     is given up: no number is taken, no record appended, and nothing woken. The door answers the number its reads were
     of: the newest commit for a closure write, whose reads are under the lock; for a unit, S, the number it read at, if

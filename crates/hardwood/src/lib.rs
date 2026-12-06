@@ -530,7 +530,8 @@ impl Snap<'_> {
     }
 
     /// Whether the keys of `tree` in `range` may hold other than they held as of commit `since`, by the stamps:
-    /// no only where they cannot. A watch that fell behind the journal asks this of each of its ranges.
+    /// no only where they cannot. A watch that fell behind the journal asks this of each of its ranges. A tree that
+    /// is not there, or holds nothing, is answered by its name, as [`Snap::names_changed_since`] answers one.
     ///
     /// # Errors
     ///
@@ -543,6 +544,17 @@ impl Snap<'_> {
     ) -> Result<bool, Error> {
         named(tree)?;
         Ok(self.tree.changed_since(self.at, tree, range, since)?)
+    }
+
+    /// Whether the trees named in `names` may be other than they were as of commit `since`, by the stamps: there or
+    /// not, which tree, and what each holds. No only where they cannot. A watch that read names ([`Ranges::of_catalog`]),
+    /// listing the trees among them, and fell behind the journal asks this of each range of them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Snap::get`].
+    pub fn names_changed_since(&mut self, names: &(Bound<Vec<u8>>, Bound<Vec<u8>>), since: Seq) -> Result<bool, Error> {
+        Ok(self.tree.names_changed_since(self.at, names, since)?)
     }
 
     /// The feed consumer `name`'s cursor: the last commit it processed, if it has one.
@@ -817,16 +829,16 @@ fn changed_by_stamps(tree: &mut Tree<Handle>, read: &Ranges, since: Seq) -> Resu
         }
     }
     for names in read.of_catalog() {
-        let (Bound::Included(name), Bound::Included(end)) = names else { return Ok(true) };
-        if name != end {
-            return Ok(true);
+        // A tree whose keys were read is answered by them: its root says when it was made, swapped or named again,
+        // and its name's entry, which every commit that changes it writes, would be changed by any key.
+        if let (Bound::Included(name), Bound::Included(end)) = names
+            && name == end
+            && trees.contains(&name.as_slice())
+        {
+            continue;
         }
-        if !trees.contains(&name.as_slice()) {
-            match tree.changed_since(At::Newest, name, &ALL, since) {
-                Ok(false) => {}
-                Ok(true) | Err(tree::Error::NoSuchTree) => return Ok(true),
-                Err(refused) => return Err(refused.into()),
-            }
+        if tree.names_changed_since(At::Newest, names, since)? {
+            return Ok(true);
         }
     }
     Ok(false)

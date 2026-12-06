@@ -58,7 +58,7 @@ use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
-use core::ops::Bound;
+use core::ops::{Bound, RangeBounds};
 
 use hardwood_format::branch::{self, Branch, Child};
 use hardwood_format::catalog;
@@ -1988,21 +1988,53 @@ impl<F: File> Db<F> {
     /// again since has changed. Otherwise every subtree whose page is stamped no later than `since`, and whose entry's
     /// interval stamp is no later either, is passed over unread, and a leaf that is newer has changed: a leaf is one
     /// unit, and an entry whose interval moved is one unit, so it may say yes for a range that did not change, which
-    /// costs a read again and nothing else. A tree that is not there, or has no rows, may have changed.
+    /// costs a read again and nothing else. A tree that is not there, or has no rows, has no pages to ask: it is
+    /// answered by its name's entry in the catalog ([`Db::names_changed_since`]), which holds its root, so that every
+    /// commit that changes the tree writes it again, one that makes, drops, renames, swaps, plants or empties it among
+    /// them.
     ///
     /// # Errors
     ///
     /// As [`Db::trees`].
     pub fn changed_since(&mut self, at: At, tree: &[u8], range: &Range, since: Seq) -> Result<bool, Error> {
-        self.reading(at, tree, |db, tree| {
-            let Some(tree) = tree else { return Ok(true) };
+        let asked = self.reading(at, tree, |db, tree| {
             // A tree made since has no page older than that, and the interval of a tree's root is when it was last
             // swapped or named again: what is asked of the root says both.
-            match &tree.root {
-                Some(root) => db.changed_under(root, tree.height, range, since),
-                None => Ok(true),
+            match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
+                Some((root, height)) => db.changed_under(root, height, range, since).map(Some),
+                None => Ok(None),
             }
-        })
+        })?;
+        match asked {
+            Some(changed) => Ok(changed),
+            None => {
+                self.names_changed_since(at, &(Bound::Included(tree.to_vec()), Bound::Included(tree.to_vec())), since)
+            }
+        }
+    }
+
+    /// Whether the names of `names` in the catalog may hold other than they held as of commit `since`: no only where
+    /// they cannot, asked of the catalog's pages as [`Db::changed_since`] asks a tree's, the catalog being a tree whose
+    /// entries are the trees' names. A name's entry holds its tree's root, so a commit that changes the tree in any way
+    /// writes it again. What the open write has touched has changed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::trees`].
+    pub fn names_changed_since(&mut self, at: At, names: &Range, since: Seq) -> Result<bool, Error> {
+        self.record(|read| read.names(names.clone()));
+        let commit = self.commit_at(at)?;
+        if let Some(write) = self.write.as_ref().filter(|_| at == At::Writing)
+            && write.trees.keys().any(|name| names.contains(name))
+        {
+            return Ok(true);
+        }
+        // With no catalog there is no tree: one there was at `since` was dropped.
+        let Some(catalog) = commit.catalog else { return Ok(true) };
+        // The catalog's root covers every name, however often it is written: its interval, which a parent gives a
+        // child whose keys move, says nothing here, as a tree's root's says only when it was swapped.
+        let root = Under { child: Child { interval: Seq::NONE, ..catalog.child }, ..catalog };
+        self.changed_under(&Node::Page(root), commit.height, names, since)
     }
 
     fn changed_under(&mut self, node: &Node, level: u8, range: &Range, since: Seq) -> Result<bool, Error> {
