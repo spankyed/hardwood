@@ -212,11 +212,7 @@ impl<F: File> Db<F> {
             return Err(Error::NoWrite);
         }
         let pages = pages.max(LOAD_EXTENT);
-        let first = match self.space.take_lowest(pages) {
-            Some(first) => first,
-            None => self.store.take(pages)?.get(),
-        };
-        self.write.as_mut().expect("it is open").loads.push((first, pages));
+        let first = self.take_own(pages)?;
         load.give((first, pages));
         Ok(())
     }
@@ -464,7 +460,7 @@ mod tests {
         }
         let planted = db.loaded(&mut load).expect("it is sealed").expect("it has rows");
         let taken = [(200, 256), (600, 256), (856, 256), (1112, 256), (1700, 256), (2000, 256)];
-        assert_eq!(&db.loads_taken()[..6], &taken);
+        assert_eq!(&db.taken()[..6], &taken);
         // What is left free is what the takes left of each, and nothing of what was taken whole.
         let free: Vec<Extent> = db.space.free().collect();
         assert_eq!(free, [(10, 100), (1368, 232), (1956, 44)]);
@@ -482,7 +478,7 @@ mod tests {
         // A leaf and a value of 1,400,000 bytes: 342 pages after the leaf.
         db.load_row(&mut load, b"k", &alloc::vec![7; 1_400_000]).expect("it is loaded");
         db.loaded(&mut load).expect("it is sealed").expect("it has rows");
-        assert_eq!(db.loads_taken(), &[(600, 343)]);
+        assert_eq!(db.taken(), &[(600, 343)]);
     }
 
     /// A load inside a write is that write's: given a row once the write is committed, it is refused; and one in the

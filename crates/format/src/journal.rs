@@ -682,6 +682,10 @@ impl<'r> Record<'r> {
     /// The most bytes a record is.
     pub const MOST: usize = 1 << 20;
 
+    /// The most bytes of operations a record holds, whatever its kind: its most, less its header and what a commit
+    /// record carries of its own, a sequence number and a content hash.
+    pub const OPS: usize = Record::MOST - HEADER - 8 - 16;
+
     /// The record `from` begins with, if it is whole. What follows it in `from` is not its concern.
     ///
     /// # Errors

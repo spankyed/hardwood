@@ -189,7 +189,11 @@ pub struct Tx<'w> {
 }
 
 impl Tx<'_> {
-    /// Put `value` under `key` in `tree`, made if it is not there, and say whether a value was there.
+    /// Put `value` under `key` in `tree`, made if it is not there, and say whether a value was there. A value of any
+    /// length is put: one longer than a journal record holds (about 1 MiB) is written now into pages of the write's
+    /// own, synced and read back, and its commit's record names where it lies, as a staged value's does ([`Tx::link`]),
+    /// leasing nothing. A sync that fails then ends the session, as any failed sync of the data file does: the write
+    /// is refused [`commit::Error::Poisoned`] whatever its closure answers.
     ///
     /// # Errors
     ///
@@ -211,7 +215,8 @@ impl Tx<'_> {
 
     /// Add `bytes` to the end of what is under `key` in `tree`, put as they are if nothing is, and say whether
     /// something was. A value longer than a cell is not written again: what is added is written with the value's last
-    /// page, and now and then some of the pages added before it (`docs/design.md`, Values).
+    /// page, and now and then some of the pages added before it (`docs/design.md`, Values). Bytes of any length are
+    /// added: more than a journal record holds are added a record's worth at a time, in this write.
     ///
     /// # Errors
     ///
