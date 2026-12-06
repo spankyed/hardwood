@@ -806,19 +806,19 @@ fn a_space_record_past_free_pages_at_the_end_is_written_again_below_them() {
     assert!(short + GIVES_BACK <= long, "the file ends at page {short}, where it ended at {long}");
 }
 
-/// What waits with nothing but free pages past it is the tail's first: a long value at the end taken away and freed,
-/// the space record before it lying just below, and the newest below that.
-#[test]
-fn what_waits_first_in_the_tail_has_a_step_that_moves_nothing_taken_for_it() {
+/// Rows low in the file, `pad` rows after them dropped, and a value of `long` pages at the end, longer than they held,
+/// taken away and freed: the space record before it lying just below, and the newest below that. What waits, as its
+/// first page and how many, with nothing but free pages past it.
+fn waits_first_in_the_tail(pad: u32, long: usize) -> (Db<Sim>, u64, u64) {
     let mut db = made();
     rows(&mut db, b"low", 200, 0x10);
-    rows(&mut db, b"pad", 200, 0x20);
+    rows(&mut db, b"pad", pad, 0x20);
     rows(&mut db, b"mid", 20, 0x30);
     dropped(&mut db, b"pad");
     for _ in 0..4 {
         committed(&mut db, |_| {});
     }
-    committed(&mut db, |db| assert_eq!(db.put(b"v", b"long", &vec![5; 300 * PAGE as usize]), Ok(false)));
+    committed(&mut db, |db| assert_eq!(db.put(b"v", b"long", &vec![5; long * PAGE as usize]), Ok(false)));
     committed(&mut db, |db| assert_eq!(db.delete(b"v", b"long"), Ok(true)));
     committed(&mut db, |_| {});
     let end = db.store().end();
@@ -831,5 +831,50 @@ fn what_waits_first_in_the_tail_has_a_step_that_moves_nothing_taken_for_it() {
     );
     let said = db.space_of(At::Newest).expect("it is read").expect("it is said").page.get();
     assert!(said < first, "the newest says the space below it: {said} against {first}");
+    (db, first, pages)
+}
+
+/// What waits with nothing but free pages past it is the tail's first.
+#[test]
+fn what_waits_first_in_the_tail_has_a_step_that_moves_nothing_taken_for_it() {
+    let (db, _, _) = waits_first_in_the_tail(200, 300);
     assert!(db.tail(None, GIVES_BACK));
+}
+
+/// What waits, once the file is cut short where the free pages after it begin: the tail is what waits, and no more,
+/// since what was cut off is given back already. A step that moves nothing is to be taken for as many pages as wait,
+/// and not for one more.
+#[test]
+fn what_a_cut_gave_back_is_no_part_of_the_tail() {
+    let (mut db, first, pages) = waits_first_in_the_tail(200, 300);
+    db.store_mut().cut(first + pages).expect("it is cut");
+    assert_eq!(db.file_end(), first + pages);
+    assert_eq!(db.ceiling(), None);
+    assert!(db.tail(None, pages), "{pages} pages wait at the file's end");
+    assert!(!db.tail(None, pages + 1), "what was cut off is not counted");
+}
+
+/// A step that moves nothing, in a file cut short, puts its commit's pages below where the file ends, and its commit is
+/// refused where nothing free lies there, though free pages lie past it that the cut gave back.
+#[test]
+fn a_step_that_moves_nothing_takes_no_page_a_cut_gave_back() {
+    // Enough free below for a page apiece to take more than a page to say.
+    let (mut db, first, pages) = waits_first_in_the_tail(400, 600);
+    db.store_mut().cut(first + pages).expect("it is cut");
+    // Nothing below where the file ends to be given out but what waits, the space record before the newest, which the
+    // step frees: what is free there held out a page at a time, so that what the step's commit says of the space takes
+    // more pages than wait.
+    assert_eq!(pages, 1);
+    let below: Vec<_> = db.space().free().filter(|(at, _)| *at < first).flat_map(|(at, n)| (at..at + n)).collect();
+    assert!(below.len() > 4096 / 16, "{} pages", below.len());
+    db.hold_out(&below.iter().map(|page| (*page, 1)).collect::<Vec<_>>()).expect("no write is open");
+    assert!(db.space().free().all(|(at, _)| at >= first + pages), "{:?}", db.space().free().collect::<Vec<_>>());
+    let before = read(&mut db);
+    db.begin().expect("no write is open");
+    assert_eq!(db.free_the_tail(None, pages), Ok(true));
+    let made = db.commit();
+    assert!(matches!(made, Err(Error::NoRoom { .. })), "{made:?}");
+    db.abort().expect("a write is open");
+    assert_eq!(db.store().room(), first + pages, "the file is not grown");
+    assert_eq!(read(&mut db), before);
 }
