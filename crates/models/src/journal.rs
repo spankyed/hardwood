@@ -32,11 +32,14 @@
 //! zeros past the tail wherever no write is cut short: a recovering open that found a cut zeros the journal past
 //! where reading stopped, a mend zeros it past the tail, a writer that gives up zeros what it wrote, a session's
 //! first write zeros past its tail before its epoch record, and the last process to close syncs zeros it has not.
-//! A sync puts on disk the zeros that were there as it began. The checks: an open after the last process closed
-//! with nothing under way says nothing, whatever came before and whether or not the power went after; an open
-//! says it restored only when a crash since the last open cut a write short, or the power took zeros not yet on
-//! disk; and an open after every process died, cutting a write short, says it restored. Each with one position
-//! looked at and with the rest of the segment, the two ends of what a record's most can be.
+//! A sync puts on disk the zeros that were there as it began, in the segments up to the one it syncs through. The
+//! checks: an open after the last process closed with nothing under way says nothing, whatever came before and
+//! whether or not the power went after; an open says it restored only when a crash since the last open cut a write
+//! short, or the power took zeros not yet on disk; and an open after every process died, cutting a write short,
+//! says it restored. Each with one, two and three
+//! positions looked at, and the rest of the segment: a record's most is somewhere between, and in these runs nothing
+//! but zeros lies further than four positions past where an open's reading stopped, which they hold, so a window of
+//! four or more sees what the rest of the segment does and every window is checked.
 //!
 //! What it leaves out: what a commit holds (a commit is its place in a history), page reuse (`reclaim.rs`), staged
 //! values (`staging.rs`), a failed write, a sync of the journal that lies, and damage to the medium. A sync of the
@@ -193,9 +196,9 @@ pub struct Protocol {
     /// The last process to close, having zeroed and not synced since, syncs the journal.
     pub a_close_syncs_its_zeros: bool,
     /// A session's first write zeros the journal past the tail, the rest of its segment and every segment after
-    /// it, before it appends its epoch record, whose sync puts the zeros on disk: what lies past where an open
-    /// looked may be what a write cut short left, in that segment or in the next, and the session's records would
-    /// reach it.
+    /// it, before it appends its epoch record: what lies past where an open looked may be what a write cut short
+    /// left, in that segment or in the next, and the session's records would reach it. The zeros reach the disk as
+    /// any do, with the next sync of their segment (the epoch record's, for its own) or by the close.
     pub a_session_zeroes_past_its_tail_before_its_first_record: bool,
 }
 
@@ -1151,7 +1154,8 @@ impl Database {
                 let record = system.find(Kind::Epoch).expect("the session's record was appended");
                 let at = system.find_commit(system.lock.committed).map_or(record, |commit| commit.max(record));
                 system.sync_through(at);
-                let zeroed = system.zeros_unsynced();
+                // A sync of the segment the record is in: the zeros in a later one reach the disk with its sync.
+                let zeroed = system.zeros_through(at.0);
                 system.sync_zeros(&zeroed);
                 // Everything recovery replayed is before that record, so the sync covers it.
                 if system.within(system.lock.journal_durable, system.lock.committed) {
@@ -2354,7 +2358,7 @@ mod tests {
 
     /// The same, with the design whole: records carry the durable number and recovery publishes it.
     #[test]
-    #[ignore = "3.9 million states, 2.4 GB: the nightly's long job runs it"]
+    #[ignore = "4.2 million states, 2.6 GB: the nightly's long job runs it"]
     fn a_transaction_of_several_records_is_replayed_whole_or_not_at_all_with_the_design_whole() {
         a_transaction_of_several_records_is_replayed_whole_or_not_at_all_run(true);
     }
@@ -2625,8 +2629,8 @@ mod tests {
 
     /// What an open says it restored, with every way a write is cut short or left behind beside it: a writer that
     /// dies with records written, one that gives up, every process dying, the power going, and the last process
-    /// closing with nothing under way. Looked at one position past where reading stops, and the whole rest of the
-    /// segment: the kernel looks at a record's most, which is somewhere between.
+    /// closing with nothing under way. Looked at each of [`WINDOWS`]: the kernel looks at a record's most, which is
+    /// somewhere between one position and the whole rest of the segment.
     #[test]
     fn an_open_says_it_restored_exactly_when_a_crash_cut_a_write_short() {
         let bounds = Bounds {
@@ -2639,8 +2643,9 @@ mod tests {
             clean_closes: 1,
             ..NONE
         };
-        for window in [1, ALL] {
+        for window in WINDOWS {
             let report = check(&Database { window, ..carrying_nothing(design(bounds)) })
+                .always(WINDOWS_REACH, nothing_lies_past_the_windows)
                 .sometimes(
                     "an open says it restored what every process dying cut",
                     holds::an_open_says_it_restored_what_every_process_dying_cut,
@@ -2652,7 +2657,15 @@ mod tests {
                 .sometimes("an open comes after a clean close", holds::an_open_comes_after_a_clean_close)
                 .sometimes("a writer gives up", holds::a_writer_gives_up)
                 .run();
-            held(if window == 1 { "restored, one position" } else { "restored, the rest of the segment" }, report);
+            held(
+                match window {
+                    1 => "restored, one position",
+                    2 => "restored, two positions",
+                    3 => "restored, three positions",
+                    _ => "restored, the rest of the segment",
+                },
+                report,
+            );
         }
     }
 
@@ -2661,8 +2674,9 @@ mod tests {
     #[test]
     fn an_open_says_it_restored_exactly_when_a_crash_cut_a_write_short_with_two_power_losses() {
         let bounds = Bounds { commits: 2, parts: 1, checkpoints: 1, power_losses: 2, clean_closes: 1, ..NONE };
-        for window in [1, ALL] {
+        for window in WINDOWS {
             let report = check(&Database { window, ..carrying_nothing(design(bounds)) })
+                .always(WINDOWS_REACH, nothing_lies_past_the_windows)
                 .sometimes(
                     "an open says it restored what the power cut",
                     holds::an_open_says_it_restored_what_the_power_cut,
@@ -2670,7 +2684,15 @@ mod tests {
                 .sometimes("an open comes after a clean close", holds::an_open_comes_after_a_clean_close)
                 .sometimes("the power takes zeros", holds::the_power_takes_zeros)
                 .run();
-            held(if window == 1 { "restored, two power losses" } else { "restored, two power losses, wide" }, report);
+            held(
+                match window {
+                    1 => "restored, two power losses",
+                    2 => "restored, two power losses, two positions",
+                    3 => "restored, two power losses, three positions",
+                    _ => "restored, two power losses, wide",
+                },
+                report,
+            );
         }
     }
 
@@ -2679,16 +2701,44 @@ mod tests {
     fn an_open_says_it_restored_exactly_when_a_crash_cut_a_write_short_across_segments() {
         let bounds =
             Bounds { commits: 2, parts: 1, power_losses: 1, segments: 1, give_ups: 1, clean_closes: 1, ..NONE };
-        for window in [1, ALL] {
+        for window in WINDOWS {
             let report = check(&Database { window, ..carrying_nothing(design(bounds)) })
+                .always(WINDOWS_REACH, nothing_lies_past_the_windows)
                 .sometimes(
                     "an open says it restored what the power cut",
                     holds::an_open_says_it_restored_what_the_power_cut,
                 )
                 .sometimes("an open comes after a clean close", holds::an_open_comes_after_a_clean_close)
                 .run();
-            held(if window == 1 { "restored, two segments" } else { "restored, two segments, wide" }, report);
+            held(
+                match window {
+                    1 => "restored, two segments",
+                    2 => "restored, two segments, two positions",
+                    3 => "restored, two segments, three positions",
+                    _ => "restored, two segments, wide",
+                },
+                report,
+            );
         }
+    }
+
+    /// The windows the runs of what an open says it restored are made at: one, two and three positions past where
+    /// reading stops, and the rest of the segment. In them nothing but zeros lies further than four positions past
+    /// there while an open is under way, which the runs hold, so a window of four or more sees what the rest of the
+    /// segment does: every window sees what one of these does.
+    const WINDOWS: [usize; 4] = [1, 2, 3, ALL];
+    const WINDOWS_REACH: &str = "nothing lies further past where reading stopped than the windows tell apart";
+
+    /// While an open is under way, nothing but zeros lies further than four positions past where its reading stopped.
+    fn nothing_lies_past_the_windows(state: &State) -> bool {
+        state.system.recovery.filter(|at| at.read).is_none_or(|at| {
+            let (segment, from) = at.end;
+            state
+                .system
+                .segments
+                .get(segment)
+                .is_none_or(|held| held.cache.iter().skip(from + 4).all(|slot| super::zeros(Some(slot))))
+        })
     }
 
     /// The property a design without one of the zeroing rules breaks, alone, one position past where reading stops.

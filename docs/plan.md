@@ -662,21 +662,24 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     back over its own transaction given up zeros to the furthest byte it wrote. And a session's first write zeros past
     its tail the same way, before its epoch record: an open looks only a record's most past where reading stopped, and a
     power loss can keep a later record of a write it cut while taking the ones before it, so what lies further on, in
-    that segment or past a seal in the next, may be what was cut, and the session's records would reach it. The epoch
-    record's sync puts those zeros on disk. None of the rest is synced when it is written: it reaches the disk with the
-    next sync of that segment, which comes before any record after it is durable, and a process that zeroed and has not
-    synced the segment since syncs it as it closes. So a clean close after a recovery that wrote nothing else leaves the
-    zeros on the disk, and a power loss after it does not bring the cut back to be reported again; one before the close
-    does, as the crash it is. An open that finds nothing cut short writes nothing still; `open.syncs-nothing` is said
-    with that exception, which the model holds. `journal.rs` has it: an open says it restored only when a crash since
-    the last open cut a write short, or the power took zeros not yet on disk; says so whenever every process dying cut
-    one; and says nothing after a clean close, whatever came before it and whether or not the power went after. It holds
-    through writers that die and give up, every process dying, one and two power losses and a seal, over about 1.8
-    million states in six runs, looking one position past where reading stops and the whole rest of the segment. A
-    record written over anything but zeros leaves what follows it not zeros there, since it may be shorter. Each zeroing
-    left out breaks it: without the open's, an open after a session that only read and a clean close says it again, in
-    eight steps; without the mend's, in seven; the give-up's, six; the close's sync, nine, with a second power loss; and
-    without the session's, an open after every process died with nothing cut says it restored, in fifteen.
+    that segment or past a seal in the next, may be what was cut, and the session's records would reach it. Each zeroing
+    of a later segment starts past its header, never at its first byte. None of the zeros is synced when it is written,
+    the session's included: they reach the disk with the next sync of their segment (the epoch record's sync for the
+    record's own segment, and no other), which comes before any record after them is durable, and a process that zeroed
+    and has not synced the segment since syncs it as it closes. So a clean close after a recovery that wrote nothing
+    else leaves the zeros on the disk, and a power loss after it does not bring the cut back to be reported again; one
+    before the close does, as the crash it is. An open that finds nothing cut short writes nothing still;
+    `open.syncs-nothing` is said with that exception, which the model holds. `journal.rs` has it: an open says it
+    restored only when a crash since the last open cut a write short, or the power took zeros not yet on disk; says so
+    whenever every process dying cut one; and says nothing after a clean close, whatever came before it and whether or
+    not the power went after. It holds through writers that die and give up, every process dying, one and two power
+    losses and a seal, over about 3.6 million states in twelve runs, looking one, two and three positions past where
+    reading stops and the whole rest of the segment; while an open is under way nothing but zeros lies further than four
+    positions past there, which the runs hold, so every window sees what one of these does. A record written over
+    anything but zeros leaves what follows it not zeros there, since it may be shorter. Each zeroing left out breaks it:
+    without the open's, an open after a session that only read and a clean close says it again, in eight steps; without
+    the mend's, in seven; the give-up's, six; the close's sync, nine, with a second power loss; and without the
+    session's, an open after every process died with nothing cut says it restored, in fifteen.
   - **A restore of many trees** (hardwood#204, 2026-12-06). A whole-database restore plants 30 to 60 trees in its one
     commit, growing to 80 to 100, the largest 200 to 300 MB. Leasing as it grows, a load of 300 MB holds 14 leases until
     its plant, and a restore holds every tree's against 64 for every process together: it is refused `NoLease`. This is
