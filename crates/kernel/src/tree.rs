@@ -84,6 +84,20 @@ pub use load::Load;
 /// Bytes: a key, a value or a tree's name.
 pub type Bytes = Vec<u8>;
 
+/// A key of a page as [`Db::held`] holds it: what its cell holds, and all of it after the page's prefix where it lies
+/// in part elsewhere, read once.
+struct Held<'a> {
+    here: &'a [u8],
+    whole: Option<Bytes>,
+}
+
+impl Held<'_> {
+    /// All of the key after the page's prefix.
+    fn bytes(&self) -> &[u8] {
+        self.whole.as_deref().unwrap_or(self.here)
+    }
+}
+
 /// The keys from one bound to another.
 pub type Range = (Bound<Bytes>, Bound<Bytes>);
 
@@ -1418,24 +1432,20 @@ impl<F: File> Db<F> {
 
     /// Hold a leaf to what turning it into rows holds it to, and refuse what that refuses, in its order: each cell to
     /// the page, the pages a value lies in elsewhere to the file, and the rest of a key that lies elsewhere read and
-    /// held to its hash.
+    /// held to its hash. Each key is read once, and kept until the one after it is held to come after it.
     fn believe_leaf(&mut self, leaf: &Leaf<'_>) -> Result<(), Error> {
         let size = self.store.page_size() as u64;
-        let mut before: Option<Part<'_>> = None;
+        let mut before: Option<Held<'_>> = None;
         for cell in leaf.cells() {
             let cell = cell?;
             if let Some(rest) = cell.value.rest {
                 self.store.holds(rest.page, if rest.head { size } else { rest.len })?;
             }
-            if let Some(rest) = &cell.key.rest {
-                self.spilled(rest)?;
-            }
-            if let Some(before) = before
-                && self.parts_order(&before, &cell.key)? != Ordering::Less
-            {
+            let key = self.held(&cell.key)?;
+            if before.is_some_and(|before| before.bytes() >= key.bytes()) {
                 return Err(Error::NotTheTree(Malformed::Reserved));
             }
-            before = Some(cell.key);
+            before = Some(key);
         }
         Ok(())
     }
@@ -1443,31 +1453,27 @@ impl<F: File> Db<F> {
     /// Hold a branch to what turning it into entries holds it to, as [`Db::believe_leaf`] a leaf: each entry to the
     /// page, and the rest of a separator that lies elsewhere read and held to its hash.
     fn believe_branch(&mut self, branch: &Branch<'_>) -> Result<(), Error> {
-        let mut before: Option<Part<'_>> = None;
+        let mut before: Option<Held<'_>> = None;
         for (nth, entry) in branch.entries().enumerate() {
             let entry = entry?;
-            if let Some(rest) = &entry.key.rest {
-                self.spilled(rest)?;
-            }
-            if let Some(before) = before
-                && self.parts_order(&before, &entry.key)? != Ordering::Less
-            {
+            let key = self.held(&entry.key)?;
+            if before.is_some_and(|before| before.bytes() >= key.bytes()) {
                 return Err(Error::NotTheTree(Malformed::Reserved));
             }
             // The first is the fence, which a search does not look at.
-            before = (nth > 0).then_some(entry.key);
+            before = (nth > 0).then_some(key);
         }
         Ok(())
     }
 
-    /// How two keys of one page are ordered, after the prefix they share: read whole only if either lies in part
-    /// elsewhere.
-    fn parts_order(&mut self, one: &Part<'_>, other: &Part<'_>) -> Result<Ordering, Error> {
-        if one.rest.is_none() && other.rest.is_none() {
-            return Ok(one.here.cmp(other.here));
-        }
-        let one = self.whole(&[], one)?;
-        Ok(one.cmp(&self.whole(&[], other)?))
+    /// A key of a page as a hold has it, after the page's prefix: what its cell holds, and all of it if it lies in
+    /// part elsewhere, read and held to its hash.
+    fn held<'a>(&mut self, key: &Part<'a>) -> Result<Held<'a>, Error> {
+        let whole = match &key.rest {
+            Some(rest) => Some([key.here, &self.spilled(rest)?].concat()),
+            None => None,
+        };
+        Ok(Held { here: key.here, whole })
     }
 
     /// Where among `len` things in order a key goes, by `order` of the one with `nth` before it against the key: the
@@ -4584,9 +4590,11 @@ mod tests {
     }
 
     /// Pages written by hand, each sealed: keys said twice, separators said twice, a separator and a leaf's one key
-    /// whose rest does not hold its hash, a fence past the separator after it, and a key held whole that is all of the
-    /// next key's cell. A key searched for in each is found, not found or refused exactly as when the page is turned
-    /// into rows: the first four refused, the last two answered.
+    /// whose rest does not hold its hash, a fence past the separator after it, a key held whole that is all of the
+    /// next key's cell, and a leaf's one cell whose key's rest does not hold its hash and whose value lies past the
+    /// file. A key searched for in each is found, not found or refused exactly as when the page is turned into rows:
+    /// the first four and the last refused, the last as its value is, which is held before its key; the other two
+    /// answered.
     #[test]
     fn a_page_written_by_hand_is_searched_as_its_rows_are() {
         let (file, _, leaves, _) = searched_tree();
@@ -4623,12 +4631,15 @@ mod tests {
         };
         let value = Part::whole(b"v");
         let bad = Spill { hash: [0; 16], ..z };
+        let far = PageNumber::new(1 << 30).expect("past the header");
+        let len = Limits::of(4096).value as u64 + 1;
+        let past = Part { here: b"", rest: Some(Spill { len, page: far, hash: [0; 16], head: false }) };
         let pages = [
-            (1, leaf(&[Cell { key: Part::whole(b"a"), value }, Cell { key: Part::whole(b"a"), value }]), false),
-            (2, branch(&[Part::whole(b""), Part::whole(b"m"), Part::whole(b"m")]), false),
-            (2, branch(&[Part::whole(b""), Part { here: &full, rest: Some(bad) }]), false),
-            (1, leaf(&[Cell { key: Part { here: &full, rest: Some(bad) }, value }]), false),
-            (2, branch(&[Part::whole(b"z"), Part::whole(b"m"), Part::whole(b"q")]), true),
+            (1, leaf(&[Cell { key: Part::whole(b"a"), value }, Cell { key: Part::whole(b"a"), value }]), false, None),
+            (2, branch(&[Part::whole(b""), Part::whole(b"m"), Part::whole(b"m")]), false, None),
+            (2, branch(&[Part::whole(b""), Part { here: &full, rest: Some(bad) }]), false, None),
+            (1, leaf(&[Cell { key: Part { here: &full, rest: Some(bad) }, value }]), false, None),
+            (2, branch(&[Part::whole(b"z"), Part::whole(b"m"), Part::whole(b"q")]), true, None),
             (
                 1,
                 leaf(&[
@@ -4636,16 +4647,20 @@ mod tests {
                     Cell { key: Part { here: &full, rest: Some(z) }, value },
                 ]),
                 true,
+                None,
             ),
+            (1, leaf(&[Cell { key: Part { here: &full, rest: Some(bad) }, value: past }]), false, Some(far)),
         ];
-        let written: Vec<_> =
-            pages.iter().map(|(level, bytes, answers)| (place(bytes), *level, bytes, *answers)).collect();
+        let written: Vec<_> = pages
+            .iter()
+            .map(|(level, bytes, answers, past)| (place(bytes), *level, bytes, *answers, *past))
+            .collect();
         let opened = || Db::open(file.clone()).expect("it is opened");
         let probes =
             [b"".to_vec(), b"a".to_vec(), b"m".to_vec(), b"n".to_vec(), b"r".to_vec(), b"zz".to_vec(), full.clone()];
         let probes = probes.into_iter().chain([[full.as_slice(), b"z"].concat(), [full.as_slice(), b"y"].concat()]);
         for probe in probes {
-            for (page, level, bytes, answers) in &written {
+            for (page, level, bytes, answers, past) in &written {
                 let header = page::Header::read(bytes).expect("it has one");
                 let child = Child {
                     page: *page,
@@ -4658,6 +4673,9 @@ mod tests {
                 let searched = by_search.get_on_page(&child, *level, &probe);
                 assert_eq!(searched, rows, "page {}, {probe:?}", page.get());
                 assert_eq!(rows.is_ok(), *answers, "page {}, {probe:?}: {rows:?}", page.get());
+                if let Some(past) = past {
+                    assert_eq!(rows, Err(Error::Store(store::Error::NoSuchPage(*past))), "page {}, {probe:?}", page.get());
+                }
             }
         }
     }
