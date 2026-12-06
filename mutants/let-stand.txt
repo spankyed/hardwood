@@ -237,6 +237,10 @@ crates/kernel/src/tree.rs: replace + with * in evened
 crates/kernel/src/tree.rs: replace += with *= in Db<F>::cut
     why: Timeout: the place in the branch does not move on, so the loop over its entries never ends.
 
+crates/kernel/src/tree.rs: replace += with *= in Db<F>::reopened
+    why: Timeout: where a value with no head is read again to be appended to, the place read from stays at zero, so
+    the loop over its whole pages never ends.
+
 crates/kernel/src/tree.rs: replace += with *= in Db<F>::settle
     why: Timeout: the place among the entries does not move on past one that is not small, so the loop never ends.
 
