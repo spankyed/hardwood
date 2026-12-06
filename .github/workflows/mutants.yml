@@ -1,7 +1,7 @@
 name: mutants
 
 # Some of the mutants the nightly runs, started by hand: those of one file, or of the names a pattern matches in it,
-# against the same tests with the same limits as the night. It is how a mutant the night missed is tried again, and a
+# against the same tests with the same limits as the night; or of a file of a crate the night does not mutate. It is how a mutant the night missed is tried again, and a
 # test written to kill it is held to it, without taking a desk's machine for hours. It changes nothing in the
 # repository: what it missed, timed out on and caught is printed in the log and kept as an artifact.
 #
@@ -79,13 +79,26 @@ jobs:
           RE: ${{ github.event_name == 'pull_request' && 'is_empty' || inputs.re }}
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ inputs.shards || '1' }}
-        # The night's packages, tests, tool and limit (`nightly.yml`, mutants), over one file.
+        # The night's tests, tool and limit (`nightly.yml`, mutants), over one file of whichever crate it is in: that
+        # crate's mutants, against the night's tests and the crate's own. A file of a crate the night does not mutate,
+        # `hardwood-sys`'s, is run too. A run that finds no mutant to test fails here, since it would otherwise pass
+        # having tested nothing.
         run: |
           set +e
           only=()
           if [ -n "$RE" ]; then only=(--re "$RE"); fi
-          cargo mutants --package hardwood-format --package hardwood-kernel \
-            --test-package hardwood-format --test-package hardwood-kernel --test-package hardwood-checks \
+          crate=$(echo "$FILE" | cut -d/ -f1-2)
+          package=$(sed -n 's/^name = "\(.*\)"$/\1/p' "$crate/Cargo.toml" | head -n 1)
+          if [ -z "$package" ]; then echo "$FILE is in no crate of this workspace"; exit 1; fi
+          tests=(--test-package hardwood-format --test-package hardwood-kernel --test-package hardwood-checks)
+          case " hardwood-format hardwood-kernel hardwood-checks " in
+            *" $package "*) ;;
+            *) tests+=(--test-package "$package") ;;
+          esac
+          found=$(cargo mutants --list --package "$package" --file "$FILE" "${only[@]}" | wc -l)
+          echo "$found mutants of $FILE in $package, tested by ${tests[*]}"
+          if [ "$found" -eq 0 ]; then echo "no mutant to test"; exit 1; fi
+          cargo mutants --package "$package" "${tests[@]}" \
             --test-tool nextest --file "$FILE" "${only[@]}" \
             --shard "$SHARD/$SHARDS" --timeout 600 --no-shuffle
           code=$?
