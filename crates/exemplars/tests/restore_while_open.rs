@@ -4,14 +4,15 @@
 //! Three other processes are open on the database throughout: one commits an event at a time and does not stop, one
 //! watches the tree that is loaded, backed up, restored and reset, and says each state it is in at a commit, and one
 //! holds a read begun before the restore until after the reset. Each step waits for the watcher to have seen it
-//! before the next begins, so another process sees every state, and sees each whole: a tree is replaced or taken
-//! away in one commit, never a row at a time. The held read finishes on the snapshot it began on.
+//! before the next begins, so another process sees every state, and sees each whole. That each step is one commit,
+//! never a row at a time, is read from the journal: the commits that changed the tree are the steps, one each. The
+//! held read finishes on the snapshot it began on.
 
 mod helper;
 
 use std::ops::Bound;
 
-use hardwood::{Db, Seq};
+use hardwood::{Db, Ranges, Seq};
 use hardwood_exemplars::Place;
 use helper::Helper;
 
@@ -95,6 +96,14 @@ fn a_bulk_load_a_backup_a_restore_and_a_reset_each_run_while_other_processes_hav
     let place = Place::new("restore-while-open");
     let dir = place.path().to_str().expect("a path that is text");
     let db = Db::open(place.path()).expect("it opens");
+    // A feed's cursor, so that the journal keeps every commit from here: what each commit changed is read from it.
+    let (since, _) = db
+        .write(|tx| {
+            let at = tx.reads_from()?;
+            tx.advance(b"kept", None, at)?;
+            Ok::<_, hardwood::Error>(at)
+        })
+        .expect("the cursor is put");
     let mut others: Vec<Helper> = [("churn", "churn"), ("watch", "watch"), ("hold", "hold")]
         .into_iter()
         .map(|(name, role)| Helper::start(name, &[role, dir]).ready())
@@ -143,6 +152,15 @@ fn a_bulk_load_a_backup_a_restore_and_a_reset_each_run_while_other_processes_hav
     // The reset: the tree taken away, in one commit.
     let ((), reset) = db.write(|tx| tx.drop_tree(DATA).map(|_| ())).expect("it is reset");
     assert!(seen(&watcher, "empty") >= at(reset.seq));
+
+    // Each step was one commit, and nothing else changed the tree: a step of two commits, or of a row at a time,
+    // would be more here, whether or not the watcher woke between them.
+    let mut data = Ranges::new();
+    data.tree(DATA);
+    data.name(DATA);
+    let journal = db.changes(since).expect("it is read").expect("the cursor keeps the journal");
+    let steps: Vec<Seq> = journal.iter().filter(|(_, ranges)| ranges.meets(&data)).map(|(seq, _)| *seq).collect();
+    assert_eq!(steps, [loaded, changed.seq, restored, reset.seq]);
 
     // The held read finishes on the snapshot it began on.
     holder.tell("go on");
