@@ -3936,6 +3936,52 @@ mod tests {
         }
     }
 
+    /// A file in memory that, once told to, keeps every write of more than a page with one byte of it changed.
+    struct Garbling {
+        file: Memory,
+        armed: alloc::rc::Rc<core::cell::Cell<bool>>,
+    }
+
+    impl File for Garbling {
+        fn len(&self) -> u64 {
+            self.file.len()
+        }
+
+        fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+            self.file.copy_out(at, into)
+        }
+
+        fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+            let mut kept = bytes.to_vec();
+            if self.armed.get() && kept.len() > 4096 {
+                kept[100] ^= 1;
+            }
+            self.file.write(at, &kept)
+        }
+
+        fn grow(&mut self, len: u64) -> Result<(), Fault> {
+            self.file.grow(len)
+        }
+
+        fn sync(&mut self) -> Result<(), Fault> {
+            self.file.sync()
+        }
+    }
+
+    /// A value too long for a record is read back once it is synced: one the file did not keep as it was written is
+    /// refused, and nothing of it is linked.
+    #[test]
+    fn a_long_value_the_file_did_not_keep_is_refused() {
+        let armed = alloc::rc::Rc::new(core::cell::Cell::new(false));
+        let file = Garbling { file: Memory::default(), armed: alloc::rc::Rc::clone(&armed) };
+        let mut db = Db::create(file, 4096, *b"a database's own").expect("it is made");
+        db.begin().expect("no write is open");
+        db.put(b"t", b"short", b"v").expect("it is put");
+        armed.set(true);
+        assert_eq!(db.put(b"t", b"long", &vec![7; 2 << 20]), Err(Error::NotTheTree(Malformed::Reserved)));
+        assert_eq!(db.get(At::Writing, b"t", b"long"), Ok(None));
+    }
+
     /// The entries of a root that is a branch, read from the file, and the level under it.
     fn entries_of(db: &mut Db<Memory>, root: &Child, height: u8) -> (Vec<(Bytes, Node)>, u8) {
         let Node::Branch(entries, _) = db.load(root, height).expect("it is read") else { panic!("it is a branch") };
