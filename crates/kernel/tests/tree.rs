@@ -1184,6 +1184,45 @@ fn what_passes_the_bound_is_counted_by_the_operation_that_passes_it() {
     }
 }
 
+/// What a row's key brings counts toward the bound as its value's does: rows of long keys and empty values spill as they
+/// pass it.
+#[test]
+fn rows_of_long_keys_and_empty_values_spill_as_they_pass_the_bound() {
+    let mut db = made(Sim::new());
+    db.set_bound(2);
+    db.begin().expect("no write is open");
+    // Forty keys of five hundred bytes are five pages.
+    for n in 0..40_u32 {
+        db.put(b"t", &[&n.to_be_bytes()[..], &[7; 496]].concat(), b"").expect("it is put");
+    }
+    assert!(!db.spilled_pages().is_empty(), "a write past its bound did not spill");
+    db.commit().expect("it is committed");
+    assert_eq!(db.count(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(40));
+}
+
+/// Extents within what is given out are held out whatever the store has met, since nothing grows: what holding out
+/// refuses is a write open and what growing the file refuses, and a store that met damage refuses to grow.
+#[test]
+fn extents_within_the_file_are_held_out_by_a_store_that_met_damage() {
+    let mut db = made(Sim::new());
+    db.begin().expect("no write is open");
+    db.put(b"t", b"k", b"v").expect("it is put");
+    db.commit().expect("it is committed");
+    db.forget();
+    let size = db.store().page_size() as u64;
+    let root = db.root(At::Newest).expect("it is there").expect("it has a tree").child.page.get();
+    let mut byte = [0];
+    hardwood_kernel::system::File::copy_out(db.store().file(), root * size + 100, &mut byte).expect("it is there");
+    hardwood_kernel::system::File::write(db.store_mut().file_mut(), root * size + 100, &[byte[0] ^ 1])
+        .expect("written");
+    assert!(matches!(db.get(At::Newest, b"t", b"k"), Err(Error::Store(store::Error::Damaged { .. }))));
+    assert!(db.store().is_poisoned());
+    let end = db.store().end();
+    assert_eq!(db.hold_out(&[(end - 1, 1)]), Ok(()));
+    assert_eq!(db.hold_out(&[(end - 1, 2)]), Err(Error::Store(store::Error::Poisoned)));
+    assert_eq!(db.store().end(), end);
+}
+
 /// Where the epochs ended is rows of one form, four bytes and eight: one of another is damage and not an end, whichever
 /// half of it is too short or too long.
 #[test]
