@@ -329,6 +329,24 @@ fn what_one_process_stores_another_loads() {
     );
 }
 
+/// A process stopped before it poisons or raises the durable number returns from each, as its loop of loads and
+/// swaps ends; what the living see is as it was.
+#[test]
+fn a_process_stopped_returns_from_poison_and_from_raising_the_durable_number() {
+    let machine = Machine::new();
+    let (mut gone, mut living) = (machine.process(), machine.process());
+    let dead = LockFile::new(gone.shared(LockFile::<hardwood_sim::machine::Words>::WORDS).expect("it is made"));
+    dead.lay_out(WHICH);
+    dead.raise_durable(Seq::new(3, 4));
+    let alive = LockFile::new(living.shared(LockFile::<hardwood_sim::machine::Words>::WORDS).expect("it is there"));
+    machine.kill(gone.me());
+    machine.bury(gone.me());
+    let _ = dead.poison();
+    let _ = dead.raise_durable(Seq::new(5, 6));
+    assert!(!alive.generation().poisoned);
+    assert_eq!(alive.durable(), Seq::new(3, 4));
+}
+
 #[test]
 #[should_panic(expected = "another number of words")]
 fn memory_of_another_number_of_words_is_refused() {
