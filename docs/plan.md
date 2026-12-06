@@ -604,7 +604,17 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     writes while another unit of the same database holds the writer lock is refused, with a refusal of its own
     (a write already open): the door borrows the kernel for each call, so it would otherwise wait on a lock its own
     thread holds, and never return. A read inside a write is a snapshot beside it (below); this is a write inside
-    one.
+    one. `unit.rs` has it, before its code: two units of one thread, another process committing, the journal trimmed
+    past any commit and a snapshot's slot that expires, two keys of three values each, with stamps as coarse as one
+    leaf over both. A unit that becomes a write read what the newest commit holds, no thread waits on itself, and only
+    a write holds the writer, over about 900,000 states; the journal refuses a unit whose reads changed, stamps refuse
+    one whose reads held, and a unit becomes a write after commits it did not read. Each rule left out breaks one:
+    without the check, or with a check that passes once the journal no longer holds (S, W], a unit writes over what
+    changed, in four and six steps; a read of an expired snapshot is of pages used again and, its key unchanged since,
+    passes the check, in five; a second writer of a thread that waits waits for ever, in four; and a unit dropped and
+    not given up holds the writer with nobody to let it go, in three. The first write after an expiry is refused as
+    well as the read, though the reads before it were of the snapshot while it held: the model does not need it, and
+    it is kept so that a unit's snapshot is whole or the unit begins again, which is all a caller has to know.
   - **Reads inside a write, cursors, and lists.** The door's database borrows the kernel for each call and not for a
     whole closure, so a read begun inside a write is a snapshot of the newest commit, beside the write, and does not
     panic. What the write reads of its own is the unit's: every read a snapshot has, a feed's cursor among them, and
