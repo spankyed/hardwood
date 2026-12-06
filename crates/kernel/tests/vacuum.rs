@@ -869,7 +869,7 @@ fn a_step_that_moves_nothing_takes_no_page_a_cut_gave_back() {
     // step frees: what is free there held out a page at a time, so that what the step's commit says of the space takes
     // more pages than wait.
     assert_eq!(pages, 1);
-    let below: Vec<_> = db.space().free().filter(|(at, _)| *at < first).flat_map(|(at, n)| (at..at + n)).collect();
+    let below: Vec<_> = db.space().free().filter(|(at, _)| *at < first).flat_map(|(at, n)| at..at + n).collect();
     assert!(below.len() > 4096 / 16, "{} pages", below.len());
     db.hold_out(&below.iter().map(|page| (*page, 1)).collect::<Vec<_>>()).expect("no write is open");
     assert!(db.space().free().all(|(at, _)| at >= first + pages), "{:?}", db.space().free().collect::<Vec<_>>());
@@ -883,9 +883,12 @@ fn a_step_that_moves_nothing_takes_no_page_a_cut_gave_back() {
     assert_eq!(read(&mut db), before);
 }
 
+/// Where the file ends, where the newest commit's space record lies, and where what waits does.
+type End = (u64, Option<(u64, u64)>, Vec<(u64, u64)>);
+
 /// The pages that end the file, as the newest commit's space record and what waits lie: the first page of each, and how
 /// many.
-fn the_end(db: &Db<Sim>) -> (u64, Option<(u64, u64)>, Vec<(u64, u64)>) {
+fn the_end(db: &Db<Sim>) -> End {
     let said = db.space_of(At::Newest).expect("it is read").map(|said| (said.page.get(), said.len.div_ceil(PAGE)));
     (db.store().end(), said, db.space().queued().map(|(_, extent)| extent).collect())
 }
