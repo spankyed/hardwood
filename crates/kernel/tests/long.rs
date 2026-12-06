@@ -22,6 +22,7 @@ const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
 /// Three times what a record holds.
 const LONG: usize = 3 << 20;
+const _: () = assert!(LONG > 2 * Record::OPS);
 
 fn made(machine: &Machine) -> Hold<Process> {
     let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
@@ -251,7 +252,6 @@ fn bytes_no_record_holds_are_appended_a_record_s_worth_at_a_time() {
     assert_eq!(said.map(|(_, was)| was), Ok((true, false)));
     let whole = [head, more.clone()].concat();
     assert!(get(&mut one, b"t", b"grown") == Some(whole.clone()) && get(&mut one, b"t", b"new") == Some(more.clone()));
-    assert!(LONG > 2 * Record::OPS);
     drop(one);
     all_die(&machine);
     let mut again = Hold::open(machine.process(), WHICH, LEAST).expect("it is replayed");
