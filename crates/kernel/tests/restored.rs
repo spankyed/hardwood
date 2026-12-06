@@ -51,6 +51,11 @@ fn past(machine: &Machine, at: Place) -> bool {
     })
 }
 
+/// The tail the copy in use says.
+fn tail<S: hardwood_kernel::system::System>(hold: &Hold<S>) -> Place {
+    hold.lock_file().words(hold.lock_file().state().in_use).tail
+}
+
 /// What is on the medium of every segment.
 fn synced(machine: &Machine) -> Vec<(Name, Option<Vec<u8>>)> {
     let segments = machine.names().into_iter().filter(|name| matches!(name, Name::Segment(_)));
@@ -69,9 +74,16 @@ fn all_die(machine: &Machine) {
 
 /// Another process that dies at its call numbered `call` of [`large`], if it makes that many.
 fn dies(machine: &Machine, call: u64) -> bool {
-    let part: Part = Box::new(|process: &mut Process| {
+    dies_in(machine, call, |hold| {
+        large(hold).expect("it is committed");
+    })
+}
+
+/// Another process that dies at its call numbered `call` of `write`, if it makes that many.
+fn dies_in(machine: &Machine, call: u64, write: fn(&mut Hold<&mut Process>)) -> bool {
+    let part: Part = Box::new(move |process: &mut Process| {
         let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
-        large(&mut hold).expect("it is committed");
+        write(&mut hold);
     });
     let outcome = schedule::run(machine, 1, Deaths::At { nth: 0, call }, vec![part]);
     matches!(outcome.ended.values().next(), Some(Ended::Died(_)))
@@ -186,8 +198,7 @@ fn a_writer_that_gives_up_zeros_what_it_wrote() {
         if !matches!(said, Err(Error::System(_))) {
             continue;
         }
-        let tail = hold.lock_file().words(hold.lock_file().state().in_use).tail;
-        assert!(!past(&machine, tail), "refused after {after}: left past the tail");
+        assert!(!past(&machine, tail(&hold)), "refused after {after}: left past the tail");
         drop(hold);
         all_die(&machine);
         let opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
@@ -220,10 +231,45 @@ fn a_mend_zeros_what_it_writes_over() {
         if maker.lock_file().committed() != words.committed {
             continue;
         }
-        assert!(!past(&machine, words.tail), "dying at call {call}: left past the tail");
+        assert!(!past(&machine, tail(&maker)), "dying at call {call}: left past the tail");
         mended += 1;
     }
     assert!(mended > 3, "{mended}");
+}
+
+/// The next writer after one that died beginning the next epoch, the session's having no place left, writes over
+/// what it left, and zeros it.
+#[test]
+fn a_mend_where_the_epoch_has_no_place_left_zeros_what_it_writes_over() {
+    let mut mended = 0;
+    for call in 0.. {
+        let machine = Machine::new();
+        let mut maker = made(&machine);
+        // The session has made as many commits as a place holds: the copy in use and the number say so.
+        let lock = maker.lock_file();
+        let mut words = lock.words(lock.state().in_use);
+        words.committed = Seq::new(words.committed.epoch(), u32::MAX);
+        lock.write_words(lock.state().in_use, &words);
+        lock.store_committed(words.committed);
+        if !dies_in(&machine, call, |hold| {
+            put(hold, 9);
+        }) {
+            break;
+        }
+        let lock = maker.lock_file();
+        let in_the_full_epoch = lock.epoch().is_some_and(|(epoch, _)| epoch == words.committed.epoch());
+        if !lock.state().in_progress || !in_the_full_epoch || !past(&machine, words.tail) {
+            continue;
+        }
+        for (held, of) in machine.held_by_the_dead() {
+            machine.let_go(held, of);
+        }
+        maker.catch_up().expect("it mends");
+        assert_eq!(maker.lock_file().committed(), words.committed, "dying at call {call}");
+        assert!(!past(&machine, tail(&maker)), "dying at call {call}: left past the tail");
+        mended += 1;
+    }
+    assert!(mended > 0, "{mended}");
 }
 
 /// What lies past where an open looks is not said, and the session's first write zeros it, in the rest of the
