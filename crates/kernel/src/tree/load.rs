@@ -570,13 +570,17 @@ pub(in crate::tree) mod tests {
         let now = db.making();
         let later = now.next().expect("a number follows");
         let (first, pages) = planted.extents().next().expect("it lies somewhere");
-        let past = Extents::one(PageNumber::new(first + pages).expect("a page"), 3).to_vec();
+        let beyond = PageNumber::new(first + pages).expect("a page");
+        let past = Extents::one(beyond, 3).to_vec();
         let stamped = |stamp: Seq| Planted { root: Child { stamp, ..planted.root }, ..planted.clone() };
+        let rooted = |page: PageNumber| Planted { root: Child { page, ..planted.root }, ..planted.clone() };
         for (bad, why) in [
             (stamped(Seq::NONE), "stamped at none"),
             (stamped(now), "stamped at its commit"),
             (stamped(later), "stamped after it"),
             (Planted { extents: past, ..planted.clone() }, "outside what it names"),
+            (rooted(beyond), "a root outside what it names, reaching inside it"),
+            (Planted { reach: beyond, ..planted.clone() }, "a root inside what it names, reaching past it"),
         ] {
             assert_eq!(db.plant(b"t", &bad), Err(Error::NotTheTree(Malformed::Reserved)), "{why}");
             assert_eq!(db.trees(At::Writing).map(|trees| trees.len()), Ok(0), "{why}: the write is as it was");

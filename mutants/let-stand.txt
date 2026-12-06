@@ -139,3 +139,7 @@ crates/kernel/src/tree.rs: replace > with >= in Db<F>::write_tree
 crates/kernel/src/tree.rs: replace | with ^ in Summary::field
     why: Equivalent. The number has just been shifted up a byte, so its low byte is nothing and `|` and `^` with the
     next byte are one number.
+
+crates/kernel/src/tree/vacuum.rs: replace > with >= in Db<F>::ceiling
+    why: Equivalent. No page lies below the first a tree may have but the header, which is never free, so a ceiling
+    there has none free below it, and holds only with nothing past it: `used_past(ceiling) > 0` refuses it either way.

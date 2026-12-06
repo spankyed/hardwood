@@ -155,3 +155,18 @@ fn what_is_held_out_is_free_and_not_given() {
         }
     }
 }
+
+/// What is free past a ceiling is held out however far past it it lies: as far as the highest page there is.
+#[test]
+fn what_is_free_past_a_ceiling_is_held_out_however_far_it_lies() {
+    let highest = (1 << 48) - 1;
+    for ceiling in [1, 1 << 20, 1 << 32, 1 << 40, highest - 4] {
+        let mut space = Space::new();
+        let far = [(ceiling - 1, 1), (ceiling, 2), (ceiling + (1 << 33), 3), (highest - 2, 3)];
+        far.iter().for_each(|extent| space.give(*extent));
+        space.hold_out_past(Some(ceiling));
+        assert_eq!(space.free().collect::<Vec<_>>(), vec![(ceiling - 1, 1)], "{ceiling}");
+        space.hold_out_past(None);
+        assert_eq!(space.free().map(|(_, pages)| pages).sum::<u64>(), 9, "{ceiling}");
+    }
+}
