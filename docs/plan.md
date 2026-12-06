@@ -577,6 +577,61 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     length, pages kept, free and waiting, the journal's length, and readers. `Db::vacuum`, a step taken when asked,
     once the vacuum is in. And a hot backup is a kept read (`Db::read_kept`) exported, which `export` says. Stage 5,
     with `verify`, `stat`, `dump` and `export`; the vacuum's call once it lands.
+- **What v3's write path asks besides** (hardwood#204, from v3's write path spiked over the door: spankyed/elmdb,
+  `spike/hardwood-v3-write-path` at bd044c4f). Each is decided here and built at stage 5 with the door's interface.
+  - **A unit held, and not only a closure.** elmdb-node drives a unit from JavaScript one call at a time, and a closure
+    cannot be held across calls. `Db::begin` gives a unit owned by the caller: it reads at one tracked snapshot,
+    becomes a write at its first write as the read that becomes a write does (above), and has every call of a write,
+    savepoints set, released and rolled back to by the caller, a commit and an abort. One dropped without either is
+    aborted. `Db::write`, `Db::read_tracked` and `Tx::unit` are that unit begun, run and ended, so there is one way a
+    write is made. The kernel's `Hold::transact` is split the same way, into a write begun under the writer lock and
+    one committed or given up; the lock is held across the calls, as it is across a closure now. A unit left open
+    holds the writer lock while it is open, as an LMDB write transaction does, and the door does not bound it.
+  - **Reads inside a write, cursors, and lists.** The door's database borrows the kernel for each call and not for a
+    whole closure, so a read begun inside a write is a snapshot of the newest commit, beside the write, and does not
+    panic. What the write reads of its own is the unit's: every read a snapshot has, a feed's cursor among them, and
+    each sees what the write wrote. Both list the cursors and the trees by name, from the kernel's `cursors` and
+    `trees`, leaving out the kernel's own (a name beginning with a zero byte).
+  - **A write's own number.** `Tx::seq` is the number the write commits as, if it commits: the kernel has it before
+    the write is run. Reading a commit after the one read from, as the spike does, is wrong at the end of an epoch.
+    `Seq::to_be_bytes` and `Seq::from_be_bytes` are a number as a key, in big-endian bytes, which order as the
+    numbers do, epoch first. `Seq::to_bytes` stays little-endian, as the format stores it.
+  - **Errors a caller can tell apart.** The door's `Error` has a variant of its own for each refusal a caller acts
+    on: an outcome unknown, no lease to be had, a value too large, a tree already there, rows out of order, a unit
+    refused for what a commit changed (above), and a database that does not verify. What else the kernel refuses is
+    one variant that says what it was and is not matched further. The kernel's error types are not re-exported, as
+    that would make every variant the kernel adds part of the door. The enum is `#[non_exhaustive]`.
+  - **Commits that maintain, at a unit's check.** A unit that becomes a write passes over a commit that says it
+    maintains (`Ranges::maintains`) if the unit said when begun that it reads what an index answers and not how the
+    index is stored. A fold changes no answer, so v3's units, which read through an index, are not refused by its
+    maintenance. A fold reads the stored rows it rewrites, so another fold refuses it, as it must. The vacuum's step
+    and the steps that move nothing (#194) change no key and no name, so no read meets them
+    (`steps_that_move_nothing_meet_no_read`). The epoch's first commit changes only the kernel's own tree of epoch
+    ends, which no unit reads, and is kept so. Where the check is by stamps, the journal no longer holding the
+    commits since the snapshot, a step of the vacuum moves pages and changes their stamps: a unit may be refused
+    there that the journal would have passed, which costs it a try again and never passes a write that should be
+    refused.
+  - **An absent tree, at a check by stamps.** `changed_since` answers for a tree that is not there or holds nothing
+    by its name's entry in the catalog, which a commit that makes, drops, renames, swaps, plants or first fills the
+    tree writes again: changed only if that entry is. A range of names (`Ranges::of_catalog`) is answered from the
+    catalog's pages, as any tree's keys are, the catalog being a tree. So a unit or a watch that read a tree that was
+    not there is not answered changed at every check by stamps.
+  - **A write that changes nothing commits nothing.** A write that did nothing, or whose units rolled back all it
+    did, is given up: no number is taken, no record appended, and nothing woken, and the door answers the newest
+    commit's number, which its reads were of. v2's contract is that an empty unit does not advance the number, and
+    a commit of nothing costs a record and a wake. The kernel tells it by what the write did (`done`), which a
+    rollback cuts back. A write that says it maintains is not empty, so the vacuum's steps and the steps that move
+    nothing are made.
+  - **What reads with a closure do.** As the reads without a copy above: on a snapshot and on a unit, the unit's
+    seeing what it wrote; forward and in reverse; between bounds each included or excluded as given; a value spilled
+    to pages of its own given whole, read into one buffer for the call, the only copy made; and a tracked read
+    records the range up to the key the closure stopped at, not a batch read ahead.
+  - **Long values inside a write.** `Tx::put` takes a value of any length. One longer than a journal record holds
+    (1 MiB, `format::journal`) is staged by the door through a lease and linked inside the write, as a caller would
+    stage and link it; a unit held across calls cannot leave its write to stage. `Db::stage` is allowed inside a
+    write for the same reason. Today the put is refused as too large, `Db::stage` panics inside a write, and the
+    kernel refuses a lease while a write is open (`WriteOpen`). It is to lease while its write is open, from what is
+    free and not from what the write has taken, and the model of leases is extended to it before the code.
 - **A feed reads the whole journal after its cursor each time.** `changes` takes no limit and gives each commit's
   ranges, not its rows, and reads the journal from its head every time it is asked: a consumer taking 500 at a
   time reads all that follows its cursor for each batch. Stage 5, where what a watch and a feed cost is read.
