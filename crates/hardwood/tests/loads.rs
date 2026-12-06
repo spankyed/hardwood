@@ -165,3 +165,45 @@ fn a_load_let_go_or_planted_gives_its_leases_back() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A restore of more trees than there are leases, in one write: each tree there taken away and one built inside the
+/// write planted in its place, leasing nothing. Each is read as it was given, and again once the database is opened
+/// again; and a load sealed inside one write and planted by the next is refused.
+#[test]
+fn a_restore_of_more_trees_than_there_are_leases_is_planted_in_one_write() {
+    let dir = fresh("restore-many");
+    let db = Db::open(&dir).expect("it opens");
+    let names: Vec<Vec<u8>> = (0..LEASES + 6).map(|n| format!("t{n}").into_bytes()).collect();
+    for name in &names {
+        db.write(|tx| tx.put(name, b"old", b"row")).expect("it is committed");
+    }
+    let given: Vec<Rows> = (0..names.len() as u64).map(|n| rows(10 + n, 300)).collect();
+    db.write(|tx| {
+        for (name, rows) in names.iter().zip(&given) {
+            let mut loading = tx.load();
+            for (key, value) in rows {
+                loading.put(key, value)?;
+            }
+            let loaded = loading.seal()?;
+            tx.drop_tree(name)?;
+            tx.plant(name, &loaded)?;
+        }
+        Ok::<_, Error>(())
+    })
+    .expect("it is restored");
+    assert!(names.iter().zip(&given).all(|(name, rows)| read(&db, name) == *rows), "as they were given");
+    let (kept, _) = db
+        .write(|tx| {
+            let mut loading = tx.load();
+            loading.put(b"a", b"1")?;
+            loading.seal()
+        })
+        .expect("it is sealed");
+    let later = db.write(|tx| tx.plant(b"later", &kept));
+    assert_eq!(later.map(|_| ()), Err(Error::Kernel(commit::Error::NotLeased)), "planted by the next write");
+    drop(db);
+    let db = Db::open(&dir).expect("it opens again");
+    assert!(names.iter().zip(&given).all(|(name, rows)| read(&db, name) == *rows), "once opened again");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
