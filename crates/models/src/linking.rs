@@ -205,8 +205,10 @@ pub struct Ghost {
     linked_in_a_write: bool,
     /// A write held open leased after it took its page.
     leased_after_its_page: bool,
-    /// A write held open that leased was given up.
+    /// A write held open that leased was given up while it was open.
     given_up_with_a_lease: bool,
+    /// A write held open that leased was refused once its commit's page was written, before it was appended.
+    refused_with_a_lease: bool,
 }
 
 /// How much of what a run may do has been done.
@@ -249,7 +251,8 @@ pub enum Action {
     Open(usize),
     /// Its open write takes a page, in this extent.
     Take(usize, u8),
-    /// Its open write is given up.
+    /// Its open write is given up: by an abort or a unit dropped while it is open, or refused as its commit places its
+    /// pages, before anything is appended.
     Abort(usize),
     /// It dies.
     Dies(usize),
@@ -401,7 +404,13 @@ impl Parted for Linking {
                 },
                 Some(turn) if turn.who == who => match turn.stage {
                     Stage::Open(page) => self.in_a_write(system, spent, who, page, &mut actions),
-                    Stage::Written(_) if !turn.mends => actions.push(Action::Append(who)),
+                    Stage::Written(_) if !turn.mends => {
+                        actions.push(Action::Append(who));
+                        // A write held open is refused as its commit places its pages, before anything is appended.
+                        if turn.opened {
+                            actions.push(Action::Abort(who));
+                        }
+                    }
                     Stage::Written(_) | Stage::Appended(_) => actions.push(Action::Publish(who)),
                     Stage::Published => actions.push(Action::End(who)),
                 },
@@ -461,7 +470,8 @@ impl Parted for Linking {
                     system.leases[usize::from(extent)] = None;
                 }
                 system.processes[who] = Process::Idle;
-                system.turn = None;
+                // Nothing was appended: what was under way is given up, and nobody is to mend it.
+                (system.turn, system.in_progress) = (None, false);
             }
             Action::Mend(who, extent) => {
                 let what = system.tail.expect("a whole record is there");
@@ -534,8 +544,12 @@ impl Parted for Linking {
         };
         match *action {
             Action::GivesUp(_) | Action::Clear(..) | Action::Abort(_) => {
-                if let Action::Abort(who) = *action {
-                    ghost.given_up_with_a_lease |= matches!(before.processes[who], Process::Leased { .. });
+                if let Action::Abort(who) = *action
+                    && let Process::Leased { .. } = before.processes[who]
+                {
+                    let written = before.turn.is_some_and(|turn| matches!(turn.stage, Stage::Written(_)));
+                    ghost.given_up_with_a_lease |= !written;
+                    ghost.refused_with_a_lease |= written;
                 }
                 ghost.given_up |=
                     (0..self.extents).filter(|extent| ended(*extent)).fold(0, |all, extent| all | 1 << extent);
@@ -660,9 +674,14 @@ pub mod holds {
         state.ghost.leased_after_its_page
     }
 
-    /// A write held open that leased was given up.
+    /// A write held open that leased was given up while it was open.
     pub fn a_write_that_leased_is_given_up(state: &State) -> bool {
         state.ghost.given_up_with_a_lease
+    }
+
+    /// A write held open that leased was refused as its commit placed its pages, before anything was appended.
+    pub fn a_write_that_leased_is_refused_at_its_commit(state: &State) -> bool {
+        state.ghost.refused_with_a_lease
     }
 
     /// A writer has published its link and not ended its lease, and is the one that does.
@@ -767,11 +786,24 @@ mod tests {
             .sometimes("a value is linked in a write", holds::a_value_is_linked_in_a_write)
             .sometimes("a write leases after its page", holds::a_write_leases_after_its_page)
             .sometimes("a write that leased is given up", holds::a_write_that_leased_is_given_up)
+            .sometimes(
+                "a write that leased is refused at its commit",
+                holds::a_write_that_leased_is_refused_at_its_commit,
+            )
             .sometimes("a link is mended", holds::a_link_is_mended)
             .sometimes("a lease is passed over", holds::a_lease_is_passed_over)
             .sometimes("what was given up is given out", holds::what_was_given_up_is_given_out)
             .run()
             .assert_holds();
+    }
+
+    // holds: reclaim.no-reuse-under-holder
+    #[test]
+    #[ignore = "17.0 million states, 4.7 GB: the nightly's long job runs it"]
+    fn two_writes_held_open_and_a_commit_give_three_values_with_no_extent_given_twice_or_lost() {
+        let report = check(&Linking { opens: 2, commits: 1, values: 3, ..OPEN }).limit(64_000_000).run();
+        report.assert_holds();
+        eprintln!("linking, writes held open: {} states, depth {}", report.states, report.depth);
     }
 
     /// A write takes its page, and then leases that page as free, since no commit has said it is not: the value is
