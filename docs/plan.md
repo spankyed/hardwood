@@ -680,29 +680,32 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     of what it filled runs outside the lock: if that sync fails it may mark the restore's pages clean unwritten, so the
     restore's own sync succeeds without writing them, its read-back verifies from the cache, and its plant would name
     extents holding what was there before. A load outside a write is covered by the look its plant's turn begins with,
-    and a value staged inside a write (above) by the same second look as a load. A load takes the lowest free extent of
-    at least 256 pages (1 MiB), cut to what it asks, and grows the file only when none is free below: a restore of
-    hundreds of MB placed smallest-first would fill the free pages of the tail the vacuum is emptying, and one whose
-    asks double, as a lease's do, would pass over every smaller hole below with its late asks and grow the file on a
-    database that is not. Its extents lie apart in any case, so they need not double: a tree of 300 MB lies in 300
-    extents at most, 4 KB of its plant at 14 bytes each, and a plant within a record holds about 74,000, a tree of 73 GB
-    on a file in holes of 1 MiB. Free extents of fewer than 256 pages are left to ordinary writes. It is not held below
-    a ceiling, which a write has only while a step is made, since a restore larger than what is free below must grow the
-    file. A mend in a session that goes on does not yet: it holds out the dead writer's leases and nothing its record
-    names, since a link's lease is there yet (`linking.rs`). So a mend holds out what the record names, as replay does;
-    `linking.rs` holds a link with that rule alone, and now a restore: a write held open that loads two values with no
-    lease, each filled and read back, and plants both in its one commit, over about 1.9 million states in six sizes with
-    dead writers, deletes, commits and leases beside it. Without the rule a dead writer's plant is mended over in nine
-    steps; with a load from what the write took, its value is filled over the write's page in two. The rule is now the
-    design's for every record, a link's included. A restore holds the writer lock while it loads, so other writes and
-    checkpoints that wait wait for it, as the writes would be undone by it; reads go on, and a checkpoint a close takes,
-    which does not wait, goes no further. A recovery with processes attached takes the writer lock, so it waits for the
-    restore, which then finds the flag and is refused: a restore's extents are spared by the lock, not by an entry. A
-    process that dies part-way leaves nothing: what its write took is free by the newest commit, and no entry is left to
-    clear. `Db::load` outside a write keeps its leases, at most 20 for 32 GB. Not chosen: more entries, which every take
-    passes over and which no bound fits as packs are added; one entry for a load's extents, which lie apart, so the
-    entry would name a list in pages every writer reads at each turn; and leases ended into a commit of their own that
-    the plant names, which is a commit of space no tree holds, with a rule of its own to clear it after a crash.
+    and a value staged inside a write (above) by the same second look as a load. `linking.rs` has another process's sync
+    of what it filled fail while a write held open holds its turn, marking what that write filled and has not synced
+    clean: without the second look a restore plants it in nine steps, and a write that staged a value inside it links it
+    in ten. A load takes the lowest free extent of at least 256 pages (1 MiB), cut to what it asks, and grows the file
+    only when none is free below: a restore of hundreds of MB placed smallest-first would fill the free pages of the
+    tail the vacuum is emptying, and one whose asks double, as a lease's do, would pass over every smaller hole below
+    with its late asks and grow the file on a database that is not. Its extents lie apart in any case, so they need not
+    double: a tree of 300 MB lies in 300 extents at most, 4 KB of its plant at 14 bytes each, and a plant within a
+    record holds about 74,000, a tree of 73 GB on a file in holes of 1 MiB. Free extents of fewer than 256 pages are
+    left to ordinary writes. It is not held below a ceiling, which a write has only while a step is made, since a
+    restore larger than what is free below must grow the file. A mend in a session that goes on does not yet: it holds
+    out the dead writer's leases and nothing its record names, since a link's lease is there yet (`linking.rs`). So a
+    mend holds out what the record names, as replay does; `linking.rs` holds a link with that rule alone, and now a
+    restore: a write held open that loads two values with no lease, each filled and read back, and plants both in its
+    one commit, over about 1.9 million states in six sizes with dead writers, deletes, commits and leases beside it.
+    Without the rule a dead writer's plant is mended over in nine steps; with a load from what the write took, its value
+    is filled over the write's page in two. The rule is now the design's for every record, a link's included. A restore
+    holds the writer lock while it loads, so other writes and checkpoints that wait wait for it, as the writes would be
+    undone by it; reads go on, and a checkpoint a close takes, which does not wait, goes no further. A recovery with
+    processes attached takes the writer lock, so it waits for the restore, which then finds the flag and is refused: a
+    restore's extents are spared by the lock, not by an entry. A process that dies part-way leaves nothing: what its
+    write took is free by the newest commit, and no entry is left to clear. `Db::load` outside a write keeps its leases,
+    at most 20 for 32 GB. Not chosen: more entries, which every take passes over and which no bound fits as packs are
+    added; one entry for a load's extents, which lie apart, so the entry would name a list in pages every writer reads
+    at each turn; and leases ended into a commit of their own that the plant names, which is a commit of space no tree
+    holds, with a rule of its own to clear it after a crash.
 - **A feed reads the whole journal after its cursor each time.** `changes` takes no limit and gives each commit's
   ranges, not its rows, and reads the journal from its head every time it is asked: a consumer taking 500 at a
   time reads all that follows its cursor for each batch. Stage 5, where what a watch and a feed cost is read.

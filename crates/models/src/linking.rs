@@ -34,6 +34,12 @@
 //!   before. Each is filled, synced and read back, and the write's one commit plants them all. Nothing but the writer
 //!   lock keeps them from another until the record is appended, and the record alone after: a dead writer's plant is
 //!   mended keeping what its record names, and one that died before its record leaves nothing to clear.
+//! - **A failed sync can leave what is filled clean and unwritten.** Another process syncs what it filled outside the
+//!   lock, while a write held open holds its turn; a sync that fails sets the poison flag, and may mark every page
+//!   not yet synced clean though it is not on the disk. A load synced and read back after that is synced by a sync
+//!   that writes nothing and read back from the cache, so it names what was there before. A write that looks at the
+//!   flag only as it begins would link it: one that links or plants what it filled inside its turn looks again
+//!   before its record. What a recovery then makes of the session is `staging.rs`'s and `poison.rs`'s.
 //!
 //! What it leaves out: what a recovery does, checkpoints and readers and how long a freed extent waits for them, the
 //! sync of what is filled but as a load's reading back, how a commit is published (`publish.rs`), and extents of more
@@ -62,6 +68,8 @@ pub struct Protocol {
     pub a_lease_in_a_write_passes_over_what_it_took: bool,
     /// A write given up ends the lease it took.
     pub a_write_given_up_ends_its_lease: bool,
+    /// A write held open that links or plants what it filled looks at the poison flag again before its record.
+    pub a_write_looks_at_the_flag_again_before_its_record: bool,
 }
 
 impl Protocol {
@@ -75,6 +83,7 @@ impl Protocol {
         a_lease_ends_once_its_link_is_published: true,
         a_lease_in_a_write_passes_over_what_it_took: true,
         a_write_given_up_ends_its_lease: true,
+        a_write_looks_at_the_flag_again_before_its_record: true,
     };
 }
 
@@ -103,6 +112,8 @@ pub struct Linking {
     pub opens: u8,
     /// Values a write held open loads and plants in its commit, leasing none, at most two; with none, it leases.
     pub loads: u8,
+    /// Syncs of what a process filled outside a write that fail.
+    pub failed_syncs: u8,
     /// Processes, at most three.
     pub processes: usize,
 }
@@ -236,6 +247,8 @@ pub struct System {
     turn: Option<Turn>,
     processes: [Process; PROCESSES],
     values: u8,
+    /// A sync failed: no turn begins, and no lease is taken, until a recovery, which is not here.
+    poisoned: bool,
 }
 
 /// What the checks keep.
@@ -263,6 +276,8 @@ pub struct Ghost {
     mended_a_plant: bool,
     /// A write held open that loaded died, or was given up, before its record.
     load_left: bool,
+    /// A write held open that filled was refused for a sync that failed while it held its turn.
+    refused_for_a_failed_sync: bool,
 }
 
 /// How much of what a run may do has been done.
@@ -273,6 +288,7 @@ pub struct Spent {
     deletes: u8,
     deaths: u8,
     opens: u8,
+    failed_syncs: u8,
 }
 
 /// The three together.
@@ -312,6 +328,8 @@ pub enum Action {
     /// Its open write is given up: by an abort or a unit dropped while it is open, or refused as its commit places its
     /// pages, before anything is appended.
     Abort(usize),
+    /// The sync of what it filled outside a write fails.
+    SyncFails(usize),
     /// It dies.
     Dies(usize),
 }
@@ -369,9 +387,8 @@ impl Linking {
         if loads.iter().any(|load| !load.filled) {
             actions.push(Action::Fill(who));
         }
-        if loads.iter().any(|load| {
-            load.filled && !load.read_back && system.bytes[usize::from(load.extent)] == Bytes::Value(load.value)
-        }) {
+        // Read back from the cache, which has what was filled whether or not the disk does.
+        if loads.iter().any(|load| load.filled && !load.read_back) {
             actions.push(Action::ReadBack(who));
         }
         let what = match process {
@@ -383,7 +400,10 @@ impl Linking {
             }),
             Process::Leased { filled: false, .. } | Process::Linked { .. } | Process::Loads { .. } => None,
         };
-        if let Some(what) = what {
+        let filled_in_it = matches!(what, Some(What::Link { .. } | What::Plant { .. }));
+        let refused =
+            system.poisoned && filled_in_it && self.protocol.a_write_looks_at_the_flag_again_before_its_record;
+        if let Some(what) = what.filter(|_| !refused) {
             let pages = page.map_or_else(|| self.given(system, &keeps), |page| vec![page]);
             actions.extend(pages.into_iter().map(|extent| Action::Write(who, what, extent)));
         }
@@ -392,7 +412,7 @@ impl Linking {
 
     /// Whether a process may begin a turn that is not a mending.
     fn may_begin(&self, system: &System) -> bool {
-        system.turn.is_none() && !system.in_progress
+        system.turn.is_none() && !system.in_progress && !system.poisoned
     }
 }
 
@@ -414,6 +434,7 @@ impl Parted for Linking {
             turn: None,
             processes: [Process::Idle; PROCESSES],
             values: 0,
+            poisoned: false,
         };
         vec![Whole { system, ghost: Ghost::default(), spent: Spent::default() }]
     }
@@ -426,12 +447,18 @@ impl Parted for Linking {
             if spent.deaths < self.deaths {
                 actions.push(Action::Dies(who));
             }
+            // A value filled outside a write is synced outside the lock, before its link's turn.
+            let syncs = matches!(system.processes[who], Process::Leased { filled: true, .. })
+                && system.turn.is_none_or(|turn| turn.who != who);
+            if syncs && !system.poisoned && spent.failed_syncs < self.failed_syncs {
+                actions.push(Action::SyncFails(who));
+            }
             if let Process::Leased { filled: false, .. } = system.processes[who] {
                 actions.push(Action::Fill(who));
             }
             if leases {
                 match system.processes[who] {
-                    Process::Idle if spent.values < self.values => {
+                    Process::Idle if spent.values < self.values && !system.poisoned => {
                         actions.extend(self.given(system, &[]).into_iter().map(|extent| Action::Lease(who, extent)));
                     }
                     Process::Leased { .. } => actions.push(Action::GivesUp(who)),
@@ -637,6 +664,34 @@ impl Parted for Linking {
                 system.turn = None;
             }
             Action::Clear(_, extent) => system.leases[usize::from(extent)] = None,
+            Action::SyncFails(who) => {
+                system.poisoned = true;
+                // What is filled and not yet synced is marked clean, and is not on the disk: a load not read back, and a
+                // value leased inside a write held open, whose sync comes before its link.
+                for (owner, process) in system.processes.iter().enumerate() {
+                    let open =
+                        system.turn.is_some_and(|turn| turn.who == owner && matches!(turn.stage, Stage::Open(_)));
+                    let unsynced: Vec<u8> = match *process {
+                        Process::Loads { .. } => process
+                            .loads()
+                            .into_iter()
+                            .filter(|load| load.filled && !load.read_back)
+                            .map(|load| load.extent)
+                            .collect(),
+                        Process::Leased { extent, filled: true, .. } if open || owner == who => vec![extent],
+                        Process::Idle | Process::Leased { .. } | Process::Linked { .. } => Vec::new(),
+                    };
+                    for extent in unsynced {
+                        system.bytes[usize::from(extent)] = Bytes::Nothing;
+                    }
+                }
+                // Its own value is given up: its sync failed, and it links nothing.
+                let Process::Leased { extent, .. } = system.processes[who] else { unreachable!("it filled") };
+                if system.leases[usize::from(extent)] == Some(Owner::Process(who)) {
+                    system.leases[usize::from(extent)] = None;
+                }
+                system.processes[who] = Process::Idle;
+            }
             Action::Dies(who) => {
                 for lease in &mut system.leases {
                     if *lease == Some(Owner::Process(who)) {
@@ -662,6 +717,8 @@ impl Parted for Linking {
             Action::GivesUp(_) | Action::Clear(..) | Action::Abort(_) => {
                 if let Action::Abort(who) = *action {
                     ghost.load_left |= matches!(before.processes[who], Process::Loads { .. });
+                    ghost.refused_for_a_failed_sync |=
+                        before.poisoned && !matches!(before.processes[who], Process::Idle | Process::Linked { .. });
                 }
                 if let Action::Abort(who) = *action
                     && let Process::Leased { .. } = before.processes[who]
@@ -704,6 +761,7 @@ impl Parted for Linking {
             Action::Write(_, What::Delete { .. }, _) => spent.deletes += 1,
             Action::Dies(_) => spent.deaths += 1,
             Action::Open(_) => spent.opens += 1,
+            Action::SyncFails(_) => spent.failed_syncs += 1,
             _ => {}
         }
         spent
@@ -834,6 +892,11 @@ pub mod holds {
         state.ghost.load_left
     }
 
+    /// A write held open that filled was given up once a sync failed while it held its turn.
+    pub fn a_write_is_refused_for_a_failed_sync(state: &State) -> bool {
+        state.ghost.refused_for_a_failed_sync
+    }
+
     /// A writer has published its link and not ended its lease, and is the one that does.
     pub fn a_link_is_published_under_its_lease(state: &State) -> bool {
         state.system.turn.is_some_and(|turn| turn.stage == Stage::Published)
@@ -855,6 +918,7 @@ mod tests {
         deaths: 2,
         opens: 0,
         loads: 0,
+        failed_syncs: 0,
         processes: 2,
     };
     /// Writes held open in place of ordinary commits.
@@ -991,6 +1055,43 @@ mod tests {
     #[test]
     fn a_plant_mended_without_keeping_what_its_record_names_is_mended_over() {
         let found = broken_in(RESTORE, |rules| rules.mending_keeps_what_the_record_names = false);
+        assert_eq!(found, "what is reached is what was written");
+    }
+
+    // holds: reclaim.no-reuse-under-holder
+    #[test]
+    fn a_write_that_filled_inside_its_turn_links_nothing_a_failed_sync_left_unwritten() {
+        // Another process leases and fills a value outside, and its sync fails while a restore, or a write that
+        // stages a value inside it, holds its turn.
+        let sizes = [
+            Linking { failed_syncs: 1, values: 2, loads: 1, ..RESTORE },
+            Linking { failed_syncs: 1, values: 3, ..RESTORE },
+            Linking { failed_syncs: 1, values: 2, ..OPEN },
+        ];
+        for model in sizes {
+            let report = check(&model)
+                .sometimes("a write is refused for a failed sync", holds::a_write_is_refused_for_a_failed_sync)
+                .run();
+            report.assert_holds();
+            eprintln!("linking, a failed sync: {} states, depth {}", report.states, report.depth);
+        }
+    }
+
+    /// Another process's sync fails while a restore holds its turn, and marks what the restore filled clean though it
+    /// is not on the disk; the restore's own sync writes nothing, its read-back reads the cache, and its plant reaches
+    /// what was there before.
+    #[test]
+    fn a_restore_that_looks_at_the_flag_only_as_it_begins_plants_what_is_not_on_the_disk() {
+        let model = Linking { failed_syncs: 1, values: 2, loads: 1, ..RESTORE };
+        let found = broken_in(model, |rules| rules.a_write_looks_at_the_flag_again_before_its_record = false);
+        assert_eq!(found, "what is reached is what was written");
+    }
+
+    /// And so does a write that stages a value inside it and links it.
+    #[test]
+    fn a_write_that_stages_inside_it_and_looks_only_as_it_begins_links_what_is_not_on_the_disk() {
+        let model = Linking { failed_syncs: 1, values: 2, ..OPEN };
+        let found = broken_in(model, |rules| rules.a_write_looks_at_the_flag_again_before_its_record = false);
         assert_eq!(found, "what is reached is what was written");
     }
 
