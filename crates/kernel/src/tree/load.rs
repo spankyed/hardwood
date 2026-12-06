@@ -452,7 +452,8 @@ mod tests {
     }
 
     /// A load inside a write takes, each time it is full, the lowest free extent of at least [`LOAD_EXTENT`] pages, cut
-    /// to that, and the end of the file once none is free; and what it took is planted by the write.
+    /// to that, and the end of the file once none is free; what is left free is the rest of each; and what it took is
+    /// planted by the write.
     #[test]
     fn a_load_inside_a_write_takes_the_lowest_free_extent_that_holds_what_it_asks() {
         let mut db = with_holes();
@@ -464,6 +465,9 @@ mod tests {
         let planted = db.loaded(&mut load).expect("it is sealed").expect("it has rows");
         let taken = [(200, 256), (600, 256), (856, 256), (1112, 256), (1700, 256), (2000, 256)];
         assert_eq!(&db.loads_taken()[..6], &taken);
+        // What is left free is what the takes left of each, and nothing of what was taken whole.
+        let free: Vec<Extent> = db.space.free().collect();
+        assert_eq!(free, [(10, 100), (1368, 232), (1956, 44)]);
         db.plant(b"t", &planted).expect("it is planted");
         let all = (Bound::Unbounded, Bound::Unbounded);
         assert!(db.scan(At::Writing, b"t", &all, false, usize::MAX) == Ok(rows));
