@@ -61,7 +61,7 @@ fn fault(error: &io::Error) -> Fault {
 }
 
 /// A file of the database, as one open of it: the data file read through a map where the system has one
-/// ([`mapped`]), and every other file, and every file elsewhere, with `pread`.
+/// (`crates/sys/src/mapped.rs`), and every other file, and every file elsewhere, with `pread`.
 #[derive(Debug)]
 pub struct Handle {
     file: File,
