@@ -878,3 +878,40 @@ fn a_step_that_moves_nothing_takes_no_page_a_cut_gave_back() {
     assert_eq!(db.store().room(), first + pages, "the file is not grown");
     assert_eq!(read(&mut db), before);
 }
+
+/// The pages that end the file, as the newest commit's space record and what waits lie: the first page of each, and how
+/// many.
+fn the_end(db: &Db<Sim>) -> (u64, Option<(u64, u64)>, Vec<(u64, u64)>) {
+    let said = db.space_of(At::Newest).expect("it is read").map(|said| (said.page.get(), said.len.div_ceil(PAGE)));
+    (db.store().end(), said, db.space().queued().map(|(_, extent)| extent).collect())
+}
+
+/// Where the newest commit's space record ends the file, and all that waits lies below it, the record is the tail: the
+/// next commit writes it again and it then waits, so a step that moves nothing is to be taken for it.
+#[test]
+fn the_newest_space_record_at_the_end_is_the_tail() {
+    let mut db = made();
+    rows(&mut db, b"low", 200, 0x10);
+    committed(&mut db, |db| assert_eq!(db.put(b"low", b"more", b"it"), Ok(false)));
+    let (end, said, waits) = the_end(&db);
+    let (at, pages) = said.expect("it is said");
+    assert_eq!(at + pages, end, "the record ends the file");
+    assert!(!waits.is_empty() && waits.iter().all(|(first, pages)| first + pages <= at), "{waits:?} below {at}");
+    assert!(db.space().free().all(|(first, pages)| first + pages <= at));
+    assert!(db.tail(None, pages));
+}
+
+/// Where what the newest commit keeps ends the file, here a long value, nothing is in the tail, though pages wait and
+/// free pages lie with them below it: no step that moves nothing is to be taken.
+#[test]
+fn where_what_is_kept_ends_the_file_nothing_is_in_the_tail() {
+    let mut db = made();
+    rows(&mut db, b"low", 200, 0x10);
+    committed(&mut db, |db| assert_eq!(db.put(b"low", b"more", b"it"), Ok(false)));
+    committed(&mut db, |db| assert_eq!(db.put(b"v", b"long", &vec![5; 50 * PAGE as usize]), Ok(false)));
+    let (end, said, waits) = the_end(&db);
+    let below = |(first, pages): &(u64, u64)| first + pages <= end - 50;
+    assert!(said.iter().all(below) && !waits.is_empty() && waits.iter().all(below), "{said:?} {waits:?}");
+    assert!(db.space().free().next().is_some() && db.space().free().all(|extent| below(&extent)));
+    assert!(!db.tail(None, 1));
+}
