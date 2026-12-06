@@ -369,6 +369,9 @@ fn where_the_catalog_says_no_the_names_hold_what_they_held() {
     assert!(unchanged > asked / 10 && unchanged < asked, "{unchanged} of {asked} said unchanged");
 }
 
+/// A change made inside a write.
+type Change = fn(&mut Db<Sim>);
+
 /// A tree that is not there, or holds nothing, is answered by its name's entry: unchanged while no commit writes the
 /// catalog's leaf that holds it, changed once one makes it, empties it, drops it, or names another as it. And inside
 /// the open write, a name it touched has changed.
@@ -393,7 +396,7 @@ fn a_tree_that_is_not_there_or_holds_nothing_is_answered_by_its_name() {
     assert_eq!(db.changed_since(At::Newest, &named(298), &all, since), Ok(false), "holds nothing");
     let ends = (Bound::Included(named(290)), Bound::Unbounded);
     assert_eq!(db.names_changed_since(At::Newest, &ends, since), Ok(false), "the names past 290");
-    let changes: [(&str, fn(&mut Db<Sim>)); 4] = [
+    let changes: [(&str, Change); 4] = [
         ("made", |db| db.put(&named(299), b"k", b"v").map(|_| ()).expect("it is put")),
         ("emptied", |db| db.delete(&named(296), b"k").map(|_| ()).expect("it is deleted")),
         ("dropped", |db| db.drop_tree(&named(298)).map(|_| ()).expect("it is dropped")),
