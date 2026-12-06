@@ -8,6 +8,7 @@ use std::ops::Bound;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{GIVES_BACK, Hold};
 use hardwood_kernel::journal::LEAST;
+use hardwood_kernel::system::{File, System};
 use hardwood_kernel::tracked::Ranges;
 use hardwood_kernel::tree::{At, Db, Error, MOVES, TAIL_STEPS};
 use hardwood_sim::Sim;
@@ -23,14 +24,14 @@ fn made() -> Db<Sim> {
     Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database")
 }
 
-fn committed(db: &mut Db<Sim>, write: impl FnOnce(&mut Db<Sim>)) {
+fn committed<F: File>(db: &mut Db<F>, write: impl FnOnce(&mut Db<F>)) {
     db.begin().expect("no write is open");
     write(db);
     db.commit().expect("it is committed");
 }
 
 /// `rows` rows of 1800 bytes of `with` in `tree`, two to a leaf.
-fn rows(db: &mut Db<Sim>, tree: &[u8], rows: u32, with: u8) {
+fn rows<F: File>(db: &mut Db<F>, tree: &[u8], rows: u32, with: u8) {
     committed(db, |db| {
         for key in 0..rows {
             db.put(tree, &key.to_be_bytes(), &[with; 1800]).expect("it is put");
@@ -39,7 +40,7 @@ fn rows(db: &mut Db<Sim>, tree: &[u8], rows: u32, with: u8) {
 }
 
 /// Drop `tree`, and commit twice: what it held is free, nothing holding the commits before.
-fn dropped(db: &mut Db<Sim>, tree: &[u8]) {
+fn dropped<F: File>(db: &mut Db<F>, tree: &[u8]) {
     committed(db, |db| assert_eq!(db.drop_tree(tree), Ok(true)));
     committed(db, |_| {});
     committed(db, |_| {});
@@ -63,7 +64,7 @@ fn step(db: &mut Db<Sim>) -> u64 {
 }
 
 /// Pages at or past `ceiling` that are neither free nor waiting: what the newest commit keeps there.
-fn kept_past(db: &Db<Sim>, ceiling: u64) -> Vec<u64> {
+fn kept_past<F: File>(db: &Db<F>, ceiling: u64) -> Vec<u64> {
     let end = db.store().end();
     let gone = |page: u64| {
         let within = |(first, pages): (u64, u64)| (first..first + pages).contains(&page);
@@ -459,7 +460,8 @@ fn a_checkpoint_takes_a_step_unless_the_last_cut_was_refused() {
     assert_eq!(newest(&mut hold), before, "no step was committed");
 }
 
-/// A checkpoint that does not wait for the writer lock, as a close's, takes no step: the step is a write.
+/// A checkpoint that does not wait for the writer lock, as a close's, takes no step, whether it publishes a commit or
+/// has nothing newer to publish: the step is a write.
 #[test]
 fn a_checkpoint_that_does_not_wait_takes_no_step() {
     let machine = Machine::new();
@@ -471,6 +473,9 @@ fn a_checkpoint_that_does_not_wait_takes_no_step() {
     hold.catch_up().expect("it follows");
     assert_eq!(hold.tree().seq(At::Newest).expect("it is there"), before, "no step was committed");
     assert!(hold.tree().ceiling().is_some(), "one is still to be taken");
+    assert_eq!(hold.checkpoint_unless_writing(), Ok(None), "nothing is newer to publish");
+    hold.catch_up().expect("it follows");
+    assert_eq!(hold.tree().seq(At::Newest).expect("it is there"), before, "no step was committed");
 }
 
 /// A step published by a checkpoint that took none, with nothing written since, is taken by the next checkpoint that
@@ -806,19 +811,19 @@ fn a_space_record_past_free_pages_at_the_end_is_written_again_below_them() {
     assert!(short + GIVES_BACK <= long, "the file ends at page {short}, where it ended at {long}");
 }
 
-/// What waits with nothing but free pages past it is the tail's first: a long value at the end taken away and freed,
-/// the space record before it lying just below, and the newest below that.
-#[test]
-fn what_waits_first_in_the_tail_has_a_step_that_moves_nothing_taken_for_it() {
+/// Rows low in the file, `pad` rows after them dropped, and a value of `long` pages at the end, longer than they held,
+/// taken away and freed: the space record before it lying just below, and the newest below that. What waits, as its
+/// first page and how many, with nothing but free pages past it.
+fn waits_first_in_the_tail(pad: u32, long: usize) -> (Db<Sim>, u64, u64) {
     let mut db = made();
     rows(&mut db, b"low", 200, 0x10);
-    rows(&mut db, b"pad", 200, 0x20);
+    rows(&mut db, b"pad", pad, 0x20);
     rows(&mut db, b"mid", 20, 0x30);
     dropped(&mut db, b"pad");
     for _ in 0..4 {
         committed(&mut db, |_| {});
     }
-    committed(&mut db, |db| assert_eq!(db.put(b"v", b"long", &vec![5; 300 * PAGE as usize]), Ok(false)));
+    committed(&mut db, |db| assert_eq!(db.put(b"v", b"long", &vec![5; long * PAGE as usize]), Ok(false)));
     committed(&mut db, |db| assert_eq!(db.delete(b"v", b"long"), Ok(true)));
     committed(&mut db, |_| {});
     let end = db.store().end();
@@ -831,5 +836,373 @@ fn what_waits_first_in_the_tail_has_a_step_that_moves_nothing_taken_for_it() {
     );
     let said = db.space_of(At::Newest).expect("it is read").expect("it is said").page.get();
     assert!(said < first, "the newest says the space below it: {said} against {first}");
+    (db, first, pages)
+}
+
+/// What waits with nothing but free pages past it is the tail's first.
+#[test]
+fn what_waits_first_in_the_tail_has_a_step_that_moves_nothing_taken_for_it() {
+    let (db, _, _) = waits_first_in_the_tail(200, 300);
     assert!(db.tail(None, GIVES_BACK));
+}
+
+/// How many pages run down from `end` that are free, wait, or hold what the newest commit says of the space (which the
+/// next writes again): the most a step that moves nothing gives back, with no snapshot held.
+fn given_back_below(db: &Db<Sim>, end: u64) -> u64 {
+    let said = db.space_of(At::Newest).expect("it is read").map(|said| (said.page.get(), said.len.div_ceil(PAGE)));
+    let extents: Vec<_> = db.space().free().chain(db.space().queued().map(|(_, extent)| extent)).chain(said).collect();
+    let back = |page: u64| extents.iter().any(|&(at, n)| (at..at + n).contains(&page));
+    (0..end).rev().take_while(|&page| back(page)).count() as u64
+}
+
+/// What waits, once the file is cut short where the free pages after it begin: the tail runs down from where the file
+/// ends, and no more is counted, since what was cut off is given back already. A step that moves nothing is to be
+/// taken for as many pages as that run, and not for one more.
+#[test]
+fn what_a_cut_gave_back_is_no_part_of_the_tail() {
+    let (mut db, first, pages) = waits_first_in_the_tail(200, 300);
+    db.store_mut().cut(first + pages).expect("it is cut");
+    assert_eq!(db.file_end(), first + pages);
+    assert_eq!(db.ceiling(), None);
+    let run = given_back_below(&db, first + pages);
+    assert!(run >= pages && run < pages + 300, "what waits, and what lies free below it, and nothing cut off: {run}");
+    assert!(db.tail(None, run), "{run} pages wait at the file's end, or lie free below what does");
+    assert!(!db.tail(None, run + 1), "what was cut off is not counted");
+}
+
+/// A step that moves nothing, in a file cut short, puts its commit's pages below where the file ends, and its commit is
+/// refused where nothing free lies there, though free pages lie past it that the cut gave back.
+#[test]
+fn a_step_that_moves_nothing_takes_no_page_a_cut_gave_back() {
+    // Enough free below for a page apiece to take more than a page to say.
+    let (mut db, first, pages) = waits_first_in_the_tail(400, 600);
+    db.store_mut().cut(first + pages).expect("it is cut");
+    // Nothing below where the file ends to be given out but what waits, the space record before the newest, which the
+    // step frees: what is free there held out a page at a time, so that what the step's commit says of the space takes
+    // more pages than wait.
+    assert_eq!(pages, 1);
+    let below: Vec<_> = db.space().free().filter(|(at, _)| *at < first).flat_map(|(at, n)| at..at + n).collect();
+    assert!(below.len() > 4096 / 16, "{} pages", below.len());
+    db.hold_out(&below.iter().map(|page| (*page, 1)).collect::<Vec<_>>()).expect("no write is open");
+    assert!(db.space().free().all(|(at, _)| at >= first + pages), "{:?}", db.space().free().collect::<Vec<_>>());
+    let before = read(&mut db);
+    db.begin().expect("no write is open");
+    assert_eq!(db.free_the_tail(None, pages), Ok(true));
+    let made = db.commit();
+    assert!(matches!(made, Err(Error::NoRoom { .. })), "{made:?}");
+    db.abort().expect("a write is open");
+    assert_eq!(db.store().room(), first + pages, "the file is not grown");
+    assert_eq!(read(&mut db), before);
+}
+
+/// Where the file ends, where the newest commit's space record lies, and where what waits does.
+type End = (u64, Option<(u64, u64)>, Vec<(u64, u64)>);
+
+/// The pages that end the file, as the newest commit's space record and what waits lie: the first page of each, and how
+/// many.
+fn the_end(db: &Db<Sim>) -> End {
+    let said = db.space_of(At::Newest).expect("it is read").map(|said| (said.page.get(), said.len.div_ceil(PAGE)));
+    (db.store().end(), said, db.space().queued().map(|(_, extent)| extent).collect())
+}
+
+/// Where the newest commit's space record ends the file, and all that waits lies below it, the record is the tail: the
+/// next commit writes it again and it then waits, so a step that moves nothing is to be taken for it.
+#[test]
+fn the_newest_space_record_at_the_end_is_the_tail() {
+    let mut db = made();
+    rows(&mut db, b"low", 200, 0x10);
+    committed(&mut db, |db| assert_eq!(db.put(b"low", b"more", b"it"), Ok(false)));
+    let (end, said, waits) = the_end(&db);
+    let (at, pages) = said.expect("it is said");
+    assert_eq!(at + pages, end, "the record ends the file");
+    assert!(!waits.is_empty() && waits.iter().all(|(first, pages)| first + pages <= at), "{waits:?} below {at}");
+    assert!(db.space().free().all(|(first, pages)| first + pages <= at));
+    assert!(db.tail(None, pages));
+}
+
+/// Where what the newest commit keeps ends the file, here a long value, nothing is in the tail, though pages wait and
+/// free pages lie with them below it: no step that moves nothing is to be taken.
+#[test]
+fn where_what_is_kept_ends_the_file_nothing_is_in_the_tail() {
+    let mut db = made();
+    rows(&mut db, b"low", 200, 0x10);
+    committed(&mut db, |db| assert_eq!(db.put(b"low", b"more", b"it"), Ok(false)));
+    committed(&mut db, |db| assert_eq!(db.put(b"v", b"long", &vec![5; 50 * PAGE as usize]), Ok(false)));
+    let (end, said, waits) = the_end(&db);
+    let below = |(first, pages): &(u64, u64)| first + pages <= end - 50;
+    assert!(said.iter().all(below) && !waits.is_empty() && waits.iter().all(below), "{said:?} {waits:?}");
+    assert!(db.space().free().next().is_some() && db.space().free().all(|extent| below(&extent)));
+    assert!(!db.tail(None, 1));
+}
+
+/// Take steps that move nothing, each in a commit of its own, while `more` says to and one is to be taken: how many.
+fn steps_that_move_nothing(db: &mut Db<Sim>, more: impl Fn(&Db<Sim>) -> bool) -> usize {
+    let mut taken = 0;
+    while more(db) {
+        db.begin().expect("no write is open");
+        if !db.free_the_tail(None, GIVES_BACK).expect("a write is open") {
+            db.abort().expect("a write is open");
+            break;
+        }
+        db.commit().expect("it is committed");
+        taken += 1;
+        assert!(taken < 1000, "steps are still taken");
+    }
+    taken
+}
+
+/// Steps that walk what was dropped are not counted among those taken one after another: after more of them than
+/// [`TAIL_STEPS`], as many as that are still taken for what then waits in the tail.
+#[test]
+fn steps_that_walk_what_was_dropped_are_not_counted() {
+    let mut db = made();
+    rows(&mut db, b"low", 200, 0x10);
+    committed(&mut db, |db| {
+        for n in 0..30_000 {
+            db.put(b"big", format!("row/{n:08}").as_bytes(), &[n as u8; 200]).expect("it is put");
+        }
+    });
+    committed(&mut db, |db| assert_eq!(db.drop_tree(b"big"), Ok(true)));
+    let walks = steps_that_move_nothing(&mut db, |db| db.dropped().next().is_some());
+    assert!(db.dropped().next().is_none(), "what was dropped is walked");
+    assert!(walks > usize::from(TAIL_STEPS), "{walks}");
+    assert_eq!(steps_that_move_nothing(&mut db, |_| true), usize::from(TAIL_STEPS));
+}
+
+/// What a step that moves nothing frees, taken by a checkpoint with nothing newer to publish, that checkpoint gives back:
+/// the first checkpoint that leaves the file shorter is one that took such a step, and not the one after, which publishes
+/// it.
+#[test]
+fn a_checkpoint_gives_back_what_the_step_it_took_freed() {
+    let machine = Machine::new();
+    let (mut hold, _, long) = held_with_a_tree_dropped_at_the_end(&machine, 300);
+    for _ in 0..20 {
+        let before = newest(&mut hold);
+        let published = hold.checkpoint().expect("it is taken");
+        if data_pages(&machine) < long {
+            assert_eq!(published, None, "nothing newer was published");
+            assert!(newest(&mut hold) > before, "a step was taken");
+            return;
+        }
+    }
+    panic!("the file still ends at page {}", data_pages(&machine));
+}
+
+/// Pages of the newest commit's space record at or past `ceiling`.
+fn record_past<F: File>(db: &Db<F>, ceiling: u64) -> u64 {
+    let said = db.space_of(At::Newest).expect("it is read");
+    said.map_or(0, |said| {
+        let (first, pages) = (said.page.get(), said.len.div_ceil(PAGE));
+        (first + pages).saturating_sub(first.max(ceiling))
+    })
+}
+
+/// Hold out every free page at or past the ceiling, so that what is written lies below it.
+fn hold_out_past_the_ceiling<F: File>(db: &mut Db<F>) {
+    let ceiling = db.ceiling().expect("a step is to be taken");
+    let past: Vec<(u64, u64)> = db
+        .space()
+        .free()
+        .filter(|(first, pages)| first + pages > ceiling)
+        .map(|(first, pages)| (first.max(ceiling), first + pages - first.max(ceiling)))
+        .collect();
+    db.hold_out(&past).expect("it is held out");
+}
+
+/// Commit `write` with every free page at or past the ceiling held out, so that what it writes lies below it.
+fn below_the_ceiling<F: File>(db: &mut Db<F>, write: impl FnOnce(&mut Db<F>)) {
+    hold_out_past_the_ceiling(db);
+    committed(db, write);
+    db.hold_out(&[]).expect("it is let go");
+}
+
+/// Take a step, and say how many pages it moved and how many the newest commit kept past its ceiling before it, its
+/// space record aside: what a step reads to be written again.
+fn moved_and_kept(db: &mut Db<Sim>) -> (u64, u64) {
+    let ceiling = db.ceiling().expect("a step is to be taken");
+    let kept = kept_past(db, ceiling).len() as u64 - record_past(db, ceiling);
+    (step(db), kept)
+}
+
+/// Where every page that leads to what lies past the ceiling lies past it too, a step moves exactly what is kept there:
+/// each page of a tree, and the catalog's root.
+#[test]
+fn a_step_moves_each_page_kept_past_its_ceiling() {
+    let mut db = with_a_hole(|db| rows(db, b"tail", 200, 0x30));
+    let (moved, kept) = moved_and_kept(&mut db);
+    assert_eq!(moved, kept);
+}
+
+/// In a process that follows another's commits, which knows nothing of how far the catalog's root reaches, a step
+/// counts that root only if it lies past the ceiling, as the process that made it does: whether it does or not.
+#[test]
+fn a_step_counts_the_catalog_s_root_in_a_process_that_follows_as_where_it_was_made() {
+    for below in [false, true] {
+        let machine = Machine::new();
+        let (mut one, mut other) = (machine.process(), machine.process());
+        let mut made = Db::create(one.data().expect("it is made"), PAGE as u32, WHICH).expect("it takes a database");
+        rows(&mut made, b"low", 200, 0x10);
+        rows(&mut made, b"hole", 1400, 0x20);
+        rows(&mut made, b"tail", 200, 0x30);
+        dropped(&mut made, b"hole");
+        if below {
+            below_the_ceiling(&mut made, |db| assert_eq!(db.put(b"low", b"more", b"it"), Ok(false)));
+        }
+        let mut db = Db::open(other.data().expect("it is there")).expect("it is a database");
+        let root = made.root(At::Newest).expect("it is there").expect("there is one");
+        let space = made.space_of(At::Newest).expect("it is there");
+        let seq = made.seq(At::Newest).expect("it is there");
+        db.follow(seq, Some((root.child, root.height)), space).expect("what was committed is there");
+        let ceiling = db.ceiling().expect("a step is to be taken");
+        assert_eq!(root.child.page.get() >= ceiling, !below, "{} {ceiling}", root.child.page.get());
+        let kept = kept_past(&db, ceiling).len() as u64 - record_past(&db, ceiling);
+        db.begin().expect("no write is open");
+        assert_eq!(db.vacuum(), Ok(kept));
+        db.abort().expect("a write is open");
+    }
+}
+
+/// A tree's root that lies below the ceiling, over pages that lie past it, is written again with them, and counted: a
+/// root over leaves, of which one was written again below the ceiling.
+#[test]
+fn a_step_counts_a_root_below_its_ceiling_over_what_lies_past_it() {
+    let mut db = with_a_hole(|db| rows(db, b"tail", 60, 0x30));
+    below_the_ceiling(&mut db, |db| assert_eq!(db.put(b"tail", b"more", b"it"), Ok(false)));
+    let (moved, kept) = moved_and_kept(&mut db);
+    assert_eq!(moved, kept + 1);
+}
+
+/// A value with a head that lies wholly past the ceiling is moved with its head, its runs and its last page, which is
+/// not full.
+#[test]
+fn a_step_moves_a_value_with_a_head_whole_past_its_ceiling() {
+    let mut db = made();
+    rows(&mut db, b"low", 200, 0x10);
+    rows(&mut db, b"hole", 1400, 0x20);
+    for nth in 0..3_u8 {
+        committed(&mut db, |db| assert!(db.append(b"grown", b"g", &vec![nth; 20 * PAGE as usize + 100]).is_ok()));
+    }
+    dropped(&mut db, b"hole");
+    let before = read(&mut db);
+    let (moved, kept) = moved_and_kept(&mut db);
+    assert_eq!(moved, kept);
+    assert_eq!(read(&mut db), before);
+}
+
+/// How many free pages lie below `page`.
+fn free_below(db: &Db<Sim>, page: u64) -> u64 {
+    db.space().free().map(|(first, pages)| (first + pages).min(page).saturating_sub(first)).sum()
+}
+
+/// Where what is free below binds the ceiling, there are exactly twice as many free pages below it as there are not free
+/// past it.
+#[test]
+fn the_ceiling_has_exactly_twice_as_many_free_below_it_as_it_moves() {
+    let mut db = made();
+    db.set_moves(64);
+    rows(&mut db, b"low", 200, 0x10);
+    rows(&mut db, b"hole", 300, 0x20);
+    rows(&mut db, b"tail", 30, 0x30);
+    dropped(&mut db, b"hole");
+    let ceiling = db.ceiling().expect("a step is to be taken");
+    let used = used_past(&db, ceiling);
+    assert!(used < 64, "{used}");
+    assert_eq!(free_below(&db, ceiling), 2 * used);
+}
+
+/// What is leased that ends where the ceiling would be does not reach it: a step is taken.
+#[test]
+fn a_lease_that_ends_at_the_ceiling_does_not_reach_it() {
+    let mut db = with_a_hole(|db| rows(db, b"tail", 200, 0x30));
+    let (first, pages) = db.space().free().max_by_key(|(_, pages)| *pages).expect("the hole");
+    let end = first + pages;
+    db.hold_out(&[(end - 10, 10)]).expect("it is held out");
+    db.set_moves(used_past(&db, end));
+    assert_eq!(db.ceiling(), Some(end));
+}
+
+/// What is free below lies ten pages at a time, or not much more, and `write` writes a value of [`LONG`] pages after
+/// `ready`, and more is written after that: the first page of the value, which is the only run of as many pages one
+/// after another that `write` wrote. Free pages end the file.
+fn long_among_tens(ready: impl FnOnce(&mut Db<Sim>), write: impl FnOnce(&mut Db<Sim>)) -> (Db<Sim>, u64) {
+    let mut db = made();
+    for nth in 0..200_u32 {
+        committed(&mut db, |db| {
+            assert_eq!(db.put(b"tens", &nth.to_be_bytes(), &vec![1; 10 * PAGE as usize]), Ok(false));
+            assert_eq!(db.put(b"ones", &nth.to_be_bytes(), &vec![2; PAGE as usize]), Ok(false));
+        });
+    }
+    ready(&mut db);
+    let before = kept_past(&db, 0);
+    write(&mut db);
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for page in kept_past(&db, 0).into_iter().filter(|page| !before.contains(page)) {
+        match runs.last_mut() {
+            Some((first, pages)) if *first + *pages == page => *pages += 1,
+            _ => runs.push((page, 1)),
+        }
+    }
+    let long: Vec<(u64, u64)> = runs.iter().copied().filter(|(_, pages)| *pages >= LONG).collect();
+    assert!(matches!(long[..], [(_, LONG)]), "{runs:?}");
+    rows(&mut db, b"after", 60, 0x30);
+    rows(&mut db, b"end", 400, 0x50);
+    dropped(&mut db, b"end");
+    dropped(&mut db, b"tens");
+    (db, long[0].0)
+}
+
+/// How many pages the value [`long_among_tens`] finds is: more than what is free below holds in one run.
+const LONG: u64 = 40;
+
+/// A step whose ceiling is the first page of what is moved whole, which then finds no room, is followed by one with no
+/// more than half as many pages past it, and not by one past what it moved: nothing lay across its ceiling.
+fn no_room_at_the_first_page_of(mut db: Db<Sim>, first: u64) {
+    let used = used_past(&db, first);
+    assert!(used > 2 * LONG, "past the value is more than half of what is past its first page: {used}");
+    db.set_moves(used);
+    assert_eq!(db.ceiling(), Some(first));
+    db.begin().expect("no write is open");
+    assert!(db.vacuum().expect("it is read") >= LONG);
+    assert!(matches!(db.commit(), Err(Error::NoRoom { .. })));
+    db.abort().expect("a write is open");
+    let next = db.ceiling().expect("a step is to be taken");
+    assert!(next > first && used_past(&db, next) <= used / 2, "{first}: {used}, then {next}: {}", used_past(&db, next));
+}
+
+/// A value in pages of its own whose first page is the ceiling lies past it, not across it.
+#[test]
+fn a_value_that_begins_at_the_ceiling_does_not_lie_across_it() {
+    let (db, first) = long_among_tens(
+        |_| {},
+        |db| committed(db, |db| assert_eq!(db.put(b"long", b"v", &vec![3; (LONG * PAGE) as usize]), Ok(false))),
+    );
+    no_room_at_the_first_page_of(db, first);
+}
+
+/// A run of a value with a head whose first page is the ceiling lies past it, not across it.
+#[test]
+fn a_run_that_begins_at_the_ceiling_does_not_lie_across_it() {
+    let (db, first) = long_among_tens(
+        |db| committed(db, |db| assert!(db.append(b"grown", b"g", &vec![3; 10 * PAGE as usize]).is_ok())),
+        |db| committed(db, |db| assert!(db.append(b"grown", b"g", &vec![4; (LONG * PAGE) as usize]).is_ok())),
+    );
+    no_room_at_the_first_page_of(db, first);
+}
+
+/// A run of a value with a head longer than what is copied at a time, and not a whole number of those, that lies across
+/// the ceiling is moved whole, and reads as it did.
+#[test]
+fn a_run_longer_than_a_copy_is_moved_whole_and_reads_as_it_did() {
+    let long: Vec<u8> = (0..300 * PAGE as usize + 100).map(|at| (at / PAGE as usize * 31 + at) as u8).collect();
+    let mut db = made();
+    rows(&mut db, b"low", 200, 0x10);
+    rows(&mut db, b"hole", 1400, 0x20);
+    committed(&mut db, |db| assert!(db.append(b"grown", b"g", &[7; 100]).is_ok()));
+    committed(&mut db, |db| assert!(db.append(b"grown", b"g", &long).is_ok()));
+    dropped(&mut db, b"hole");
+    let before = read(&mut db);
+    let ceiling = db.ceiling().expect("a step is to be taken");
+    assert!(step(&mut db) > 300);
+    assert_eq!(kept_past(&db, ceiling), Vec::<u64>::new());
+    assert_eq!(read(&mut db), before);
 }

@@ -160,18 +160,12 @@ struct Read {
     ops: Vec<tree::Done>,
 }
 
-/// How many bytes a record's header is.
-const HEADER: usize = 40;
-
-/// How many bytes a commit record's own fields are: its sequence number and its content hash.
-const COMMIT: usize = 8 + 16;
-
 /// A transaction's operations cut into records, each as many whole operations as a commit record holds, in order:
 /// where each record's operations end. Every record but the last is a part and the last is the commit, and a part
 /// holds at least as much as a commit, so each fits. Nothing, if one operation alone is more than a record holds:
 /// an operation is never cut between two (`format::journal`).
 fn cut(ops: &[Op<'_>]) -> Option<Vec<usize>> {
-    let room = Record::MOST - HEADER - COMMIT;
+    let room = Record::OPS;
     let mut ends = Vec::new();
     let mut used = 0;
     for (at, op) in ops.iter().enumerate() {
@@ -293,6 +287,8 @@ pub struct Hold<S: System> {
     refuses_cuts: bool,
     /// Whether, as the last checkpoint began, a step of the vacuum was to be taken.
     vacuum_due: bool,
+    /// The commit this process's open came back to, if its recovery found a write cut short past the journal's tail.
+    restored: Option<Seq>,
 }
 
 /// How many segments behind its tail the journal is kept for the feed's consumers unless it is set.
@@ -344,6 +340,7 @@ impl<S: System> Hold<S> {
             refuses_cuts: false,
             vacuum_due: false,
             attached,
+            restored: None,
         };
         hold.begin_epoch(epoch, None)?;
         Ok(hold)
@@ -437,6 +434,11 @@ impl<S: System> Hold<S> {
             hold.lock.poison();
             return Err(refused.into());
         }
+        // What lies past where an open looked may be what a write cut short left, in the tail's segment or past a
+        // seal in the next, and the session's records would reach it: zeroed before the record, whose sync puts on
+        // the medium the zeros of its own segment. Those of a later one go with that one's sync.
+        let tail = hold.journal.tail();
+        let _ = hold.journal.zero_past(&mut hold.system, tail);
         hold.lock.begin();
         let (stands_on, before) = hold.lock.checkpoints();
         let starts = Kind::Epoch { stands_on, before };
@@ -508,10 +510,10 @@ impl<S: System> Hold<S> {
     pub fn open(mut system: S, database: Database, segment: u64) -> Result<Hold<S>, Error> {
         system.lock(Lock::Recovery, How::Exclusive, true)?;
         let parts = Self::anybody(&mut system).and_then(|anybody| match anybody {
-            true => Self::joined(&mut system, database, segment, 1),
+            true => Self::joined(&mut system, database, segment, 1).map(|parts| (parts, None)),
             false => Self::recovered(&mut system, database, segment),
         });
-        let (lock, journal, tree, epoch, opened_after) = match parts {
+        let ((lock, journal, tree, epoch, opened_after), restored) = match parts {
             Ok(parts) => parts,
             Err(refused) => {
                 let _ = system.unlock(Lock::Recovery);
@@ -538,6 +540,7 @@ impl<S: System> Hold<S> {
             refuses_cuts: false,
             vacuum_due: false,
             attached,
+            restored,
         };
         // Joined a session whose sync has failed: the processes are there, and this one recovers it with them. If
         // another does as it waits, it joins the session as it is then, which may have failed again.
@@ -598,6 +601,7 @@ impl<S: System> Hold<S> {
             refuses_cuts: false,
             vacuum_due: false,
             attached,
+            restored: None,
         })
     }
 
@@ -634,9 +638,20 @@ impl<S: System> Hold<S> {
     ///    commit, or the durable number the last record read carries if that is later. The checkpoint before the
     ///    newest the journal records is held, which after a fall back is the one recovery started from. The
     ///    epoch is pending, one more than any the journal holds, for the session's first write to begin.
-    fn recovered(system: &mut S, database: Database, segment: u64) -> Result<Parts<S>, Error> {
+    /// 5. If anything but zeros lies within a record's most past where reading stopped, a write was cut short there:
+    ///    say the commit replay came to, and zero the journal past that place, the rest of its segment and every
+    ///    segment after it, so that the next open finds it again only if another crash cuts another write short.
+    ///    The zeros are not synced: they reach the medium with the segment's next sync, or as the process closes.
+    ///    A read past where reading stopped that the system refuses says nothing, as a trace that is not there does:
+    ///    the open goes by evidence, and replay has read what it needs; and a zeroing it refuses is let go likewise.
+    fn recovered(system: &mut S, database: Database, segment: u64) -> Result<(Parts<S>, Option<Seq>), Error> {
         let Replayed { mut journal, tree, words, durable, durable_at, checkpoints, places, epoch } =
             Self::replayed(system, database, segment, None, &[])?;
+        let restored = journal.cut_past(system, words.tail).unwrap_or(false).then_some(words.committed);
+        if restored.is_some() {
+            // Zeroed as well as the system lets: what it refuses, the session's first write zeros again.
+            let _ = journal.zero_past(system, words.tail);
+        }
         let lock = LockFile::new(system.shared(LockFile::<S::Shared>::WORDS)?);
         lock.lay_out(database);
         lock.write_words(0, &words);
@@ -651,7 +666,7 @@ impl<S: System> Hold<S> {
         // Every record read was written before this process opened the journal.
         journal.since(words.committed);
         // What is stamped since the newest checkpoint this process wrote, replaying.
-        Ok((lock, journal, tree, epoch, Seq::NONE))
+        Ok(((lock, journal, tree, epoch, Seq::NONE), restored))
     }
 
     /// Recover the session after a failed sync, with every process still attached (design.md, Recovery because of
@@ -893,6 +908,31 @@ impl<S: System> Hold<S> {
     /// The tree, as this process last followed it.
     pub fn tree(&mut self) -> &mut Db<S::File> {
         &mut self.tree
+    }
+
+    /// The commit this process's open came back to, if its recovery found a write cut short past the journal's tail:
+    /// nothing for an open that joined a session, or that found zeros there, as a clean close leaves (`docs/plan.md`,
+    /// What an open says it restored). Evidence is all it goes by: a loss that left no trace there is not said.
+    #[must_use]
+    pub fn restored(&self) -> Option<Seq> {
+        self.restored
+    }
+
+    /// What a clean close does, never waiting for a writer, so that the next open finds nothing to replay, or at
+    /// least nothing a loss of power cut short (`docs/design.md`, Recovery): a checkpoint of the newest commit if
+    /// this process `wrote` and none as new is there; else, or if it was not taken, a sync of the journal if the newest
+    /// commit is not durable, which puts on the medium what it replayed of a writer that died or what one that is gone
+    /// left unsynced; and a sync of what it zeroed of the journal and has not synced since. A process that is writing
+    /// checkpoints in its turn, and a close that waited would hang with it. What is not taken, or fails, leaves what a
+    /// close that was not clean leaves.
+    pub fn close(&mut self, wrote: bool) {
+        if wrote && self.lock.committed() > self.lock.checkpoints().0 {
+            let _ = self.checkpoint_unless_writing();
+        }
+        if self.lock.committed() > self.lock.durable() {
+            let _ = self.sync_if(false);
+        }
+        let _ = self.journal.sync_zeros();
     }
 
     /// The journal, as this process has it.
@@ -1239,16 +1279,17 @@ impl<S: System> Hold<S> {
     /// As [`Hold::load`]; [`Error::Poisoned`] if the sync fails, as any of the data file does; and what reading it back
     /// refuses.
     pub fn loaded(&mut self, loading: &mut Loading) -> Result<Option<tree::Planted>, Error> {
-        let planted = loop {
+        loop {
             match self.tree.loaded(&mut loading.load) {
                 Err(tree::Error::NoRoom { pages }) => self.room(loading, pages)?,
-                done => break done?,
+                // Its sync is a sync of the data file, and one that fails ends the session as any does.
+                _ if self.tree.sync_failed() => {
+                    self.lock.poison();
+                    return Err(Error::Poisoned);
+                }
+                done => return Ok(done?),
             }
-        };
-        let Some(planted) = planted else { return Ok(None) };
-        self.sync_fills()?;
-        self.tree.hold_to(&planted)?;
-        Ok(Some(planted))
+        }
     }
 
     /// Lease a tree being built aside an extent of at least `pages` pages, and as many as it has filled.
@@ -1274,17 +1315,30 @@ impl<S: System> Hold<S> {
     }
 
     /// The entries of the leases a write's links and plants are within, which are this process's: one for each extent.
+    /// What they name may be within what the write took of its own instead, each page once.
     fn linked(&self, done: &[tree::Done]) -> Result<Vec<usize>, Error> {
         let (me, size) = (self.system.me(), self.tree.store().page_size() as u64);
+        let (taken, mut planted) = (self.tree.taken(), Vec::<Extent>::new());
         let mut entries = Vec::new();
-        for (first, pages) in done.iter().flat_map(|done| tree::named(done, size)) {
-            let end = first + pages;
-            let within =
-                self.lock.leases().find(|(_, whose, (at, pages))| *whose == me && *at <= first && end <= at + pages);
-            match within {
-                Some((entry, ..)) if !entries.contains(&entry) => entries.push(entry),
-                Some(_) => return Err(Error::NotLeased),
-                None => return Err(Error::NotLeased),
+        for done in done {
+            for (first, pages) in tree::named(done, size) {
+                let end = first + pages;
+                if taken.iter().any(|(at, pages)| *at <= first && end <= at + pages) {
+                    if planted.iter().any(|(at, pages)| *at < end && first < at + pages) {
+                        return Err(Error::NotLeased);
+                    }
+                    planted.push((first, pages));
+                    continue;
+                }
+                let within = self
+                    .lock
+                    .leases()
+                    .find(|(_, whose, (at, pages))| *whose == me && *at <= first && end <= at + pages);
+                match within {
+                    Some((entry, ..)) if !entries.contains(&entry) => entries.push(entry),
+                    Some(_) => return Err(Error::NotLeased),
+                    None => return Err(Error::NotLeased),
+                }
             }
         }
         Ok(entries)
@@ -1818,8 +1872,18 @@ impl<S: System> Hold<S> {
         seq: Seq,
         write: impl FnOnce(&mut Db<S::File>) -> Result<T, tree::Error>,
     ) -> Result<T, Error> {
+        // Where the transaction begins: what it appends is given up from here if it does not commit.
+        let began = (self.journal.tail(), self.journal.chain());
         self.tree.begin_as(seq)?;
-        let answer = match write(&mut self.tree) {
+        let answer = write(&mut self.tree);
+        // A sync of what a load inside it filled that failed ends the session, as any failed sync of the data file does:
+        // the system may have marked pages clean that it did not write, this write's or another's.
+        if self.tree.sync_failed() {
+            self.lock.poison();
+            self.tree.abort()?;
+            return Err(Error::Poisoned);
+        }
+        let answer = match answer {
             Ok(answer) => answer,
             Err(refused) => {
                 self.tree.abort()?;
@@ -1841,6 +1905,15 @@ impl<S: System> Hold<S> {
             self.tree.abort()?;
             return Err(Error::TooLarge);
         };
+        // A write that filled pages of its own for its record to name, loads or values too long for a record, looks at
+        // the flag again before its first record: another process's sync of what it filled may have failed meanwhile
+        // and marked what this write filled clean unwritten, so that its own sync wrote nothing and its reading back
+        // passed from the cache (`linking.rs`, `staging.rs`). A recovery's commit is made with the flag set, and fills
+        // nothing.
+        if !self.tree.taken().is_empty() && self.lock.generation().poisoned {
+            self.tree.abort()?;
+            return Err(Error::Poisoned);
+        }
         // Every record but the last is a part, appended before anything is committed: one refused leaves the
         // transaction with no commit record, so nothing is committed, and what was appended is written over from
         // where the transaction began, which is where the next follow puts the tail.
@@ -1850,12 +1923,14 @@ impl<S: System> Hold<S> {
             if let Err(refused) =
                 self.journal.append(&mut self.system, Kind::Part, self.epoch, durable, &ops[from..end])
             {
+                let _ = self.journal.give_up(&mut self.system, began.0, began.1);
                 self.tree.abort()?;
                 return Err(refused.into());
             }
             from = end;
         }
         if let Err(refused) = self.tree.commit() {
+            let _ = self.journal.give_up(&mut self.system, began.0, began.1);
             self.tree.abort()?;
             return Err(Error::Tree(refused));
         }
@@ -1910,11 +1985,14 @@ impl<S: System> Hold<S> {
         self.lock.store_root(copy.catalog.map(|(child, height)| (child.page, height)));
         self.lock.store_committed(copy.committed);
         self.follow(&copy)?;
-        // A dead writer's lease is there yet, and what it was linking is spared as any lease is.
+        // A dead writer's lease is there yet, and what it was linking is spared as any lease is; what its record names
+        // is held out as well, below, once the record is read.
         self.hold_out()?;
         // With no place left in its epoch, the next commit is the next epoch's, which this process does not know
         // to be begun: nothing at the tail is a commit, and it is written over.
         let Some(seq) = self.next(copy.committed) else {
+            // Zeroed with what follows it, since nothing says where what the dead writer cut short ends.
+            let _ = self.journal.zero_past(&mut self.system, copy.tail);
             self.lock.clear();
             return Ok(());
         };
@@ -1941,12 +2019,20 @@ impl<S: System> Hold<S> {
         };
         let (end, chain) = reading.end();
         let Some(content) = found else {
-            // Nothing whole is there: what is, is written over by the next append.
+            // Nothing whole is there: what is, is written over by the next append, and zeroed with what follows it,
+            // since nothing says where what the dead writer cut short ends.
+            let _ = self.journal.zero_past(&mut self.system, copy.tail);
             self.lock.clear();
             return Ok(());
         };
         // The dead writer's commit is this process's to make, and holds back what any commit does.
         self.look(copy.committed)?;
+        // What its record names is held out with the leases, as replay holds it out: a load inside the dead writer's
+        // write leased nothing, and what it filled is free by the commit followed (`linking.rs`).
+        let size = self.tree.store().page_size() as u64;
+        let named = ops.iter().flat_map(|done| tree::named(done, size));
+        let kept: Vec<Extent> = self.lock.leases().map(|(_, _, extent)| extent).chain(named).collect();
+        self.tree.hold_out(&kept)?;
         self.tree.begin_as(seq)?;
         for done in &ops {
             if let Err(refused) = self.tree.apply(&done.op()) {
@@ -1980,6 +2066,10 @@ struct Locked<'h, S: System> {
 impl<S: System> Drop for Locked<'_, S> {
     fn drop(&mut self) {
         if self.unwinding {
+            // A sync of what a load inside the write filled that failed ends the session whatever came after it.
+            if self.hold.tree.sync_failed() {
+                self.hold.lock.poison();
+            }
             self.hold.tree.abandon();
             let _ = self.hold.system.unlock(Lock::Writer);
         }

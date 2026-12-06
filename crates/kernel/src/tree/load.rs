@@ -11,6 +11,11 @@
 //! Every page is stamped with one number given when the load begins, which is before the commit that plants it: so
 //! no commit takes a page of it for its own, and a commit that plants it says it made the tree and swapped its root
 //! (`Db::plant`).
+//!
+//! A load inside the write that plants it ([`Db::load_inside`]) takes its extents itself, as the write's own
+//! (`docs/plan.md`, a restore of many trees): each the lowest free extent of at least [`LOAD_EXTENT`] pages, cut to
+//! that or to what is asked if it is more, and past the end of the file when none is free. Once the last row is in, a
+//! load is synced and read back, wherever its extents came from.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -43,7 +48,13 @@ pub struct Load {
     filled: Vec<Extent>,
     /// The extent it is filling, and how many of its pages it has filled.
     filling: Option<(Extent, u64)>,
+    /// The write it is inside, which takes its extents: none for one given them.
+    inside: Option<Seq>,
 }
+
+/// How many pages a load inside a write takes at least each time it is full: 1 MiB of 4 KiB pages. Free extents
+/// shorter than that are left to the pages of ordinary writes, and a tree of 300 MB lies in 300 extents at most.
+pub const LOAD_EXTENT: u64 = 256;
 
 impl Load {
     /// A load of a tree of `layout`, its pages stamped `stamp`: a number before that of the commit that is to plant
@@ -71,6 +82,7 @@ impl Load {
             leaves: Vec::new(),
             filled: Vec::new(),
             filling: None,
+            inside: None,
         })
     }
 
@@ -99,15 +111,44 @@ impl Load {
 }
 
 impl<F: File> Db<F> {
-    /// Put a row after those put before it into a tree being built aside. A leaf it fills is written.
+    /// Begin to build a tree of `layout` aside inside the write that is open, to be planted by it: its extents are
+    /// taken as the write's own, from what is free and not from what the write has taken, and leased by nothing. Its
+    /// pages are stamped with the commit the write builds on, or with the first number of the write's epoch if there
+    /// is none. Given back if no plant the write commits names them; and the write's, it is no load once the write is
+    /// committed or given up.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`], and [`Error::FieldUnsound`] for a layout no tree may have.
+    pub fn load_inside(&self, layout: Layout) -> Result<Load, Error> {
+        let write = self.write.as_ref().ok_or(Error::NoWrite)?.seq;
+        let newest = self.commits[self.commits.len() - 1].seq;
+        let stamp = if newest == Seq::NONE { Seq::new(write.epoch(), 0) } else { newest };
+        let mut load = Load::new(layout, stamp)?;
+        load.inside = Some(write);
+        Ok(load)
+    }
+
+    /// Put a row after those put before it into a tree being built aside. A leaf it fills is written: by a load
+    /// inside a write into an extent it takes if what it has is full.
     ///
     /// # Errors
     ///
     /// [`Error::OutOfOrder`] for a key that is not past the last one put; [`Error::ValueLacksField`] for a value too
-    /// short for a field the tree keeps a summary of; [`Error::NoRoom`] if a leaf is to be written and what the load
-    /// is filling has too little room left; and what the store refuses. The load is then as it was: what a store that
-    /// refused wrote of a leaf is in pages the leaf is written into again.
+    /// short for a field the tree keeps a summary of; [`Error::NoRoom`] if a leaf is to be written and what a load given
+    /// its extents is filling has too little room left; [`Error::NoWrite`] for a load inside a write that is not open;
+    /// and what the store refuses. The load is then as it was: what a store that refused wrote of a leaf is in pages
+    /// the leaf is written into again, and an extent taken stays the load's.
     pub fn load_row(&mut self, load: &mut Load, key: &[u8], value: &[u8]) -> Result<(), Error> {
+        loop {
+            match self.load_row_given(load, key, value) {
+                Err(Error::NoRoom { pages }) if load.inside.is_some() => self.room_inside(load, pages)?,
+                done => return done,
+            }
+        }
+    }
+
+    fn load_row_given(&mut self, load: &mut Load, key: &[u8], value: &[u8]) -> Result<(), Error> {
         let last = load.rows.last().map(|(key, _)| key).or(load.before.as_ref());
         if last.is_some_and(|last| last.as_slice() >= key) {
             return Err(Error::OutOfOrder);
@@ -139,14 +180,44 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
-    /// Write the branches over what was put into a tree being built aside, and say what is to be planted: none, if
-    /// nothing was put. The pages are written and not synced.
+    /// Write the branches over what was put into a tree being built aside, sync it all and read it back
+    /// ([`Db::hold_to`]), and say what is to be planted: none, if nothing was put.
     ///
     /// # Errors
     ///
-    /// [`Error::NoRoom`] if what the load is filling has too little room left for the last leaf or for the branches,
-    /// [`Error::TooDeep`], and what the store refuses. The load is then as [`Db::load_row`] leaves it.
+    /// [`Error::NoRoom`] if what a load given its extents is filling has too little room left for the last leaf or for
+    /// the branches, [`Error::TooDeep`], and what the store refuses. The load is then as [`Db::load_row`] leaves it.
+    /// What the sync and reading back refuse as well: then it is to be let go. A sync that fails is the session's to
+    /// end ([`Db::sync_failed`]).
     pub fn loaded(&mut self, load: &mut Load) -> Result<Option<Planted>, Error> {
+        let planted = loop {
+            match self.loaded_given(load) {
+                Err(Error::NoRoom { pages }) if load.inside.is_some() => self.room_inside(load, pages)?,
+                done => break done?,
+            }
+        };
+        let Some(planted) = planted else { return Ok(None) };
+        if let Err(refused) = self.store.sync() {
+            self.sync_failed = true;
+            return Err(refused.into());
+        }
+        self.hold_to(&planted)?;
+        Ok(Some(planted))
+    }
+
+    /// Give a load inside the write that is open an extent of at least `pages` pages, and of [`LOAD_EXTENT`]: the
+    /// lowest free one that holds it, cut to it, or the end of the file. It is the write's.
+    fn room_inside(&mut self, load: &mut Load, pages: u64) -> Result<(), Error> {
+        if self.write.as_ref().map(|write| write.seq) != load.inside {
+            return Err(Error::NoWrite);
+        }
+        let pages = pages.max(LOAD_EXTENT);
+        let first = self.take_own(pages)?;
+        load.give((first, pages));
+        Ok(())
+    }
+
+    fn loaded_given(&mut self, load: &mut Load) -> Result<Option<Planted>, Error> {
         if !load.rows.is_empty() {
             self.write_leaf(load)?;
         }
@@ -372,6 +443,70 @@ pub(in crate::tree) mod tests {
         (db, planted)
     }
 
+    /// A database in memory whose free extents are 100 pages at 10, 256 at 200, 1000 at 600 and 300 at 1700, the file
+    /// given out to page 2000, with a write open: the lowest that holds a few hundred pages is not the smallest.
+    fn with_holes() -> Db<Memory> {
+        let mut db = Db::create(Memory::default(), SIZE as u32, *b"a database's own").expect("it is made");
+        db.store.given_out(2000).expect("it is given out");
+        [(10, 100), (200, 256), (600, 1000), (1700, 300)].into_iter().for_each(|extent| db.space.give(extent));
+        db.begin().expect("no write is open");
+        db
+    }
+
+    /// A load inside a write takes, each time it is full, the lowest free extent of at least [`LOAD_EXTENT`] pages, cut
+    /// to that, and the end of the file once none is free; what is left free is the rest of each; and what it took is
+    /// planted by the write.
+    #[test]
+    fn a_load_inside_a_write_takes_the_lowest_free_extent_that_holds_what_it_asks() {
+        let mut db = with_holes();
+        let mut load = db.load_inside(Layout::default()).expect("a write is open");
+        let rows = rows(4000);
+        for (key, value) in &rows {
+            db.load_row(&mut load, key, value).expect("it is loaded");
+        }
+        let planted = db.loaded(&mut load).expect("it is sealed").expect("it has rows");
+        let taken = [(200, 256), (600, 256), (856, 256), (1112, 256), (1700, 256), (2000, 256)];
+        assert_eq!(&db.taken()[..6], &taken);
+        // What is left free is what the takes left of each, and nothing of what was taken whole.
+        let free: Vec<Extent> = db.space.free().collect();
+        assert_eq!(free, [(10, 100), (1368, 232), (1956, 44)]);
+        db.plant(b"t", &planted).expect("it is planted");
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        assert!(db.scan(At::Writing, b"t", &all, false, usize::MAX) == Ok(rows));
+    }
+
+    /// A load inside a write that asks for more than [`LOAD_EXTENT`] pages one after another is given the lowest free
+    /// extent that holds them all, cut to them.
+    #[test]
+    fn a_load_inside_a_write_that_asks_for_more_is_given_all_it_asks() {
+        let mut db = with_holes();
+        let mut load = db.load_inside(Layout::default()).expect("a write is open");
+        // A leaf and a value of 1,400,000 bytes: 342 pages after the leaf.
+        db.load_row(&mut load, b"k", &alloc::vec![7; 1_400_000]).expect("it is loaded");
+        db.loaded(&mut load).expect("it is sealed").expect("it has rows");
+        assert_eq!(db.taken(), &[(600, 343)]);
+    }
+
+    /// A load inside a write is that write's: given a row once the write is committed, it is refused; and one in the
+    /// first write of a database with no commit is stamped before it, and planted.
+    #[test]
+    fn a_load_inside_a_write_is_that_write_s() {
+        let mut db = Db::create(Memory::default(), SIZE as u32, *b"a database's own").expect("it is made");
+        assert_eq!(db.load_inside(Layout::default()).map(|_| ()), Err(Error::NoWrite));
+        db.begin().expect("no write is open");
+        let mut load = db.load_inside(Layout::default()).expect("a write is open");
+        db.load_row(&mut load, b"a", b"1").expect("it is loaded");
+        let planted = db.loaded(&mut load).expect("it is sealed").expect("it has rows");
+        db.plant(b"t", &planted).expect("it is planted");
+        let mut later = db.load_inside(Layout::default()).expect("a write is open");
+        db.commit().expect("it is committed");
+        assert_eq!(db.get(At::Newest, b"t", b"a"), Ok(Some(b"1".to_vec())));
+        db.begin().expect("no write is open");
+        let rows = rows(400);
+        let refused = rows.iter().try_for_each(|(key, value)| db.load_row(&mut later, key, value));
+        assert_eq!(refused, Err(Error::NoWrite));
+    }
+
     /// Rows of keys that share prefixes of many lengths, and of values of every length about what a cell holds.
     fn rows(count: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
         (0..count)
@@ -536,8 +671,9 @@ pub(in crate::tree) mod tests {
         let (value, _) = spilled.iter().find(|(_, pages)| *pages > 1).copied().expect("a value spills");
         db.store_mut().write_spilled(PageNumber::new(value).expect("a page"), &[0xEE; 10]).expect("it is written");
         assert_eq!(db.hold_to(&planted), Err(Error::NotTheTree(Malformed::Reserved)), "a value");
-        // The root, written over.
+        // The root, written over, and read again: its seal read it back once.
         let (mut db, planted) = built(&rows);
+        db.forget();
         db.store_mut().write_spilled(planted.root.page, &[0xEE; SIZE]).expect("it is written");
         assert!(matches!(db.hold_to(&planted), Err(Error::Store(_))), "a page");
     }
@@ -570,13 +706,17 @@ pub(in crate::tree) mod tests {
         let now = db.making();
         let later = now.next().expect("a number follows");
         let (first, pages) = planted.extents().next().expect("it lies somewhere");
-        let past = Extents::one(PageNumber::new(first + pages).expect("a page"), 3).to_vec();
+        let beyond = PageNumber::new(first + pages).expect("a page");
+        let past = Extents::one(beyond, 3).to_vec();
         let stamped = |stamp: Seq| Planted { root: Child { stamp, ..planted.root }, ..planted.clone() };
+        let rooted = |page: PageNumber| Planted { root: Child { page, ..planted.root }, ..planted.clone() };
         for (bad, why) in [
             (stamped(Seq::NONE), "stamped at none"),
             (stamped(now), "stamped at its commit"),
             (stamped(later), "stamped after it"),
             (Planted { extents: past, ..planted.clone() }, "outside what it names"),
+            (rooted(beyond), "a root outside what it names, reaching inside it"),
+            (Planted { reach: beyond, ..planted.clone() }, "a root inside what it names, reaching past it"),
         ] {
             assert_eq!(db.plant(b"t", &bad), Err(Error::NotTheTree(Malformed::Reserved)), "{why}");
             assert_eq!(db.trees(At::Writing).map(|trees| trees.len()), Ok(0), "{why}: the write is as it was");
