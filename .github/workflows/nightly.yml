@@ -65,21 +65,39 @@ jobs:
   # for what they are built on, and so that it stays so. The kernel's own tests are run and those in
   # `crates/kernel/tests` are not, and the reference is not run at all: it is safe code over the standard
   # library's map, and under Miri its tests ran past two and a half hours, as the kernel's would.
-  # A runner each, side by side, so that a run waits for the slowest crate and not for all three, and says which crate
-  # its time went to.
+  # Side by side: the format and the simulated file a runner each, and the kernel's own tests shared among six by
+  # nextest, which runs each test as a process of its own, since in one they took past four hours under Miri. A run
+  # waits for the slowest runner, and says which tests its time went to.
   miri:
     strategy:
       fail-fast: false
       matrix:
-        tests: ["-p hardwood-format", "-p hardwood-sim", "-p hardwood-kernel --lib"]
+        tests:
+          - "-p hardwood-format"
+          - "-p hardwood-sim"
+          - "-p hardwood-kernel --lib --partition count:1/6"
+          - "-p hardwood-kernel --lib --partition count:2/6"
+          - "-p hardwood-kernel --lib --partition count:3/6"
+          - "-p hardwood-kernel --lib --partition count:4/6"
+          - "-p hardwood-kernel --lib --partition count:5/6"
+          - "-p hardwood-kernel --lib --partition count:6/6"
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - id: tools
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-mutants
+            ~/.cargo/bin/cargo-nextest
+          key: mutants-tools-${{ runner.os }}-cargo-mutants-27.1.0-cargo-nextest-0.9.148
+      - if: steps.tools.outputs.cache-hit != 'true'
+        run: cargo install cargo-nextest --version 0.9.148 --locked
       - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri
-      - run: cargo "+$NIGHTLY" miri test ${{ matrix.tests }}
+      - run: cargo "+$NIGHTLY" miri nextest run --no-fail-fast ${{ matrix.tests }}
 
   # The crates that may hold `unsafe` (`xtask/src/layers.rs`), their tests run under AddressSanitizer.
   sanitizers:

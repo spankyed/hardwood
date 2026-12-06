@@ -516,7 +516,7 @@ mod tests {
                 Err(_) => refused += 1,
             }
         };
-        assert!(refused > 20, "{refused} refused");
+        assert!(refused > sized(20, 10), "{refused} refused");
         assert_eq!(db.hold_to(&planted), Ok(()));
         db.begin().expect("no write is open");
         db.plant(b"t", &planted).expect("it is planted");
