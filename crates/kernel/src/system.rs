@@ -354,6 +354,30 @@ mod tests {
         assert_eq!(file.0, before);
     }
 
+    /// A hole may run to the file's last byte, as a write may.
+    #[test]
+    fn a_hole_may_end_where_the_file_ends() {
+        let mut file = Written(alloc::vec![7; 10]);
+        assert_eq!(file.punch(6, 4), Ok(()));
+        assert_eq!(file.0, [7, 7, 7, 7, 7, 7, 0, 0, 0, 0]);
+    }
+
+    /// A file that is lent punches a hole as its owner would.
+    #[test]
+    fn a_lent_file_punches_a_hole() {
+        let mut file = Written(alloc::vec![7; 6]);
+        assert_eq!(<&mut Written as File>::punch(&mut &mut file, 1, 3), Ok(()));
+        assert_eq!(file.0, [7, 0, 0, 0, 7, 7]);
+    }
+
+    /// A file that is lent refuses a cut as its owner would.
+    #[test]
+    fn a_lent_file_is_cut_as_its_owner_is() {
+        let mut file = Written(alloc::vec![7; 6]);
+        assert_eq!(<&mut Written as File>::cut(&mut &mut file, 2), Err(Fault::Shrinks { len: 2, file: 6 }));
+        assert_eq!(<&mut Written as File>::cut(&mut &mut file, 6), Ok(()));
+    }
+
     #[test]
     fn what_is_within_a_file_is_what_ends_at_or_before_its_end() {
         assert_eq!(Fault::past_the_end(0, 0, 0), None);
