@@ -1,0 +1,109 @@
+name: mutants
+
+# Some of the mutants the nightly runs, started by hand: those of one file, or of the names a pattern matches in it,
+# against the same tests with the same limits as the night. It is how a mutant the night missed is tried again, and a
+# test written to kill it is held to it, without taking a desk's machine for hours. It changes nothing in the
+# repository: what it missed, timed out on and caught is printed in the log and kept as an artifact.
+#
+# Run on a branch with `gh workflow run mutants.yml --ref <branch> -f file=<path> -f re=<pattern>`. A change to this
+# file runs it on the pull request that makes the change, over the two mutants of the header's `is_empty`, so that it is
+# never merged unrun: all of the header's 120, at up to ten minutes each, do not finish on one runner in its limit.
+on:
+  pull_request:
+    paths: [.github/workflows/mutants.yml]
+  workflow_dispatch:
+    inputs:
+      file:
+        description: The file whose mutants are run, from the repository's root
+        required: true
+      re:
+        description: Only the mutants whose names this matches (cargo-mutants' --re), or nothing for all of the file's
+        default: ""
+      shards:
+        description: How many runners share them
+        type: choice
+        options: ["1", "2", "4", "8"]
+        default: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  shards:
+    runs-on: ubuntu-latest
+    outputs:
+      each: ${{ steps.each.outputs.each }}
+    steps:
+      - id: each
+        env:
+          SHARDS: ${{ inputs.shards || '1' }}
+        run: echo "each=[$(seq -s, 0 $((SHARDS - 1)))]" >> "$GITHUB_OUTPUT"
+
+  mutants:
+    needs: shards
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.shards.outputs.each) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # The nightly's tools, by the same key: built there, or here if the night has not kept them.
+      - id: tools
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-mutants
+            ~/.cargo/bin/cargo-nextest
+          key: mutants-tools-${{ runner.os }}-cargo-mutants-27.1.0-cargo-nextest-0.9.148
+      - if: steps.tools.outputs.cache-hit != 'true'
+        run: |
+          cargo install cargo-mutants --version 27.1.0 --locked
+          cargo install cargo-nextest --version 0.9.148 --locked
+      # Each test binary's heap held to its share of the runner's memory, as the night holds it (`nightly.yml`,
+      # mutants).
+      - run: |
+          cap=$(( $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) * 3 / 4 / $(nproc) ))
+          echo "each test's heap is held to $cap KiB"
+          printf '#!/bin/sh\nulimit -d %s\nexec "$@"\n' "$cap" > "$RUNNER_TEMP/capped"
+          chmod +x "$RUNNER_TEMP/capped"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$RUNNER_TEMP/capped" >> "$GITHUB_ENV"
+      - name: mutants
+        env:
+          HARDWOOD_NO_SHRINK: "1"
+          NEXTEST_PROFILE: mutants
+          FILE: ${{ inputs.file || 'crates/format/src/head.rs' }}
+          RE: ${{ github.event_name == 'pull_request' && 'is_empty' || inputs.re }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ inputs.shards || '1' }}
+        # The night's packages, tests, tool and limit (`nightly.yml`, mutants), over one file.
+        run: |
+          set +e
+          only=()
+          if [ -n "$RE" ]; then only=(--re "$RE"); fi
+          cargo mutants --package hardwood-format --package hardwood-kernel \
+            --test-package hardwood-format --test-package hardwood-kernel --test-package hardwood-checks \
+            --test-tool nextest --file "$FILE" "${only[@]}" \
+            --shard "$SHARD/$SHARDS" --timeout 600 --no-shuffle
+          code=$?
+          echo "--- missed"
+          cat mutants.out/missed.txt
+          echo "--- timed out"
+          cat mutants.out/timeout.txt
+          echo "--- caught"
+          cat mutants.out/caught.txt
+          # 2 is mutants missed and 3 is mutants timed out, which are what this is run to see.
+          case $code in 0|2|3) exit 0 ;; *) exit $code ;; esac
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mutants-${{ matrix.shard }}
+          path: |
+            mutants.out/missed.txt
+            mutants.out/timeout.txt
+            mutants.out/caught.txt
+            mutants.out/unviable.txt
+            mutants.out/outcomes.json

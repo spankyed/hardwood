@@ -177,6 +177,24 @@ fn the_lock_files_memory_is_one_for_every_process_and_reached_only_by_calls() {
     assert!(matches!(three.shared(5), Err(Fault::Words { asked: 5, has: 4 })));
 }
 
+/// A dead process sees every word as 0, its swaps as its loads, so that a loop of them ends; and changes none.
+#[test]
+fn a_dead_process_sees_every_word_as_zero_and_changes_none() {
+    let machine = Machine::new();
+    let (mut gone, mut living) = (machine.process(), machine.process());
+    let dead = gone.shared(4).expect("made");
+    let words = living.shared(4).expect("there");
+    words.store(1, 5);
+    machine.kill(gone.me());
+    machine.bury(gone.me());
+    assert_eq!(dead.load(1), 0);
+    assert_eq!(dead.swap(1, 0, 9), Ok(0));
+    assert_eq!(dead.swap(1, 5, 9), Err(0));
+    dead.store(2, 9);
+    assert_eq!(dead.add(3, 9), 0);
+    assert_eq!((0..4).map(|word| words.load(word)).collect::<Vec<_>>(), [0, 5, 0, 0]);
+}
+
 /// After a restart the memory holds anything: zeros, or what it held.
 #[test]
 fn after_a_restart_the_lock_files_memory_holds_zeros_or_what_it_held() {
