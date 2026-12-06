@@ -680,28 +680,23 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     of what it filled runs outside the lock: if that sync fails it may mark the restore's pages clean unwritten, so the
     restore's own sync succeeds without writing them, its read-back verifies from the cache, and its plant would name
     extents holding what was there before. A load outside a write is covered by the look its plant's turn begins with,
-    and a value staged inside a write (above) by the same second look as a load. `staging.rs` has it whole, with the
-    page cache and the disk apart: a write holds the writer lock from a value's lease to its link, a sync that fails
-    meanwhile marks what it filled clean though the disk does not have it, the recovery waits for the lock, and the
-    value is read back before its link. Without the second look the value is linked, the recovery replays the link, and
-    after a power loss it is not there, in ten steps; with it, about 3.3 million states in two sizes hold. The model
-    runs with it left out. A load takes the lowest free extent that holds what it asks, as a step of the vacuum's moves
-    are placed, and grows the file only when none does: a restore of hundreds of MB placed smallest-first would fill the
-    free pages of the tail the vacuum is emptying. It is not held below a ceiling, which a write has only while a step
-    is made, since a restore larger than what is free below must grow the file. A mend in a session that goes on does
-    not yet: it holds out the dead writer's leases and nothing its record names, since a link's lease is there yet
-    (`linking.rs`). So a mend holds out what the record names, as replay does; the model has that rule
-    (`mending_keeps_what_the_record_names`) and holds with it alone, and is extended to a load inside a write, which
-    leases nothing, and filled, synced and read back before its record, before the code. A restore holds the writer lock
-    while it loads, so other writes and checkpoints that wait wait for it, as the writes would be undone by it; reads go
-    on, and a checkpoint a close takes, which does not wait, goes no further. A recovery with processes attached takes
-    the writer lock, so it waits for the restore, which then finds the flag and is refused: a restore's extents are
-    spared by the lock, not by an entry. A process that dies part-way leaves nothing: what its write took is free by the
-    newest commit, and no entry is left to clear. `Db::load` outside a write keeps its leases, at most 20 for 32 GB. Not
-    chosen: more entries, which every take passes over and which no bound fits as packs are added; one entry for a
-    load's extents, which lie apart, so the entry would name a list in pages every writer reads at each turn; and leases
-    ended into a commit of their own that the plant names, which is a commit of space no tree holds, with a rule of its
-    own to clear it after a crash.
+    and a value staged inside a write (above) by the same second look as a load. The model runs with it left out. A load
+    takes the lowest free extent that holds what it asks, as a step of the vacuum's moves are placed, and grows the file
+    only when none does: a restore of hundreds of MB placed smallest-first would fill the free pages of the tail the
+    vacuum is emptying. It is not held below a ceiling, which a write has only while a step is made, since a restore
+    larger than what is free below must grow the file. A mend in a session that goes on does not yet: it holds out the
+    dead writer's leases and nothing its record names, since a link's lease is there yet (`linking.rs`). So a mend holds
+    out what the record names, as replay does; the model has that rule (`mending_keeps_what_the_record_names`) and holds
+    with it alone, and is extended to a load inside a write, which leases nothing, and filled, synced and read back
+    before its record, before the code. A restore holds the writer lock while it loads, so other writes and checkpoints
+    that wait wait for it, as the writes would be undone by it; reads go on, and a checkpoint a close takes, which does
+    not wait, goes no further. A recovery with processes attached takes the writer lock, so it waits for the restore,
+    which then finds the flag and is refused: a restore's extents are spared by the lock, not by an entry. A process
+    that dies part-way leaves nothing: what its write took is free by the newest commit, and no entry is left to clear.
+    `Db::load` outside a write keeps its leases, at most 20 for 32 GB. Not chosen: more entries, which every take passes
+    over and which no bound fits as packs are added; one entry for a load's extents, which lie apart, so the entry would
+    name a list in pages every writer reads at each turn; and leases ended into a commit of their own that the plant
+    names, which is a commit of space no tree holds, with a rule of its own to clear it after a crash.
 - **A feed reads the whole journal after its cursor each time.** `changes` takes no limit and gives each commit's
   ranges, not its rows, and reads the journal from its head every time it is asked: a consumer taking 500 at a
   time reads all that follows its cursor for each batch. Stage 5, where what a watch and a feed cost is read.
