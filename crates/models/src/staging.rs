@@ -26,6 +26,15 @@
 //!   around them. The writer is expired with every other process: its link is refused, and its lease goes when
 //!   it lets the database go, or dies.
 //!
+//! **A value staged inside a write** (`docs/plan.md`, a restore of many trees, and long values inside a write) is
+//! leased, filled, synced and linked by a writer that holds the writer lock from its lease to its link, so its link
+//! is no turn of its own, and nothing looks at the flag as it begins. Another process's sync that fails meanwhile may
+//! leave what it filled and has not synced marked clean, though it is not on the disk: the page cache keeps the
+//! bytes, a sync after it writes nothing, and a read reads them from the cache. A recovery with processes attached
+//! takes the writer lock, so it waits for the write. So the write looks at the flag again before its link's record;
+//! one that did not would link a value a power loss then takes away. With [`Staging::in_write`] every value is
+//! staged so, its lease stands for the write's own space, and it is read back before it is linked.
+//!
 //! An open takes no checkpoint, so the same tail can be replayed by one recovery after another, each choosing
 //! afresh, with commits made in between. The model has two power losses for that.
 //!
@@ -89,6 +98,9 @@ pub struct Protocol {
     /// A recovery with processes attached takes no checkpoint newer than the one the session's tree came from,
     /// which the lock file says. If that one does not verify it takes the one before, and never a newer one.
     pub a_recovery_with_the_attached_takes_none_newer_than_the_session_s: bool,
+    /// A value staged inside a write is linked only if the flag is not set when its record is to be appended: the
+    /// write looks again, since it looked only as it began.
+    pub a_write_looks_at_the_flag_again_before_its_link: bool,
 }
 
 impl Protocol {
@@ -102,6 +114,7 @@ impl Protocol {
         recovery_counts_every_checkpoint_recorded: true,
         a_recovery_keeps_the_leases_of_the_attached: true,
         a_recovery_with_the_attached_takes_none_newer_than_the_session_s: true,
+        a_write_looks_at_the_flag_again_before_its_link: true,
     };
 }
 
@@ -128,6 +141,8 @@ pub struct Staging {
     pub failed_syncs: u8,
     /// Power losses.
     pub power_losses: u8,
+    /// Every value is staged inside a write that holds the writer lock from its lease to its link.
+    pub in_write: bool,
 }
 
 /// How many extents the data file has.
@@ -248,6 +263,9 @@ pub enum Action {
         /// Which of the extents written and not synced it gave up on and has dropped too, a bit each: they read
         /// as the disk has them.
         dropped: u8,
+        /// Which of the values written and not synced, and not dropped, it marked clean though they are not on the
+        /// disk, a bit each: they read as they were written, and no sync writes them until they are written again.
+        clean: u8,
     },
     /// Recovery replays the next record; for an ordinary commit, giving it this extent.
     Replay(Option<u8>),
@@ -281,6 +299,10 @@ pub struct System {
     commits: u8,
     /// And how many values begun.
     values: u8,
+    /// Extents marked clean by a failed sync though the disk does not have what is in them, a bit each.
+    clean: u8,
+    /// A sync failed while a write held the writer lock: the recovery waits for it to let the lock go.
+    recovery_waits: bool,
 }
 
 /// What the checks keep.
@@ -365,6 +387,10 @@ struct Seen {
     /// A recovery began under a writer and the checkpoint the session came from did not verify: a lie found only
     /// then. It took the one before.
     own_did_not_verify: bool,
+    /// A recovery waited for a write that held the writer lock as a sync failed.
+    waited_for_a_write: bool,
+    /// A write that staged a value inside it found the flag set before its link, and linked nothing.
+    refused_before_its_link: bool,
 }
 
 impl Checkpoint {
@@ -382,9 +408,25 @@ fn placed<T: Copy>(of: [T; EXTENTS], to: [u8; EXTENTS]) -> [T; EXTENTS] {
 }
 
 impl System {
-    /// The extents written and not synced, a bit each.
+    /// The extents written and not synced, a bit each: what a sync would write. One marked clean is not among them.
     fn unsynced(&self) -> u8 {
-        (0..EXTENTS).fold(0, |all, at| all | (u8::from(self.bytes[at] != self.bytes_disk[at]) << at))
+        let differ = (0..EXTENTS).fold(0, |all, at| all | (u8::from(self.bytes[at] != self.bytes_disk[at]) << at));
+        differ & !self.clean
+    }
+
+    /// The writer that holds the writer lock across a value staged inside a write, if one does.
+    fn holder(&self, in_write: bool) -> Option<usize> {
+        let holds = |writer: &Writer| matches!(writer, Writer::Staging { linked: false, .. });
+        if in_write { self.writers.iter().position(holds) } else { None }
+    }
+
+    /// The data file is synced: what is dirty reaches the disk, and what is marked clean does not.
+    fn sync_data(&mut self) {
+        for at in 0..EXTENTS {
+            if self.clean & (1 << at) == 0 {
+                self.bytes_disk[at] = self.bytes[at];
+            }
+        }
     }
 
     /// The extents that are leased, a bit each.
@@ -422,6 +464,7 @@ impl System {
                 })
                 .collect(),
             writers: if swapped { [second, first] } else { [first, second] },
+            clean: (0..EXTENTS).fold(0, |all, at| all | (((self.clean >> at) & 1) << to[at])),
             ..*self
         }
     }
@@ -438,6 +481,7 @@ impl System {
     fn place(&mut self, commit: u8, extent: u8) {
         self.held[usize::from(extent)] = Held::Page(commit);
         self.bytes[usize::from(extent)] = Bytes::Page(commit);
+        self.clean &= !(1 << extent);
     }
 
     /// A writer's own lock is let go, by the writer or by its death, and what it leased with it.
@@ -550,6 +594,22 @@ impl Staging {
         system.recovery = Some(Replaying { done: from.at });
     }
 
+    /// A recovery with processes attached begins, reading their leases or not.
+    fn recover_with_the_attached(&self, system: &mut System) {
+        if !self.protocol.a_recovery_keeps_the_leases_of_the_attached {
+            system.leased = [None; EXTENTS];
+        }
+        self.recover(system, true);
+    }
+
+    /// A write that held the writer lock across a value lets it go: a recovery that waited for it begins.
+    fn let_the_lock_go(&self, system: &mut System) {
+        if system.recovery_waits && system.holder(self.in_write).is_none() {
+            system.recovery_waits = false;
+            self.recover_with_the_attached(system);
+        }
+    }
+
     /// What a writer part-way through a value may do that needs no lock but its own, whatever else is going on.
     fn outside_the_writer_lock(&self, system: &System, spent: &Spent, who: usize, actions: &mut Vec<Action>) {
         let Writer::Staging { filled, synced, linked, expired, .. } = system.writers[who] else { return };
@@ -589,6 +649,8 @@ impl Parted for Staging {
             refused: false,
             commits: 0,
             values: 0,
+            clean: 0,
+            recovery_waits: false,
         };
         vec![Whole { system, ghost: Ghost::default(), spent: Spent::default() }]
     }
@@ -640,19 +702,53 @@ impl Parted for Staging {
                 }
             }
         }
-        if spent.failed_syncs < self.failed_syncs {
-            // Any of the records that were not synced may be ones the system has given up on and dropped.
+        if spent.failed_syncs < self.failed_syncs && !system.recovery_waits {
+            // Any of the records that were not synced may be ones the system has given up on and dropped; and, of a
+            // value staged inside a write, what it did not drop it may have marked clean.
             let unsynced = system.unsynced();
+            let values =
+                (0..EXTENTS).fold(0, |all, at| all | (u8::from(matches!(system.bytes[at], Bytes::Value(_))) << at));
             for journal in system.synced..=system.journal.len() as u8 {
                 let mut dropped = unsynced;
                 loop {
-                    actions.push(Action::FailedSync { journal, dropped });
+                    let may_be_clean = if self.in_write { unsynced & values & !dropped } else { 0 };
+                    let mut clean = may_be_clean;
+                    loop {
+                        actions.push(Action::FailedSync { journal, dropped, clean });
+                        if clean == 0 {
+                            break;
+                        }
+                        clean = (clean - 1) & may_be_clean;
+                    }
                     if dropped == 0 {
                         break;
                     }
                     dropped = (dropped - 1) & unsynced;
                 }
             }
+        }
+        // A write that stages a value inside it holds the writer lock until it links or lets go: nothing else that
+        // needs the lock is done meanwhile.
+        let held = system.holder(self.in_write);
+        if held.is_some() {
+            for who in 0..system.writers.len() {
+                self.outside_the_writer_lock(system, spent, who, &mut actions);
+                if Some(who) == held
+                    && let Writer::Staging { extent, value, synced, expired, .. } = system.writers[who]
+                {
+                    let looks = self.protocol.a_write_looks_at_the_flag_again_before_its_link;
+                    // Synced, it is read back, from the page cache: what a failed sync dropped reads as the disk has
+                    // it, and what it marked clean reads as it was written.
+                    let read_back = system.bytes[usize::from(extent)] == Bytes::Value(value);
+                    if synced && read_back && !(expired && looks) {
+                        actions.push(Action::Link(who));
+                    }
+                }
+            }
+            if usize::from(system.synced) < system.journal.len() {
+                actions.push(Action::SyncJournal);
+            }
+            return actions;
         }
         if spent.commits < self.commits {
             actions.extend(self.free(system).map(Action::Commit));
@@ -728,13 +824,17 @@ impl Parted for Staging {
                     wrong(&system)
                 };
                 system.bytes[usize::from(extent)] = Bytes::Value(value);
+                system.clean &= !(1 << extent);
                 system.writers[who] = Writer::Staging { extent, value, filled: true, synced, linked, expired };
             }
             Action::SyncFill(who) => {
                 let Writer::Staging { extent, value, linked, expired, .. } = system.writers[who] else {
                     wrong(&system)
                 };
-                system.bytes_disk[usize::from(extent)] = system.bytes[usize::from(extent)];
+                // What a failed sync marked clean is not written: the sync returns, and the disk is as it was.
+                if system.clean & (1 << extent) == 0 {
+                    system.bytes_disk[usize::from(extent)] = system.bytes[usize::from(extent)];
+                }
                 system.writers[who] = Writer::Staging { extent, value, filled: true, synced: true, linked, expired };
             }
             Action::Link(who) => {
@@ -745,12 +845,14 @@ impl Parted for Staging {
                 system.release(who);
                 system.journal.push(Record::Link { extent, value });
                 system.writers[who] = Writer::Staging { extent, value, filled: true, synced, linked: true, expired };
+                self.let_the_lock_go(&mut system);
             }
             Action::Done(who) => system.writers[who] = Writer::Idle,
             // Its own lock is released, and its leases with it: no commit, no record.
             Action::Dies(who) | Action::LetsGo(who) => {
                 system.release(who);
                 system.writers[who] = Writer::Idle;
+                self.let_the_lock_go(&mut system);
             }
             Action::Read(extent) => system.journal.push(Record::Read { extent }),
             Action::Delete(extent) => {
@@ -764,7 +866,7 @@ impl Parted for Staging {
             Action::Record { synced } => {
                 let Some(noted) = system.noted.take() else { wrong(&system) };
                 if synced {
-                    system.bytes_disk = system.bytes;
+                    system.sync_data();
                 }
                 // The checkpoint's record is appended, and the journal synced with it.
                 let recorded = system.journal.len() as u8;
@@ -802,9 +904,10 @@ impl Parted for Staging {
                 system.bytes = system.bytes_disk;
                 system.leased = [None; EXTENTS];
                 system.writers = [Writer::Idle; 2];
+                (system.clean, system.recovery_waits) = (0, false);
                 self.recover(&mut system, false);
             }
-            Action::FailedSync { journal, dropped } => {
+            Action::FailedSync { journal, dropped, clean } => {
                 // Every process is still there, and the page cache with them, but for what the system gave up
                 // on. What it has dropped of the journal's unsynced stretch is gone, and the rest of it is
                 // appended again.
@@ -814,6 +917,7 @@ impl Parted for Staging {
                         system.bytes[at] = system.bytes_disk[at];
                     }
                 }
+                system.clean |= clean;
                 // The flag is set from here until recovery ends, and then the generation has moved: either way a
                 // writer that began a value before this links nothing.
                 for writer in &mut system.writers {
@@ -821,10 +925,12 @@ impl Parted for Staging {
                         *expired = true;
                     }
                 }
-                if !self.protocol.a_recovery_keeps_the_leases_of_the_attached {
-                    system.leased = [None; EXTENTS];
+                // A recovery takes the writer lock, and waits for a write that holds it.
+                if system.holder(self.in_write).is_some() {
+                    system.recovery_waits = true;
+                } else {
+                    self.recover_with_the_attached(&mut system);
                 }
-                self.recover(&mut system, true);
             }
             Action::Replay(given) => {
                 let Some(Replaying { done }) = system.recovery else { wrong(&system) };
@@ -866,6 +972,8 @@ impl Parted for Staging {
             Action::LetsGo(who) => {
                 let extent = staging(who);
                 ghost.seen.let_go |= u8::from(before.leased[usize::from(extent)] == Some(who as u8)) << extent;
+                ghost.seen.refused_before_its_link |= before.holder(self.in_write) == Some(who)
+                    && matches!(before.writers[who], Writer::Staging { synced: true, .. });
             }
             Action::Read(extent) => {
                 let Held::Linked(value) = before.held[usize::from(extent)] else { wrong() };
@@ -899,6 +1007,7 @@ impl Parted for Staging {
                 }
             }
             Action::FailedSync { journal, .. } => {
+                ghost.seen.waited_for_a_write |= after.recovery_waits;
                 let mid_value = |writer: &Writer| matches!(writer, Writer::Staging { linked: false, .. });
                 let under_a_writer = before.writers.iter().any(mid_value);
                 ghost.seen.recovered_under_a_writer |= under_a_writer;
@@ -987,17 +1096,20 @@ pub mod holds {
         !state.ghost.filled_unleased
     }
 
-    /// An extent the tree holds as a commit's page holds that page.
+    /// An extent the tree holds as a commit's page holds that page, but while a recovery waits for a write: the flag
+    /// is set, nothing is read, and the recovery replays what a failed sync dropped.
     pub fn a_page_is_where_its_commit_put_it(state: &State) -> bool {
-        state.system.held.iter().zip(&state.system.bytes).all(|(held, bytes)| match held {
-            Held::Page(commit) => *bytes == Bytes::Page(*commit),
-            _ => true,
-        })
+        state.system.recovery_waits
+            || state.system.held.iter().zip(&state.system.bytes).all(|(held, bytes)| match held {
+                Held::Page(commit) => *bytes == Bytes::Page(*commit),
+                _ => true,
+            })
     }
 
     /// Once the database is open, a linked value's extent holds that value's bytes.
     pub fn a_linked_value_has_its_bytes(state: &State) -> bool {
         state.system.recovery.is_some()
+            || state.system.recovery_waits
             || state.system.held.iter().zip(&state.system.bytes).all(|(held, bytes)| match held {
                 Held::Linked(value) => *bytes == Bytes::Value(*value),
                 _ => true,
@@ -1030,6 +1142,16 @@ pub mod holds {
     pub fn at_rest(state: &State) -> bool {
         state.system.recovery.is_none()
             && state.system.writers.iter().all(|writer| !matches!(writer, Writer::Staging { .. }))
+    }
+
+    /// A recovery waited for a write that held the writer lock as a sync failed.
+    pub fn a_recovery_waits_for_a_write(state: &State) -> bool {
+        state.ghost.seen.waited_for_a_write
+    }
+
+    /// A write that staged a value inside it found the flag set before its link, and let the value go.
+    pub fn a_write_is_refused_before_its_link(state: &State) -> bool {
+        state.ghost.seen.refused_before_its_link
     }
 
     /// Recovery refused the files, and the run goes no further from there.
@@ -1191,6 +1313,7 @@ mod tests {
         lying_syncs: 0,
         failed_syncs: 0,
         power_losses: 0,
+        in_write: false,
     };
 
     /// Replay, and one tail replayed by two recoveries: no checkpoint's sync lies, so recovery never falls back.
@@ -1228,6 +1351,10 @@ mod tests {
     /// second somewhere else, and the checkpoint it fell back from has a page where the session's tree has none.
     const ATTACHED_AND_A_FALL_BACK: Staging =
         Staging { commits: 2, values: 1, checkpoints: 2, failed_syncs: 1, ..FALL_BACK };
+
+    /// Values staged inside a write, a sync that fails while one holds the lock, and a power loss after it.
+    const IN_WRITE: Staging =
+        Staging { commits: 1, values: 2, reads: 1, failed_syncs: 1, power_losses: 1, in_write: true, ..NONE };
 
     fn without(rule: impl FnOnce(&mut Protocol), bounds: Staging) -> Staging {
         let mut protocol = Protocol::DESIGN;
@@ -1304,6 +1431,35 @@ mod tests {
             .run();
         report.assert_holds();
         eprintln!("staging: attached: {} states, depth {}", report.states, report.depth);
+    }
+
+    // holds: replay.spares-staged-extents
+    #[test]
+    fn a_value_staged_inside_a_write_is_linked_only_where_it_is_on_the_disk() {
+        // A sync that fails while the write holds the lock, and marks what it filled clean or not, and a power loss
+        // after; a commit that reads the value, and one beside it.
+        let larger = Staging { checkpoints: 1, deaths: 1, deletes: 1, ..IN_WRITE };
+        let report = check(&larger).run();
+        report.assert_holds();
+        eprintln!("staging: in a write, with a checkpoint: {} states, depth {}", report.states, report.depth);
+        let report = check(&IN_WRITE)
+            .sometimes("a recovery waits for a write", holds::a_recovery_waits_for_a_write)
+            .sometimes("a write is refused before its link", holds::a_write_is_refused_before_its_link)
+            .sometimes("the power goes after a failed sync", holds::the_power_goes_after_a_failed_sync)
+            .sometimes("replay links a value", holds::replay_links_a_value)
+            .run();
+        report.assert_holds();
+        eprintln!("staging: in a write: {} states, depth {}", report.states, report.depth);
+    }
+
+    /// A sync fails while a write holds the lock across a value it filled and has not synced, and marks it clean
+    /// though it is not on the disk. The write's sync returns having written nothing, and with no second look at the
+    /// flag its link is appended; the recovery that waited replays it, and after a power loss the value is not there.
+    #[test]
+    fn a_write_that_looks_at_the_flag_only_as_it_begins_links_a_value_a_power_loss_takes_away() {
+        let model = without(|rules| rules.a_write_looks_at_the_flag_again_before_its_link = false, IN_WRITE);
+        let found = broken(&Staging { commits: 0, reads: 0, ..model });
+        assert!(found == "a linked value has its bytes" || found == "a commit reads what was linked", "{found}");
     }
 
     // holds: replay.spares-staged-extents
