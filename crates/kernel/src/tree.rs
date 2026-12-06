@@ -3862,6 +3862,10 @@ mod tests {
     }
 
     /// A tree of three levels or more, of keys 0 to 2000, and the separator of its root's second entry.
+    ///
+    /// The tests built on a tree this size, or on the taller ones below, are not run under Miri, each of them one to
+    /// several hours there. What Miri looks at is unsafe code, and the kernel and the format hold none: under these
+    /// tests it is the standard library's, under the same calls the tests of smaller trees make.
     fn three_levels() -> (Db<Memory>, Bytes) {
         let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
         db.begin().expect("it begins");
@@ -3884,6 +3888,7 @@ mod tests {
     /// A branch whose first child comes to hold nothing, and whose next child is a branch it keeps as a page: that one is
     /// written again with the branch's fence for its first separator, which is what a branch's first separator is.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_branch_that_comes_first_once_those_before_it_hold_nothing_holds_its_parent_s_fence() {
         let (mut db, second) = three_levels();
         db.begin().expect("it begins");
@@ -3896,6 +3901,7 @@ mod tests {
     /// A root left one child that holds anything gives way to it: one that was not first, and is a branch of more than
     /// one, is written again with the root's fence, which is of no bytes.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_branch_a_root_gives_way_to_holds_the_root_s_fence() {
         let (mut db, _) = three_levels();
         let (entries, level) = root_entries(&mut db);
@@ -3913,6 +3919,7 @@ mod tests {
     /// And to its own in turn while it is a branch of one: the first branch of more than one is the root, and holds
     /// the root's fence, though it was kept as a page under a branch of one, itself kept as a page.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_branch_a_root_gives_way_to_through_a_branch_of_one_holds_the_root_s_fence() {
         let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
         db.begin().expect("it begins");
@@ -3944,6 +3951,7 @@ mod tests {
     /// The same a level further down, under a branch in memory: a tree of four levels whose first branch's first
     /// branch comes to hold nothing.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_branch_further_down_that_comes_first_holds_its_parent_s_fence() {
         let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
         db.begin().expect("it begins");
@@ -4025,6 +4033,7 @@ mod tests {
     /// A root gives way to a branch that was not first: the root's fence is that branch's, and every first branch under
     /// it, kept as a page, is written again to hold it.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_root_gives_way_and_the_branches_down_its_first_entries_hold_the_root_s_fence() {
         let mut db = tall();
         let (entries, level) = root_entries(&mut db);
@@ -4036,6 +4045,7 @@ mod tests {
     /// A root gives way to a branch that was not first, and it to its own first: the second is fenced anew though it was
     /// first, and so is each first branch under it.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_root_gives_way_twice_and_the_branches_down_its_first_entries_hold_the_root_s_fence() {
         let mut db = tall();
         let (entries, level) = root_entries(&mut db);
@@ -4052,6 +4062,7 @@ mod tests {
     /// Under a root that does not give way, a branch whose first child comes to hold nothing: the branch after it, and
     /// every first branch under that, is written again to hold the fence, at each depth it is done at.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_branch_that_comes_first_and_the_branches_down_its_first_entries_hold_the_fence() {
         for depth in 1..=3 {
             let mut db = tall();
@@ -4100,6 +4111,7 @@ mod tests {
     /// A row put writes again the pages on the way down to it and no others: down the last entries, and down the first
     /// and then the last.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_row_put_writes_again_only_the_pages_on_its_way_down() {
         let mut db = tall();
         let (entries, level) = root_entries(&mut db);
@@ -4112,6 +4124,7 @@ mod tests {
     /// Under a root that does not give way, a branch after its first whose own first child comes to hold nothing: the
     /// branch it has after that child, kept as a page, is written again to hold its fence, as the root's first is.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_branch_under_the_root_s_last_entry_whose_first_child_holds_nothing_holds_its_fence() {
         let mut db = tall();
         let (root, level) = root_entries(&mut db);
@@ -4130,6 +4143,7 @@ mod tests {
     /// A root left one child, a branch of one leaf kept as a page, gives way through it to the leaf: the tree is that
     /// leaf, and holds what it did.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_root_gives_way_through_a_branch_of_one_down_to_a_leaf() {
         let (mut db, _) = three_levels();
         let (entries, level) = root_entries(&mut db);
@@ -4157,6 +4171,7 @@ mod tests {
     /// A root that gives way to its first child, which the write changed below, writes again what it changed and no
     /// more: that child was first, and its first separator, the root's fence, is as it was.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_root_that_gives_way_to_its_first_child_writes_again_only_what_was_changed() {
         let mut db = tall();
         let (entries, level) = root_entries(&mut db);
@@ -4173,6 +4188,7 @@ mod tests {
     /// A branch whose first child comes to hold nothing, and all of whose children the write changed: the branch after
     /// that child, and every first branch under it, is written again to hold the fence.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_branch_that_comes_first_among_children_all_changed_holds_the_fence() {
         let mut db = tall();
         let (root, _) = root_entries(&mut db);
@@ -4190,6 +4206,7 @@ mod tests {
 
     /// A branch that was first, and is, is kept as it lies when a write changes only what is after it.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_branch_that_was_first_is_kept_as_it_lies() {
         let (mut db, _) = three_levels();
         let (entries, _) = root_entries(&mut db);
@@ -4228,6 +4245,7 @@ mod tests {
 
     /// The same, where the write spills what it has in memory after the deletes: what is spilled is a commit's pages.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_write_that_spills_writes_such_a_branch_with_its_parent_s_fence() {
         let (mut db, second) = three_levels();
         db.set_bound(1);
@@ -4243,6 +4261,7 @@ mod tests {
 
     /// The same, of the catalog: the trees under its root's first entry are taken away, a name at a time.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_catalog_whose_first_trees_are_taken_away_holds_its_fences() {
         let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
         db.begin().expect("it begins");
