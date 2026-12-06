@@ -303,6 +303,8 @@ pub struct System {
     clean: u8,
     /// A sync failed while a write held the writer lock: the recovery waits for it to let the lock go.
     recovery_waits: bool,
+    /// What that sync dropped, a bit each: it reads as the disk has it until the recovery replays it.
+    dropped_waiting: u8,
 }
 
 /// What the checks keep.
@@ -465,6 +467,7 @@ impl System {
                 .collect(),
             writers: if swapped { [second, first] } else { [first, second] },
             clean: (0..EXTENTS).fold(0, |all, at| all | (((self.clean >> at) & 1) << to[at])),
+            dropped_waiting: (0..EXTENTS).fold(0, |all, at| all | (((self.dropped_waiting >> at) & 1) << to[at])),
             ..*self
         }
     }
@@ -605,7 +608,7 @@ impl Staging {
     /// A write that held the writer lock across a value lets it go: a recovery that waited for it begins.
     fn let_the_lock_go(&self, system: &mut System) {
         if system.recovery_waits && system.holder(self.in_write).is_none() {
-            system.recovery_waits = false;
+            (system.recovery_waits, system.dropped_waiting) = (false, 0);
             self.recover_with_the_attached(system);
         }
     }
@@ -651,6 +654,7 @@ impl Parted for Staging {
             values: 0,
             clean: 0,
             recovery_waits: false,
+            dropped_waiting: 0,
         };
         vec![Whole { system, ghost: Ghost::default(), spent: Spent::default() }]
     }
@@ -904,7 +908,7 @@ impl Parted for Staging {
                 system.bytes = system.bytes_disk;
                 system.leased = [None; EXTENTS];
                 system.writers = [Writer::Idle; 2];
-                (system.clean, system.recovery_waits) = (0, false);
+                (system.clean, system.recovery_waits, system.dropped_waiting) = (0, false, 0);
                 self.recover(&mut system, false);
             }
             Action::FailedSync { journal, dropped, clean } => {
@@ -928,6 +932,7 @@ impl Parted for Staging {
                 // A recovery takes the writer lock, and waits for a write that holds it.
                 if system.holder(self.in_write).is_some() {
                     system.recovery_waits = true;
+                    system.dropped_waiting = dropped;
                 } else {
                     self.recover_with_the_attached(&mut system);
                 }
@@ -1084,7 +1089,7 @@ impl Parted for Staging {
 
 /// What must hold, and what must be reached for the rest to mean anything.
 pub mod holds {
-    use super::{Bytes, Held, State, Writer};
+    use super::{Bytes, EXTENTS, Held, State, Writer};
 
     /// No extent is given to two owners: a commit to a leased or held one, a link to one the tree already holds.
     pub fn no_extent_is_given_twice(state: &State) -> bool {
@@ -1096,20 +1101,22 @@ pub mod holds {
         !state.ghost.filled_unleased
     }
 
-    /// An extent the tree holds as a commit's page holds that page, but while a recovery waits for a write: the flag
-    /// is set, nothing is read, and the recovery replays what a failed sync dropped.
+    /// An extent the tree holds as a commit's page holds that page; or, while a recovery waits for a write, one the
+    /// failed sync dropped reads as the disk has it, which the recovery replays once it has the lock.
     pub fn a_page_is_where_its_commit_put_it(state: &State) -> bool {
-        state.system.recovery_waits
-            || state.system.held.iter().zip(&state.system.bytes).all(|(held, bytes)| match held {
-                Held::Page(commit) => *bytes == Bytes::Page(*commit),
-                _ => true,
-            })
+        let system = &state.system;
+        (0..EXTENTS).all(|at| match system.held[at] {
+            Held::Page(commit) => {
+                system.bytes[at] == Bytes::Page(commit)
+                    || (system.dropped_waiting & (1 << at) != 0 && system.bytes[at] == system.bytes_disk[at])
+            }
+            _ => true,
+        })
     }
 
     /// Once the database is open, a linked value's extent holds that value's bytes.
     pub fn a_linked_value_has_its_bytes(state: &State) -> bool {
         state.system.recovery.is_some()
-            || state.system.recovery_waits
             || state.system.held.iter().zip(&state.system.bytes).all(|(held, bytes)| match held {
                 Held::Linked(value) => *bytes == Bytes::Value(*value),
                 _ => true,
