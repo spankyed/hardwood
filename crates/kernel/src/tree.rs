@@ -186,7 +186,7 @@ fn lift_hashed(key: &[u8], value: &Hash128) -> u128 {
 /// A row's value, in memory: its bytes, or, of one too long for a cell that the write has not changed, where it lies. It is
 /// read there when it is asked for, and carried from leaf to leaf without being read or written. Of one the write has
 /// appended to, what of it stays where it lies and what is new.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 enum Value {
     Here(Bytes),
     There(Spill),
@@ -209,15 +209,6 @@ struct Grown {
     /// What it hashes to.
     hash: Hash128,
 }
-
-/// Two are the same value lying the same way: the hash as it is going is what the bytes say.
-impl PartialEq for Grown {
-    fn eq(&self, other: &Grown) -> bool {
-        (&self.kept, &self.tail, self.len, self.hash) == (&other.kept, &other.tail, other.len, other.hash)
-    }
-}
-
-impl Eq for Grown {}
 
 impl core::fmt::Debug for Grown {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -3619,9 +3610,9 @@ impl<F: File> Db<F> {
         // this one is published, and whose writer may die before it is: it waits for the next commit.
         let newest = self.commits[self.commits.len() - 1].seq;
         self.reclaim_before(newest);
-        // As the space was, for a commit refused at its last step to leave as it found it: freed is free whether
-        // or not the commit is made.
-        let was = (self.space.clone(), self.dropped.clone(), self.store.end());
+        // What was dropped, for a commit refused at its last step to leave as it found it. The space and the end of
+        // the file a refused commit leaves as they were before it is put back by `Db::commit_of`, its only caller.
+        let was = self.dropped.clone();
         self.plan = Plan { counting: true, ..Plan::default() };
         let counted = self.build(write);
         let Plan { count: singles, values, .. } = core::mem::take(&mut self.plan);
@@ -3670,11 +3661,9 @@ impl<F: File> Db<F> {
         let written = match self.write_space() {
             Ok(written) => written,
             Err(refused) => {
-                // Nothing the commit wrote is reached. The space is as it was before the commit took anything,
-                // and what it took from past the end of the file is free.
-                let end;
-                (self.space, self.dropped, end) = was;
-                self.space.give((end, self.store.end() - end));
+                // Nothing the commit wrote is reached, and what it dropped is not dropped. `Db::commit_of` puts the
+                // space and the end of the file back as they were.
+                self.dropped = was;
                 return Err(refused);
             }
         };
