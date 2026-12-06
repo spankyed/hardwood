@@ -140,14 +140,15 @@ fn a_record_at_the_tail_that_is_not_the_next_commit_is_written_over() {
 }
 
 /// A write is refused, before anything is written, if its record would be more than a record may be, and taken
-/// if it is exactly that.
+/// if it is exactly that. A value no record holds is linked (`Db::put`), so what is refused is a key no
+/// record holds.
 #[test]
 fn a_write_more_than_a_record_holds_is_refused_and_one_that_fits_exactly_is_made() {
     let machine = Machine::new();
     let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
     // A header of 40, a commit's 24, and a put of a tree of one byte, a key of one and the value.
     let fits = Record::MOST - 40 - 24 - (1 + 5 + 5 + 4);
-    let refused = hold.transact(|db| db.put(b"t", b"k", &vec![1; fits + 1]));
+    let refused = hold.transact(|db| db.put(b"t", &vec![1; fits + 1], b"v"));
     assert_eq!(refused.map(|(seq, _)| seq), Err(Error::TooLarge));
     assert!(!hold.lock_file().state().in_progress);
     assert_eq!(hold.transact(|db| db.put(b"t", b"k", &vec![2; fits])).map(|(seq, _)| seq), Ok(Seq::new(1, 2)));

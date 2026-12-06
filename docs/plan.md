@@ -487,10 +487,15 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 - **What a kept read holds back is not reported.** design.md has `stat` say what a running backup holds; a kept
   slot is told from the others only by its word for when its lease began, and nothing reads that out yet. Stage 5,
   with `stat`.
-- **A put or an append too large for one record is refused.** A record is at most 1 MiB and an operation is
-  never cut between records (`format::journal`), so a value that does not fit in one is staged through the door
-  (`Db::stage`) and linked, and an append that does not is made as several. Nothing cuts one for the caller.
-  Stage 5, with v3's design, if a caller needs it.
+- **A key no record holds is refused.** A record is at most 1 MiB and an operation is never cut between records
+  (`format::journal`). A value no record holds is written into pages of the write's own and linked, and bytes
+  appended are added a record's worth at a time (Long values inside a write), but an operation whose key alone a
+  record cannot hold is refused with the write (`TooLarge`). Stage 5, with v3's design, if a caller needs keys that
+  long.
+- **A write that puts or loads inside itself syncs the data file once for each.** Each long value and each load
+  inside a write is synced and read back on its own, so the door's case of 68 long values in one write is 68 syncs.
+  One sync of everything the write took, then each read-back, before the second look, would hold them all. Stage 5,
+  where commits are measured.
 - **What is free is punched again at each checkpoint.** Nothing remembers what was punched, so a free extent is leased
   and punched again until it is given out. The call is cheap where the system makes a hole of a hole, and the default
   `File::punch`, which writes zeros, is for the simulator. Stage 5, where what a checkpoint costs is read.
@@ -532,9 +537,14 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   every read.
 
 - **A reader opens the data file again and starts with nothing in memory.** Each `Hold::read` takes a descriptor and a tree of its own, and finds a free slot by looking at each of its process's slots in turn. Stage 5, where reads are measured: what a process's readers share is the map (Decisions, the read path).
-- **The tree as first written is right before it is fast.** A read turns each page on its path into rows in
-  memory, every key put together from the page's prefix and every value copied, and searches those: a point
-  read was 78 µs where LMDB's was 1.5 µs (Decisions, the read path). And a changed leaf's content hash is summed again from its rows when it is written.
+- **The tree as first written is right before it is fast.** A point read searches each page on its path in its
+  bytes and copies out only the value it finds (Decisions, a page searched in its bytes). A scan, a count, a rank
+  and a write still turn each page into rows in memory, every key put together from the page's prefix and every
+  value copied: a point read that way was 78 µs where LMDB's was 1.5 µs (Decisions, the read path). Each page a
+  point read searches is held whole first, every cell and its keys' order, a pass over the page at every read
+  where a page believed once would be one; a key that lies in part elsewhere is read whole, into an allocation, to
+  be held, and read again by the search wherever a probe ties with all its cell holds. And a
+  changed leaf's content hash is summed again from its rows when it is written.
   `space.every-page-accounted` says where every page is and nothing of how many a tree should need: no claim
   says that yet. Stage 5, where reads are held to LMDB's and the format is fixed.
 - **Nothing has been read past memory.** Every reading so far is of a file the system holds whole. A map read past
@@ -546,10 +556,11 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   (Decisions, the read path), a cut there is refused, which is no error, and space is given back by punching
   alone; the vacuum, which ends in a cut, moves pages there for nothing. Whether a cut waits for a moment no
   process has the file mapped, or the vacuum is off on Windows, is decided with the map. Stage 5.
-- **Checkpoints are not taken in the background.** The door takes one in the write that passes the bound of
-  journal or of pages waiting (`Hold::wants_checkpoint`, design.md's Backpressure) and one when a process that
-  wrote closes, so that write pays for a sync of the data file. design.md has a checkpointer in the background.
-  Stage 5, where what a commit costs is read.
+- **Checkpoints are not taken in the background.** The door takes one in the write that passes the bound of journal or
+  of pages waiting (`Hold::wants_checkpoint`, design.md's Backpressure) and one when a process that wrote closes, so
+  that write pays for a sync of the data file; a process that did not write syncs the journal as it closes if the newest
+  commit is not durable (`Hold::close`). design.md has a checkpointer in the background. Stage 5, where what a commit
+  costs is read.
 - **What v3 asks of the door.** elmdb's seam (spankyed/elmdb#308, `docs/v3/seam.md` at a1f0d697) uses only names the
   door has, and asks for more. Each is decided here and built where it says; none changes what is built so far.
   - **A read that becomes a write.** One tracked snapshot at S, held across many reads without the writer; at its
@@ -639,15 +650,132 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     seeing what it wrote; forward and in reverse; between bounds each included or excluded as given; a value spilled
     to pages of its own given whole, read into one buffer for the call, the only copy made; and a tracked read
     records the range up to the key the closure stopped at, not a batch read ahead.
-  - **Long values inside a write.** `Tx::put` takes a value of any length. One longer than a journal record holds
-    (1 MiB, `format::journal`) is staged by the door through a lease and linked inside the write, as a caller would
-    stage and link it; a unit held across calls cannot leave its write to stage. `Db::stage` is allowed inside a
-    write for the same reason. Today the put is refused as too large, `Db::stage` panics inside a write, and the
-    kernel refuses a lease while a write is open (`WriteOpen`). It is to lease while its write is open, from what is
-    free and not from what the write has taken, and the model of leases is extended to it before the code. A lease
-    the door took for a write is the write's: its end is published with the link when the write commits, and the
-    door ends it when the write is given up, by an abort, a refusal or a unit dropped, so that its extent is not held
-    until the process is found gone. The model's extension holds both.
+  - **Long values inside a write.** `Tx::put` takes a value of any length. One whose put no journal record holds
+    (`Record::OPS`, about 1 MiB) was to be staged by the door through a lease taken while the write is open, and
+    linked inside it. It is not leased: it is written into pages of the write's own, as a load inside a write is (a
+    restore of many trees, below), synced, read back and linked, and the record names where it lies (Decisions,
+    2026-12-06, values too long for a record). A write that puts as many long values as there are lease entries would
+    otherwise be refused `NoLease`, for the reason a restore was; and the door's write is a closure given the tree
+    alone, which does not reach the lock file a lease is taken in. What the write took is the write's, given back by
+    an abort and by the commit for what no link or plant it makes names, so there is no lease for the door to end when
+    a write is given up. Bytes appended that no record holds are appended a record's worth at a time in the same
+    write. `Db::stage` stays outside a write: a value streamed a piece at a time inside one, too large to hold in
+    memory, waits for a call site. Built: the tree's `Db::put` links a value whose put exceeds `Record::OPS` from pages
+    it takes as the write's own (the lowest free extent that holds it, or the end of the file), synced and read back
+    against its hash, with a failed sync kept for the kernel as a load's is; `Db::append`
+    cuts what no record holds into a record's worth each, all or none; `linked` lets a link through on what the write
+    took, as a plant; and a write that took any of its own looks at the flag again before its first record.
+    `crates/kernel/tests/long.rs` holds it: a value three times a record linked with no lease, its record naming it and
+    holding none of it, read by another process and after a replay; what was taken free once the value is taken away,
+    put over, rolled back past or given up; a failed sync answered and ignored; the second look; a writer that dies at
+    each call of a write that puts one, mended where its record is whole; and appends of three records' worth to a
+    value and to a key with none. The door's case puts 68 such values, more than there are leases, in one write. The
+    models hold it by a load inside a write (`linking.rs`), whose extent a record names as a link's does, and by a
+    value staged inside a write (`staging.rs`), whose lease stands for the write's own space.
+  - **What an open says it restored** (hardwood#204, 2026-12-06). `Db::restored` is the commit a recovery in this
+    process's open came back to, if it found a write cut short past the journal's tail: the bytes where reading stopped,
+    and up to a record's most (1 MiB and its header) past them, are not all zeros. It is nothing for an open that joined
+    a session, and for one that found zeros there, as a clean close leaves. Evidence is all it goes by: a loss that left
+    no trace in that stretch is not reported, and a number a caller holds is answered durable, lost or not yet by its
+    own epoch, as before. For an open after a clean close to find zeros, whatever was written before, the stretch past
+    the tail is zeros whenever no write is cut short. Today dead bytes stay past the tail until they are written over
+    (design.md, The journal's files), so a recovery followed by a shorter write would leave the end of the longer one
+    there to be reported again. So each place the tail goes back zeros what lies past it to the end of what is dead, by
+    punching or by writing zeros where a punch is refused: a recovering open that found a write cut short zeros to the
+    end of its segment and every segment after it, before it is handed out, and so does a mend that writes over parts
+    with no commit or a record that is not whole, since neither knows where what was cut short ends; a writer that goes
+    back over its own transaction given up zeros to the furthest byte it wrote. And a session's first write zeros past
+    its tail the same way, before its epoch record: an open looks only a record's most past where reading stopped, and a
+    power loss can keep a later record of a write it cut while taking the ones before it, so what lies further on, in
+    that segment or past a seal in the next, may be what was cut, and the session's records would reach it. Each zeroing
+    of a later segment starts past its header, never at its first byte. None of the zeros is synced when it is written,
+    the session's included: they reach the disk with the next sync of their segment (the epoch record's sync for the
+    record's own segment, and no other), which comes before any record after them is durable, and a process that zeroed
+    and has not synced the segment since syncs it as it closes. So a clean close after a recovery that wrote nothing
+    else leaves the zeros on the disk, and a power loss after it does not bring the cut back to be reported again; one
+    before the close does, as the crash it is. An open that finds nothing cut short writes nothing still;
+    `open.syncs-nothing` is said with that exception, which the model holds. `journal.rs` has it: an open says it
+    restored only when a crash since the last open cut a write short, or the power took zeros not yet on disk; says so
+    whenever every process dying cut one; and says nothing after a clean close, whatever came before it and whether or
+    not the power went after. It holds through writers that die and give up, every process dying, one and two power
+    losses and a seal, over about 3.6 million states in twelve runs, looking one, two and three positions past where
+    reading stops and the whole rest of the segment; while an open is under way nothing but zeros lies further than four
+    positions past there, which the runs hold, so every window sees what one of these does. A record written over
+    anything but zeros leaves what follows it not zeros there, since it may be shorter. Each zeroing left out breaks it:
+    without the open's, an open after a session that only read and a clean close says it again, in eight steps; without
+    the mend's, in seven; the give-up's, six; the close's sync, nine, with a second power loss; and without the
+    session's, an open after every process died with nothing cut says it restored, in fifteen. Built: `Db::restored` and
+    `Hold::restored`; the journal's `cut_past`, `zero_past`, `give_up` and `sync_zeros`, which punch whole blocks and
+    write zeros over the rest and where a punch is refused; and `Hold::close`, what the door's close does. A zeroing the
+    system refuses is let go, and the open or the write goes on: what it leaves the next open may say it restored, which
+    is the trigger the decision names. Writing the code found that the model's clean close syncs the journal whenever
+    the newest commit is not the checkpoint's, where the door's took a checkpoint only if its thread wrote: a process
+    that recovered another's unsynced commits and only read left them unsynced at its close, and an open after a loss of
+    power then said it restored after a clean close. A close that takes no checkpoint now syncs the journal if the
+    newest commit is not durable (Decisions). `crates/kernel/tests/restored.rs` holds it over a writer that dies at each
+    call of a transaction of several records across seals, one refused at each of its calls to the journal, the mend of
+    each, and a mend where the epoch has no place left; with each zeroing and each sync of the close left out, a case of
+    it fails. The door's case punches a real file. Once segments grow by preallocated chunks (design.md's Disk full
+    row), punching the rest of a segment hands the chunk back, so the zeroing must then keep the allocation: write
+    zeros, or zero a range without punching it.
+  - **A restore of many trees** (hardwood#204, 2026-12-06). A whole-database restore plants 30 to 60 trees in its one
+    commit, growing to 80 to 100, the largest 200 to 300 MB. Leasing as it grows, a load of 300 MB holds 14 leases until
+    its plant, and a restore holds every tree's against 64 for every process together: it is refused `NoLease`. This is
+    the case Decisions (2026-12-04, a tree built aside) named: a restore's loads run inside the write that plants them,
+    which holds the writer lock, and take their extents from the write's own space as a spill does, leasing none. No
+    other writer can be given them while the write holds the lock, and once its record is appended replay holds them out
+    by the plant's record, as it does a link's. As a load outside a write is, each is synced and read back before the
+    plant's record is appended. Then, before the record is appended, the write looks at the poison flag again, and is
+    refused if it is set, as raising the durable number looks again after its sync (`commit.rs`, `sync_through`). A
+    write looks once, as it begins, and a restore holds its turn for as long as it loads, while another process's sync
+    of what it filled runs outside the lock: if that sync fails it may mark the restore's pages clean unwritten, so the
+    restore's own sync succeeds without writing them, its read-back verifies from the cache, and its plant would name
+    extents holding what was there before. A load outside a write is covered by the look its plant's turn begins with,
+    and a value staged inside a write (above) by the same second look as a load. `staging.rs` has it whole, with the
+    page cache and the disk apart: a write holds the writer lock from a value's lease to its link, a sync that fails
+    meanwhile may mark clean whatever the OS held dirty, the value among it, though the disk does not have it (not what
+    a sync that lied left in the device's cache, which the OS already holds clean), the recovery waits for the lock, and
+    the value is read back before its link. Without the second look the value is linked, the recovery replays the link,
+    and after a power loss it is not there, in ten steps; with it, about four million states in two sizes hold.
+    `linking.rs` has another process's sync of what it filled fail while a write held open holds its turn, marking what
+    that write filled and has not synced clean: without the second look a restore plants it in nine steps, and a write
+    that staged a value inside it links it in ten. A load takes the lowest free extent of at least 256 pages (1 MiB),
+    cut to what it asks, and grows the file only when none is free below: a restore of hundreds of MB placed
+    smallest-first would fill the free pages of the tail the vacuum is emptying, and one whose asks double, as a lease's
+    do, would pass over every smaller hole below with its late asks and grow the file on a database that is not. Its
+    extents lie apart in any case, so they need not double: a tree of 300 MB lies in 300 extents at most, 4 KB of its
+    plant at 14 bytes each, and a plant within a record holds about 74,000, a tree of 73 GB on a file in holes of 1 MiB.
+    Free extents of fewer than 256 pages are left to ordinary writes. It is not held below a ceiling, which a write has
+    only while a step is made, since a restore larger than what is free below must grow the file. A mend in a session
+    that goes on does not yet: it holds out the dead writer's leases and nothing its record names, since a link's lease
+    is there yet (`linking.rs`). So a mend holds out what the record names, as replay does; `linking.rs` holds a link
+    with that rule alone, and now a restore: a write held open that loads two values with no lease, each filled and read
+    back, and plants both in its one commit, over about 1.9 million states in six sizes with dead writers, deletes,
+    commits and leases beside it. Without the rule a dead writer's plant is mended over in nine steps; with a load from
+    what the write took, its value is filled over the write's page in two. The rule is now the design's for every
+    record, a link's included. A restore holds the writer lock while it loads, so other writes and checkpoints that wait
+    wait for it, as the writes would be undone by it; reads go on, and a checkpoint a close takes, which does not wait,
+    goes no further. A recovery with processes attached takes the writer lock, so it waits for the restore, which then
+    finds the flag and is refused: a restore's extents are spared by the lock, not by an entry. A process that dies
+    part-way leaves nothing: what its write took is free by the newest commit, and no entry is left to clear. `Db::load`
+    outside a write keeps its leases, at most 20 for 32 GB. Not chosen: more entries, which every take passes over and
+    which no bound fits as packs are added; one entry for a load's extents, which lie apart, so the entry would name a
+    list in pages every writer reads at each turn; and leases ended into a commit of their own that the plant names,
+    which is a commit of space no tree holds, with a rule of its own to clear it after a crash. Built: `Tx::load` and
+    `TxLoading` at the door, over the tree's `Db::load_inside`, whose `load_row` and `loaded` take each extent as the
+    write's own when what the load has is full (`tree::LOAD_EXTENT`, the space's `take_lowest`, and the end of the
+    file); every load's seal now syncs and reads back in the tree, and a sync that fails there is kept for the kernel
+    (`Db::sync_failed`), which poisons the session after the write's closure, whatever it answered, and as a write
+    unwinds. The extents are given back by an abort, and by the commit for what no plant it makes names; a plant is let
+    through by what the write took, each page of it once, and a load sealed in one write and planted by another is
+    refused `NotLeased`. A write that loaded looks at the flag again before its first record; one that did not does not,
+    since a recovery with processes attached makes its commit with the flag set. A mend holds out what the dead writer's
+    record names with the leases before it applies it. `crates/kernel/tests/restores.rs` and the tree's own cases hold
+    it: a write that plants three trees, one over several extents, with no lease, read by another process and after a
+    replay; what it took and planted none of free after a commit, a rollback past a plant and an abort; a plant once and
+    by that write; a failed sync answered, ignored and unwound past; the second look; where the extents are taken; and a
+    writer that dies at each call of a write that loads, plants and puts beside it, mended where its record is whole.
+    The door's case restores 70 trees, more than there are leases, in one write.
 - **A feed reads the whole journal after its cursor each time.** `changes` takes no limit and gives each commit's
   ranges, not its rows, and reads the journal from its head every time it is asked: a consumer taking 500 at a
   time reads all that follows its cursor for each batch. Stage 5, where what a watch and a feed cost is read.
@@ -717,6 +845,11 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 | A lease is an entry that blocks and no more; it is cleared, if its owner is gone, by a writer that has mended; it ends once its link is published; and what a commit passes over as it takes space past the end it says is free (2026-12-03; stage 4's first model) | `staging` has what a recovery makes of staged extents and not a writer that dies in a session that goes on. `linking.rs`, over about two million states: cleared before the dead writer's link is mended, the link is mended over the extent it names, in eight steps; ended before its link is published, the same, in seven, unless mending keeps what the record names; passed over and not said to be free, an extent past the end is lost for good, in four. With the lease still there, mending needs no rule of its own | Entries that fill up: then who is gone is asked at each lease, or the table grows |
 | Space is given back through a lease for a hole, and under the writer lock, no lower than what is leased, for the end of the file; and the file grows under the writer lock alone (2026-12-03; stage 4's second model) | None of it is part of a commit, so what is given back may not be free by then (`giving.rs`): a hole punched with no lease is a commit's page in six steps, what waits is read yet in four, the file cut outside the lock loses what was put past it, and cut under a lease loses what is filled in three. `Handle::grow` reads the length and sets it, which is sound only while nothing grows the file outside the lock, as nothing does yet: a fill that did cuts off a commit's page in four | A system call that grows a file and never shortens it, on all three systems |
 | A checkpoint gives back what is free once it is published, where 256 pages lie together, and one that does not wait punches nothing (2026-12-04; the code of stage 4's second model) | A checkpoint is where pages come to be free in bulk, and giving back after it is published changes nothing the checkpoint says. Fewer than 256 pages, about 1 MiB, are left: a cut a file grows back over is a grow and a cut for nothing, and a hole that small is soon written into. The file now grows on a take, a write and a lease, under the lock, and never on following a commit: a follower outside the lock that grew it could set it shorter than another had just grown it. Each turn under the lock takes the file's length first, since another may have cut it. The checkpoint a close takes never waits (row of 2026-12-03), and a hole's lease is ended under the lock, so it cuts and does not punch. A session found ended as it gives back is answered as ended, though the checkpoint is published: the next call would be told the same | A checkpoint whose giving back costs more than it gives, read in stage 5: then what was punched is remembered until it is given out again |
+| A write held open leases from what is free and not from what it has taken, and ends its lease when it is given up (2026-12-06; stage 5's first model; superseded the same day: no write leases, and a value too long for a record put inside one is written into pages of the write's own, below) | The door stages a value longer than a record inside a unit held across calls, so it leases under the writer lock its own write holds (hardwood#204). `linking.rs` now has a write held open, which takes its page, leases, fills, links in its own commit, or is given up while it is open or refused as its commit places its pages, before anything is appended; over about 3.6 million states in seven sizes beside the dead writers, deletes and ordinary commits of the rows above, and 17.0 million for two such writes and a commit with three values in the nightly's long job: a lease from what the write took is filled over the write's page in three steps, which the commit then reaches as a value, in seven; a write given up with its lease left leaves an entry a live process owns for nothing, in three, which no other writer clears. The end of the lease is published with the link, as any lease's is, and needs no rule of its own | Nothing built leases inside a write. A value streamed inside a write, too large to hold in memory, is the trigger the row below names: if it leases, `linking.rs`'s runs of a write held open that leases are what it is held to, and a write that leases more than one value passes over what each lease took, as the commit does |
+| An open says what it restored by what it found past the journal's tail, and the stretch past the tail is zeros wherever no write is cut short (2026-12-06; elmdb's ask on hardwood#204) | elmdb answers an open after a crash with the commit it came back to, and must not say so after a clean close, nor after a recovery and a shorter write. The journal tells a write cut short only by bytes past where reading stops, and leaves dead bytes there until they are written over, so a shorter write left the end of a longer one to be found again. Zeroing what lies past the tail at each place the tail goes back, and at a session's first write, makes nonzero bytes there mean a write cut short: an open looks only a record's most past where reading stopped, and a power loss can keep what lies further on, which the session's records would reach (`journal.rs` found it, in fifteen steps). A trace is all it can go by: a loss of whole records that left zeros is not seen, and the epoch answers a number a caller holds. A lock-file note of what was reported was weighed and not taken: it changes the lock file's layout and is lost with the power, where the zeros are synced with what follows them | A system whose punch and write of zeros are both refused on the journal; then the stretch is named in a record instead |
+| A close that takes no checkpoint syncs the journal if the newest commit is not durable (2026-12-06; the code of `Db::restored`) | The journal model's clean close syncs it whenever the newest commit is not the checkpoint's, and its property that an open after a clean close says nothing rests on that. The door took a checkpoint only at the close of a thread that wrote, so a process that recovered a dead writer's unsynced commits and only read left them unsynced: a loss of power after its close took them, and the next open said it restored (`restored.rs`, with the close's sync left out). A sync and not a checkpoint, since a checkpoint writes the data file, which a process that only read has no reason to; and only if the newest commit is not durable, so a close in a session whose writers sync costs nothing | A close whose sync is measured to cost what a reader cannot pay; then only the last process to close syncs, which the lock file would have to count |
+| A value too long for a record, put inside a write, is written into pages of the write's own and linked, leasing nothing (2026-12-06; found building long values inside a write) | The plan was a lease taken while the write is open. A write that puts as many such values as there are lease entries would be refused `NoLease`, for the reason a restore's loads lease nothing; and the door's write is a closure given the tree alone, which does not reach the lock file. The write's own pages are what a load inside a write takes, held out by replay and a mend by the record that names them, given back by an abort and by the commit, and spared from other writers by the lock; `staging.rs` has the lease stand for the write's own space | A value streamed inside a write, too large to hold in memory: then a staged value of the write's own, filled a piece at a time |
+| A restore's loads run inside the write that plants them and lease nothing, and the poison flag is looked at again before its record; a mend holds out what a record names, as replay does (2026-12-06; elmdb's restore sizes on hardwood#204) | The case the row of 2026-12-04 named: 80 to 100 trees, the largest 300 MB at 14 leases, against 64 entries for every process. Inside the write the extents are the write's, as a spill's pages are; replay holds them out by the plant's record; and a mend, which relied on the lease, holds out what the record names, which `linking.rs` shows is enough alone. Other writes wait for the restore, which would undo them. Its loads are synced and read back and the poison flag looked at again before its record is appended, since another process's failed sync may have left their pages clean unwritten while the restore held its turn (found in review) | A restore that must let writes through while it loads; then leases with a table that grows, or loads planted in commits of their own |
 | A fold takes out of the delta only what is as it folded it; what is read of one index is installed in no other, an index being known by the commit that made it; a merge compares the segments it merged and keeps that an entity is gone unless the oldest is in it; a build catches up in the commit that installs it (2026-12-03; stage 4's third model) | The design had the watermark alone. By the model (`folding.rs`, about 870,000 states, each rule removed): a fold that takes out what was written since loses it in four steps; one installed in an index built since brings an older word back in six, its watermark the one it read; two merges with a segment in common bring one back in thirteen; a merge that forgets a deletion in eleven. This is index trees as they are kept; across a recovery each install is a commit, whole or not | None foreseen |
 | A running backup is a read whose slot is kept, and not a retained root (2026-12-04; the last of what stage 4 asked of the models) | The design had it take a durable pin. One whose process dies holds the file's space until somebody finds it, which is the reason a staged value's extents are leased and not reserved. A kept slot is a reader that is never expired, which `reclaim.rs` has among its runs (a reader behind may be expired at any time, or never), and goes with its process's lock, as `readers` has every slot do. It is marked by the word every slot has for when its lease began, set to the end of time (`readers::KEPT`), so the slot's layout is as it was; a writer that gives a pending slot stores when it gave by a swap from the time it read, and never over the mark, since a slot read pending may be held, or ended and kept, by the time it stores (found in review: a load then a store let a kept reader's swap go between, and the backup was expired); a kept slot given its snapshot never runs out, its reader being in its start. Through the door it is `Db::read_kept`. A named snapshot, if one is ever built, is still a retained root and still in that model | A backup that must go on across a crash of its process |
 | A staged value's sync that fails ends the session, as any sync of the data file does (2026-12-03) | It is told to the filler's descriptor once, which is the one its process takes checkpoints through: the next checkpoint would be told nothing of a page it rests on | A descriptor of its own for each fill, which does not help the pages of others it was told of |
@@ -732,6 +865,7 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 | A maintenance commit says so by an operation of its own, tag 12, which replay does nothing for, and the feed gives it with every range the commit changed; the format's version is 6 (2026-12-04; stage 4, `docs/design.md`'s Maintenance commits) | A flag in the commit record's header would change the bytes of every commit for what few commits say; an operation is a byte where it is said. The ranges stay because the flag is a promise about meaning, and only a watch of what an exact index answers may act on it: one of the segments, or of a vector index, is stale by the fold as by any commit. Nothing holds the write to it, as nothing can short of answering every query twice: the rebuild check is what earns it. No model: it adds no ordering, and the folding model (`folding.rs`) is what says a fold and a merge change no answer | A commit that maintains one index and changes what another means; then the flag names its trees |
 | The door stages a value a piece at a time and links it, and a value let go unlinked gives its lease back (2026-12-04; stage 4) | `Db::stage`, `Staged::fill`, `Staged::seal` and `Tx::link` are the kernel's lease, fill, sealed and link, with what a caller would otherwise get wrong taken from it: whole pages written as they are made and the rest held, a length held to, a value short enough for a cell put, and a lease ended by its value being let go. A lease ended inside a write would need the writer lock the write holds, so it is ended as the next value is staged; a database let go gives up its leases with its own lock. `seal` hashes the value read back a piece at a time, so staging a value does not hold it in memory | None foreseen |
 | A read is answered from a page's bytes, and the pages lie in a map: stage 5 builds the mapped door design.md's Reading in place describes, in steps, a page searched in its bytes and not turned into rows first, then the map in place of `pread` with each page copied out of it, both before any speed is recorded, and kernels that search the map in place only if the record asks for them (2026-12-04; stage 5) | A point read through the door, shaped as `baseline.point-read` (a million rows, 48-byte keys sharing 36, values of 100 bytes), took 78 µs at the median inside one snapshot and 343 µs with one begun around each; LMDB, read minutes apart on the same machine and load, took 1.5 µs and 3.5 µs. `pread` was half a percent of the time. The rest was the tree turning every page on the path into rows (`tree::Db::load`): each key concatenated from the page's prefix into an allocation of its own, each value copied, all dropped after the one row is found. Searching a page where it lies is a logarithm of its entries in comparisons and one copy of the answer, and no choice of where the bytes come from stands in for it, so it comes first. After it, `pread` is still the floor: a warm 4 KiB `pread` took 1.1 to 1.3 µs on that machine, and a read of three or four levels makes that many, past LMDB's whole read; a map makes none and copies nothing. A page cache of the process's own over `pread` was weighed and not taken: it holds each page twice, the system's copy and ours, and has its own eviction to tune, for what the map already is. With the map a cut is refused on Windows while any process has the file mapped, and space is given back there by punching, which `os.punch-hole-under-map.windows` holds; a cut refused is no error (`Hold::give_back`). The readings were taken with a scratch program, not recorded: stage 5's records are the measure. What the map costs, which `pread` does not: (1) a read that fails is a signal and not an error (SIGBUS on Linux and macOS, an in-page exception on Windows), made an error by a handler of each system's and an exception table, the most unsafe code the kernel will have, and a path the simulator cannot take, so it is held by probes and by faults injected below the file system; (2) the bytes can change under a reader, so nothing holds a reference into the map, and a structural value is read once and used from the copy; (3) on Windows a mapped file is not cut short, a view is not promised coherent with `WriteFile` (a probe says whether writes there go through a view, which design.md's no writable map forbids), and mapping in sections as the file grows is unverified; (4) past memory the system chooses what to evict, a read that faults blocks with no way to overlap it, and each eviction shoots down every core's TLB, so that `pread`, slower in memory, can be faster out of it (Crotty, Leis and Pavlo, Are You Sure You Want to Use MMAP in Your DBMS?, CIDR 2022); (5) each process faults each page in once, its resident size counts what it maps, and a 32-bit process cannot reserve the range, where `pread` stays. (2) is paid only where a read is in place, and none is at first: the store already copies each page it reads into bytes of its own (`Store::page`, through `File::copy_out`), so the map is a `File` whose `copy_out` copies from it, the store, the tree and the format's readers stay as they are, and what is new is the handler around that copy and the reservation. A 4 KiB copy out of the map took 0.4 to 0.5 µs against 1.4 µs at best for a `pread` of it read beside it, and touching it in place 15 ns. A read three or four levels deep that copies each page is 1.6 to 2 µs, about LMDB's whole read, less what the snapshot keeps of the levels above. So kernels that search a branch or a leaf and compare a key in the map are built only if `speed.reads-no-slower` misses with copies, and then with a check that they and the format's readers agree on every page: they are a second reader of the format, kept for as long as the kernel is | Reads in place over `pread` reading no slower than LMDB's baselines on all three systems. Then the map is not built, design.md's Reading in place says reads are copies, and the two `os.punch-hole-under-map` claims are withdrawn. Or a reading past memory where the map is slower than `pread`; then both are kept, and which is used is chosen at open by the file's size against what the machine has |
+| A page searched in its bytes is first held whole to what turning it into rows holds it to, and a page whose keys or separators are not in order is refused by both (2026-12-06; stage 5, building the search, and its review) | A search touches a logarithm of a page's entries, and turning the page into rows touched all of them: each cell held within the page, each value that lies elsewhere held within the file, each key that lies in part elsewhere read and held to its hash. A search that held only what it touched would answer from a page that read as rows is refused, so the search holds the page as the rows do, in their order, before it searches, and is held to them on every bit of a branch and two leaves flipped and sealed again, and on pages written by hand. Neither held the keys to their order: the rows' binary search and the page's would answer differently from a page out of order, each from bytes no writer writes, so both now refuse it (`Malformed::Reserved`), the fence of a branch excepted, which no search looks at. The hold is a pass over the page at every read: a key its cell holds whole is compared where it lies, and one that lies in part elsewhere is read once, into an allocation of its own, held to its hash and kept until the key after it is held to come after it; the rows were a pass with an allocation for every key and value | A reading where holding each page at every read is what keeps a point read slower than LMDB's: then a page is held once, when the store first believes it, and searched without the pass after |
 | A link is an operation of its own, naming where a value lies, its length and its hash; its commit claims the extent from what was held out for the lease, and the lease ends in the turn that publishes it; a replay holds out everything a link of its tail names, and claims each as it comes (2026-12-04; stage 4) | What `staging.rs` and `linking.rs` model, built: a replay that kept nothing back gave a commit before a link the extent the value lay in, read as damaged after (`a_replay_gives_no_commit_what_a_link_ahead_names`, past the end and in what was free); a writer that dies at every call of a link leaves the value linked whole, or free once its lease is ended. The record carries no bytes: a link of 300 KB is under 200 bytes of journal | None foreseen |
 | A checkpoint is published only by a process of the session, and only if no epoch has begun since its record was appended (2026-12-03; found in writing the row above) | The turn that published looked at nothing: a process a recovery had expired published its checkpoint over the recovered session (`a_process_a_recovery_expired_publishes_no_checkpoint`), and nothing had held its pages since. By the model, published across an epoch it is none, and the journal trimmed on its word | None foreseen |
 | Replay is logical and checked by a content hash, not bit for bit | Bit-exact replay would make page layout part of the format, every fix to the tree a format change, and a crash followed by an update unopenable | None foreseen |

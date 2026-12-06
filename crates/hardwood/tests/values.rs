@@ -225,3 +225,33 @@ fn a_sealed_value_is_linked_once() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// More values longer than a journal record holds than there are leases, put in one write, and bytes as long appended
+/// in another: each read as it was put, and again once the database is opened again.
+#[test]
+fn values_longer_than_a_record_are_put_and_appended_inside_a_write() {
+    let dir = fresh("long");
+    let db = Db::open(&dir).expect("it opens");
+    let values: Vec<Vec<u8>> = (0..LEASES as u64 + 4).map(|n| bytes(100 + n, (1 << 20) + 4096 * n as usize)).collect();
+    db.write(|tx| {
+        for (n, value) in values.iter().enumerate() {
+            tx.put(b"t", format!("long{n:03}").as_bytes(), value)?;
+        }
+        Ok::<_, Error>(())
+    })
+    .expect("they are put");
+    let more = bytes(7, 3 << 20);
+    db.write(|tx| tx.append(b"t", b"long000", &more)).expect("they are appended");
+    let mut first = values[0].clone();
+    first.extend_from_slice(&more);
+    assert!(read(&db, b"long000") == Some(first.clone()));
+    for (n, value) in values.iter().enumerate().skip(1) {
+        assert!(read(&db, format!("long{n:03}").as_bytes()).as_ref() == Some(value), "{n}");
+    }
+    drop(db);
+    let db = Db::open(&dir).expect("it opens again");
+    assert!(read(&db, b"long000") == Some(first), "once opened again");
+    assert!(read(&db, b"long067").as_ref() == values.get(67), "once opened again");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

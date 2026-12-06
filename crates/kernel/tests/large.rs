@@ -75,12 +75,15 @@ fn a_transaction_larger_than_a_record_is_parts_and_then_its_commit() {
     assert_eq!(rows(&mut opened), written);
 }
 
+/// An operation no record holds is refused, and nothing of it is journaled. A value no record holds is linked
+/// (`Db::put`), so the operation is one whose key no record holds.
 #[test]
 fn an_operation_no_record_holds_is_refused_and_nothing_is_written() {
     let machine = Machine::new();
     let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
     let before = kinds(&machine);
-    assert_eq!(large(&mut hold, 1, Record::MOST), Err(Error::TooLarge));
+    let refused = hold.transact(|db| db.put(b"t", &vec![1; Record::MOST], b"v"));
+    assert_eq!(refused.map(|(seq, _)| seq), Err(Error::TooLarge));
     assert_eq!(kinds(&machine), before);
     assert!(!hold.lock_file().state().in_progress);
     // One that just fits is committed.

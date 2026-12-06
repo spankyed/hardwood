@@ -57,6 +57,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use core::ops::Bound;
 
 use hardwood_format::branch::{self, Branch, Child};
@@ -65,7 +66,7 @@ pub use hardwood_format::catalog::{Field, Layout};
 use hardwood_format::file::Database;
 use hardwood_format::hash::{Blake3, CHUNK, Hash128};
 use hardwood_format::head::{self, Head, Run};
-use hardwood_format::journal::{Extents, Op};
+use hardwood_format::journal::{Extents, Op, Record};
 use hardwood_format::leaf::{self, Cell, Leaf, Limits, Part, Spill};
 use hardwood_format::page::{self, Kind};
 use hardwood_format::seq::Seq;
@@ -78,10 +79,24 @@ mod load;
 use crate::store::{self, Kept, Store};
 use crate::system::File;
 use crate::tracked::Ranges;
-pub use load::Load;
+pub use load::{LOAD_EXTENT, Load};
 
 /// Bytes: a key, a value or a tree's name.
 pub type Bytes = Vec<u8>;
+
+/// A key of a page as [`Db::held`] holds it: what its cell holds, and all of it after the page's prefix where it lies
+/// in part elsewhere, read once.
+struct Held<'a> {
+    here: &'a [u8],
+    whole: Option<Bytes>,
+}
+
+impl Held<'_> {
+    /// All of the key after the page's prefix.
+    fn bytes(&self) -> &[u8] {
+        self.whole.as_deref().unwrap_or(self.here)
+    }
+}
 
 /// The keys from one bound to another.
 pub type Range = (Bound<Bytes>, Bound<Bytes>);
@@ -440,6 +455,10 @@ struct Write {
     read: Vec<u64>,
     /// Pages of the commit before that its spills stopped using as they wrote, and not by changing them.
     passed: Vec<Extent>,
+    /// The extents it took for what its record is to name: trees built aside inside it ([`Db::load_inside`]) and values
+    /// too long for a record ([`Db::put`]). Its own, as what it spilled is, and the tree's once a plant or a link it
+    /// commits names them.
+    taken: Vec<Extent>,
 }
 
 /// What a write was when a mark was set: its trees, and how much it had done, spilled, read and passed.
@@ -727,6 +746,8 @@ pub struct Db<F: File> {
     abandoned: bool,
     /// How many bytes have been brought into memory, put or read there, since what a write has was last counted.
     brought: usize,
+    /// Whether a sync of what a load inside a write filled failed, and no one has been told ([`Db::sync_failed`]).
+    sync_failed: bool,
 }
 
 /// Where a commit's pages go. They are counted first, since the smallest free extent that holds them all is
@@ -779,6 +800,23 @@ struct Left {
     dropped: Vec<(Child, u8)>,
     /// The pages the write spilled that its trees still reach.
     live: BTreeSet<u64>,
+}
+
+/// What a write took of its own that no plant or link it does names, in extents some of which are of no pages.
+fn unnamed(write: &Write, size: u64) -> Vec<Extent> {
+    let mut planted: Vec<Extent> = write.done.iter().flat_map(|done| named(done, size)).collect();
+    planted.sort_unstable();
+    // What lies between what is named of each, some of it none.
+    let mut left = Vec::new();
+    for &(first, pages) in &write.taken {
+        let (mut at, end) = (first, first + pages);
+        for &(named, many) in &planted {
+            left.push((at, named.clamp(at, end) - at));
+            at = (named + many).clamp(at, end);
+        }
+        left.push((at, end - at));
+    }
+    left
 }
 
 /// How many bytes the rows of a leaf are.
@@ -953,6 +991,7 @@ impl<F: File> Db<F> {
             tracking: None,
             abandoned: false,
             brought: 0,
+            sync_failed: false,
         })
     }
 
@@ -981,6 +1020,7 @@ impl<F: File> Db<F> {
             tracking: None,
             abandoned: false,
             brought: 0,
+            sync_failed: false,
         })
     }
 
@@ -1067,6 +1107,7 @@ impl<F: File> Db<F> {
             spilled: Vec::new(),
             read: Vec::new(),
             passed: Vec::new(),
+            taken: Vec::new(),
         });
         Ok(())
     }
@@ -1162,8 +1203,9 @@ impl<F: File> Db<F> {
     /// [`Error::NoWrite`] if none is open.
     pub fn abort(&mut self) -> Result<(), Error> {
         let write = self.write.take().ok_or(Error::NoWrite)?;
-        // What it spilled is its own, and nothing else knows of it.
+        // What it spilled and took for its record to name is its own, and nothing else knows of it.
         write.spilled.iter().for_each(|page| self.space.give((*page, 1)));
+        write.taken.iter().for_each(|extent| self.space.give(*extent));
         Ok(())
     }
 
@@ -1192,6 +1234,50 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn spilled_pages(&self) -> &[u64] {
         self.write.as_ref().map_or(&[], |write| &write.spilled)
+    }
+
+    /// The extents the write that is open took for what its record is to name, trees built aside inside it
+    /// ([`Db::load_inside`]) and values too long for a record ([`Db::put`]): its own, as what it spilled is. None
+    /// outside one.
+    #[must_use]
+    pub fn taken(&self) -> &[Extent] {
+        self.write.as_ref().map_or(&[], |write| &write.taken)
+    }
+
+    /// Take `pages` pages one after another for the write that is open, as its own, for its record to name: from the
+    /// lowest free extent that holds them, or the end of the file.
+    fn take_own(&mut self, pages: u64) -> Result<u64, Error> {
+        if self.write.is_none() {
+            return Err(Error::NoWrite);
+        }
+        let first = match self.space.take_lowest(pages) {
+            Some(first) => first,
+            None => self.store.take(pages)?.get(),
+        };
+        self.write.as_mut().expect("it is open").taken.push((first, pages));
+        Ok(first)
+    }
+
+    /// Write a value too long for a record into pages of the write's own, sync them and read them back: what it is
+    /// linked as, so that its record names where it lies and holds none of it.
+    fn staged(&mut self, value: &[u8]) -> Result<Spill, Error> {
+        let (size, len) = (self.store.page_size() as u64, value.len() as u64);
+        let page = PageNumber::new(self.take_own(len.div_ceil(size))?).ok_or(FULL)?;
+        self.store.write_spilled(page, value)?;
+        if let Err(refused) = self.store.sync() {
+            self.sync_failed = true;
+            return Err(refused.into());
+        }
+        let spill = Spill { len, page, hash: Blake3::of(value), head: false };
+        // Its last page was written whole, zeros past it, so the hash of what is read back holds all of it.
+        self.spilled(&spill)?;
+        Ok(spill)
+    }
+
+    /// Whether a sync of what a load inside a write filled failed since this was last asked: the session's to end, as
+    /// any failed sync of the data file ends it, since the system may have marked pages clean that it did not write.
+    pub fn sync_failed(&mut self) -> bool {
+        core::mem::take(&mut self.sync_failed)
     }
 
     fn commit_at(&self, at: At) -> Result<Commit, Error> {
@@ -1320,18 +1406,28 @@ impl<F: File> Db<F> {
                         }
                         None => Value::Here(cell.value.here.to_vec()),
                     };
-                    rows.push((self.whole(leaf.prefix(), &cell.key)?, value));
+                    let key = self.whole(leaf.prefix(), &cell.key)?;
+                    // Keys out of order are a page no writer writes, and no search of it is to be answered.
+                    if rows.last().is_some_and(|(before, _): &Row| *before >= key) {
+                        return Err(Error::NotTheTree(Malformed::Reserved));
+                    }
+                    rows.push((key, value));
                 }
                 self.brought += bytes_of(&rows).max(bytes.len());
                 Ok(Node::Leaf(Rc::new(rows), vec![child.page]))
             }
             (Kind::Branch, 2..) => {
                 let branch = Branch::open(&bytes)?;
-                let mut entries = Vec::with_capacity(branch.len());
+                let mut entries: Vec<(Bytes, Node)> = Vec::with_capacity(branch.len());
                 for entry in branch.entries() {
                     let entry = entry?;
                     let under = Under::new(entry.child, entry.summary);
-                    entries.push((self.whole(branch.prefix(), &entry.key)?, Node::Page(under)));
+                    let separator = self.whole(branch.prefix(), &entry.key)?;
+                    // The first is the fence, which a search does not look at; the rest are in order.
+                    if entries.len() > 1 && entries[entries.len() - 1].0 >= separator {
+                        return Err(Error::NotTheTree(Malformed::Reserved));
+                    }
+                    entries.push((separator, Node::Page(under)));
                 }
                 self.brought += bytes.len();
                 Ok(Node::Branch(Rc::new(entries), vec![child.page]))
@@ -1348,16 +1444,141 @@ impl<F: File> Db<F> {
 
     fn get_in(&mut self, node: &Node, level: u8, key: &[u8]) -> Result<Option<Bytes>, Error> {
         match node {
-            Node::Page(child) => {
-                let node = self.load(child, level)?;
-                self.get_in(&node, level, key)
-            }
+            Node::Page(child) => self.get_on_page(child, level, key),
             Node::Leaf(rows, _) => {
                 let found = rows.binary_search_by(|(held, _)| held.as_slice().cmp(key)).ok();
                 found.map(|at| self.value(&rows[at].1)).transpose()
             }
             Node::Branch(entries, _) if entries.is_empty() => Ok(None),
             Node::Branch(entries, _) => self.get_in(&entries[Self::under(entries, key)].1, level - 1, key),
+        }
+    }
+
+    /// What is under `key` in the page `child` and those under it, each searched in its bytes and not turned into rows:
+    /// a branch's separators and a leaf's keys compared where they lie, and only the value found copied out. Each page
+    /// is first held to what [`Db::load`] holds it to, so that it is refused exactly where turning it into rows is.
+    fn get_on_page(&mut self, child: &Child, level: u8, key: &[u8]) -> Result<Option<Bytes>, Error> {
+        let (mut child, mut level) = (*child, level);
+        loop {
+            let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
+            match (page::Header::read(&bytes)?.kind, level) {
+                (Kind::Leaf, 1) => {
+                    let leaf = Leaf::open(&bytes)?;
+                    self.believe_leaf(&leaf)?;
+                    let (at, found) =
+                        self.search(leaf.len(), |db, nth| db.order(leaf.prefix(), &leaf.cell(nth)?.key, key))?;
+                    if !found {
+                        return Ok(None);
+                    }
+                    // Where a value that lies elsewhere lies was held with the leaf.
+                    let value = leaf.cell(at)?.value;
+                    return match value.rest {
+                        Some(rest) => self.spilled(&rest).map(Some),
+                        None => Ok(Some(value.here.to_vec())),
+                    };
+                }
+                (Kind::Branch, 2..) => {
+                    let branch = Branch::open(&bytes)?;
+                    self.believe_branch(&branch)?;
+                    if branch.is_empty() {
+                        return Ok(None);
+                    }
+                    // The last entry whose separator is not past the key, and the first if none is: the first's
+                    // separator is the branch's fence, and not looked at.
+                    let (past, _) = self.search(branch.len() - 1, |db, nth| {
+                        let order = db.order(branch.prefix(), &branch.entry(nth + 1)?.key, key)?;
+                        Ok(if order == Ordering::Equal { Ordering::Less } else { order })
+                    })?;
+                    child = branch.entry(past)?.child;
+                    level -= 1;
+                }
+                (Kind::Leaf, _) | (Kind::Head, 2..) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
+                (Kind::Branch | Kind::Head, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
+            }
+        }
+    }
+
+    /// Hold a leaf to what turning it into rows holds it to, and refuse what that refuses, in its order: each cell to
+    /// the page, the pages a value lies in elsewhere to the file, and the rest of a key that lies elsewhere read and
+    /// held to its hash. Each key is read once, and kept until the one after it is held to come after it.
+    fn believe_leaf(&mut self, leaf: &Leaf<'_>) -> Result<(), Error> {
+        let size = self.store.page_size() as u64;
+        let mut before: Option<Held<'_>> = None;
+        for cell in leaf.cells() {
+            let cell = cell?;
+            if let Some(rest) = cell.value.rest {
+                self.store.holds(rest.page, if rest.head { size } else { rest.len })?;
+            }
+            let key = self.held(&cell.key)?;
+            if before.is_some_and(|before| before.bytes() >= key.bytes()) {
+                return Err(Error::NotTheTree(Malformed::Reserved));
+            }
+            before = Some(key);
+        }
+        Ok(())
+    }
+
+    /// Hold a branch to what turning it into entries holds it to, as [`Db::believe_leaf`] a leaf: each entry to the
+    /// page, and the rest of a separator that lies elsewhere read and held to its hash.
+    fn believe_branch(&mut self, branch: &Branch<'_>) -> Result<(), Error> {
+        let mut before: Option<Held<'_>> = None;
+        for (nth, entry) in branch.entries().enumerate() {
+            let entry = entry?;
+            let key = self.held(&entry.key)?;
+            if before.is_some_and(|before| before.bytes() >= key.bytes()) {
+                return Err(Error::NotTheTree(Malformed::Reserved));
+            }
+            // The first is the fence, which a search does not look at.
+            before = (nth > 0).then_some(key);
+        }
+        Ok(())
+    }
+
+    /// A key of a page as a hold has it, after the page's prefix: what its cell holds, and all of it if it lies in
+    /// part elsewhere, read and held to its hash.
+    fn held<'a>(&mut self, key: &Part<'a>) -> Result<Held<'a>, Error> {
+        let whole = match &key.rest {
+            Some(rest) => Some([key.here, &self.spilled(rest)?].concat()),
+            None => None,
+        };
+        Ok(Held { here: key.here, whole })
+    }
+
+    /// Where among `len` things in order a key goes, by `order` of the one with `nth` before it against the key: the
+    /// number of those before it, and whether one is it.
+    fn search(
+        &mut self,
+        len: usize,
+        mut order: impl FnMut(&mut Self, usize) -> Result<Ordering, Error>,
+    ) -> Result<(usize, bool), Error> {
+        let (mut low, mut high) = (0, len);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match order(self, middle)? {
+                Ordering::Less => low = middle + 1,
+                Ordering::Greater => high = middle,
+                Ordering::Equal => return Ok((middle, true)),
+            }
+        }
+        Ok((low, false))
+    }
+
+    /// How a key as a page has it, after the page's `prefix`, is ordered against `key`: the bytes past what the cell
+    /// holds are read only if all before them are the key's.
+    fn order(&mut self, prefix: &[u8], part: &Part<'_>, key: &[u8]) -> Result<Ordering, Error> {
+        let mut left = key;
+        for held in [prefix, part.here] {
+            let common = held.len().min(left.len());
+            match held[..common].cmp(&left[..common]) {
+                Ordering::Equal if left.len() < held.len() => return Ok(Ordering::Greater),
+                Ordering::Equal => left = &left[held.len()..],
+                order => return Ok(order),
+            }
+        }
+        match &part.rest {
+            None if left.is_empty() => Ok(Ordering::Equal),
+            None => Ok(Ordering::Less),
+            Some(rest) => Ok(self.spilled(rest)?.as_slice().cmp(left)),
         }
     }
 
@@ -2336,13 +2557,24 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
-    /// Put a value under a key, over whatever is there. Whether the key was there.
+    /// Put a value under a key, over whatever is there. Whether the key was there. One whose put no journal record
+    /// holds ([`Record::OPS`]) is written now into pages of the write's own, synced, read back and linked
+    /// ([`Db::link`]), so that the record names where it lies; the sync is of the data file, and one that fails is the
+    /// session's to end ([`Db::sync_failed`]).
     ///
     /// # Errors
     ///
     /// [`Error::NoWrite`]; [`Error::ValueLacksField`] if the value is too short for a field the tree keeps a
-    /// summary of; and what reading a page can answer. The write is then as it was.
+    /// summary of; and what reading a page can answer. The write is then as it was, but for pages a long value was
+    /// written into, which are the write's until it ends. A long value is answered as well what the store refuses as
+    /// it is written, synced and read back.
     pub fn put(&mut self, tree: &[u8], key: &[u8], value: &[u8]) -> Result<bool, Error> {
+        // One no record holds is linked from pages of the write's own, written, synced and read back now. Refused, the
+        // pages are the write's until it ends.
+        if (Op::Put { tree, key, value }).bytes() > Record::OPS {
+            let spill = self.staged(value)?;
+            return self.link(tree, key, spill);
+        }
         // A tree is made by what is put into it, and only once the put is done.
         let was = self.changing(tree, true, |db, held| {
             if !held.takes(value.len() as u64) {
@@ -2363,13 +2595,31 @@ impl<F: File> Db<F> {
     /// which makes the tree if there is none. Whether the key was there. A value longer than a cell holds is grown: the
     /// runs it lies in stay where they are, and at the commit what is new is written after a copy of its last page, with
     /// a head that lists its runs and keeps its hash before its last chunk (`format::head`). So an append writes what it
-    /// adds, a page and a head, and the runs it merges, whatever the length of the value.
+    /// adds, a page and a head, and the runs it merges, whatever the length of the value. What no journal record holds
+    /// is added a record's worth at a time, all of it or, refused, none.
     ///
     /// # Errors
     ///
     /// As [`Db::put`]; and [`Error::NotTheTree`] if what the value hashes to on from where it lies is not what its cell
     /// says. The write is then as it was.
     pub fn append(&mut self, tree: &[u8], key: &[u8], bytes: &[u8]) -> Result<bool, Error> {
+        // What no record holds is added a record's worth at a time, which is the same as adding it at once.
+        let most = Record::OPS.saturating_sub(Op::Append { tree, key, bytes: &[] }.bytes());
+        if bytes.len() > most && most > 0 {
+            let mark = self.savepoint()?;
+            let mut chunks = bytes.chunks(most);
+            let appended = chunks
+                .try_fold(None, |was, chunk| self.append_one(tree, key, chunk).map(|now| Some(was.unwrap_or(now))));
+            match appended {
+                Ok(_) => self.release(mark)?,
+                Err(_) => self.rollback(mark)?,
+            }
+            return appended.map(|was| was.unwrap_or(false));
+        }
+        self.append_one(tree, key, bytes)
+    }
+
+    fn append_one(&mut self, tree: &[u8], key: &[u8], bytes: &[u8]) -> Result<bool, Error> {
         let was = self.changing(tree, true, |db, held| {
             let (height, layout) = (held.height.max(1), held.layout);
             let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
@@ -3647,8 +3897,11 @@ impl<F: File> Db<F> {
             .chain(plan.passed)
             .chain(write.passed.iter().copied())
             .for_each(|run| self.space.queue(number, run));
-        // What the write spilled and no longer reaches was never known to anyone else: it is free now.
+        // What the write spilled and no longer reaches was never known to anyone else: it is free now. So is what it
+        // took of its own and names in no plant or link; what a plant names is had as a tree of the commit before is,
+        // and what a link names and no longer reaches was given back above.
         write.spilled.iter().filter(|page| !live.contains(page)).for_each(|page| self.space.give((*page, 1)));
+        unnamed(write, size).into_iter().for_each(|extent| self.space.give(extent));
         self.dropped.extend(dropped.into_iter().map(|(child, level)| (number, child, level)));
         // What the commit before said of the space is no longer what is so: its pages wait as any it stopped using.
         if let Some(was) = before.space {
@@ -3833,8 +4086,83 @@ mod tests {
         }
     }
 
+    /// A file in memory that, once told to, keeps every write of more than a page with one byte of it changed.
+    struct Garbling {
+        file: Memory,
+        armed: alloc::rc::Rc<core::cell::Cell<bool>>,
+    }
+
+    impl File for Garbling {
+        fn len(&self) -> u64 {
+            self.file.len()
+        }
+
+        fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+            self.file.copy_out(at, into)
+        }
+
+        fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+            let mut kept = bytes.to_vec();
+            if self.armed.get() && kept.len() > 4096 {
+                kept[100] ^= 1;
+            }
+            self.file.write(at, &kept)
+        }
+
+        fn grow(&mut self, len: u64) -> Result<(), Fault> {
+            self.file.grow(len)
+        }
+
+        fn sync(&mut self) -> Result<(), Fault> {
+            self.file.sync()
+        }
+    }
+
+    /// A value too long for a record is read back once it is synced: one the file did not keep as it was written is
+    /// refused, and nothing of it is linked.
+    #[test]
+    fn a_long_value_the_file_did_not_keep_is_refused() {
+        let armed = alloc::rc::Rc::new(core::cell::Cell::new(false));
+        let file = Garbling { file: Memory::default(), armed: alloc::rc::Rc::clone(&armed) };
+        let mut db = Db::create(file, 4096, *b"a database's own").expect("it is made");
+        db.begin().expect("no write is open");
+        db.put(b"t", b"short", b"v").expect("it is put");
+        armed.set(true);
+        assert_eq!(db.put(b"t", b"long", &vec![7; 2 << 20]), Err(Error::NotTheTree(Malformed::Reserved)));
+        assert_eq!(db.get(At::Writing, b"t", b"long"), Ok(None));
+    }
+
+    /// A value too long for a record, put with no write open, is refused, and takes no page: the file does not grow.
+    #[test]
+    fn a_long_value_put_with_no_write_open_is_refused() {
+        let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
+        let end = db.store.end();
+        assert_eq!(db.put(b"t", b"long", &vec![7; 2 << 20]), Err(Error::NoWrite));
+        assert_eq!(db.store.end(), end);
+    }
+
+    /// Bytes appended a record's worth at a time leave no mark of their own: the next mark is numbered as if none were
+    /// set.
+    #[test]
+    fn bytes_appended_a_record_s_worth_at_a_time_leave_no_mark() {
+        let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
+        db.begin().expect("no write is open");
+        assert_eq!(db.append(b"t", b"k", &vec![7; 3 << 20]), Ok(false));
+        assert_eq!(db.savepoint(), Ok(1));
+    }
+
+    /// Bytes appended under a key no record holds with nothing beside it are appended whole, as under any key.
+    #[test]
+    fn bytes_appended_under_a_key_no_record_holds_are_appended() {
+        let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
+        db.begin().expect("no write is open");
+        let key = vec![1; Record::OPS];
+        assert_eq!(db.append(b"t", &key, b"bytes"), Ok(false));
+        assert_eq!(db.get(At::Writing, b"t", &key), Ok(Some(b"bytes".to_vec())));
+    }
+
     /// The entries of a root that is a branch, read from the file, and the level under it.
-    fn entries_of(db: &mut Db<Memory>, root: &Child, height: u8) -> (Vec<(Bytes, Node)>, u8) {
+    fn entries_of<F: File>(db: &mut Db<F>, root: &Child, height: u8) -> (Vec<(Bytes, Node)>, u8) {
         let Node::Branch(entries, _) = db.load(root, height).expect("it is read") else { panic!("it is a branch") };
         (entries.to_vec(), height - 1)
     }
@@ -4420,5 +4748,280 @@ mod tests {
         assert_eq!(in_memory(&branch), 4096 + 5100);
         let above = Node::Branch(Rc::new(vec![(Vec::new(), branch), (vec![3], page)]), Vec::new());
         assert_eq!(in_memory(&above), 2 * 4096 + 5100);
+    }
+
+    /// A database whose tree `t` holds each of `keys` under [`value_of`] it and `more` bytes after, committed: what
+    /// is read of it is read from its pages.
+    fn committed_with(keys: &[Bytes], more: usize) -> Db<Memory> {
+        let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
+        db.begin().expect("no write is open");
+        for key in keys {
+            db.put(b"t", key, &[value_of(key), vec![7; more]].concat()).expect("it is put");
+        }
+        db.commit().expect("it is committed");
+        db
+    }
+
+    fn value_of(key: &[u8]) -> Bytes {
+        Blake3::of(key).to_vec()
+    }
+
+    /// Each key is found, with what was put under it, and none beside it is: one byte shorter or longer, its last byte
+    /// one less or one more, and, of the first and the last, every key it begins with.
+    fn each_is_found_and_none_beside(db: &mut Db<Memory>, keys: &[Bytes], more: usize) {
+        let held: BTreeSet<&Bytes> = keys.iter().collect();
+        let ends = [&keys[0], &keys[keys.len() - 1]];
+        for key in keys {
+            let mut beside = vec![key.clone(), [key.as_slice(), &[0]].concat(), key[..key.len() - 1].to_vec()];
+            for last in [key[key.len() - 1].wrapping_sub(1), key[key.len() - 1].wrapping_add(1)] {
+                beside.push([&key[..key.len() - 1], &[last]].concat());
+            }
+            if ends.contains(&key) {
+                beside.extend((0..key.len()).map(|len| key[..len].to_vec()));
+            }
+            for probe in beside {
+                let expected = held.contains(&probe).then(|| [value_of(&probe), vec![7; more]].concat());
+                assert_eq!(db.get(At::Newest, b"t", &probe), Ok(expected), "{probe:?}");
+            }
+        }
+    }
+
+    /// Keys that share a long prefix, which a leaf keeps once, are read from the page where they lie: a key the
+    /// prefix begins with, or that leaves it before its end, is none of them.
+    #[test]
+    fn keys_that_share_a_prefix_are_searched_where_they_lie() {
+        let head = b"a prefix every key of the leaf shares, kept once/";
+        let keys: Vec<Bytes> = (0..300_u16).map(|n| [head.as_slice(), &n.to_be_bytes()].concat()).collect();
+        let mut db = committed_with(&keys, 0);
+        each_is_found_and_none_beside(&mut db, &keys, 0);
+    }
+
+    /// Keys longer than a cell holds, the same as far as the cell holds them and different only in what lies in pages
+    /// of their own: each is found by what lies there, read only once all before it is the key's.
+    #[test]
+    fn keys_that_differ_only_past_what_a_cell_holds_are_searched_by_what_lies_elsewhere() {
+        let limit = Limits::of(4096).key;
+        let keys: Vec<Bytes> = (0..40_u8).map(|n| [vec![b'k'; limit + 10], vec![n; 20]].concat()).collect();
+        let mut db = committed_with(&keys, 0);
+        each_is_found_and_none_beside(&mut db, &keys, 0);
+    }
+
+    /// A tree three levels deep or more is searched a page at a time from its root: each key under the separator not
+    /// past it, a separator that is the key included.
+    #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
+    fn a_tree_of_several_levels_is_searched_a_page_at_a_time() {
+        let keys: Vec<Bytes> = (0..5000_u64).map(|n| (n * 3).to_be_bytes().to_vec()).collect();
+        let mut db = committed_with(&keys, 200);
+        let newest = db.commits[db.commits.len() - 1];
+        let tree = db.committed(newest, b"t").expect("it is read").expect("it is there");
+        assert!(tree.height >= 3, "{}", tree.height);
+        each_is_found_and_none_beside(&mut db, &keys, 200);
+    }
+
+    /// A file in memory that a case may change under the database.
+    #[derive(Clone, Default)]
+    struct Shared(Rc<core::cell::RefCell<Memory>>);
+
+    impl File for Shared {
+        fn len(&self) -> u64 {
+            self.0.borrow().len()
+        }
+
+        fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+            self.0.borrow().copy_out(at, into)
+        }
+
+        fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+            self.0.borrow_mut().write(at, bytes)
+        }
+
+        fn grow(&mut self, len: u64) -> Result<(), Fault> {
+            self.0.borrow_mut().grow(len)
+        }
+
+        fn sync(&mut self) -> Result<(), Fault> {
+            Ok(())
+        }
+    }
+
+    /// A tree two levels deep, committed in a file a case may change: 80 short keys, some with values that lie
+    /// elsewhere, and three keys longer than a cell holds. The file, the root, the leaves under it, and the keys.
+    fn searched_tree() -> (Shared, Child, Vec<Child>, Vec<Bytes>) {
+        let file = Shared::default();
+        let mut db = Db::create(file.clone(), 4096, *b"a database's own").expect("it is made");
+        let limit = Limits::of(4096).key;
+        let mut keys: Vec<Bytes> = (0..80_u16).map(|n| [b"row/".as_slice(), &n.to_be_bytes()].concat()).collect();
+        keys.extend((0..3_u8).map(|n| [b"row/9999".as_slice(), &vec![b'x'; limit], &[n]].concat()));
+        db.begin().expect("no write is open");
+        for (n, key) in keys.iter().enumerate() {
+            let value = if n % 9 == 0 || n >= 80 { vec![n as u8; 3000] } else { vec![n as u8; 40] };
+            db.put(b"t", key, &value).expect("it is put");
+        }
+        db.commit().expect("it is committed");
+        let newest = db.commits[db.commits.len() - 1];
+        let tree = db.committed(newest, b"t").expect("it is read").expect("it is there");
+        let Some(Node::Page(root)) = tree.root else { panic!("a tree committed is a page") };
+        assert_eq!(tree.height, 2);
+        let (entries, _) = entries_of(&mut db, &root.child, 2);
+        let leaves = entries.iter().map(|(_, node)| match node {
+            Node::Page(under) => under.child,
+            _ => panic!("a child read from a page is a page"),
+        });
+        (file, root.child, leaves.collect(), keys)
+    }
+
+    /// Every bit of a branch and of two leaves flipped in turn, one with keys and values that lie elsewhere, each page
+    /// sealed again so that the store believes it: a key searched for in the page's bytes is found, not found or
+    /// refused exactly as it is when the page is turned into rows, and never answered from bytes those refuse.
+    #[test]
+    fn a_page_searched_in_its_bytes_answers_and_refuses_as_its_rows_do() {
+        let (file, root, leaves, keys) = searched_tree();
+        let mut probes: Vec<Bytes> = keys.iter().step_by(7).cloned().collect();
+        probes.extend(keys[80..].iter().cloned());
+        probes.extend([b"".to_vec(), b"row/".to_vec(), b"row/0040\0".to_vec(), b"zzz".to_vec()]);
+        let (mut answered, mut refused) = (0, 0);
+        // A refusal may poison the store it was made by: each way of reading has a database of its own, opened again
+        // once it is poisoned.
+        let opened = || Db::open(file.clone()).expect("it is opened");
+        let (mut by_rows, mut by_search) = (opened(), opened());
+        for (child, level) in [(root, 2), (leaves[leaves.len() / 2], 1), (leaves[leaves.len() - 1], 1)] {
+            let at = child.page.get() * 4096;
+            let mut original = vec![0; 4096];
+            file.copy_out(at, &mut original).expect("it is read");
+            for (nth, flip) in (0..4096 * 8).map(|bit| (bit / 8, 1_u8 << (bit % 8))) {
+                let mut page = original.clone();
+                page[nth] ^= flip;
+                let (Ok(checksum), Ok(header)) = (page::seal(&mut page), page::Header::read(&page)) else { continue };
+                file.0.borrow_mut().write(at, &page).expect("it is written");
+                by_rows.forget();
+                by_search.forget();
+                let changed = Child { checksum, stamp: header.stamp, ..child };
+                for probe in &probes {
+                    let rows = by_rows.load(&changed, level).and_then(|node| by_rows.get_in(&node, level, probe));
+                    let searched = by_search.get_on_page(&changed, level, probe);
+                    assert_eq!(searched, rows, "byte {nth}, bit {flip:#x}, level {level}, {probe:?}");
+                    (answered, refused) = if rows.is_ok() { (answered + 1, refused) } else { (answered, refused + 1) };
+                    if by_rows.store.is_poisoned() {
+                        by_rows = opened();
+                    }
+                    if by_search.store.is_poisoned() {
+                        by_search = opened();
+                    }
+                }
+            }
+            file.0.borrow_mut().write(at, &original).expect("it is written");
+        }
+        assert!(answered > 1000 && refused > 1000, "{answered} answered, {refused} refused");
+    }
+
+    /// Pages written by hand, each sealed: keys said twice, separators said twice, a separator and a leaf's one key
+    /// whose rest does not hold its hash, a fence past the separator after it, a key held whole that is all of the
+    /// next key's cell, two keys that lie in part elsewhere whose cells are in order and whose rests are not, and a
+    /// leaf's one cell whose key's rest does not hold its hash and whose value lies past the file. A key searched for
+    /// in each is found, not found or refused exactly as when the page is turned into rows: the first four and the
+    /// last refused, the last as its value is, which is held before its key; the other three answered.
+    #[test]
+    fn a_page_written_by_hand_is_searched_as_its_rows_are() {
+        let (file, _, leaves, _) = searched_tree();
+        let limit = Limits::of(4096).key;
+        let full = vec![b'k'; limit];
+        let mut next = file.len() / 4096;
+        let mut place = |bytes: &[u8]| {
+            let page = PageNumber::new(next).expect("past the header");
+            file.0.borrow_mut().grow((next + 1) * 4096).expect("it grows");
+            file.0.borrow_mut().write(next * 4096, bytes).expect("it is written");
+            next += 1;
+            page
+        };
+        // What a key of `full` goes on with, in a page of its own, zeros past it.
+        let z =
+            Spill { len: 1, page: place(&[b"z".as_slice(), &[0; 4095]].concat()), hash: Blake3::of(b"z"), head: false };
+        let stamp = Seq::new(1, 1);
+        let leaf = |cells: &[Cell<'_>]| {
+            let mut bytes = vec![0; 4096];
+            let mut writer = leaf::Writer::new(&mut bytes, stamp, b"").expect("it begins");
+            cells.iter().for_each(|cell| writer.push(cell).expect("it is held"));
+            writer.finish();
+            bytes
+        };
+        let branch = |separators: &[Part<'_>]| {
+            let mut bytes = vec![0; 4096];
+            let mut writer = branch::Writer::new(&mut bytes, stamp, b"", 0).expect("it begins");
+            for (nth, key) in separators.iter().enumerate() {
+                let entry = branch::Entry { key: *key, child: leaves[nth % leaves.len()], summary: &[] };
+                writer.push(&entry).expect("it is held");
+            }
+            writer.finish();
+            bytes
+        };
+        let value = Part::whole(b"v");
+        let a =
+            Spill { len: 1, page: place(&[b"a".as_slice(), &[0; 4095]].concat()), hash: Blake3::of(b"a"), head: false };
+        let after = [&full[..limit - 1], b"l"].concat();
+        let bad = Spill { hash: [0; 16], ..z };
+        let far = PageNumber::new(1 << 30).expect("past the header");
+        let len = Limits::of(4096).value as u64 + 1;
+        let past = Part { here: b"", rest: Some(Spill { len, page: far, hash: [0; 16], head: false }) };
+        let pages = [
+            (1, leaf(&[Cell { key: Part::whole(b"a"), value }, Cell { key: Part::whole(b"a"), value }]), false, None),
+            (2, branch(&[Part::whole(b""), Part::whole(b"m"), Part::whole(b"m")]), false, None),
+            (2, branch(&[Part::whole(b""), Part { here: &full, rest: Some(bad) }]), false, None),
+            (1, leaf(&[Cell { key: Part { here: &full, rest: Some(bad) }, value }]), false, None),
+            (2, branch(&[Part::whole(b"z"), Part::whole(b"m"), Part::whole(b"q")]), true, None),
+            (
+                1,
+                leaf(&[
+                    Cell { key: Part::whole(&full), value },
+                    Cell { key: Part { here: &full, rest: Some(z) }, value },
+                ]),
+                true,
+                None,
+            ),
+            (
+                1,
+                leaf(&[
+                    Cell { key: Part { here: &full, rest: Some(z) }, value },
+                    Cell { key: Part { here: &after, rest: Some(a) }, value },
+                ]),
+                true,
+                None,
+            ),
+            (1, leaf(&[Cell { key: Part { here: &full, rest: Some(bad) }, value: past }]), false, Some(far)),
+        ];
+        let written: Vec<_> =
+            pages.iter().map(|(level, bytes, answers, past)| (place(bytes), *level, bytes, *answers, *past)).collect();
+        let opened = || Db::open(file.clone()).expect("it is opened");
+        let probes =
+            [b"".to_vec(), b"a".to_vec(), b"m".to_vec(), b"n".to_vec(), b"r".to_vec(), b"zz".to_vec(), full.clone()];
+        let probes = probes.into_iter().chain([
+            [full.as_slice(), b"z"].concat(),
+            [full.as_slice(), b"y"].concat(),
+            [after.as_slice(), b"a"].concat(),
+        ]);
+        for probe in probes {
+            for (page, level, bytes, answers, past) in &written {
+                let header = page::Header::read(bytes).expect("it has one");
+                let child = Child {
+                    page: *page,
+                    checksum: page::checksum(bytes).expect("it is sealed"),
+                    stamp: header.stamp,
+                    ..leaves[0]
+                };
+                let (mut by_rows, mut by_search) = (opened(), opened());
+                let rows = by_rows.load(&child, *level).and_then(|node| by_rows.get_in(&node, *level, &probe));
+                let searched = by_search.get_on_page(&child, *level, &probe);
+                assert_eq!(searched, rows, "page {}, {probe:?}", page.get());
+                assert_eq!(rows.is_ok(), *answers, "page {}, {probe:?}: {rows:?}", page.get());
+                if let Some(past) = past {
+                    assert_eq!(
+                        rows,
+                        Err(Error::Store(store::Error::NoSuchPage(*past))),
+                        "page {}, {probe:?}",
+                        page.get()
+                    );
+                }
+            }
+        }
     }
 }
