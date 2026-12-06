@@ -2455,7 +2455,7 @@ impl<F: File> Db<F> {
     pub fn append(&mut self, tree: &[u8], key: &[u8], bytes: &[u8]) -> Result<bool, Error> {
         // What no record holds is added a record's worth at a time, which is the same as adding it at once.
         let most = Record::OPS.saturating_sub(Op::Append { tree, key, bytes: &[] }.bytes());
-        if bytes.len() > most && most > 0 && self.write.is_some() {
+        if bytes.len() > most && most > 0 {
             let mark = self.savepoint()?;
             let mut chunks = bytes.chunks(most);
             let appended = chunks
@@ -3989,6 +3989,26 @@ mod tests {
         let end = db.store.end();
         assert_eq!(db.put(b"t", b"long", &vec![7; 2 << 20]), Err(Error::NoWrite));
         assert_eq!(db.store.end(), end);
+    }
+
+    /// Bytes appended a record's worth at a time leave no mark of their own: the next mark is numbered as if none were
+    /// set.
+    #[test]
+    fn bytes_appended_a_record_s_worth_at_a_time_leave_no_mark() {
+        let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
+        db.begin().expect("no write is open");
+        assert_eq!(db.append(b"t", b"k", &vec![7; 3 << 20]), Ok(false));
+        assert_eq!(db.savepoint(), Ok(1));
+    }
+
+    /// Bytes appended under a key no record holds with nothing beside it are appended whole, as under any key.
+    #[test]
+    fn bytes_appended_under_a_key_no_record_holds_are_appended() {
+        let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
+        db.begin().expect("no write is open");
+        let key = vec![1; Record::OPS];
+        assert_eq!(db.append(b"t", &key, b"bytes"), Ok(false));
+        assert_eq!(db.get(At::Writing, b"t", &key), Ok(Some(b"bytes".to_vec())));
     }
 
     /// The entries of a root that is a branch, read from the file, and the level under it.

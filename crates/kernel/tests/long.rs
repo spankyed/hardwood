@@ -6,7 +6,10 @@
 
 use std::ops::Bound;
 
+use hardwood_format::PageNumber;
+use hardwood_format::hash::Blake3;
 use hardwood_format::journal::{Kind, Op, Record};
+use hardwood_format::leaf::Spill;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold};
 use hardwood_kernel::journal::{Journal, LEAST};
@@ -90,6 +93,40 @@ fn a_put_no_record_holds_is_linked_from_pages_of_the_write_s_own() {
     all_die(&machine);
     let mut again = Hold::open(machine.process(), WHICH, LEAST).expect("it is replayed");
     assert!(get(&mut again, b"t", b"long") == Some(value), "replayed");
+}
+
+/// How the journal holds what was put under `key` in `tree`: `Some(true)` linked, `Some(false)` put whole in a record.
+fn held_as(machine: &Machine, tree: &[u8], key: &[u8]) -> Option<bool> {
+    let mut process = machine.process();
+    let mut journal = Journal::open(&mut process, WHICH, LEAST).expect("it is found");
+    let mut reading = journal.read();
+    let mut held = None;
+    while let Some((_, record)) = reading.next(&mut process).expect("it is read") {
+        for op in record.ops() {
+            match op {
+                Op::Link { tree: t, key: k, .. } if t == tree && k == key => held = Some(true),
+                Op::Put { tree: t, key: k, .. } if t == tree && k == key => held = Some(false),
+                _ => {}
+            }
+        }
+    }
+    held
+}
+
+/// A put whose op is as long as a record holds is put whole in a record, and one a byte longer is linked: each read
+/// as it was put.
+#[test]
+fn a_put_is_linked_exactly_when_no_record_holds_it() {
+    for more in [0, 1] {
+        let machine = Machine::new();
+        let mut one = made(&machine);
+        let len = Record::OPS - Op::Put { tree: b"t", key: b"k", value: &[] }.bytes() + more;
+        let value = bytes(11, len);
+        assert_eq!(Op::Put { tree: b"t", key: b"k", value: &value }.bytes(), Record::OPS + more);
+        one.transact(|db| db.put(b"t", b"k", &value).map(|_| ())).expect("it is committed");
+        assert_eq!(held_as(&machine, b"t", b"k"), Some(more == 1), "{more} more");
+        assert!(get(&mut one, b"t", b"k") == Some(value), "{more} more");
+    }
 }
 
 /// What a write took for a long value is free once it ends, if nothing it commits links it: put and then taken away,
@@ -222,4 +259,66 @@ fn bytes_no_record_holds_are_appended_a_record_s_worth_at_a_time() {
     assert!(get(&mut again, b"t", b"new") == Some(more), "replayed");
     let all = (Bound::Unbounded, Bound::Unbounded);
     assert_eq!(again.tree().count(At::Newest, b"t", &all), Ok(2));
+}
+
+/// Bytes three times what a record holds, appended to a value by a write that spills what it has in memory as it goes,
+/// its calls to the file refused at each in turn: where the append is refused, nothing of it is added, and the write
+/// goes on to commit the value as it was. A spill that is refused is tried again, and the append goes on.
+#[test]
+fn bytes_no_record_holds_whose_append_is_refused_add_nothing() {
+    let (head, more) = (bytes(8, 5000), bytes(9, LONG));
+    let mut refused = 0;
+    for after in 0.. {
+        let machine = Machine::new();
+        let mut one = made(&machine);
+        one.transact(|db| db.put(b"t", b"grown", &head).map(|_| ())).expect("it is committed");
+        let (mut appended, mut reached) = (Ok(true), true);
+        one.transact(|db| {
+            db.set_bound(0);
+            machine.refuse_after(|name| name == Name::Data, Some(after));
+            appended = db.append(b"t", b"grown", &more);
+            reached = !machine.is_to_refuse();
+            machine.refuse_after(|_| false, None);
+            Ok(())
+        })
+        .expect("it is committed");
+        if !reached {
+            break;
+        }
+        let whole = [head.clone(), more.clone()].concat();
+        let expected = if appended.is_ok() { whole } else { head.clone() };
+        assert!(get(&mut one, b"t", b"grown") == Some(expected), "refused after {after}: {appended:?}");
+        refused += usize::from(appended.is_err());
+    }
+    assert!(refused > 3, "{refused}");
+}
+
+/// A link inside a write of pages it took for a long value and then rolled back past is committed if it names those
+/// pages, and refused if it runs a page past them or starts a page before them, a page no write took or leased.
+#[test]
+fn a_link_inside_a_write_names_no_page_but_what_it_took() {
+    let value = bytes(10, LONG);
+    for (before, past) in [(0, 0), (0, 1), (1, 0)] {
+        let machine = Machine::new();
+        let mut one = made(&machine);
+        let said = one.transact(|db| {
+            let mark = db.savepoint()?;
+            db.put(b"t", b"long", &value)?;
+            db.rollback(mark)?;
+            let (first, pages) = db.taken()[0];
+            let page = PageNumber::new(first - before).expect("past the header");
+            let (len, hash) = match before + past {
+                0 => (LONG as u64, Blake3::of(&value)),
+                _ => ((before + pages + past) * u64::from(PAGE), [0; 16]),
+            };
+            db.link(b"t", b"linked", Spill { len, page, hash, head: false }).map(|_| ())
+        });
+        if before + past == 0 {
+            said.expect("it is committed");
+            assert!(get(&mut one, b"t", b"linked") == Some(value.clone()));
+        } else {
+            assert_eq!(said, Err(Error::NotLeased));
+            assert_eq!(get(&mut one, b"t", b"linked"), None);
+        }
+    }
 }
