@@ -555,6 +555,8 @@ struct Inner {
     /// Leases of values let go while the database was in use, inside a write: ended as the next value is staged. A
     /// database let go gives up what it leased with its own lock, and the next to lease ends it.
     let_go: RefCell<Vec<Lease>>,
+    /// The commit its open came back to, if the recovery found a write cut short.
+    restored: Option<Seq>,
 }
 
 impl Inner {
@@ -578,18 +580,13 @@ impl Inner {
 }
 
 impl Drop for Inner {
-    /// A clean close ends in a checkpoint, so that the next open finds nothing to replay (`docs/design.md`,
-    /// Recovery): taken by a thread that wrote, of the newest commit, if no checkpoint as new is there. It never
-    /// waits for a writer: a process that is writing checkpoints in its turn, and a close that waited would hang
-    /// with it. One not taken, or that fails, leaves the journal to be replayed, which is what a close that was not
-    /// clean leaves; and a thread that is unwinding takes none.
+    /// A clean close (`Hold::close`): a checkpoint taken by a thread that wrote, so that the next open finds nothing
+    /// to replay (`docs/design.md`, Recovery), and the journal synced, so that it finds nothing a loss of power cut
+    /// short ([`Db::restored`]); never waiting for a writer, which closes cleanly in its turn. A thread that is
+    /// unwinding does none of it, and leaves what a close that was not clean leaves.
     fn drop(&mut self) {
-        let hold = self.hold.get_mut();
-        if self.wrote.get()
-            && !std::thread::panicking()
-            && hold.lock_file().committed() > hold.lock_file().checkpoints().0
-        {
-            let _ = hold.checkpoint_unless_writing();
+        if !std::thread::panicking() {
+            self.hold.get_mut().close(self.wrote.get());
         }
     }
 }
@@ -648,9 +645,11 @@ impl Db {
         if let Some(inner) = OPEN.with(|open| open.borrow().get(&key).and_then(Weak::upgrade)) {
             return Ok(Db { inner });
         }
+        let hold = attach(dir)?;
         let inner = Rc::new(Inner {
             dir: dir.to_path_buf(),
-            hold: RefCell::new(attach(dir)?),
+            restored: hold.restored(),
+            hold: RefCell::new(hold),
             wrote: Cell::new(false),
             checkpoint_failed: RefCell::new(None),
             let_go: RefCell::new(Vec::new()),
@@ -720,6 +719,17 @@ impl Db {
             }
         }
         Err(E::from(Error::Kernel(commit::Error::Poisoned)))
+    }
+
+    /// The commit this database came back to, if the recovery its open ran found a write cut short: a crash cut it,
+    /// every process dying or the power going, and what it was writing is not there. Nothing for an open that joined
+    /// processes that have it open, or after a clean close, whatever came before it. A database this thread had open
+    /// already is the same one, and says what it said. It goes by what the journal shows past where reading stopped,
+    /// so a crash that left no trace there is not said, and a number a caller holds is answered by [`Db::durable`], as
+    /// ever.
+    #[must_use]
+    pub fn restored(&self) -> Option<Commit> {
+        self.inner.restored.map(|seq| Commit { seq })
     }
 
     /// What the last checkpoint one of this thread's writes took was refused with, if it was: the commit was made
