@@ -29,7 +29,7 @@
 //! **A value staged inside a write** (`docs/plan.md`, a restore of many trees, and long values inside a write) is
 //! leased, filled, synced and linked by a writer that holds the writer lock from its lease to its link, so its link
 //! is no turn of its own, and nothing looks at the flag as it begins. Another process's sync that fails meanwhile may
-//! leave what it filled and has not synced marked clean, though it is not on the disk: the page cache keeps the
+//! leave what it filled and the OS held dirty marked clean, though it is not on the disk: the page cache keeps the
 //! bytes, a sync after it writes nothing, and a read reads them from the cache. A recovery with processes attached
 //! takes the writer lock, so it waits for the write. So the write looks at the flag again before its link's record;
 //! one that did not would link a value a power loss then takes away. With [`Staging::in_write`] every value is
@@ -263,7 +263,7 @@ pub enum Action {
         /// Which of the extents written and not synced it gave up on and has dropped too, a bit each: they read
         /// as the disk has them.
         dropped: u8,
-        /// Which of the values written and not synced, and not dropped, it marked clean though they are not on the
+        /// Which of the extents the OS held dirty, and it did not drop, it marked clean though they are not on the
         /// disk, a bit each: they read as they were written, and no sync writes them until they are written again.
         clean: u8,
     },
@@ -305,6 +305,9 @@ pub struct System {
     recovery_waits: bool,
     /// What that sync dropped, a bit each: it reads as the disk has it until the recovery replays it.
     dropped_waiting: u8,
+    /// Extents a sync that lied left off the disk, a bit each: the device's cache has them, and the OS holds them
+    /// clean, so a failed sync cannot mark them clean again. A sync that does not lie, or a write to one, ends it.
+    lied: u8,
 }
 
 /// What the checks keep.
@@ -468,6 +471,7 @@ impl System {
             writers: if swapped { [second, first] } else { [first, second] },
             clean: (0..EXTENTS).fold(0, |all, at| all | (((self.clean >> at) & 1) << to[at])),
             dropped_waiting: (0..EXTENTS).fold(0, |all, at| all | (((self.dropped_waiting >> at) & 1) << to[at])),
+            lied: (0..EXTENTS).fold(0, |all, at| all | (((self.lied >> at) & 1) << to[at])),
             ..*self
         }
     }
@@ -485,6 +489,7 @@ impl System {
         self.held[usize::from(extent)] = Held::Page(commit);
         self.bytes[usize::from(extent)] = Bytes::Page(commit);
         self.clean &= !(1 << extent);
+        self.lied &= !(1 << extent);
     }
 
     /// A writer's own lock is let go, by the writer or by its death, and what it leased with it.
@@ -655,6 +660,7 @@ impl Parted for Staging {
             clean: 0,
             recovery_waits: false,
             dropped_waiting: 0,
+            lied: 0,
         };
         vec![Whole { system, ghost: Ghost::default(), spent: Spent::default() }]
     }
@@ -707,15 +713,13 @@ impl Parted for Staging {
             }
         }
         if spent.failed_syncs < self.failed_syncs && !system.recovery_waits {
-            // Any of the records that were not synced may be ones the system has given up on and dropped; and, of a
-            // value staged inside a write, what it did not drop it may have marked clean.
+            // Any of the records that were not synced may be ones the system has given up on and dropped; and of
+            // what the OS holds dirty, what it did not drop it may have marked clean.
             let unsynced = system.unsynced();
-            let values =
-                (0..EXTENTS).fold(0, |all, at| all | (u8::from(matches!(system.bytes[at], Bytes::Value(_))) << at));
             for journal in system.synced..=system.journal.len() as u8 {
                 let mut dropped = unsynced;
                 loop {
-                    let may_be_clean = if self.in_write { unsynced & values & !dropped } else { 0 };
+                    let may_be_clean = unsynced & !dropped & !system.lied;
                     let mut clean = may_be_clean;
                     loop {
                         actions.push(Action::FailedSync { journal, dropped, clean });
@@ -829,6 +833,7 @@ impl Parted for Staging {
                 };
                 system.bytes[usize::from(extent)] = Bytes::Value(value);
                 system.clean &= !(1 << extent);
+                system.lied &= !(1 << extent);
                 system.writers[who] = Writer::Staging { extent, value, filled: true, synced, linked, expired };
             }
             Action::SyncFill(who) => {
@@ -871,6 +876,10 @@ impl Parted for Staging {
                 let Some(noted) = system.noted.take() else { wrong(&system) };
                 if synced {
                     system.sync_data();
+                    system.lied = 0;
+                } else {
+                    // The sync lied: what it did not write is in the device's cache, and the OS holds it clean.
+                    system.lied |= system.unsynced();
                 }
                 // The checkpoint's record is appended, and the journal synced with it.
                 let recorded = system.journal.len() as u8;
@@ -908,7 +917,7 @@ impl Parted for Staging {
                 system.bytes = system.bytes_disk;
                 system.leased = [None; EXTENTS];
                 system.writers = [Writer::Idle; 2];
-                (system.clean, system.recovery_waits, system.dropped_waiting) = (0, false, 0);
+                (system.clean, system.recovery_waits, system.dropped_waiting, system.lied) = (0, false, 0, 0);
                 self.recover(&mut system, false);
             }
             Action::FailedSync { journal, dropped, clean } => {
