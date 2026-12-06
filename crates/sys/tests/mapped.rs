@@ -127,8 +127,9 @@ fn put(handler: libc::sighandler_t, flags: libc::c_int) {
 /// A read of memory no one may read, which faults.
 fn read_the_unreadable() {
     // SAFETY: the system chooses the address of a private, anonymous page no one may read.
-    let none =
-        unsafe { libc::mmap(std::ptr::null_mut(), 1 << 16, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+    let none = unsafe {
+        libc::mmap(std::ptr::null_mut(), 1 << 16, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0)
+    };
     assert_ne!(none, libc::MAP_FAILED);
     FAULTS_AT.store(none as usize, Ordering::Relaxed);
     // SAFETY: none: reading the page faults, which is the point, and the process is ended by it.

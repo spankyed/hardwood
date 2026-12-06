@@ -26,9 +26,9 @@
 
 #![cfg(all(unix, target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
+use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void};
 use std::fs::File;
-use std::collections::BTreeMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -351,9 +351,8 @@ mod tests {
     fn every_open_of_a_file_shares_one_map() {
         let (one, file) = made("shared", 4096);
         let (other, apart) = made("apart", 4096);
-        let maps: Vec<_> = (0..64)
-            .map(|_| Mapped::of(&File::open(&one).expect("it opens")).expect("it is mapped"))
-            .collect();
+        let maps: Vec<_> =
+            (0..64).map(|_| Mapped::of(&File::open(&one).expect("it opens")).expect("it is mapped")).collect();
         let first = Mapped::of(&file).expect("it is mapped");
         assert!(maps.iter().all(|map| Arc::ptr_eq(map, &first)));
         assert_eq!(first.len, MOST);
