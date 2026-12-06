@@ -65,7 +65,7 @@ pub use hardwood_format::catalog::{Field, Layout};
 use hardwood_format::file::Database;
 use hardwood_format::hash::{Blake3, CHUNK, Hash128};
 use hardwood_format::head::{self, Head, Run};
-use hardwood_format::journal::{Extents, Op};
+use hardwood_format::journal::{Extents, Op, Record};
 use hardwood_format::leaf::{self, Cell, Leaf, Limits, Part, Spill};
 use hardwood_format::page::{self, Kind};
 use hardwood_format::seq::Seq;
@@ -440,9 +440,10 @@ struct Write {
     read: Vec<u64>,
     /// Pages of the commit before that its spills stopped using as they wrote, and not by changing them.
     passed: Vec<Extent>,
-    /// The extents it took for trees built aside inside it ([`Db::load_inside`]): its own, as what it spilled is, and
-    /// the tree's once a plant it commits names them.
-    loads: Vec<Extent>,
+    /// The extents it took for what its record is to name: trees built aside inside it ([`Db::load_inside`]) and values
+    /// too long for a record ([`Db::put`]). Its own, as what it spilled is, and the tree's once a plant or a link it
+    /// commits names them.
+    taken: Vec<Extent>,
 }
 
 /// What a write was when a mark was set: its trees, and how much it had done, spilled, read and passed.
@@ -786,21 +787,13 @@ struct Left {
     live: BTreeSet<u64>,
 }
 
-/// What a write took for its loads that no plant it does names, in extents some of which are of no pages.
-fn unplanted(write: &Write) -> Vec<Extent> {
-    let mut planted: Vec<Extent> = write
-        .done
-        .iter()
-        .filter_map(|done| match done {
-            Done::Plant { planted, .. } => Some(planted.extents()),
-            _ => None,
-        })
-        .flatten()
-        .collect();
+/// What a write took of its own that no plant or link it does names, in extents some of which are of no pages.
+fn unnamed(write: &Write, size: u64) -> Vec<Extent> {
+    let mut planted: Vec<Extent> = write.done.iter().flat_map(|done| named(done, size)).collect();
     planted.sort_unstable();
-    // What lies between what is planted of each, some of it none.
+    // What lies between what is named of each, some of it none.
     let mut left = Vec::new();
-    for &(first, pages) in &write.loads {
+    for &(first, pages) in &write.taken {
         let (mut at, end) = (first, first + pages);
         for &(named, many) in &planted {
             left.push((at, named.clamp(at, end) - at));
@@ -1099,7 +1092,7 @@ impl<F: File> Db<F> {
             spilled: Vec::new(),
             read: Vec::new(),
             passed: Vec::new(),
-            loads: Vec::new(),
+            taken: Vec::new(),
         });
         Ok(())
     }
@@ -1195,9 +1188,9 @@ impl<F: File> Db<F> {
     /// [`Error::NoWrite`] if none is open.
     pub fn abort(&mut self) -> Result<(), Error> {
         let write = self.write.take().ok_or(Error::NoWrite)?;
-        // What it spilled and took for its loads is its own, and nothing else knows of it.
+        // What it spilled and took for its record to name is its own, and nothing else knows of it.
         write.spilled.iter().for_each(|page| self.space.give((*page, 1)));
-        write.loads.iter().for_each(|extent| self.space.give(*extent));
+        write.taken.iter().for_each(|extent| self.space.give(*extent));
         Ok(())
     }
 
@@ -1228,11 +1221,46 @@ impl<F: File> Db<F> {
         self.write.as_ref().map_or(&[], |write| &write.spilled)
     }
 
-    /// The extents the write that is open took for trees built aside inside it ([`Db::load_inside`]): its own, as what
-    /// it spilled is. None outside one.
+    /// The extents the write that is open took for what its record is to name, trees built aside inside it
+    /// ([`Db::load_inside`]) and values too long for a record ([`Db::put`]): its own, as what it spilled is. None
+    /// outside one.
     #[must_use]
-    pub fn loads_taken(&self) -> &[Extent] {
-        self.write.as_ref().map_or(&[], |write| &write.loads)
+    pub fn taken(&self) -> &[Extent] {
+        self.write.as_ref().map_or(&[], |write| &write.taken)
+    }
+
+    /// Take `pages` pages one after another for the write that is open, as its own, for its record to name: from the
+    /// lowest free extent that holds them, or the end of the file.
+    fn take_own(&mut self, pages: u64) -> Result<u64, Error> {
+        if self.write.is_none() {
+            return Err(Error::NoWrite);
+        }
+        let first = match self.space.take_lowest(pages) {
+            Some(first) => first,
+            None => self.store.take(pages)?.get(),
+        };
+        self.write.as_mut().expect("it is open").taken.push((first, pages));
+        Ok(first)
+    }
+
+    /// Write a value too long for a record into pages of the write's own, sync them and read them back: what it is
+    /// linked as, so that its record names where it lies and holds none of it.
+    fn staged(&mut self, value: &[u8]) -> Result<Spill, Error> {
+        let (size, len) = (self.store.page_size() as u64, value.len() as u64);
+        let page = PageNumber::new(self.take_own(len.div_ceil(size))?).ok_or(FULL)?;
+        self.store.write_spilled(page, value)?;
+        if let Err(refused) = self.store.sync() {
+            self.sync_failed = true;
+            return Err(refused.into());
+        }
+        let spill = Spill { len, page, hash: Blake3::of(value), head: false };
+        self.spilled(&spill)?;
+        let mut tail = vec![0; usize::try_from(len.next_multiple_of(size) - len).expect("less than a page")];
+        self.store.read_spilled(page, len, &mut tail)?;
+        if tail.iter().any(|byte| *byte != 0) {
+            return Err(Error::NotTheTree(Malformed::Reserved));
+        }
+        Ok(spill)
     }
 
     /// Whether a sync of what a load inside a write filled failed since this was last asked: the session's to end, as
@@ -2383,13 +2411,24 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
-    /// Put a value under a key, over whatever is there. Whether the key was there.
+    /// Put a value under a key, over whatever is there. Whether the key was there. One whose put no journal record
+    /// holds ([`Record::OPS`]) is written now into pages of the write's own, synced, read back and linked
+    /// ([`Db::link`]), so that the record names where it lies; the sync is of the data file, and one that fails is the
+    /// session's to end ([`Db::sync_failed`]).
     ///
     /// # Errors
     ///
     /// [`Error::NoWrite`]; [`Error::ValueLacksField`] if the value is too short for a field the tree keeps a
-    /// summary of; and what reading a page can answer. The write is then as it was.
+    /// summary of; and what reading a page can answer. The write is then as it was, but for pages a long value was
+    /// written into, which are the write's until it ends. A long value is answered as well what the store refuses as
+    /// it is written, synced and read back.
     pub fn put(&mut self, tree: &[u8], key: &[u8], value: &[u8]) -> Result<bool, Error> {
+        // One no record holds is linked from pages of the write's own, written, synced and read back now. Refused, the
+        // pages are the write's until it ends.
+        if (Op::Put { tree, key, value }).bytes() > Record::OPS {
+            let spill = self.staged(value)?;
+            return self.link(tree, key, spill);
+        }
         // A tree is made by what is put into it, and only once the put is done.
         let was = self.changing(tree, true, |db, held| {
             if !held.takes(value.len() as u64) {
@@ -2410,13 +2449,31 @@ impl<F: File> Db<F> {
     /// which makes the tree if there is none. Whether the key was there. A value longer than a cell holds is grown: the
     /// runs it lies in stay where they are, and at the commit what is new is written after a copy of its last page, with
     /// a head that lists its runs and keeps its hash before its last chunk (`format::head`). So an append writes what it
-    /// adds, a page and a head, and the runs it merges, whatever the length of the value.
+    /// adds, a page and a head, and the runs it merges, whatever the length of the value. What no journal record holds
+    /// is added a record's worth at a time, all of it or, refused, none.
     ///
     /// # Errors
     ///
     /// As [`Db::put`]; and [`Error::NotTheTree`] if what the value hashes to on from where it lies is not what its cell
     /// says. The write is then as it was.
     pub fn append(&mut self, tree: &[u8], key: &[u8], bytes: &[u8]) -> Result<bool, Error> {
+        // What no record holds is added a record's worth at a time, which is the same as adding it at once.
+        let most = Record::OPS.saturating_sub(Op::Append { tree, key, bytes: &[] }.bytes());
+        if bytes.len() > most && most > 0 && self.write.is_some() {
+            let mark = self.savepoint()?;
+            let mut chunks = bytes.chunks(most);
+            let appended = chunks
+                .try_fold(None, |was, chunk| self.append_one(tree, key, chunk).map(|now| Some(was.unwrap_or(now))));
+            match appended {
+                Ok(_) => self.release(mark)?,
+                Err(_) => self.rollback(mark)?,
+            }
+            return appended.map(|was| was.unwrap_or(false));
+        }
+        self.append_one(tree, key, bytes)
+    }
+
+    fn append_one(&mut self, tree: &[u8], key: &[u8], bytes: &[u8]) -> Result<bool, Error> {
         let was = self.changing(tree, true, |db, held| {
             let (height, layout) = (held.height.max(1), held.layout);
             let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
@@ -3695,9 +3752,10 @@ impl<F: File> Db<F> {
             .chain(write.passed.iter().copied())
             .for_each(|run| self.space.queue(number, run));
         // What the write spilled and no longer reaches was never known to anyone else: it is free now. So is what it
-        // took for its loads and planted none of; what a plant names is had as a tree of the commit before is.
+        // took of its own and names in no plant or link; what a plant names is had as a tree of the commit before is,
+        // and what a link names and no longer reaches was given back above.
         write.spilled.iter().filter(|page| !live.contains(page)).for_each(|page| self.space.give((*page, 1)));
-        unplanted(write).into_iter().for_each(|extent| self.space.give(extent));
+        unnamed(write, size).into_iter().for_each(|extent| self.space.give(extent));
         self.dropped.extend(dropped.into_iter().map(|(child, level)| (number, child, level)));
         // What the commit before said of the space is no longer what is so: its pages wait as any it stopped using.
         if let Some(was) = before.space {

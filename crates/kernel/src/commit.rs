@@ -160,18 +160,12 @@ struct Read {
     ops: Vec<tree::Done>,
 }
 
-/// How many bytes a record's header is.
-const HEADER: usize = 40;
-
-/// How many bytes a commit record's own fields are: its sequence number and its content hash.
-const COMMIT: usize = 8 + 16;
-
 /// A transaction's operations cut into records, each as many whole operations as a commit record holds, in order:
 /// where each record's operations end. Every record but the last is a part and the last is the commit, and a part
 /// holds at least as much as a commit, so each fits. Nothing, if one operation alone is more than a record holds:
 /// an operation is never cut between two (`format::journal`).
 fn cut(ops: &[Op<'_>]) -> Option<Vec<usize>> {
-    let room = Record::MOST - HEADER - COMMIT;
+    let room = Record::OPS;
     let mut ends = Vec::new();
     let mut used = 0;
     for (at, op) in ops.iter().enumerate() {
@@ -1310,16 +1304,15 @@ impl<S: System> Hold<S> {
     }
 
     /// The entries of the leases a write's links and plants are within, which are this process's: one for each extent.
-    /// What a plant names may be within what the write took for its loads instead, each page once.
+    /// What they name may be within what the write took of its own instead, each page once.
     fn linked(&self, done: &[tree::Done]) -> Result<Vec<usize>, Error> {
         let (me, size) = (self.system.me(), self.tree.store().page_size() as u64);
-        let (taken, mut planted) = (self.tree.loads_taken(), Vec::<Extent>::new());
+        let (taken, mut planted) = (self.tree.taken(), Vec::<Extent>::new());
         let mut entries = Vec::new();
         for done in done {
-            let plant = matches!(done, tree::Done::Plant { .. });
             for (first, pages) in tree::named(done, size) {
                 let end = first + pages;
-                if plant && taken.iter().any(|(at, pages)| *at <= first && end <= at + pages) {
+                if taken.iter().any(|(at, pages)| *at <= first && end <= at + pages) {
                     if planted.iter().any(|(at, pages)| *at < end && first < at + pages) {
                         return Err(Error::NotLeased);
                     }
@@ -1800,8 +1793,8 @@ impl<S: System> Hold<S> {
         // A sync of what a load inside it filled that failed ends the session, as any failed sync of the data file does:
         // the system may have marked pages clean that it did not write, this write's or another's.
         if self.tree.sync_failed() {
-            self.tree.abort()?;
             self.lock.poison();
+            self.tree.abort()?;
             return Err(Error::Poisoned);
         }
         let answer = match answer {
@@ -1826,11 +1819,12 @@ impl<S: System> Hold<S> {
             self.tree.abort()?;
             return Err(Error::TooLarge);
         };
-        // A write that loaded inside its turn looks at the flag again before its first record: another process's sync
-        // of what it filled may have failed meanwhile and marked what the loads filled clean unwritten, so that their
-        // own sync wrote nothing and their reading back passed from the cache (`linking.rs`). A recovery's commit is
-        // made with the flag set, and loads nothing.
-        if !self.tree.loads_taken().is_empty() && self.lock.generation().poisoned {
+        // A write that filled pages of its own for its record to name, loads or values too long for a record, looks at
+        // the flag again before its first record: another process's sync of what it filled may have failed meanwhile
+        // and marked what this write filled clean unwritten, so that its own sync wrote nothing and its reading back
+        // passed from the cache (`linking.rs`, `staging.rs`). A recovery's commit is made with the flag set, and fills
+        // nothing.
+        if !self.tree.taken().is_empty() && self.lock.generation().poisoned {
             self.tree.abort()?;
             return Err(Error::Poisoned);
         }

@@ -96,7 +96,7 @@ fn a_write_plants_trees_it_built_inside_it_with_no_lease() {
             let planted = loaded(db, rows)?.expect("it has rows");
             db.plant(&[b't', b'0' + n as u8], &planted)?;
         }
-        taken = db.loads_taken().to_vec();
+        taken = db.taken().to_vec();
         Ok(())
     })
     .expect("it is committed");
@@ -133,7 +133,7 @@ fn what_a_write_took_for_its_loads_and_planted_none_of_is_free_once_it_ends() {
                 db.plant(b"u", &unplanted)?;
                 db.rollback(mark)?;
             }
-            taken = db.loads_taken().to_vec();
+            taken = db.taken().to_vec();
             if how == 2 { Err(tree::Error::NoWrite) } else { Ok(()) }
         });
         assert_eq!(ended.is_ok(), how != 2, "{how}");
