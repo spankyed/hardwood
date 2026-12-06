@@ -478,7 +478,8 @@ mod tests {
         // A leaf weighs more with each byte of its last value, so the last length that fills it is searched by halves.
         let (count, last) = (1..20u8)
             .find_map(|count| {
-                let fills = (0..1000).collect::<Vec<usize>>().partition_point(|&last| weighs(&rows(count, last)) < SIZE);
+                let fills =
+                    (0..1000).collect::<Vec<usize>>().partition_point(|&last| weighs(&rows(count, last)) < SIZE);
                 (fills < 1000 && weighs(&rows(count, fills)) == SIZE).then_some((count, fills))
             })
             .expect("some rows fill a leaf exactly");
