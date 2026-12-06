@@ -459,7 +459,8 @@ fn a_checkpoint_takes_a_step_unless_the_last_cut_was_refused() {
     assert_eq!(newest(&mut hold), before, "no step was committed");
 }
 
-/// A checkpoint that does not wait for the writer lock, as a close's, takes no step: the step is a write.
+/// A checkpoint that does not wait for the writer lock, as a close's, takes no step, whether it publishes a commit or
+/// has nothing newer to publish: the step is a write.
 #[test]
 fn a_checkpoint_that_does_not_wait_takes_no_step() {
     let machine = Machine::new();
@@ -471,6 +472,9 @@ fn a_checkpoint_that_does_not_wait_takes_no_step() {
     hold.catch_up().expect("it follows");
     assert_eq!(hold.tree().seq(At::Newest).expect("it is there"), before, "no step was committed");
     assert!(hold.tree().ceiling().is_some(), "one is still to be taken");
+    assert_eq!(hold.checkpoint_unless_writing(), Ok(None), "nothing is newer to publish");
+    hold.catch_up().expect("it follows");
+    assert_eq!(hold.tree().seq(At::Newest).expect("it is there"), before, "no step was committed");
 }
 
 /// A step published by a checkpoint that took none, with nothing written since, is taken by the next checkpoint that
