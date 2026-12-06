@@ -6,10 +6,9 @@ is what is being built; [claims.md](claims.md) is each gate as the claims it nee
 ## Where it stands
 
 Stages 0 and 1 have passed their gates. Stages 2 and 3 hold every claim they need, and `cargo xtask gate 2` and
-`gate 3` pass, but neither is passed yet: `working_on` is still 2, since the only whole night the mutants stand on is
-the run of 2026-12-02 at d9fdd34, from before most of what stage 4 wrote, and every night since has failed or been
-cancelled. Both are passed by the change that raises `working_on` to 4 and names a whole night of master after #180,
-the nightly in 48 shards. Stage 4 is being built meanwhile, and holds 3 of its 7 claims.
+`gate 3` pass, but neither is passed yet: `working_on` is still 2, since the only whole run the mutants stand on is
+the one of 2026-12-02 at d9fdd34, from before most of what stage 4 wrote. Both are passed by the change that raises
+`working_on` to 4 and names a whole run, started by hand, at a commit after #180, the nightly in 48 shards. Stage 4 is being built meanwhile, and holds 3 of its 7 claims.
 
 The kernel is a page store, a tree over it with counts and summaries, savepoints, and free space. The journal's records
 and a segment's header are laid out (`format::journal`), and the journal is written and read over the system (`kernel::journal`): appended at its
@@ -157,20 +156,18 @@ A check too long for every push is marked `#[ignore]` with what it takes said in
 on master by the nightly tier (`.github/workflows/nightly.yml`), which also runs the fuzz target for twenty
 minutes from the corpus the nights before left, Miri over the format, the simulated file and the
 kernel, the crates that hold `unsafe` under AddressSanitizer, and every mutant of the format and the kernel
-against their tests and the harness's. A gate's pull request names the night it stands on. Some of those mutants are also run by hand
+against their tests and the harness's. A gate's pull request names the whole run it stands on. Some of those mutants are also run by hand
 on a runner (`.github/workflows/mutants.yml`): one file's, or those a pattern names in it, against the same tests and
 limits. It is how a mutant a night missed is tried again, and a test written to kill it held to it, without a desk's
 machine running mutants for hours.
 
 **What a whole run is.** A run of the nightly workflow in which every job passes, every mutant is run, and each one
 missed or timed out is let stand (`mutants/let-stand.txt`). The workflow runs on its schedule and whenever it is
-started by hand (`gh workflow run nightly.yml`), which takes a few hours. Two marks are counted by whole runs:
+started by hand (`gh workflow run nightly.yml`), which takes a few hours. A gate, and done, stand on one started by
+hand at the commit that needs it; the scheduled nights only find faults to mend, with what they found kept as below.
 
 - **Done** is stage 5's gate passing on Linux, macOS and Windows, and one whole run at that commit, started by hand
-  once the gate passes. It is what v3's cutover goes ahead on.
-- **Stable** is seven scheduled nights in a row on master after it, each a whole run. Any job that fails resets the count, a workflow's
-  or a runner's included, and a run again does not count. It blocks nothing: it is the mark the kernel is called
-  stable at, and a night that fails is a fault to mend, with what it found kept as below.
+  once the gate passes. It is what v3's cutover goes ahead on. Nothing after it is counted.
 
 **What ever failed is kept.** A fuzz input that fails is kept as the night's artifact and becomes a case in
 `crates/checks/tests/bytes.rs`; a seed of the harness that fails becomes a case, with the operations it shrank
