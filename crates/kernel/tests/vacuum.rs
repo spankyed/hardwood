@@ -949,3 +949,22 @@ fn steps_that_walk_what_was_dropped_are_not_counted() {
     assert!(walks > usize::from(TAIL_STEPS), "{walks}");
     assert_eq!(steps_that_move_nothing(&mut db, |_| true), usize::from(TAIL_STEPS));
 }
+
+/// What a step that moves nothing frees, taken by a checkpoint with nothing newer to publish, that checkpoint gives back:
+/// the first checkpoint that leaves the file shorter is one that took such a step, and not the one after, which publishes
+/// it.
+#[test]
+fn a_checkpoint_gives_back_what_the_step_it_took_freed() {
+    let machine = Machine::new();
+    let (mut hold, _, long) = held_with_a_tree_dropped_at_the_end(&machine, 300);
+    for _ in 0..20 {
+        let before = newest(&mut hold);
+        let published = hold.checkpoint().expect("it is taken");
+        if data_pages(&machine) < long {
+            assert_eq!(published, None, "nothing newer was published");
+            assert!(newest(&mut hold) > before, "a step was taken");
+            return;
+        }
+    }
+    panic!("the file still ends at page {}", data_pages(&machine));
+}
