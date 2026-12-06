@@ -78,7 +78,7 @@ mod load;
 use crate::store::{self, Kept, Store};
 use crate::system::File;
 use crate::tracked::Ranges;
-pub use load::Load;
+pub use load::{LOAD_EXTENT, Load};
 
 /// Bytes: a key, a value or a tree's name.
 pub type Bytes = Vec<u8>;
@@ -440,6 +440,9 @@ struct Write {
     read: Vec<u64>,
     /// Pages of the commit before that its spills stopped using as they wrote, and not by changing them.
     passed: Vec<Extent>,
+    /// The extents it took for trees built aside inside it ([`Db::load_inside`]): its own, as what it spilled is, and
+    /// the tree's once a plant it commits names them.
+    loads: Vec<Extent>,
 }
 
 /// What a write was when a mark was set: its trees, and how much it had done, spilled, read and passed.
@@ -727,6 +730,8 @@ pub struct Db<F: File> {
     abandoned: bool,
     /// How many bytes have been brought into memory, put or read there, since what a write has was last counted.
     brought: usize,
+    /// Whether a sync of what a load inside a write filled failed, and no one has been told ([`Db::sync_failed`]).
+    sync_failed: bool,
 }
 
 /// Where a commit's pages go. They are counted first, since the smallest free extent that holds them all is
@@ -779,6 +784,31 @@ struct Left {
     dropped: Vec<(Child, u8)>,
     /// The pages the write spilled that its trees still reach.
     live: BTreeSet<u64>,
+}
+
+/// What a write took for its loads that no plant it does names, in extents some of which are of no pages.
+fn unplanted(write: &Write) -> Vec<Extent> {
+    let mut planted: Vec<Extent> = write
+        .done
+        .iter()
+        .filter_map(|done| match done {
+            Done::Plant { planted, .. } => Some(planted.extents()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    planted.sort_unstable();
+    // What lies between what is planted of each, some of it none.
+    let mut left = Vec::new();
+    for &(first, pages) in &write.loads {
+        let (mut at, end) = (first, first + pages);
+        for &(named, many) in &planted {
+            left.push((at, named.clamp(at, end) - at));
+            at = (named + many).clamp(at, end);
+        }
+        left.push((at, end - at));
+    }
+    left
 }
 
 /// How many bytes the rows of a leaf are.
@@ -953,6 +983,7 @@ impl<F: File> Db<F> {
             tracking: None,
             abandoned: false,
             brought: 0,
+            sync_failed: false,
         })
     }
 
@@ -981,6 +1012,7 @@ impl<F: File> Db<F> {
             tracking: None,
             abandoned: false,
             brought: 0,
+            sync_failed: false,
         })
     }
 
@@ -1067,6 +1099,7 @@ impl<F: File> Db<F> {
             spilled: Vec::new(),
             read: Vec::new(),
             passed: Vec::new(),
+            loads: Vec::new(),
         });
         Ok(())
     }
@@ -1162,8 +1195,9 @@ impl<F: File> Db<F> {
     /// [`Error::NoWrite`] if none is open.
     pub fn abort(&mut self) -> Result<(), Error> {
         let write = self.write.take().ok_or(Error::NoWrite)?;
-        // What it spilled is its own, and nothing else knows of it.
+        // What it spilled and took for its loads is its own, and nothing else knows of it.
         write.spilled.iter().for_each(|page| self.space.give((*page, 1)));
+        write.loads.iter().for_each(|extent| self.space.give(*extent));
         Ok(())
     }
 
@@ -1192,6 +1226,19 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn spilled_pages(&self) -> &[u64] {
         self.write.as_ref().map_or(&[], |write| &write.spilled)
+    }
+
+    /// The extents the write that is open took for trees built aside inside it ([`Db::load_inside`]): its own, as what
+    /// it spilled is. None outside one.
+    #[must_use]
+    pub fn loads_taken(&self) -> &[Extent] {
+        self.write.as_ref().map_or(&[], |write| &write.loads)
+    }
+
+    /// Whether a sync of what a load inside a write filled failed since this was last asked: the session's to end, as
+    /// any failed sync of the data file ends it, since the system may have marked pages clean that it did not write.
+    pub fn sync_failed(&mut self) -> bool {
+        core::mem::take(&mut self.sync_failed)
     }
 
     fn commit_at(&self, at: At) -> Result<Commit, Error> {
@@ -3647,8 +3694,10 @@ impl<F: File> Db<F> {
             .chain(plan.passed)
             .chain(write.passed.iter().copied())
             .for_each(|run| self.space.queue(number, run));
-        // What the write spilled and no longer reaches was never known to anyone else: it is free now.
+        // What the write spilled and no longer reaches was never known to anyone else: it is free now. So is what it
+        // took for its loads and planted none of; what a plant names is had as a tree of the commit before is.
         write.spilled.iter().filter(|page| !live.contains(page)).for_each(|page| self.space.give((*page, 1)));
+        unplanted(write).into_iter().for_each(|extent| self.space.give(extent));
         self.dropped.extend(dropped.into_iter().map(|(child, level)| (number, child, level)));
         // What the commit before said of the space is no longer what is so: its pages wait as any it stopped using.
         if let Some(was) = before.space {

@@ -24,6 +24,14 @@
 //! A [`Reading`] is how the journal is read: from the head of the run when it is opened, and from the tail when a
 //! writer finds that one before it died while appending.
 //!
+//! **Past the tail is zeros wherever no write is cut short** (`docs/design.md`, The journal's files): so an open
+//! that finds anything else within a record's most past where reading stopped found a write cut short
+//! ([`Journal::cut_past`]). Each place the tail goes back zeros what lies past it ([`Journal::zero_past`],
+//! [`Journal::give_up`]), by punching a hole or by writing zeros where the system refuses one, and none of it is
+//! synced when it is written: it reaches the medium with the next sync of its segment, or by
+//! [`Journal::sync_zeros`] as the process closes. A system that refuses both leaves what is there, which the next
+//! open may take for a write cut short.
+//!
 //! **What [`Journal::sync`] says is of this process's descriptors.** A segment's descriptor is opened the first
 //! time this process touches it, and a failed write-back is told only to descriptors that were open when it
 //! happened (`System`'s contract, held by #89 on the simulated machine). So a sync through a descriptor opened
@@ -62,6 +70,41 @@ impl Place {
 
 /// How many bytes a seal is.
 pub const SEAL: u64 = 48;
+
+/// How far past where reading stopped an open looks for what a write cut short left there: a record's most, which
+/// is as far as a record that was being written when it was cut can reach.
+pub const LOOKED_PAST: u64 = Record::MOST as u64;
+
+/// The block a hole is punched in: what is zeroed of a part of one is written with zeros, since a system may punch
+/// only whole blocks.
+const BLOCK: u64 = 4096;
+
+/// Zeros, to write a few at a time.
+static ZEROS: [u8; 1 << 16] = [0; 1 << 16];
+
+/// Write zeros over the `len` bytes at `at`.
+fn write_zeros<F: File>(file: &mut F, mut at: u64, len: u64) -> Result<(), Fault> {
+    let end = at + len;
+    while at < end {
+        let next = (end - at).min(ZEROS.len() as u64);
+        file.write(at, &ZEROS[..usize::try_from(next).expect("at most the zeros there are")])?;
+        at += next;
+    }
+    Ok(())
+}
+
+/// Make the `len` bytes at `at` zeros: the whole blocks among them punched, or written with zeros if the system
+/// refuses, and the parts of a block at either end written with zeros.
+fn zero<F: File>(file: &mut F, at: u64, len: u64) -> Result<(), Fault> {
+    let end = at + len;
+    let first = at.next_multiple_of(BLOCK).min(end);
+    let last = (end / BLOCK * BLOCK).max(first);
+    write_zeros(file, at, first - at)?;
+    if last > first && file.punch(first, last - first).is_err() {
+        write_zeros(file, first, last - first)?;
+    }
+    write_zeros(file, last, end - last)
+}
 
 /// How many times the segments are listed to find the journal. Each after the first is for a process that stalled
 /// between listing them and opening them while another made as many more and took checkpoints of them.
@@ -172,6 +215,10 @@ pub struct Journal<F: File> {
     opening: Seq,
     /// How many stretches this process has appended again.
     appended_again: u64,
+    /// The furthest this process has written, a record or a part of one: as far as a writer that gives up zeros.
+    furthest: Place,
+    /// Each segment this process zeroed and has not synced since.
+    zeroed: BTreeSet<u64>,
     /// Where a record is put together before it is written.
     buffer: Vec<u8>,
 }
@@ -353,6 +400,8 @@ impl<F: File> Journal<F> {
             opened_after: BTreeMap::new(),
             opening: NOTHING,
             appended_again: 0,
+            furthest: Place::head(0),
+            zeroed: BTreeSet::new(),
             buffer: vec![0; Record::MOST],
         }
     }
@@ -479,6 +528,8 @@ impl<F: File> Journal<F> {
         let chain = chain(record);
         let file = self.segments.get_mut(&segment).and_then(Option::as_mut).ok_or(Error::Missing(segment))?;
         self.unsynced.insert(segment);
+        // Counted before it is written: a write the system refuses may have written some of it.
+        self.furthest = self.furthest.max(Place { segment, at: at + len });
         file.write(at, record)?;
         Ok((Place { segment, at: at + len }, chain))
     }
@@ -494,6 +545,104 @@ impl<F: File> Journal<F> {
             let file = self.segments.get_mut(&number).and_then(Option::as_mut).ok_or(Error::Missing(number))?;
             file.sync()?;
             self.unsynced.remove(&number);
+            self.zeroed.remove(&number);
+        }
+        Ok(())
+    }
+
+    /// Whether anything but zeros lies within [`LOOKED_PAST`] bytes past `at`, in its segment: what a write cut
+    /// short left there, where `at` is where reading stopped.
+    ///
+    /// # Errors
+    ///
+    /// What the system refused.
+    pub fn cut_past<S: System<File = F>>(&mut self, system: &mut S, at: Place) -> Result<bool, Error> {
+        let file = match self.file(system, at.segment) {
+            Ok(file) => file,
+            Err(Error::Missing(_)) => return Ok(false),
+            Err(refused) => return Err(refused),
+        };
+        let end = file.len().min(at.at.saturating_add(LOOKED_PAST));
+        let mut looked = at.at;
+        let mut bytes = vec![0; ZEROS.len()];
+        while looked < end {
+            let next = usize::try_from((end - looked).min(ZEROS.len() as u64)).expect("at most the zeros there are");
+            file.copy_out(looked, &mut bytes[..next])?;
+            if bytes[..next].iter().any(|byte| *byte != 0) {
+                return Ok(true);
+            }
+            looked += next as u64;
+        }
+        Ok(false)
+    }
+
+    /// Zero the journal past `at`, which is where the tail goes back to: the rest of its segment, and every segment
+    /// after it past its header, since what was cut short may have reached past a seal. Nothing is synced.
+    ///
+    /// # Errors
+    ///
+    /// What the system refused: some of it may be zeroed.
+    pub fn zero_past<S: System<File = F>>(&mut self, system: &mut S, at: Place) -> Result<(), Error> {
+        let later: Vec<u64> = system.segments()?.into_iter().filter(|number| *number > at.segment).collect();
+        let places = core::iter::once(at).chain(later.into_iter().map(Place::head));
+        for Place { segment, at } in places {
+            let len = match self.file(system, segment) {
+                Ok(file) => file.len(),
+                // Trimmed by another process, or never made: there is nothing there to zero.
+                Err(Error::Missing(_)) => continue,
+                Err(refused) => return Err(refused),
+            };
+            if at < len {
+                self.zeroed.insert(segment);
+                zero(self.file(system, segment)?, at, len - at)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Give up what this process appended from `from` on, which is where its transaction began: zero it, to the
+    /// furthest byte it wrote, and put the tail back there, after the record `chain` is of.
+    ///
+    /// # Errors
+    ///
+    /// What the system refused: the tail is back at `from` all the same, and some of it may be zeroed.
+    pub fn give_up<S: System<File = F>>(
+        &mut self,
+        system: &mut S,
+        from: Place,
+        chain: Option<Hash128>,
+    ) -> Result<(), Error> {
+        self.at(from, chain);
+        let furthest = core::mem::replace(&mut self.furthest, from);
+        for segment in from.segment..=furthest.segment {
+            let begins = if segment == from.segment { from.at } else { Place::head(segment).at };
+            let len = match self.file(system, segment) {
+                Ok(file) => file.len(),
+                Err(Error::Missing(_)) => continue,
+                Err(refused) => return Err(refused),
+            };
+            let ends = if segment == furthest.segment { furthest.at.min(len) } else { len };
+            if begins < ends {
+                self.zeroed.insert(segment);
+                zero(self.file(system, segment)?, begins, ends - begins)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Put on the medium what this process zeroed and has not synced since: as it closes, so that a clean close
+    /// leaves zeros past the tail whatever comes after it.
+    ///
+    /// # Errors
+    ///
+    /// What the system refused: what is on the medium is then unknown.
+    pub fn sync_zeros(&mut self) -> Result<(), Error> {
+        while let Some(&number) = self.zeroed.first() {
+            if let Some(file) = self.segments.get_mut(&number).and_then(Option::as_mut) {
+                file.sync()?;
+            }
+            self.unsynced.remove(&number);
+            self.zeroed.remove(&number);
         }
         Ok(())
     }
@@ -580,6 +729,7 @@ impl<F: File> Journal<F> {
         for number in from..=to {
             self.file(system, number)?.sync()?;
             self.unsynced.remove(&number);
+            self.zeroed.remove(&number);
         }
         Ok(())
     }
@@ -599,6 +749,7 @@ impl<F: File> Journal<F> {
         for number in numbers.into_iter().filter(|number| *number < below) {
             self.segments.remove(&number);
             self.unsynced.remove(&number);
+            self.zeroed.remove(&number);
             self.opened_after.remove(&number);
             system.delete_segment(number)?;
         }
