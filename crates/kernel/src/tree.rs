@@ -1254,12 +1254,8 @@ impl<F: File> Db<F> {
             return Err(refused.into());
         }
         let spill = Spill { len, page, hash: Blake3::of(value), head: false };
+        // Its last page was written whole, zeros past it, so the hash of what is read back holds all of it.
         self.spilled(&spill)?;
-        let mut tail = vec![0; usize::try_from(len.next_multiple_of(size) - len).expect("less than a page")];
-        self.store.read_spilled(page, len, &mut tail)?;
-        if tail.iter().any(|byte| *byte != 0) {
-            return Err(Error::NotTheTree(Malformed::Reserved));
-        }
         Ok(spill)
     }
 

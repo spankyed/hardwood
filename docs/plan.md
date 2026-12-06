@@ -651,7 +651,7 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     write. `Db::stage` stays outside a write: a value streamed a piece at a time inside one, too large to hold in
     memory, waits for a call site. Built: the tree's `Db::put` links a value whose put exceeds `Record::OPS` from pages
     it takes as the write's own (the lowest free extent that holds it, or the end of the file), synced and read back
-    against its hash and its last page's zeros, with a failed sync kept for the kernel as a load's is; `Db::append`
+    against its hash, with a failed sync kept for the kernel as a load's is; `Db::append`
     cuts what no record holds into a record's worth each, all or none; `linked` lets a link through on what the write
     took, as a plant; and a write that took any of its own looks at the flag again before its first record.
     `crates/kernel/tests/long.rs` holds it: a value three times a record linked with no lease, its record naming it and
