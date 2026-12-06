@@ -804,7 +804,15 @@ impl Drop for Unit<'_> {
     /// panicked is, for the next writer to mend.
     fn drop(&mut self) {
         if matches!(self.is, Is::Writing) {
-            let Ok(mut hold) = self.db.inner.hold.try_borrow_mut() else { return };
+            // Nothing else holds the kernel: one unit writes at a time, every borrow of it ends before the caller's
+            // code runs but inside this unit's own calls, which borrow the unit, and as a thread unwinds out of one of
+            // them its borrow is dropped before the unit is. A change that breaks this would leave the writer held.
+            let Ok(mut hold) = self.db.inner.hold.try_borrow_mut() else {
+                if cfg!(debug_assertions) {
+                    unreachable!("a unit that writes is dropped while the kernel is borrowed");
+                }
+                return;
+            };
             if std::thread::panicking() {
                 hold.abandon();
             } else {
@@ -1021,6 +1029,12 @@ impl Db {
     /// A unit that writes holds the writer until it ends, as an LMDB write transaction does, and nothing bounds how
     /// long. Its snapshot's slot has a lease, which a unit held long before it writes may outlive: it is then refused
     /// as expired, and begun again.
+    ///
+    /// What else takes the writer waits for it, in every thread and process, and on the unit's own thread is refused
+    /// with [`Error::WriteOpen`]: a sync ([`Db::wait_durable`]), so a durable number moves on for no one while a unit
+    /// writes, unlike LMDB's, whose writer holds off writers alone; and a value staged or let go ([`Db::stage`]), so a
+    /// value is staged before the unit's first write or after it ends. A unit held open across a wait for another's
+    /// durability holds that wait off (`docs/plan.md`, Owed).
     ///
     /// # Errors
     ///
