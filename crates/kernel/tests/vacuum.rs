@@ -915,3 +915,37 @@ fn where_what_is_kept_ends_the_file_nothing_is_in_the_tail() {
     assert!(db.space().free().next().is_some() && db.space().free().all(|extent| below(&extent)));
     assert!(!db.tail(None, 1));
 }
+
+/// Take steps that move nothing, each in a commit of its own, while `more` says to and one is to be taken: how many.
+fn steps_that_move_nothing(db: &mut Db<Sim>, more: impl Fn(&Db<Sim>) -> bool) -> usize {
+    let mut taken = 0;
+    while more(db) {
+        db.begin().expect("no write is open");
+        if !db.free_the_tail(None, GIVES_BACK).expect("a write is open") {
+            db.abort().expect("a write is open");
+            break;
+        }
+        db.commit().expect("it is committed");
+        taken += 1;
+        assert!(taken < 1000, "steps are still taken");
+    }
+    taken
+}
+
+/// Steps that walk what was dropped are not counted among those taken one after another: after more of them than
+/// [`TAIL_STEPS`], as many as that are still taken for what then waits in the tail.
+#[test]
+fn steps_that_walk_what_was_dropped_are_not_counted() {
+    let mut db = made();
+    rows(&mut db, b"low", 200, 0x10);
+    committed(&mut db, |db| {
+        for n in 0..30_000 {
+            db.put(b"big", format!("row/{n:08}").as_bytes(), &[n as u8; 200]).expect("it is put");
+        }
+    });
+    committed(&mut db, |db| assert_eq!(db.drop_tree(b"big"), Ok(true)));
+    let walks = steps_that_move_nothing(&mut db, |db| db.dropped().next().is_some());
+    assert!(db.dropped().next().is_none(), "what was dropped is walked");
+    assert!(walks > usize::from(TAIL_STEPS), "{walks}");
+    assert_eq!(steps_that_move_nothing(&mut db, |_| true), usize::from(TAIL_STEPS));
+}
