@@ -42,8 +42,8 @@ p $V '        let cut = self.file_end().saturating_sub(ceiling) >= moves;' '    
 p $T '            Ok(_) if !write.frees_tail => self.tail_steps = 0,' '            Ok(_) if false => self.tail_steps = 0,' "${K[@]}"
 p $T 'self.write_space(write.frees_tail)' 'self.write_space(false)' "${K[@]}"
 p $T 'if lowest { self.space.take_lowest(pages) }' 'if lowest { self.space.take(pages) }' "${K[@]}"
-p $C '            Some(None) if wait && self.free_the_tail()? => {' '            Some(None) if false => {' "${K[@]}"
-p $C '            Some(None) if wait && self.free_the_tail()? => {' '            Some(None) if self.free_the_tail()? => {' "${K[@]}"
+p $C '            Some(None) if wait && self.idle_step()? => {' '            Some(None) if false => {' "${K[@]}"
+p $C '            Some(None) if wait && self.idle_step()? => {' '            Some(None) if self.idle_step()? => {' "${K[@]}"
 p $C '                if let Err(ended @ (Error::Poisoned | Error::Expired)) = self.give_back_if(wait, GIVES_BACK) {
                     return Err(ended);
                 }
