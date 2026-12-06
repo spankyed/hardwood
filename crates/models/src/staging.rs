@@ -27,13 +27,15 @@
 //!   it lets the database go, or dies.
 //!
 //! **A value staged inside a write** (`docs/plan.md`, a restore of many trees, and long values inside a write) is
-//! leased, filled, synced and linked by a writer that holds the writer lock from its lease to its link, so its link
-//! is no turn of its own, and nothing looks at the flag as it begins. Another process's sync that fails meanwhile may
-//! leave what it filled and the OS held dirty marked clean, though it is not on the disk: the page cache keeps the
-//! bytes, a sync after it writes nothing, and a read reads them from the cache. A recovery with processes attached
-//! takes the writer lock, so it waits for the write. So the write looks at the flag again before its link's record;
-//! one that did not would link a value a power loss then takes away. With [`Staging::in_write`] every value is
-//! staged so, its lease stands for the write's own space, and it is read back before it is linked.
+//! taken, filled, synced and linked by a writer that holds the writer lock from taking its extent to its link, so its
+//! link is no turn of its own, and nothing looks at the flag as it begins. It takes no lease in the lock file: its
+//! extent is the write's own, which nothing else is given, since nothing else allocates while the write holds the
+//! lock. Here it is a lease, which nothing reads while the write holds the lock. Another process's sync that fails
+//! meanwhile may leave what it filled and the OS held dirty marked clean, though it is not on the disk: the page
+//! cache keeps the bytes, a sync after it writes nothing, and a read reads them from the cache. A recovery with
+//! processes attached takes the writer lock, so it waits for the write. So the write looks at the flag again before
+//! its link's record; one that did not would link a value a power loss then takes away. With [`Staging::in_write`]
+//! every value is staged so, and it is read back before it is linked.
 //!
 //! An open takes no checkpoint, so the same tail can be replayed by one recovery after another, each choosing
 //! afresh, with commits made in between. The model has two power losses for that.
