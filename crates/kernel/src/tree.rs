@@ -1399,13 +1399,10 @@ impl<F: File> Db<F> {
                     if !found {
                         return Ok(None);
                     }
+                    // Where a value that lies elsewhere lies was held with the leaf.
                     let value = leaf.cell(at)?.value;
                     return match value.rest {
-                        Some(rest) => {
-                            let size = self.store.page_size() as u64;
-                            self.store.holds(rest.page, if rest.head { size } else { rest.len })?;
-                            self.spilled(&rest).map(Some)
-                        }
+                        Some(rest) => self.spilled(&rest).map(Some),
                         None => Ok(Some(value.here.to_vec())),
                     };
                 }
