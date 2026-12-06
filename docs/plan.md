@@ -8,7 +8,8 @@ is what is being built; [claims.md](claims.md) is each gate as the claims it nee
 Stages 0 and 1 have passed their gates. Stages 2 and 3 hold every claim they need, and `cargo xtask gate 2` and
 `gate 3` pass, but neither is passed yet: `working_on` is still 2, since the only whole run the mutants stand on is
 the one of 2026-12-02 at d9fdd34, from before most of what stage 4 wrote. Both are passed by the change that raises
-`working_on` to 4 and names a whole run, started by hand, at a commit after #180, the nightly in 48 shards. Stage 4 is being built meanwhile, and holds 3 of its 7 claims.
+`working_on` to 4 and names a whole run, started by hand, at a commit after #180, the nightly in 48 shards. Stage 4
+holds all 7 of its claims, and `cargo xtask gate 4` passes on the same terms.
 
 The kernel is a page store, a tree over it with counts and summaries, savepoints, and free space. The journal's records
 and a segment's header are laid out (`format::journal`), and the journal is written and read over the system (`kernel::journal`): appended at its
@@ -37,14 +38,12 @@ Of stage 4, on master: an extent is leased under the writer lock and filled outs
 written there into a tree, which replay never gives to another commit (`crates/checks/tests/staged.rs`). A value
 longer than a cell stays where it lies until it is put again, and one longer than 1,024 bytes is lifted by its own
 hash (the format's version 3). A value appended to lies in runs a head page lists, merged as a binary counter
-carries, and its hash is resumed from the head (version 4). Open as pull requests:
-- a kept read, whose slot no writer expires (#182);
-- a tree built aside and planted by one commit (version 5, #183);
-- a seal that refuses a value whose last page is not zero past its length (#184);
-- a commit that maintains (version 6, #185);
-- giving space back by punching holes and cutting the file short (#186, #187).
-
-The vacuum is not built.
+carries, and its hash is resumed from the head (version 4). A kept read holds a slot no writer expires; a tree is built
+aside and planted by one commit (version 5); a seal refuses a value whose last page is not zero past its length; a
+commit may say it maintains (version 6); and space is given back by punching holes and cutting the file short. The
+vacuum moves what lies in the file's tail into free pages below it at a checkpoint, a commit of its own, and the
+checkpoint's cut gives the tail back (version 7); a database left alone takes steps that move nothing until what
+waits in its tail is given back too.
 
 Nothing of the kernel has been benchmarked: it is written to be right before it is fast, and what that leaves is
 in [Owed](#owed). Every speed claim for it is still a consequence of the design. What stage 0 has replaced with
@@ -547,6 +546,104 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   journal or of pages waiting (`Hold::wants_checkpoint`, design.md's Backpressure) and one when a process that
   wrote closes, so that write pays for a sync of the data file. design.md has a checkpointer in the background.
   Stage 5, where what a commit costs is read.
+- **What v3 asks of the door.** elmdb's seam (spankyed/elmdb#308, `docs/v3/seam.md` at a1f0d697) uses only names the
+  door has, and asks for more. Each is decided here and built where it says; none changes what is built so far.
+  - **A read that becomes a write.** One tracked snapshot at S, held across many reads without the writer; at its
+    first write the writer is taken at W, and the unit is refused if a commit in (S, W] changed a range it read,
+    absent keys and scanned gaps among them: by the journal's ranges while it holds (S, W], and by stamps once it
+    does not. A refusal of its own, which a caller tells from every other. The door builds it from `read_tracked` and
+    `changes`, and the kernel is not changed. Stage 5, with the door's interface.
+  - **Threads, and a wait that ends.** v3 wants worker threads for queries, checks, maintenance and the cross-process
+    wake: a second consumer of the door database that is one thread's (Decisions), with the code index's worker
+    thread. And `wait_for_commit` takes a time it waits no longer than, answering none at it, so that a close stops a
+    thread blocked there by the next time it wakes. A wait that a close interrupts at once is not built: a deadline
+    is a call, and an interrupt is a second wake. Stage 5, with threads.
+  - **Reads without a copy of each row.** A point read and a scan that hand a closure each key and value as bytes of
+    the page's copy for the length of the call, a scan stopped by the closure and started from a key. A borrow kept
+    past the call is not offered: nothing holds a reference into the map (Decisions, the read path), and a closure is
+    what holds to that. Stage 5, with a page searched in its bytes.
+  - **A cursor ended.** A write that removes a feed's cursor, so that the journal is no longer kept for it, beside
+    the compare-and-set that moves it. The journal keeps each commit's number and ranges and nothing more: v3 keeps
+    its own feed's rows in a tree of its own, written in the commit they are of and pruned against its cap. A payload
+    carried by the journal is not offered: the journal would be a second place a commit's data lies, kept by a rule
+    other than the tree's. Stage 5, with the door's interface.
+  - **A read-only open, numbers, the vacuum when asked, and a backup.** An open that makes no file and writes no
+    data: on a directory it can write, an attach, refused where there is no database, whose door refuses every write,
+    and which writes only its reader slots, as every reader does; on one it cannot write, nothing at all, a recovery
+    replayed into memory and no slot, since no process can write there to be held back. `stat`'s numbers: the file's
+    length, pages kept, free and waiting, the journal's length, and readers. `Db::vacuum`, a step taken when asked,
+    once the vacuum is in. And a hot backup is a kept read (`Db::read_kept`) exported, which `export` says. Stage 5,
+    with `verify`, `stat`, `dump` and `export`; the vacuum's call once it lands.
+- **What v3's write path asks besides** (hardwood#204, from v3's write path spiked over the door: spankyed/elmdb,
+  `spike/hardwood-v3-write-path` at bd044c4f). Each is decided here and built at stage 5 with the door's interface.
+  - **A unit held, and not only a closure.** elmdb-node drives a unit from JavaScript one call at a time, and a closure
+    cannot be held across calls. `Db::begin` gives a unit owned by the caller: it reads at one tracked snapshot,
+    becomes a write at its first write as the read that becomes a write does (above), and has every call of a write,
+    savepoints set, released and rolled back to by the caller, a commit and an abort. One dropped without either is
+    aborted. `Db::write`, `Db::read_tracked` and `Tx::unit` are that unit begun, run and ended, so there is one way a
+    write is made. The kernel's `Hold::transact` is split the same way, into a write begun under the writer lock and
+    one committed or given up; the lock is held across the calls, as it is across a closure now. A unit left open
+    holds the writer lock while it is open, as an LMDB write transaction does, and the door does not bound it. Its
+    snapshot's slot has a lease counted from when it was given (Decisions, 2026-12-01), which a unit held across
+    calls may outlive: until its first write, its next read and its first write are then refused as the snapshot
+    expired, and the caller begins again; from its first write it reads the write and holds no slot. A unit that
+    writes while another unit of the same database holds the writer lock is refused, with a refusal of its own
+    (a write already open): the door borrows the kernel for each call, so it would otherwise wait on a lock its own
+    thread holds, and never return. A read inside a write is a snapshot beside it (below); this is a write inside
+    one.
+  - **Reads inside a write, cursors, and lists.** The door's database borrows the kernel for each call and not for a
+    whole closure, so a read begun inside a write is a snapshot of the newest commit, beside the write, and does not
+    panic. What the write reads of its own is the unit's: every read a snapshot has, a feed's cursor among them, and
+    each sees what the write wrote. Both list the cursors and the trees by name, from the kernel's `cursors` and
+    `trees`, leaving out the kernel's own (a name beginning with a zero byte).
+  - **A write's own number.** `Tx::seq` is the number the write commits as, if it commits: the kernel has it before
+    the write is run. Reading a commit after the one read from, as the spike does, is wrong at the end of an epoch.
+    `Seq::to_be_bytes` and `Seq::from_be_bytes` are a number as a key, in big-endian bytes, which order as the
+    numbers do, epoch first. `Seq::to_bytes` stays little-endian, as the format stores it.
+  - **Errors a caller can tell apart.** The door's `Error` has a variant of its own for each refusal a caller acts on:
+    an outcome unknown, no lease to be had, a value too large, a tree already there, rows out of order, a unit refused
+    for what a commit changed (above), a write already open (above), a snapshot expired (begin again), a database
+    poisoned that the door could not recover (open it again), and a database that does not verify. What else the kernel
+    refuses is one variant that says what it was and is not matched further. The kernel's error types are not
+    re-exported, as that would make every variant the kernel adds part of the door. The enum is `#[non_exhaustive]`.
+  - **Commits that maintain, at a unit's check.** A unit that becomes a write passes over a commit that says it
+    maintains (`Ranges::maintains`) if the unit said when begun that it reads what an index answers and not how the
+    index is stored. A fold changes no answer, so v3's units, which read through an index, are not refused by its
+    maintenance. A fold reads the stored rows it rewrites, so another fold refuses it, as it must. The vacuum's step
+    and the steps that move nothing (#194) change no key and no name, so no read meets them
+    (`steps_that_move_nothing_meet_no_read`). The epoch's first commit changes only the kernel's own tree of epoch
+    ends, which no unit reads, and is kept so. Where the check is by stamps, the journal no longer holding the
+    commits since the snapshot, a step of the vacuum moves pages and changes their stamps: a unit may be refused
+    there that the journal would have passed, which costs it a try again and never passes a write that should be
+    refused.
+  - **An absent tree, at a check by stamps.** `changed_since` answers for a tree that is not there or holds nothing by
+    its name's entry in the catalog, which holds the tree's root: any commit that changes the tree writes a new root, so
+    writes the entry again, one that empties it, makes, drops, renames, swaps or plants it among them. It is changed
+    only if that entry is. A check holds a tree emptied after the snapshot to be answered changed. A range of names
+    (`Ranges::of_catalog`) is answered from the catalog's pages, as any tree's keys are, the catalog being a tree. So a
+    unit or a watch that read a tree that was not there is not answered changed at every check by stamps.
+  - **A write that changes nothing commits nothing.** A write that did nothing, or whose units rolled back all it did,
+    is given up: no number is taken, no record appended, and nothing woken. The door answers the number its reads were
+    of: the newest commit for a closure write, whose reads are under the lock; for a unit, S, the number it read at, if
+    it never wrote, and W, where it took the writer, if it wrote and rolled it all back. A unit that never wrote is not
+    checked against (S, W]: it read one snapshot and changed nothing, so it is serializable at S as it is. One that
+    wrote was checked at its first write, and its reads after are of the write. v2's contract is that an empty unit does
+    not advance the number, and a commit of nothing costs a record and a wake. The kernel tells it by what the write did
+    (`done`), which a rollback cuts back. A write that says it maintains is not empty, so the vacuum's steps and the
+    steps that move nothing are made.
+  - **What reads with a closure do.** As the reads without a copy above: on a snapshot and on a unit, the unit's
+    seeing what it wrote; forward and in reverse; between bounds each included or excluded as given; a value spilled
+    to pages of its own given whole, read into one buffer for the call, the only copy made; and a tracked read
+    records the range up to the key the closure stopped at, not a batch read ahead.
+  - **Long values inside a write.** `Tx::put` takes a value of any length. One longer than a journal record holds
+    (1 MiB, `format::journal`) is staged by the door through a lease and linked inside the write, as a caller would
+    stage and link it; a unit held across calls cannot leave its write to stage. `Db::stage` is allowed inside a
+    write for the same reason. Today the put is refused as too large, `Db::stage` panics inside a write, and the
+    kernel refuses a lease while a write is open (`WriteOpen`). It is to lease while its write is open, from what is
+    free and not from what the write has taken, and the model of leases is extended to it before the code. A lease
+    the door took for a write is the write's: its end is published with the link when the write commits, and the
+    door ends it when the write is given up, by an abort, a refusal or a unit dropped, so that its extent is not held
+    until the process is found gone. The model's extension holds both.
 - **A feed reads the whole journal after its cursor each time.** `changes` takes no limit and gives each commit's
   ranges, not its rows, and reads the journal from its head every time it is asked: a consumer taking 500 at a
   time reads all that follows its cursor for each batch. Stage 5, where what a watch and a feed cost is read.
@@ -616,7 +713,7 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 | A lease is an entry that blocks and no more; it is cleared, if its owner is gone, by a writer that has mended; it ends once its link is published; and what a commit passes over as it takes space past the end it says is free (2026-12-03; stage 4's first model) | `staging` has what a recovery makes of staged extents and not a writer that dies in a session that goes on. `linking.rs`, over about two million states: cleared before the dead writer's link is mended, the link is mended over the extent it names, in eight steps; ended before its link is published, the same, in seven, unless mending keeps what the record names; passed over and not said to be free, an extent past the end is lost for good, in four. With the lease still there, mending needs no rule of its own | Entries that fill up: then who is gone is asked at each lease, or the table grows |
 | Space is given back through a lease for a hole, and under the writer lock, no lower than what is leased, for the end of the file; and the file grows under the writer lock alone (2026-12-03; stage 4's second model) | None of it is part of a commit, so what is given back may not be free by then (`giving.rs`): a hole punched with no lease is a commit's page in six steps, what waits is read yet in four, the file cut outside the lock loses what was put past it, and cut under a lease loses what is filled in three. `Handle::grow` reads the length and sets it, which is sound only while nothing grows the file outside the lock, as nothing does yet: a fill that did cuts off a commit's page in four | A system call that grows a file and never shortens it, on all three systems |
 | A checkpoint gives back what is free once it is published, where 256 pages lie together, and one that does not wait punches nothing (2026-12-04; the code of stage 4's second model) | A checkpoint is where pages come to be free in bulk, and giving back after it is published changes nothing the checkpoint says. Fewer than 256 pages, about 1 MiB, are left: a cut a file grows back over is a grow and a cut for nothing, and a hole that small is soon written into. The file now grows on a take, a write and a lease, under the lock, and never on following a commit: a follower outside the lock that grew it could set it shorter than another had just grown it. Each turn under the lock takes the file's length first, since another may have cut it. The checkpoint a close takes never waits (row of 2026-12-03), and a hole's lease is ended under the lock, so it cuts and does not punch. A session found ended as it gives back is answered as ended, though the checkpoint is published: the next call would be told the same | A checkpoint whose giving back costs more than it gives, read in stage 5: then what was punched is remembered until it is given out again |
-| The vacuum finds what lies in the tail by a reach in each branch entry and each catalog entry, the highest page under it, and moves it by copy-on-write in a commit of its own at a checkpoint (2026-12-04) | A page of a tree is found from its parent, but a key or value in pages of its own is found only from its leaf: without a reach, emptying the tail reads every leaf, the whole file, each pass. With one, the walk goes down only into entries that reach the ceiling, as stamps prune `changed_since`, and costs O(moved × log n). An owner map, a record of what each page is, would be a write per page moved and a page per commit. Extents of what a commit keeps do not overlap, so at most one straddles the ceiling, and it is moved whole: a step costs `MOVES` pages and that one, and a value larger than the bound is moved by one step and is never left in the tail for good. A close's checkpoint takes no step, as it punches nothing. Six bytes an entry lower a branch's fanout by about a twelfth, of keys of 16 bytes. The step is its own commit, and not a few pages carried by every commit: a write's latency is the caller's, and a checkpoint is where pages come free in bulk. Format version 7. Built: the ceiling also needs twice as many free pages below it as are not free past it, since the first rule put it below any hole with fewer than `MOVES` pages past it, and then nothing was free below; it leaves `MOVES` pages or more to cut, or no step is worth it. A value with a head moves each run past the ceiling by itself, copied at the commit from where it lies, since its runs lie in no order and moving from the first such run on carried runs from below. Only the commit knows whether a step fits, the run across the ceiling being moved whole and every run needing pages together: one that finds no room is followed by one past what lay across its ceiling, or with half as many pages past it, until the file's end moves, so failures end and a value too long for what is free waits for the file to change. The step comes before the checkpoint gives back, so that what it fills is not punched first; and a process whose last cut was refused takes none. `Db::set_moves` makes steps small enough for the random checks' files, as `set_bound` makes spills. The reviewer's staged checks found that a database left idle kept its tail for good: the last step's freed pages, and a dropped tree's unwalked pages, wait for commits that never come. Recording the newest checkpoint again as the one before it would free them but drop the fallback for a checkpoint's sync that lied; running the step and the giving back without a commit frees nothing, since pages come free only at a commit. So a checkpoint takes a step that moves nothing, a maintaining commit placed where the file holds it, no more than three in a row with no other commit between, and none for what a reader holds. The ceiling measures the file to where a cut left it | Fanout read in stage 5 costing a level where the vacuum saves less: then a cursor walk over the leaves, reading the file once a pass |
+| The vacuum finds what lies in the tail by a reach in each branch entry and each catalog entry, the highest page under it, and moves it by copy-on-write in a commit of its own at a checkpoint (2026-12-04) | A page of a tree is found from its parent, but a key or value in pages of its own is found only from its leaf: without a reach, emptying the tail reads every leaf, the whole file, each pass. With one, the walk goes down only into entries that reach the ceiling, as stamps prune `changed_since`, and costs O(moved × log n). An owner map, a record of what each page is, would be a write per page moved and a page per commit. Extents of what a commit keeps do not overlap, so at most one straddles the ceiling, and it is moved whole: a step costs `MOVES` pages and that one, and a value larger than the bound is moved by one step and is never left in the tail for good. A close's checkpoint takes no step, as it punches nothing. Six bytes an entry lower a branch's fanout by about a twelfth, of keys of 16 bytes. The step is its own commit, and not a few pages carried by every commit: a write's latency is the caller's, and a checkpoint is where pages come free in bulk. Format version 7. Built: the ceiling also needs twice as many free pages below it as are not free past it, since the first rule put it below any hole with fewer than `MOVES` pages past it, and then nothing was free below; it leaves `MOVES` pages or more to cut, or no step is worth it. A value with a head moves each run past the ceiling by itself, copied at the commit from where it lies, since its runs lie in no order and moving from the first such run on carried runs from below. Only the commit knows whether a step fits, the run across the ceiling being moved whole and every run needing pages together: one that finds no room is followed by one past what lay across its ceiling, or with half as many pages past it, until the file's end moves, so failures end and a value too long for what is free waits for the file to change. The step comes before the checkpoint gives back, so that what it fills is not punched first; and a process whose last cut was refused takes none. `Db::set_moves` makes steps small enough for the random checks' files, as `set_bound` makes spills. The reviewer's staged checks found that a database left idle kept its tail for good: the last step's freed pages, and a dropped tree's unwalked pages, wait for commits that never come. Recording the newest checkpoint again as the one before it would free them but drop the fallback for a checkpoint's sync that lied; running the step and the giving back without a commit frees nothing, since pages come free only at a commit. So a checkpoint takes a step that moves nothing, a maintaining commit placed where the file holds it, no more than three in a row with no other commit between, and none for what a reader holds. The ceiling measures the file to where a cut left it. The reviewer's staged checks then found a step left for good: a process that died after its checkpoint was published and before its step, in a database not written to again, left the step to a commit that never comes, since a checkpoint with nothing newer to publish took only a step that moves nothing. So such a checkpoint takes the step that is due first, unless the last cut was refused, and one that moves nothing only if none was made | Fanout read in stage 5 costing a level where the vacuum saves less: then a cursor walk over the leaves, reading the file once a pass |
 | A fold takes out of the delta only what is as it folded it; what is read of one index is installed in no other, an index being known by the commit that made it; a merge compares the segments it merged and keeps that an entity is gone unless the oldest is in it; a build catches up in the commit that installs it (2026-12-03; stage 4's third model) | The design had the watermark alone. By the model (`folding.rs`, about 870,000 states, each rule removed): a fold that takes out what was written since loses it in four steps; one installed in an index built since brings an older word back in six, its watermark the one it read; two merges with a segment in common bring one back in thirteen; a merge that forgets a deletion in eleven. This is index trees as they are kept; across a recovery each install is a commit, whole or not | None foreseen |
 | A running backup is a read whose slot is kept, and not a retained root (2026-12-04; the last of what stage 4 asked of the models) | The design had it take a durable pin. One whose process dies holds the file's space until somebody finds it, which is the reason a staged value's extents are leased and not reserved. A kept slot is a reader that is never expired, which `reclaim.rs` has among its runs (a reader behind may be expired at any time, or never), and goes with its process's lock, as `readers` has every slot do. It is marked by the word every slot has for when its lease began, set to the end of time (`readers::KEPT`), so the slot's layout is as it was; a writer that gives a pending slot stores when it gave by a swap from the time it read, and never over the mark, since a slot read pending may be held, or ended and kept, by the time it stores (found in review: a load then a store let a kept reader's swap go between, and the backup was expired); a kept slot given its snapshot never runs out, its reader being in its start. Through the door it is `Db::read_kept`. A named snapshot, if one is ever built, is still a retained root and still in that model | A backup that must go on across a crash of its process |
 | A staged value's sync that fails ends the session, as any sync of the data file does (2026-12-03) | It is told to the filler's descriptor once, which is the one its process takes checkpoints through: the next checkpoint would be told nothing of a page it rests on | A descriptor of its own for each fill, which does not help the pages of others it was told of |

@@ -22,6 +22,13 @@
 //! until it has counted n events. Told the journal no longer holds the commits after its cursor, it rebuilds: in one
 //! write it scans every event, writes the totals anew and puts its cursor at the commit that write reads from
 //! (`Tx::reads_from`), saying `rebuilt <events> <epoch>.<place>`.
+//! `hardwood-exemplar churn <dir>` commits the events 1, 2, ... into `events`, one a commit, saying `wrote <i>
+//! <epoch>.<place>` after each, until a commit puts `stop` in `control`; then it says `stopped`.
+//! `hardwood-exemplar watch <dir>` reads the tree `data` at each commit it is woken by, and says `saw <state>
+//! <epoch>.<place>` each time the state is not the one before: `empty`, `g<n>` where every row is of generation n and
+//! there are as many as a load makes, or `torn`; until a commit puts `stop` in `control`.
+//! `hardwood-exemplar hold <dir>` waits for a line, then in one read says `holding <state>`, waits for
+//! another line, and reads `data` again in that same read, saying `still <state>`.
 
 fn main() -> std::process::ExitCode {
     roles::main()
@@ -55,6 +62,9 @@ mod roles {
             ["consume", dir, name, n] => {
                 n.parse().map_err(|_| Error::Reserved).and_then(|n| begun(dir).and_then(|db| consume(&db, name, n)))
             }
+            ["churn", dir] => begun(dir).and_then(|db| churn(&db)),
+            ["watch", dir] => begun(dir).and_then(|db| watch(&db)),
+            ["hold", dir] => begun(dir).and_then(|db| hold(&db)),
             ["scripted", dir, puts @ ..] => begun(dir).and_then(|db| scripted(&db, puts)),
             ["backup", dir, n, file] => {
                 n.parse().map_err(|_| Error::Reserved).and_then(|n| begun(dir).and_then(|db| backup(&db, n, file)))
@@ -62,7 +72,7 @@ mod roles {
             _ => {
                 eprintln!(
                     "hardwood-exemplar writer <dir> <n> | reader <dir> <n> | backup <dir> <n> <file> | scripted <dir> \
-                     <tree>/<key>..."
+                     <tree>/<key>... | churn <dir> | watch <dir> | hold <dir>"
                 );
                 return ExitCode::FAILURE;
             }
@@ -254,6 +264,69 @@ mod roles {
             db.write(|tx| tx.put(b"bulk", &n.to_be_bytes(), &vec![n as u8; bytes]).map(|_| ()))?;
         }
         say("done");
+        Ok(())
+    }
+
+    fn stopped(db: &Db) -> Result<bool, Error> {
+        Ok(db.read(|snap| snap.get(b"control", b"stop"))?.0.is_some())
+    }
+
+    fn churn(db: &Db) -> Result<(), Error> {
+        let mut i = 0_u64;
+        while !stopped(db)? {
+            i += 1;
+            let (_, commit) = db.write(|tx| tx.put(b"events", &i.to_be_bytes(), b"happened"))?;
+            say(&format!("wrote {i} {}", shown(commit.seq)));
+        }
+        say("stopped");
+        Ok(())
+    }
+
+    /// How many rows a load of `data` makes, each a key of eight bytes and a value of its generation and its key.
+    const ROWS: u64 = 500;
+
+    /// What `data` is at a snapshot: `empty`, `g<n>` if whole and of one generation, else `torn`.
+    fn state(snap: &mut hardwood::Snap<'_>) -> Result<String, Error> {
+        let rows = snap.scan(b"data", &ALL, false, usize::MAX)?;
+        let Some((_, first)) = rows.first() else {
+            return Ok("empty".to_owned());
+        };
+        let generation = first[0];
+        let whole = rows.len() as u64 == ROWS
+            && rows.iter().enumerate().all(|(i, (key, value))| {
+                *key == (i as u64).to_be_bytes() && value[0] == generation && value[1..] == key[..]
+            });
+        Ok(if whole { format!("g{generation}") } else { "torn".to_owned() })
+    }
+
+    fn watch(db: &Db) -> Result<(), Error> {
+        let mut was = String::new();
+        loop {
+            let ((now, stop), seq) =
+                db.read(|snap| Ok::<_, Error>((state(snap)?, snap.get(b"control", b"stop")?.is_some())))?;
+            if now != was {
+                say(&format!("saw {now} {}", shown(seq)));
+                was = now;
+            }
+            if stop {
+                return Ok(());
+            }
+            db.wait_for_commit(seq)?;
+        }
+    }
+
+    fn hold(db: &Db) -> Result<(), Error> {
+        let line = || {
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line).map(|_| ())
+        };
+        line()?;
+        let ((), _) = db.read(|snap| {
+            say(&format!("holding {}", state(snap)?));
+            line()?;
+            say(&format!("still {}", state(snap)?));
+            Ok::<_, Error>(())
+        })?;
         Ok(())
     }
 
