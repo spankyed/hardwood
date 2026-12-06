@@ -285,3 +285,20 @@ fn a_unit_whose_session_was_recovered_before_it_writes_is_refused_as_expired() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// While a unit writes, a sync and a value staged on its thread are refused, and do not wait on the writer the unit
+/// holds; once it ends, each is had.
+#[test]
+fn while_a_unit_writes_its_thread_neither_syncs_nor_stages() {
+    let (dir, db) = made("holds-off");
+    let committed = db.committed();
+    let mut unit = db.begin().expect("it begins");
+    unit.write(|tx| tx.put(b"t", b"x", b"1")).expect("it writes");
+    assert_eq!(db.wait_durable(committed), Err(Error::WriteOpen));
+    assert_eq!(db.stage(5000).map(|_| ()), Err(Error::WriteOpen));
+    let seq = unit.commit().expect("it commits").seq;
+    assert!(db.wait_durable(seq).is_ok());
+    assert!(db.stage(5000).is_ok());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
