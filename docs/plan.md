@@ -675,7 +675,7 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     million states in six runs, looking one position past where reading stops and the whole rest of the segment. A
     record written over anything but zeros leaves what follows it not zeros there, since it may be shorter. Each zeroing
     left out breaks it: without the open's, an open after a session that only read and a clean close says it again, in
-    eight steps; without the mend's, in seven; the give-up's, six; the close's sync, ten, with a second power loss; and
+    eight steps; without the mend's, in seven; the give-up's, six; the close's sync, nine, with a second power loss; and
     without the session's, an open after every process died with nothing cut says it restored, in fifteen.
   - **A restore of many trees** (hardwood#204, 2026-12-06). A whole-database restore plants 30 to 60 trees in its one
     commit, growing to 80 to 100, the largest 200 to 300 MB. Leasing as it grows, a load of 300 MB holds 14 leases until

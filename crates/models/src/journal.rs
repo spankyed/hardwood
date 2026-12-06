@@ -791,6 +791,14 @@ impl System {
             .collect()
     }
 
+    /// The zeros in the cache that the disk does not have, in the segments up to and through this one: what a sync
+    /// through a record in it puts on disk. Zeros in a segment past it are put there by the process that wrote them,
+    /// or by a sync once the tail is there.
+    fn zeros_through(&self, segment: usize) -> Vec<(u8, usize)> {
+        let number = self.segments[segment].number;
+        self.zeros_unsynced().into_iter().filter(|&(of, _)| of <= number).collect()
+    }
+
     /// Put these zeros on disk, those of them still in a segment there is and not written over since: a sync of
     /// the segment, which puts all that it held dirty as it began. What was written over them since is newer than
     /// the zeros, and the sync leaves it as it is.
@@ -989,9 +997,9 @@ impl Database {
             CheckpointStep::SyncJournal => {
                 if let Some(at) = system.find(Kind::Checkpoint(noted)) {
                     system.sync_through(at);
+                    let zeroed = system.zeros_through(at.0);
+                    system.sync_zeros(&zeroed);
                 }
-                let zeroed = system.zeros_unsynced();
-                system.sync_zeros(&zeroed);
                 // Its record follows the commit's, so the sync covers both.
                 if system.within(system.lock.journal_durable, noted) {
                     system.lock.journal_durable = noted;
@@ -1540,10 +1548,12 @@ impl Parted for Database {
             Action::SyncEnd => {
                 let noted = system.syncer.take().expect("a sync is running");
                 let zeroed = std::mem::take(&mut system.syncer_zeros);
-                system.sync_zeros(&zeroed);
                 // Everything written before the sync began is on disk. What was appended since may be or not.
                 if let Some(at) = system.find_commit(noted) {
                     system.sync_through(at);
+                    let number = system.segments[at.0].number;
+                    let through: Vec<_> = zeroed.into_iter().filter(|&(segment, _)| segment <= number).collect();
+                    system.sync_zeros(&through);
                 }
                 let publish = if self.protocol.sync_publishes_what_it_noted { noted } else { system.lock.committed };
                 if system.within(system.lock.journal_durable, publish) {
@@ -2153,7 +2163,7 @@ mod tests {
 
     /// The design, but recovery publishes the checkpoint's commit as durable and no record carries the durable
     /// number. The runs that are about something else take it, since what records carry makes the largest runs
-    /// three times as large, 9.5 million states and 4.8 GB. Each of them is also run with the design whole, marked
+    /// three times as large, 9.3 million states and 5.1 GB. Each of them is also run with the design whole, marked
     /// `#[ignore]` with its states and memory, by the nightly's long job: what records carry is where it meets the
     /// rules those runs are about. The runs of deaths, power losses and every process dying take the design whole
     /// on every push.
@@ -2281,7 +2291,7 @@ mod tests {
 
     /// The same, with the design whole: records carry the durable number and recovery publishes it.
     #[test]
-    #[ignore = "6.5 million states, 3.3 GB: the nightly's long job runs it"]
+    #[ignore = "6.3 million states, 3.5 GB: the nightly's long job runs it"]
     fn two_checkpointers_need_no_protocol_between_them_with_the_design_whole() {
         two_checkpointers_need_no_protocol_between_them_run(true);
     }
@@ -2344,7 +2354,7 @@ mod tests {
 
     /// The same, with the design whole: records carry the durable number and recovery publishes it.
     #[test]
-    #[ignore = "4.6 million states, 2.3 GB: the nightly's long job runs it"]
+    #[ignore = "3.9 million states, 2.4 GB: the nightly's long job runs it"]
     fn a_transaction_of_several_records_is_replayed_whole_or_not_at_all_with_the_design_whole() {
         a_transaction_of_several_records_is_replayed_whole_or_not_at_all_run(true);
     }
@@ -2385,7 +2395,7 @@ mod tests {
 
     /// The same, with the design whole: records carry the durable number and recovery publishes it.
     #[test]
-    #[ignore = "9.3 million states, 4.7 GB: the nightly's long job runs it"]
+    #[ignore = "9.3 million states, 5.3 GB: the nightly's long job runs it"]
     fn two_checkpoints_cut_short_by_every_process_dying_publish_nothing_that_is_not_on_disk_with_the_design_whole() {
         two_checkpoints_cut_short_by_every_process_dying_publish_nothing_that_is_not_on_disk_run(true);
     }
@@ -2432,7 +2442,7 @@ mod tests {
 
     /// The same, with the design whole: records carry the durable number and recovery publishes it.
     #[test]
-    #[ignore = "9.5 million states, 4.8 GB: the nightly's long job runs it"]
+    #[ignore = "9.3 million states, 5.1 GB: the nightly's long job runs it"]
     fn a_sync_of_the_data_file_that_lies_costs_a_longer_replay_with_the_design_whole() {
         a_sync_of_the_data_file_that_lies_costs_a_longer_replay_run(true);
     }
