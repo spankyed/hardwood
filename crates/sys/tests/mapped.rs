@@ -1,12 +1,14 @@
 //! The data file read through a map (`crates/sys/src/mapped.rs`): what another open grows it with is read, what
 //! another cuts off is answered as past the end and not a fault that ends the process, and a fault anywhere but the
-//! copy is the system's as it was, a stack that overflows included.
+//! copy is the system's as it was, a stack that overflows included, or goes to the handler that was there before, of
+//! either kind.
 
 #![cfg(all(unix, target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hardwood_kernel::system::{Fault, File, System};
 use hardwood_sys::{Directory, Handle};
@@ -86,25 +88,71 @@ fn child(how: &str) -> std::process::Output {
     output
 }
 
-/// Nothing, but in the child [`child`] starts: a read through the map, which puts the handler in place, and then
-/// a fault of the kind it is told.
+/// Where the child faults, for a handler of its own to say whether it was told.
+static FAULTS_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// What a plain handler of the child's ends it with.
+const PLAIN: i32 = 41;
+/// What the child's handler given the fault's information ends it with, told where it faulted.
+const TOLD: i32 = 42;
+/// What the child's handler given the fault's information ends it with, told elsewhere.
+const NOT_TOLD: i32 = 43;
+
+extern "C" fn plain(_: libc::c_int) {
+    // SAFETY: ending the process is all there is to do, and `_exit` may be called in a handler.
+    unsafe { libc::_exit(PLAIN) };
+}
+
+extern "C" fn told(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    // SAFETY: the system gives a handler put with `SA_SIGINFO` the fault's information.
+    let at = unsafe { (*info).si_addr() } as usize;
+    // SAFETY: as above.
+    unsafe { libc::_exit(if at == FAULTS_AT.load(Ordering::Relaxed) { TOLD } else { NOT_TOLD }) };
+}
+
+/// `handler` put for both signals a fault is, with `flags`.
+fn put(handler: libc::sighandler_t, flags: libc::c_int) {
+    for signal in [libc::SIGBUS, libc::SIGSEGV] {
+        // SAFETY: all zeroes is a `sigaction`, whose mask is then emptied; the handler is of the kind `flags` say.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = handler;
+        action.sa_flags = flags;
+        // SAFETY: as above.
+        unsafe { libc::sigemptyset(&raw mut action.sa_mask) };
+        // SAFETY: a valid `sigaction`, for a signal a handler may be put for.
+        assert_eq!(unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) }, 0);
+    }
+}
+
+/// A read of memory no one may read, which faults.
+fn read_the_unreadable() {
+    // SAFETY: the system chooses the address of a private, anonymous page no one may read.
+    let none =
+        unsafe { libc::mmap(std::ptr::null_mut(), 1 << 16, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+    assert_ne!(none, libc::MAP_FAILED);
+    FAULTS_AT.store(none as usize, Ordering::Relaxed);
+    // SAFETY: none: reading the page faults, which is the point, and the process is ended by it.
+    let read = unsafe { std::ptr::read_volatile(none.cast::<u8>()) };
+    eprintln!("read {read} where nothing may be read");
+}
+
+/// Nothing, but in the child [`child`] starts: the handlers it is told put in place, then a read through the map,
+/// which puts this crate's in place after them, and then a fault of the kind it is told.
 #[test]
 fn the_child() {
     let (Ok(how), Some(dir)) = (std::env::var(CHILD), std::env::var_os(DIR)) else { return };
+    match how.as_str() {
+        "default" => put(libc::SIG_DFL, 0),
+        "plain" => put(plain as *const () as libc::sighandler_t, 0),
+        "told" => put(told as *const () as libc::sighandler_t, libc::SA_SIGINFO),
+        _ => {}
+    }
     let dir = PathBuf::from(dir);
     let (_directory, mut one) = data(&dir);
     one.grow(4096).expect("it grows");
     assert_eq!(page(&one, 0), Ok(vec![0; 4096]));
     match how.as_str() {
-        "unreadable" => {
-            // SAFETY: the system chooses the address of a private, anonymous page no one may read.
-            let none = unsafe {
-                libc::mmap(std::ptr::null_mut(), 1 << 16, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0)
-            };
-            // SAFETY: none: reading the page faults, which is the point, and the process is ended by it.
-            let read = unsafe { std::ptr::read_volatile(none.cast::<u8>()) };
-            eprintln!("read {read} where nothing may be read");
-        }
+        "unreadable" | "default" | "plain" | "told" => read_the_unreadable(),
         "overflow" => {
             fn deeper(n: u64) -> u64 {
                 // Never so deep, but the compiler is not to know.
@@ -131,6 +179,33 @@ fn a_fault_elsewhere_ends_the_process_as_the_system_would() {
         "{signal:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// A fault, in a process whose handler was put in place where the system's was, ends the process by that signal.
+#[test]
+fn a_fault_where_the_system_s_handler_was_ends_the_process_as_it_would() {
+    let output = child("default");
+    let signal = output.status.signal();
+    assert!(
+        matches!(signal, Some(libc::SIGSEGV | libc::SIGBUS)),
+        "{signal:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A fault, in a process whose handler was put in place after a plain handler of its own, goes to that handler.
+#[test]
+fn a_fault_goes_to_a_plain_handler_that_was_there_before() {
+    let output = child("plain");
+    assert_eq!(output.status.code(), Some(PLAIN), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// A fault, in a process whose handler was put in place after one of its own that is given the fault's information,
+/// goes to that handler, told where it faulted.
+#[test]
+fn a_fault_goes_to_a_handler_that_was_there_before_told_what_it_was() {
+    let output = child("told");
+    assert_eq!(output.status.code(), Some(TOLD), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// A stack that overflows, in a process whose handler is in place, is the standard library's to say, and ends the

@@ -65,7 +65,7 @@ fn fault(error: &io::Error) -> Fault {
 #[derive(Debug)]
 pub struct Handle {
     file: File,
-    map: Option<mapped::Mapped>,
+    map: Option<std::sync::Arc<mapped::Mapped>>,
     /// How long the file was last seen to be, by this handle's own growing and cutting or by asking: a read within it
     /// through the map asks nothing of the system.
     known: AtomicU64,
@@ -604,6 +604,31 @@ mod tests {
         drop((asks, copies));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A handle whose map covers less of the file than is read reads what the map covers through it and the rest
+    /// with `pread`, a read that runs past the map's end included, each as written.
+    #[cfg(all(unix, target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn what_lies_past_the_map_is_read_with_pread() {
+        use hardwood_kernel::system::File as _;
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::AtomicU64;
+
+        let path = std::env::temp_dir().join(format!("hardwood-past-the-map-{}", std::process::id()));
+        let file = std::fs::File::create_new(&path).expect("it is made");
+        let bytes: Vec<u8> = (0..1_u32 << 20).map(|at| (at / 4096 + at % 251) as u8).collect();
+        file.write_all_at(&bytes, 0).expect("it is written");
+        let map = super::mapped::Mapped::reserve(&file, 1 << 16, 1 << 12).map(std::sync::Arc::new);
+        assert!(map.is_some());
+        let handle = super::Handle { file, map, known: AtomicU64::new(1 << 20) };
+        for at in [0, (1 << 16) - 4096, (1 << 16) - 2048, 1 << 16, (1 << 19) + 7, (1 << 20) - 4096] {
+            let mut page = vec![0; 4096];
+            assert_eq!(handle.copy_out(at, &mut page), Ok(()), "{at}");
+            assert!(page == bytes[at as usize..at as usize + 4096], "{at}");
+        }
+        drop(handle);
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(unix)]
@@ -622,7 +647,7 @@ mod mapped {
     pub(crate) const FAULTED: i32 = -1;
 
     impl Mapped {
-        pub(crate) fn of(_: &std::fs::File) -> Option<Mapped> {
+        pub(crate) fn of(_: &std::fs::File) -> Option<std::sync::Arc<Mapped>> {
             None
         }
 

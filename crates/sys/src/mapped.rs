@@ -8,6 +8,11 @@
 //! no call to the system while it lies within the length last seen, and the map is never changed while it is there.
 //! A read at an offset past the reservation is made with `pread`.
 //!
+//! **One map of a file in a process.** Every open of the data file in a process, each reader's included, reads
+//! through the one map of it, found by the device and inode the file is, and the map is let go with the last of
+//! them. A file is not given the number of one still mapped, since the map keeps it, so a file put in another's
+//! place is mapped apart.
+//!
 //! **A fault is an error.** A read of the map that fails is a signal and not an error: `SIGBUS` for a page past the
 //! end or one the device could not give, `SIGSEGV` for one outside any map. The only instructions that read the map
 //! are those of one copy, written in assembly so that where they lie is known ([`copy`]), and a handler for both
@@ -15,14 +20,18 @@
 //! anywhere else is not this crate's: the handler does what the handler before it would have, and with none, puts
 //! the system's back and returns, so that the fault comes again and is the system's. The handler runs on the
 //! signal stack if the thread has one, as the standard library's stack overflow handler, which it may pass a fault
-//! to, needs.
+//! to, needs. A handler passed a fault is called as this one runs, with this one's mask, and what the flags it was
+//! given with say of how it is called, `SA_RESETHAND` and `SA_NODEFER`, is not done. It is written for handlers that send a fault on
+//! or end the process, as the standard library's and a host runtime's do, which ask for neither.
 
 #![cfg(all(unix, target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 use std::ffi::{c_int, c_void};
 use std::fs::File;
+use std::collections::BTreeMap;
 use std::os::fd::AsRawFd;
-use std::sync::OnceLock;
+use std::os::unix::fs::MetadataExt;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 /// The error a read of the map that faulted with the file long enough is told as: the system's for a failed read.
 pub(crate) const FAULTED: i32 = libc::EIO;
@@ -232,11 +241,28 @@ unsafe impl Send for Mapped {}
 unsafe impl Sync for Mapped {}
 
 impl Mapped {
-    /// `file` mapped over [`MOST`] bytes, or the most the system will give of at least [`LEAST`]; none if it gives
-    /// less.
-    pub(crate) fn of(file: &File) -> Option<Mapped> {
-        let mut len = MOST;
-        while len >= LEAST {
+    /// The map of `file` this process has, or one made of it over [`MOST`] bytes, or the most the system will give
+    /// of at least [`LEAST`]; none if it gives less.
+    pub(crate) fn of(file: &File) -> Option<Arc<Mapped>> {
+        /// Each file mapped in this process, by its device and inode.
+        static MAPS: Mutex<BTreeMap<(u64, u64), Weak<Mapped>>> = Mutex::new(BTreeMap::new());
+        let metadata = file.metadata().ok()?;
+        let mut maps = MAPS.lock().unwrap_or_else(PoisonError::into_inner);
+        let maps = &mut *maps;
+        if let Some(map) = maps.get(&(metadata.dev(), metadata.ino())).and_then(Weak::upgrade) {
+            return Some(map);
+        }
+        maps.retain(|_, map| map.strong_count() > 0);
+        let map = Arc::new(Mapped::reserve(file, MOST, LEAST)?);
+        maps.insert((metadata.dev(), metadata.ino()), Arc::downgrade(&map));
+        Some(map)
+    }
+
+    /// `file` mapped over `most` bytes, or the most the system will give, halving each time, of at least `least`;
+    /// none if it gives less.
+    pub(crate) fn reserve(file: &File, most: usize, least: usize) -> Option<Mapped> {
+        let mut len = most;
+        while len >= least {
             // SAFETY: the system chooses the address; the descriptor is open for the call, and a shared map outlives
             // it; a map that fails is not used.
             let at = unsafe {
@@ -296,5 +322,43 @@ mod tests {
         assert_eq!(unsafe { copy(into.as_mut_ptr(), none.cast(), 100) }, Err(()));
         // SAFETY: the page is the one mapped above.
         unsafe { libc::munmap(none, 1 << 16) };
+    }
+
+    /// A file of its own under the system's temporary directory, `len` bytes long, open to read.
+    fn made(name: &str, len: u64) -> (std::path::PathBuf, File) {
+        let path = std::env::temp_dir().join(format!("hardwood-reserve-{name}-{}", std::process::id()));
+        File::create(&path).and_then(|file| file.set_len(len)).expect("it is made");
+        let file = File::open(&path).expect("it opens");
+        (path, file)
+    }
+
+    /// A reservation the system will not make is halved until it will, and is none once it is less than the least
+    /// asked: no system gives a process 2^62 bytes of addresses, and every one gives it a gibibyte.
+    #[test]
+    fn a_reservation_refused_is_halved_down_to_the_least() {
+        let (path, file) = made("halved", 4096);
+        let map = Mapped::reserve(&file, 1 << 62, 1 << 30).expect("some is given");
+        assert!(map.len < 1 << 62 && map.len >= 1 << 30, "{}", map.len);
+        assert!(map.len.is_power_of_two(), "{}", map.len);
+        assert!(Mapped::reserve(&file, 1 << 62, 1 << 61).is_none());
+        assert!(Mapped::reserve(&file, 1 << 20, 1 << 21).is_none());
+        drop(map);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Every open of a file in a process reads through one map of it, and a file of its own through another.
+    #[test]
+    fn every_open_of_a_file_shares_one_map() {
+        let (one, file) = made("shared", 4096);
+        let (other, apart) = made("apart", 4096);
+        let maps: Vec<_> = (0..64)
+            .map(|_| Mapped::of(&File::open(&one).expect("it opens")).expect("it is mapped"))
+            .collect();
+        let first = Mapped::of(&file).expect("it is mapped");
+        assert!(maps.iter().all(|map| Arc::ptr_eq(map, &first)));
+        assert_eq!(first.len, MOST);
+        assert!(!Arc::ptr_eq(&first, &Mapped::of(&apart).expect("it is mapped")));
+        drop((maps, first));
+        let _ = (std::fs::remove_file(one), std::fs::remove_file(other));
     }
 }
