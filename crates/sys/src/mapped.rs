@@ -355,7 +355,8 @@ mod tests {
             (0..64).map(|_| Mapped::of(&File::open(&one).expect("it opens")).expect("it is mapped")).collect();
         let first = Mapped::of(&file).expect("it is mapped");
         assert!(maps.iter().all(|map| Arc::ptr_eq(map, &first)));
-        assert_eq!(first.len, MOST);
+        // As much as the system gives, which a system of fewer addresses, or a process held to fewer, halves.
+        assert!((LEAST..=MOST).contains(&first.len), "{}", first.len);
         assert!(!Arc::ptr_eq(&first, &Mapped::of(&apart).expect("it is mapped")));
         drop((maps, first));
         let _ = (std::fs::remove_file(one), std::fs::remove_file(other));
