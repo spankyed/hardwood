@@ -486,10 +486,11 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 - **What a kept read holds back is not reported.** design.md has `stat` say what a running backup holds; a kept
   slot is told from the others only by its word for when its lease began, and nothing reads that out yet. Stage 5,
   with `stat`.
-- **A put or an append too large for one record is refused.** A record is at most 1 MiB and an operation is
-  never cut between records (`format::journal`), so a value that does not fit in one is staged through the door
-  (`Db::stage`) and linked, and an append that does not is made as several. Nothing cuts one for the caller.
-  Stage 5, with v3's design, if a caller needs it.
+- **A key no record holds is refused.** A record is at most 1 MiB and an operation is never cut between records
+  (`format::journal`). A value no record holds is written into pages of the write's own and linked, and bytes
+  appended are added a record's worth at a time (Long values inside a write), but an operation whose key alone a
+  record cannot hold is refused with the write (`TooLarge`). Stage 5, with v3's design, if a caller needs keys that
+  long.
 - **What is free is punched again at each checkpoint.** Nothing remembers what was punched, so a free extent is leased
   and punched again until it is given out. The call is cheap where the system makes a hole of a hole, and the default
   `File::punch`, which writes zeros, is for the simulator. Stage 5, where what a checkpoint costs is read.
