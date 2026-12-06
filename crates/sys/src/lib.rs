@@ -60,10 +60,40 @@ fn fault(error: &io::Error) -> Fault {
     }
 }
 
-/// A file of the database, as one open of it.
+/// A file of the database, as one open of it: the data file read through a map where the system has one
+/// ([`mapped`]), and every other file, and every file elsewhere, with `pread`.
 #[derive(Debug)]
 pub struct Handle {
     file: File,
+    map: Option<mapped::Mapped>,
+    /// How long the file was last seen to be, by this handle's own growing and cutting or by asking: a read within it
+    /// through the map asks nothing of the system.
+    known: AtomicU64,
+}
+
+impl Handle {
+    fn of(file: File, map: bool) -> Handle {
+        let map = if map { mapped::Mapped::of(&file) } else { None };
+        let known = AtomicU64::new(file.metadata().map_or(0, |metadata| metadata.len()));
+        Handle { file, map, known }
+    }
+
+    /// The bytes at `at` read through the map, if it covers them: answered as `pread` answers, but that a read past
+    /// the end the system's last page holds reads zeros there, as a map of it does.
+    fn mapped(&self, at: u64, into: &mut [u8]) -> Option<Result<(), Fault>> {
+        let map = self.map.as_ref().filter(|map| map.covers(at, into.len()))?;
+        let within = at.checked_add(into.len() as u64).is_some_and(|end| end <= self.known.load(Ordering::Acquire));
+        if within && map.copy_out(at, into).is_ok() {
+            return Some(Ok(()));
+        }
+        // Past what was last seen, or a fault: the length asked again, and the read answered by it.
+        let file = system::File::len(self);
+        self.known.store(file, Ordering::Release);
+        if let Some(past) = Fault::past_the_end(at, into.len(), file) {
+            return Some(Err(past));
+        }
+        Some(map.copy_out(at, into).map_err(|()| Fault::Io(mapped::FAULTED)))
+    }
 }
 
 impl system::File for Handle {
@@ -72,6 +102,9 @@ impl system::File for Handle {
     }
 
     fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+        if let Some(read) = self.mapped(at, into) {
+            return read;
+        }
         let file = self.len();
         if let Some(past) = Fault::past_the_end(at, into.len(), file) {
             return Err(past);
@@ -101,7 +134,9 @@ impl system::File for Handle {
         if len == file {
             return Ok(());
         }
-        self.file.set_len(len).map_err(|error| fault(&error))
+        self.file.set_len(len).map_err(|error| fault(&error))?;
+        self.known.store(len, Ordering::Release);
+        Ok(())
     }
 
     fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
@@ -116,7 +151,9 @@ impl system::File for Handle {
         if len > file {
             return Err(Fault::PastTheEnd { at: len, len: 0, file });
         }
-        self.file.set_len(len).map_err(|error| fault(&error))
+        self.file.set_len(len).map_err(|error| fault(&error))?;
+        self.known.store(len, Ordering::Release);
+        Ok(())
     }
 
     fn sync(&mut self) -> Result<(), Fault> {
@@ -376,7 +413,7 @@ impl System for Directory {
     type Shared = Words;
 
     fn data(&mut self) -> Result<Handle, Fault> {
-        self.file("data", true).map(|file| Handle { file }).map_err(|error| fault(&error))
+        self.file("data", true).map(|file| Handle::of(file, true)).map_err(|error| fault(&error))
     }
 
     fn segments(&self) -> Result<Vec<u64>, Fault> {
@@ -396,7 +433,7 @@ impl System for Directory {
 
     fn segment(&mut self, number: u64, make: bool) -> Result<Option<Handle>, Fault> {
         match self.file(&segment_name(number), make) {
-            Ok(file) => Ok(Some(Handle { file })),
+            Ok(file) => Ok(Some(Handle::of(file, false))),
             Err(error) if os::gone(&error) => Ok(None),
             Err(error) => Err(fault(&error)),
         }
@@ -572,6 +609,32 @@ mod tests {
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod os;
+
+#[cfg(all(unix, target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod mapped;
+
+/// Where no map is built, there is none: every read is made with `pread`.
+#[cfg(not(all(unix, target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+mod mapped {
+    #[derive(Debug)]
+    pub(crate) enum Mapped {}
+
+    pub(crate) const FAULTED: i32 = -1;
+
+    impl Mapped {
+        pub(crate) fn of(_: &std::fs::File) -> Option<Mapped> {
+            None
+        }
+
+        pub(crate) fn covers(&self, _: u64, _: usize) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn copy_out(&self, _: u64, _: &mut [u8]) -> Result<(), ()> {
+            match *self {}
+        }
+    }
+}
 
 #[cfg(windows)]
 #[path = "windows.rs"]
