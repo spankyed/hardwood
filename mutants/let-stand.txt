@@ -131,12 +131,23 @@ crates/kernel/src/system.rs: replace += with *= in File::compare
     why: Timeout: the place compared from stays at nothing, so the loop over the key never ends. Caught in effect;
     listed because a hang is not a failure.
 
+crates/kernel/src/system.rs: replace += with *= in File::punch
+    why: Timeout: the count of zeros written starts at nothing and stays there, so a punch where nothing punches a
+    hole writes the first stretch of zeros for ever. Caught in effect; listed because a hang is not a failure.
+
 crates/kernel/src/system.rs: replace < with <= in File::compare
     why: Timeout: the loop goes on past the end of the key, comparing pieces of no bytes for ever.
+
+crates/kernel/src/system.rs: replace < with <= in File::punch
+    why: Timeout: once every zero is written, the loop writes stretches of no bytes and does not move on, for ever.
 
 crates/kernel/src/system.rs: replace < with == in File::compare
     why: Timeout: compared with no bytes, the loop is entered and never left, and the checks do compare with none.
     Where there are bytes it would answer by length alone, which is wrong; the hang comes first.
+
+crates/kernel/src/system.rs: replace << with >>
+    why: Timeout: `ZEROS` is then `64 >> 10`, zero, so a punch where nothing punches a hole writes stretches of no
+    bytes and never comes to the end of it.
 
 crates/kernel/src/tree.rs: delete match arm Value::Here(bytes) in Db<F>::summary_of
     why: Equivalent. A value in a cell then falls to the arms after: of a tree that keeps no summary it is the summary
