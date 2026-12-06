@@ -36,10 +36,10 @@
 //! checks: an open after the last process closed with nothing under way says nothing, whatever came before and
 //! whether or not the power went after; an open says it restored only when a crash since the last open cut a write
 //! short, or the power took zeros not yet on disk; and an open after every process died, cutting a write short,
-//! says it restored. Each with one, two and three
-//! positions looked at, and the rest of the segment: a record's most is somewhere between, and in these runs nothing
-//! but zeros lies further than four positions past where an open's reading stopped, which they hold, so a window of
-//! four or more sees what the rest of the segment does and every window is checked.
+//! says it restored. Each with one, two and three positions looked at, and the rest of the segment: a record's most
+//! is somewhere between, and in these runs nothing but zeros lies further than four positions past where an open's
+//! reading stopped, which they hold, so a window of four or more sees what the rest of the segment does and every
+//! window is checked.
 //!
 //! What it leaves out: what a commit holds (a commit is its place in a history), page reuse (`reclaim.rs`), staged
 //! values (`staging.rs`), a failed write, a sync of the journal that lies, and damage to the medium. A sync of the
