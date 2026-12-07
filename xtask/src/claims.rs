@@ -377,6 +377,13 @@ const CLAIMS: &[Claim] = &[
          longer holds them; none processes a commit twice; and one whose cursor is within the cap is never told so.",
         &[by(3, Model), by(3, Sim)],
     ),
+    claim(
+        "unit.reads-hold",
+        "A unit held across calls becomes a write only if no commit since its snapshot changed what it read, by the \
+         journal while it holds those commits and by stamps after; a unit whose snapshot expired reads nothing more; a \
+         second unit of a thread that writes while the first holds the writer is refused; and one dropped is given up.",
+        &[by(5, Model), by(5, Sim)],
+    ),
     // Big values and derived trees.
     Claim {
         id: "derived.equals-rebuild",

@@ -465,6 +465,22 @@ Not claims yet: each needs a decision before it can be one.
 
 What a stage left for a later one on purpose, each with the stage whose gate it is paid by.
 
+- **A unit that writes holds off every sync.** `Hold::sync` notes the committed number and where its record ends
+  under the writer lock, so while a unit holds the writer every other thread's and process's `wait_durable` waits for
+  it, and on the unit's own thread is refused `WriteOpen`. A closure's write held the lock for its own run; a unit
+  holds it across its caller's calls, an await among them. apack-state's durability gate is what meets it: it lets
+  out at D with one group sync while steps go on, so step N+1's unit is open while step N waits for D, and waits as
+  long as that unit is held (found reviewing #225). LMDB's writer holds off writers, not syncs. What is noted is the
+  last commit and its record's end, which an open write does not move, so a sync is to note them without waiting
+  for the writer: under the lock this thread holds where its own unit writes, appending again what it cannot vouch
+  for no later than where the open write began (`Open.began`, from which the write is given up), and elsewhere
+  without the lock where nothing is to be appended again. Modelled first, as durability with a write held open: a
+  sync while it is open, then its commit or its abort. Stage 5's gate waits on it.
+- **A unit that writes holds off staging.** `Hold::lease` and `Hold::end_lease` take the writer lock, so a value is
+  staged, or one let go is ended, on the unit's own thread only before its first write or after it ends, and other
+  threads and processes wait for the unit to end to stage. elmdb's write path stages its large values first, which
+  is so ordered; `Db::begin` says it. Whether a lease is taken without the writer is decided with the sync above.
+  Stage 5.
 - **The real system does not wake on macOS before 14.4.** A wait sleeps on a futex on Linux, on the wait on an
   address on macOS from 14.4, and on a named event on Windows. On an older macOS it sleeps a millisecond and
   returns, which the contract allows and costs a commit's waiters that much: design.md's mailbox for it is to
@@ -604,7 +620,28 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     writes while another unit of the same database holds the writer lock is refused, with a refusal of its own
     (a write already open): the door borrows the kernel for each call, so it would otherwise wait on a lock its own
     thread holds, and never return. A read inside a write is a snapshot beside it (below); this is a write inside
-    one.
+    one. `unit.rs` has it, before its code: two units of one thread, another process committing, the journal trimmed
+    past any commit and a snapshot's slot that expires, two keys of three values each, with stamps as coarse as one
+    leaf over both. A unit that becomes a write read what the newest commit holds, no thread waits on itself, and only
+    a write holds the writer, over about 900,000 states; the journal refuses a unit whose reads changed, stamps refuse
+    one whose reads held, and a unit becomes a write after commits it did not read. Each rule left out breaks one:
+    without the check, or with a check that passes once the journal no longer holds (S, W], a unit writes over what
+    changed, in four and six steps; a read of an expired snapshot is of pages used again and, its key unchanged since,
+    passes the check, in five; a second writer of a thread that waits waits for ever, in four; and a unit dropped and
+    not given up holds the writer with nobody to let it go, in three. The first write after an expiry is refused as
+    well as the read, though the reads before it were of the snapshot while it held: the model does not need it, and
+    it is kept so that a unit's snapshot is whole or the unit begins again, which is all a caller has to know.
+    Built (2026-12-06): the kernel's `Hold::transact` is a write opened under the writer lock and closed, committed or
+    given up, and `Hold::begin`, `Hold::commit`, `Hold::give_up` and `Hold::abandon` are the same two halves with the
+    lock held between calls; while a write is open, whatever else of the process would take the lock is refused
+    `WriteOpen` rather than waiting on it. The door's `Unit` reads through its snapshot's reader with tracking on, and at
+    its first write takes the writer and checks what it read against `Hold::changes`, or the stamps where those are
+    gone, as the live query's exemplar does a watch. `Db::write` is a unit that writes from its start. `Db::read` and
+    `Db::read_tracked` are a unit that never writes, by the same reader, and are not rebuilt on the `Unit` value: what
+    one would add is a snapshot that cannot write, which they are already. A unit's first write takes the writer and
+    then asks whether its slot holds its snapshot still, so that no look expires it after the answer.
+    `crates/hardwood/tests/unit.rs` and four checks of `crates/kernel/tests/commit.rs` hold what is built: a unit's
+    snapshot expired by a later look, its session poisoned, and its session recovered by another thread, among them.
   - **Reads inside a write, cursors, and lists.** The door's database borrows the kernel for each call and not for a
     whole closure, so a read begun inside a write is a snapshot of the newest commit, beside the write, and does not
     panic. What the write reads of its own is the unit's: every read a snapshot has, a feed's cursor among them, and
