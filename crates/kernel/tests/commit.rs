@@ -354,3 +354,73 @@ fn a_process_writes_after_a_writer_killed_as_it_grew_the_file() {
     }
     assert!(died > 20 && longer > 0, "{died} died, {longer} of them with the file grown");
 }
+
+/// A write held open across calls commits as a closure's does: its number, what it wrote, and the in-progress word
+/// cleared; the next write, of either kind, takes the number after it.
+#[test]
+fn a_write_held_open_commits_as_a_closure_s_does() {
+    let machine = Machine::new();
+    let mut one = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    assert_eq!(one.begin(), Ok(Seq::new(1, 2)));
+    assert!(one.writing() && one.lock_file().state().in_progress);
+    one.tree().put(b"t", b"a", b"1").expect("it is put");
+    assert_eq!(one.commit(), Ok(Seq::new(1, 2)));
+    assert!(!one.writing() && !one.lock_file().state().in_progress);
+    assert_eq!(other.transact(|db| db.put(b"t", b"b", b"2")).map(|(seq, _)| seq), Ok(Seq::new(1, 3)));
+    assert_eq!(get(&mut other, b"a"), Some(b"1".to_vec()));
+    assert_eq!(one.begin(), Ok(Seq::new(1, 4)), "it follows what the other committed");
+    assert_eq!(one.commit(), Ok(Seq::new(1, 4)));
+}
+
+/// While a write is held open, whatever else of its process would take the writer lock is refused, and does not
+/// wait on a lock its own process holds; once it is committed, they are made.
+#[test]
+fn while_a_write_is_held_open_its_process_takes_the_lock_for_nothing_else() {
+    let machine = Machine::new();
+    let mut one = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    one.begin().expect("it begins");
+    let open = Err(Error::Tree(hardwood_kernel::tree::Error::WriteOpen));
+    assert_eq!(one.begin(), open);
+    assert_eq!(one.transact(|db| db.put(b"t", b"a", b"1")).map(|(seq, _)| seq), open);
+    assert_eq!(one.catch_up(), open);
+    assert_eq!(one.lease(1).map(|_| ()), open.map(|_| ()));
+    assert_eq!(one.checkpoint().map(|_| ()), open.map(|_| ()));
+    assert!(one.writing(), "the write is open still");
+    assert_eq!(one.commit(), Ok(Seq::new(1, 2)));
+    assert_eq!(one.transact(|db| db.put(b"t", b"a", b"1")).map(|(seq, _)| seq), Ok(Seq::new(1, 3)));
+}
+
+/// A write given up commits nothing, clears the in-progress word, and lets the lock go: another process writes the
+/// number it would have taken. Neither a commit nor a giving up is had of a write that is not open.
+#[test]
+fn a_write_held_open_and_given_up_commits_nothing() {
+    let machine = Machine::new();
+    let mut one = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    one.begin().expect("it begins");
+    one.tree().put(b"t", b"a", b"1").expect("it is put");
+    assert_eq!(one.give_up(), Ok(()));
+    assert!(!one.writing() && !one.lock_file().state().in_progress);
+    assert_eq!(other.transact(|db| db.put(b"t", b"b", b"2")).map(|(seq, _)| seq), Ok(Seq::new(1, 2)));
+    assert_eq!(get(&mut other, b"a"), None);
+    let none = Err(Error::Tree(hardwood_kernel::tree::Error::NoWrite));
+    assert_eq!((one.commit(), one.give_up()), (none.map(|()| Seq::NONE), none));
+}
+
+/// A write held open and let go of as a thread that unwinds does leaves the in-progress word set, as a dead writer's:
+/// the next writer, another process here, mends it, and nothing of it is committed.
+#[test]
+fn a_write_held_open_and_abandoned_is_mended_by_the_next_writer() {
+    let machine = Machine::new();
+    let mut one = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    one.begin().expect("it begins");
+    one.tree().put(b"t", b"a", b"1").expect("it is put");
+    one.abandon();
+    assert!(!one.writing() && one.lock_file().state().in_progress, "left for the next writer to mend");
+    let made = other.transact(|db| db.put(b"t", b"b", b"2")).map(|(seq, _)| seq).expect("it mends and writes");
+    assert!(!other.lock_file().state().in_progress);
+    assert_eq!((get(&mut other, b"a"), get(&mut other, b"b")), (None, Some(b"2".to_vec())));
+    assert_eq!(one.catch_up(), Ok(made));
+}

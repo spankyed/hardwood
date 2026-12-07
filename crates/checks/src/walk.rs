@@ -34,6 +34,7 @@ use hardwood_format::hash::Blake3;
 use hardwood_format::head::Head;
 use hardwood_format::leaf::{Leaf, Part};
 use hardwood_format::page::{self, Kind};
+use hardwood_format::seq::Seq;
 
 /// What a walk of one commit found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -385,6 +386,93 @@ pub fn pages_under(file: &[u8], root: &Child, levels: u8) -> Result<BTreeSet<u64
         ));
     }
     Ok(walk.found.reached)
+}
+
+/// A page of a tree and the keys it covers: from the separator its parent holds for it to the next one, or to its
+/// parent's end, as the parent's entries say and not as the page's own keys do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    /// Its number.
+    pub page: u64,
+    /// The commit that wrote it.
+    pub stamp: Seq,
+    /// How far above the bottom it is: 1 for a leaf.
+    pub level: u8,
+    /// The first key it covers: none down the leftmost spine.
+    pub from: Vec<u8>,
+    /// The key it covers up to and not including: none down the rightmost.
+    pub to: Option<Vec<u8>>,
+}
+
+/// One tree of one commit as its pages lie: what its catalog entry says of when it was made and last swapped or gave
+/// way, and every page under its root with the keys it covers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spans {
+    /// The commit that made it.
+    pub created: Seq,
+    /// The commit that last swapped it in, named it again or had its root give way.
+    pub swapped: Seq,
+    /// Its pages, a parent before its children: none if it holds nothing.
+    pub pages: Vec<Span>,
+}
+
+impl Walk<'_> {
+    /// The pages under `number`, `levels` levels of them, which covers the keys from `from` to `to`.
+    fn spans(
+        &mut self,
+        number: u64,
+        levels: u8,
+        from: Vec<u8>,
+        to: Option<Vec<u8>>,
+        into: &mut Vec<Span>,
+    ) -> Result<(), String> {
+        let bytes = self.pages(number, 1, "a page of a tree")?;
+        let header = page::check(bytes).map_err(|why| format!("page {number} is not whole: {why}"))?;
+        into.push(Span { page: number, stamp: header.stamp, level: levels, from: from.clone(), to: to.clone() });
+        if levels == 1 {
+            return Ok(());
+        }
+        let branch = Branch::whole(bytes).map_err(|why| format!("branch {number}: {why}"))?;
+        let mut entries = Vec::new();
+        for entry in branch.entries() {
+            let entry = entry.map_err(|why| format!("branch {number}: {why}"))?;
+            let separator = self.whole(branch.prefix(), &entry.key, "the rest of a long separator")?;
+            entries.push((separator, entry.child.page.get()));
+        }
+        for (nth, (separator, child)) in entries.iter().enumerate() {
+            // The first separator is the fence, the parent's own for this branch: what it covers begins where the
+            // branch's does.
+            let begins = if nth == 0 { from.clone() } else { separator.clone() };
+            let ends = entries.get(nth + 1).map_or_else(|| to.clone(), |(next, _)| Some(next.clone()));
+            self.spans(*child, levels - 1, begins, ends, into)?;
+        }
+        Ok(())
+    }
+}
+
+/// The tree `name` of the commit whose catalog's root is `catalog`, as its pages lie, read from the file without the
+/// kernel: none if the commit has no such tree.
+///
+/// # Errors
+///
+/// A page that is not whole, or a catalog entry that is not one.
+pub fn spans(file: &[u8], catalog: Option<(Child, u8)>, name: &[u8]) -> Result<Option<Spans>, String> {
+    let mut walk = Walk::new(file)?;
+    let Some((catalog, height)) = catalog else { return Ok(None) };
+    let mut found = None;
+    walk.tree(&catalog, height, Layout::default(), &[], &mut |named, entry| {
+        if named == name {
+            found = Some(entry.to_vec());
+        }
+        Ok(())
+    })?;
+    let Some(bytes) = found else { return Ok(None) };
+    let entry = catalog::Entry::read(&bytes).map_err(|why| format!("the catalog's entry: {why}"))?;
+    let mut pages = Vec::new();
+    if let Some((page, _, _)) = entry.root {
+        walk.spans(page.get(), entry.height, Vec::new(), None, &mut pages)?;
+    }
+    Ok(Some(Spans { created: entry.created, swapped: entry.swapped, pages }))
 }
 
 /// What the kernel says of the file's pages, for the walk to hold to what it reached.

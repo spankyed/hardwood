@@ -466,6 +466,36 @@ Not claims yet: each needs a decision before it can be one.
 
 What a stage left for a later one on purpose, each with the stage whose gate it is paid by.
 
+- **A unit that writes holds off every sync.** `Hold::sync` notes the committed number and where its record ends
+  under the writer lock, so while a unit holds the writer every other thread's and process's `wait_durable` waits for
+  it, and on the unit's own thread is refused `WriteOpen`. A closure's write held the lock for its own run; a unit
+  holds it across its caller's calls, an await among them. apack-state's durability gate is what meets it: it lets
+  out at D with one group sync while steps go on, so step N+1's unit is open while step N waits for D, and waits as
+  long as that unit is held (found reviewing #225). LMDB's writer holds off writers, not syncs. What is noted is the
+  last commit and its record's end, which an open write does not move, so a sync is to note them without waiting
+  for the writer: under the lock this thread holds where its own unit writes, appending again what it cannot vouch
+  for no later than where the open write began (`Open.began`, from which the write is given up), and elsewhere
+  without the lock where nothing is to be appended again. Modelled first, as durability with a write held open: a
+  sync while it is open, then its commit or its abort. Stage 5's gate waits on it. Built (2026-12-06): the model
+  first, twice. `publish.rs` gains a sync that notes without the lock, the committed number, the copy in use and the
+  number again, against a writer that writes the copy's number before its tail (242,060 states); one that does not
+  read the number again takes another commit's tail in 21 steps, and one that does not match it to the copy's in 12.
+  `held.rs` is durability with a write held open: syncs on the writer's thread under its lock and elsewhere without
+  it, the write committed or aborted, failures and deaths, nothing durable lost or uncommitted (1,986,304 states)
+  and every commit made durable while a write stays open, or the session poisoned (275,253). A writer whose sync
+  notes what its write has appended publishes records the write then gives up, in five steps; and with every sync
+  taking the lock to note, a commit is never made durable while a write stays open (12 steps). Then the kernel: `Hold::sync` notes under the write its own thread holds
+  open, and otherwise with `LockFile::noted` without the lock where `Journal::vouches`, under the lock only where it
+  does not. Making `Hold::durable` lock-free too found its own hole, which was there before: the durable number was
+  read after the writer lock was let go, so a recovery between had it of an epoch the asker did not know of
+  (Decisions). A process that joined while a commit after the durable one may have been appended cannot vouch for
+  that commit's record until it has had the writer lock once, so its sync waits for a unit that writes until then;
+  `a_unit_that_writes_does_not_hold_off_another_s_sync` writes once first.
+- **A unit that writes holds off staging.** `Hold::lease` and `Hold::end_lease` take the writer lock, so a value is
+  staged, or one let go is ended, on the unit's own thread only before its first write or after it ends, and other
+  threads and processes wait for the unit to end to stage. elmdb's write path stages its large values first, which
+  is so ordered; `Db::begin` says it. Whether a lease is taken without the writer is decided with the sync above.
+  Stage 5.
 - **The real system does not wake on macOS before 14.4.** A wait sleeps on a futex on Linux, on the wait on an
   address on macOS from 14.4, and on a named event on Windows. On an older macOS it sleeps a millisecond and
   returns, which the contract allows and costs a commit's waiters that much: design.md's mailbox for it is to
@@ -547,6 +577,50 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   changed leaf's content hash is summed again from its rows when it is written.
   `space.every-page-accounted` says where every page is and nothing of how many a tree should need: no claim
   says that yet. Stage 5, where reads are held to LMDB's and the format is fixed.
+- **A check by stamps is as fine as the root's entries, not a leaf.** Every page a commit writes is given its
+  commit's number for its interval stamp as well as its stamp, so below a root no entry is newer by its stamp and
+  not by its interval, and `changed_since` answers at the root's entries without reading below them. In a tree of
+  three levels, one key changed answers changed for keys some thirty leaves away, everything under the same entry
+  of the root (found reviewing #224's let-stand of `- with +` in `Db::changed_under`, which this makes equivalent).
+  It is sound, and costs a unit refused past the journal, or a watch run again, for a change anywhere under that
+  entry. It falls short of design.md, which says a leaf is one unit and so is an entry whose interval moved, so
+  stage 5's gate waits on it. The entry's interval is to be kept where its page is written again over the keys it
+  covered, and moved only where those keys change: a split, a join, a neighbour emptied, a range delete cutting a
+  subtree, a root giving way. `stamps.rs` models it first, and states the bound as well as soundness: a yes for a
+  range at S means the range meets a leaf written since S or an entry whose interval moved since S. Files written
+  before carry their commit's number for every interval, which stays sound under the rule and is only coarse until
+  those pages are written again, so the format's version does not move. A check in `crates/checks` holds the bound
+  (one key changed, a split, a range delete) and kills `- with +` and `- with /` in `Db::changed_under`. Stage 5,
+  after the door's unit, `Tx::seq` and the absent tree. Built (2026-12-06): the model first
+  (`Protocol::intervals_kept`, and the claim `stamp.yes-is-owed`, which the kernel as it was breaks), then the
+  kernel, where a node read into memory carries the interval its parent's entry had for it (`Read`) and keeps it when
+  written back as one page, and a node made in memory, and one in memory that takes the keys of a neighbour a range
+  delete cut out, do not. The check is
+  `crates/checks/tests/owed.rs`: writes drawn over trees of two levels to five, every commit's pages read from the
+  file without the kernel, and each yes held to a page that owes it, as of every commit kept; it kills both mutants.
+  It found a move the model does not make, as `stamps.rs` has no join: a branch `settle` joins to the one before it,
+  which `write_branches` cuts again where they met, is written as two pages, and each takes the commit's interval
+  though neither's keys moved. With pages of few entries the two are joined and cut again at each commit that writes
+  under the second, so the first's interval moves at every one of them. Modelling the join found the other half: #229
+  had a join written as one page keep the interval of the node joined into, reasoning that the other's children
+  cover the keys they covered; but the other's interval may say what its children do not, keys it took from a
+  neighbour cut out or emptied, which its last child came to cover unwritten. Kept, a range of those keys is answered
+  unchanged since before the cut. `stamps.rs` joins what a commit wrote with what is beside it, written as one page
+  or cut anywhere into two that fit; a join that keeps the interval of the one joined into hides a change (a directed
+  case, as the run of every commit cannot build a branch of three beside a root that does not give way within eight
+  keys), and one cut where it met that moves both is a yes nothing owes, in 6 steps. In the kernel a joined node's
+  interval is none, and each part it was joined from keeps its own (`Read::parts`, the reviewer's), which a page over
+  exactly that part's keys keeps (`kept`), and a neighbour cut out beside it clears.
+  `a_branch_that_took_a_neighbour_s_keys_joined_as_one_page_has_changed_them` fails without the move;
+  `a_join_written_again_keeps_the_interval_of_a_part_only_over_exactly_its_keys` holds `kept` to its rule, which a
+  part kept over more or other keys breaks once a node is joined twice or cut elsewhere; and
+  `a_join_a_refused_commit_left_has_changed_the_keys_of_one_cut_out_beside_it` holds the clearing, which only a
+  commit refused after its join, the write going on, reaches: the kernel gives such a write up, the tree does not.
+- **A join cut again where it met is written for nothing.** With pages of few entries, two branches `settle` joins
+  are cut again by `write_branches` where they met at each commit that writes under the second: the first is read and
+  written though nothing of it changed (`crates/checks/tests/owed.rs`, seed 4). It costs a page a commit in such a
+  tree and nothing in soundness or precision since the fix above. A join whose cut would fall where the two met could
+  be left unmade; that needs the cut known before the join. Stage 5, with the reading of pages written a commit.
 - **Nothing has been read past memory.** Every reading so far is of a file the system holds whole. A map read past
   memory is where it does worst (Decisions, the read path): the system evicts as it chooses, a fault blocks, and
   an eviction stops every core. Stage 5, a reading of the point read and the scan on a file larger than the
@@ -605,7 +679,28 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     writes while another unit of the same database holds the writer lock is refused, with a refusal of its own
     (a write already open): the door borrows the kernel for each call, so it would otherwise wait on a lock its own
     thread holds, and never return. A read inside a write is a snapshot beside it (below); this is a write inside
-    one.
+    one. `unit.rs` has it, before its code: two units of one thread, another process committing, the journal trimmed
+    past any commit and a snapshot's slot that expires, two keys of three values each, with stamps as coarse as one
+    leaf over both. A unit that becomes a write read what the newest commit holds, no thread waits on itself, and only
+    a write holds the writer, over about 900,000 states; the journal refuses a unit whose reads changed, stamps refuse
+    one whose reads held, and a unit becomes a write after commits it did not read. Each rule left out breaks one:
+    without the check, or with a check that passes once the journal no longer holds (S, W], a unit writes over what
+    changed, in four and six steps; a read of an expired snapshot is of pages used again and, its key unchanged since,
+    passes the check, in five; a second writer of a thread that waits waits for ever, in four; and a unit dropped and
+    not given up holds the writer with nobody to let it go, in three. The first write after an expiry is refused as
+    well as the read, though the reads before it were of the snapshot while it held: the model does not need it, and
+    it is kept so that a unit's snapshot is whole or the unit begins again, which is all a caller has to know.
+    Built (2026-12-06): the kernel's `Hold::transact` is a write opened under the writer lock and closed, committed or
+    given up, and `Hold::begin`, `Hold::commit`, `Hold::give_up` and `Hold::abandon` are the same two halves with the
+    lock held between calls; while a write is open, whatever else of the process would take the lock is refused
+    `WriteOpen` rather than waiting on it. The door's `Unit` reads through its snapshot's reader with tracking on, and at
+    its first write takes the writer and checks what it read against `Hold::changes`, or the stamps where those are
+    gone, as the live query's exemplar does a watch. `Db::write` is a unit that writes from its start. `Db::read` and
+    `Db::read_tracked` are a unit that never writes, by the same reader, and are not rebuilt on the `Unit` value: what
+    one would add is a snapshot that cannot write, which they are already. A unit's first write takes the writer and
+    then asks whether its slot holds its snapshot still, so that no look expires it after the answer.
+    `crates/hardwood/tests/unit.rs` and four checks of `crates/kernel/tests/commit.rs` hold what is built: a unit's
+    snapshot expired by a later look, its session poisoned, and its session recovered by another thread, among them.
   - **Reads inside a write, cursors, and lists.** The door's database borrows the kernel for each call and not for a
     whole closure, so a read begun inside a write is a snapshot of the newest commit, beside the write, and does not
     panic. What the write reads of its own is the unit's: every read a snapshot has, a feed's cursor among them, and
@@ -614,7 +709,11 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   - **A write's own number.** `Tx::seq` is the number the write commits as, if it commits: the kernel has it before
     the write is run. Reading a commit after the one read from, as the spike does, is wrong at the end of an epoch.
     `Seq::to_be_bytes` and `Seq::from_be_bytes` are a number as a key, in big-endian bytes, which order as the
-    numbers do, epoch first. `Seq::to_bytes` stays little-endian, as the format stores it.
+    numbers do, epoch first. `Seq::to_bytes` stays little-endian, as the format stores it. Built (2026-12-06):
+    `Tx::seq` asks the tree what its write is to be committed as, which the kernel gave it as the write began, after
+    any epoch commit; inside a write it is always the one after `Tx::reads_from`, and what is wrong is a number worked
+    out before the write. `a_write_asked_what_it_commits_as_says_so_at_an_epoch_s_end` (`crates/kernel/tests/epochs.rs`)
+    and `a_write_says_the_number_it_commits_as` (`crates/hardwood/tests/unit.rs`) hold it.
   - **Errors a caller can tell apart.** The door's `Error` has a variant of its own for each refusal a caller acts on:
     an outcome unknown, no lease to be had, a value too large, a tree already there, rows out of order, a unit refused
     for what a commit changed (above), a write already open (above), a snapshot expired (begin again), a database
@@ -636,7 +735,16 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     writes the entry again, one that empties it, makes, drops, renames, swaps or plants it among them. It is changed
     only if that entry is. A check holds a tree emptied after the snapshot to be answered changed. A range of names
     (`Ranges::of_catalog`) is answered from the catalog's pages, as any tree's keys are, the catalog being a tree. So a
-    unit or a watch that read a tree that was not there is not answered changed at every check by stamps.
+    unit or a watch that read a tree that was not there is not answered changed at every check by stamps. Built
+    (2026-12-06): the kernel's `changed_since` answers a tree with no root by `names_changed_since` over its one name,
+    which asks the catalog's pages from its root, the root's interval being the commit that last had it give way; what
+    the open write touched has changed, and a commit with no catalog has changed every name. The door's
+    `Snap::names_changed_since` asks it, and a unit's check by stamps asks it of every name it read but those of trees
+    whose keys it read, which their keys answer.
+    `where_the_catalog_says_no_the_names_hold_what_they_held` (`crates/kernel/tests/tracked.rs`) holds it sound over
+    hundreds of trees drawn from seeds, then dropped from the last down so that the catalog gives way at each level,
+    each commit asked against commits before it;
+    `past_the_journal_a_unit_that_found_a_tree_absent_is_refused_only_once_it_is_made` holds it at the door.
   - **A write that changes nothing commits nothing.** A write that did nothing, or whose units rolled back all it did,
     is given up: no number is taken, no record appended, and nothing woken. The door answers the number its reads were
     of: the newest commit for a closure write, whose reads are under the lock; for a unit, S, the number it read at, if
@@ -776,6 +884,35 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     by that write; a failed sync answered, ignored and unwound past; the second look; where the extents are taken; and a
     writer that dies at each call of a write that loads, plants and puts beside it, mended where its record is whole.
     The door's case restores 70 trees, more than there are leases, in one write.
+  - **What v3's build on the door found** (elmdb's `master` at 82f2845, 2026-12-07). Five, beside what hardwood#202 and
+    #204 hold already.
+    - **Whether a commit is durable is answered after an expiry, and stays a read.** `Db::durable` answered a failed
+      or recovered session's refusal bare, where every other call of the door mends first, and elmdb read nothing up to
+      three times to mend it. elmdb syncs on a worker thread and asks from the JavaScript thread, so asking must not
+      sync. Built (2026-12-07): a process a recovery expired attaches again, which writes nothing, and is answered; a
+      session that failed is not recovered by asking, a recovery being a sync, and a commit not answered durable is not
+      yet either until a wait, which mends, recovers it.
+      `whether_a_commit_is_durable_is_answered_after_the_session_failed` holds both.
+    - **No commit at all is durable.** `Seq::NONE` is before every commit, and `Hold::durable` took it as a number of
+      epoch 0. On a database just made no end is believed, so it answered not yet, and `wait_durable` synced for
+      nothing; in a later epoch an end believed by a later epoch said it was lost. Built (2026-12-07): it is answered
+      durable before anything is read, in any session. `no_commit_at_all_is_durable` holds it.
+    - **A snapshot's number inside the read.** `Snap::seq` is the commit a snapshot is of, which `Db::read` answers
+      with only once the closure returns: elmdb's `KvRead::txnid()` and its caches want it inside. Of a unit that has
+      written it reads the write, and is the number the write commits as, as `Tx::seq`. Built (2026-12-07).
+      `a_snapshot_says_the_commit_it_is_of_inside_the_read` holds it.
+    - **An open tells apart what it found.** A file that is not hardwood's, one of a version this kernel does not
+      read, and one damaged (a checksum, cut short, another page size), each a variant of the door's `Error` with the
+      others of "Errors a caller can tell apart" above, and built with them. No open makes a database over a file
+      that is there: the kernel's make, under the recovery lock, refuses anything but a file of zeros or none, so
+      what reaches it is refused as what it is, and nothing is written. The door's open read the whole data file to
+      tell whether a header is there; it reads the header's bytes alone (2026-12-07).
+    - **Opens for tests: a feed cap and no sync.** An open takes options, and these are two: the journal kept for
+      the feed's cursors no more than so many segments behind its tail (`Hold::set_feed_cap`), and design.md's one
+      unsafe mode, `test_no_sync`: a system whose sync returns without writing, durable against a process's death and
+      not the power's loss, which stamps the file so that an open without it refuses it. The kernel is not changed but
+      for the stamp; the sync is the system's. Stage 5, after the error variants, as both change how the door is
+      opened and the stamp is refused by a variant of its own.
 - **A feed reads the whole journal after its cursor each time.** `changes` takes no limit and gives each commit's
   ranges, not its rows, and reads the journal from its head every time it is asked: a consumer taking 500 at a
   time reads all that follows its cursor for each batch. Stage 5, where what a watch and a feed cost is read.
@@ -866,6 +1003,10 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 | The door stages a value a piece at a time and links it, and a value let go unlinked gives its lease back (2026-12-04; stage 4) | `Db::stage`, `Staged::fill`, `Staged::seal` and `Tx::link` are the kernel's lease, fill, sealed and link, with what a caller would otherwise get wrong taken from it: whole pages written as they are made and the rest held, a length held to, a value short enough for a cell put, and a lease ended by its value being let go. A lease ended inside a write would need the writer lock the write holds, so it is ended as the next value is staged; a database let go gives up its leases with its own lock. `seal` hashes the value read back a piece at a time, so staging a value does not hold it in memory | None foreseen |
 | A read is answered from a page's bytes, and the pages lie in a map: stage 5 builds the mapped door design.md's Reading in place describes, in steps, a page searched in its bytes and not turned into rows first, then the map in place of `pread` with each page copied out of it, both before any speed is recorded, and kernels that search the map in place only if the record asks for them (2026-12-04; stage 5) | A point read through the door, shaped as `baseline.point-read` (a million rows, 48-byte keys sharing 36, values of 100 bytes), took 78 µs at the median inside one snapshot and 343 µs with one begun around each; LMDB, read minutes apart on the same machine and load, took 1.5 µs and 3.5 µs. `pread` was half a percent of the time. The rest was the tree turning every page on the path into rows (`tree::Db::load`): each key concatenated from the page's prefix into an allocation of its own, each value copied, all dropped after the one row is found. Searching a page where it lies is a logarithm of its entries in comparisons and one copy of the answer, and no choice of where the bytes come from stands in for it, so it comes first. After it, `pread` is still the floor: a warm 4 KiB `pread` took 1.1 to 1.3 µs on that machine, and a read of three or four levels makes that many, past LMDB's whole read; a map makes none and copies nothing. A page cache of the process's own over `pread` was weighed and not taken: it holds each page twice, the system's copy and ours, and has its own eviction to tune, for what the map already is. With the map a cut is refused on Windows while any process has the file mapped, and space is given back there by punching, which `os.punch-hole-under-map.windows` holds; a cut refused is no error (`Hold::give_back`). The readings were taken with a scratch program, not recorded: stage 5's records are the measure. What the map costs, which `pread` does not: (1) a read that fails is a signal and not an error (SIGBUS on Linux and macOS, an in-page exception on Windows), made an error by a handler of each system's and an exception table, the most unsafe code the kernel will have, and a path the simulator cannot take, so it is held by probes and by faults injected below the file system; (2) the bytes can change under a reader, so nothing holds a reference into the map, and a structural value is read once and used from the copy; (3) on Windows a mapped file is not cut short, a view is not promised coherent with `WriteFile` (a probe says whether writes there go through a view, which design.md's no writable map forbids), and mapping in sections as the file grows is unverified; (4) past memory the system chooses what to evict, a read that faults blocks with no way to overlap it, and each eviction shoots down every core's TLB, so that `pread`, slower in memory, can be faster out of it (Crotty, Leis and Pavlo, Are You Sure You Want to Use MMAP in Your DBMS?, CIDR 2022); (5) each process faults each page in once, its resident size counts what it maps, and a 32-bit process cannot reserve the range, where `pread` stays. (2) is paid only where a read is in place, and none is at first: the store already copies each page it reads into bytes of its own (`Store::page`, through `File::copy_out`), so the map is a `File` whose `copy_out` copies from it, the store, the tree and the format's readers stay as they are, and what is new is the handler around that copy and the reservation. A 4 KiB copy out of the map took 0.4 to 0.5 µs against 1.4 µs at best for a `pread` of it read beside it, and touching it in place 15 ns. A read three or four levels deep that copies each page is 1.6 to 2 µs, about LMDB's whole read, less what the snapshot keeps of the levels above. So kernels that search a branch or a leaf and compare a key in the map are built only if `speed.reads-no-slower` misses with copies, and then with a check that they and the format's readers agree on every page: they are a second reader of the format, kept for as long as the kernel is | Reads in place over `pread` reading no slower than LMDB's baselines on all three systems. Then the map is not built, design.md's Reading in place says reads are copies, and the two `os.punch-hole-under-map` claims are withdrawn. Or a reading past memory where the map is slower than `pread`; then both are kept, and which is used is chosen at open by the file's size against what the machine has |
 | A page searched in its bytes is first held whole to what turning it into rows holds it to, and a page whose keys or separators are not in order is refused by both (2026-12-06; stage 5, building the search, and its review) | A search touches a logarithm of a page's entries, and turning the page into rows touched all of them: each cell held within the page, each value that lies elsewhere held within the file, each key that lies in part elsewhere read and held to its hash. A search that held only what it touched would answer from a page that read as rows is refused, so the search holds the page as the rows do, in their order, before it searches, and is held to them on every bit of a branch and two leaves flipped and sealed again, and on pages written by hand. Neither held the keys to their order: the rows' binary search and the page's would answer differently from a page out of order, each from bytes no writer writes, so both now refuse it (`Malformed::Reserved`), the fence of a branch excepted, which no search looks at. The hold is a pass over the page at every read: a key its cell holds whole is compared where it lies, and one that lies in part elsewhere is read once, into an allocation of its own, held to its hash and kept until the key after it is held to come after it; the rows were a pass with an allocation for every key and value | A reading where holding each page at every read is what keeps a point read slower than LMDB's: then a page is held once, when the store first believes it, and searched without the pass after |
+| A root that gives way to its one child moves its swapped whether the commit wrote that child's page or not, and the catalog's root carries the commit that last had it give way as its interval (2026-12-06; stage 5, the reviewer's finding on #228) | The child covers, from then on, the keys the root's other entries covered, and its own entries do not say so. `write_tree` said a give-way only where the child's page was older than the commit, so a root that gave way to a child the same commit changed answered its dropped keys unchanged: 225 of 225 asked in `a_root_that_gives_way_has_changed_what_its_other_entries_covered`, against `stamps.rs`, which moves swapped on any give-way. The catalog's root has no entry to move, and asked with its interval passed over it answered dropped names unchanged once it gave way; asked as stored, its interval the commit's number, it answered every name changed after any commit. It keeps the interval it had while it is written again over the names it covered. The lock file's words and the journal's records already carry a child's interval, so the format does not change. A file written before carries, at the catalog's root, the number of the commit that wrote its page, which is sound and coarse; but a give-way to a page its commit did not change, made before, is recorded neither there nor in a tree's swapped, and answers a check from before it unchanged. No release has written a file, so the format's version does not move for it | Nothing short of a catalog entry above the catalog's root |
+| A sync notes the committed number and where its record ends without the writer lock where its process vouches for every record from the durable number's on; under the lock where it does not, appending again; and on the thread whose write is held open, under that write's lock, no later than where it began (2026-12-06; stage 5, the owed item that a unit that writes holds off every sync) | A unit holds the writer across its caller's calls, and apack-state's durability gate waits for D while the next step's unit is open. What is noted, the last commit and its record's end, an open write does not move. `held.rs` models it with a write held open over syncs, its commit or its abort, failures and deaths; a writer whose sync noted what its write has appended publishes records the write then gives up, in five steps, and with every sync taking the lock a commit is never durable while a write stays open. Where a process cannot vouch it still appends again under the lock (`vouch.rs`). `publish.rs` holds the lock-free read to a writer publishing as it reads | A lock-free read of the copy that a writer could tear in a way the number read twice does not show; then the sync takes the lock, and waits |
+| Whether a number is durable is answered without the writer lock where it is of the session's epoch or after: the lock file's epoch read first, the durable number last, and believed only if the session has neither failed nor been recovered since (2026-12-06; found making the sync lock-free) | Caught up under the lock and the durable number read after it was let go, a recovery between had that number of an epoch the asker did not know of, and a number the recovery lost was before it: `epochs.rs`, with the asker's view of the session apart from the session, breaks so in six steps without the check after. The window was there before; the lock-free read makes it no wider, and the check closes it | A number of the session's epoch that the lock file's epoch, read without the lock, misplaces; none does within a generation, which the check holds to |
+| An entry's interval stamp moves only where the keys it covers do: a page written again over the same keys keeps it, and so does a page a join cuts again where the two met; a join written as one page moves it (2026-12-06; stage 5, the owed item that a check by stamps is as fine as the root's entries, and its review) | Every page a commit wrote took the commit's number for its interval as well as its stamp, so `changed_since` never read below an entry of the root whose subtree the commit touched: sound, and a yes for every key under it, hundreds of leaves in a tree of three levels. The model (`stamps.rs`) keeps a ghost of what each commit owes a yes for, said by what it did and not by a stamp, and holds that every yes is owed; with the interval moved whenever its page is written, it breaks in 5 steps, a delete under one branch of the root answering yes for a leaf beside it. A node read into memory carries the interval its parent's entry had for it, and loses it where it is made in memory or comes to take the keys of a neighbour a range delete cut out while it was in memory; that one is a hole if kept (`a_branch_cut_out_beside_one_in_memory_has_changed_its_keys`). Files written before carry the commit's number in every interval, which stays sound, and is coarse until each page is written again, so the format's version does not move. A join kept the interval of the node joined into at first, which hides keys the other took from a neighbour cut out: `stamps.rs` with a join holds the rule as it is now, and breaks without either half of it | A walk that must read every page a commit wrote, which nothing asks |
 | A link is an operation of its own, naming where a value lies, its length and its hash; its commit claims the extent from what was held out for the lease, and the lease ends in the turn that publishes it; a replay holds out everything a link of its tail names, and claims each as it comes (2026-12-04; stage 4) | What `staging.rs` and `linking.rs` model, built: a replay that kept nothing back gave a commit before a link the extent the value lay in, read as damaged after (`a_replay_gives_no_commit_what_a_link_ahead_names`, past the end and in what was free); a writer that dies at every call of a link leaves the value linked whole, or free once its lease is ended. The record carries no bytes: a link of 300 KB is under 200 bytes of journal | None foreseen |
 | A checkpoint is published only by a process of the session, and only if no epoch has begun since its record was appended (2026-12-03; found in writing the row above) | The turn that published looked at nothing: a process a recovery had expired published its checkpoint over the recovered session (`a_process_a_recovery_expired_publishes_no_checkpoint`), and nothing had held its pages since. By the model, published across an epoch it is none, and the journal trimmed on its word | None foreseen |
 | Replay is logical and checked by a content hash, not bit for bit | Bit-exact replay would make page layout part of the format, every fix to the tree a format change, and a crash followed by an update unopenable | None foreseen |

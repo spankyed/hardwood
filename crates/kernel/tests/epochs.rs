@@ -211,6 +211,31 @@ fn a_writer_that_dies_beginning_an_epoch_leaves_it_begun_whole_or_not_at_all() {
     assert!(not > 0 && recorded_only > 0 && begun > 0, "{not} not begun, {recorded_only} recorded only, {begun} begun");
 }
 
+/// What a write is to commit as is asked inside it, and is what it commits as: at an epoch's last place, and at the
+/// first write after, which commits after the next epoch's own commit, where the one after the newest commit asked
+/// before the write is no number at all. A write held open across calls says the same.
+#[test]
+fn a_write_asked_what_it_commits_as_says_so_at_an_epoch_s_end() {
+    let (_machine, mut hold) = made();
+    hold.transact(|db| db.put(b"t", b"a", b"1")).expect("it is committed");
+    let lock = hold.lock_file();
+    let in_use = lock.state().in_use;
+    let mut words = lock.words(in_use);
+    words.committed = Seq::new(1, u32::MAX - 1);
+    lock.write_words(in_use, &words);
+    lock.store_committed(words.committed);
+    let asked = |db: &mut Db<_>| db.seq(At::Writing);
+    let (committed, last) = hold.transact(asked).expect("it is committed");
+    assert_eq!((committed, last), (Seq::new(1, u32::MAX), Seq::new(1, u32::MAX)));
+    assert_eq!(hold.lock_file().committed().next(), None, "a number worked out before the write");
+    let (committed, next) = hold.transact(asked).expect("it is committed");
+    assert_eq!((committed, next), (Seq::new(2, 2), Seq::new(2, 2)));
+    let begun = hold.begin().expect("a write is held open");
+    assert_eq!(hold.tree().seq(At::Writing), Ok(begun));
+    assert_eq!(hold.commit(), Ok(begun));
+    assert_eq!(begun, Seq::new(2, 3));
+}
+
 /// A session whose epoch has no place left begins the next epoch where it stands, as any epoch begins: its record,
 /// synced, and its epoch commit, which says the epoch before ended at its last place. A recovery after replays
 /// both, and a number of the full epoch is answered by where it ended.

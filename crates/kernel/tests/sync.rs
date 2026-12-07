@@ -4,7 +4,10 @@
 
 use hardwood_format::journal::Kind;
 use hardwood_format::seq::Seq;
-use hardwood_kernel::commit::{Error, Hold};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use hardwood_kernel::commit::{Durability, Error, Hold};
 use hardwood_kernel::journal::{Journal, LEAST};
 use hardwood_kernel::system::{File, System};
 use hardwood_sim::Syncing;
@@ -63,6 +66,87 @@ fn what_a_process_syncs_of_its_own_is_on_the_medium() {
             "seed {seed}: {found:?}"
         );
     }
+}
+
+/// A sync on the thread whose write is held open notes the commit before the write, under the lock that thread holds,
+/// and makes it durable: not the write, which may yet be given up. What it cannot vouch for, the maker's epoch commit
+/// written before it joined, it appends again, before where the write began, and giving the write up zeroes none of it.
+#[test]
+fn a_sync_under_a_write_held_open_makes_the_commit_before_it_durable() {
+    for seed in 0..12 {
+        let (machine, _maker, mut writer) = made(3);
+        let begun = writer.begin().expect("a write is held open");
+        writer.tree().put(b"t", b"held", &[9; 400]).expect("it is put");
+        assert_eq!(writer.sync(), Ok(Seq::new(1, 4)));
+        assert_eq!(writer.journal().appended_again(), 1, "the maker's epoch commit, appended again");
+        assert_eq!(writer.durable(Seq::new(1, 4)), Ok(Durability::Durable));
+        assert_eq!(writer.durable(begun), Ok(Durability::NotYet));
+        writer.give_up().expect("it is given up");
+        let found = after_a_loss_of_power(&machine, seed);
+        let before = [Seq::new(1, 1), Seq::new(1, 2), Seq::new(1, 3), Seq::new(1, 4)];
+        assert!(found.starts_with(&before) && !found.contains(&begun), "seed {seed}: {found:?}");
+    }
+}
+
+/// Under a write held open in a session whose sync has failed elsewhere, a sync is refused before it appends anything
+/// again: what it cannot vouch for is recovery's to append.
+#[test]
+fn a_sync_under_a_write_held_open_in_a_failed_session_appends_nothing_again() {
+    let (_machine, maker, mut writer) = made(3);
+    writer.begin().expect("a write is held open");
+    writer.tree().put(b"t", b"held", &[9; 400]).expect("it is put");
+    maker.lock_file().poison();
+    assert_eq!(writer.sync(), Err(Error::Poisoned));
+    assert_eq!(writer.journal().appended_again(), 0);
+    assert_eq!(writer.lock_file().durable(), maker.lock_file().durable(), "nothing was made durable");
+}
+
+/// The write held open by a sync on its own thread commits, and the next sync makes it durable.
+#[test]
+fn a_write_held_open_over_a_sync_commits_and_is_made_durable_after() {
+    for seed in 0..12 {
+        let (machine, _maker, mut writer) = made(2);
+        let begun = writer.begin().expect("a write is held open");
+        writer.tree().put(b"t", b"held", &[9; 400]).expect("it is put");
+        assert_eq!(writer.sync(), Ok(Seq::new(1, 3)));
+        assert_eq!(writer.commit(), Ok(begun));
+        assert_eq!(writer.sync(), Ok(begun));
+        let found = after_a_loss_of_power(&machine, seed);
+        assert!(found.starts_with(&[Seq::new(1, 1), Seq::new(1, 2), Seq::new(1, 3), begun]), "seed {seed}: {found:?}");
+    }
+}
+
+/// A process that had the journal open before every commit there syncs while another process holds a write open,
+/// without waiting for it: it notes the commit and its record's end without the writer lock. The write is let go only
+/// if the sync has not answered first, so a sync that waited answers after.
+#[test]
+fn a_sync_beside_a_write_held_open_does_not_wait_for_it() {
+    let machine = Machine::new();
+    let (made_tx, made_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (synced_tx, synced_rx) = mpsc::channel();
+    let beside = machine.clone();
+    let syncing = std::thread::spawn(move || {
+        let mut maker = Hold::make(beside.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        made_tx.send(()).expect("the writer waits");
+        go_rx.recv().expect("the writer says when");
+        synced_tx.send(maker.sync()).expect("the writer listens");
+    });
+    made_rx.recv().expect("it is made");
+    let mut writer = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    for n in 0..3u8 {
+        writer.transact(|db| db.put(b"t", &[n], &[n; 400])).expect("it is committed");
+    }
+    let begun = writer.begin().expect("a write is held open");
+    writer.tree().put(b"t", b"held", &[9; 400]).expect("it is put");
+    go_tx.send(()).expect("the other syncs");
+    let before = synced_rx.recv_timeout(Duration::from_secs(20));
+    writer.give_up().expect("it is given up");
+    let after = before.map_err(|_| synced_rx.recv().expect("it answers once the write is let go"));
+    syncing.join().expect("it ends");
+    assert_eq!(before, Ok(Ok(Seq::new(1, 4))), "answered with the write held open: {after:?}");
+    assert_eq!(writer.durable(Seq::new(1, 4)), Ok(Durability::Durable));
+    assert_eq!(writer.durable(begun), Ok(Durability::NotYet));
 }
 
 #[test]

@@ -58,7 +58,7 @@ use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
-use core::ops::Bound;
+use core::ops::{Bound, RangeBounds};
 
 use hardwood_format::branch::{self, Branch, Child};
 use hardwood_format::catalog;
@@ -398,12 +398,32 @@ impl Summary {
 enum Node {
     /// A page, and what its parent says of it.
     Page(Under),
-    /// Keys in order and what is under each, and the pages they were read from: none if it was made in memory,
-    /// and more than one if leaves were joined.
-    Leaf(Rc<Vec<Row>>, Vec<PageNumber>),
-    /// Separators in order and the node each leads to, and the pages they were read from. The first is the
-    /// branch's fence.
-    Branch(Rc<Vec<(Bytes, Node)>>, Vec<PageNumber>),
+    /// Keys in order and what is under each, and what they were read from.
+    Leaf(Rc<Vec<Row>>, Read),
+    /// Separators in order and the node each leads to, and what they were read from. The first is the branch's
+    /// fence.
+    Branch(Rc<Vec<(Bytes, Node)>>, Read),
+}
+
+/// What a node in memory was read from: its pages, none if it was made in memory and more than one if nodes were
+/// joined, and the interval stamp its parent's entry had for it. A node made in memory, or come to cover keys another
+/// covered without the pages under it saying so, has none, and its entry's interval is the commit's. So has one others
+/// were joined to, which covers keys none of them covered alone; it keeps each one's in `parts`, for a page written
+/// again over exactly what that one covered.
+#[derive(Clone, Debug, Default)]
+struct Read {
+    pages: Vec<PageNumber>,
+    interval: Option<Seq>,
+    /// Of a node others were joined to, each in order: where it began, as its parent's separator had it, and its
+    /// entry's interval, none if it came to cover keys another covered. The node's own interval is then none.
+    parts: Vec<(Bytes, Option<Seq>)>,
+}
+
+impl Read {
+    /// What a node read from this page, as its parent says it, was read from.
+    fn of(child: &Child) -> Read {
+        Read { pages: vec![child.page], interval: Some(child.interval), parts: Vec::new() }
+    }
 }
 
 /// A tree as a write has it.
@@ -1414,7 +1434,7 @@ impl<F: File> Db<F> {
                     rows.push((key, value));
                 }
                 self.brought += bytes_of(&rows).max(bytes.len());
-                Ok(Node::Leaf(Rc::new(rows), vec![child.page]))
+                Ok(Node::Leaf(Rc::new(rows), Read::of(child)))
             }
             (Kind::Branch, 2..) => {
                 let branch = Branch::open(&bytes)?;
@@ -1430,7 +1450,7 @@ impl<F: File> Db<F> {
                     entries.push((separator, Node::Page(under)));
                 }
                 self.brought += bytes.len();
-                Ok(Node::Branch(Rc::new(entries), vec![child.page]))
+                Ok(Node::Branch(Rc::new(entries), Read::of(child)))
             }
             (Kind::Leaf, _) | (Kind::Head, 2..) => Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
             (Kind::Branch | Kind::Head, _) => Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
@@ -1988,21 +2008,53 @@ impl<F: File> Db<F> {
     /// again since has changed. Otherwise every subtree whose page is stamped no later than `since`, and whose entry's
     /// interval stamp is no later either, is passed over unread, and a leaf that is newer has changed: a leaf is one
     /// unit, and an entry whose interval moved is one unit, so it may say yes for a range that did not change, which
-    /// costs a read again and nothing else. A tree that is not there, or has no rows, may have changed.
+    /// costs a read again and nothing else. No more than that: an entry's interval moves where its keys do, and not
+    /// where its page is only written again. A tree that is not there, or has no rows, has no pages to ask: it is
+    /// answered by its name's entry in the catalog ([`Db::names_changed_since`]), which holds its root, so that every
+    /// commit that changes the tree writes it again, one that makes, drops, renames, swaps, plants or empties it among
+    /// them.
     ///
     /// # Errors
     ///
     /// As [`Db::trees`].
     pub fn changed_since(&mut self, at: At, tree: &[u8], range: &Range, since: Seq) -> Result<bool, Error> {
-        self.reading(at, tree, |db, tree| {
-            let Some(tree) = tree else { return Ok(true) };
+        let asked = self.reading(at, tree, |db, tree| {
             // A tree made since has no page older than that, and the interval of a tree's root is when it was last
             // swapped or named again: what is asked of the root says both.
-            match &tree.root {
-                Some(root) => db.changed_under(root, tree.height, range, since),
-                None => Ok(true),
+            match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
+                Some((root, height)) => db.changed_under(root, height, range, since).map(Some),
+                None => Ok(None),
             }
-        })
+        })?;
+        match asked {
+            Some(changed) => Ok(changed),
+            None => {
+                self.names_changed_since(at, &(Bound::Included(tree.to_vec()), Bound::Included(tree.to_vec())), since)
+            }
+        }
+    }
+
+    /// Whether the names of `names` in the catalog may hold other than they held as of commit `since`: no only where
+    /// they cannot, asked of the catalog's pages as [`Db::changed_since`] asks a tree's, the catalog being a tree whose
+    /// entries are the trees' names. A name's entry holds its tree's root, so a commit that changes the tree in any way
+    /// writes it again. What the open write has touched has changed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::trees`].
+    pub fn names_changed_since(&mut self, at: At, names: &Range, since: Seq) -> Result<bool, Error> {
+        self.record(|read| read.names(names.clone()));
+        let commit = self.commit_at(at)?;
+        if let Some(write) = self.write.as_ref().filter(|_| at == At::Writing)
+            && write.trees.keys().any(|name| names.contains(name))
+        {
+            return Ok(true);
+        }
+        // With no catalog there is no tree: one there was at `since` was dropped.
+        let Some(catalog) = commit.catalog else { return Ok(true) };
+        // The catalog's root's interval is the commit that last had it give way (`Db::build`), as a tree's root's is
+        // its swapped: one that gave way since covers names its other entries covered, which its entries do not say.
+        self.changed_under(&Node::Page(catalog), commit.height, names, since)
     }
 
     fn changed_under(&mut self, node: &Node, level: u8, range: &Range, since: Seq) -> Result<bool, Error> {
@@ -2116,8 +2168,8 @@ impl<F: File> Db<F> {
     /// A node of `level` levels that holds nothing.
     fn nothing(level: u8) -> Node {
         match level {
-            0 | 1 => Node::Leaf(Rc::default(), Vec::new()),
-            _ => Node::Branch(Rc::new(vec![(Vec::new(), Self::nothing(level - 1))]), Vec::new()),
+            0 | 1 => Node::Leaf(Rc::default(), Read::default()),
+            _ => Node::Branch(Rc::new(vec![(Vec::new(), Self::nothing(level - 1))]), Read::default()),
         }
     }
 
@@ -2291,8 +2343,18 @@ impl<F: File> Db<F> {
                             // the one after: that entry's interval moves, though its page is not written.
                             let neighbour = if at > 0 { at - 1 } else { 0 };
                             let seq = self.making();
-                            if let Some((_, Node::Page(under))) = entries.get_mut(neighbour) {
-                                under.child.interval = seq;
+                            match entries.get_mut(neighbour) {
+                                Some((_, Node::Page(under))) => under.child.interval = seq,
+                                Some((_, Node::Leaf(_, read) | Node::Branch(_, read))) => {
+                                    read.interval = None;
+                                    // A join's keys came to its last part if it is the one before, or to its first
+                                    // if it is the one after: the others cover what they covered.
+                                    let grown = if at > 0 { read.parts.last_mut() } else { read.parts.first_mut() };
+                                    if let Some(part) = grown {
+                                        part.1 = None;
+                                    }
+                                }
+                                None => {}
                             }
                             continue;
                         }
@@ -2581,7 +2643,7 @@ impl<F: File> Db<F> {
                 return Err(Error::ValueLacksField);
             }
             let height = held.height.max(1);
-            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
+            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Read::default()));
             // Nothing is changed until the leaf is reached, and a page read on the way is the page it was.
             let was = db.change(&mut root, height, key, Some(Value::Here(value.to_vec())));
             (held.root, held.height) = (Some(root), height);
@@ -2622,7 +2684,7 @@ impl<F: File> Db<F> {
     fn append_one(&mut self, tree: &[u8], key: &[u8], bytes: &[u8]) -> Result<bool, Error> {
         let was = self.changing(tree, true, |db, held| {
             let (height, layout) = (held.height.max(1), held.layout);
-            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
+            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Read::default()));
             let was = db.change_with(&mut root, height, key, |db, was| {
                 let value = db.grown(was, bytes)?;
                 if takes(layout, value.len()) { Ok(Some(value)) } else { Err(Error::ValueLacksField) }
@@ -2763,7 +2825,7 @@ impl<F: File> Db<F> {
                 return Err(Error::ValueLacksField);
             }
             let height = held.height.max(1);
-            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
+            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Read::default()));
             let was = db.change(&mut root, height, key, Some(Value::There(value)));
             (held.root, held.height) = (Some(root), height);
             was
@@ -2831,7 +2893,7 @@ impl<F: File> Db<F> {
         value[4..].copy_from_slice(&self.making().epoch().to_be_bytes());
         self.changing(EPOCHS, true, |db, held| {
             let height = held.height.max(1);
-            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
+            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Read::default()));
             let was = db.change(&mut root, height, &epoch.to_be_bytes(), Some(Value::Here(value.to_vec())));
             (held.root, held.height) = (Some(root), height);
             was
@@ -3249,9 +3311,9 @@ impl<F: File> Db<F> {
     fn pages_of(node: &Node, had: &mut Had) {
         match node {
             Node::Page(child) => drop(had.kept.insert(child.page.get())),
-            Node::Leaf(_, from) => had.read.extend(from.iter().map(|page| page.get())),
+            Node::Leaf(_, from) => had.read.extend(from.pages.iter().map(|page| page.get())),
             Node::Branch(entries, from) => {
-                had.read.extend(from.iter().map(|page| page.get()));
+                had.read.extend(from.pages.iter().map(|page| page.get()));
                 entries.iter().for_each(|(_, child)| Self::pages_of(child, had));
             }
         }
@@ -3282,7 +3344,7 @@ impl<F: File> Db<F> {
             }
             Node::Page(child) => drop(had.kept.insert(child.page.get())),
             Node::Leaf(rows, from) => {
-                had.read.extend(from.iter().map(|page| page.get()));
+                had.read.extend(from.pages.iter().map(|page| page.get()));
                 for (_, value) in rows.iter() {
                     match value {
                         Value::Here(_) => {}
@@ -3302,7 +3364,7 @@ impl<F: File> Db<F> {
                 }
             }
             Node::Branch(entries, from) => {
-                had.read.extend(from.iter().map(|page| page.get()));
+                had.read.extend(from.pages.iter().map(|page| page.get()));
                 for (_, child) in entries.iter() {
                     self.reached(child, level - 1, seq, had, live)?;
                 }
@@ -3615,14 +3677,41 @@ impl<F: File> Db<F> {
         layout: Layout,
         last: bool,
     ) -> Result<Vec<(Bytes, Under)>, Error> {
-        match node {
-            Node::Page(child) => Ok(vec![(fence.to_vec(), *child)]),
-            Node::Leaf(rows, _) => self.write_leaves(rows, fence, seq, layout, last),
-            Node::Branch(entries, _) => {
+        let (written, read) = match node {
+            Node::Page(child) => return Ok(vec![(fence.to_vec(), *child)]),
+            Node::Leaf(rows, read) => (self.write_leaves(rows, fence, seq, layout, last)?, read),
+            Node::Branch(entries, read) => {
                 let below = self.write_below(entries, fence, seq, layout, last)?;
-                if below.is_empty() { Ok(below) } else { self.write_branches(&below, seq, layout, last) }
+                (if below.is_empty() { below } else { self.write_branches(&below, seq, layout, last)? }, read)
+            }
+        };
+        Ok(Self::kept(written, read))
+    }
+
+    /// A node written as one page over the keys it covered when it was read keeps the interval its parent's entry had
+    /// for it: its page is written again, and its keys have not moved. As more than one its keys moved, and each page
+    /// has the commit's; but for a node others were joined to, a page over exactly the keys one of them covered, which
+    /// keeps that one's (`stamps.rs`, `a_join_cut_where_it_met_keeps`).
+    fn kept(mut written: Vec<(Bytes, Under)>, read: &Read) -> Vec<(Bytes, Under)> {
+        if let ([(_, under)], Some(interval)) = (&mut written[..], read.interval) {
+            under.child.interval = interval;
+            return written;
+        }
+        // Written as more than one, a page over the keys one joined to it covered keeps that one's interval.
+        for at in 0..written.len() {
+            let upper = written.get(at + 1).map(|(begins, _)| begins.clone());
+            for (nth, (begins, interval)) in read.parts.iter().enumerate() {
+                let lower = (at == 0) == (nth == 0) && (at == 0 || written[at].0 == *begins);
+                let above = read.parts.get(nth + 1).map(|(begins, _)| begins);
+                if lower
+                    && upper.as_ref() == above
+                    && let Some(interval) = interval
+                {
+                    written[at].1.child.interval = *interval;
+                }
             }
         }
+        written
     }
 
     /// Join what a write has left small to what is beside it, in every tree it has touched.
@@ -3740,12 +3829,29 @@ impl<F: File> Db<F> {
                 }
             }
             let (separator, joined) = entries.remove(from);
+            let begins = entries[into].0.clone();
+            // The two together cover keys neither covered alone, and with them whatever the other's interval said of
+            // keys its children came to cover unwritten: written as one page, its interval moves (`stamps.rs`,
+            // `a_join_moves_its_interval`). Cut again where they met, each page keeps its own.
+            let parts = |read: &mut Read, also: &mut Read| {
+                if read.parts.is_empty() {
+                    read.parts.push((begins.clone(), read.interval));
+                }
+                // One joined to before was then `into`, never the first entry, and began where it begins now.
+                if also.parts.is_empty() {
+                    also.parts.push((separator.clone(), also.interval));
+                }
+                read.parts.append(&mut also.parts);
+                read.interval = None;
+            };
             match (&mut entries[into].1, joined) {
                 (Node::Leaf(rows, read), Node::Leaf(mut more, mut also)) => {
                     Rc::make_mut(rows).append(Rc::make_mut(&mut more));
-                    read.append(&mut also);
+                    parts(read, &mut also);
+                    read.pages.append(&mut also.pages);
                 }
                 (Node::Branch(under, read), Node::Branch(mut more, mut also)) => {
+                    parts(read, &mut also);
                     let more = Rc::make_mut(&mut more);
                     // Its first separator was its fence, and is now a separator like the rest: the one its
                     // parent had for it.
@@ -3753,7 +3859,7 @@ impl<F: File> Db<F> {
                         first.0 = separator;
                     }
                     Rc::make_mut(under).append(more);
-                    read.append(&mut also);
+                    read.pages.append(&mut also.pages);
                     // What was alone under the one may be small beside what is under the other.
                     let ends = last && into + 1 == entries.len();
                     self.settle(&mut entries[into].1, level - 1, wide, ends)?;
@@ -3768,8 +3874,10 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
-    /// Write a tree, and say what its root is, how many levels it has, and whether its root is a page this
-    /// commit did not write: nothing and none if it holds nothing.
+    /// Write a tree, and say what its root is, how many levels it has, and whether its root gave way to what was
+    /// under it: nothing and none if it holds nothing. A root that gave way covers keys its other entries covered,
+    /// which its own entries do not say they came to (the model of stamps, `stamps.rs`), whether this commit wrote
+    /// its page or not.
     fn write_tree(
         &mut self,
         root: &Node,
@@ -3783,7 +3891,8 @@ impl<F: File> Db<F> {
             Node::Branch(entries, _) => (self.write_below(entries, &[], seq, layout, true)?, height - 1),
             root => (self.write_out(root, &[], seq, layout, true)?, height),
         };
-        let mut gave_way = false;
+        // One child of a branch is all that is left of it: the root gave way to it.
+        let mut gave_way = matches!(root, Node::Branch(..)) && top.len() == 1;
         // Counting, nothing was written to be read, and what gives way was counted: no page is written here.
         while top.len() == 1 && level > 1 && matches!(root, Node::Branch(..)) && !self.plan.counting {
             let over = top[0].1;
@@ -3808,7 +3917,7 @@ impl<F: File> Db<F> {
             level = level.checked_add(1).ok_or(Error::TooDeep)?;
         }
         Ok(match top.pop() {
-            Some((_, child)) => (Some(child), level, gave_way && child.stamp != seq),
+            Some((_, child)) => (Some(child), level, gave_way),
             None => (None, 0, false),
         })
     }
@@ -4014,7 +4123,7 @@ impl<F: File> Db<F> {
     fn build(&mut self, write: &Write) -> Result<(Option<Under>, u8, Node), Error> {
         let before = self.commits[self.commits.len() - 1];
         let seq = write.seq;
-        let mut catalog = before.catalog.map(Node::Page).unwrap_or(Node::Leaf(Rc::default(), Vec::new()));
+        let mut catalog = before.catalog.map(Node::Page).unwrap_or(Node::Leaf(Rc::default(), Read::default()));
         let height = before.height.max(1);
         for (name, tree) in &write.trees {
             let Some(tree) = tree else {
@@ -4041,7 +4150,15 @@ impl<F: File> Db<F> {
             self.change(&mut catalog, height, name, Some(Value::Here(bytes[..len].to_vec())))?;
         }
         self.refence(&mut catalog, height, true)?;
-        let (root, height, _) = self.write_tree(&catalog, height, seq, Layout::default())?;
+        let (root, height, gave_way) = self.write_tree(&catalog, height, seq, Layout::default())?;
+        // The catalog's root says, by its interval, the commit that last had it give way, as a tree's catalog entry
+        // does by its swapped: a root written again over the names it covered keeps the one before's. A catalog
+        // first written, or one whose interval was written as its stamp, is said changed by it, which is sound.
+        let interval = match before.catalog {
+            Some(was) if !gave_way => was.child.interval,
+            _ => seq,
+        };
+        let root = root.map(|root| Under { child: Child { interval, ..root.child }, ..root });
         Ok((root, height, catalog))
     }
 }
@@ -4213,6 +4330,256 @@ mod tests {
         }
     }
 
+    /// A range delete that cuts out a branch whole, beside a branch the same write changed and so has in memory: the
+    /// one beside it comes to cover the keys cut, and its last child, kept as it lies, covers them now. The keys cut
+    /// have changed, though neither page says so.
+    #[test]
+    #[cfg_attr(miri, ignore = "minutes under Miri, for the size of its tree: see `three_levels`")]
+    fn a_branch_cut_out_beside_one_in_memory_has_changed_its_keys() {
+        let (mut db, second) = three_levels();
+        let (entries, _) = root_entries(&mut db);
+        assert!(entries.len() > 3, "a root of four entries or more");
+        let third = entries[2].0.clone();
+        let since = db.commits[db.commits.len() - 1].seq;
+        db.begin().expect("it begins");
+        db.put(b"t", &0_u32.to_be_bytes(), &[9; 1000]).expect("it is put");
+        let cut = (Bound::Included(second.clone()), Bound::Excluded(third.clone()));
+        assert!(db.delete_range(b"t", &cut).expect("it is deleted") > 0);
+        db.commit().expect("it is committed");
+        for key in (0..2000_u32).map(u32::to_be_bytes).filter(|key| key[..] >= second[..] && key[..] < third[..]) {
+            let one = (Bound::Included(key.to_vec()), Bound::Included(key.to_vec()));
+            assert_eq!(db.changed_since(At::Newest, b"t", &one, since), Ok(true), "{key:?}");
+        }
+    }
+
+    /// A branch that took the keys of one cut out beside it, its interval moving and its last child kept as it lies,
+    /// then made small and joined as one page into the branch before it: the page covers what both covered, and the
+    /// keys cut have changed, which the interval of the branch joined into does not say.
+    #[test]
+    #[cfg_attr(miri, ignore = "minutes under Miri, for the size of its tree: see `three_levels`")]
+    fn a_branch_that_took_a_neighbour_s_keys_joined_as_one_page_has_changed_them() {
+        let (mut db, _) = three_levels();
+        let (entries, _) = root_entries(&mut db);
+        assert!(entries.len() > 3, "a root of four entries or more");
+        let at = |nth: usize| u32::from_be_bytes(entries[nth].0[..].try_into().expect("a key is four bytes"));
+        let (second, third, fourth) = (at(1), at(2), at(3));
+        let range = |from: u32, to: u32| {
+            (Bound::Included(from.to_be_bytes().to_vec()), Bound::Excluded(to.to_be_bytes().to_vec()))
+        };
+        let since = db.commits[db.commits.len() - 1].seq;
+        // The third entry cut out whole: the second takes its keys.
+        db.begin().expect("it begins");
+        assert!(db.delete_range(b"t", &range(third, fourth)).expect("it is deleted") > 0);
+        db.commit().expect("it is committed");
+        // The first two made small, the second's last leaves kept as they lie: joined, as one page.
+        db.begin().expect("it begins");
+        assert!(db.delete_range(b"t", &range(60, second - 60)).expect("it is deleted") > 0);
+        assert!(db.delete_range(b"t", &range(second + 60, third - 60)).expect("it is deleted") > 0);
+        db.commit().expect("it is committed");
+        let (now, _) = root_entries(&mut db);
+        assert_eq!(now[1].0[..], fourth.to_be_bytes(), "the first two are one page, which covers what the third did");
+        for key in third..fourth {
+            let one = (Bound::Included(key.to_be_bytes().to_vec()), Bound::Included(key.to_be_bytes().to_vec()));
+            assert_eq!(db.changed_since(At::Newest, b"t", &one, since), Ok(true), "{key}");
+        }
+    }
+
+    /// What a node joined of `parts` is written as, as `kept` gives it: a page for each of `cuts`, each beginning at
+    /// its key, with the commit's interval, 9.
+    fn kept_of(parts: &[(&[u8], Option<u32>)], cuts: &[&[u8]]) -> Vec<u32> {
+        let child = |page| Child {
+            page: PageNumber::new(page).expect("not zero"),
+            checksum: 0,
+            stamp: Seq::new(1, 9),
+            interval: Seq::new(1, 9),
+            count: 1,
+            hash: [0; 16],
+        };
+        let written = (1..)
+            .zip(cuts)
+            .map(|(page, begins)| (Bytes::from(*begins), Under { child: child(page), summary: [0; catalog::SUMMARY] }));
+        let parts = parts.iter().map(|(begins, interval)| (Bytes::from(*begins), interval.map(|at| Seq::new(1, at))));
+        let read = Read { pages: Vec::new(), interval: None, parts: parts.collect() };
+        Db::<Memory>::kept(written.collect(), &read).iter().map(|(_, under)| under.child.interval.place()).collect()
+    }
+
+    /// A node others were joined to, written as pages: one over exactly the keys one of them covered keeps its
+    /// interval, and every other has the commit's, its keys having moved. A part that came to cover keys another
+    /// covered has none to keep.
+    #[test]
+    fn a_join_written_again_keeps_the_interval_of_a_part_only_over_exactly_its_keys() {
+        let two = [(&b""[..], Some(3)), (b"m", Some(5))];
+        assert_eq!(kept_of(&two, &[b"", b"m"]), [3, 5], "cut where they met");
+        assert_eq!(kept_of(&two, &[b"", b"f"]), [9, 9], "cut before");
+        assert_eq!(kept_of(&two, &[b"", b"t"]), [9, 9], "cut after");
+        assert_eq!(kept_of(&[(b"", Some(3)), (b"m", None)], &[b"", b"m"]), [3, 9], "one with none");
+        let three = [(&b""[..], Some(3)), (b"h", Some(5)), (b"p", Some(7))];
+        assert_eq!(kept_of(&three, &[b"", b"h", b"p"]), [3, 5, 7], "where each met");
+        assert_eq!(kept_of(&three, &[b"", b"p"]), [9, 7], "the first two together");
+        assert_eq!(kept_of(&three, &[b"", b"h"]), [3, 9], "the last two together");
+        assert_eq!(kept_of(&three, &[b"", b"d", b"p"]), [9, 9, 7], "the first two cut elsewhere");
+        assert_eq!(kept_of(&three, &[b"", b"h", b"k"]), [3, 9, 9], "the last two cut elsewhere");
+    }
+
+    /// A file in memory that, once told to, refuses every write and every growth.
+    struct Refusing {
+        file: Memory,
+        armed: Rc<core::cell::Cell<bool>>,
+    }
+
+    impl File for Refusing {
+        fn len(&self) -> u64 {
+            self.file.len()
+        }
+
+        fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+            self.file.copy_out(at, into)
+        }
+
+        fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+            if self.armed.get() {
+                return Err(Fault::Io(5));
+            }
+            self.file.write(at, bytes)
+        }
+
+        fn grow(&mut self, len: u64) -> Result<(), Fault> {
+            if self.armed.get() {
+                return Err(Fault::Io(5));
+            }
+            self.file.grow(len)
+        }
+
+        fn sync(&mut self) -> Result<(), Fault> {
+            self.file.sync()
+        }
+    }
+
+    /// A commit refused after it joined, the write going on: the first two of the root's entries made small and
+    /// joined, then the third cut out whole beside them, and committed. The joined node comes to cover the keys cut,
+    /// under its last child as it lies, and is written again cut where the two met: the keys cut have changed, though
+    /// the interval the second had says not, and the first's keys, which the cut did not reach, have not.
+    #[test]
+    #[cfg_attr(miri, ignore = "minutes under Miri, for the size of its tree: see `three_levels`")]
+    fn a_join_a_refused_commit_left_has_changed_the_keys_of_one_cut_out_beside_it() {
+        let armed = Rc::new(core::cell::Cell::new(false));
+        let file = Refusing { file: Memory::default(), armed: armed.clone() };
+        let mut db = Db::create(file, 4096, *b"a database's own").expect("it is made");
+        db.begin().expect("it begins");
+        for key in 0..2000_u32 {
+            db.put(b"t", &key.to_be_bytes(), &[7; 1000]).expect("it is put");
+        }
+        db.commit().expect("it is committed");
+        let newest = db.commits[db.commits.len() - 1];
+        let tree = db.committed(newest, b"t").expect("it is read").expect("it is there");
+        let Some(Node::Page(root)) = tree.root else { panic!("a tree committed is a page") };
+        let (entries, _) = entries_of(&mut db, &root.child, tree.height);
+        let at = |nth: usize| u32::from_be_bytes(entries[nth].0[..].try_into().expect("a key is four bytes"));
+        let (second, third, fourth) = (at(1), at(2), at(3));
+        // Where the two are cut where they met depends on what is left of each, found by a search over both: a
+        // tree of another shape is another case.
+        assert_eq!((second, third, fourth), (276, 560, 844), "the shape the case was found in");
+        let range = |from: u32, to: u32| {
+            (Bound::Included(from.to_be_bytes().to_vec()), Bound::Excluded(to.to_be_bytes().to_vec()))
+        };
+        db.begin().expect("it begins");
+        assert!(db.delete_range(b"t", &range(141, second)).expect("it is deleted") > 0);
+        assert!(db.delete_range(b"t", &range(second, second + 144)).expect("it is deleted") > 0);
+        armed.set(true);
+        assert!(db.commit().is_err(), "the commit is refused, after it joined");
+        armed.set(false);
+        assert!(db.delete_range(b"t", &range(third, fourth)).expect("it is deleted") > 0);
+        db.commit().expect("it is committed");
+        for key in third..fourth {
+            let one = (Bound::Included(key.to_be_bytes().to_vec()), Bound::Included(key.to_be_bytes().to_vec()));
+            assert_eq!(db.changed_since(At::Newest, b"t", &one, newest.seq), Ok(true), "{key}");
+        }
+        // Only the part they came to has its interval cleared: the first part, which the cut did not reach, keeps its
+        // own, and most of its keys are answered unchanged once it is written again as a page of its own. Clearing
+        // every part's answers them changed; clearing none, or the other part's, answers the cut keys unchanged.
+        let mut kept = |key: u32| {
+            let one = (Bound::Included(key.to_be_bytes().to_vec()), Bound::Included(key.to_be_bytes().to_vec()));
+            db.changed_since(At::Newest, b"t", &one, newest.seq)
+        };
+        let unchanged = (0..141).filter(|key| kept(*key) == Ok(false)).count();
+        assert!(unchanged > 100, "{unchanged} of 141 kept their interval");
+    }
+
+    /// How many keys of `three_levels` lie under its root's first entry, before `second`.
+    fn under_first(second: &[u8]) -> u32 {
+        (0..2000_u32).take_while(|key| key.to_be_bytes()[..] < *second).count() as u32
+    }
+
+    /// The keys under the root's first entry that `changed_since` says have changed since `since`, each asked alone.
+    fn said_changed(db: &mut Db<Memory>, second: &[u8], since: Seq) -> Vec<u32> {
+        (0..under_first(second))
+            .filter(|key| {
+                let key = key.to_be_bytes().to_vec();
+                let one = (Bound::Included(key.clone()), Bound::Included(key));
+                db.changed_since(At::Newest, b"t", &one, since).expect("it answers")
+            })
+            .collect()
+    }
+
+    /// A leaf of `three_levels` holds four rows, and the root's first entry covers hundreds.
+    const TWO_LEAVES: usize = 8;
+
+    /// A key put again writes its leaf, the branch over it and the root, and moves no entry's keys: no more than its
+    /// leaf is said changed of all its root's entry covers, as every key there would be if an entry's interval moved
+    /// whenever its page was written.
+    #[test]
+    #[cfg_attr(miri, ignore = "minutes under Miri, for the size of its tree: see `three_levels`")]
+    fn a_key_put_again_changes_its_leaf_and_not_the_rest_of_its_entry() {
+        let (mut db, second) = three_levels();
+        let mid = under_first(&second) / 2;
+        let since = db.commits[db.commits.len() - 1].seq;
+        db.begin().expect("it begins");
+        db.put(b"t", &mid.to_be_bytes(), &[9; 1000]).expect("it is put");
+        db.commit().expect("it is committed");
+        let said = said_changed(&mut db, &second, since);
+        assert!(said.contains(&mid) && said.len() <= TWO_LEAVES, "{said:?}");
+    }
+
+    /// A leaf that splits moves the keys of its entry and of the one it makes: no more than its halves are said
+    /// changed. Leaves beside it are emptied first, so that the branch over it has room and does not split too.
+    #[test]
+    #[cfg_attr(miri, ignore = "minutes under Miri, for the size of its tree: see `three_levels`")]
+    fn a_leaf_that_splits_changes_its_halves_and_not_the_rest_of_its_entry() {
+        let (mut db, second) = three_levels();
+        let mid = under_first(&second) / 2;
+        assert!(mid + 40 < under_first(&second), "room under the root's first entry");
+        db.begin().expect("it begins");
+        (mid + 16..mid + 40).for_each(|key| assert_eq!(db.delete(b"t", &key.to_be_bytes()), Ok(true)));
+        db.commit().expect("it is committed");
+        let since = db.commits[db.commits.len() - 1].seq;
+        db.begin().expect("it begins");
+        for more in 0..4_u8 {
+            db.put(b"t", &[&mid.to_be_bytes()[..], &[more]].concat(), &[9; 1000]).expect("it is put");
+        }
+        db.commit().expect("it is committed");
+        let said = said_changed(&mut db, &second, since);
+        assert!(said.contains(&mid) && said.len() <= TWO_LEAVES, "{said:?}");
+    }
+
+    /// A range delete that cuts whole leaves out moves the keys of the leaf that comes to cover theirs: what it
+    /// deleted, the leaves at its two ends, and a leaf beside each that one left small is joined to, are said changed,
+    /// and nothing else under that entry of the root.
+    #[test]
+    #[cfg_attr(miri, ignore = "minutes under Miri, for the size of its tree: see `three_levels`")]
+    fn a_range_delete_changes_its_range_and_the_leaves_at_its_ends() {
+        let (mut db, second) = three_levels();
+        let (from, to) = (under_first(&second) / 4, under_first(&second) / 2);
+        let since = db.commits[db.commits.len() - 1].seq;
+        db.begin().expect("it begins");
+        let range = (Bound::Included(from.to_be_bytes().to_vec()), Bound::Excluded(to.to_be_bytes().to_vec()));
+        assert_eq!(db.delete_range(b"t", &range), Ok(u64::from(to - from)));
+        db.commit().expect("it is committed");
+        let said = said_changed(&mut db, &second, since);
+        assert!((from..to).all(|key| said.contains(&key)), "{said:?}");
+        let ends = TWO_LEAVES as u32;
+        assert!(said.iter().all(|key| (from - ends..to + ends).contains(key)), "{from}..{to}: {said:?}");
+    }
+
     /// A branch whose first child comes to hold nothing, and whose next child is a branch it keeps as a page: that one is
     /// written again with the branch's fence for its first separator, which is what a branch's first separator is.
     #[test]
@@ -4308,6 +4675,92 @@ mod tests {
         let mut long = vec![0x41; 1200];
         long.extend_from_slice(&key.to_be_bytes());
         long
+    }
+
+    /// A root that gives way to its first child, which the same write changed and so wrote again: the keys the root's
+    /// other entries covered are gone, and have changed since the commit before, though the page that covers them now
+    /// is this commit's and its entries are as they were. As one it did not write, either way.
+    #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
+    fn a_root_that_gives_way_has_changed_what_its_other_entries_covered() {
+        for written in [true, false] {
+            let mut db = tall();
+            let since = db.commits[db.commits.len() - 1].seq;
+            let (entries, level) = root_entries(&mut db);
+            let second = entries[1].0.clone();
+            db.begin().expect("it begins");
+            let gone = (0..40_000).map(long).filter(|key| key[..] >= second[..]);
+            gone.for_each(|key| assert_eq!(db.delete(b"t", &key), Ok(true)));
+            if written {
+                db.put(b"t", &long(0), &[9; 8]).expect("it is put");
+            }
+            db.commit().expect("it is committed");
+            assert_eq!(root_entries(&mut db).1, level - 1, "the root gave way");
+            for key in (0..40_000).map(long).filter(|key| key[..] >= second[..]).step_by(997) {
+                let one = (Bound::Included(key.clone()), Bound::Included(key));
+                assert_eq!(db.changed_since(At::Newest, b"t", &one, since), Ok(true), "written {written}");
+            }
+        }
+    }
+
+    /// A catalog of several leaves whose root gives way to its first, which it kept as it lies, once every name after
+    /// that leaf is dropped: the names dropped have changed since the commit before.
+    #[test]
+    fn a_catalog_that_gives_way_to_its_first_leaf_has_changed_the_names_it_dropped() {
+        let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
+        db.begin().expect("it begins");
+        for name in 0..200_u32 {
+            db.put(&name.to_be_bytes(), b"k", b"v").expect("it is put");
+        }
+        db.commit().expect("it is committed");
+        let since = db.commits[db.commits.len() - 1].seq;
+        let (entries, level) = catalog_entries(&mut db);
+        assert!(level == 1 && entries.len() > 2, "a catalog of two levels");
+        let second = entries[1].0.clone();
+        db.begin().expect("it begins");
+        for name in (0..200_u32).map(u32::to_be_bytes).filter(|name| name[..] >= second[..]) {
+            assert_eq!(db.drop_tree(&name), Ok(true));
+        }
+        db.commit().expect("it is committed");
+        assert_eq!(db.commits[db.commits.len() - 1].height, 1, "the catalog gave way to a leaf");
+        let dropped = (Bound::Included(second.clone()), Bound::Unbounded);
+        assert_eq!(db.names_changed_since(At::Newest, &dropped, since), Ok(true), "the names dropped");
+        let one = (Bound::Included(second.clone()), Bound::Included(second));
+        assert_eq!(db.names_changed_since(At::Newest, &one, since), Ok(true), "one name dropped");
+    }
+
+    /// The same a level up: a catalog of three levels whose root gives way to its first branch, which holds more than
+    /// one entry, kept as it lies or written again for a name changed under it. Its last entry covers the names
+    /// dropped, and its interval was not moved: only the root's says they changed.
+    #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its catalog: see `three_levels`")]
+    fn a_catalog_that_gives_way_to_its_first_branch_has_changed_the_names_it_dropped() {
+        let named = |n: u32| [vec![b'n'; 600], n.to_be_bytes().to_vec()].concat();
+        for written in [true, false] {
+            let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
+            db.begin().expect("it begins");
+            for name in 0..800_u32 {
+                db.put(&named(name), b"k", b"v").expect("it is put");
+            }
+            db.commit().expect("it is committed");
+            let since = db.commits[db.commits.len() - 1].seq;
+            let (entries, level) = catalog_entries(&mut db);
+            assert!(level >= 2 && entries.len() > 1, "a catalog of three levels or more");
+            let second = entries[1].0.clone();
+            db.begin().expect("it begins");
+            for name in (0..800_u32).map(named).filter(|name| name[..] >= second[..]) {
+                assert_eq!(db.drop_tree(&name), Ok(true));
+            }
+            if written {
+                db.put(&named(0), b"k", b"w").expect("it is put");
+            }
+            db.commit().expect("it is committed");
+            assert_eq!(db.commits[db.commits.len() - 1].height, level, "the catalog gave way to its first branch");
+            let dropped = (Bound::Included(second.clone()), Bound::Unbounded);
+            assert_eq!(db.names_changed_since(At::Newest, &dropped, since), Ok(true), "written {written}");
+            let one = (Bound::Included(second.clone()), Bound::Included(second.clone()));
+            assert_eq!(db.names_changed_since(At::Newest, &one, since), Ok(true), "written {written}");
+        }
     }
 
     /// A tree of seven levels or more, of 40,000 long keys.
@@ -4620,7 +5073,7 @@ mod tests {
             hash: [1; 16],
             head: false,
         };
-        assert_eq!(weight(&Node::Leaf(Rc::default(), Vec::new()), SIZE, 0), 0, "nothing is not small");
+        assert_eq!(weight(&Node::Leaf(Rc::default(), Read::default()), SIZE, 0), 0, "nothing is not small");
         let lengths = [0, 1, 40, limits.key - 1, limits.key, limits.key + 1, limits.key + 900];
         let values = [0, 1, 300, limits.value - 1, limits.value, limits.value + 1, 9000];
         for shared in [0, 3, limits.prefix - 1, limits.prefix, limits.prefix + 20] {
@@ -4648,7 +5101,7 @@ mod tests {
                     // `PREFIX` and what is not room: what is written.
                     let took = SIZE - writer.room();
                     let rows = rows.into_iter().map(|(key, value)| (key, Value::Here(value))).collect();
-                    let node = Node::Leaf(Rc::new(rows), Vec::new());
+                    let node = Node::Leaf(Rc::new(rows), Read::default());
                     match whole {
                         true => assert_eq!(weight(&node, SIZE, 0), took, "{shared} shared, {long}, {count} rows"),
                         false => assert!(weight(&node, SIZE, 0) > SIZE, "{shared} shared, {long}, {count} rows"),
@@ -4677,7 +5130,7 @@ mod tests {
             count: 1,
             hash: [0; 16],
         };
-        let empty = || Node::Leaf(Rc::default(), Vec::new());
+        let empty = || Node::Leaf(Rc::default(), Read::default());
         for wide in [0, 8, catalog::SUMMARY] {
             for shared in [0, 5, limits.prefix + 3] {
                 for long in [1, 60, limits.key, limits.key + 70] {
@@ -4701,7 +5154,7 @@ mod tests {
                             };
                             writer.push(&branch::Entry { key, child, summary: &[0; 255][..wide] }).expect("it fits");
                         }
-                        let node = Node::Branch(Rc::new(entries), Vec::new());
+                        let node = Node::Branch(Rc::new(entries), Read::default());
                         assert_eq!(
                             weight(&node, SIZE, wide),
                             SIZE - writer.room(),
@@ -4711,7 +5164,7 @@ mod tests {
                 }
             }
         }
-        let all_empty = Node::Branch(Rc::new(vec![(Vec::new(), empty()), (vec![1], empty())]), Vec::new());
+        let all_empty = Node::Branch(Rc::new(vec![(Vec::new(), empty()), (vec![1], empty())]), Read::default());
         assert_eq!(weight(&all_empty, SIZE, 0), 0);
         assert_eq!(weight(&Node::Page(Under::new(child, &[])), SIZE, 0), 0);
     }
@@ -4729,13 +5182,13 @@ mod tests {
         };
         let page = Node::Page(Under::new(child, &[]));
         let leaf =
-            |bytes: usize| Node::Leaf(Rc::new(vec![(vec![0; 96], Value::Here(vec![1; bytes - 96]))]), Vec::new());
+            |bytes: usize| Node::Leaf(Rc::new(vec![(vec![0; 96], Value::Here(vec![1; bytes - 96]))]), Read::default());
         let in_memory = |node: &Node| in_memory(node, 4096);
         assert_eq!(in_memory(&page), 0);
         assert_eq!((in_memory(&leaf(100)), in_memory(&leaf(50_000))), (100, 50_000));
         // A value that is not in memory is as much as says where it lies.
         let spill = Spill { page: PageNumber::new(9).expect("a page"), len: 50_000, hash: [1; 16], head: false };
-        let there = Node::Leaf(Rc::new(vec![(vec![0; 96], Value::There(spill))]), Vec::new());
+        let there = Node::Leaf(Rc::new(vec![(vec![0; 96], Value::There(spill))]), Read::default());
         assert_eq!(in_memory(&there), 96 + Spill::BYTES);
         // A value appended to, none of it kept as pages, is its bytes and as much as says where it lies.
         let grown = Value::Grown(Rc::new(Grown::of(&[1; 5000])));
@@ -4743,10 +5196,10 @@ mod tests {
         assert_eq!(in_memory(&grown), 96 + Spill::BYTES + 5000);
         let branch = Node::Branch(
             Rc::new(vec![(Vec::new(), leaf(100)), (vec![1], page.clone()), (vec![2], leaf(5000))]),
-            Vec::new(),
+            Read::default(),
         );
         assert_eq!(in_memory(&branch), 4096 + 5100);
-        let above = Node::Branch(Rc::new(vec![(Vec::new(), branch), (vec![3], page)]), Vec::new());
+        let above = Node::Branch(Rc::new(vec![(Vec::new(), branch), (vec![3], page)]), Read::default());
         assert_eq!(in_memory(&above), 2 * 4096 + 5100);
     }
 
