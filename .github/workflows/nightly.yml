@@ -125,7 +125,9 @@ jobs:
   # and the kernel's first, the harness's after, and everything stopped at the first that fails. 2,592 mutants in
   # sixteen shards ran past their limit on 2026-12-04 with 1,422 tested, when the tests were run a binary at a time
   # and took 560 seconds unmutated; a mutant caught by a test of the kernel waited out every binary before it. More
-  # shards than run at once wait their turn.
+  # shards than run at once wait their turn. Mutants are dealt to shards in turn (`--sharding round-robin`), not in
+  # runs of the list: on 2026-12-07 shard 29 of 48 was given 71 of the store's mutants in a row, most let stand and
+  # each costing every test, about eleven minutes, and ran past its limit with 15 tested.
   mutants:
     strategy:
       fail-fast: false
@@ -183,7 +185,7 @@ jobs:
           set +e
           cargo mutants --package hardwood-format --package hardwood-kernel \
             --test-package hardwood-format --test-package hardwood-kernel --test-package hardwood-checks \
-            --test-tool nextest --shard ${{ matrix.shard }}/48 --timeout 600 --no-shuffle
+            --test-tool nextest --shard ${{ matrix.shard }}/48 --sharding round-robin --timeout 600 --no-shuffle
           code=$?
           echo "--- missed"
           cat mutants.out/missed.txt

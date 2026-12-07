@@ -5326,7 +5326,9 @@ mod tests {
 
     /// Every bit of a branch and of two leaves flipped in turn, one with keys and values that lie elsewhere, each page
     /// sealed again so that the store believes it: a key searched for in the page's bytes is found, not found or
-    /// refused exactly as it is when the page is turned into rows, and never answered from bytes those refuse.
+    /// refused exactly as it is when the page is turned into rows, and never answered from bytes those refuse. Under
+    /// Miri, where the 98,304 flips ran past four hours, every 509th bit: each of the three pages' paths, which is what
+    /// Miri looks at, at 65 bits spread over its bytes.
     #[test]
     fn a_page_searched_in_its_bytes_answers_and_refuses_as_its_rows_do() {
         let (file, root, leaves, keys) = searched_tree();
@@ -5342,7 +5344,8 @@ mod tests {
             let at = child.page.get() * 4096;
             let mut original = vec![0; 4096];
             file.copy_out(at, &mut original).expect("it is read");
-            for (nth, flip) in (0..4096 * 8).map(|bit| (bit / 8, 1_u8 << (bit % 8))) {
+            let every = if cfg!(miri) { 509 } else { 1 };
+            for (nth, flip) in (0..4096 * 8).step_by(every).map(|bit| (bit / 8, 1_u8 << (bit % 8))) {
                 let mut page = original.clone();
                 page[nth] ^= flip;
                 let (Ok(checksum), Ok(header)) = (page::seal(&mut page), page::Header::read(&page)) else { continue };
@@ -5365,7 +5368,8 @@ mod tests {
             }
             file.0.borrow_mut().write(at, &original).expect("it is written");
         }
-        assert!(answered > 1000 && refused > 1000, "{answered} answered, {refused} refused");
+        let least = if cfg!(miri) { 10 } else { 1000 };
+        assert!(answered > least && refused > least, "{answered} answered, {refused} refused");
     }
 
     /// Pages written by hand, each sealed: keys said twice, separators said twice, a separator and a leaf's one key
