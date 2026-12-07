@@ -5192,7 +5192,7 @@ mod tests {
         assert_eq!(in_memory(&there), 96 + Spill::BYTES);
         // A value appended to, none of it kept as pages, is its bytes and as much as says where it lies.
         let grown = Value::Grown(Rc::new(Grown::of(&[1; 5000])));
-        let grown = Node::Leaf(Rc::new(vec![(vec![0; 96], grown)]), Vec::new());
+        let grown = Node::Leaf(Rc::new(vec![(vec![0; 96], grown)]), Read::default());
         assert_eq!(in_memory(&grown), 96 + Spill::BYTES + 5000);
         let branch = Node::Branch(
             Rc::new(vec![(Vec::new(), leaf(100)), (vec![1], page.clone()), (vec![2], leaf(5000))]),
