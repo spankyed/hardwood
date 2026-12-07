@@ -5,10 +5,15 @@ is what is being built; [claims.md](claims.md) is each gate as the claims it nee
 
 ## Where it stands
 
-Stages 0 and 1 have passed their gates. Stages 2 and 3 hold every claim they need, and `cargo xtask gate 2` and
-`gate 3` pass, but neither is passed yet: `working_on` is still 2, since the only whole run the mutants stand on is
-the one of 2026-12-02 at d9fdd34, from before most of what stage 4 wrote. Both are passed by the change that raises
-`working_on` to 4 and names a whole run, started by hand, at a commit after #180, the nightly in 48 shards. Stage 4 is being built meanwhile, and holds 3 of its 7 claims.
+Stages 0 and 1 have passed their gates. Stages 2, 3 and 4 hold every claim they need, and `cargo xtask gate 2`, `gate 3`
+and `gate 4` pass, but none is passed yet: `working_on` is still 2, since the only whole run the mutants stand on is the
+one of 2026-12-02 at d9fdd34, from before most of what stage 4 wrote. Each is passed by the change that raises
+`working_on` past it and names a whole run, started by hand, at a commit after #180, the nightly in 48 shards. Stage 5
+is being built meanwhile, and its gate still needs 5 claims held (`cargo xtask gate 5`): the three speed records, that
+reads are no slower than LMDB's baselines and that a durable commit and a step with its streamed reply are faster
+(`speed.reads-no-slower`, `speed.durable-commit-faster`, `speed.step-and-reply`); `tree.matches-lmdb` held on
+Windows, which links no LMDB, as on the other two; and `unit.reads-hold` held by a simulation as well as by its
+model.
 
 The kernel is a page store, a tree over it with counts and summaries, savepoints, and free space. The journal's records
 and a segment's header are laid out (`format::journal`), and the journal is written and read over the system (`kernel::journal`): appended at its
@@ -719,6 +724,19 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     poisoned that the door could not recover (open it again), and a database that does not verify. What else the kernel
     refuses is one variant that says what it was and is not matched further. The kernel's error types are not
     re-exported, as that would make every variant the kernel adds part of the door. The enum is `#[non_exhaustive]`.
+    Built (2026-12-07): `Unknown`, `NoLease`, `TooLarge`, `TreeThere`, `OutOfOrder`, `Changed`, `WriteOpen`,
+    `Expired`, `Poisoned`, and for what an open finds `NotHardwood`, `UnknownVersion` and `Damaged`, which is also a
+    database that does not verify: a page not whole or not what its parent says, read at any time, and whose text
+    says which page and what was wrong. A file with no room to grow is `Full`: the system's disk full or quota
+    reached (ENOSPC, EDQUOT, and Windows' disk-full codes), or the 2^48 pages a page number reaches, as design.md's
+    failure table has it (found in review: it was `Other` at first, which a caller cannot match). A system's other
+    refusals are `Io` by their kind. The rest is `Other(Refused)`, whose text says what it was and which has no accessor:
+    a mark not set, a unit used once ended, a value linked twice, each a caller's mistake and not acted on.
+    `TooLarge` is an operation no record holds, which since long values are written in a write's own pages (#220)
+    nothing the door offers makes; it stays, as the kernel answers it. `a_caller_is_told_each_refusal_it_acts_on_apart`
+    holds what each kernel refusal is told as, `an_open_tells_a_file_not_hardwood_s_one_of_another_version_and_one_damaged`
+    an open of each such file, which it makes nothing over, and `a_value_staged_while_every_lease_is_held_is_told_there_is_none`
+    the leases running out.
   - **Commits that maintain, at a unit's check.** A unit that becomes a write passes over a commit that says it
     maintains (`Ranges::maintains`) if the unit said when begun that it reads what an index answers and not how the
     index is stored. A fold changes no answer, so v3's units, which read through an index, are not refused by its
@@ -902,7 +920,7 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
       `a_snapshot_says_the_commit_it_is_of_inside_the_read` holds it.
     - **An open tells apart what it found.** A file that is not hardwood's, one of a version this kernel does not
       read, and one damaged (a checksum, cut short, another page size), each a variant of the door's `Error` with the
-      others of "Errors a caller can tell apart" above, and built with them. No open makes a database over a file
+      others of "Errors a caller can tell apart" above, and built with them (2026-12-07). No open makes a database over a file
       that is there: the kernel's make, under the recovery lock, refuses anything but a file of zeros or none, so
       what reaches it is refused as what it is, and nothing is written. The door's open read the whole data file to
       tell whether a header is there; it reads the header's bytes alone (2026-12-07).

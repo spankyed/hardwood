@@ -62,7 +62,7 @@ fn a_unit_whose_read_was_changed_is_refused_at_its_first_write() {
     db.write(|tx| tx.put(b"t", b"a", b"2")).expect("another write commits");
     assert_eq!(changed.read(|snap| snap.get(b"t", b"a")), Ok(Some(b"1".to_vec())), "its snapshot");
     assert_eq!(changed.write(|tx| tx.put(b"t", b"x", b"1")), Err(Error::Changed));
-    assert_eq!(changed.read(|snap| snap.get(b"t", b"a")).map(|_| ()), Err(Error::Tree(hardwood_ended())));
+    assert_eq!(changed.read(|snap| snap.get(b"t", b"a")).map(|_| ()), Err(Error::from(hardwood_ended())));
     untouched.write(|tx| tx.put(b"t", b"y", b"1")).expect("what it read is as it was");
     untouched.commit().expect("it commits");
     assert_eq!((get(&db, b"x"), get(&db, b"y")), (None, Some(b"1".to_vec())));
@@ -167,7 +167,7 @@ fn a_unit_is_refused_by_a_later_commit_since_its_snapshot_and_not_only_the_first
 /// a mark at its first write. One never set is no mark, written or not.
 #[test]
 fn a_mark_taken_away_before_a_unit_writes_is_no_mark_after() {
-    let no_such = Err(Error::Tree(hardwood_kernel::tree::Error::NoSuchMark));
+    let no_such = Err(Error::from(hardwood_kernel::tree::Error::NoSuchMark));
     let (dir, db) = made("taken-away");
     let mut unit = db.begin().expect("it begins");
     assert_eq!((unit.rollback(1), unit.release(3)), (no_such.clone(), no_such.clone()));
@@ -235,7 +235,7 @@ fn marks_set_before_and_after_a_unit_writes() {
     assert_eq!(unit.read(|snap| snap.get(b"t", b"x")), Ok(Some(b"1".to_vec())));
     unit.rollback(before).expect("it goes back");
     assert_eq!(unit.read(|snap| snap.get(b"t", b"x")), Ok(None));
-    assert_eq!(unit.rollback(before), Err(Error::Tree(hardwood_kernel::tree::Error::NoSuchMark)));
+    assert_eq!(unit.rollback(before), Err(Error::from(hardwood_kernel::tree::Error::NoSuchMark)));
     unit.write(|tx| tx.put(b"t", b"z", b"1")).expect("it writes");
     unit.commit().expect("it commits");
     assert_eq!((get(&db, b"x"), get(&db, b"z")), (None, Some(b"1".to_vec())));
@@ -275,7 +275,7 @@ fn looked_at_much_later(dir: &std::path::Path) {
 #[test]
 fn a_unit_whose_snapshot_expires_is_refused_at_its_next_read_or_first_write() {
     let (dir, db) = made("expires");
-    let expired = Error::Kernel(hardwood_kernel::commit::Error::Expired);
+    let expired = Error::Expired;
     for read_next in [true, false] {
         let mut unit = db.begin().expect("it begins");
         assert_eq!(unit.read(|snap| snap.get(b"t", b"a")), Ok(Some(b"1".to_vec())));
@@ -283,7 +283,7 @@ fn a_unit_whose_snapshot_expires_is_refused_at_its_next_read_or_first_write() {
         looked_at_much_later(&dir);
         if read_next {
             assert_eq!(unit.read(|snap| snap.get(b"t", b"a")), Err(expired.clone()));
-            assert_eq!(unit.write(|tx| tx.put(b"t", b"x", b"1")), Err(Error::Tree(hardwood_ended())));
+            assert_eq!(unit.write(|tx| tx.put(b"t", b"x", b"1")), Err(Error::from(hardwood_ended())));
         } else {
             assert_eq!(unit.write(|tx| tx.put(b"t", b"x", b"1")), Err(expired.clone()));
         }
@@ -307,7 +307,7 @@ fn a_unit_whose_session_is_poisoned_before_it_writes_is_refused_as_expired() {
     assert_eq!(unit.read(|snap| snap.get(b"t", b"a")), Ok(Some(b"1".to_vec())));
     let mut other = hardwood_sys::Directory::open(&dir).expect("there");
     LockFile::new(other.shared(LockFile::<hardwood_sys::Words>::WORDS).expect("its memory")).poison();
-    assert_eq!(unit.write(|tx| tx.put(b"t", b"x", b"1")), Err(Error::Kernel(hardwood_kernel::commit::Error::Expired)));
+    assert_eq!(unit.write(|tx| tx.put(b"t", b"x", b"1")), Err(Error::Expired));
     db.write(|tx| tx.put(b"t", b"after", b"1")).expect("the session was recovered");
     assert_eq!((get(&db, b"x"), get(&db, b"after")), (None, Some(b"1".to_vec())));
     drop(unit);
@@ -333,7 +333,7 @@ fn a_unit_whose_session_was_recovered_before_it_writes_is_refused_as_expired() {
     })
     .join()
     .expect("the other thread ends");
-    assert_eq!(unit.write(|tx| tx.put(b"t", b"x", b"1")), Err(Error::Kernel(hardwood_kernel::commit::Error::Expired)));
+    assert_eq!(unit.write(|tx| tx.put(b"t", b"x", b"1")), Err(Error::Expired));
     db.write(|tx| tx.put(b"t", b"after", b"1")).expect("it attaches again");
     assert_eq!((get(&db, b"x"), get(&db, b"b"), get(&db, b"after")), (None, Some(b"2".to_vec()), Some(b"1".to_vec())));
     drop(unit);

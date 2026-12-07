@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use hardwood::{Db, Error};
 use hardwood_kernel::commit;
 use hardwood_kernel::lockfile::LEASES;
-use hardwood_kernel::tree;
 
 type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -94,7 +93,7 @@ fn a_load_is_planted_in_place_of_a_tree_there_in_one_write() {
     let new = rows(3, 5000);
     let loaded = loaded(&db, &new);
     let refused = db.write(|tx| tx.plant(b"t", &loaded));
-    assert_eq!(refused.map(|_| ()), Err(Error::Tree(tree::Error::TreeThere)));
+    assert_eq!(refused.map(|_| ()), Err(Error::TreeThere));
     assert!(read(&db, b"t") == old, "refused, it is as it was");
     db.write(|tx| {
         tx.drop_tree(b"t")?;
@@ -103,7 +102,7 @@ fn a_load_is_planted_in_place_of_a_tree_there_in_one_write() {
     .expect("it is planted in its place");
     assert!(read(&db, b"t") == new);
     let again = db.write(|tx| tx.plant(b"u", &loaded));
-    assert_eq!(again.map(|_| ()), Err(Error::Kernel(commit::Error::NotLeased)), "planted once");
+    assert_eq!(again.map(|_| ()), Err(Error::from(commit::Error::NotLeased)), "planted once");
     let nothing = db.load().seal().expect("it is sealed");
     assert_eq!(nothing.count(), 0);
     db.write(|tx| tx.plant(b"empty", &nothing)).expect("an empty tree is made");
@@ -119,8 +118,8 @@ fn a_key_out_of_order_is_refused_and_the_load_goes_on() {
     let db = Db::open(&dir).expect("it opens");
     let mut loading = db.load();
     loading.put(b"b", b"1").expect("it is given");
-    assert_eq!(loading.put(b"a", b"2"), Err(Error::Tree(tree::Error::OutOfOrder)));
-    assert_eq!(loading.put(b"b", b"2"), Err(Error::Tree(tree::Error::OutOfOrder)));
+    assert_eq!(loading.put(b"a", b"2"), Err(Error::OutOfOrder));
+    assert_eq!(loading.put(b"b", b"2"), Err(Error::OutOfOrder));
     loading.put(b"c", b"3").expect("it is given");
     let loaded = loading.seal().expect("it is sealed");
     db.write(|tx| tx.plant(b"t", &loaded)).expect("it is planted");
@@ -200,7 +199,7 @@ fn a_restore_of_more_trees_than_there_are_leases_is_planted_in_one_write() {
         })
         .expect("it is sealed");
     let later = db.write(|tx| tx.plant(b"later", &kept));
-    assert_eq!(later.map(|_| ()), Err(Error::Kernel(commit::Error::NotLeased)), "planted by the next write");
+    assert_eq!(later.map(|_| ()), Err(Error::from(commit::Error::NotLeased)), "planted by the next write");
     drop(db);
     let db = Db::open(&dir).expect("it opens again");
     assert!(names.iter().zip(&given).all(|(name, rows)| read(&db, name) == *rows), "once opened again");
