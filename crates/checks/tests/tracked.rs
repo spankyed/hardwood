@@ -21,6 +21,7 @@ use hardwood_format::seq::Seq;
 use hardwood_kernel::tracked::{self, Ranges};
 use hardwood_kernel::tree;
 use hardwood_reference::{Answer, At, Op, Range, Reference};
+use hardwood_sim::Call;
 
 /// The read `op` asks, asked of the newest commit; nothing for an operation that is not a read.
 fn of_the_newest(op: &Op) -> Option<Op> {
@@ -118,6 +119,8 @@ struct Seen {
     unchanged_among_changes: u64,
     /// A range the kernel said may have changed.
     may_have: u64,
+    /// A commit refused partway through a write, with the write going on and committed after.
+    refused_then_written_on: u64,
 }
 
 const WATCHED: usize = 24;
@@ -243,6 +246,30 @@ impl Run<'_> {
         }
     }
 
+    /// The open write's commit refused at its first write to the file, which is after it has joined what it left
+    /// small, and the write left open to go on: the tree's contract has the write as it was, to be committed again
+    /// or given up, though the door gives it up. A write with nothing to write is committed, as both are told.
+    fn refused_commit(&mut self, step: &str) {
+        let seed = self.seed;
+        let done = self.kernel.db().done().map(<[tree::Done]>::to_vec);
+        let db = self.kernel.db_mut();
+        db.store_mut().file_mut().refuse_next(Call::Write);
+        let made = db.commit();
+        db.store_mut().file_mut().refuse_no_more();
+        match made {
+            Err(_) => self.seen.refused_then_written_on += 1,
+            Ok(_) => {
+                assert!(
+                    matches!(self.reference.ask(&Op::Commit), Answer::Committed(_)),
+                    "seed {seed}, {step}: the reference commits"
+                );
+                let done = done.unwrap_or_else(|failed| panic!("seed {seed}, {step}: {failed:?}"));
+                self.committed(&done, &[], step);
+                self.ask(&Op::Begin, step);
+            }
+        }
+    }
+
     /// A commit aimed at what one watched read answered: its last and first keys put again or taken away, the
     /// key it found, the ends of its range, or its tree swapped, named again, dropped or made. Say what it did, and
     /// the keys it changed.
@@ -282,7 +309,35 @@ impl Run<'_> {
         }
         let mut ops = vec![Op::Begin];
         let mut aimed = Vec::new();
-        match self.drawn.below(7) {
+        // Where in the write a commit is refused, if one is: what it joined stays in memory, and the write goes on.
+        let mut refused_at = None;
+        match self.drawn.below(8) {
+            // Keys before the range taken away, so that what holds them is left small and joined to what is beside
+            // it, the commit refused once it has joined, and then the range cut out: asked after of the range.
+            7 => {
+                let before: Vec<Vec<u8>> = rows
+                    .get(&tree)
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, _)| key.clone())
+                    .filter(|key| match &range.0 {
+                        Bound::Included(start) | Bound::Excluded(start) => key < start,
+                        Bound::Unbounded => false,
+                    })
+                    .collect();
+                if let (Some(first), Bound::Included(start) | Bound::Excluded(start)) = (
+                    before.len().checked_sub(1 + self.drawn.below(300) as usize).and_then(|at| before.get(at)),
+                    &range.0,
+                ) {
+                    ops.push(Op::DeleteRange {
+                        tree: tree.clone(),
+                        range: (Bound::Included(first.clone()), Bound::Excluded(start.clone())),
+                    });
+                }
+                refused_at = Some(ops.len());
+                aimed.push((tree.clone(), range.clone()));
+                ops.push(Op::DeleteRange { tree: tree.clone(), range: range.clone() });
+            }
             // Every key of its range taken away, whole leaves with them where the range is wide: asked after of
             // the range, and of a few keys inside it, whose leaves may be gone and their neighbours' intervals moved.
             2 => {
@@ -341,8 +396,14 @@ impl Run<'_> {
             }
         }
         ops.push(Op::Commit);
+        if refused_at.is_none() && ops.len() > 2 && self.drawn.once_in(4) {
+            refused_at = Some(1 + self.drawn.below(ops.len() as u64 - 1) as usize);
+        }
         let mut done = None;
-        for op in &ops {
+        for (nth, op) in ops.iter().enumerate() {
+            if refused_at == Some(nth) {
+                self.refused_commit(step);
+            }
             let (_, did) = self.ask(op, step);
             done = done.or(did);
         }
@@ -391,6 +452,7 @@ fn a_read_whose_answer_a_commit_changed_recorded_what_it_changed_and_a_stamp_hid
     assert!(seen.changed > 1_000, "{seen:?}");
     assert!(seen.unchanged > 1_000 && seen.unchanged_among_changes > 500, "{seen:?}");
     assert!(seen.may_have > 1_000, "{seen:?}");
+    assert!(seen.refused_then_written_on > 500, "{seen:?}");
 }
 
 /// Hundreds of trees, so that the catalog is a tree that splits, and a listing of the trees, and a tree made, dropped

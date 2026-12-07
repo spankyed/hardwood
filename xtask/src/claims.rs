@@ -87,6 +87,13 @@ const CLAIMS: &[Claim] = &[
         &[by(0, Model), by(3, Sim)],
     ),
     claim(
+        "stamp.yes-is-owed",
+        "Where `changed_since(range, S)` says yes, the range meets a leaf written since S, or an entry whose keys \
+         changed since S: by a split, a neighbour removed or cut out, a join written as one \
+         page, or a root swapped or giving way.",
+        &[by(5, Model), by(5, Sim)],
+    ),
+    claim(
         "checkpoint.stalled-blocks-none",
         "A checkpointer stalled or dead at any step keeps no other process from checkpointing.",
         &[by(0, Model), by(2, Sim)],
@@ -376,6 +383,13 @@ const CLAIMS: &[Claim] = &[
         "A consumer reading the journal after its cursor is given every commit after it, or is told the journal no \
          longer holds them; none processes a commit twice; and one whose cursor is within the cap is never told so.",
         &[by(3, Model), by(3, Sim)],
+    ),
+    claim(
+        "unit.reads-hold",
+        "A unit held across calls becomes a write only if no commit since its snapshot changed what it read, by the \
+         journal while it holds those commits and by stamps after; a unit whose snapshot expired reads nothing more; a \
+         second unit of a thread that writes while the first holds the writer is refused; and one dropped is given up.",
+        &[by(5, Model), by(5, Sim)],
     ),
     // Big values and derived trees.
     Claim {

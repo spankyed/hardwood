@@ -33,18 +33,23 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
+use hardwood_format::Malformed;
 use hardwood_format::file::{Database, Header};
 use hardwood_format::leaf::{Limits, Spill};
 pub use hardwood_format::seq::Seq;
 pub use hardwood_kernel::commit::Durability;
-use hardwood_kernel::commit::{self, Hold, Lease};
+use hardwood_kernel::commit::{self, Hold, Lease, Reader};
 use hardwood_kernel::journal::LEAST;
+use hardwood_kernel::store;
+use hardwood_kernel::system::Fault;
 pub use hardwood_kernel::tracked::Ranges;
 use hardwood_kernel::tree::{self, At, Db as Tree};
 use hardwood_sys::{Directory, Handle};
 
-/// Why something was not done.
+/// Why something was not done: a variant for each refusal a caller acts on, and [`Error::Other`] for the rest, which
+/// says what it was and is not matched further. More may be added.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// A tree's name begins with a zero byte, which is the kernel's own.
     Reserved,
@@ -58,13 +63,41 @@ pub enum Error {
         /// Which.
         seq: Seq,
     },
-    /// What the tree refused, or could not read.
-    Tree(tree::Error),
-    /// What the kernel refused: a commit whose outcome is unknown, a value too large, a database that does not
-    /// verify, a session that could not be recovered.
-    Kernel(commit::Error),
+    /// A commit whose outcome is unknown: its record may or may not be in the journal, and the session ended. Whether
+    /// it was made is answered once the session is recovered, by asking whether it is durable ([`Db::durable`]).
+    Unknown,
+    /// Every lease is taken, by values staged and trees loaded aside and not yet linked or planted: one is to be
+    /// linked, planted or let go first.
+    NoLease,
+    /// A write did an operation no record of the journal holds. Nothing was committed.
+    TooLarge,
+    /// A tree is already there under the name a tree was to be made or planted at.
+    TreeThere,
+    /// A row given to a load is not past the last one given. Nothing of it is taken.
+    OutOfOrder,
+    /// The snapshot a read or a unit was of has expired: a writer or a recovery took its slot back. The unit is
+    /// ended, and the caller begins again.
+    Expired,
+    /// The session failed and the door could not recover it, after trying: the database is to be opened again.
+    Poisoned,
+    /// The file is not a data file of hardwood's: an open makes nothing over it.
+    NotHardwood,
+    /// The file is a data file of a version this build does not read.
+    UnknownVersion {
+        /// Its version.
+        version: u32,
+    },
+    /// The file is hardwood's and is not whole: a page cut short or not what its parent says, a checksum that is
+    /// not of its bytes, a length that is not of whole pages. Nothing more is read from it. Its text says what was
+    /// found: which page, and what was wrong with it.
+    Damaged(Refused),
+    /// The file has no room to grow: the system has none left for it, or it would pass the most pages a page number
+    /// reaches. The caller frees room or writes less.
+    Full,
     /// The system refused, as its error says.
     Io(std::io::ErrorKind),
+    /// What else the kernel refused, which a caller does not tell apart: what it was is in its text.
+    Other(Refused),
     /// A staged value given more bytes than it was staged with, or sealed with fewer. Nothing of the call is done.
     Length {
         /// How long it was staged as.
@@ -72,6 +105,12 @@ pub enum Error {
         /// How many bytes it would have, or has.
         written: u64,
     },
+    /// A unit's first write found that a commit since its snapshot changed what it read ([`Db::begin`]). The unit is
+    /// given up, and the caller begins again.
+    Changed,
+    /// A write would begin while a unit of this database holds the writer: it would wait on a lock its own thread
+    /// holds. Nothing of the call is done.
+    WriteOpen,
 }
 
 impl fmt::Display for Error {
@@ -80,29 +119,97 @@ impl fmt::Display for Error {
             Error::Reserved => write!(f, "a tree's name begins with a zero byte, which is the kernel's own"),
             Error::CursorMoved => write!(f, "a consumer's cursor is not where it was read"),
             Error::NotInHistory { seq } => write!(f, "commit {seq:?} is not of the history the write builds on"),
-            Error::Tree(error) => write!(f, "{error:?}"),
-            Error::Kernel(error) => write!(f, "{error}"),
+            Error::Unknown => write!(f, "the commit's outcome is unknown until the session is recovered"),
+            Error::NoLease => write!(f, "every lease is taken"),
+            Error::TooLarge => write!(f, "an operation no record holds"),
+            Error::TreeThere => write!(f, "a tree is already there under that name"),
+            Error::OutOfOrder => write!(f, "a row not past the last one given"),
+            Error::Expired => write!(f, "the snapshot expired"),
+            Error::Poisoned => write!(f, "the session failed and could not be recovered"),
+            Error::NotHardwood => write!(f, "the file is not a data file of hardwood's"),
+            Error::UnknownVersion { version } => {
+                write!(f, "the file is of version {version}, which this build does not read")
+            }
+            Error::Damaged(found) => write!(f, "the file is damaged: {found}"),
+            Error::Full => write!(f, "the file has no room to grow"),
             Error::Io(kind) => write!(f, "{kind}"),
+            Error::Other(refused) => write!(f, "{refused}"),
             Error::Length { staged, written } => write!(f, "a value staged as {staged} bytes would have {written}"),
+            Error::Changed => write!(f, "a commit since the unit's snapshot changed what it read"),
+            Error::WriteOpen => write!(f, "a unit of this database holds the writer"),
         }
     }
 }
 
 impl std::error::Error for Error {}
 
+/// What the kernel said, held for its text: what it refused that the door's [`Error`] does not tell apart, or what it
+/// found damaged. The kernel's own errors are not the door's, so a variant the kernel adds is not one of the door's.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Refused(commit::Error);
+
+impl fmt::Debug for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 impl From<tree::Error> for Error {
     fn from(error: tree::Error) -> Error {
         match error {
             tree::Error::CursorMoved => Error::CursorMoved,
             tree::Error::NotInHistory { seq } => Error::NotInHistory { seq },
-            error => Error::Tree(error),
+            tree::Error::WriteOpen => Error::WriteOpen,
+            tree::Error::TreeThere => Error::TreeThere,
+            tree::Error::OutOfOrder => Error::OutOfOrder,
+            tree::Error::Store(store) => stored(store),
+            error => Error::Other(Refused(commit::Error::Tree(error))),
         }
+    }
+}
+
+/// What the page store refused, as the door has it: what an open found, a file damaged, or the system.
+fn stored(error: store::Error) -> Error {
+    match error {
+        store::Error::NotADatabase(Malformed::NotADataFile) => Error::NotHardwood,
+        store::Error::NotADatabase(Malformed::UnknownVersion(version)) => Error::UnknownVersion { version },
+        found @ (store::Error::NotADatabase(_)
+        | store::Error::Ragged { .. }
+        | store::Error::Damaged { .. }
+        | store::Error::NotTheChild { .. }
+        | store::Error::Poisoned) => Error::Damaged(Refused(commit::Error::Tree(tree::Error::Store(found)))),
+        store::Error::System(fault) => faulted(fault),
+        error => Error::Other(Refused(commit::Error::Tree(tree::Error::Store(error)))),
+    }
+}
+
+/// What the system refused, as the door has it: an error of the system's by its kind.
+fn faulted(fault: Fault) -> Error {
+    match fault {
+        Fault::Io(code) => Error::Io(std::io::Error::from_raw_os_error(code).kind()),
+        Fault::Full => Error::Full,
+        fault => Error::Other(Refused(commit::Error::System(fault))),
     }
 }
 
 impl From<commit::Error> for Error {
     fn from(error: commit::Error) -> Error {
-        Error::Kernel(error)
+        match error {
+            commit::Error::Tree(error) => error.into(),
+            commit::Error::System(fault) => faulted(fault),
+            commit::Error::Unknown => Error::Unknown,
+            commit::Error::NoLease => Error::NoLease,
+            commit::Error::TooLarge => Error::TooLarge,
+            commit::Error::Expired => Error::Expired,
+            commit::Error::Poisoned => Error::Poisoned,
+            error => Error::Other(Refused(error)),
+        }
     }
 }
 
@@ -193,7 +300,7 @@ impl Tx<'_> {
     /// length is put: one longer than a journal record holds (about 1 MiB) is written now into pages of the write's
     /// own, synced and read back, and its commit's record names where it lies, as a staged value's does ([`Tx::link`]),
     /// leasing nothing. A sync that fails then ends the session, as any failed sync of the data file does: the write
-    /// is refused [`commit::Error::Poisoned`] whatever its closure answers.
+    /// is refused [`Error::Poisoned`] whatever its closure answers.
     ///
     /// # Errors
     ///
@@ -232,7 +339,7 @@ impl Tx<'_> {
     ///
     /// # Errors
     ///
-    /// As [`Tx::put`]. The commit is refused with [`commit::Error::NotLeased`] if the value was linked before.
+    /// As [`Tx::put`]. The commit is refused with [`Error::Other`] if the value was linked before.
     pub fn link(&mut self, tree: &[u8], key: &[u8], sealed: &Sealed) -> Result<bool, Error> {
         named(tree)?;
         match &sealed.value {
@@ -260,8 +367,8 @@ impl Tx<'_> {
     ///
     /// # Errors
     ///
-    /// As [`Tx::put`], and [`tree::Error::TreeThere`] as [`Error::Tree`] if a tree has the name. The commit is refused
-    /// with [`commit::Error::NotLeased`] if the load was planted before, or built inside another write.
+    /// As [`Tx::put`], and [`Error::TreeThere`] if a tree has the name. The commit is refused
+    /// with [`Error::Other`] if the load was planted before, or built inside another write.
     pub fn plant(&mut self, tree: &[u8], loaded: &Loaded) -> Result<(), Error> {
         named(tree)?;
         match &loaded.planted {
@@ -416,6 +523,18 @@ impl Tx<'_> {
         Ok(self.tree.seq(At::Newest)?)
     }
 
+    /// The number this write commits as, if it commits: given as it began, under the writer lock. A number worked out
+    /// from one read before the write is not it: another process may commit between, and at the end of an epoch the
+    /// one after has no place, the next epoch's own commit coming before this one. A row that says which commit wrote
+    /// it puts this, as a key with [`Seq::to_be_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// What the tree refuses.
+    pub fn seq(&self) -> Result<Seq, Error> {
+        Ok(self.tree.seq(At::Writing)?)
+    }
+
     /// A nested unit: what `unit` does is kept if it answers `Ok`, and undone if it answers `Err`, and the write
     /// goes on either way. Units nest as deep as the caller nests them.
     ///
@@ -437,14 +556,28 @@ impl Tx<'_> {
     }
 }
 
-/// One snapshot, as the closure given to [`Db::read`] has it.
+/// One snapshot, as the closure given to [`Db::read`] has it: or what a unit reads ([`Unit::read`]), which once it
+/// writes is its write.
 pub struct Snap<'r> {
     tree: &'r mut Tree<Handle>,
     /// How many pages its tree had read from the file when the closure was given it.
     from: u64,
+    /// What it reads: the newest commit its tree has, or the write that is open.
+    at: At,
 }
 
 impl Snap<'_> {
+    /// The commit this snapshot is of: what [`Db::read`] answers with once the closure returns, given inside it. Of a
+    /// unit that has written, it reads its write, and this is the number the write commits as if it commits, as
+    /// [`Tx::seq`] says: a write that changes nothing commits nothing.
+    ///
+    /// # Errors
+    ///
+    /// What the tree refuses.
+    pub fn seq(&self) -> Result<Seq, Error> {
+        Ok(self.tree.seq(self.at)?)
+    }
+
     /// How many pages this snapshot has read from the file since the closure was given it: a page it had in memory
     /// already is not one. A count, an offset and the row at an offset each read as many as the tree is high, or
     /// fewer; a scan reads every page it passes.
@@ -459,7 +592,7 @@ impl Snap<'_> {
     ///
     /// [`Error::Reserved`], and what the tree refuses.
     pub fn get(&mut self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        get(self.tree, At::Newest, tree, key)
+        get(self.tree, self.at, tree, key)
     }
 
     /// The rows of `tree` in `range`, in order or the reverse, at most `limit` of them.
@@ -474,7 +607,7 @@ impl Snap<'_> {
         reverse: bool,
         limit: usize,
     ) -> Result<Vec<Row>, Error> {
-        scan(self.tree, At::Newest, tree, range, reverse, limit)
+        scan(self.tree, self.at, tree, range, reverse, limit)
     }
 
     /// The commit that made `tree`, if it is there: what an index is known by. As [`Tx::made`].
@@ -484,7 +617,7 @@ impl Snap<'_> {
     /// As [`Snap::get`].
     pub fn made(&mut self, tree: &[u8]) -> Result<Option<Seq>, Error> {
         named(tree)?;
-        Ok(self.tree.made(At::Newest, tree)?)
+        Ok(self.tree.made(self.at, tree)?)
     }
 
     /// How many keys `tree` has: a seek, not a walk.
@@ -502,7 +635,7 @@ impl Snap<'_> {
     ///
     /// As [`Snap::get`].
     pub fn count_in(&mut self, tree: &[u8], range: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> Result<u64, Error> {
-        count_in(self.tree, At::Newest, tree, range)
+        count_in(self.tree, self.at, tree, range)
     }
 
     /// How many keys of `tree` are before `key`: its offset.
@@ -511,11 +644,12 @@ impl Snap<'_> {
     ///
     /// As [`Snap::get`].
     pub fn rank(&mut self, tree: &[u8], key: &[u8]) -> Result<u64, Error> {
-        rank(self.tree, At::Newest, tree, key)
+        rank(self.tree, self.at, tree, key)
     }
 
     /// Whether the keys of `tree` in `range` may hold other than they held as of commit `since`, by the stamps:
-    /// no only where they cannot. A watch that fell behind the journal asks this of each of its ranges.
+    /// no only where they cannot. A watch that fell behind the journal asks this of each of its ranges. A tree that
+    /// is not there, or holds nothing, is answered by its name, as [`Snap::names_changed_since`] answers one.
     ///
     /// # Errors
     ///
@@ -527,7 +661,18 @@ impl Snap<'_> {
         since: Seq,
     ) -> Result<bool, Error> {
         named(tree)?;
-        Ok(self.tree.changed_since(At::Newest, tree, range, since)?)
+        Ok(self.tree.changed_since(self.at, tree, range, since)?)
+    }
+
+    /// Whether the trees named in `names` may be other than they were as of commit `since`, by the stamps: there or
+    /// not, which tree, and what each holds. No only where they cannot. A watch that read names ([`Ranges::of_catalog`]),
+    /// listing the trees among them, and fell behind the journal asks this of each range of them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Snap::get`].
+    pub fn names_changed_since(&mut self, names: &(Bound<Vec<u8>>, Bound<Vec<u8>>), since: Seq) -> Result<bool, Error> {
+        Ok(self.tree.names_changed_since(self.at, names, since)?)
     }
 
     /// The feed consumer `name`'s cursor: the last commit it processed, if it has one.
@@ -536,7 +681,7 @@ impl Snap<'_> {
     ///
     /// What the tree refuses.
     pub fn cursor(&mut self, name: &[u8]) -> Result<Option<Seq>, Error> {
-        let cursors = self.tree.cursors(At::Newest)?;
+        let cursors = self.tree.cursors(self.at)?;
         Ok(cursors.into_iter().find(|(held, _)| held == name).map(|(_, seq)| seq))
     }
 
@@ -546,8 +691,284 @@ impl Snap<'_> {
     ///
     /// As [`Snap::get`].
     pub fn select(&mut self, tree: &[u8], n: u64) -> Result<Option<Row>, Error> {
-        select(self.tree, At::Newest, tree, n)
+        select(self.tree, self.at, tree, n)
     }
+}
+
+/// A unit the caller holds ([`Db::begin`]): one tracked snapshot read without the writer, which becomes a write at its
+/// first write, and is committed or given up by the caller. One dropped with neither is given up.
+pub struct Unit<'d> {
+    db: &'d Db,
+    is: Is,
+}
+
+/// Where a unit is.
+enum Is {
+    /// Reading at its snapshot, its reads tracked; and how many marks were set before it wrote, which are marks at
+    /// its first write.
+    Reading { reader: Box<Reader<Directory>>, marks: usize },
+    /// A write, holding the writer.
+    Writing,
+    /// Committed, given up, or refused.
+    Ended,
+}
+
+impl fmt::Debug for Unit<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let is = match &self.is {
+            Is::Reading { reader, .. } => format!("reading at {:?}", reader.seq()),
+            Is::Writing => "writing".to_owned(),
+            Is::Ended => "ended".to_owned(),
+        };
+        f.debug_struct("Unit").field("is", &is).finish_non_exhaustive()
+    }
+}
+
+impl Unit<'_> {
+    /// Read: at the unit's snapshot until it writes, and from then what its write holds, what it wrote included.
+    /// Before it writes, each range read is recorded, to be checked at its first write.
+    ///
+    /// # Errors
+    ///
+    /// What `read` answered; [`Error::Expired`] if the snapshot expired, and the unit is
+    /// then ended; and what the kernel refused.
+    pub fn read<T, E: From<Error>>(&mut self, read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>) -> Result<T, E> {
+        match &mut self.is {
+            Is::Reading { reader, .. } => {
+                let mut failed = None;
+                let answer = reader.read(|tree| {
+                    let from = tree.store().pages_read();
+                    read(&mut Snap { tree, from, at: At::Newest }).map_err(|error| {
+                        failed = Some(error);
+                        tree::Error::NoWrite
+                    })
+                });
+                match answer {
+                    Ok(answer) => Ok(answer),
+                    // Expired, what it read may be of pages used again, and what the caller made of them is not
+                    // answered: the unit is ended, and begun again.
+                    Err(commit::Error::Expired) => {
+                        self.is = Is::Ended;
+                        Err(E::from(Error::Expired))
+                    }
+                    Err(refused) => Err(failed.unwrap_or_else(|| E::from(refused.into()))),
+                }
+            }
+            Is::Writing => {
+                let mut hold = self.db.inner.hold.borrow_mut();
+                let tree = hold.tree();
+                let from = tree.store().pages_read();
+                read(&mut Snap { tree, from, at: At::Writing })
+            }
+            Is::Ended => Err(E::from(Error::from(tree::Error::NoWrite))),
+        }
+    }
+
+    /// Write: what `write` does is done in the unit's write, begun here if it is its first. A unit's first write takes
+    /// the writer, and is refused if a commit since its snapshot changed what it read: by the journal's ranges while
+    /// the journal holds every commit since, and by stamps once it does not. An error from `write` leaves the unit as
+    /// it is, what `write` did before it kept: a caller that minds sets a mark first ([`Unit::savepoint`]).
+    ///
+    /// # Errors
+    ///
+    /// What `write` answered. At the unit's first write, and then the unit is ended: [`Error::Changed`];
+    /// [`Error::Expired`] if its snapshot expired, or a recovery ran since it began;
+    /// [`Error::WriteOpen`] if another unit of this database holds the writer; and what the kernel refused.
+    pub fn write<T, E: From<Error>>(&mut self, write: impl FnOnce(&mut Tx<'_>) -> Result<T, E>) -> Result<T, E> {
+        self.writing().map_err(E::from)?;
+        let mut hold = self.db.inner.hold.borrow_mut();
+        write(&mut Tx { tree: hold.tree() })
+    }
+
+    /// Set a mark, and say its number: what is done after it is undone by [`Unit::rollback`] to it. One set before the
+    /// unit writes is a mark at its first write.
+    ///
+    /// # Errors
+    ///
+    /// What the tree refuses, and [`Error::Other`] if the unit has ended.
+    pub fn savepoint(&mut self) -> Result<usize, Error> {
+        match &mut self.is {
+            Is::Reading { marks, .. } => {
+                *marks += 1;
+                Ok(*marks)
+            }
+            Is::Writing => Ok(self.db.inner.hold.borrow_mut().tree().savepoint()?),
+            Is::Ended => Err(Error::from(tree::Error::NoWrite)),
+        }
+    }
+
+    /// Undo what was done since `mark` was set, and take it and every later mark away.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Other`] if it was never set or has been taken away, and what the tree
+    /// refuses.
+    pub fn rollback(&mut self, mark: usize) -> Result<(), Error> {
+        self.unmark(mark, true)
+    }
+
+    /// Take `mark` and every later one away, and keep what was done since.
+    ///
+    /// # Errors
+    ///
+    /// As [`Unit::rollback`].
+    pub fn release(&mut self, mark: usize) -> Result<(), Error> {
+        self.unmark(mark, false)
+    }
+
+    fn unmark(&mut self, mark: usize, back: bool) -> Result<(), Error> {
+        match &mut self.is {
+            Is::Reading { marks, .. } if (1..=*marks).contains(&mark) => {
+                *marks = mark - 1;
+                Ok(())
+            }
+            Is::Reading { .. } => Err(Error::from(tree::Error::NoSuchMark)),
+            Is::Writing => {
+                let mut hold = self.db.inner.hold.borrow_mut();
+                let tree = hold.tree();
+                if back {
+                    tree.rollback(mark)?
+                } else {
+                    tree.release(mark)?
+                }
+                Ok(())
+            }
+            Is::Ended => Err(Error::from(tree::Error::NoWrite)),
+        }
+    }
+
+    /// Commit what the unit wrote, and answer with its commit. A unit that never wrote commits nothing, and answers
+    /// with the commit it read: what it read was of that one. One that wrote and rolled back all it did commits
+    /// nothing either, and answers with the commit it took the writer at, which its reads after were of.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::write`] after its closure; [`Error::Other`] if the unit has ended.
+    pub fn commit(mut self) -> Result<Commit, Error> {
+        match core::mem::replace(&mut self.is, Is::Ended) {
+            Is::Reading { reader, .. } => Ok(Commit { seq: reader.seq() }),
+            Is::Writing => {
+                let committed = self.db.inner.hold.borrow_mut().commit();
+                let seq = committed?;
+                self.db.committed_by_this_thread();
+                Ok(Commit { seq })
+            }
+            Is::Ended => Err(Error::from(tree::Error::NoWrite)),
+        }
+    }
+
+    /// Give the unit up: nothing it wrote is committed, and the writer is let go.
+    ///
+    /// # Errors
+    ///
+    /// What the kernel refused of giving it up, as [`Error::Poisoned`] if a sync of what a load inside it filled
+    /// failed. It is given up all the same.
+    pub fn abort(mut self) -> Result<(), Error> {
+        match core::mem::replace(&mut self.is, Is::Ended) {
+            Is::Writing => Ok(self.db.inner.hold.borrow_mut().give_up()?),
+            _ => Ok(()),
+        }
+    }
+
+    /// Become a write, if the unit is not one yet: take the writer, and check what was read against the commits since.
+    fn writing(&mut self) -> Result<(), Error> {
+        match &self.is {
+            Is::Writing => return Ok(()),
+            Is::Ended => return Err(Error::from(tree::Error::NoWrite)),
+            Is::Reading { .. } => {}
+        }
+        let Is::Reading { mut reader, marks } = core::mem::replace(&mut self.is, Is::Ended) else {
+            unreachable!("a unit reading was matched")
+        };
+        let mut hold = self.db.inner.hold.borrow_mut();
+        if let Err(refused) = hold.begin() {
+            return Err(match refused {
+                // A recovery to be run expires its snapshot, as one since the unit began does. The next call mends it.
+                commit::Error::Poisoned => Error::Expired,
+                refused => refused.into(),
+            });
+        }
+        // What it read was of its snapshot only if the slot holds it still; with the writer held, no look expires it
+        // after this.
+        let read = match reader.read(|tree| Ok(tree.tracked().unwrap_or_default())) {
+            Ok(read) => read,
+            Err(refused) => {
+                let _ = hold.give_up();
+                return Err(refused.into());
+            }
+        };
+        let since = reader.seq();
+        drop(reader);
+        let changed = match hold.changes(since) {
+            Ok(Some(commits)) => Ok(commits.iter().any(|(_, changed)| read.meets(changed))),
+            Ok(None) => changed_by_stamps(hold.tree(), &read, since),
+            Err(refused) => Err(refused.into()),
+        };
+        let refused = match changed {
+            Ok(false) => (0..marks).try_for_each(|_| hold.tree().savepoint().map(|_| ())).err().map(Error::from),
+            Ok(true) => Some(Error::Changed),
+            Err(refused) => Some(refused),
+        };
+        if let Some(refused) = refused {
+            let _ = hold.give_up();
+            return Err(refused);
+        }
+        self.is = Is::Writing;
+        Ok(())
+    }
+}
+
+impl Drop for Unit<'_> {
+    /// A unit dropped while it writes is given up; one dropped as its thread unwinds is let go of as a write that
+    /// panicked is, for the next writer to mend.
+    fn drop(&mut self) {
+        if matches!(self.is, Is::Writing) {
+            // Nothing else holds the kernel: one unit writes at a time, every borrow of it ends before the caller's
+            // code runs but inside this unit's own calls, which borrow the unit, and as a thread unwinds out of one of
+            // them its borrow is dropped before the unit is. A change that breaks this would leave the writer held.
+            let Ok(mut hold) = self.db.inner.hold.try_borrow_mut() else {
+                if cfg!(debug_assertions) {
+                    unreachable!("a unit that writes is dropped while the kernel is borrowed");
+                }
+                return;
+            };
+            if std::thread::panicking() {
+                hold.abandon();
+            } else {
+                let _ = hold.give_up();
+            }
+        }
+    }
+}
+
+/// Whether the stamps say a commit after `since` may have changed what `read` holds: each range of each tree it read,
+/// and of a name it read whose tree's keys it did not, the whole tree. A read of the names in a range has no stamp,
+/// and is answered changed.
+fn changed_by_stamps(tree: &mut Tree<Handle>, read: &Ranges, since: Seq) -> Result<bool, Error> {
+    let trees: Vec<&[u8]> = read.of_trees().map(|(name, _)| name).collect();
+    for (name, ranges) in read.of_trees() {
+        for range in ranges {
+            match tree.changed_since(At::Newest, name, range, since) {
+                Ok(false) => {}
+                Ok(true) | Err(tree::Error::NoSuchTree) => return Ok(true),
+                Err(refused) => return Err(refused.into()),
+            }
+        }
+    }
+    for names in read.of_catalog() {
+        // A tree whose keys were read is answered by them: its root says when it was made, swapped or named again,
+        // and its name's entry, which every commit that changes it writes, would be changed by any key.
+        if let (Bound::Included(name), Bound::Included(end)) = names
+            && name == end
+            && trees.contains(&name.as_slice())
+        {
+            continue;
+        }
+        if tree.names_changed_since(At::Newest, names, since)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A database, as this thread has it open.
@@ -627,9 +1048,11 @@ fn drawn() -> Database {
 
 /// This process attached to the database in `dir`: made if there is none, joined or recovered if there is.
 fn attach(dir: &Path) -> Result<Hold<Directory>, Error> {
+    // The header's bytes alone, and not the whole file, which may be large.
     let header = |dir: &Path| -> Option<Header> {
-        let bytes = std::fs::read(dir.join("data")).ok()?;
-        Header::from_bytes(bytes.get(..Header::BYTES)?).ok()
+        let mut bytes = [0; Header::BYTES];
+        std::io::Read::read_exact(&mut std::fs::File::open(dir.join("data")).ok()?, &mut bytes).ok()?;
+        Header::from_bytes(&bytes).ok()
     };
     if let Some(header) = header(dir) {
         return Ok(Hold::open(Directory::open(dir)?, header.database(), LEAST)?);
@@ -692,12 +1115,13 @@ impl Db {
                 *hold = attach(&self.inner.dir)?;
                 Ok(())
             }
-            other => Err(Error::Kernel(*other)),
+            other => Err((*other).into()),
         }
     }
 
     /// One commit of what `write` does, answered with what it answered. An error from `write` gives the write
-    /// up, and is answered as it is.
+    /// up, and is answered as it is. A write that did nothing, or rolled back all it did, commits nothing: it is
+    /// answered with the newest commit, which it read, and takes no number, appends no record and wakes nobody.
     ///
     /// A session that needs it is recovered first, and the recovery may lose commits that were not durable. What the
     /// caller read outside `write` may have been of one, and a caller that minds asks of it inside ([`Tx::holds`]).
@@ -707,35 +1131,85 @@ impl Db {
     /// What `write` answered; and what the kernel refused, after recovering a poisoned session and attaching
     /// again an expired process.
     pub fn write<T, E: From<Error>>(&self, write: impl FnOnce(&mut Tx<'_>) -> Result<T, E>) -> Result<(T, Commit), E> {
-        let mut write = Some(write);
-        for _ in 0..AGAIN {
-            let mut failed = None;
-            let made = self.inner.hold.borrow_mut().transact(|tree| {
-                let write = write.take().expect("the write runs once");
-                write(&mut Tx { tree }).map_err(|error| {
-                    failed = Some(error);
-                    // The kernel is told only that the write is given up; what the caller said is kept here.
-                    tree::Error::NoWrite
-                })
-            });
-            match made {
-                Ok((seq, answer)) => {
-                    self.inner.wrote.set(true);
-                    // Backpressure (`docs/design.md`): a checkpoint forced once the journal or the pages waiting
-                    // pass a bound, in the write that passed it. The commit is made whatever it answers, so what it
-                    // was refused with is kept to be asked for.
-                    let mut hold = self.inner.hold.borrow_mut();
-                    if hold.wants_checkpoint() {
-                        *self.inner.checkpoint_failed.borrow_mut() = hold.checkpoint().err().map(Error::from);
-                    }
-                    return Ok((answer, Commit { seq }));
-                }
-                Err(_) if failed.is_some() => return Err(failed.expect("it failed")),
-                Err(refused) if write.is_some() => self.mend(&refused).map_err(E::from)?,
-                Err(refused) => return Err(E::from(refused.into())),
+        let mut unit = self.writer().map_err(E::from)?;
+        match unit.write(write) {
+            Ok(answer) => Ok((answer, unit.commit().map_err(E::from)?)),
+            // The write is given up, and what the caller said is answered; what giving it up was refused with, a
+            // session poisoned, is met by the next call.
+            Err(failed) => {
+                let _ = unit.abort();
+                Err(failed)
             }
         }
-        Err(E::from(Error::Kernel(commit::Error::Poisoned)))
+    }
+
+    /// Begin a unit the caller holds: one tracked snapshot of the newest commit, read without the writer, which
+    /// becomes a write at its first write ([`Unit::write`]) and is committed ([`Unit::commit`]) or given up
+    /// ([`Unit::abort`]) by the caller, one call at a time. One dropped with neither is given up. [`Db::write`] is a
+    /// unit that writes from its start.
+    ///
+    /// A unit that writes holds the writer until it ends, as an LMDB write transaction does, and nothing bounds how
+    /// long. Its snapshot's slot has a lease, which a unit held long before it writes may outlive: it is then refused
+    /// as expired, and begun again.
+    ///
+    /// What else takes the writer waits for it, in every thread and process, and on the unit's own thread is refused
+    /// with [`Error::WriteOpen`]: a value staged or let go ([`Db::stage`]), so a value is staged before the unit's
+    /// first write or after it ends. A sync ([`Db::wait_durable`]) does not take it from a unit: on the unit's own
+    /// thread it makes the commit before the unit's write durable, under the lock the unit holds, and elsewhere it
+    /// syncs without the lock where its process vouches for every record it syncs, as LMDB's writer holds off writers
+    /// alone. A process that cannot vouch waits for the unit, since appending again is the writer's: one that joined
+    /// as a commit may have been appended, until it has had the writer once. Whether a number of an earlier epoch is
+    /// durable is answered under the writer, and so waits for the unit too.
+    ///
+    /// # Errors
+    ///
+    /// What the kernel refused, after recovering a poisoned session and attaching again an expired process.
+    pub fn begin(&self) -> Result<Unit<'_>, Error> {
+        let mut reader = self.reader(false)?;
+        reader.read(|tree| {
+            tree.track();
+            Ok(())
+        })?;
+        Ok(Unit { db: self, is: Is::Reading { reader: Box::new(reader), marks: 0 } })
+    }
+
+    /// A unit that writes from its start: the writer taken now, after recovering a poisoned session and attaching
+    /// again an expired process.
+    fn writer(&self) -> Result<Unit<'_>, Error> {
+        for _ in 0..AGAIN {
+            let begun = self.inner.hold.borrow_mut().begin();
+            match begun {
+                Ok(_) => return Ok(Unit { db: self, is: Is::Writing }),
+                Err(refused) => self.mend(&refused)?,
+            }
+        }
+        Err(Error::Poisoned)
+    }
+
+    /// After a commit of this thread's: it wrote, and a checkpoint is forced once the journal or the pages waiting pass
+    /// a bound, in the write that passed it (Backpressure, `docs/design.md`). The commit is made whatever it answers,
+    /// so what it was refused with is kept to be asked for.
+    fn committed_by_this_thread(&self) {
+        self.inner.wrote.set(true);
+        let mut hold = self.inner.hold.borrow_mut();
+        if hold.wants_checkpoint() {
+            *self.inner.checkpoint_failed.borrow_mut() = hold.checkpoint().err().map(Error::from);
+        }
+    }
+
+    /// A reader of the newest commit, by a slot of this process's: kept however long it reads if `kept`. A poisoned
+    /// session is recovered and an expired process attached again first.
+    fn reader(&self, kept: bool) -> Result<Reader<Directory>, Error> {
+        for _ in 0..AGAIN {
+            let mut hold = self.inner.hold.borrow_mut();
+            let started = if kept { hold.read_kept() } else { hold.read() };
+            drop(hold);
+            match started {
+                Ok(started) => return Ok(started),
+                Err(refused) => self.mend(&refused)?,
+            }
+        }
+        Err(Error::Poisoned)
     }
 
     /// The commit this database came back to, if the recovery its open ran found a write cut short: a crash cut it,
@@ -761,7 +1235,7 @@ impl Db {
     ///
     /// # Errors
     ///
-    /// What `read` answered; [`commit::Error::Expired`] as [`Error::Kernel`] if the snapshot expired under it; and
+    /// What `read` answered; [`Error::Expired`] if the snapshot expired under it; and
     /// what the kernel refused, after recovering and attaching again.
     pub fn read<T, E: From<Error>>(&self, read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>) -> Result<(T, Seq), E> {
         self.read_as(false, false, read).map(|(answer, seq, _)| (answer, seq))
@@ -803,20 +1277,7 @@ impl Db {
         kept: bool,
         read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>,
     ) -> Result<(T, Seq, Option<Ranges>), E> {
-        let mut reader = None;
-        for _ in 0..AGAIN {
-            let mut hold = self.inner.hold.borrow_mut();
-            let started = if kept { hold.read_kept() } else { hold.read() };
-            drop(hold);
-            match started {
-                Ok(started) => {
-                    reader = Some(started);
-                    break;
-                }
-                Err(refused) => self.mend(&refused).map_err(E::from)?,
-            }
-        }
-        let Some(mut reader) = reader else { return Err(E::from(Error::Kernel(commit::Error::Poisoned))) };
+        let mut reader = self.reader(kept).map_err(E::from)?;
         let mut failed = None;
         let mut touched = None;
         let answer = reader.read(|tree| {
@@ -824,7 +1285,7 @@ impl Db {
                 tree.track();
             }
             let from = tree.store().pages_read();
-            let answer = read(&mut Snap { tree, from }).map_err(|error| {
+            let answer = read(&mut Snap { tree, from, at: At::Newest }).map_err(|error| {
                 failed = Some(error);
                 tree::Error::NoWrite
             });
@@ -835,7 +1296,7 @@ impl Db {
             Ok(answer) => Ok((answer, reader.seq(), touched)),
             // Expired, the snapshot's pages may have been used again under it, and what the caller made of them,
             // its own error included, is not answered.
-            Err(commit::Error::Expired) => Err(E::from(Error::Kernel(commit::Error::Expired))),
+            Err(commit::Error::Expired) => Err(E::from(Error::Expired)),
             Err(refused) => Err(failed.unwrap_or_else(|| E::from(refused.into()))),
         }
     }
@@ -855,16 +1316,29 @@ impl Db {
                 Err(refused) => self.mend(&refused)?,
             }
         }
-        Err(Error::Kernel(commit::Error::Poisoned))
+        Err(Error::Poisoned)
     }
 
-    /// Whether the commit of `seq` is durable, lost, or not yet either.
+    /// Whether the commit of `seq` is durable, lost, or not yet either. [`Seq::NONE`], before every commit, is
+    /// durable.
+    ///
+    /// It is a read, and syncs nothing: a process a recovery expired attaches again, which writes nothing, but a
+    /// session that failed is not recovered here, as a recovery syncs. Until a call that mends recovers it, such as
+    /// [`Db::wait_durable`], a commit not answered durable before is not yet either.
     ///
     /// # Errors
     ///
-    /// What the kernel refused.
+    /// What the kernel refused, after attaching again.
     pub fn durable(&self, seq: Seq) -> Result<Durability, Error> {
-        Ok(self.inner.hold.borrow_mut().durable(seq)?)
+        for _ in 0..AGAIN {
+            let asked = self.inner.hold.borrow_mut().durable(seq);
+            match asked {
+                Ok(answer) => return Ok(answer),
+                Err(commit::Error::Poisoned) => return Ok(Durability::NotYet),
+                Err(refused) => self.mend(&refused)?,
+            }
+        }
+        Err(Error::Poisoned)
     }
 
     /// Sync until the commit of `seq` is durable or lost, and say which.
@@ -878,7 +1352,6 @@ impl Db {
             match self.durable(seq) {
                 Ok(Durability::NotYet) => {}
                 Ok(answer) => return Ok(answer),
-                Err(Error::Kernel(refused)) => self.mend(&refused)?,
                 Err(other) => return Err(other),
             }
             let synced = self.inner.hold.borrow_mut().sync();
@@ -908,7 +1381,7 @@ impl Db {
                 Err(refused) => self.mend(&refused)?,
             }
         }
-        Err(Error::Kernel(commit::Error::Poisoned))
+        Err(Error::Poisoned)
     }
 
     /// The database outside a write, for staging.
@@ -927,7 +1400,7 @@ impl Db {
     ///
     /// # Errors
     ///
-    /// [`commit::Error::NoLease`] as [`Error::Kernel`] if every lease is taken, and what the kernel refused, after
+    /// [`Error::NoLease`] if every lease is taken, and what the kernel refused, after
     /// recovering and attaching again.
     ///
     /// # Panics
@@ -952,7 +1425,7 @@ impl Db {
                 Err(refused) => self.mend(&refused)?,
             }
         }
-        Err(Error::Kernel(commit::Error::Poisoned))
+        Err(Error::Poisoned)
     }
 }
 
@@ -993,8 +1466,8 @@ impl Loading {
     ///
     /// # Errors
     ///
-    /// [`tree::Error::OutOfOrder`] as [`Error::Tree`] for a key that is not past the last one given; what the kernel
-    /// refuses as it leases more pages, [`commit::Error::NoLease`] among it, and what the system refuses. Nothing of
+    /// [`Error::OutOfOrder`] for a key that is not past the last one given; what the kernel
+    /// refuses as it leases more pages, [`Error::NoLease`] among it, and what the system refuses. Nothing of
     /// the row is then taken, and it may be given again.
     ///
     /// # Panics
@@ -1002,7 +1475,7 @@ impl Loading {
     /// Inside a write.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), Error> {
         let loading = self.loading.as_mut().expect("it is loading until it is sealed");
-        self.db.staging().load(loading, key, value).map_err(refused)
+        self.db.staging().load(loading, key, value).map_err(Error::from)
     }
 
     /// Write its branches, sync it all and read it back: the tree, ready to be planted. Refused, it is let go with its
@@ -1010,8 +1483,8 @@ impl Loading {
     ///
     /// # Errors
     ///
-    /// What [`Loading::put`] refuses as the last leaf and the branches are written; [`commit::Error::Poisoned`] as
-    /// [`Error::Kernel`] if the sync fails, as any of the data file does; and what reading it back refuses.
+    /// What [`Loading::put`] refuses as the last leaf and the branches are written; [`Error::Poisoned`] if the sync
+    /// fails, as any of the data file does; and what reading it back refuses.
     ///
     /// # Panics
     ///
@@ -1019,7 +1492,7 @@ impl Loading {
     pub fn seal(mut self) -> Result<Loaded, Error> {
         let loading = self.loading.as_mut().expect("it is loading until it is sealed");
         // Refused, it is let go with its leases, as a load dropped is.
-        let planted = self.db.staging().loaded(loading).map_err(refused)?;
+        let planted = self.db.staging().loaded(loading).map_err(Error::from)?;
         let leases = self.loading.take().expect("it was loading").into_leases();
         Ok(Loaded { db: Some(self.db.clone()), leases, planted })
     }
@@ -1051,7 +1524,7 @@ impl TxLoading<'_> {
     ///
     /// # Errors
     ///
-    /// [`tree::Error::OutOfOrder`] as [`Error::Tree`] for a key that is not past the last one given, and what the
+    /// [`Error::OutOfOrder`] for a key that is not past the last one given, and what the
     /// system refuses as a leaf is written or the file grows. Nothing of the row is then taken, and it may be given
     /// again.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), Error> {
@@ -1064,18 +1537,10 @@ impl TxLoading<'_> {
     ///
     /// What [`TxLoading::put`] refuses as the last leaf and the branches are written, what the sync refuses, and what
     /// reading it back refuses. A sync that fails ends the session, as any failed sync of the data file does: the write
-    /// is refused [`commit::Error::Poisoned`] whatever its closure answers, and the next is recovered first.
+    /// is refused [`Error::Poisoned`] whatever its closure answers, and the next is recovered first.
     pub fn seal(mut self) -> Result<Loaded, Error> {
         let planted = self.tree.loaded(&mut self.load)?;
         Ok(Loaded { db: None, leases: Vec::new(), planted })
-    }
-}
-
-/// What a load was refused: what the tree refused as the tree's, as a write has it.
-fn refused(why: commit::Error) -> Error {
-    match why {
-        commit::Error::Tree(why) => why.into(),
-        why => why.into(),
     }
 }
 
@@ -1186,8 +1651,8 @@ impl Staged {
     ///
     /// # Errors
     ///
-    /// [`Error::Length`] if it was given fewer bytes than it was staged as. [`commit::Error::Poisoned`] as
-    /// [`Error::Kernel`] if the sync fails, as any of the data file does: the next call recovers the session.
+    /// [`Error::Length`] if it was given fewer bytes than it was staged as. [`Error::Poisoned`] if the sync
+    /// fails, as any of the data file does: the next call recovers the session.
     ///
     /// # Panics
     ///
@@ -1253,5 +1718,55 @@ impl Drop for Sealed {
         if let Some(lease) = self.lease.take() {
             self.db.inner.let_go(lease);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the kernel refuses, as a caller of the door is told it: each refusal it acts on by a variant of its own, a
+    /// file the system refused by the kind of error, and the rest as what it was.
+    #[test]
+    fn a_caller_is_told_each_refusal_it_acts_on_apart() {
+        let damaged = |why| tree::Error::Store(store::Error::NotADatabase(why));
+        let found = |error: store::Error| Error::Damaged(Refused(commit::Error::Tree(tree::Error::Store(error))));
+        let ragged = store::Error::Ragged { file: 5, page: 4096 };
+        let told: [(commit::Error, Error); 19] = [
+            (commit::Error::Unknown, Error::Unknown),
+            (commit::Error::NoLease, Error::NoLease),
+            (commit::Error::TooLarge, Error::TooLarge),
+            (commit::Error::Expired, Error::Expired),
+            (commit::Error::Poisoned, Error::Poisoned),
+            (commit::Error::Tree(tree::Error::WriteOpen), Error::WriteOpen),
+            (commit::Error::Tree(tree::Error::TreeThere), Error::TreeThere),
+            (commit::Error::Tree(tree::Error::OutOfOrder), Error::OutOfOrder),
+            (commit::Error::Tree(tree::Error::CursorMoved), Error::CursorMoved),
+            (commit::Error::Tree(damaged(Malformed::NotADataFile)), Error::NotHardwood),
+            (commit::Error::Tree(damaged(Malformed::UnknownVersion(9))), Error::UnknownVersion { version: 9 }),
+            (
+                commit::Error::Tree(damaged(Malformed::PageSize(3))),
+                found(store::Error::NotADatabase(Malformed::PageSize(3))),
+            ),
+            (commit::Error::Tree(tree::Error::Store(ragged)), found(ragged)),
+            (commit::Error::Tree(tree::Error::Store(store::Error::Poisoned)), found(store::Error::Poisoned)),
+            (commit::Error::System(Fault::Full), Error::Full),
+            (commit::Error::Tree(tree::Error::Store(store::Error::System(Fault::Full))), Error::Full),
+            (commit::Error::System(Fault::Io(2)), Error::Io(std::io::ErrorKind::NotFound)),
+            (
+                commit::Error::Tree(tree::Error::Store(store::Error::System(Fault::Io(2)))),
+                Error::Io(std::io::ErrorKind::NotFound),
+            ),
+            (commit::Error::NotLeased, Error::Other(Refused(commit::Error::NotLeased))),
+        ];
+        for (refused, door) in told {
+            assert_eq!(Error::from(refused), door, "{refused:?}");
+        }
+        let other = Error::from(tree::Error::NoSuchMark);
+        assert_eq!(other, Error::Other(Refused(commit::Error::Tree(tree::Error::NoSuchMark))));
+        assert_eq!(other.to_string(), commit::Error::Tree(tree::Error::NoSuchMark).to_string(), "it says what it was");
+        let damaged = Error::from(tree::Error::Store(ragged)).to_string();
+        let said = commit::Error::Tree(tree::Error::Store(ragged)).to_string();
+        assert!(damaged.ends_with(&said), "it says what was found: {damaged}");
     }
 }

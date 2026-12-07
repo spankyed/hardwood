@@ -6,6 +6,7 @@
 //!
 //! - [`folding`]: folding an index's delta into segments, with rows written and the index built again meanwhile.
 //! - [`giving`]: giving space back to the system, with commits and fills going on.
+//! - [`held`]: durability with a write held open: a sync beside it, then its commit or its abort.
 //! - [`journal`]: commit, durability, checkpoint and recovery, with a process dying or the power going at any step.
 //! - [`staging`]: a staged value's extents under replay and under a fall back.
 //! - [`linking`]: leases and links in a session that goes on, with a writer dying at any step.
@@ -18,6 +19,7 @@
 //! - [`stands`]: which of the journal's checkpoint records a recovery may start from.
 //! - [`stamps`]: what `changed_since` may conclude from a stamp.
 //! - [`tracked`]: what a tracked read records, against what a commit says it changed.
+//! - [`mod@unit`]: a unit held across calls, read at a snapshot and checked as it becomes a write.
 //! - [`vouch`]: whose sync says a commit is durable, and a stretch no living process can vouch for.
 //!
 //! A model is in three parts ([`explore::Parted`]): what the system holds, what the checks keep to judge it by,
@@ -33,6 +35,7 @@ pub mod failed_sync;
 pub mod feed;
 pub mod folding;
 pub mod giving;
+pub mod held;
 pub mod journal;
 pub mod linking;
 pub mod pages;
@@ -45,4 +48,5 @@ pub mod staging;
 pub mod stamps;
 pub mod stands;
 pub mod tracked;
+pub mod unit;
 pub mod vouch;
