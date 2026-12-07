@@ -6,6 +6,7 @@
 //!
 //! - [`folding`]: folding an index's delta into segments, with rows written and the index built again meanwhile.
 //! - [`giving`]: giving space back to the system, with commits and fills going on.
+//! - [`held`]: durability with a write held open: a sync beside it, then its commit or its abort.
 //! - [`journal`]: commit, durability, checkpoint and recovery, with a process dying or the power going at any step.
 //! - [`staging`]: a staged value's extents under replay and under a fall back.
 //! - [`linking`]: leases and links in a session that goes on, with a writer dying at any step.
@@ -34,6 +35,7 @@ pub mod failed_sync;
 pub mod feed;
 pub mod folding;
 pub mod giving;
+pub mod held;
 pub mod journal;
 pub mod linking;
 pub mod pages;

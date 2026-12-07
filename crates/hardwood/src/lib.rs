@@ -1043,10 +1043,13 @@ impl Db {
     /// as expired, and begun again.
     ///
     /// What else takes the writer waits for it, in every thread and process, and on the unit's own thread is refused
-    /// with [`Error::WriteOpen`]: a sync ([`Db::wait_durable`]), so a durable number moves on for no one while a unit
-    /// writes, unlike LMDB's, whose writer holds off writers alone; and a value staged or let go ([`Db::stage`]), so a
-    /// value is staged before the unit's first write or after it ends. A unit held open across a wait for another's
-    /// durability holds that wait off (`docs/plan.md`, Owed).
+    /// with [`Error::WriteOpen`]: a value staged or let go ([`Db::stage`]), so a value is staged before the unit's
+    /// first write or after it ends. A sync ([`Db::wait_durable`]) does not take it from a unit: on the unit's own
+    /// thread it makes the commit before the unit's write durable, under the lock the unit holds, and elsewhere it
+    /// syncs without the lock where its process vouches for every record it syncs, as LMDB's writer holds off writers
+    /// alone. A process that cannot vouch waits for the unit, since appending again is the writer's: one that joined
+    /// as a commit may have been appended, until it has had the writer once. Whether a number of an earlier epoch is
+    /// durable is answered under the writer, and so waits for the unit too.
     ///
     /// # Errors
     ///

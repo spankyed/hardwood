@@ -485,13 +485,26 @@ impl<S: System> Hold<S> {
     /// it; of an earlier epoch, by where its epoch ended, believed once the epoch commit that says so is durable.
     /// A number of another epoch is never compared with the durable number.
     ///
+    /// The session's epoch is the lock file's, read without the lock. It catches up, under the writer lock, only to
+    /// answer a number of an epoch before that one, by the epochs tree; and not under this thread's own write held
+    /// open, which holds the lock and follows the newest commit already. A number of the session's epoch, or after,
+    /// is answered without the lock, so a write held open elsewhere does not hold it off. Either way the durable
+    /// number, which a sync raises without the lock, is read last, and believed only if the session has neither
+    /// failed nor been recovered since the epoch was read: one recovered between would have it of an epoch this
+    /// process does not know, and a number the recovery lost is before it (`epochs.rs`).
+    ///
     /// # Errors
     ///
-    /// As [`Hold::catch_up`], and what reading the epochs tree can answer.
+    /// As [`Hold::catch_up`]; [`Error::Poisoned`] or [`Error::Expired`] if the session failed or was recovered as
+    /// it was asked; and what reading the epochs tree can answer.
     pub fn durable(&mut self, held: Seq) -> Result<Durability, Error> {
-        self.catch_up()?;
+        let epoch = self.lock.session_epoch().unwrap_or(self.epoch);
+        if self.open.is_none() && held.epoch() < epoch {
+            self.catch_up()?;
+        }
         let durable = self.lock.durable();
-        if held.epoch() >= self.epoch {
+        self.in_session()?;
+        if held.epoch() >= epoch {
             return Ok(if held <= durable { Durability::Durable } else { Durability::NotYet });
         }
         let ends: Vec<(u32, u32, u32)> =
@@ -1273,7 +1286,7 @@ impl<S: System> Hold<S> {
         }
         // The session's epoch is the lock file's, whoever began it, or the one to begin at its first write: what mend
         // numbers the next commit in, and what a number is of this session or of one before by.
-        if let Some(epoch) = self.lock.epoch().map(|(epoch, _)| epoch).or_else(|| self.lock.pending_epoch()) {
+        if let Some(epoch) = self.lock.session_epoch() {
             self.epoch = epoch;
         }
         // Another process that had the lock may have cut the file short since this one last knew how long it is.
@@ -1851,11 +1864,18 @@ impl<S: System> Hold<S> {
     /// Make every commit made so far durable, as far as this process vouches for it, and say the durable number
     /// after.
     ///
-    /// Under the writer lock, for as long as it takes to note them: the committed number and where its record
-    /// ends, and where the durable number's ends. Every segment between is opened, and if this process cannot
-    /// vouch for a record there, because its descriptor was opened after the record was written, every record from
-    /// the durable number on is appended again through its own descriptors. Then, outside the lock, the segments
-    /// are synced, and the number noted is published durable. A sync that fails poisons the session.
+    /// It notes the committed number and where its record ends, and where the durable number's ends, without waiting
+    /// for a write held open (`held.rs`): a unit holds the writer across its caller's calls.
+    /// - Where this thread's own write is open, under the lock it holds, of the commit before the write. What it
+    ///   cannot vouch for, because its descriptor was opened after the record was written, it appends again in place,
+    ///   all of it before where the write began, which giving the write up does not reach.
+    /// - Elsewhere without the lock ([`LockFile::noted`]), where this process vouches for every record from the
+    ///   durable number's on and has nothing to append again.
+    /// - Otherwise under the lock, waiting for it: every segment between is opened, and what this process cannot
+    ///   vouch for is appended again through its own descriptors.
+    ///
+    /// Then, outside the lock, the segments are synced, and the number noted is published durable. A sync that fails
+    /// poisons the session.
     ///
     /// # Errors
     ///
@@ -1867,22 +1887,16 @@ impl<S: System> Hold<S> {
     /// [`Hold::sync`], waiting for the writer lock or not: none, and nothing synced, if it is not waited for and
     /// another process holds it.
     fn sync_if(&mut self, wait: bool) -> Result<Option<Seq>, Error> {
-        let noted = self.locked_if(wait, |hold| {
-            let copy = hold.ready()?;
-            let (durable, from) = (hold.lock.durable(), hold.lock.durable_at());
-            if durable >= copy.committed {
-                return Ok((copy.committed, copy.tail, None));
-            }
-            // What this process cannot vouch for it appends again; what is not there to append again is gone with
-            // what the system gave up on.
-            if !hold.journal.vouches(from.segment, copy.tail.segment, durable)
-                && let Err(refused) = hold.journal.append_again(&mut hold.system, from, copy.tail, durable)
-            {
-                hold.lock.poison();
-                return Err(refused.into());
-            }
-            Ok((copy.committed, copy.tail, Some(from)))
-        })?;
+        let noted = match self.open {
+            Some(_) => Some(self.noted_under_its_write()?),
+            None => match self.noted_without_the_lock() {
+                Some(noted) => Some(noted),
+                None => self.locked_if(wait, |hold| {
+                    let copy = hold.ready()?;
+                    hold.noting(copy.committed, copy.tail)
+                })?,
+            },
+        };
         let Some((noted, to, from)) = noted else { return Ok(None) };
         let Some(from) = from else { return Ok(Some(self.lock.durable())) };
         if self.journal.sync_through(&mut self.system, from.segment, to.segment).is_err() {
@@ -1897,6 +1911,48 @@ impl<S: System> Hold<S> {
             self.lock.store_durable_at(to);
         }
         Ok(Some(durable))
+    }
+
+    /// What a sync notes on the thread whose write is open, under the lock it holds: the commit the copy in use names,
+    /// which is the one before the write, and where its record ends, which is where the write began.
+    fn noted_under_its_write(&mut self) -> Result<(Seq, Place, Option<Place>), Error> {
+        self.in_session()?;
+        let copy = self.lock.words(self.lock.state().in_use);
+        debug_assert_eq!(self.open.map(|open| open.began.0), Some(copy.tail), "the write began at the tail");
+        self.noting(copy.committed, copy.tail)
+    }
+
+    /// What a sync notes without the writer lock: the commit the lock file names and where its record ends, as
+    /// [`LockFile::noted`] reads them, if this process vouches for every record from the durable number's on. None if
+    /// it does not, and would have to append again, which is the writer's to do; or if a commit was being published
+    /// as they were read; or if the session has failed or this process is expired, which the writer's path answers.
+    fn noted_without_the_lock(&self) -> Option<(Seq, Place, Option<Place>)> {
+        if self.in_session().is_err() {
+            return None;
+        }
+        let (committed, tail) = self.lock.noted()?;
+        // The durable number first: where its record ends is stored after it rises, so is never ahead of it.
+        let (durable, from) = (self.lock.durable(), self.lock.durable_at());
+        if durable >= committed {
+            return Some((committed, tail, None));
+        }
+        self.journal.vouches(from.segment, tail.segment, durable).then_some((committed, tail, Some(from)))
+    }
+
+    /// Under the writer lock: what a sync notes of `committed`, whose record ends at `tail`, appending again what this
+    /// process cannot vouch for. What is not there to append again is gone with what the system gave up on.
+    fn noting(&mut self, committed: Seq, tail: Place) -> Result<(Seq, Place, Option<Place>), Error> {
+        let (durable, from) = (self.lock.durable(), self.lock.durable_at());
+        if durable >= committed {
+            return Ok((committed, tail, None));
+        }
+        if !self.journal.vouches(from.segment, tail.segment, durable)
+            && let Err(refused) = self.journal.append_again(&mut self.system, from, tail, durable)
+        {
+            self.lock.poison();
+            return Err(refused.into());
+        }
+        Ok((committed, tail, Some(from)))
     }
 
     /// Have the tree and the journal be as the copy says, if this process did not make that commit, or let go of a
