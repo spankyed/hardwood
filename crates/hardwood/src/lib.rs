@@ -1744,7 +1744,7 @@ mod tests {
             (commit::Error::NotLeased, Error::Other(Refused(commit::Error::NotLeased))),
         ];
         for (refused, door) in told {
-            assert_eq!(Error::from(refused.clone()), door, "{refused:?}");
+            assert_eq!(Error::from(refused), door, "{refused:?}");
         }
         let other = Error::from(tree::Error::NoSuchMark);
         assert_eq!(other, Error::Other(Refused(commit::Error::Tree(tree::Error::NoSuchMark))));
