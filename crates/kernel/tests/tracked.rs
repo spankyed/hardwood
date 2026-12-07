@@ -292,9 +292,10 @@ fn where_changed_since_says_no_the_range_holds_what_it_held() {
     assert!(unchanged > asked / 10 && unchanged < asked, "{unchanged} of {asked} said unchanged");
 }
 
-/// A name among enough trees that the catalog has many leaves, some of them never made: long, so that a leaf holds few.
+/// A name among enough trees that the catalog has many leaves, some of them never made: long, so that a leaf holds few,
+/// and long before it differs, so that a branch does too, and the catalog has three levels.
 fn named(n: u64) -> Vec<u8> {
-    format!("tree {n:03} {}", "-".repeat(90)).into_bytes()
+    format!("{} tree {n:03}", "-".repeat(400)).into_bytes()
 }
 
 /// What a tree's name says at a commit: whether it is there, which tree it is, and every row it holds.
@@ -307,11 +308,14 @@ fn as_named(db: &mut Db<Sim>, at: At, name: &[u8]) -> Named {
 
 /// Where `changed_since` says no of a tree that is not there or holds nothing, or `names_changed_since` of a range of
 /// names, what they name is as it was at S: the same trees, each the one it was, holding what it held. Over hundreds of
-/// trees, made, emptied, dropped, named again and swapped by commits drawn from a seed, every name asked of each commit
-/// held. A name's entry in the catalog is the unit; the catalog is many leaves, so most names are not written again.
+/// trees, made, emptied, dropped, named again and swapped by commits drawn from a seed, then dropped from the last
+/// down, one a commit, so that the catalog's root is left one child at each level in turn and gives way to it, kept as
+/// it lies. Each commit held is asked of names against commits before it. A name's entry in the catalog is the unit;
+/// the catalog is many leaves, so most names are not written again.
 #[test]
 fn where_the_catalog_says_no_the_names_hold_what_they_held() {
     let (mut unchanged, mut asked) = (0, 0);
+    let all = (Bound::Unbounded, Bound::Unbounded);
     for seed in 1..=12u64 {
         let mut drawn = Drawn(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
@@ -321,9 +325,8 @@ fn where_the_catalog_says_no_the_names_hold_what_they_held() {
             db.put(&named(n), b"k", b"v").expect("it is put");
         }
         db.commit().expect("it is committed");
-        let mut held = Vec::new();
+        let mut held = vec![(db.hold(), db.seq(At::Newest).expect("it is there"))];
         for _ in 0..12 {
-            held.push((db.hold(), db.seq(At::Newest).expect("it is there")));
             db.begin().expect("no write is open");
             for _ in 0..1 + drawn.below(3) {
                 let (tree, other) = (named(drawn.below(300)), named(drawn.below(300)));
@@ -336,31 +339,42 @@ fn where_the_catalog_says_no_the_names_hold_what_they_held() {
                 };
             }
             db.commit().expect("it is committed");
+            held.push((db.hold(), db.seq(At::Newest).expect("it is there")));
         }
-        let all = (Bound::Unbounded, Bound::Unbounded);
-        for (handle, since) in &held {
-            for _ in 0..40 {
-                let name = named(drawn.below(300));
-                asked += 1;
-                if db.changed_since(At::Newest, &name, &all, *since).expect("it answers") {
-                    continue;
-                }
-                unchanged += 1;
-                let (then, now) = (as_named(&mut db, At::Held(*handle), &name), as_named(&mut db, At::Newest, &name));
-                assert_eq!(then, now, "seed {seed}: {name:?} since {since:?} said unchanged");
+        for n in (drawn.below(40)..300).rev() {
+            db.begin().expect("no write is open");
+            if db.drop_tree(&named(n)).expect("it is dropped or not there") {
+                db.commit().expect("it is committed");
+                held.push((db.hold(), db.seq(At::Newest).expect("it is there")));
+            } else {
+                db.abort().expect("it is given up");
             }
-            for _ in 0..10 {
-                let (first, last) = (drawn.below(300), drawn.below(300));
-                let names = (Bound::Included(named(first.min(last))), Bound::Included(named(first.max(last))));
-                asked += 1;
-                if db.names_changed_since(At::Newest, &names, *since).expect("it answers") {
-                    continue;
+        }
+        for at in 1..held.len() {
+            let now = held[at].0;
+            for _ in 0..2 {
+                let (then, since) = held[drawn.below(at as u64) as usize];
+                let mut same = |db: &mut Db<Sim>, n: u64| {
+                    let (was, is) = (as_named(db, At::Held(then), &named(n)), as_named(db, At::Held(now), &named(n)));
+                    assert_eq!(was, is, "seed {seed}: {n} at {at} since {since:?} said unchanged");
+                };
+                for _ in 0..10 {
+                    let n = drawn.below(300);
+                    asked += 1;
+                    if !db.changed_since(At::Held(now), &named(n), &all, since).expect("it answers") {
+                        unchanged += 1;
+                        same(&mut db, n);
+                    }
                 }
-                unchanged += 1;
-                for n in first.min(last)..=first.max(last) {
-                    let (then, now) =
-                        (as_named(&mut db, At::Held(*handle), &named(n)), as_named(&mut db, At::Newest, &named(n)));
-                    assert_eq!(then, now, "seed {seed}: {n} in {first}..={last} since {since:?} said unchanged");
+                for _ in 0..3 {
+                    let first = drawn.below(300);
+                    let last = (first + drawn.below(30)).min(299);
+                    let names = (Bound::Included(named(first)), Bound::Included(named(last)));
+                    asked += 1;
+                    if !db.names_changed_since(At::Held(now), &names, since).expect("it answers") {
+                        unchanged += 1;
+                        (first..=last).for_each(|n| same(&mut db, n));
+                    }
                 }
             }
         }

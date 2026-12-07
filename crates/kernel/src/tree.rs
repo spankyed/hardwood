@@ -2031,10 +2031,9 @@ impl<F: File> Db<F> {
         }
         // With no catalog there is no tree: one there was at `since` was dropped.
         let Some(catalog) = commit.catalog else { return Ok(true) };
-        // The catalog's root covers every name, however often it is written: its interval, which a parent gives a
-        // child whose keys move, says nothing here, as a tree's root's says only when it was swapped.
-        let root = Under { child: Child { interval: Seq::NONE, ..catalog.child }, ..catalog };
-        self.changed_under(&Node::Page(root), commit.height, names, since)
+        // The catalog's root's interval is the commit that last had it give way (`Db::build`), as a tree's root's is
+        // its swapped: one that gave way since covers names its other entries covered, which its entries do not say.
+        self.changed_under(&Node::Page(catalog), commit.height, names, since)
     }
 
     fn changed_under(&mut self, node: &Node, level: u8, range: &Range, since: Seq) -> Result<bool, Error> {
@@ -3800,8 +3799,10 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
-    /// Write a tree, and say what its root is, how many levels it has, and whether its root is a page this
-    /// commit did not write: nothing and none if it holds nothing.
+    /// Write a tree, and say what its root is, how many levels it has, and whether its root gave way to what was
+    /// under it: nothing and none if it holds nothing. A root that gave way covers keys its other entries covered,
+    /// which its own entries do not say they came to (the model of stamps, `stamps.rs`), whether this commit wrote
+    /// its page or not.
     fn write_tree(
         &mut self,
         root: &Node,
@@ -3815,7 +3816,8 @@ impl<F: File> Db<F> {
             Node::Branch(entries, _) => (self.write_below(entries, &[], seq, layout, true)?, height - 1),
             root => (self.write_out(root, &[], seq, layout, true)?, height),
         };
-        let mut gave_way = false;
+        // One child of a branch is all that is left of it: the root gave way to it.
+        let mut gave_way = matches!(root, Node::Branch(..)) && top.len() == 1;
         // Counting, nothing was written to be read, and what gives way was counted: no page is written here.
         while top.len() == 1 && level > 1 && matches!(root, Node::Branch(..)) && !self.plan.counting {
             let over = top[0].1;
@@ -3840,7 +3842,7 @@ impl<F: File> Db<F> {
             level = level.checked_add(1).ok_or(Error::TooDeep)?;
         }
         Ok(match top.pop() {
-            Some((_, child)) => (Some(child), level, gave_way && child.stamp != seq),
+            Some((_, child)) => (Some(child), level, gave_way),
             None => (None, 0, false),
         })
     }
@@ -4073,7 +4075,15 @@ impl<F: File> Db<F> {
             self.change(&mut catalog, height, name, Some(Value::Here(bytes[..len].to_vec())))?;
         }
         self.refence(&mut catalog, height, true)?;
-        let (root, height, _) = self.write_tree(&catalog, height, seq, Layout::default())?;
+        let (root, height, gave_way) = self.write_tree(&catalog, height, seq, Layout::default())?;
+        // The catalog's root says, by its interval, the commit that last had it give way, as a tree's catalog entry
+        // does by its swapped: a root written again over the names it covered keeps the one before's. A catalog
+        // first written, or one whose interval was written as its stamp, is said changed by it, which is sound.
+        let interval = match before.catalog {
+            Some(was) if !gave_way => was.child.interval,
+            _ => seq,
+        };
+        let root = root.map(|root| Under { child: Child { interval, ..root.child }, ..root });
         Ok((root, height, catalog))
     }
 }
@@ -4332,6 +4342,92 @@ mod tests {
         let mut long = vec![0x41; 1200];
         long.extend_from_slice(&key.to_be_bytes());
         long
+    }
+
+    /// A root that gives way to its first child, which the same write changed and so wrote again: the keys the root's
+    /// other entries covered are gone, and have changed since the commit before, though the page that covers them now
+    /// is this commit's and its entries are as they were. As one it did not write, either way.
+    #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
+    fn a_root_that_gives_way_has_changed_what_its_other_entries_covered() {
+        for written in [true, false] {
+            let mut db = tall();
+            let since = db.commits[db.commits.len() - 1].seq;
+            let (entries, level) = root_entries(&mut db);
+            let second = entries[1].0.clone();
+            db.begin().expect("it begins");
+            let gone = (0..40_000).map(long).filter(|key| key[..] >= second[..]);
+            gone.for_each(|key| assert_eq!(db.delete(b"t", &key), Ok(true)));
+            if written {
+                db.put(b"t", &long(0), &[9; 8]).expect("it is put");
+            }
+            db.commit().expect("it is committed");
+            assert_eq!(root_entries(&mut db).1, level - 1, "the root gave way");
+            for key in (0..40_000).map(long).filter(|key| key[..] >= second[..]).step_by(997) {
+                let one = (Bound::Included(key.clone()), Bound::Included(key));
+                assert_eq!(db.changed_since(At::Newest, b"t", &one, since), Ok(true), "written {written}");
+            }
+        }
+    }
+
+    /// A catalog of several leaves whose root gives way to its first, which it kept as it lies, once every name after
+    /// that leaf is dropped: the names dropped have changed since the commit before.
+    #[test]
+    fn a_catalog_that_gives_way_to_its_first_leaf_has_changed_the_names_it_dropped() {
+        let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
+        db.begin().expect("it begins");
+        for name in 0..200_u32 {
+            db.put(&name.to_be_bytes(), b"k", b"v").expect("it is put");
+        }
+        db.commit().expect("it is committed");
+        let since = db.commits[db.commits.len() - 1].seq;
+        let (entries, level) = catalog_entries(&mut db);
+        assert!(level == 1 && entries.len() > 2, "a catalog of two levels");
+        let second = entries[1].0.clone();
+        db.begin().expect("it begins");
+        for name in (0..200_u32).map(u32::to_be_bytes).filter(|name| name[..] >= second[..]) {
+            assert_eq!(db.drop_tree(&name), Ok(true));
+        }
+        db.commit().expect("it is committed");
+        assert_eq!(db.commits[db.commits.len() - 1].height, 1, "the catalog gave way to a leaf");
+        let dropped = (Bound::Included(second.clone()), Bound::Unbounded);
+        assert_eq!(db.names_changed_since(At::Newest, &dropped, since), Ok(true), "the names dropped");
+        let one = (Bound::Included(second.clone()), Bound::Included(second));
+        assert_eq!(db.names_changed_since(At::Newest, &one, since), Ok(true), "one name dropped");
+    }
+
+    /// The same a level up: a catalog of three levels whose root gives way to its first branch, which holds more than
+    /// one entry, kept as it lies or written again for a name changed under it. Its last entry covers the names
+    /// dropped, and its interval was not moved: only the root's says they changed.
+    #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its catalog: see `three_levels`")]
+    fn a_catalog_that_gives_way_to_its_first_branch_has_changed_the_names_it_dropped() {
+        let named = |n: u32| [vec![b'n'; 600], n.to_be_bytes().to_vec()].concat();
+        for written in [true, false] {
+            let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
+            db.begin().expect("it begins");
+            for name in 0..800_u32 {
+                db.put(&named(name), b"k", b"v").expect("it is put");
+            }
+            db.commit().expect("it is committed");
+            let since = db.commits[db.commits.len() - 1].seq;
+            let (entries, level) = catalog_entries(&mut db);
+            assert!(level >= 2 && entries.len() > 1, "a catalog of three levels or more");
+            let second = entries[1].0.clone();
+            db.begin().expect("it begins");
+            for name in (0..800_u32).map(named).filter(|name| name[..] >= second[..]) {
+                assert_eq!(db.drop_tree(&name), Ok(true));
+            }
+            if written {
+                db.put(&named(0), b"k", b"w").expect("it is put");
+            }
+            db.commit().expect("it is committed");
+            assert_eq!(db.commits[db.commits.len() - 1].height, level, "the catalog gave way to its first branch");
+            let dropped = (Bound::Included(second.clone()), Bound::Unbounded);
+            assert_eq!(db.names_changed_since(At::Newest, &dropped, since), Ok(true), "written {written}");
+            let one = (Bound::Included(second.clone()), Bound::Included(second.clone()));
+            assert_eq!(db.names_changed_since(At::Newest, &one, since), Ok(true), "written {written}");
+        }
     }
 
     /// A tree of seven levels or more, of 40,000 long keys.
