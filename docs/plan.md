@@ -719,6 +719,16 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     poisoned that the door could not recover (open it again), and a database that does not verify. What else the kernel
     refuses is one variant that says what it was and is not matched further. The kernel's error types are not
     re-exported, as that would make every variant the kernel adds part of the door. The enum is `#[non_exhaustive]`.
+    Built (2026-12-07): `Unknown`, `NoLease`, `TooLarge`, `TreeThere`, `OutOfOrder`, `Changed`, `WriteOpen`,
+    `Expired`, `Poisoned`, and for what an open finds `NotHardwood`, `UnknownVersion` and `Damaged`, which is also a
+    database that does not verify: a page not whole or not what its parent says, read at any time. A system's
+    refusal is `Io` by its kind. The rest is `Other(Refused)`, whose text says what it was and which has no accessor:
+    a mark not set, a unit used once ended, a value linked twice, each a caller's mistake and not acted on.
+    `TooLarge` is an operation no record holds, which since long values are written in a write's own pages (#220)
+    nothing the door offers makes; it stays, as the kernel answers it. `a_caller_is_told_each_refusal_it_acts_on_apart`
+    holds what each kernel refusal is told as, `an_open_tells_a_file_not_hardwood_s_one_of_another_version_and_one_damaged`
+    an open of each such file, which it makes nothing over, and `a_value_staged_while_every_lease_is_held_is_told_there_is_none`
+    the leases running out.
   - **Commits that maintain, at a unit's check.** A unit that becomes a write passes over a commit that says it
     maintains (`Ranges::maintains`) if the unit said when begun that it reads what an index answers and not how the
     index is stored. A fold changes no answer, so v3's units, which read through an index, are not refused by its
@@ -902,7 +912,7 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
       `a_snapshot_says_the_commit_it_is_of_inside_the_read` holds it.
     - **An open tells apart what it found.** A file that is not hardwood's, one of a version this kernel does not
       read, and one damaged (a checksum, cut short, another page size), each a variant of the door's `Error` with the
-      others of "Errors a caller can tell apart" above, and built with them. No open makes a database over a file
+      others of "Errors a caller can tell apart" above, and built with them (2026-12-07). No open makes a database over a file
       that is there: the kernel's make, under the recovery lock, refuses anything but a file of zeros or none, so
       what reaches it is refused as what it is, and nothing is written. The door's open read the whole data file to
       tell whether a header is there; it reads the header's bytes alone (2026-12-07).
