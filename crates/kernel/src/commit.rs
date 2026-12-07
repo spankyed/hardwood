@@ -45,6 +45,7 @@
 
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::Bound;
 
 use hardwood_format::file::Database;
 use hardwood_format::hash::{Blake3, Hash128};
@@ -95,6 +96,9 @@ pub enum Error {
     NoLease,
     /// A write links a value that is not within an extent this process leased, or two within one.
     NotLeased,
+    /// A write begun from a read ([`Hold::begin_from`]) found that a commit since the read's snapshot changed what it
+    /// read. The write is given up.
+    Changed,
 }
 
 impl From<Fault> for Error {
@@ -133,6 +137,7 @@ impl fmt::Display for Error {
             Error::Expired => write!(f, "the snapshot expired"),
             Error::NoLease => write!(f, "every lease is taken"),
             Error::NotLeased => write!(f, "a value linked is not within a lease of this process's"),
+            Error::Changed => write!(f, "a commit since the snapshot changed what it read"),
         }
     }
 }
@@ -1129,6 +1134,51 @@ impl<S: System> Hold<S> {
     /// then.
     pub fn begin(&mut self) -> Result<Seq, Error> {
         self.locked_open(|hold| hold.open_write())
+    }
+
+    /// Begin a write held open from what `reader` read, its reads tracked ([`Db::track`]), as [`Hold::begin`] does,
+    /// and say the number it commits as: what a unit held across calls becomes at its first write. It is refused if a
+    /// commit since the reader's snapshot changed what was read: by the ranges the journal says each commit changed
+    /// while it holds every one since ([`Hold::changes`]), and by the stamps once it does not, a range of names read
+    /// being answered changed. What was read is taken under the writer lock, while the reader's slot holds its
+    /// snapshot, so that no look expires it after. Then `marks` marks are set ([`Db::savepoint`]), marks set before
+    /// the write being marks at its start. The reader ends either way, and a refusal gives the write up.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Changed`] if a commit since changed what was read; [`Error::Expired`] if the reader's snapshot
+    /// expired, or the session is to be recovered, which expires every snapshot as a recovery since would have; and
+    /// as [`Hold::begin`].
+    pub fn begin_from(&mut self, reader: Reader<S>, marks: usize) -> Result<Seq, Error> {
+        let seq = match self.begin() {
+            Ok(seq) => seq,
+            Err(Error::Poisoned) => return Err(Error::Expired),
+            Err(refused) => return Err(refused),
+        };
+        if let Err(refused) = self.unchanged_since(reader, marks) {
+            let _ = self.give_up();
+            return Err(refused);
+        }
+        Ok(seq)
+    }
+
+    /// Whether the commits since `reader`'s snapshot left what it read as it was, the writer held; and if so, the
+    /// marks set.
+    fn unchanged_since(&mut self, mut reader: Reader<S>, marks: usize) -> Result<(), Error> {
+        let read = reader.read(|tree| Ok(tree.tracked().unwrap_or_default()))?;
+        let since = reader.seq();
+        drop(reader);
+        let changed = match self.changes(since)? {
+            Some(commits) => commits.iter().any(|(_, changed)| read.meets(changed)),
+            None => changed_by_stamps(&mut self.tree, &read, since)?,
+        };
+        if changed {
+            return Err(Error::Changed);
+        }
+        for _ in 0..marks {
+            self.tree.savepoint()?;
+        }
+        Ok(())
     }
 
     /// Commit the write that is open, and let the writer lock go: as [`Hold::transact`] commits what its closure did.
@@ -2210,6 +2260,36 @@ impl<S: System> Drop for Locked<'_, S> {
             let _ = self.hold.system.unlock(Lock::Writer);
         }
     }
+}
+
+/// Whether the stamps say a commit after `since` may have changed what `read` holds: each range of each tree it read,
+/// and of a name it read whose tree's keys it did not, the whole tree. A read of the names in a range has no stamp,
+/// and is answered changed.
+fn changed_by_stamps<F: File>(tree: &mut Db<F>, read: &tracked::Ranges, since: Seq) -> Result<bool, Error> {
+    let trees: Vec<&[u8]> = read.of_trees().map(|(name, _)| name).collect();
+    for (name, ranges) in read.of_trees() {
+        for range in ranges {
+            match tree.changed_since(At::Newest, name, range, since) {
+                Ok(false) => {}
+                Ok(true) | Err(tree::Error::NoSuchTree) => return Ok(true),
+                Err(refused) => return Err(refused.into()),
+            }
+        }
+    }
+    for names in read.of_catalog() {
+        // A tree whose keys were read is answered by them: its root says when it was made, swapped or named again,
+        // and its name's entry, which every commit that changes it writes, would be changed by any key.
+        if let (Bound::Included(name), Bound::Included(end)) = names
+            && name == end
+            && trees.contains(&name.as_slice())
+        {
+            continue;
+        }
+        if tree.names_changed_since(At::Newest, names, since)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A read of one snapshot, by a slot of its process's own: what it reads is held to that snapshot, and each read
