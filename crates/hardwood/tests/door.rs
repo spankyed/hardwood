@@ -206,7 +206,7 @@ fn a_kept_read_is_not_expired_however_long_it_is_held() {
         let answer = if kept { db.read_kept(reading) } else { db.read(reading) }.map(|(value, _)| value);
         match kept {
             true => assert_eq!(answer, Ok(Some(b"before".to_vec()))),
-            false => assert_eq!(answer, Err(Error::Kernel(hardwood_kernel::commit::Error::Expired))),
+            false => assert_eq!(answer, Err(Error::Expired)),
         }
     }
     drop((db, other));
@@ -266,7 +266,7 @@ fn a_read_whose_snapshot_expires_is_answered_expired_over_the_caller_s_error() {
         LockFile::new(shared).poison();
         Err::<(), _>(Failed::Refused)
     });
-    assert_eq!(answer, Err(Failed::Door(Error::Kernel(hardwood_kernel::commit::Error::Expired))));
+    assert_eq!(answer, Err(Failed::Door(Error::Expired)));
     // The next call recovers the session and goes on.
     assert!(db.write(|tx| tx.put(b"t", b"after", b"it")).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
@@ -652,6 +652,39 @@ fn commits_are_read_after_the_session_failed_and_was_recovered() {
         drop((other, db));
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// An open tells apart what it found in a data file that is not a database it reads: a file not hardwood's, one of a
+/// version this build does not read, and one damaged. It makes nothing over any of them.
+#[test]
+fn an_open_tells_a_file_not_hardwood_s_one_of_another_version_and_one_damaged() {
+    use hardwood_format::file::Header;
+    use hardwood_format::hash::crc32c;
+    let refused = |name: &str, change: &dyn Fn(&mut Vec<u8>)| {
+        let dir = fresh(name);
+        let db = Db::open(&dir).expect("it opens");
+        db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+        drop(db);
+        let mut bytes = std::fs::read(dir.join("data")).expect("it is there");
+        change(&mut bytes);
+        std::fs::write(dir.join("data"), &bytes).expect("it is written");
+        let answer = Db::open(&dir).map(|_| ());
+        assert_eq!(std::fs::read(dir.join("data")).expect("it is there"), bytes, "{name}: nothing is made over it");
+        let _ = std::fs::remove_dir_all(&dir);
+        answer
+    };
+    let not_ours = |bytes: &mut Vec<u8>| bytes.iter_mut().for_each(|byte| *byte = b'x');
+    assert_eq!(refused("not-hardwood", &not_ours), Err(Error::NotHardwood));
+    let later = |bytes: &mut Vec<u8>| {
+        bytes[8..12].copy_from_slice(&(hardwood_format::VERSION + 1).to_le_bytes());
+        let checksum = crc32c(0, &bytes[..32]);
+        bytes[32..Header::BYTES].copy_from_slice(&checksum.to_le_bytes());
+    };
+    assert_eq!(refused("later-version", &later), Err(Error::UnknownVersion { version: hardwood_format::VERSION + 1 }));
+    let flipped = |bytes: &mut Vec<u8>| bytes[20] ^= 1;
+    assert!(matches!(refused("damaged-header", &flipped), Err(Error::Damaged(_))));
+    let cut = |bytes: &mut Vec<u8>| bytes.truncate(bytes.len() - 100);
+    assert!(matches!(refused("cut-short", &cut), Err(Error::Damaged(_))));
 }
 
 /// Whether a commit is durable is a read, which syncs nothing: a process a recovery expired attaches again and is
