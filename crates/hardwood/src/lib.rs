@@ -1326,6 +1326,12 @@ impl Db {
     /// session that failed is not recovered here, as a recovery syncs. Until a call that mends recovers it, such as
     /// [`Db::wait_durable`], a commit not answered durable before is not yet either.
     ///
+    /// A commit answered durable is durable: no recovery loses it. But after a recovery, a database opened again among
+    /// them, a commit of the history before it is answered not yet, though it was answered durable before, until the
+    /// session's epoch is begun, by a sync or its first write, and that is durable. [`Db::wait_durable`] does both, and
+    /// answers it durable. A caller that lets output out once its commit is durable does not take back what it let out
+    /// when a later answer is not yet.
+    ///
     /// # Errors
     ///
     /// What the kernel refused, after attaching again.
