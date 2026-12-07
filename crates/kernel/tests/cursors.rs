@@ -118,10 +118,11 @@ fn a_cursor_past_the_cap_is_kept_for_to_the_cap_and_no_further() {
 /// for: the trim is of the cursors the newest commit holds.
 #[test]
 fn a_cursor_registered_as_a_checkpoint_is_under_way_is_kept_for() {
-    // The writer lock is asked for by each of a checkpoint's steps, then by the trim, and last to give back what is free:
-    // here none is free as many pages together as are given back, so nothing is leased, and no seventh turn ends it.
+    // The writer lock is asked for by each of a checkpoint's steps but its sync, which notes without it what this
+    // process vouches for; then by the trim, and last to give back what is free: here none is free as many pages
+    // together as are given back, so nothing is leased, and no sixth turn ends it.
     let mut kept_for = 0;
-    for step in 1..=5 {
+    for step in 1..=4 {
         let (machine, mut other) = made();
         let commits: Vec<Seq> = (0..6).map(|n| large(&mut other, n)).collect();
         let early = commits[1];
@@ -141,12 +142,12 @@ fn a_cursor_registered_as_a_checkpoint_is_under_way_is_kept_for() {
         counting.set(true);
         hold.checkpoint().expect("it is taken");
         counting.set(false);
-        assert_eq!(asked.get(), 6, "a checkpoint asks for the writer lock at each of its steps");
+        assert_eq!(asked.get(), 5, "a checkpoint asks for the writer lock at each of its steps");
         let changes = hold.changes(early).expect("read");
         assert!(changes.is_some(), "registered at step {step}");
         kept_for += 1;
     }
-    assert_eq!(kept_for, 5);
+    assert_eq!(kept_for, 4);
 }
 
 /// With a consumer behind what is kept and the journal beginning inside a commit, what is left of that commit's

@@ -242,3 +242,44 @@ fn what_a_failed_sync_gave_up_on_and_the_system_evicted_is_lost_and_answered_so(
     eprintln!("evicted: {lost} lost, {kept} kept past the synced commit");
     assert!(lost > 0 && kept > 0, "{lost} lost, {kept} kept past the synced commit");
 }
+
+/// While the flag is set no number is answered, of the epoch the process knows or one before, and nothing is synced:
+/// a process that asks or syncs is told the session failed, without the writer lock as with it.
+#[test]
+fn while_a_sync_has_failed_nothing_is_answered_or_synced() {
+    let (_machine, mut maker, mut writer, seqs, _) = failed();
+    for hold in [&mut maker, &mut writer] {
+        assert_eq!(hold.durable(seqs[0]), Err(Error::Poisoned));
+        assert_eq!(hold.durable(seqs[3]), Err(Error::Poisoned));
+        assert_eq!(hold.sync(), Err(Error::Poisoned));
+    }
+}
+
+/// A process a recovery expired is answered nothing and syncs nothing, though it asks of the new epoch and its
+/// descriptors were open before the commit it would sync: what it vouches for is of the session before.
+#[test]
+fn a_process_a_recovery_expired_neither_answers_nor_syncs() {
+    let (_machine, mut maker, mut writer, _, _) = failed();
+    let epoch = maker.recover().expect("it recovers");
+    let next = maker.transact(|db| db.put(b"t", b"after", b"it")).expect("it is committed").0;
+    assert_eq!(writer.durable(epoch), Err(Error::Expired));
+    assert_eq!(writer.durable(next), Err(Error::Expired));
+    assert_eq!(writer.sync(), Err(Error::Expired));
+    assert_eq!(maker.lock_file().durable(), epoch, "nothing was made durable by the expired process");
+    assert_eq!(maker.durable(next), Ok(Durability::NotYet));
+}
+
+/// Under its own write held open, a process answers a number of an epoch before the session's by where that epoch
+/// ended, without asking for the writer lock it holds.
+#[test]
+fn under_a_write_held_open_a_number_of_an_earlier_epoch_is_answered_by_its_end() {
+    let (_machine, mut maker, _writer, seqs, _) = failed();
+    maker.recover().expect("it recovers");
+    maker.begin().expect("a write is held open");
+    maker.tree().put(b"t", b"held", b"open").expect("it is put");
+    for seq in &seqs {
+        assert_eq!(maker.durable(*seq), Ok(Durability::Durable), "{seq:?}");
+    }
+    assert_eq!(maker.durable(Seq::new(1, 9)), Ok(Durability::Lost));
+    maker.give_up().expect("it is given up");
+}
