@@ -132,12 +132,12 @@ Stage 2 is in progress.
 
 ## Stage 5 · The kernel, whole
 
-2 of 7 held.
+3 of 7 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
-| `stamp.yes-is-owed` | Where `changed_since(range, S)` says yes, the range meets a leaf written since S, or an entry whose keys changed since S: by a split, a neighbour removed or cut out, or a root swapped or giving way. | a model | `crates/models/src/stamps.rs` |
-| `stamp.yes-is-owed` | Where `changed_since(range, S)` says yes, the range meets a leaf written since S, or an entry whose keys changed since S: by a split, a neighbour removed or cut out, or a root swapped or giving way. | a simulation | nothing yet |
+| `stamp.yes-is-owed` | Where `changed_since(range, S)` says yes, the range meets a leaf written since S, or an entry whose keys changed since S: by a split, a neighbour removed or cut out, a join written as one page, or a root swapped or giving way. | a model | `crates/models/src/stamps.rs` |
+| `stamp.yes-is-owed` | Where `changed_since(range, S)` says yes, the range meets a leaf written since S, or an entry whose keys changed since S: by a split, a neighbour removed or cut out, a join written as one page, or a root swapped or giving way. | a simulation | `crates/checks/tests/owed.rs` |
 | `unit.reads-hold` | A unit held across calls becomes a write only if no commit since its snapshot changed what it read, by the journal while it holds those commits and by stamps after; a unit whose snapshot expired reads nothing more; a second unit of a thread that writes while the first holds the writer is refused; and one dropped is given up. | a model | `crates/models/src/unit.rs` |
 | `unit.reads-hold` | A unit held across calls becomes a write only if no commit since its snapshot changed what it read, by the journal while it holds those commits and by stamps after; a unit whose snapshot expired reads nothing more; a second unit of a thread that writes while the first holds the writer is refused; and one dropped is given up. | a simulation | nothing yet |
 | `speed.reads-no-slower` | A point read and a range scan through the door are no slower than LMDB's baselines. | a record | nothing yet |
