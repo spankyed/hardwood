@@ -246,9 +246,6 @@ impl Run<'_> {
         }
     }
 
-    /// A commit aimed at what one watched read answered: its last and first keys put again or taken away, the
-    /// key it found, the ends of its range, or its tree swapped, named again, dropped or made. Say what it did, and
-    /// the keys it changed.
     /// The open write's commit refused at its first write to the file, which is after it has joined what it left
     /// small, and the write left open to go on: the tree's contract has the write as it was, to be committed again
     /// or given up, though the door gives it up. A write with nothing to write is committed, as both are told.
@@ -273,6 +270,9 @@ impl Run<'_> {
         }
     }
 
+    /// A commit aimed at what one watched read answered: its last and first keys put again or taken away, the
+    /// key it found, the ends of its range, or its tree swapped, named again, dropped or made. Say what it did, and
+    /// the keys it changed.
     fn aim(&mut self, step: &str) {
         if self.watches.is_empty() {
             return;
