@@ -5,8 +5,10 @@
 #![cfg(any(unix, windows))]
 
 use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
 
-use hardwood::{Db, Error};
+use hardwood::{Db, Durability, Error, Seq};
 
 fn fresh(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("hardwood-unit-{name}-{}", std::process::id()));
@@ -348,19 +350,59 @@ fn a_write_says_the_number_it_commits_as() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// While a unit writes, a sync and a value staged on its thread are refused, and do not wait on the writer the unit
-/// holds; once it ends, each is had.
+/// While a unit writes, a sync on its thread makes the commit before it durable, under the writer the unit holds; a
+/// value staged there is refused, and does not wait on that writer. Once the unit ends, each is had.
 #[test]
-fn while_a_unit_writes_its_thread_neither_syncs_nor_stages() {
+fn while_a_unit_writes_its_thread_syncs_and_does_not_stage() {
     let (dir, db) = made("holds-off");
     let committed = db.committed();
+    assert_eq!(db.durable(committed), Ok(Durability::NotYet));
     let mut unit = db.begin().expect("it begins");
     unit.write(|tx| tx.put(b"t", b"x", b"1")).expect("it writes");
-    assert_eq!(db.wait_durable(committed), Err(Error::WriteOpen));
+    assert_eq!(db.wait_durable(committed), Ok(Durability::Durable));
+    assert_eq!(db.durable(committed), Ok(Durability::Durable));
     assert_eq!(db.stage(5000).map(|_| ()), Err(Error::WriteOpen));
     let seq = unit.commit().expect("it commits").seq;
-    assert!(db.wait_durable(seq).is_ok());
+    assert_eq!(db.durable(seq), Ok(Durability::NotYet));
+    assert_eq!(db.wait_durable(seq), Ok(Durability::Durable));
     assert!(db.stage(5000).is_ok());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A sync of another handle, in another thread, is not held off by a unit that writes: it makes what is committed
+/// durable while the unit is open, without the writer. It wrote once with everything before durable, so it vouches for
+/// every record since; one that cannot is the writer's to append again, and waits for it.
+#[test]
+fn a_unit_that_writes_does_not_hold_off_another_s_sync() {
+    let dir = fresh("another-s-sync");
+    let db = Db::open(&dir).expect("it opens");
+    assert_eq!(db.wait_durable(db.committed()), Ok(Durability::Durable));
+    let (opened, is_opened) = mpsc::channel();
+    let (ask, asked) = mpsc::channel::<Seq>();
+    let (answer, answered) = mpsc::channel();
+    let other = {
+        let dir = dir.clone();
+        std::thread::spawn(move || {
+            // Opened before the commits it is to make durable, so it vouches for their records.
+            let db = Db::open(&dir).expect("it opens again");
+            // Under the writer, it learns that no record after the newest commit was written before its own.
+            db.write(|tx| tx.put(b"t", b"o", b"1")).expect("it is committed");
+            opened.send(()).expect("it is heard");
+            let seq = asked.recv().expect("it is asked");
+            answer.send(db.wait_durable(seq)).expect("it is heard");
+        })
+    };
+    is_opened.recv().expect("it opened");
+    let committed = db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed").1.seq;
+    let mut unit = db.begin().expect("it begins");
+    unit.write(|tx| tx.put(b"t", b"x", b"1")).expect("it writes");
+    ask.send(committed).expect("it is heard");
+    let synced = answered.recv_timeout(Duration::from_secs(20));
+    unit.commit().expect("it commits");
+    other.join().expect("it ends");
+    assert_eq!(synced, Ok(Ok(Durability::Durable)), "the other's sync did not wait for the unit");
+    assert_eq!(db.durable(committed), Ok(Durability::Durable));
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

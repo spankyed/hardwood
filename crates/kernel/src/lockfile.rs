@@ -310,6 +310,20 @@ impl<S: Shared> LockFile<S> {
         }
     }
 
+    /// The committed number and where its record ends, read without the writer lock (`publish.rs`): the number, then
+    /// the copy in use, then the number again, taken only if it has not moved and is the one the copy names. A copy is
+    /// written only while it is not in use, and the copy in use for a commit is written again only by the writer two
+    /// commits on, after the commit between is numbered: a number that has not moved, and a copy that names it, is a
+    /// copy no writer was writing. None if a commit was being published as they were read, or its writer died
+    /// part-way.
+    pub fn noted(&self) -> Option<(Seq, Place)> {
+        let committed = self.shared.load(COMMITTED);
+        let at = COPIES[self.state().in_use];
+        let (named, segment, place) = (self.shared.load(at), self.shared.load(at + 1), self.shared.load(at + 2));
+        (named == committed && self.shared.load(COMMITTED) == committed)
+            .then(|| (Seq::from_bytes(committed.to_le_bytes()), Place { segment, at: place }))
+    }
+
     /// The root word: the catalog's root page and its height, if the committed tree has a catalog.
     pub fn root(&self) -> Option<(PageNumber, u8)> {
         match self.shared.load(ROOT) {
@@ -467,6 +481,14 @@ impl<S: Shared> LockFile<S> {
     pub fn pending_epoch(&self) -> Option<u32> {
         let word = self.shared.load(EPOCH);
         (word & PENDING != 0).then_some(word as u32)
+    }
+
+    /// The session's epoch, begun or to be begun at its first write, read in one load: none before it has one.
+    pub fn session_epoch(&self) -> Option<u32> {
+        match self.shared.load(EPOCH) {
+            0 => None,
+            word => Some(word as u32),
+        }
     }
 
     /// Say that the session is to begin `epoch` at its first write.
