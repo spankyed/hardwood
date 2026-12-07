@@ -140,33 +140,54 @@ crates/kernel/src/tree.rs: replace | with ^ in Summary::field
     why: Equivalent. The number has just been shifted up a byte, so its low byte is nothing and `|` and `^` with the
     next byte are one number.
 
-crates/kernel/src/tree/vacuum.rs: replace + with * in Db<F>::ceiling
-    why: Timeout: `low = mid * 1` is `low = mid`, and once the two are a page apart `mid` is `low`: if that page does
-    not hold, the search loops for ever. Caught in effect; listed because a hang is not a failure.
-
-crates/kernel/src/tree/vacuum.rs: replace + with - in Db<F>::ceiling
-    why: Timeout: `low = mid - 1` steps back below the page that did not hold, and the search comes to it again for
-    ever. Caught in effect; listed because a hang is not a failure.
-
-crates/kernel/src/tree/vacuum.rs: replace - with + in Db<F>::ceiling
-    why: Timeout: `low + (high + low) / 2` is at or past `high` once `low` is a third of it, and a page there holds
-    (the file's end always does), so `high = mid` moves `high` out, or not at all, and the search never closes.
-    Caught in effect; listed because a hang is not a failure.
-
-crates/kernel/src/tree/vacuum.rs: replace - with / in Db<F>::ceiling
-    why: Timeout: `low + (high / low) / 2` stays between the two, and is `low` once `high` is less than twice it, so
-    the search goes on a page at a time and a file of the checks' size takes it past the time allowed. It finds the
-    same ceiling, at length; listed because a slow run is not a failure.
-
-crates/kernel/src/tree/vacuum.rs: replace / with % in Db<F>::ceiling
-    why: Timeout: `(high - low) % 2` moves the search a page at a time, and a file of the checks' size takes it past
-    the time allowed. It finds the same ceiling, at length; listed because a slow run is not a failure.
-
-crates/kernel/src/tree/vacuum.rs: replace < with <= in Db<F>::ceiling
-    why: Timeout: with `low <= high` the search goes on once the two meet, `high = mid` leaves them where they are,
-    and it loops for ever. Caught in effect; listed because a hang is not a failure.
-
-crates/kernel/src/tree/vacuum.rs: replace > with >= in Db<F>::ceiling
-    why: Equivalent. A ceiling at `FIRST` holds only with no page used past it, since no free page lies below the
-    first, so `used_past(ceiling) > 0` refuses it either way; and the search reaches `FIRST` without holding it only
-    in a file that ends there, where nothing is cut.
+# Not yet entries: survivors of runs narrowed to a file or a pattern, which `mutants/missed.txt` does not hold, since
+# it is the last whole run's alone. Each is entered as it stands here once a whole run misses it, and dropped if that
+# run catches it.
+#
+# kernel/vacuum (#194): crates/kernel/src/tree/vacuum.rs, by hand on the mutants workflow; crates/kernel/src/tree.rs,
+# narrowed to what the vacuum changed, run 47746269799.
+#
+# crates/kernel/src/tree/vacuum.rs: replace + with * in Db<F>::ceiling
+#     why: Timeout: `low = mid * 1` is `low = mid`, and once the two are a page apart `mid` is `low`: if that page does
+#     not hold, the search loops for ever. Caught in effect; listed because a hang is not a failure.
+#
+# crates/kernel/src/tree/vacuum.rs: replace + with - in Db<F>::ceiling
+#     why: Timeout: `low = mid - 1` steps back below the page that did not hold, and the search comes to it again for
+#     ever. Caught in effect; listed because a hang is not a failure.
+#
+# crates/kernel/src/tree/vacuum.rs: replace - with + in Db<F>::ceiling
+#     why: Timeout: `low + (high + low) / 2` is at or past `high` once `low` is a third of it, and a page there holds
+#     (the file's end always does), so `high = mid` moves `high` out, or not at all, and the search never closes.
+#     Caught in effect; listed because a hang is not a failure.
+#
+# crates/kernel/src/tree/vacuum.rs: replace - with / in Db<F>::ceiling
+#     why: Timeout: `low + (high / low) / 2` stays between the two, and is `low` once `high` is less than twice it, so
+#     the search goes on a page at a time and a file of the checks' size takes it past the time allowed. It finds the
+#     same ceiling, at length; listed because a slow run is not a failure.
+#
+# crates/kernel/src/tree/vacuum.rs: replace / with % in Db<F>::ceiling
+#     why: Timeout: `(high - low) % 2` moves the search a page at a time, and a file of the checks' size takes it past
+#     the time allowed. It finds the same ceiling, at length; listed because a slow run is not a failure.
+#
+# crates/kernel/src/tree/vacuum.rs: replace < with <= in Db<F>::ceiling
+#     why: Timeout: with `low <= high` the search goes on once the two meet, `high = mid` leaves them where they are,
+#     and it loops for ever. Caught in effect; listed because a hang is not a failure.
+#
+# crates/kernel/src/tree/vacuum.rs: replace > with >= in Db<F>::ceiling
+#     why: Equivalent. A ceiling at `FIRST` holds only with no page used past it, since no free page lies below the
+#     first, so `used_past(ceiling) > 0` refuses it either way; and the search reaches `FIRST` without holding it only
+#     in a file that ends there, where nothing is cut.
+#
+# crates/kernel/src/tree.rs: replace + with * in Db<F>::commit_of
+#     why: Equivalent. After a step finds no room and moved nothing whole across its ceiling, the next ceiling is the
+#     lowest page from this floor with no more than half as many pages used past it as the ceiling had. Every page at
+#     or below the ceiling has at least as many used past it, so none holds, and a search from ceiling - 1, ceiling
+#     or ceiling + 1 finds the same page. Where none are used past the ceiling, each finds one with none past it,
+#     which `Db::ceiling` refuses.
+#
+# crates/kernel/src/tree.rs: replace + with - in Db<F>::commit_of
+#     why: Equivalent. After a step finds no room and moved nothing whole across its ceiling, the next ceiling is the
+#     lowest page from this floor with no more than half as many pages used past it as the ceiling had. Every page at
+#     or below the ceiling has at least as many used past it, so none holds, and a search from ceiling - 1, ceiling
+#     or ceiling + 1 finds the same page. Where none are used past the ceiling, each finds one with none past it,
+#     which `Db::ceiling` refuses.
