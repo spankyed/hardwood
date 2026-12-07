@@ -62,6 +62,11 @@ pub struct Protocol {
     /// A sync in a session whose epoch commit is yet to be appended appends it first. Without this only a commit
     /// does, and a number of the epoch before is not answered while nothing is committed.
     pub sync_begins_a_pending_epoch: bool,
+    /// A number of an epoch before the newest commit's, with no end of its epoch believed, is lost once the newest
+    /// commit's epoch commit is durable, whether or not that commit says where an epoch ended: one that says none
+    /// began a history that was lost whole, and the number's epoch is not in it. Without this only an epoch commit
+    /// that says where an epoch ended answers lost, and after a history lost whole the number is never answered.
+    pub lost_once_a_later_epoch_is_durable: bool,
 }
 
 impl Protocol {
@@ -72,6 +77,7 @@ impl Protocol {
         recovery_begins_an_epoch: true,
         answered_in_the_session_it_knew: true,
         sync_begins_a_pending_epoch: true,
+        lost_once_a_later_epoch_is_durable: true,
     };
 }
 
@@ -116,13 +122,14 @@ struct Commit {
     ends: Option<(u8, u8)>,
 }
 
-/// What the caller last caught up to: the session's epoch, how many recoveries had run, and the epoch commits of
-/// the history, each with where the epoch before it ended.
+/// What the caller last caught up to: the session's epoch, how many recoveries had run, the epoch commits of the
+/// history, each with where the epoch before it ended, and the epoch commit of the newest commit's epoch.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Known {
     epoch: u8,
     recoveries: u8,
     ends: Vec<(Seq, (u8, u8))>,
+    begun: Option<Seq>,
 }
 
 /// What the system holds: the history, what of it is written, the lock file, and the caller.
@@ -161,7 +168,9 @@ impl System {
     /// What a caller catching up now knows.
     fn known(&self) -> Known {
         let ends = self.history.iter().filter_map(|commit| commit.ends.map(|ends| (commit.seq, ends))).collect();
-        Known { epoch: self.epoch, recoveries: self.recoveries, ends }
+        // Every epoch after the first begins with its epoch commit, whether or not it says where one ended.
+        let begun = self.newest().filter(|newest| newest.epoch > 1).map(|newest| Seq { epoch: newest.epoch, place: 1 });
+        Known { epoch: self.epoch, recoveries: self.recoveries, ends, begun }
     }
 
     /// The caller's session has failed, or been recovered, since it caught up.
@@ -270,6 +279,13 @@ impl Epochs {
             if ends.iter().any(|(epoch, _)| *epoch > held.epoch) {
                 return Some(Answer::Lost);
             }
+            // The epoch commit of a later epoch is durable, and the history to it has no end of this one.
+            let durable = |seq: Seq| system.durable.is_some_and(|durable| seq <= durable);
+            if self.protocol.lost_once_a_later_epoch_is_durable
+                && known.begun.is_some_and(|begun| begun.epoch > held.epoch && durable(begun))
+            {
+                return Some(Answer::Lost);
+            }
             return None;
         }
         // Within the epoch, or by comparison: durable once the durable number is not before it.
@@ -292,7 +308,7 @@ impl Parted for Epochs {
             poisoned: false,
             recoveries: 0,
             held: None,
-            known: Known { epoch: 1, recoveries: 0, ends: Vec::new() },
+            known: Known { epoch: 1, recoveries: 0, ends: Vec::new(), begun: None },
         };
         system.known = system.known();
         vec![Whole { system, ghost: Ghost::default(), spent: Spent::default() }]
@@ -587,6 +603,18 @@ mod tests {
                 }
                 assert_eq!(*property, "a number held is answered");
             }
+            _ => panic!("{report}"),
+        }
+    }
+
+    /// After a history lost whole, the next epoch commit says where no epoch ended, and a number of an epoch in what
+    /// was lost is never answered if only an end answers it lost.
+    #[test]
+    fn a_number_of_a_history_lost_whole_is_never_answered_if_only_an_end_answers_it_lost() {
+        let model = without(|rules| rules.lost_once_a_later_epoch_is_durable = false);
+        let report = answered(&model).run();
+        match &report.finding {
+            Finding::Never { property, .. } => assert_eq!(*property, "a number held is answered"),
             _ => panic!("{report}"),
         }
     }

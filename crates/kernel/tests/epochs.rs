@@ -376,3 +376,32 @@ fn a_session_that_only_reads_and_asks_appends_nothing() {
     assert_eq!(records(&machine).len(), before);
     assert_eq!(opened.lock_file().pending_epoch(), Some(2));
 }
+
+/// A loss of power right after a database is made can take its first commit, which the epoch record is synced
+/// before and the commit is not: the history is lost whole, and the next epoch's commit says where no epoch ended. A
+/// number of the first epoch a caller kept is lost, and is answered so once that commit is durable, and not before.
+#[test]
+fn a_number_of_a_history_lost_whole_is_lost_once_the_next_epoch_s_commit_is_durable() {
+    let mut lost_whole = 0;
+    for seed in 0..32 {
+        let (machine, hold) = made();
+        let first = hold.lock_file().committed();
+        assert_eq!(first, Seq::new(1, 1));
+        drop(hold);
+        machine.restart(seed);
+        let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+        if opened.lock_file().committed() != Seq::NONE {
+            continue;
+        }
+        lost_whole += 1;
+        assert_eq!(opened.durable(first), Ok(Durability::NotYet), "seed {seed}: epoch 2 is not begun");
+        let (written, _) = opened.transact(|db| db.put(b"t", b"k", b"v")).expect("it is committed");
+        assert_eq!(written, Seq::new(2, 2), "seed {seed}");
+        assert_eq!(opened.durable(first), Ok(Durability::NotYet), "seed {seed}: epoch 2's commit is not durable");
+        assert_eq!(opened.sync(), Ok(written), "seed {seed}");
+        assert_eq!(opened.tree().ends(At::Newest), Ok(Vec::new()), "seed {seed}: no epoch ended");
+        assert_eq!(opened.durable(first), Ok(Durability::Lost), "seed {seed}");
+        assert_eq!(opened.durable(Seq::new(2, 1)), Ok(Durability::Durable), "seed {seed}");
+    }
+    assert!(lost_whole > 0, "no seed lost the first commit");
+}

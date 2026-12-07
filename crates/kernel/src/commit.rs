@@ -482,7 +482,8 @@ impl<S: System> Hold<S> {
     }
 
     /// Whether the commit of `held` is durable: within the session's epoch, once the durable number is not before
-    /// it; of an earlier epoch, by where its epoch ended, believed once the epoch commit that says so is durable.
+    /// it; of an earlier epoch, by where its epoch ended, believed once the epoch commit that says so is durable, and
+    /// lost if no end of it is believed and a later epoch's commit is durable, which an epoch's end would be before.
     /// A number of another epoch is never compared with the durable number. [`Seq::NONE`] is before every commit and
     /// of no epoch, and is durable whatever the session.
     ///
@@ -522,6 +523,13 @@ impl<S: System> Hold<S> {
         // A believed epoch commit of a later epoch that says nothing of this one: each says where the epoch before
         // it in the history ended, so this one did not reach the history, and no later one will say otherwise.
         if believed_by.iter().any(|by| *by > held.epoch()) {
+            return Ok(Durability::Lost);
+        }
+        // The newest commit is of a later epoch whose epoch commit is durable, and the history to it has no end of this
+        // one believed. That commit may say where no epoch ended, having begun after a history lost whole, and this
+        // epoch is not in the history either way.
+        let newest = self.tree.seq(At::Newest)?;
+        if newest.epoch() > held.epoch() && Seq::new(newest.epoch(), 1) <= durable {
             return Ok(Durability::Lost);
         }
         Ok(Durability::NotYet)
