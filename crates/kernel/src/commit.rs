@@ -47,7 +47,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use hardwood_format::file::Database;
-use hardwood_format::hash::Blake3;
+use hardwood_format::hash::{Blake3, Hash128};
 use hardwood_format::journal::{Kind, Op, Record};
 use hardwood_format::leaf::Spill;
 use hardwood_format::seq::Seq;
@@ -284,6 +284,17 @@ pub struct Hold<S: System> {
     attached: u64,
     /// The commit this process's open came back to, if its recovery found a write cut short past the journal's tail.
     restored: Option<Seq>,
+    /// The write that is open, if one is: its number, and where its transaction begins in the journal. One begun by
+    /// [`Hold::begin`] is open across calls, with the writer lock held.
+    open: Option<Open>,
+}
+
+/// A write that is open: the number it commits as, and where its transaction begins in the journal, what it appends
+/// being given up from there if it does not commit.
+#[derive(Clone, Copy, Debug)]
+struct Open {
+    seq: Seq,
+    began: (Place, Option<Hash128>),
 }
 
 /// How many segments behind its tail the journal is kept for the feed's consumers unless it is set.
@@ -334,6 +345,7 @@ impl<S: System> Hold<S> {
             opened_after,
             attached,
             restored: None,
+            open: None,
         };
         hold.begin_epoch(epoch, None)?;
         Ok(hold)
@@ -451,7 +463,15 @@ impl<S: System> Hold<S> {
         hold.lock.store_epoch(epoch, false);
         hold.epoch = epoch;
         let seq = Seq::new(epoch, 1);
-        match hold.write(seq, |db| ended.map_or(Ok(()), |(epoch, place)| db.ended(epoch, place))) {
+        let began = (hold.journal.tail(), hold.journal.chain());
+        let written = match hold.tree.begin_as(seq) {
+            Ok(()) => {
+                let ran = ended.map_or(Ok(()), |(epoch, place)| hold.tree.ended(epoch, place));
+                hold.write(seq, began, ran)
+            }
+            Err(refused) => Err(refused.into()),
+        };
+        match written {
             Ok(()) => Ok(seq),
             Err(Error::Unknown) => Err(Error::Unknown),
             Err(refused) => {
@@ -532,6 +552,7 @@ impl<S: System> Hold<S> {
             opened_after,
             attached,
             restored,
+            open: None,
         };
         // Joined a session whose sync has failed: the processes are there, and this one recovers it with them. If
         // another does as it waits, it joins the session as it is then, which may have failed again.
@@ -591,6 +612,7 @@ impl<S: System> Hold<S> {
             opened_after,
             attached,
             restored: None,
+            open: None,
         })
     }
 
@@ -1070,19 +1092,144 @@ impl<S: System> Hold<S> {
         write: impl FnOnce(&mut Db<S::File>) -> Result<T, tree::Error>,
     ) -> Result<(Seq, T), Error> {
         self.locked(|hold| {
-            let copy = hold.ready()?;
-            let copy = hold.begun(copy)?;
-            let seq = hold.next(copy.committed).expect("an epoch with no place left was followed by another");
-            hold.lock.begin();
-            match hold.write(seq, write) {
-                Ok(answer) => Ok((seq, answer)),
-                Err(Error::Unknown) => Err(Error::Unknown),
-                Err(refused) => {
-                    hold.lock.clear();
-                    Err(refused)
-                }
-            }
+            hold.open_write()?;
+            let mut answer = None;
+            let ran = write(&mut hold.tree).map(|answered| answer = Some(answered));
+            hold.close_write(ran).map(|seq| (seq, answer.expect("a write that committed answered")))
         })
+    }
+
+    /// Begin a write that is held open across calls, and say the number it commits as: the writer lock is taken, and
+    /// held until the write is committed ([`Hold::commit`]) or given up ([`Hold::give_up`]). Its calls are the tree's
+    /// ([`Hold::tree`]). While it is open, whatever else of this process would take the writer lock is refused, and
+    /// does not wait on a lock its own process holds.
+    ///
+    /// # Errors
+    ///
+    /// [`tree::Error::WriteOpen`] if a write is open; and as [`Hold::transact`] before its write, nothing being open
+    /// then.
+    pub fn begin(&mut self) -> Result<Seq, Error> {
+        self.locked_open(|hold| hold.open_write())
+    }
+
+    /// Commit the write that is open, and let the writer lock go: as [`Hold::transact`] commits what its closure did.
+    ///
+    /// # Errors
+    ///
+    /// [`tree::Error::NoWrite`] if none is open; and as [`Hold::transact`], the write given up whatever it answers.
+    pub fn commit(&mut self) -> Result<Seq, Error> {
+        if self.open.is_none() {
+            return Err(Error::Tree(tree::Error::NoWrite));
+        }
+        self.unlocked_after(|hold| hold.close_write(Ok(())))
+    }
+
+    /// Give up the write that is open, and let the writer lock go.
+    ///
+    /// # Errors
+    ///
+    /// [`tree::Error::NoWrite`] if none is open; [`Error::Poisoned`] if a sync of what a load inside it filled
+    /// failed, which ends the session; and what the system and the tree refuse of giving it up. It is given up all the
+    /// same.
+    pub fn give_up(&mut self) -> Result<(), Error> {
+        if self.open.is_none() {
+            return Err(Error::Tree(tree::Error::NoWrite));
+        }
+        self.unlocked_after(|hold| match hold.close_write(Err(tree::Error::NoWrite)) {
+            Err(Error::Tree(tree::Error::NoWrite)) => Ok(()),
+            Err(refused) => Err(refused),
+            Ok(_) => unreachable!("a write given up commits nothing"),
+        })
+    }
+
+    /// Let go of the write that is open as a thread that unwinds does: the tree's write is dropped and the
+    /// lock let go, and the in-progress word left as it is, for the next writer to mend as a dead writer's.
+    pub fn abandon(&mut self) {
+        if self.open.take().is_some() {
+            if self.tree.sync_failed() {
+                self.lock.poison();
+            }
+            self.tree.abandon();
+            let _ = self.system.unlock(Lock::Writer);
+        }
+    }
+
+    /// Whether a write is open across calls ([`Hold::begin`]).
+    #[must_use]
+    pub fn writing(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// Under the writer lock, taken here: open a write with `open`, and keep the lock if it is opened; let it go if it
+    /// is not, or if the thread unwinds.
+    fn locked_open(&mut self, open: impl FnOnce(&mut Self) -> Result<Seq, Error>) -> Result<Seq, Error> {
+        if self.open.is_some() {
+            return Err(Error::Tree(tree::Error::WriteOpen));
+        }
+        self.system.lock(Lock::Writer, How::Exclusive, true)?;
+        let mut locked = Locked { hold: self, unwinding: true };
+        let opened = open(locked.hold);
+        locked.unwinding = false;
+        drop(locked);
+        match opened {
+            Ok(seq) => Ok(seq),
+            Err(refused) => {
+                let refused = self.as_in_session(refused);
+                self.system.unlock(Lock::Writer)?;
+                Err(refused)
+            }
+        }
+    }
+
+    /// Run `then` under the writer lock an open write holds, and let it go after, whatever `then` answers, and if the
+    /// thread unwinds.
+    fn unlocked_after<T>(&mut self, then: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        let mut locked = Locked { hold: self, unwinding: true };
+        let answer = then(locked.hold);
+        locked.unwinding = false;
+        drop(locked);
+        let answer = answer.map_err(|refused| self.as_in_session(refused));
+        self.system.unlock(Lock::Writer)?;
+        answer
+    }
+
+    /// What the tree refused, as what is so: in a session that is to be recovered, or was, a page the system gave up
+    /// on is found damaged by whoever reads it first.
+    fn as_in_session(&self, refused: Error) -> Error {
+        match refused {
+            Error::Tree(_) => self.in_session().err().unwrap_or(refused),
+            refused => refused,
+        }
+    }
+
+    /// Under the writer lock: make ready, begin the epoch if one is to be, and open the write at the next number.
+    fn open_write(&mut self) -> Result<Seq, Error> {
+        let copy = self.ready()?;
+        let copy = self.begun(copy)?;
+        let seq = self.next(copy.committed).expect("an epoch with no place left was followed by another");
+        self.lock.begin();
+        // Where the transaction begins: what it appends is given up from here if it does not commit.
+        let began = (self.journal.tail(), self.journal.chain());
+        if let Err(refused) = self.tree.begin_as(seq) {
+            self.lock.clear();
+            return Err(refused.into());
+        }
+        self.open = Some(Open { seq, began });
+        Ok(seq)
+    }
+
+    /// Under the writer lock: commit the write that is open if what was run in it answered `Ok`, and give it up if
+    /// not, what it answered being what is refused. Nothing is open after.
+    fn close_write(&mut self, ran: Result<(), tree::Error>) -> Result<Seq, Error> {
+        let Open { seq, began } = self.open.take().expect("a write is open");
+        match self.write(seq, began, ran) {
+            Ok(()) => Ok(seq),
+            Err(Error::Unknown) => Err(Error::Unknown),
+            Err(refused) => {
+                self.lock.clear();
+                Err(refused)
+            }
+        }
     }
 
     /// Run `then` under the writer lock, and let it go whatever `then` answers: a process that lives lets go, one
@@ -1098,6 +1245,10 @@ impl<S: System> Hold<S> {
         wait: bool,
         then: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<Option<T>, Error> {
+        // What would take the lock while a write is open is refused: the lock is this process's own.
+        if self.open.is_some() {
+            return Err(Error::Tree(tree::Error::WriteOpen));
+        }
         if !self.system.lock(Lock::Writer, How::Exclusive, wait)? {
             return Ok(None);
         }
@@ -1105,12 +1256,7 @@ impl<S: System> Hold<S> {
         let answer = then(locked.hold);
         locked.unwinding = false;
         drop(locked);
-        // What a tree could not read in a session that is to be recovered, or was, is not what is so: a page the
-        // system gave up on is found damaged by whoever reads it first.
-        let answer = answer.map_err(|refused| match refused {
-            Error::Tree(_) => self.in_session().err().unwrap_or(refused),
-            refused => refused,
-        });
+        let answer = answer.map_err(|refused| self.as_in_session(refused));
         self.system.unlock(Lock::Writer)?;
         answer.map(Some)
     }
@@ -1781,15 +1927,12 @@ impl<S: System> Hold<S> {
     }
 
     /// Write, commit and publish as `seq`, the in-progress word set and the writer lock held.
-    fn write<T>(
+    fn write(
         &mut self,
         seq: Seq,
-        write: impl FnOnce(&mut Db<S::File>) -> Result<T, tree::Error>,
-    ) -> Result<T, Error> {
-        // Where the transaction begins: what it appends is given up from here if it does not commit.
-        let began = (self.journal.tail(), self.journal.chain());
-        self.tree.begin_as(seq)?;
-        let answer = write(&mut self.tree);
+        began: (Place, Option<Hash128>),
+        answer: Result<(), tree::Error>,
+    ) -> Result<(), Error> {
         // A sync of what a load inside it filled that failed ends the session, as any failed sync of the data file does:
         // the system may have marked pages clean that it did not write, this write's or another's.
         if self.tree.sync_failed() {
@@ -1797,13 +1940,10 @@ impl<S: System> Hold<S> {
             self.tree.abort()?;
             return Err(Error::Poisoned);
         }
-        let answer = match answer {
-            Ok(answer) => answer,
-            Err(refused) => {
-                self.tree.abort()?;
-                return Err(Error::Tree(refused));
-            }
-        };
+        if let Err(refused) = answer {
+            self.tree.abort()?;
+            return Err(Error::Tree(refused));
+        }
         let done: Vec<_> = self.tree.done()?.to_vec();
         // What is linked is what this process leased: anything else is no value that was staged, or is another's.
         let linked = match self.linked(&done) {
@@ -1848,14 +1988,14 @@ impl<S: System> Hold<S> {
             self.tree.abort()?;
             return Err(Error::Tree(refused));
         }
-        self.commit(seq, &ops[from..])?;
+        self.append_commit(seq, &ops[from..])?;
         // A lease ends once its link is published, in the same turn (`linking.rs`).
         linked.into_iter().for_each(|entry| self.lock.end_lease(entry));
-        Ok(answer)
+        Ok(())
     }
 
     /// Append the record of the tree's newest commit, `seq`, and publish it.
-    fn commit(&mut self, seq: Seq, ops: &[Op<'_>]) -> Result<(), Error> {
+    fn append_commit(&mut self, seq: Seq, ops: &[Op<'_>]) -> Result<(), Error> {
         let content = self.tree.content(At::Newest)?;
         let kind = Kind::Commit { seq, content };
         if let Err(refused) = self.journal.append(&mut self.system, kind, self.epoch, self.lock.durable(), ops) {
@@ -1985,6 +2125,7 @@ impl<S: System> Drop for Locked<'_, S> {
                 self.hold.lock.poison();
             }
             self.hold.tree.abandon();
+            self.hold.open = None;
             let _ = self.hold.system.unlock(Lock::Writer);
         }
     }

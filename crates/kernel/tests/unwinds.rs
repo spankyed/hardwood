@@ -56,6 +56,23 @@ fn panics(hold: &mut Hold<Process>, puts: u32) {
     assert_eq!(spilled > 0, puts > 0, "it spilled");
 }
 
+/// A write whose closure panics leaves no write open: the process is not writing, and a write held open is begun and
+/// given up, as is one after it.
+#[test]
+fn a_write_that_panics_leaves_none_open() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    hold.tree().set_bound(0);
+    for puts in [0, 400] {
+        panics(&mut hold, puts);
+        assert!(!hold.writing(), "{puts} puts");
+        hold.begin().unwrap_or_else(|refused| panic!("{puts} puts: {refused:?}"));
+        hold.give_up().expect("it is given up");
+        hold.begin().expect("another is begun");
+        hold.give_up().expect("it is given up");
+    }
+}
+
 /// Wherever in a run a write panics, the first of the database's included: the next write of this process and of
 /// another are made, the rows are those of the commits made, and the space is as it is where nothing panicked.
 #[test]
