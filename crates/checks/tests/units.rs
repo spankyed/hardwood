@@ -37,6 +37,8 @@ const NAMES: [&[u8]; 4] = [b"t", b"u", b"v", b"w"];
 /// The tree large commits write, which no unit reads but by listing the trees.
 const FILLER: &[u8] = b"z";
 const KEYS: u64 = 12;
+/// The bytes of a value put to trim the journal.
+const FILL: usize = 64 << 10;
 
 /// An operation of the contract's, answered by the kernel's tree at its newest commit, or by the refusal the contract
 /// has; or what else the tree refused, which a reader whose snapshot expired may be.
@@ -119,6 +121,8 @@ struct Unit {
     since: Seq,
     held: u64,
     reads: Vec<(Op, Answer)>,
+    /// The trees whose making it asked (`Db::made`), a read of the name alone, and what it was answered.
+    made: Vec<(Vec<u8>, Option<Seq>)>,
     expired: bool,
 }
 
@@ -138,6 +142,12 @@ struct Seen {
     /// Refused `Expired`, and a read refused as expired before it.
     expired: u64,
     read_expired: u64,
+    /// Refused by the stamps, a tree it read made or gone since and nothing else it read changed.
+    made_or_gone: u64,
+    /// Refused where when a tree was made is all that changed of what it read.
+    made_changed: u64,
+    /// Commits made to trim the journal.
+    fillers: u64,
 }
 
 struct Run<'a> {
@@ -257,16 +267,59 @@ impl Run<'_> {
                 return;
             }
             let (seq, ()) = self.holds[of]
-                .transact(|db| db.put(FILLER, &[n], &vec![n; 64 << 10]).map(|_| ()))
+                .transact(|db| db.put(FILLER, &[n], &vec![n; FILL]).map(|_| ()))
                 .unwrap_or_else(|failed| panic!("seed {seed}, {step}: {failed:?}"));
             self.commits.push((seq, Touched { trees: BTreeSet::from([FILLER.to_vec()]), catalog: false }));
+            self.seen.fillers += 1;
             self.holds[of].checkpoint().unwrap_or_else(|failed| panic!("seed {seed}, {step}: {failed:?}"));
         }
         panic!("seed {seed}, {step}: the journal still holds every commit after {since:?}");
     }
 
-    /// Begin a unit on process `of`: a reader, tracking from its start, and the reference's hold of the same commit.
-    fn begin(&mut self, of: usize, step: &str) {
+    /// A unit begun with one read, one commit that makes the tree it read or takes it away or names it again, the
+    /// journal trimmed past them, and the unit's write: the stamps asked of a tree there at one end and not at the
+    /// other, with nothing else it read changed to answer for it.
+    fn made_or_gone(&mut self, of: usize, step: &str) {
+        self.begin(of, 0, step);
+        let at = self.units.len() - 1;
+        if self.drawn.once_in(2) {
+            let name = self.name();
+            self.read_made(at, name, step);
+        } else {
+            self.read_more(at, 1, step);
+        }
+        let made = self.units[at].made.first().map(|(name, _)| name.clone());
+        let tree = match self.units[at].reads.first() {
+            _ if made.is_some() => made.expect("a name"),
+            Some((
+                Op::Get { tree, .. }
+                | Op::Scan { tree, .. }
+                | Op::Count { tree, .. }
+                | Op::Rank { tree, .. }
+                | Op::Select { tree, .. },
+                _,
+            )) => tree.clone(),
+            Some((Op::Trees { .. }, _)) => self.name(),
+            _ => return,
+        };
+        let there = self.there();
+        let renamed = self.drawn.once_in(2);
+        let op = match NAMES.iter().map(|name| name.to_vec()).find(|name| !there.contains(name)) {
+            _ if !there.contains(&tree) => Op::Put { key: self.key(), value: vec![1], tree },
+            Some(to) if renamed => Op::Rename { from: tree, to },
+            _ => Op::Drop { tree },
+        };
+        let by = self.drawn.below(self.holds.len() as u64) as usize;
+        self.commit(by, &[op], step);
+        self.trim(step);
+        let refused = self.seen.changed_by_stamps;
+        self.write_unit(at, step);
+        self.seen.made_or_gone += self.seen.changed_by_stamps - refused;
+    }
+
+    /// Begin a unit on process `of` with `reads` reads: a reader, tracking from its start, and the reference's hold of
+    /// the same commit.
+    fn begin(&mut self, of: usize, reads: u64, step: &str) {
         let seed = self.seed;
         let mut reader = self.holds[of].read().unwrap_or_else(|failed| panic!("seed {seed}, {step}: {failed:?}"));
         reader
@@ -278,14 +331,19 @@ impl Run<'_> {
         let Answer::Held(held) = self.reference.ask(&Op::Hold) else { panic!("held") };
         let since = reader.seq();
         assert_eq!(Some(since), self.commits.last().map(|(seq, _)| *seq), "seed {seed}, {step}: the newest commit");
-        self.units.push(Unit { of, reader, since, held, reads: Vec::new(), expired: false });
-        self.read_more(self.units.len() - 1, step);
+        self.units.push(Unit { of, reader, since, held, reads: Vec::new(), made: Vec::new(), expired: false });
+        self.read_more(self.units.len() - 1, reads, step);
     }
 
-    /// A few reads more of unit `at`, each answered as the reference answers of its snapshot.
-    fn read_more(&mut self, at: usize, step: &str) {
+    /// `reads` reads more of unit `at`, each answered as the reference answers of its snapshot.
+    fn read_more(&mut self, at: usize, reads: u64, step: &str) {
         let seed = self.seed;
-        for _ in 0..=self.drawn.below(3) {
+        for _ in 0..reads {
+            if self.drawn.once_in(8) {
+                let name = self.name();
+                self.read_made(at, name, step);
+                continue;
+            }
             let op = self.read();
             let unit = &mut self.units[at];
             let answered = unit.reader.read(|tree| ask(tree, &op));
@@ -306,6 +364,36 @@ impl Run<'_> {
         }
     }
 
+    /// Unit `at` asks when `name` was made: a read of the name alone, whose answer the reference has no part in, and
+    /// which is held to the newest commit's when the unit writes.
+    fn read_made(&mut self, at: usize, name: Vec<u8>, step: &str) {
+        let seed = self.seed;
+        let unit = &mut self.units[at];
+        match unit.reader.read(|tree| tree.made(tree::At::Newest, &name)) {
+            Ok(made) => {
+                assert!(!unit.expired, "seed {seed}, {step}: a unit whose snapshot expired read {name:?}'s making");
+                assert!(made.is_none_or(|made| made <= unit.since), "seed {seed}, {step}: {name:?} made after");
+                unit.made.push((name, made));
+            }
+            Err(Error::Expired) => {
+                assert!(self.leases_run_out, "seed {seed}, {step}: a lease that never runs out expired");
+                self.seen.read_expired += u64::from(!unit.expired);
+                unit.expired = true;
+            }
+            Err(failed) => panic!("seed {seed}, {step}: {name:?}: {failed:?}"),
+        }
+    }
+
+    /// When each of `names` was made, as process `of` reads its newest commit.
+    fn made_now(&mut self, of: usize, names: &[(Vec<u8>, Option<Seq>)], step: &str) -> Vec<(Vec<u8>, Option<Seq>)> {
+        let seed = self.seed;
+        let mut reader = self.holds[of].read().unwrap_or_else(|failed| panic!("seed {seed}, {step}: {failed:?}"));
+        names
+            .iter()
+            .map(|(name, _)| (name.clone(), reader.read(|tree| tree.made(tree::At::Newest, name)).expect("it is read")))
+            .collect()
+    }
+
     /// Unit `at` writes: begun from what it read, or refused and given up.
     fn write_unit(&mut self, at: usize, step: &str) {
         let seed = self.seed;
@@ -313,7 +401,9 @@ impl Run<'_> {
         let of = unit.of;
         // What the reference says: whether any answer it read is not what it would be now, and whether every commit
         // since, all held by the journal, touched nothing it read.
-        let changed = unit.reads.iter().any(|(op, answer)| self.reference.ask(&read_at(op, At::Newest)) != *answer);
+        let answered = unit.reads.iter().any(|(op, answer)| self.reference.ask(&read_at(op, At::Newest)) != *answer);
+        let made = self.made_now(of, &unit.made, step) != unit.made;
+        let changed = answered || made;
         let listed = unit.reads.iter().any(|(op, _)| matches!(op, Op::Trees { .. }));
         let read: BTreeSet<Vec<u8>> = unit
             .reads
@@ -326,6 +416,7 @@ impl Run<'_> {
                 | Op::Select { tree, .. } => Some(tree.clone()),
                 _ => None,
             })
+            .chain(unit.made.iter().map(|(name, _)| name.clone()))
             .collect();
         let since: Vec<&Touched> =
             self.commits.iter().filter(|(seq, _)| *seq > unit.since).map(|(_, touched)| touched).collect();
@@ -354,6 +445,7 @@ impl Run<'_> {
                     "seed {seed}, {step}: refused though the journal held every commit since and none touched what it \
                      read"
                 );
+                self.seen.made_changed += u64::from(made && !answered);
                 match (changed, journal) {
                     (false, _) => self.seen.refused_unchanged += 1,
                     (true, true) => self.seen.changed_by_journal += 1,
@@ -463,10 +555,14 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
         let step = &format!("step {step}");
         let of = run.drawn.below(run.holds.len() as u64) as usize;
         match run.drawn.below(12) {
-            0 | 1 if run.units.len() < 4 => run.begin(of, step),
+            0 | 1 if run.units.len() < 4 => {
+                let reads = 1 + run.drawn.below(3);
+                run.begin(of, reads, step);
+            }
             2 if !run.units.is_empty() => {
                 let at = run.drawn.below(run.units.len() as u64) as usize;
-                run.read_more(at, step);
+                let reads = 1 + run.drawn.below(3);
+                run.read_more(at, reads, step);
             }
             3 | 4 if !run.units.is_empty() => {
                 let at = run.drawn.below(run.units.len() as u64) as usize;
@@ -479,6 +575,8 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
                 run.reference.ask(&Op::LetGo(unit.held));
             }
             6 => run.trim(step),
+            // Alone, so that the journal is trimmed past its own snapshot.
+            9 if run.units.is_empty() => run.made_or_gone(of, step),
             7 => {
                 run.machine.advance(60_000);
                 let ops = vec![run.write()];
@@ -513,7 +611,45 @@ fn a_unit_held_across_calls_becomes_a_write_only_if_nothing_it_read_changed() {
             && seen.begun_by_stamps > 20
             && seen.begun_though_touched > 20
             && seen.expired > 20
-            && seen.read_expired > 10,
+            && seen.read_expired > 10
+            && seen.made_or_gone > 50
+            && seen.made_changed > 20,
         "{seen:?}"
     );
+}
+
+/// A unit that read only a tree's name, asking when it was made, and that tree made, taken away or named again since,
+/// with the journal trimmed past it: the stamps answer it changed, by the name's entry in the catalog.
+#[test]
+fn a_unit_that_read_only_a_name_is_refused_once_its_tree_came_or_went_with_the_journal_trimmed() {
+    let changes: [(&[u8], Op); 3] = [
+        (b"w", Op::Put { tree: b"w".to_vec(), key: vec![1], value: vec![1] }),
+        (b"t", Op::Drop { tree: b"t".to_vec() }),
+        (b"t", Op::Rename { from: b"t".to_vec(), to: b"w".to_vec() }),
+    ];
+    for (tree, change) in changes {
+        let machine = Machine::new();
+        let mut writer = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        writer.transact(|db| db.put(b"t", &[1], &[1]).map(|_| ())).expect("it is committed");
+        let mut reading = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+        let mut reader = reading.read().expect("it reads");
+        let since = reader.seq();
+        let before = reader
+            .read(|db| {
+                db.track();
+                db.made(tree::At::Newest, tree)
+            })
+            .expect("it is read");
+        writer.transact(|db| ask(db, &change).map(drop)).expect("it is committed");
+        for n in 0..=u8::MAX {
+            if writer.changes(since).expect("it is read").is_none() {
+                break;
+            }
+            writer.transact(|db| db.put(FILLER, &[n], &vec![n; FILL]).map(|_| ())).expect("it is committed");
+            writer.checkpoint().expect("it is taken");
+        }
+        let after = writer.read().expect("it reads").read(|db| db.made(tree::At::Newest, tree)).expect("it is read");
+        assert_ne!(before, after, "{change:?} changed what it read");
+        assert_eq!(reading.begin_from(reader, 0), Err(Error::Changed), "{change:?}");
+    }
 }
