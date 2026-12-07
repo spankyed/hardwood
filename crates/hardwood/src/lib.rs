@@ -88,8 +88,12 @@ pub enum Error {
         version: u32,
     },
     /// The file is hardwood's and is not whole: a page cut short or not what its parent says, a checksum that is
-    /// not of its bytes, a length that is not of whole pages. Nothing more is read from it.
-    Damaged,
+    /// not of its bytes, a length that is not of whole pages. Nothing more is read from it. Its text says what was
+    /// found: which page, and what was wrong with it.
+    Damaged(Refused),
+    /// The file has no room to grow: the system has none left for it, or it would pass the most pages a page number
+    /// reaches. The caller frees room or writes less.
+    Full,
     /// The system refused, as its error says.
     Io(std::io::ErrorKind),
     /// What else the kernel refused, which a caller does not tell apart: what it was is in its text.
@@ -126,7 +130,8 @@ impl fmt::Display for Error {
             Error::UnknownVersion { version } => {
                 write!(f, "the file is of version {version}, which this build does not read")
             }
-            Error::Damaged => write!(f, "the file is damaged"),
+            Error::Damaged(found) => write!(f, "the file is damaged: {found}"),
+            Error::Full => write!(f, "the file has no room to grow"),
             Error::Io(kind) => write!(f, "{kind}"),
             Error::Other(refused) => write!(f, "{refused}"),
             Error::Length { staged, written } => write!(f, "a value staged as {staged} bytes would have {written}"),
@@ -138,8 +143,8 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// What the kernel refused that the door's [`Error`] does not tell apart. Its text says what it was; the kernel's
-/// own errors are not the door's, so a variant the kernel adds is not one of the door's.
+/// What the kernel said, held for its text: what it refused that the door's [`Error`] does not tell apart, or what it
+/// found damaged. The kernel's own errors are not the door's, so a variant the kernel adds is not one of the door's.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Refused(commit::Error);
 
@@ -174,11 +179,11 @@ fn stored(error: store::Error) -> Error {
     match error {
         store::Error::NotADatabase(Malformed::NotADataFile) => Error::NotHardwood,
         store::Error::NotADatabase(Malformed::UnknownVersion(version)) => Error::UnknownVersion { version },
-        store::Error::NotADatabase(_)
+        found @ (store::Error::NotADatabase(_)
         | store::Error::Ragged { .. }
         | store::Error::Damaged { .. }
         | store::Error::NotTheChild { .. }
-        | store::Error::Poisoned => Error::Damaged,
+        | store::Error::Poisoned) => Error::Damaged(Refused(commit::Error::Tree(tree::Error::Store(found)))),
         store::Error::System(fault) => faulted(fault),
         error => Error::Other(Refused(commit::Error::Tree(tree::Error::Store(error)))),
     }
@@ -188,6 +193,7 @@ fn stored(error: store::Error) -> Error {
 fn faulted(fault: Fault) -> Error {
     match fault {
         Fault::Io(code) => Error::Io(std::io::Error::from_raw_os_error(code).kind()),
+        Fault::Full => Error::Full,
         fault => Error::Other(Refused(commit::Error::System(fault))),
     }
 }
@@ -1723,7 +1729,9 @@ mod tests {
     #[test]
     fn a_caller_is_told_each_refusal_it_acts_on_apart() {
         let damaged = |why| tree::Error::Store(store::Error::NotADatabase(why));
-        let told: [(commit::Error, Error); 17] = [
+        let found = |error: store::Error| Error::Damaged(Refused(commit::Error::Tree(tree::Error::Store(error))));
+        let ragged = store::Error::Ragged { file: 5, page: 4096 };
+        let told: [(commit::Error, Error); 19] = [
             (commit::Error::Unknown, Error::Unknown),
             (commit::Error::NoLease, Error::NoLease),
             (commit::Error::TooLarge, Error::TooLarge),
@@ -1735,9 +1743,14 @@ mod tests {
             (commit::Error::Tree(tree::Error::CursorMoved), Error::CursorMoved),
             (commit::Error::Tree(damaged(Malformed::NotADataFile)), Error::NotHardwood),
             (commit::Error::Tree(damaged(Malformed::UnknownVersion(9))), Error::UnknownVersion { version: 9 }),
-            (commit::Error::Tree(damaged(Malformed::PageSize(3))), Error::Damaged),
-            (commit::Error::Tree(tree::Error::Store(store::Error::Ragged { file: 5, page: 4096 })), Error::Damaged),
-            (commit::Error::Tree(tree::Error::Store(store::Error::Poisoned)), Error::Damaged),
+            (
+                commit::Error::Tree(damaged(Malformed::PageSize(3))),
+                found(store::Error::NotADatabase(Malformed::PageSize(3))),
+            ),
+            (commit::Error::Tree(tree::Error::Store(ragged)), found(ragged)),
+            (commit::Error::Tree(tree::Error::Store(store::Error::Poisoned)), found(store::Error::Poisoned)),
+            (commit::Error::System(Fault::Full), Error::Full),
+            (commit::Error::Tree(tree::Error::Store(store::Error::System(Fault::Full))), Error::Full),
             (commit::Error::System(Fault::Io(2)), Error::Io(std::io::ErrorKind::NotFound)),
             (
                 commit::Error::Tree(tree::Error::Store(store::Error::System(Fault::Io(2)))),
@@ -1751,5 +1764,8 @@ mod tests {
         let other = Error::from(tree::Error::NoSuchMark);
         assert_eq!(other, Error::Other(Refused(commit::Error::Tree(tree::Error::NoSuchMark))));
         assert_eq!(other.to_string(), commit::Error::Tree(tree::Error::NoSuchMark).to_string(), "it says what it was");
+        let damaged = Error::from(tree::Error::Store(ragged)).to_string();
+        let said = commit::Error::Tree(tree::Error::Store(ragged)).to_string();
+        assert!(damaged.ends_with(&said), "it says what was found: {damaged}");
     }
 }
