@@ -568,7 +568,8 @@ pub struct Snap<'r> {
 
 impl Snap<'_> {
     /// The commit this snapshot is of: what [`Db::read`] answers with once the closure returns, given inside it. Of a
-    /// unit that has written, it reads its write, and this is the number the write commits as, as [`Tx::seq`] says.
+    /// unit that has written, it reads its write, and this is the number the write commits as if it commits, as
+    /// [`Tx::seq`] says: a write that changes nothing commits nothing.
     ///
     /// # Errors
     ///
