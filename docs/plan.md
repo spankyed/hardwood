@@ -5,10 +5,15 @@ is what is being built; [claims.md](claims.md) is each gate as the claims it nee
 
 ## Where it stands
 
-Stages 0 and 1 have passed their gates. Stages 2 and 3 hold every claim they need, and `cargo xtask gate 2` and
-`gate 3` pass, but neither is passed yet: `working_on` is still 2, since the only whole run the mutants stand on is
-the one of 2026-12-02 at d9fdd34, from before most of what stage 4 wrote. Both are passed by the change that raises
-`working_on` to 4 and names a whole run, started by hand, at a commit after #180, the nightly in 48 shards. Stage 4 is being built meanwhile, and holds 3 of its 7 claims.
+Stages 0 and 1 have passed their gates. Stages 2, 3 and 4 hold every claim they need, and `cargo xtask gate 2`, `gate 3`
+and `gate 4` pass, but none is passed yet: `working_on` is still 2, since the only whole run the mutants stand on is the
+one of 2026-12-02 at d9fdd34, from before most of what stage 4 wrote. Each is passed by the change that raises
+`working_on` past it and names a whole run, started by hand, at a commit after #180, the nightly in 48 shards. Stage 5
+is being built meanwhile, and its gate still needs 5 claims held (`cargo xtask gate 5`): the three speed records, that
+reads are no slower than LMDB's baselines and that a durable commit and a step with its streamed reply are faster
+(`speed.reads-no-slower`, `speed.durable-commit-faster`, `speed.step-and-reply`); `tree.matches-lmdb` held on
+Windows, which links no LMDB, as on the other two; and `unit.reads-hold` held by a simulation as well as by its
+model.
 
 The kernel is a page store, a tree over it with counts and summaries, savepoints, and free space. The journal's records
 and a segment's header are laid out (`format::journal`), and the journal is written and read over the system (`kernel::journal`): appended at its
@@ -294,7 +299,7 @@ What the second round's models found, each now a rule in [design.md](design.md) 
 | Staged values | A recovery after a failed sync runs with the writers still there, and one part-way through a value goes on filling its extent. A recovery that reads no leases, as one after a crash reads none, gives that extent to a commit it replays. It keeps the lease of each process whose own lock is held. Found in review, before the model had the case | `staging`: a recovery that drops the leases of the attached |
 | Recovery | With the leases kept, the model broke where nobody had looked. After a fall back, the checkpoint that did not verify is still the newest the journal records, and replay from the one before it may put a commit's page somewhere else. The extent that checkpoint has the page in is free, and a writer leases it. A sync fails; the checkpoint's missing page was written again by replay, so it verifies now; and a recovery that chooses its checkpoint again takes it, with a leased extent as a page. A recovery with processes attached starts from the checkpoint the session stands on, which the lock file says. Two commits were needed to see it: with one, 26,656,752 states held without the rule | `staging`: a recovery with a writer attached that chooses its checkpoint again |
 | Recovery | The rule as first written was the session's own checkpoint and no other. Asked what happens when that one does not verify at a recovery with a writer attached, with the system dropping pages it gave up on so that a lie is found only then, the model takes the one before and meets no lease there. The rule is that none newer is taken. Asked in review | `staging`: a recovery under a writer finds its own checkpoint does not verify |
-| The explorer | Moving `staging` to three parts changed no count of states: 1,381,228, 4,103,109 and 6,659,119 as before. Its steps had stopped on two flags that only the checks should know, an extent given twice and a value misread, and now go on past them. A fall back and a failed sync with two writers is the first model too large for a runner, at 5.7 GB, and is run by hand (`--ignored`): it is what the explorer's work on scale is for | `staging`: a recovery with two writers attached and a fall back |
+| The explorer | Moving `staging` to three parts changed no count of states: 1,381,228, 4,103,109 and 6,659,119 as before. Its steps had stopped on two flags that only the checks should know, an extent given twice and a value misread, and now go on past them. A fall back and a failed sync with two writers is the first model too large for every push, at 5.7 GB then and 10.7 GB and 44,762,803 states since a failed sync may mark clean what it did not drop (2026-12-07; found when it passed the cap of 40,000,000 in the nightly's long job). It is run there (`--ignored`), under a cap of its own of 55,000,000, which a runner's 16 GB holds: it is what the explorer's work on scale is for | `staging`: a recovery with two writers attached and a fall back |
 | Durability | Moving `journal` to three parts found its reader's output gate reading what the checks remember a caller was told, across every crash, where a reader has only the durable number in the lock file. Read from the lock file, the gate opened on a commit that was on no disk. A checkpoint had synced the data file and appended its record; every process died with the machine up; recovery read that record from the page cache and published its commit as durable; a reader released; the power went. A checkpoint's record is now appended only once its commit is published durable, so a checkpoint record tells the truth about its commit whether or not it reached the disk itself. That the lock file's durable number is on disk is a check of its own, which the first model lacked | `journal`: a checkpoint record of a commit not yet durable |
 | The explorer | `reclaim` and `stamps` moved with nothing found and no count changed. `journal`'s counts moved, with the gate and with a reader that is a process and dies with the rest; every run without a rule breaks the property it broke before. Its checks are in one table, each with its name, and the most states a run visits is written once | `journal`: the tests' `ALWAYS` and `STEPS` |
 | Readers | A reader that starts by loading the committed number, storing it and checking it again begins again whenever a commit lands between, and with commits that go on for ever the explorer gives the round that keeps it out: one commit inside each try, seven moves. Asked in review whether a mark in the slot could take the loop out, the model was given three things a writer might make of the mark. Not counted, it breaks in 15 steps. Counted as a reader of the commit that was newest when the write before began, which was the proposal, it breaks in 21: a reader that stalls between its load and its swap is seen by look after look, and the number it is counted at rises past what it chose. Swapped by the writer for the newest commit, it holds, with the writer's look taken one slot at a time and readers moving between. That is the design now. The round and the liveness wait for the model with commits for ever | `reclaim`: a mark that is not counted; a mark counted at the look before |
@@ -492,9 +497,9 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   `a_unit_that_writes_does_not_hold_off_another_s_sync` writes once first.
 - **A unit that writes holds off staging.** `Hold::lease` and `Hold::end_lease` take the writer lock, so a value is
   staged, or one let go is ended, on the unit's own thread only before its first write or after it ends, and other
-  threads and processes wait for the unit to end to stage. elmdb's write path stages its large values first, which
-  is so ordered; `Db::begin` says it. Whether a lease is taken without the writer is decided with the sync above.
-  Stage 5.
+  threads and processes wait for the unit to end to stage or to load aside. Decided (2026-12-07) to stay so, and not
+  owed before the gate: see Decisions. Inside its write the unit puts a long value from pages of the write's own
+  (#220), and elmdb's write path stages its large values before its unit writes; `Db::begin` says it.
 - **The real system does not wake on macOS before 14.4.** A wait sleeps on a futex on Linux, on the wait on an
   address on macOS from 14.4, and on a named event on Windows. On an older macOS it sleeps a millisecond and
   returns, which the contract allows and costs a commit's waiters that much: design.md's mailbox for it is to
@@ -719,6 +724,19 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     poisoned that the door could not recover (open it again), and a database that does not verify. What else the kernel
     refuses is one variant that says what it was and is not matched further. The kernel's error types are not
     re-exported, as that would make every variant the kernel adds part of the door. The enum is `#[non_exhaustive]`.
+    Built (2026-12-07): `Unknown`, `NoLease`, `TooLarge`, `TreeThere`, `OutOfOrder`, `Changed`, `WriteOpen`,
+    `Expired`, `Poisoned`, and for what an open finds `NotHardwood`, `UnknownVersion` and `Damaged`, which is also a
+    database that does not verify: a page not whole or not what its parent says, read at any time, and whose text
+    says which page and what was wrong. A file with no room to grow is `Full`: the system's disk full or quota
+    reached (ENOSPC, EDQUOT, and Windows' disk-full codes), or the 2^48 pages a page number reaches, as design.md's
+    failure table has it (found in review: it was `Other` at first, which a caller cannot match). A system's other
+    refusals are `Io` by their kind. The rest is `Other(Refused)`, whose text says what it was and which has no accessor:
+    a mark not set, a unit used once ended, a value linked twice, each a caller's mistake and not acted on.
+    `TooLarge` is an operation no record holds, which since long values are written in a write's own pages (#220)
+    nothing the door offers makes; it stays, as the kernel answers it. `a_caller_is_told_each_refusal_it_acts_on_apart`
+    holds what each kernel refusal is told as, `an_open_tells_a_file_not_hardwood_s_one_of_another_version_and_one_damaged`
+    an open of each such file, which it makes nothing over, and `a_value_staged_while_every_lease_is_held_is_told_there_is_none`
+    the leases running out.
   - **Commits that maintain, at a unit's check.** A unit that becomes a write passes over a commit that says it
     maintains (`Ranges::maintains`) if the unit said when begun that it reads what an index answers and not how the
     index is stored. A fold changes no answer, so v3's units, which read through an index, are not refused by its
@@ -752,7 +770,15 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     wrote was checked at its first write, and its reads after are of the write. v2's contract is that an empty unit does
     not advance the number, and a commit of nothing costs a record and a wake. The kernel tells it by what the write did
     (`done`), which a rollback cuts back. A write that says it maintains is not empty, so the vacuum's steps and the
-    steps that move nothing are made.
+    steps that move nothing are made. Built (2026-12-07): `Hold::close_write`, which every write of a caller's ends in
+    and an epoch commit does not, gives up a write whose closure answered `Ok` with nothing done, no load's sync
+    failed, and answers the newest commit, clearing the commit in progress as a give-up does. A load's sync that failed under
+    such a write ends the session all the same, as it does under any write. An epoch commit that ends
+    no epoch does nothing too, and is made, as it is the epoch's first. `a_write_that_does_nothing_commits_nothing`
+    (`crates/kernel/tests/commit.rs`) and `a_write_that_changes_nothing_commits_nothing` (`crates/hardwood/tests/unit.rs`)
+    hold it. A delete, a range cut or a drop that finds nothing does nothing, as the tree records none of them. A put
+    undone by a delete in the same write is two things done and is committed. The vacuum's steps (#194)
+    each say they maintain, so are made, those that move nothing among them.
   - **What reads with a closure do.** As the reads without a copy above: on a snapshot and on a unit, the unit's
     seeing what it wrote; forward and in reverse; between bounds each included or excluded as given; a value spilled
     to pages of its own given whole, read into one buffer for the call, the only copy made; and a tracked read
@@ -902,7 +928,7 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
       `a_snapshot_says_the_commit_it_is_of_inside_the_read` holds it.
     - **An open tells apart what it found.** A file that is not hardwood's, one of a version this kernel does not
       read, and one damaged (a checksum, cut short, another page size), each a variant of the door's `Error` with the
-      others of "Errors a caller can tell apart" above, and built with them. No open makes a database over a file
+      others of "Errors a caller can tell apart" above, and built with them (2026-12-07). No open makes a database over a file
       that is there: the kernel's make, under the recovery lock, refuses anything but a file of zeros or none, so
       what reaches it is refused as what it is, and nothing is written. The door's open read the whole data file to
       tell whether a header is there; it reads the header's bytes alone (2026-12-07).
@@ -1040,6 +1066,7 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 | The ledger is Rust (`xtask/src/claims.rs`), not a data file | The compiler checks its shape, and the tooling stays free of a parser and so of every dependency | Another tool needing to read it. `docs/claims.md` is the rendering for readers |
 | What holds a claim is found in the tree, never declared | A declared status drifts; a found one cannot say more than is there | None foreseen |
 | A crate appears at the stage that needs it | An empty crate states a shape nothing has tested | None foreseen |
+| A unit that writes holds off staging and loading aside, in every thread and process, as it holds off writers; a lease is taken under the writer lock as before (2026-12-07; stage 5, the owed item that a unit that writes holds off staging) | A lease grows the file past its end and is read by whoever gives out space, both under the writer lock alone (design.md, Staged values; the file grows under the writer lock, as set after another process grew it further it is cut short). Taken without the writer, a lease needs a lock of its own over the file's end and the table, which the writer takes too each time it grows the file or gives out space, and reads the table again under: a split of the writer lock, with a model of its own (`linking.rs` and the space's models as they stand assume one lock). Nothing asks for it: inside a unit's write a long value is put from the write's own pages (#220), elmdb's write path stages before its unit writes, and a load aside waiting for a held unit is what LMDB, whose loads are writes, does. The sync was taken off the lock because apack-state's durability gate waits while the next step's unit is open; no consumer waits on a lease so | A consumer that stages or loads aside on one thread while another holds a unit across calls, read to wait; then the lease lock, modelled first |
 
 ## Decisions reversed from the earlier design
 

@@ -139,6 +139,19 @@ fn a_staged_value_given_more_or_fewer_bytes_than_it_was_staged_as_is_refused_and
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Every lease held by values staged, the next is told there is none, and one is had once a value is let go.
+#[test]
+fn a_value_staged_while_every_lease_is_held_is_told_there_is_none() {
+    let dir = fresh("no-lease");
+    let db = Db::open(&dir).expect("it opens");
+    let held: Vec<_> = (0..LEASES).map(|_| db.stage(5000).expect("a lease is there")).collect();
+    assert_eq!(db.stage(5000).map(|_| ()), Err(Error::NoLease));
+    drop(held);
+    assert_eq!(db.stage(5000).map(|_| ()), Ok(()));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_staged_value_let_go_or_linked_gives_its_lease_back() {
     let dir = fresh("leases");
@@ -215,11 +228,11 @@ fn a_sealed_value_is_linked_once() {
         tx.link(b"t", b"one", &sealed)?;
         tx.link(b"t", b"two", &sealed)
     });
-    assert_eq!(twice.map(|_| ()), Err(Error::Kernel(commit::Error::NotLeased)), "twice in one write");
+    assert_eq!(twice.map(|_| ()), Err(Error::from(commit::Error::NotLeased)), "twice in one write");
     assert_eq!(read(&db, b"one"), None, "the write was refused whole");
     db.write(|tx| tx.link(b"t", b"one", &sealed)).expect("it is linked once");
     let again = db.write(|tx| tx.link(b"t", b"two", &sealed));
-    assert_eq!(again.map(|_| ()), Err(Error::Kernel(commit::Error::NotLeased)), "again in another");
+    assert_eq!(again.map(|_| ()), Err(Error::from(commit::Error::NotLeased)), "again in another");
     assert_eq!(read(&db, b"two"), None);
     assert!(read(&db, b"one").as_deref() == Some(&bytes(1, 5000)[..]));
     drop(db);

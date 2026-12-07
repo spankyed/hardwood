@@ -1505,13 +1505,18 @@ mod tests {
         eprintln!("staging: attached, and a fall back: {} states, depth {}", report.states, report.depth);
     }
 
-    /// The same with two writers and one commit. It holds, at 26,777,469 states and 5.7 GB, which is more than a
-    /// runner has: `cargo test -p hardwood-models -- --ignored` runs it.
+    /// The same with two writers and one commit. It holds, at 44,762,803 states, depth 29, and 10.7 GB at its peak,
+    /// in ten minutes built for release: the nightly's long job runs it (`cargo test -p hardwood-models --
+    /// --ignored`). A failed sync that may mark clean what it did not drop (any extent dropped, marked clean or
+    /// neither) took it from 26,777,469. Its cap of 55,000,000 is under what a runner's 16 GB holds, at about 240
+    /// bytes a state, and above the states there are, so that growth past it is told as unfinished and not as the
+    /// runner's memory running out.
     #[test]
-    #[ignore = "5.7 GB and some minutes"]
+    #[ignore = "10.7 GB and some minutes"]
     fn a_recovery_with_two_writers_attached_and_a_fall_back_gives_out_nothing_they_are_filling() {
         let model = Staging { commits: 1, values: 2, ..ATTACHED_AND_A_FALL_BACK };
         let report = check(&model)
+            .limit(55_000_000)
             .sometimes("recovery falls back", holds::recovery_falls_back)
             .sometimes("a recovery begins under a writer", holds::a_recovery_begins_under_a_writer)
             .sometimes("the power goes after a failed sync", holds::the_power_goes_after_a_failed_sync)
