@@ -907,10 +907,11 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
       what reaches it is refused as what it is, and nothing is written. The door's open read the whole data file to
       tell whether a header is there; it reads the header's bytes alone (2026-12-07).
     - **Opens for tests: a feed cap and no sync.** An open takes options, and these are two: the journal kept for
-      the feed's cursors no more than so many segments behind its tail (`Hold::set_feed_cap`), and a system whose
-      sync returns without writing, which is a sync that lies (design.md's stated limit) chosen, durable against a
-      process's death and not the power's loss. The kernel is not changed; the second is the system's. Stage 5,
-      with the error variants, since both change how the door is opened.
+      the feed's cursors no more than so many segments behind its tail (`Hold::set_feed_cap`), and design.md's one
+      unsafe mode, `test_no_sync`: a system whose sync returns without writing, durable against a process's death and
+      not the power's loss, which stamps the file so that an open without it refuses it. The kernel is not changed but
+      for the stamp; the sync is the system's. Stage 5, after the error variants, as both change how the door is
+      opened and the stamp is refused by a variant of its own.
 - **A feed reads the whole journal after its cursor each time.** `changes` takes no limit and gives each commit's
   ranges, not its rows, and reads the journal from its head every time it is asked: a consumer taking 500 at a
   time reads all that follows its cursor for each batch. Stage 5, where what a watch and a feed cost is read.
