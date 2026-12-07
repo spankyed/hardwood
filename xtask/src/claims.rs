@@ -87,6 +87,12 @@ const CLAIMS: &[Claim] = &[
         &[by(0, Model), by(3, Sim)],
     ),
     claim(
+        "stamp.yes-is-owed",
+        "Where `changed_since(range, S)` says yes, the range meets a leaf written since S, or an entry whose keys \
+         changed since S: by a split, a neighbour removed or cut out, or a root swapped or giving way.",
+        &[by(5, Model), by(5, Sim)],
+    ),
+    claim(
         "checkpoint.stalled-blocks-none",
         "A checkpointer stalled or dead at any step keeps no other process from checkpointing.",
         &[by(0, Model), by(2, Sim)],

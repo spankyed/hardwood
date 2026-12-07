@@ -353,7 +353,7 @@ mod tests {
 
     use super::*;
     use crate::system::Fault;
-    use crate::tree::{At, Node, weight};
+    use crate::tree::{At, Node, Read, weight};
 
     const SIZE: usize = 4096;
 
@@ -540,11 +540,11 @@ mod tests {
                     let with_the_next = match (&pair[0], &pair[1]) {
                         (Node::Leaf(rows, _), Node::Leaf(next, _)) => {
                             let rows = rows.iter().chain(next.first()).cloned().collect();
-                            Node::Leaf(Rc::new(rows), Vec::new())
+                            Node::Leaf(Rc::new(rows), Read::default())
                         }
                         (Node::Branch(entries, _), Node::Branch(next, _)) => {
                             let entries = entries.iter().chain(next.first()).cloned().collect();
-                            Node::Branch(Rc::new(entries), Vec::new())
+                            Node::Branch(Rc::new(entries), Read::default())
                         }
                         _ => panic!("a level is of one kind"),
                     };
@@ -599,7 +599,7 @@ mod tests {
         };
         let weighs = |rows: &[(Vec<u8>, Vec<u8>)]| {
             let rows = rows.iter().map(|(key, value)| (key.clone(), Value::Here(value.clone()))).collect();
-            weight(&Node::Leaf(Rc::new(rows), Vec::new()), SIZE, 0)
+            weight(&Node::Leaf(Rc::new(rows), Read::default()), SIZE, 0)
         };
         let (count, last) = (1..20u8)
             .flat_map(|count| (0..1000).map(move |last| (count, last)))
