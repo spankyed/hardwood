@@ -354,7 +354,7 @@ fn where_the_catalog_says_no_the_names_hold_what_they_held() {
             let now = held[at].0;
             for _ in 0..2 {
                 let (then, since) = held[drawn.below(at as u64) as usize];
-                let mut same = |db: &mut Db<Sim>, n: u64| {
+                let same = |db: &mut Db<Sim>, n: u64| {
                     let (was, is) = (as_named(db, At::Held(then), &named(n)), as_named(db, At::Held(now), &named(n)));
                     assert_eq!(was, is, "seed {seed}: {n} at {at} since {since:?} said unchanged");
                 };
