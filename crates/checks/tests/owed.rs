@@ -25,6 +25,7 @@ use hardwood_checks::kernel::Kernel;
 use hardwood_checks::walk::{self, Spans};
 use hardwood_format::seq::Seq;
 use hardwood_kernel::tree::{At, Range};
+use hardwood_sim::Call;
 
 const NAMES: [&[u8]; 3] = [b"a", b"b", b"c"];
 
@@ -144,6 +145,16 @@ struct Seen {
     no_where_nothing_was_owed: u64,
     /// A no where the tree's pages had changed since: finer than the tree, for a tree that changed.
     no_in_a_tree_that_changed: u64,
+    /// A commit refused partway through a write, the write going on and committed after.
+    refused_then_written_on: u64,
+}
+
+/// Each tree's rows at a commit, none where there is no tree.
+type Rows = Vec<Option<Vec<(Vec<u8>, Vec<u8>)>>>;
+
+/// The rows of `rows` within `range`, a tree not there holding none.
+fn rows_in<'r>(rows: &'r Option<Vec<(Vec<u8>, Vec<u8>)>>, range: &Range) -> Vec<&'r (Vec<u8>, Vec<u8>)> {
+    rows.iter().flatten().filter(|(key, _)| within(key, range)).collect()
 }
 
 struct Run<'s> {
@@ -151,7 +162,7 @@ struct Run<'s> {
     shape: Shape,
     drawn: Drawn,
     kernel: Kernel,
-    kept: VecDeque<(Seq, Vec<Option<Spans>>)>,
+    kept: VecDeque<(Seq, Vec<Option<Spans>>, Rows)>,
     seen: &'s mut Seen,
 }
 
@@ -161,6 +172,28 @@ impl Run<'_> {
         let root = db.root(At::Newest).expect("a root is said").map(|root| (root.child, root.height));
         let file = db.store().file().bytes();
         NAMES.iter().map(|name| walk::spans(file, root, name).unwrap_or_else(|what| panic!("{what}"))).collect()
+    }
+
+    /// Each tree's rows as the newest commit has them.
+    fn rows(&mut self) -> Rows {
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        NAMES.iter().map(|name| self.kernel.db_mut().scan(At::Newest, name, &all, false, usize::MAX).ok()).collect()
+    }
+
+    /// The open write's commit refused at its first write to the file, which is after it has joined what it left
+    /// small, and the write left open to go on: the tree's contract has it as it was, to be committed again or given
+    /// up, though the door gives it up. A write with nothing to write is committed, and is asked of as any commit.
+    fn refused_commit(&mut self, step: usize) {
+        let db = self.kernel.db_mut();
+        db.store_mut().file_mut().refuse_next(Call::Write);
+        let made = db.commit();
+        db.store_mut().file_mut().refuse_no_more();
+        if made.is_err() {
+            self.seen.refused_then_written_on += 1;
+            return;
+        }
+        self.ask(step);
+        self.kernel.db_mut().begin().expect("it begins");
     }
 
     /// The keys of `tree` now, by the kernel.
@@ -177,9 +210,12 @@ impl Run<'_> {
     }
 
     /// One write: a few changes drawn, aimed at the pages the tree has now where they are.
-    fn write(&mut self, now: &[Option<Spans>]) {
+    fn write(&mut self, now: &[Option<Spans>], step: usize) {
         self.kernel.db_mut().begin().expect("it begins");
-        for _ in 0..=self.drawn.below(3) {
+        for nth in 0..=self.drawn.below(3) {
+            if nth > 0 && self.drawn.once_in(3) {
+                self.refused_commit(step);
+            }
             let at = self.drawn.below(NAMES.len() as u64) as usize;
             let tree = NAMES[at];
             let pages: Vec<_> = now[at].iter().flat_map(|spans| spans.pages.iter().cloned()).collect();
@@ -280,6 +316,9 @@ impl Run<'_> {
                 }
             }
         }
+        if self.drawn.once_in(6) {
+            self.refused_commit(step);
+        }
         self.kernel.db_mut().commit().expect("it is committed");
     }
 
@@ -318,14 +357,16 @@ impl Run<'_> {
     /// After a commit: every commit kept asked of, and this one kept.
     fn ask(&mut self, step: usize) {
         let now = self.spans();
+        let rows = self.rows();
         let seq = self.kernel.db().seq(At::Newest).expect("it is numbered");
         for at in 0..NAMES.len() {
             let ranges = self.ranges(&now[at]);
-            let kept: Vec<_> = self.kept.iter().map(|(seq, spans)| (*seq, spans[at].clone())).collect();
-            for (nth, (since, then)) in kept.iter().enumerate() {
+            let kept: Vec<_> =
+                self.kept.iter().map(|(seq, spans, rows)| (*seq, spans[at].clone(), rows[at].clone())).collect();
+            for (nth, (since, then, then_rows)) in kept.iter().enumerate() {
                 let since = *since;
                 let history: Vec<&Option<Spans>> =
-                    kept[nth..].iter().map(|(_, spans)| spans).chain([&now[at]]).collect();
+                    kept[nth..].iter().map(|(_, spans, _)| spans).chain([&now[at]]).collect();
                 for range in &ranges {
                     let changed = self
                         .kernel
@@ -345,6 +386,15 @@ impl Run<'_> {
                             short_range(range),
                             along(then, &now[at], range)
                         ),
+                        // stamp.covers-change: a no is for a range whose rows are as they were.
+                        (false, _) if rows_in(then_rows, range) != rows_in(&rows[at], range) => panic!(
+                            "seed {}, step {step}, {:?}: tree {:?} said not changed in {} since {since:?}, the \
+                             newest being {seq:?}, and its rows there changed",
+                            self.seed,
+                            self.shape,
+                            NAMES[at],
+                            short_range(range),
+                        ),
                         (false, true) => {}
                         (false, false) => {
                             self.seen.no_where_nothing_was_owed += 1;
@@ -354,7 +404,7 @@ impl Run<'_> {
                 }
             }
         }
-        self.kept.push_back((seq, now));
+        self.kept.push_back((seq, now, rows));
         if self.kept.len() > KEPT {
             self.kept.pop_front();
         }
@@ -381,12 +431,13 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
     run.ask(0);
     for step in 1..=steps {
         let now = run.spans();
-        run.write(&now);
+        run.write(&now, step);
         run.ask(step);
     }
 }
 
 // holds: stamp.yes-is-owed
+// holds: stamp.covers-change
 #[test]
 fn a_stamp_says_a_range_may_have_changed_only_where_a_page_owes_it() {
     let mut seen = Seen::default();
@@ -396,4 +447,5 @@ fn a_stamp_says_a_range_may_have_changed_only_where_a_page_owes_it() {
     // The check by stamps is finer than a whole tree, in trees that changed, many times over.
     assert!(seen.yes > 10_000, "{seen:?}");
     assert!(seen.no_where_nothing_was_owed > 10_000 && seen.no_in_a_tree_that_changed > 5_000, "{seen:?}");
+    assert!(seen.refused_then_written_on > 300, "{seen:?}");
 }
