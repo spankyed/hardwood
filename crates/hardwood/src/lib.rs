@@ -472,6 +472,16 @@ pub struct Snap<'r> {
 }
 
 impl Snap<'_> {
+    /// The commit this snapshot is of: what [`Db::read`] answers with once the closure returns, given inside it. Of a
+    /// unit that has written, it reads its write, and this is the number the write commits as, as [`Tx::seq`] says.
+    ///
+    /// # Errors
+    ///
+    /// What the tree refuses.
+    pub fn seq(&self) -> Result<Seq, Error> {
+        Ok(self.tree.seq(self.at)?)
+    }
+
     /// How many pages this snapshot has read from the file since the closure was given it: a page it had in memory
     /// already is not one. A count, an offset and the row at an offset each read as many as the tree is high, or
     /// fewer; a scan reads every page it passes.
@@ -941,9 +951,11 @@ fn drawn() -> Database {
 
 /// This process attached to the database in `dir`: made if there is none, joined or recovered if there is.
 fn attach(dir: &Path) -> Result<Hold<Directory>, Error> {
+    // The header's bytes alone, and not the whole file, which may be large.
     let header = |dir: &Path| -> Option<Header> {
-        let bytes = std::fs::read(dir.join("data")).ok()?;
-        Header::from_bytes(bytes.get(..Header::BYTES)?).ok()
+        let mut bytes = [0; Header::BYTES];
+        std::io::Read::read_exact(&mut std::fs::File::open(dir.join("data")).ok()?, &mut bytes).ok()?;
+        Header::from_bytes(&bytes).ok()
     };
     if let Some(header) = header(dir) {
         return Ok(Hold::open(Directory::open(dir)?, header.database(), LEAST)?);
@@ -1209,13 +1221,26 @@ impl Db {
         Err(Error::Kernel(commit::Error::Poisoned))
     }
 
-    /// Whether the commit of `seq` is durable, lost, or not yet either.
+    /// Whether the commit of `seq` is durable, lost, or not yet either. [`Seq::NONE`], before every commit, is
+    /// durable.
+    ///
+    /// It is a read, and syncs nothing: a process a recovery expired attaches again, which writes nothing, but a
+    /// session that failed is not recovered here, as a recovery syncs. Until a call that mends recovers it, such as
+    /// [`Db::wait_durable`], a commit not answered durable before is not yet either.
     ///
     /// # Errors
     ///
-    /// What the kernel refused.
+    /// What the kernel refused, after attaching again.
     pub fn durable(&self, seq: Seq) -> Result<Durability, Error> {
-        Ok(self.inner.hold.borrow_mut().durable(seq)?)
+        for _ in 0..AGAIN {
+            let asked = self.inner.hold.borrow_mut().durable(seq);
+            match asked {
+                Ok(answer) => return Ok(answer),
+                Err(commit::Error::Poisoned) => return Ok(Durability::NotYet),
+                Err(refused) => self.mend(&refused)?,
+            }
+        }
+        Err(Error::Kernel(commit::Error::Poisoned))
     }
 
     /// Sync until the commit of `seq` is durable or lost, and say which.

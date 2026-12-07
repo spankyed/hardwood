@@ -403,6 +403,26 @@ fn a_write_says_the_number_it_commits_as() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A snapshot says inside the read the commit it is of, which a read answers with after: a unit's, its snapshot's
+/// though a commit came after, and once it writes, the number its write commits as.
+#[test]
+fn a_snapshot_says_the_commit_it_is_of_inside_the_read() {
+    let (dir, db) = made("snap-seq");
+    let (_, first) = db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+    let (inside, after) = db.read(|snap| snap.seq()).expect("it reads");
+    assert_eq!((inside, after), (first.seq, first.seq));
+    let mut unit = db.begin().expect("it begins");
+    assert_eq!(unit.read(|snap| snap.seq()), Ok(first.seq));
+    let (_, second) = db.write(|tx| tx.put(b"t", b"b", b"2")).expect("it is committed");
+    assert_eq!(unit.read(|snap| snap.seq()), Ok(first.seq), "its snapshot, and not {second:?}");
+    let writes = unit.write(|tx| tx.put(b"t", b"c", b"3").and_then(|_| tx.seq())).expect("it writes");
+    assert_eq!(unit.read(|snap| snap.seq()), Ok(writes));
+    assert_eq!(unit.commit().expect("it commits").seq, writes);
+    assert!(writes > second.seq, "{writes:?} after {second:?}");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// While a unit writes, a sync on its thread makes the commit before it durable, under the writer the unit holds; a
 /// value staged there is refused, and does not wait on that writer. Once the unit ends, each is had.
 #[test]
