@@ -492,9 +492,9 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   `a_unit_that_writes_does_not_hold_off_another_s_sync` writes once first.
 - **A unit that writes holds off staging.** `Hold::lease` and `Hold::end_lease` take the writer lock, so a value is
   staged, or one let go is ended, on the unit's own thread only before its first write or after it ends, and other
-  threads and processes wait for the unit to end to stage. elmdb's write path stages its large values first, which
-  is so ordered; `Db::begin` says it. Whether a lease is taken without the writer is decided with the sync above.
-  Stage 5.
+  threads and processes wait for the unit to end to stage or to load aside. Decided (2026-12-07) to stay so, and not
+  owed before the gate: see Decisions. Inside its write the unit puts a long value from pages of the write's own
+  (#220), and elmdb's write path stages its large values before its unit writes; `Db::begin` says it.
 - **The real system does not wake on macOS before 14.4.** A wait sleeps on a futex on Linux, on the wait on an
   address on macOS from 14.4, and on a named event on Windows. On an older macOS it sleeps a millisecond and
   returns, which the contract allows and costs a commit's waiters that much: design.md's mailbox for it is to
@@ -1020,6 +1020,7 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 | The ledger is Rust (`xtask/src/claims.rs`), not a data file | The compiler checks its shape, and the tooling stays free of a parser and so of every dependency | Another tool needing to read it. `docs/claims.md` is the rendering for readers |
 | What holds a claim is found in the tree, never declared | A declared status drifts; a found one cannot say more than is there | None foreseen |
 | A crate appears at the stage that needs it | An empty crate states a shape nothing has tested | None foreseen |
+| A unit that writes holds off staging and loading aside, in every thread and process, as it holds off writers; a lease is taken under the writer lock as before (2026-12-07; stage 5, the owed item that a unit that writes holds off staging) | A lease grows the file past its end and is read by whoever gives out space, both under the writer lock alone (design.md, Staged values; the file grows under the writer lock, as set after another process grew it further it is cut short). Taken without the writer, a lease needs a lock of its own over the file's end and the table, which the writer takes too each time it grows the file or gives out space, and reads the table again under: a split of the writer lock, with a model of its own (`linking.rs` and the space's models as they stand assume one lock). Nothing asks for it: inside a unit's write a long value is put from the write's own pages (#220), elmdb's write path stages before its unit writes, and a load aside waiting for a held unit is what LMDB, whose loads are writes, does. The sync was taken off the lock because apack-state's durability gate waits while the next step's unit is open; no consumer waits on a lease so | A consumer that stages or loads aside on one thread while another holds a unit across calls, read to wait; then the lease lock, modelled first |
 
 ## Decisions reversed from the earlier design
 
