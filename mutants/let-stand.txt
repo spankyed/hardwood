@@ -139,3 +139,34 @@ crates/kernel/src/tree.rs: replace > with >= in Db<F>::write_tree
 crates/kernel/src/tree.rs: replace | with ^ in Summary::field
     why: Equivalent. The number has just been shifted up a byte, so its low byte is nothing and `|` and `^` with the
     next byte are one number.
+
+crates/kernel/src/tree/vacuum.rs: replace + with * in Db<F>::ceiling
+    why: Timeout: `low = mid * 1` is `low = mid`, and once the two are a page apart `mid` is `low`: if that page does
+    not hold, the search loops for ever. Caught in effect; listed because a hang is not a failure.
+
+crates/kernel/src/tree/vacuum.rs: replace + with - in Db<F>::ceiling
+    why: Timeout: `low = mid - 1` steps back below the page that did not hold, and the search comes to it again for
+    ever. Caught in effect; listed because a hang is not a failure.
+
+crates/kernel/src/tree/vacuum.rs: replace - with + in Db<F>::ceiling
+    why: Timeout: `low + (high + low) / 2` is at or past `high` once `low` is a third of it, and a page there holds
+    (the file's end always does), so `high = mid` moves `high` out, or not at all, and the search never closes.
+    Caught in effect; listed because a hang is not a failure.
+
+crates/kernel/src/tree/vacuum.rs: replace - with / in Db<F>::ceiling
+    why: Timeout: `low + (high / low) / 2` stays between the two, and is `low` once `high` is less than twice it, so
+    the search goes on a page at a time and a file of the checks' size takes it past the time allowed. It finds the
+    same ceiling, at length; listed because a slow run is not a failure.
+
+crates/kernel/src/tree/vacuum.rs: replace / with % in Db<F>::ceiling
+    why: Timeout: `(high - low) % 2` moves the search a page at a time, and a file of the checks' size takes it past
+    the time allowed. It finds the same ceiling, at length; listed because a slow run is not a failure.
+
+crates/kernel/src/tree/vacuum.rs: replace < with <= in Db<F>::ceiling
+    why: Timeout: with `low <= high` the search goes on once the two meet, `high = mid` leaves them where they are,
+    and it loops for ever. Caught in effect; listed because a hang is not a failure.
+
+crates/kernel/src/tree/vacuum.rs: replace > with >= in Db<F>::ceiling
+    why: Equivalent. A ceiling at `FIRST` holds only with no page used past it, since no free page lies below the
+    first, so `used_past(ceiling) > 0` refuses it either way; and the search reaches `FIRST` without holding it only
+    in a file that ends there, where nothing is cut.
