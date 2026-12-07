@@ -339,6 +339,37 @@ fn a_unit_whose_session_was_recovered_before_it_writes_is_refused_as_expired() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Past the journal, a unit that found a tree absent is answered by the tree's name in the catalog: commits that write
+/// other trees, whose names lie in other leaves of the catalog, do not refuse it, and one that makes the tree does,
+/// whether the unit asked a key of it or only whether it is there.
+#[test]
+fn past_the_journal_a_unit_that_found_a_tree_absent_is_refused_only_once_it_is_made() {
+    let (dir, db) = made("absent-tree");
+    // Enough trees, with long names, that the catalog is many leaves, and the name asked lies far from "big".
+    db.write(|tx| {
+        (0..150u32).try_for_each(|n| tx.put(format!("t{n:03}{}", "-".repeat(90)).as_bytes(), b"k", b"v").map(|_| ()))
+    })
+    .expect("it is committed");
+    let [mut untouched, mut keyed, mut named] = [(); 3].map(|()| db.begin().expect("it begins"));
+    for unit in [&mut untouched, &mut keyed] {
+        assert_eq!(unit.read(|snap| snap.get(b"zzz absent", b"k")), Ok(None));
+    }
+    for unit in [&mut untouched, &mut named] {
+        assert_eq!(unit.read(|snap| snap.made(b"zzz absent")), Ok(None));
+    }
+    let read_at = db.committed();
+    past_the_journal(&db);
+    assert_eq!(db.changes(read_at).expect("read"), None, "the journal no longer holds them");
+    untouched.write(|tx| tx.put(b"aa", b"y", b"1")).expect("no commit since wrote its name");
+    untouched.commit().expect("it commits");
+    db.write(|tx| tx.put(b"zzz absent", b"k", b"made")).expect("it is committed");
+    assert_eq!(keyed.write(|tx| tx.put(b"aa", b"z", b"1")), Err(Error::Changed));
+    assert_eq!(named.write(|tx| tx.put(b"aa", b"z", b"1")), Err(Error::Changed));
+    drop((keyed, named));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A write asked what it commits as says the number it commits as, a closure's and a unit's alike; put as a key in
 /// big-endian bytes, the numbers order as the commits do.
 #[test]
