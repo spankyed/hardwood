@@ -104,6 +104,8 @@ jobs:
                 users([$package])[]')
               ;;
           esac
+          # Read wrong, the crates that use it are none, and the run would test less than it says.
+          if [ ${#users[@]} -eq 0 ]; then echo "no crate is found to test $package"; exit 1; fi
           tests=()
           for user in "${users[@]}"; do tests+=(--test-package "$user"); done
           found=$(cargo mutants --list --package "$package" --file "$FILE" "${only[@]}" | wc -l)
