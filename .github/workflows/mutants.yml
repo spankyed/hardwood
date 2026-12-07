@@ -80,9 +80,11 @@ jobs:
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ inputs.shards || '1' }}
         # The night's tests, tool and limit (`nightly.yml`, mutants), over one file of whichever crate it is in: that
-        # crate's mutants, against the night's tests and the crate's own. A file of a crate the night does not mutate,
-        # `hardwood-sys`'s, is run too. A run that finds no mutant to test fails here, since it would otherwise pass
-        # having tested nothing.
+        # crate's mutants, against the night's tests. A file of a crate the night does not mutate, the door's or
+        # `hardwood-sys`'s, is run too, against the tests of every crate of the workspace that uses it, itself included,
+        # directly or through another: the night's do not link it, and pass every mutant of it after running for as
+        # long as they take. A run that finds no mutant to test fails here, since it would otherwise pass having tested
+        # nothing.
         run: |
           set +e
           only=()
@@ -90,11 +92,20 @@ jobs:
           crate=$(echo "$FILE" | cut -d/ -f1-2)
           package=$(sed -n 's/^name = "\(.*\)"$/\1/p' "$crate/Cargo.toml" | head -n 1)
           if [ -z "$package" ]; then echo "$FILE is in no crate of this workspace"; exit 1; fi
-          tests=(--test-package hardwood-format --test-package hardwood-kernel --test-package hardwood-checks)
-          case " hardwood-format hardwood-kernel hardwood-checks " in
-            *" $package "*) ;;
-            *) tests+=(--test-package "$package") ;;
+          night=(hardwood-format hardwood-kernel hardwood-checks)
+          case " ${night[*]} " in
+            *" $package "*) users=("${night[@]}") ;;
+            *)
+              mapfile -t users < <(cargo metadata --format-version 1 --no-deps | jq -r --arg package "$package" '
+                [.packages[] | {name, uses: [.dependencies[].name]}] as $all
+                | def users($names):
+                    ($names + [$all[] | select(any(.uses[]; . as $use | $names | index($use))) | .name] | unique) as $more
+                    | if ($more | length) == ($names | length) then $names else users($more) end;
+                users([$package])[]')
+              ;;
           esac
+          tests=()
+          for user in "${users[@]}"; do tests+=(--test-package "$user"); done
           found=$(cargo mutants --list --package "$package" --file "$FILE" "${only[@]}" | wc -l)
           echo "$found mutants of $FILE in $package, tested by ${tests[*]}"
           if [ "$found" -eq 0 ]; then echo "no mutant to test"; exit 1; fi
