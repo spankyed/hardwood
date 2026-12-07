@@ -224,7 +224,11 @@ fn a_write_asked_what_it_commits_as_says_so_at_an_epoch_s_end() {
     words.committed = Seq::new(1, u32::MAX - 1);
     lock.write_words(in_use, &words);
     lock.store_committed(words.committed);
-    let asked = |db: &mut Db<_>| db.seq(At::Writing);
+    // Each says it maintains, so is made: a write that does nothing commits nothing.
+    let asked = |db: &mut Db<_>| {
+        db.maintains()?;
+        db.seq(At::Writing)
+    };
     let (committed, last) = hold.transact(asked).expect("it is committed");
     assert_eq!((committed, last), (Seq::new(1, u32::MAX), Seq::new(1, u32::MAX)));
     assert_eq!(hold.lock_file().committed().next(), None, "a number worked out before the write");
@@ -232,6 +236,7 @@ fn a_write_asked_what_it_commits_as_says_so_at_an_epoch_s_end() {
     assert_eq!((committed, next), (Seq::new(2, 2), Seq::new(2, 2)));
     let begun = hold.begin().expect("a write is held open");
     assert_eq!(hold.tree().seq(At::Writing), Ok(begun));
+    hold.tree().maintains().expect("a write is open");
     assert_eq!(hold.commit(), Ok(begun));
     assert_eq!(begun, Seq::new(2, 3));
 }

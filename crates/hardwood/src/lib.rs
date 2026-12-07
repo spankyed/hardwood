@@ -568,7 +568,8 @@ pub struct Snap<'r> {
 
 impl Snap<'_> {
     /// The commit this snapshot is of: what [`Db::read`] answers with once the closure returns, given inside it. Of a
-    /// unit that has written, it reads its write, and this is the number the write commits as, as [`Tx::seq`] says.
+    /// unit that has written, it reads its write, and this is the number the write commits as if it commits, as
+    /// [`Tx::seq`] says: a write that changes nothing commits nothing.
     ///
     /// # Errors
     ///
@@ -837,7 +838,8 @@ impl Unit<'_> {
     }
 
     /// Commit what the unit wrote, and answer with its commit. A unit that never wrote commits nothing, and answers
-    /// with the commit it read: what it read was of that one.
+    /// with the commit it read: what it read was of that one. One that wrote and rolled back all it did commits
+    /// nothing either, and answers with the commit it took the writer at, which its reads after were of.
     ///
     /// # Errors
     ///
@@ -1118,7 +1120,8 @@ impl Db {
     }
 
     /// One commit of what `write` does, answered with what it answered. An error from `write` gives the write
-    /// up, and is answered as it is.
+    /// up, and is answered as it is. A write that did nothing, or rolled back all it did, commits nothing: it is
+    /// answered with the newest commit, which it read, and takes no number, appends no record and wakes nobody.
     ///
     /// A session that needs it is recovered first, and the recovery may lose commits that were not durable. What the
     /// caller read outside `write` may have been of one, and a caller that minds asks of it inside ([`Tx::holds`]).

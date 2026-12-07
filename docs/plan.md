@@ -770,7 +770,15 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     wrote was checked at its first write, and its reads after are of the write. v2's contract is that an empty unit does
     not advance the number, and a commit of nothing costs a record and a wake. The kernel tells it by what the write did
     (`done`), which a rollback cuts back. A write that says it maintains is not empty, so the vacuum's steps and the
-    steps that move nothing are made.
+    steps that move nothing are made. Built (2026-12-07): `Hold::close_write`, which every write of a caller's ends in
+    and an epoch commit does not, gives up a write whose closure answered `Ok` with nothing done, no load's sync
+    failed, and answers the newest commit, clearing the commit in progress as a give-up does. A load's sync that failed under
+    such a write ends the session all the same, as it does under any write. An epoch commit that ends
+    no epoch does nothing too, and is made, as it is the epoch's first. `a_write_that_does_nothing_commits_nothing`
+    (`crates/kernel/tests/commit.rs`) and `a_write_that_changes_nothing_commits_nothing` (`crates/hardwood/tests/unit.rs`)
+    hold it. A delete, a range cut or a drop that finds nothing does nothing, as the tree records none of them. A put
+    undone by a delete in the same write is two things done and is committed. The vacuum's steps (#194)
+    each say they maintain, so are made, those that move nothing among them.
   - **What reads with a closure do.** As the reads without a copy above: on a snapshot and on a unit, the unit's
     seeing what it wrote; forward and in reverse; between bounds each included or excluded as given; a value spilled
     to pages of its own given whole, read into one buffer for the call, the only copy made; and a tracked read

@@ -148,6 +148,28 @@ fn a_unit_that_never_wrote_answers_with_its_snapshot_and_not_the_newest() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A write that changes nothing commits nothing: a closure that did nothing answers with the newest commit, and a
+/// unit that wrote and rolled back all it did answers with the commit it took the writer at, not its snapshot. The
+/// next write takes the number after the last made.
+#[test]
+fn a_write_that_changes_nothing_commits_nothing() {
+    let (dir, db) = made("nothing");
+    let newest = db.committed();
+    assert_eq!(db.write(|_| Ok::<_, Error>(())).map(|(_, commit)| commit.seq), Ok(newest));
+    let mut unit = db.begin().expect("it begins");
+    let took = db.write(|tx| tx.put(b"t", b"x", b"1")).expect("another commits").1.seq;
+    let mark = unit.savepoint().expect("it is set");
+    unit.write(|tx| tx.put(b"t", b"y", b"1")).expect("it writes");
+    unit.rollback(mark).expect("all it did is undone");
+    assert_eq!(unit.commit().map(|commit| commit.seq), Ok(took));
+    assert_eq!(db.committed(), took);
+    let next = db.write(|tx| tx.put(b"t", b"z", b"1")).expect("it commits").1.seq;
+    assert_eq!(Some(next), took.next(), "no number was taken");
+    assert_eq!(get(&db, b"y"), None);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A unit is refused at its first write by any commit since its snapshot that changed what it read, not only the
 /// first of them.
 #[test]
