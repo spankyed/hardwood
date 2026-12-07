@@ -2347,7 +2347,12 @@ impl<F: File> Db<F> {
                                 Some((_, Node::Page(under))) => under.child.interval = seq,
                                 Some((_, Node::Leaf(_, read) | Node::Branch(_, read))) => {
                                     read.interval = None;
-                                    read.parts.iter_mut().for_each(|part| part.1 = None);
+                                    // A join's keys came to its last part if it is the one before, or to its first
+                                    // if it is the one after: the others cover what they covered.
+                                    let grown = if at > 0 { read.parts.last_mut() } else { read.parts.first_mut() };
+                                    if let Some(part) = grown {
+                                        part.1 = None;
+                                    }
                                 }
                                 None => {}
                             }
@@ -4449,7 +4454,7 @@ mod tests {
     /// A commit refused after it joined, the write going on: the first two of the root's entries made small and
     /// joined, then the third cut out whole beside them, and committed. The joined node comes to cover the keys cut,
     /// under its last child as it lies, and is written again cut where the two met: the keys cut have changed, though
-    /// the interval the second had says not.
+    /// the interval the second had says not, and the first's keys, which the cut did not reach, have not.
     #[test]
     #[cfg_attr(miri, ignore = "minutes under Miri, for the size of its tree: see `three_levels`")]
     fn a_join_a_refused_commit_left_has_changed_the_keys_of_one_cut_out_beside_it() {
@@ -4485,6 +4490,15 @@ mod tests {
             let one = (Bound::Included(key.to_be_bytes().to_vec()), Bound::Included(key.to_be_bytes().to_vec()));
             assert_eq!(db.changed_since(At::Newest, b"t", &one, newest.seq), Ok(true), "{key}");
         }
+        // Only the part they came to has its interval cleared: the first part, which the cut did not reach, keeps its
+        // own, and most of its keys are answered unchanged once it is written again as a page of its own. Clearing
+        // every part's answers them changed; clearing none, or the other part's, answers the cut keys unchanged.
+        let mut kept = |key: u32| {
+            let one = (Bound::Included(key.to_be_bytes().to_vec()), Bound::Included(key.to_be_bytes().to_vec()));
+            db.changed_since(At::Newest, b"t", &one, newest.seq)
+        };
+        let unchanged = (0..141).filter(|key| kept(*key) == Ok(false)).count();
+        assert!(unchanged > 100, "{unchanged} of 141 kept their interval");
     }
 
     /// How many keys of `three_levels` lie under its root's first entry, before `second`.
