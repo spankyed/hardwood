@@ -136,6 +136,32 @@ fn along(then: &Option<Spans>, now: &Option<Spans>, range: &Range) -> String {
     lines.join("\n")
 }
 
+/// How much of the keys under a page a write takes away, so that what holds them is left small.
+#[derive(Clone, Copy, Debug)]
+enum Trim {
+    /// All but this many at each end.
+    Ends(usize),
+    /// Every leaf under it but its first this many and its last, cut out in one range: so that the last is not
+    /// written again, and its entry is as it was.
+    Between(usize),
+    /// Every leaf under it after its first this many, cut out in one range: so that it holds that many entries, and
+    /// the page it is joined to with them fills a page, or does not.
+    Keep(usize),
+    /// None.
+    Nothing,
+}
+
+/// Three pages of one level under one parent, in order.
+#[derive(Clone, Debug)]
+struct Neighbours {
+    /// Where each begins.
+    from: [Vec<u8>; 3],
+    /// Where the last ends.
+    end: Option<Vec<u8>>,
+    /// Whether the first is the first under its parent.
+    first_of_parent: bool,
+}
+
 /// What a run saw: that the check had something to hold.
 #[derive(Default, Debug)]
 struct Seen {
@@ -163,6 +189,11 @@ struct Run<'s> {
     drawn: Drawn,
     kernel: Kernel,
     kept: VecDeque<(Seq, Vec<Option<Spans>>, Rows)>,
+    /// The pages before one cut out whole, to be made small in the next write: the tree, and where each of the two
+    /// and the one cut began.
+    shrink: Option<(usize, [Vec<u8>; 3])>,
+    /// Of each tree, ranges cut out whole lately and keys that were in them: asked of at every commit after.
+    aimed: Vec<VecDeque<Range>>,
     seen: &'s mut Seen,
 }
 
@@ -209,9 +240,140 @@ impl Run<'_> {
         vec![self.drawn.below(256) as u8; len]
     }
 
+    /// Every three neighbours under one parent, of a level above the leaves: where each begins, where the last ends,
+    /// and whether the first is its parent's first. The last is not the last of its level, which a join leaves as it
+    /// is, to be put after.
+    fn neighbours(now: &Option<Spans>) -> Vec<Neighbours> {
+        let Some(spans) = now.as_ref() else { return Vec::new() };
+        let top = spans.pages.iter().map(|page| page.level).max().unwrap_or(0);
+        let parent = |level: u8, from: &[u8]| {
+            spans.pages.iter().position(|page| {
+                page.level == level + 1 && page.from.as_slice() <= from && page.to.as_deref().is_none_or(|to| from < to)
+            })
+        };
+        let mut all = Vec::new();
+        for level in 2..top {
+            let mut pages: Vec<_> = spans.pages.iter().filter(|page| page.level == level).collect();
+            pages.sort_by(|one, other| one.from.cmp(&other.from));
+            for at in 2..pages.len().saturating_sub(1) {
+                let of = parent(level, &pages[at].from);
+                if of.is_some() && parent(level, &pages[at - 1].from) == of && parent(level, &pages[at - 2].from) == of
+                {
+                    all.push(Neighbours {
+                        from: [pages[at - 2].from.clone(), pages[at - 1].from.clone(), pages[at].from.clone()],
+                        end: pages[at].to.clone(),
+                        first_of_parent: at == 2 || parent(level, &pages[at - 3].from) != of,
+                    });
+                }
+            }
+        }
+        all
+    }
+
+    /// How many leaves lie under the page that begins at `from` and ends at `to`.
+    fn leaves(now: &Option<Spans>, from: &[u8], to: &[u8]) -> usize {
+        now.iter()
+            .flat_map(|spans| spans.pages.iter())
+            .filter(|page| page.level == 1 && page.from.as_slice() >= from && page.from.as_slice() < to)
+            .count()
+    }
+
+    /// Keys of `[from, to)` taken away as `trim` says, so that what holds them is left small.
+    fn shrink(&mut self, at: usize, now: &Option<Spans>, from: &[u8], to: &[u8], trim: Trim) {
+        let range = match trim {
+            Trim::Ends(margin) => {
+                let keys: Vec<Vec<u8>> = self
+                    .keys(NAMES[at])
+                    .into_iter()
+                    .filter(|key| key.as_slice() >= from && key.as_slice() < to)
+                    .collect();
+                if keys.len() <= 2 * margin {
+                    return;
+                }
+                (Bound::Included(keys[margin].clone()), Bound::Excluded(keys[keys.len() - margin].clone()))
+            }
+            Trim::Between(_) | Trim::Keep(_) => {
+                let mut leaves: Vec<&[u8]> = now
+                    .iter()
+                    .flat_map(|spans| spans.pages.iter())
+                    .filter(|page| page.level == 1 && page.from.as_slice() >= from && page.from.as_slice() < to)
+                    .map(|page| page.from.as_slice())
+                    .collect();
+                leaves.sort_unstable();
+                match trim {
+                    Trim::Keep(kept) if kept < leaves.len() => {
+                        (Bound::Included(leaves[kept].to_vec()), Bound::Excluded(to.to_vec()))
+                    }
+                    Trim::Between(first) if leaves.len() >= first + 2 => {
+                        (Bound::Included(leaves[first].to_vec()), Bound::Excluded(leaves[leaves.len() - 1].to_vec()))
+                    }
+                    _ => return,
+                }
+            }
+            Trim::Nothing => return,
+        };
+        self.kernel.db_mut().delete_range(NAMES[at], &range).expect("it is cut");
+    }
+
+    /// Every key from `from` to `to` cut out in one range, and the range and keys that were in it aimed at.
+    fn cut_out(&mut self, at: usize, from: Vec<u8>, to: Option<Vec<u8>>) {
+        let range = (Bound::Included(from), to.map_or(Bound::Unbounded, Bound::Excluded));
+        let inside: Vec<Vec<u8>> = self.keys(NAMES[at]).into_iter().filter(|key| within(key, &range)).collect();
+        self.kernel.db_mut().delete_range(NAMES[at], &range).expect("it is cut");
+        let aimed = &mut self.aimed[at];
+        for _ in 0..3.min(inside.len()) {
+            let key = inside[self.drawn.below(inside.len() as u64) as usize].clone();
+            aimed.push_back((Bound::Included(key.clone()), Bound::Included(key)));
+        }
+        aimed.push_back(range);
+        while aimed.len() > 24 {
+            aimed.pop_front();
+        }
+    }
+
+    /// What a write that joins beside a page cut out does, if it is drawn: across two writes, the page cut out and the
+    /// two before it made small in the next, so that they are joined as one page; or in one, the two made small, the
+    /// commit refused once it has joined them, and the page after them cut out.
+    fn beside(&mut self, now: &[Option<Spans>], step: usize) {
+        // How much each of the two keeps: so that the two together fill less than a page and are joined as one, or
+        // more and are cut again, at times where they met; and the last leaf under the second, which the keys of the
+        // page cut out came to, at times not written again.
+        let mut trim = || {
+            use Trim::{Between, Ends, Nothing};
+            [Ends(1), Ends(4), Ends(16), Ends(60), Ends(150), Between(1), Between(1), Nothing]
+                [self.drawn.below(8) as usize]
+        };
+        let trims = [trim(), trim()];
+        if let Some((at, [first, second, third])) = self.shrink.take() {
+            self.shrink(at, &now[at], &first, &second, trims[0]);
+            self.shrink(at, &now[at], &second, &third, trims[1]);
+            return;
+        }
+        if !self.drawn.once_in(4) {
+            return;
+        }
+        let at = self.drawn.below(NAMES.len() as u64) as usize;
+        let neighbours = Run::neighbours(&now[at]);
+        if neighbours.is_empty() {
+            return;
+        }
+        let Neighbours { from: [first, second, third], end, .. } =
+            neighbours[self.drawn.below(neighbours.len() as u64) as usize].clone();
+        if self.drawn.once_in(2) {
+            self.cut_out(at, third.clone(), end);
+            self.shrink = Some((at, [first, second, third]));
+        } else {
+            self.shrink(at, &now[at], &first, &second, trims[0]);
+            self.shrink(at, &now[at], &second, &third, trims[1]);
+            self.refused_commit(step);
+            self.cut_out(at, third, end);
+        }
+    }
+
     /// One write: a few changes drawn, aimed at the pages the tree has now where they are.
     fn write(&mut self, now: &[Option<Spans>], step: usize) {
         self.kernel.db_mut().begin().expect("it begins");
+        self.beside(now, step);
         for nth in 0..=self.drawn.below(3) {
             if nth > 0 && self.drawn.once_in(3) {
                 self.refused_commit(step);
@@ -332,8 +494,8 @@ impl Run<'_> {
     }
 
     /// The ranges asked of `tree`: around every page it has now, and keys and ranges drawn.
-    fn ranges(&mut self, now: &Option<Spans>) -> Vec<Range> {
-        let mut ranges = Vec::new();
+    fn ranges(&mut self, at: usize, now: &Option<Spans>) -> Vec<Range> {
+        let mut ranges: Vec<Range> = self.aimed[at].iter().cloned().collect();
         for page in now.iter().flat_map(|spans| spans.pages.iter()) {
             let to = page.to.clone().map_or(Bound::Unbounded, Bound::Excluded);
             ranges.push((Bound::Included(page.from.clone()), to));
@@ -360,7 +522,7 @@ impl Run<'_> {
         let rows = self.rows();
         let seq = self.kernel.db().seq(At::Newest).expect("it is numbered");
         for at in 0..NAMES.len() {
-            let ranges = self.ranges(&now[at]);
+            let ranges = self.ranges(at, &now[at]);
             let kept: Vec<_> =
                 self.kept.iter().map(|(seq, spans, rows)| (*seq, spans[at].clone(), rows[at].clone())).collect();
             for (nth, (since, then, then_rows)) in kept.iter().enumerate() {
@@ -411,6 +573,24 @@ impl Run<'_> {
     }
 }
 
+/// A run's two trees of rows, committed and asked of, its draws from `seed`.
+fn made(seed: u64, shape: Shape, drawn: Drawn, seen: &mut Seen) -> Run<'_> {
+    let aimed = vec![VecDeque::new(); NAMES.len()];
+    let kernel = Kernel::new(4096);
+    let mut run = Run { seed, shape, drawn, kernel, kept: VecDeque::new(), shrink: None, aimed, seen };
+    run.kernel.db_mut().begin().expect("it begins");
+    for tree in [b"a".as_slice(), b"b"] {
+        for n in (0..shape.keys).step_by(1 + run.drawn.below(3) as usize) {
+            let value = run.value();
+            run.kernel.db_mut().put(tree, &shape.key(n), &value).expect("it is put");
+        }
+    }
+    run.kernel.db_mut().commit().expect("it is committed");
+    run.ask(0);
+    run
+}
+
+/// A run of `steps` writes from `seed`, of a shape drawn.
 fn run(seed: u64, steps: usize, seen: &mut Seen) {
     let mut drawn = Drawn::new(seed ^ 0x6f77_6564_2079_6573);
     // Keys of a few bytes, and of hundreds that a branch holds few of, and past what a cell holds, so that trees
@@ -418,17 +598,7 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
     let head = [0, 40, 300, 700][drawn.below(4) as usize];
     let value = [8, 100, 900][drawn.below(3) as usize];
     let keys = [600, 2_400][drawn.below(2) as usize];
-    let shape = Shape { keys, head, value };
-    let mut run = Run { seed, shape, drawn, kernel: Kernel::new(4096), kept: VecDeque::new(), seen };
-    run.kernel.db_mut().begin().expect("it begins");
-    for tree in [b"a".as_slice(), b"b"] {
-        for n in (0..keys).step_by(1 + run.drawn.below(3) as usize) {
-            let value = run.value();
-            run.kernel.db_mut().put(tree, &shape.key(n), &value).expect("it is put");
-        }
-    }
-    run.kernel.db_mut().commit().expect("it is committed");
-    run.ask(0);
+    let mut run = made(seed, Shape { keys, head, value }, drawn, seen);
     for step in 1..=steps {
         let now = run.spans();
         run.write(&now, step);
@@ -448,4 +618,69 @@ fn a_stamp_says_a_range_may_have_changed_only_where_a_page_owes_it() {
     assert!(seen.yes > 10_000, "{seen:?}");
     assert!(seen.no_where_nothing_was_owed > 10_000 && seen.no_in_a_tree_that_changed > 5_000, "{seen:?}");
     assert!(seen.refused_then_written_on > 300, "{seen:?}");
+}
+
+/// A page above the leaves cut out whole gives its keys to the page beside it, whose entry's interval moves though its
+/// page is not written, nor the leaf under it at that side, which now covers them: the page before it, and its last
+/// leaf, or if the page cut out was its parent's first, the page after it and its first leaf. That page and the one
+/// after it are made small and joined. In the write after the cut, the one is kept to each count of its leaves, so
+/// that the two fill one page or more. Or in the same write, its commit refused once the two are joined and the page
+/// beside them cut out then: the two kept to as many leaves or the one to one more, so that they are cut again where
+/// they met, and the leaf of the part the keys came to as it was. Every such three of a tree of three levels: what
+/// the joined page says of its interval, and of the interval of the part of it the keys came to, says the keys moved.
+// holds: stamp.covers-change
+#[test]
+fn a_page_beside_one_cut_out_whole_and_joined_says_its_keys_moved() {
+    let mut seen = Seen::default();
+    let mut played = 0;
+    let shape = Shape { keys: 2_400, head: 700, value: 100 };
+    let now = made(1, shape, Drawn::new(1), &mut seen).spans();
+    for Neighbours { from: [first, second, third], end, first_of_parent } in Run::neighbours(&now[0]) {
+        let third_ends = end.clone().unwrap_or_default();
+        // The keys of the page cut out come to the end of the page before it, or to the start of the page after it.
+        let mut sides = vec![(third.clone(), end.clone(), first.clone(), second.clone(), third.clone())];
+        if first_of_parent {
+            sides.push((first.clone(), Some(second.clone()), second.clone(), third.clone(), third_ends.clone()));
+        }
+        for (cut, cut_end, receiver, joined, joined_end) in sides {
+            let kept = Run::leaves(&now[0], &receiver, &joined);
+            let small = Run::leaves(&now[0], &joined, &joined_end);
+            // In the write after the cut: the page joined left its first leaf and its last, beside the other kept to
+            // each count of its leaves.
+            let mut cases: Vec<(usize, Trim, bool)> = (1..=kept).map(|keep| (keep, Trim::Between(1), false)).collect();
+            // In the same write, as one joined to another is in memory only there: the two kept to as many leaves, or
+            // the other to one more, so that they are cut again where they met, the last leaf of the one joined kept
+            // as it was.
+            for first in 1..small.saturating_sub(1) {
+                for keep in [first + 1, first + 2].into_iter().filter(|&keep| keep <= kept) {
+                    cases.push((keep, Trim::Between(first), true));
+                }
+            }
+            for (keep, trim, same) in cases {
+                let mut run = made(1, shape, Drawn::new(1), &mut seen);
+                let now = run.spans();
+                run.kernel.db_mut().begin().expect("it begins");
+                let shrink = |run: &mut Run, now: &Option<Spans>| {
+                    run.shrink(0, now, &receiver, &joined, Trim::Keep(keep));
+                    run.shrink(0, now, &joined, &joined_end, trim);
+                };
+                if same {
+                    shrink(&mut run, &now[0]);
+                    run.refused_commit(1);
+                    run.cut_out(0, cut.clone(), cut_end.clone());
+                } else {
+                    run.cut_out(0, cut.clone(), cut_end.clone());
+                    run.kernel.db_mut().commit().expect("it is committed");
+                    run.ask(1);
+                    let now = run.spans();
+                    run.kernel.db_mut().begin().expect("it begins");
+                    shrink(&mut run, &now[0]);
+                }
+                run.kernel.db_mut().commit().expect("it is committed");
+                run.ask(2);
+                played += 1;
+            }
+        }
+    }
+    assert!(played > 20 && seen.refused_then_written_on > 10, "{played} played, {seen:?}");
 }
