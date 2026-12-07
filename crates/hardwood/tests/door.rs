@@ -654,6 +654,56 @@ fn commits_are_read_after_the_session_failed_and_was_recovered() {
     }
 }
 
+/// Whether a commit is durable is a read, which syncs nothing: a process a recovery expired attaches again and is
+/// answered, and a session that failed is not recovered by it, a recovery being a sync, so is answered not yet. A wait
+/// recovers it, and is answered.
+#[test]
+fn whether_a_commit_is_durable_is_answered_after_the_session_failed() {
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    for by_another in [false, true] {
+        let dir = fresh("durable-mended");
+        let db = Db::open(&dir).expect("it opens");
+        let (_, first) = db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+        assert_eq!(db.wait_durable(first.seq), Ok(Durability::Durable));
+        let bytes = std::fs::read(dir.join("data")).expect("it is there");
+        let header =
+            hardwood_format::file::Header::from_bytes(&bytes[..hardwood_format::file::Header::BYTES]).expect("whole");
+        let directory = hardwood_sys::Directory::open(&dir).expect("it opens");
+        let mut other = Hold::join(directory, header.database(), LEAST, 1).expect("it is joined");
+        other.lock_file().poison();
+        if by_another {
+            other.recover().expect("it recovers");
+        }
+        let asked = if by_another { Durability::Durable } else { Durability::NotYet };
+        assert_eq!(db.durable(first.seq), Ok(asked), "{by_another}");
+        assert_eq!(other.lock_file().generation().poisoned, !by_another, "not recovered by the asking");
+        assert_eq!(db.wait_durable(first.seq), Ok(Durability::Durable), "{by_another}");
+        drop((other, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// No commit at all, [`Seq::NONE`], is before every commit and durable: on a database just made, where nothing has
+/// ended an epoch, and in a later epoch, where an epoch before has.
+#[test]
+fn no_commit_at_all_is_durable() {
+    let dir = fresh("none-durable");
+    let db = Db::open(&dir).expect("it opens");
+    assert_eq!(db.durable(Seq::NONE), Ok(Durability::Durable));
+    assert_eq!(db.wait_durable(Seq::NONE), Ok(Durability::Durable));
+    let (_, first) = db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+    assert_eq!(db.wait_durable(first.seq), Ok(Durability::Durable));
+    drop(db);
+    let db = Db::open(&dir).expect("it opens again, in an epoch of its own");
+    let (_, later) = db.write(|tx| tx.put(b"t", b"b", b"2")).expect("it is committed");
+    assert!(later.seq.epoch() > first.seq.epoch(), "{later:?} after {first:?}");
+    assert_eq!(db.wait_durable(later.seq), Ok(Durability::Durable));
+    assert_eq!(db.durable(Seq::NONE), Ok(Durability::Durable));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A write says which commits are of the history it builds on: those made, this session's and the one's before, and
 /// its own; and not one that is not made. One whose caller minds is given up by the caller's own error.
 #[test]

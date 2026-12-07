@@ -860,6 +860,34 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     by that write; a failed sync answered, ignored and unwound past; the second look; where the extents are taken; and a
     writer that dies at each call of a write that loads, plants and puts beside it, mended where its record is whole.
     The door's case restores 70 trees, more than there are leases, in one write.
+  - **What v3's build on the door found** (elmdb's `master` at 82f2845, 2026-12-07). Five, beside what hardwood#202 and
+    #204 hold already.
+    - **Whether a commit is durable is answered after an expiry, and stays a read.** `Db::durable` answered a failed
+      or recovered session's refusal bare, where every other call of the door mends first, and elmdb read nothing up to
+      three times to mend it. elmdb syncs on a worker thread and asks from the JavaScript thread, so asking must not
+      sync. Built (2026-12-07): a process a recovery expired attaches again, which writes nothing, and is answered; a
+      session that failed is not recovered by asking, a recovery being a sync, and a commit not answered durable is not
+      yet either until a wait, which mends, recovers it.
+      `whether_a_commit_is_durable_is_answered_after_the_session_failed` holds both.
+    - **No commit at all is durable.** `Seq::NONE` is before every commit, and `Hold::durable` took it as a number of
+      epoch 0. On a database just made no end is believed, so it answered not yet, and `wait_durable` synced for
+      nothing; in a later epoch an end believed by a later epoch said it was lost. Built (2026-12-07): it is answered
+      durable before anything is read, in any session. `no_commit_at_all_is_durable` holds it.
+    - **A snapshot's number inside the read.** `Snap::seq` is the commit a snapshot is of, which `Db::read` answers
+      with only once the closure returns: elmdb's `KvRead::txnid()` and its caches want it inside. Of a unit that has
+      written it reads the write, and is the number the write commits as, as `Tx::seq`. Built (2026-12-07).
+      `a_snapshot_says_the_commit_it_is_of_inside_the_read` holds it.
+    - **An open tells apart what it found.** A file that is not hardwood's, one of a version this kernel does not
+      read, and one damaged (a checksum, cut short, another page size), each a variant of the door's `Error` with the
+      others of "Errors a caller can tell apart" above, and built with them. No open makes a database over a file
+      that is there: the kernel's make, under the recovery lock, refuses anything but a file of zeros or none, so
+      what reaches it is refused as what it is, and nothing is written. The door's open read the whole data file to
+      tell whether a header is there; it reads the header's bytes alone (2026-12-07).
+    - **Opens for tests: a feed cap and no sync.** An open takes options, and these are two: the journal kept for
+      the feed's cursors no more than so many segments behind its tail (`Hold::set_feed_cap`), and a system whose
+      sync returns without writing, which is a sync that lies (design.md's stated limit) chosen, durable against a
+      process's death and not the power's loss. The kernel is not changed; the second is the system's. Stage 5,
+      with the error variants, since both change how the door is opened.
 - **A feed reads the whole journal after its cursor each time.** `changes` takes no limit and gives each commit's
   ranges, not its rows, and reads the journal from its head every time it is asked: a consumer taking 500 at a
   time reads all that follows its cursor for each batch. Stage 5, where what a watch and a feed cost is read.

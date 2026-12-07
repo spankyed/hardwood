@@ -483,7 +483,8 @@ impl<S: System> Hold<S> {
 
     /// Whether the commit of `held` is durable: within the session's epoch, once the durable number is not before
     /// it; of an earlier epoch, by where its epoch ended, believed once the epoch commit that says so is durable.
-    /// A number of another epoch is never compared with the durable number.
+    /// A number of another epoch is never compared with the durable number. [`Seq::NONE`] is before every commit and
+    /// of no epoch, and is durable whatever the session.
     ///
     /// The session's epoch is the lock file's, read without the lock. It catches up, under the writer lock, only to
     /// answer a number of an epoch before that one, by the epochs tree; and not under this thread's own write held
@@ -498,6 +499,10 @@ impl<S: System> Hold<S> {
     /// As [`Hold::catch_up`]; [`Error::Poisoned`] or [`Error::Expired`] if the session failed or was recovered as
     /// it was asked; and what reading the epochs tree can answer.
     pub fn durable(&mut self, held: Seq) -> Result<Durability, Error> {
+        // Before every commit, and of no epoch: the first epoch is 1.
+        if held == Seq::NONE {
+            return Ok(Durability::Durable);
+        }
         let epoch = self.lock.session_epoch().unwrap_or(self.epoch);
         if self.open.is_none() && held.epoch() < epoch {
             self.catch_up()?;
