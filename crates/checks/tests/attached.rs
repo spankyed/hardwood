@@ -899,15 +899,12 @@ fn answered_by_syncs_alone(seed: u64, asked: &mut [u64; 3]) {
     let mut key = 0_u16;
     let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
     for session in 0..1 + drawn.below(3) {
-        if session > 0 {
-            hold = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
-            // Opened, synced and the power gone, with nothing written: the epoch begun and nothing after it.
-            if drawn.once_in(4) {
-                hold.sync().expect("it is synced");
-                drop(hold);
-                machine.restart(drawn.number());
-                hold = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
-            }
+        // Recovered, synced and the power gone, with nothing written: the epoch begun and nothing after it.
+        if session > 0 && drawn.once_in(4) {
+            hold.sync().expect("it is synced");
+            drop(hold);
+            machine.restart(drawn.number());
+            hold = Hold::open(machine.process(), WHICH, LEAST).expect("it recovers");
         }
         for _ in 0..drawn.below(5) {
             key += 1;
@@ -920,10 +917,10 @@ fn answered_by_syncs_alone(seed: u64, asked: &mut [u64; 3]) {
         for (seq, _, durable) in &mut held.numbers {
             *durable = *durable || hold.durable(*seq) == Ok(Durability::Durable);
         }
+        // The power gone: what was not synced is undone, and the next opening recovers what was.
         drop(hold);
         machine.restart(drawn.number());
-        hold = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
-        // The power gone again: what this opening did is undone, and what it never wrote is as it was.
+        hold = Hold::open(machine.process(), WHICH, LEAST).expect("it recovers");
         hold.catch_up().expect("it follows");
     }
     let mut joined = drawn.once_in(2).then(|| Hold::open(machine.process(), WHICH, LEAST).expect("it joins"));

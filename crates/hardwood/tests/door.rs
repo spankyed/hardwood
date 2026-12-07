@@ -133,7 +133,7 @@ fn a_commit_durable_before_it_was_let_go_is_durable_opened_again() {
     drop(db);
     let opened = Db::open(&dir).expect("it opens");
     assert_eq!(opened.committed(), commit.seq);
-    assert_ne!(opened.durable(commit.seq), Ok(Durability::Lost));
+    assert_eq!(opened.durable(commit.seq), Ok(Durability::NotYet));
     assert_eq!(opened.wait_durable(commit.seq), Ok(Durability::Durable));
     assert_eq!(opened.durable(commit.seq), Ok(Durability::Durable));
     let _ = std::fs::remove_dir_all(&dir);
