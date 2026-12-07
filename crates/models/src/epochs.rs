@@ -326,11 +326,9 @@ impl Parted for Epochs {
             if unsynced > 0 || self.begins_at_a_sync(system) {
                 actions.push(Action::Sync);
             }
-            if unsynced > 0 {
-                if spent.failures < self.failures {
-                    for written in 0..unsynced {
-                        actions.extend((0..unsynced - written).map(|readable| Action::Fails { written, readable }));
-                    }
+            if unsynced > 0 && spent.failures < self.failures {
+                for written in 0..unsynced {
+                    actions.extend((0..unsynced - written).map(|readable| Action::Fails { written, readable }));
                 }
             }
         }
@@ -441,8 +439,8 @@ impl Parted for Epochs {
                 ghost.answered_lost_through_a_recovery |= ghost.held_through_a_recovery && answer == Answer::Lost;
             }
             Action::Sync => {
-                ghost.a_sync_began_the_epoch |= self.begins_at_a_sync(before)
-                    && before.held.is_some_and(|held| held.epoch < after.epoch);
+                ghost.a_sync_began_the_epoch |=
+                    self.begins_at_a_sync(before) && before.held.is_some_and(|held| held.epoch < after.epoch);
             }
             Action::Commit | Action::CatchesUp => {}
         }

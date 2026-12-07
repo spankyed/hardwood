@@ -527,7 +527,11 @@ impl<S: System> Hold<S> {
         }
         // The newest commit is of a later epoch whose epoch commit is durable, and the history to it has no end of this
         // one believed. That commit may say where no epoch ended, having begun after a history lost whole, and this
-        // epoch is not in the history either way.
+        // epoch is not in the history either way. It leans on the epochs tree holding every end the history has: an
+        // end is only ever added. The door refuses a tree whose name begins with a zero byte to every write, so a
+        // restore or a reset, a drop and a plant of each of the caller's trees, carries the ends over and is no new
+        // history; nothing swaps the catalog whole; the vacuum moves pages and not rows; and an epoch is ended again
+        // only after the commit that ended it first was lost, its row with it.
         let newest = self.tree.seq(At::Newest)?;
         if newest.epoch() > held.epoch() && Seq::new(newest.epoch(), 1) <= durable {
             return Ok(Durability::Lost);
