@@ -9,6 +9,7 @@ use hardwood_kernel::journal::{Journal, LEAST};
 use hardwood_kernel::tree::At;
 use hardwood_sim::machine::{Machine, Process};
 use hardwood_sim::schedule::{self, Deaths, Ended, Part};
+use std::ops::Bound;
 
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
@@ -324,6 +325,41 @@ fn a_write_held_open_and_given_up_commits_nothing() {
     assert_eq!(get(&mut other, b"a"), None);
     let none = Err(Error::Tree(hardwood_kernel::tree::Error::NoWrite));
     assert_eq!((one.commit(), one.give_up()), (none.map(|()| Seq::NONE), none));
+}
+
+/// A write that did nothing, or rolled back all it did, held open or a closure's, commits nothing: it says the newest
+/// commit, takes no number, appends no record, and leaves no commit in progress. A delete, a cut or a drop that finds
+/// nothing does nothing. One that says it maintains commits.
+#[test]
+fn a_write_that_does_nothing_commits_nothing() {
+    let machine = Machine::new();
+    let mut one = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let made = one.transact(|db| db.put(b"t", b"a", b"1")).expect("it is committed").0;
+    assert_eq!(one.transact(|_| Ok(())), Ok((made, ())), "nothing done");
+    let rolled_back = one.transact(|db| {
+        let mark = db.savepoint()?;
+        db.put(b"t", b"b", b"2")?;
+        db.rollback(mark)
+    });
+    assert_eq!(rolled_back, Ok((made, ())), "all of it rolled back");
+    let found_nothing = one.transact(|db| {
+        let range = (Bound::Included(b"x".to_vec()), Bound::Unbounded);
+        Ok((db.delete(b"t", b"b")?, db.delete_range(b"t", &range)?, db.drop_tree(b"none")?))
+    });
+    assert_eq!(found_nothing, Ok((made, (false, 0, false))), "what found nothing to take away did nothing");
+    one.begin().expect("it begins");
+    one.tree().put(b"t", b"c", b"3").expect("it is put");
+    one.tree().delete(b"t", b"c").expect("it is deleted");
+    assert_ne!(one.commit(), Ok(made), "undone by hand is done: a put and a delete");
+    let (did, noted) = (one.lock_file().committed(), one.lock_file().noted());
+    one.begin().expect("it begins");
+    assert_eq!(one.commit(), Ok(did), "held open and nothing done");
+    assert!(!one.writing() && !one.lock_file().state().in_progress);
+    assert_eq!((one.lock_file().committed(), one.lock_file().noted()), (did, noted), "nothing published");
+    assert!(!recorded(&machine, did.next().expect("a place")), "no record");
+    let maintained = one.transact(|db| db.maintains()).expect("it is committed").0;
+    assert_eq!(maintained, did.next().expect("a place"), "the number after: none was taken");
+    assert_eq!(get(&mut one, b"b"), None);
 }
 
 /// A write held open and let go of as a thread that unwinds does leaves the in-progress word set, as a dead writer's:

@@ -116,7 +116,7 @@ fn settled(hold: &mut Hold<Process>) -> u64 {
     }
     hold.transact(|db| db.drop_tree(b"settling").map(|_| ())).expect("it is committed");
     for _ in 0..3 {
-        hold.transact(|_| Ok(())).expect("it is committed");
+        hold.transact(|db| db.maintains()).expect("it is committed");
         hold.checkpoint().expect("a checkpoint");
     }
     let end = hold.tree().store().end();

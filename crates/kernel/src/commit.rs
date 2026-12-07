@@ -1099,7 +1099,8 @@ impl<S: System> Hold<S> {
         })
     }
 
-    /// Make a commit of what `write` does, and say its sequence number and what `write` answered.
+    /// Make a commit of what `write` does, and say its sequence number and what `write` answered. A write that does
+    /// nothing, or rolls back all it did, commits nothing, and says the newest commit, which it read.
     ///
     /// # Errors
     ///
@@ -1238,8 +1239,19 @@ impl<S: System> Hold<S> {
 
     /// Under the writer lock: commit the write that is open if what was run in it answered `Ok`, and give it up if
     /// not, what it answered being what is refused. Nothing is open after.
+    ///
+    /// A write that did nothing, or whose rollbacks undid all it did, is given up as well, and answered with the
+    /// newest commit, which it read: no number is taken, no record appended, and nothing woken. One that says it
+    /// maintains has done that.
     fn close_write(&mut self, ran: Result<(), tree::Error>) -> Result<Seq, Error> {
         let Open { seq, began } = self.open.take().expect("a write is open");
+        if ran.is_ok() && !self.tree.sync_failed() && self.tree.done()?.is_empty() {
+            let read = self.tree.seq(At::Newest);
+            let given_up = self.tree.abort();
+            self.lock.clear();
+            given_up?;
+            return Ok(read?);
+        }
         match self.write(seq, began, ran) {
             Ok(()) => Ok(seq),
             Err(Error::Unknown) => Err(Error::Unknown),
