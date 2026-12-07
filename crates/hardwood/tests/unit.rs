@@ -133,6 +133,59 @@ fn a_unit_that_never_wrote_commits_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A unit that never wrote answers with the commit it read though another has been made since: what it read was of
+/// that one, and a read-only step is let out at its number.
+#[test]
+fn a_unit_that_never_wrote_answers_with_its_snapshot_and_not_the_newest() {
+    let (dir, db) = made("never-wrote");
+    let read = db.committed();
+    let mut unit = db.begin().expect("it begins");
+    assert_eq!(unit.read(|snap| snap.get(b"t", b"a")), Ok(Some(b"1".to_vec())));
+    let since = db.write(|tx| tx.put(b"t", b"x", b"1")).expect("another commits").1.seq;
+    assert!(since > read);
+    assert_eq!(unit.commit().map(|commit| commit.seq), Ok(read));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A unit is refused at its first write by any commit since its snapshot that changed what it read, not only the
+/// first of them.
+#[test]
+fn a_unit_is_refused_by_a_later_commit_since_its_snapshot_and_not_only_the_first() {
+    let (dir, db) = made("later");
+    let mut unit = db.begin().expect("it begins");
+    assert_eq!(unit.read(|snap| snap.get(b"t", b"a")), Ok(Some(b"1".to_vec())));
+    db.write(|tx| tx.put(b"t", b"b", b"2")).expect("a commit of what it did not read");
+    db.write(|tx| tx.put(b"t", b"a", b"2")).expect("a commit of what it read");
+    assert_eq!(unit.write(|tx| tx.put(b"t", b"x", b"1")), Err(Error::Changed));
+    drop(unit);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A mark released or rolled back to before a unit writes is taken away, and so is every later one: none of them is
+/// a mark at its first write. One never set is no mark, written or not.
+#[test]
+fn a_mark_taken_away_before_a_unit_writes_is_no_mark_after() {
+    let no_such = Err(Error::Tree(hardwood_kernel::tree::Error::NoSuchMark));
+    let (dir, db) = made("taken-away");
+    let mut unit = db.begin().expect("it begins");
+    assert_eq!((unit.rollback(1), unit.release(3)), (no_such.clone(), no_such.clone()));
+    let first = unit.savepoint().expect("it is set");
+    unit.release(first).expect("it is taken away");
+    let again = unit.savepoint().expect("it is set");
+    assert_eq!(again, first, "the number is given again");
+    unit.savepoint().expect("it is set");
+    unit.rollback(again).expect("it and the one after are taken away");
+    assert_eq!(unit.release(again + 1), no_such);
+    unit.write(|tx| tx.put(b"t", b"x", b"1")).expect("it writes");
+    assert_eq!((unit.rollback(first), unit.release(first + 1)), (no_such.clone(), no_such));
+    unit.commit().expect("it commits");
+    assert_eq!(get(&db, b"x"), Some(b"1".to_vec()));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A unit that writes while another of the same database holds the writer is refused, and does not wait; so is a
 /// closure's write. Once the first ends, either writes.
 #[test]

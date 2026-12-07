@@ -89,7 +89,8 @@ const CLAIMS: &[Claim] = &[
     claim(
         "stamp.yes-is-owed",
         "Where `changed_since(range, S)` says yes, the range meets a leaf written since S, or an entry whose keys \
-         changed since S: by a split, a neighbour removed or cut out, or a root swapped or giving way.",
+         changed since S: by a split, a neighbour removed or cut out, a join written as one \
+         page, or a root swapped or giving way.",
         &[by(5, Model), by(5, Sim)],
     ),
     claim(
