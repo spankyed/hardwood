@@ -959,7 +959,7 @@ impl<S: System> Hold<S> {
             let _ = self.checkpoint_unless_writing();
         }
         if self.lock.committed() > self.lock.durable() {
-            let _ = self.sync_if(false);
+            let _ = self.sync_if(false, false);
         }
         let _ = self.journal.sync_zeros();
     }
@@ -1751,7 +1751,7 @@ impl<S: System> Hold<S> {
             return Err(Error::Poisoned);
         }
         // A checkpoint record is of a durable commit. A sync with nothing to do does nothing.
-        if self.sync_if(wait)?.is_none() {
+        if self.sync_if(wait, false)?.is_none() {
             return Ok(None);
         }
         let appended = self.locked_if(wait, |hold| {
@@ -1879,6 +1879,12 @@ impl<S: System> Hold<S> {
     /// - Otherwise under the lock, waiting for it: every segment between is opened, and what this process cannot
     ///   vouch for is appended again through its own descriptors.
     ///
+    /// - Under the lock too, first, where the session's epoch is not begun: one a recovery that found nobody there left
+    ///   to the first write, or one whose writer died between its record and its commit. It begins it, as the first
+    ///   write would, and notes its epoch commit. Only that commit says where the epoch before ended, and a number of
+    ///   that epoch is answered by it once it is durable ([`Hold::durable`]): a caller that holds the newest commit a
+    ///   recovery kept is answered by a sync, with nothing written after.
+    ///
     /// Then, outside the lock, the segments are synced, and the number noted is published durable. A sync that fails
     /// poisons the session.
     ///
@@ -1886,14 +1892,20 @@ impl<S: System> Hold<S> {
     ///
     /// [`Error::Poisoned`] if the session is or if the sync failed, and what the system and the journal refuse.
     pub fn sync(&mut self) -> Result<Seq, Error> {
-        Ok(self.sync_if(true)?.expect("a lock waited for is given"))
+        Ok(self.sync_if(true, true)?.expect("a lock waited for is given"))
     }
 
     /// [`Hold::sync`], waiting for the writer lock or not: none, and nothing synced, if it is not waited for and
-    /// another process holds it.
-    fn sync_if(&mut self, wait: bool) -> Result<Option<Seq>, Error> {
+    /// another process holds it. One that does not `begin` leaves an epoch not begun to the next write or sync: a
+    /// close or a checkpoint, which a session that only reads does not append for.
+    fn sync_if(&mut self, wait: bool, begin: bool) -> Result<Option<Seq>, Error> {
         let noted = match self.open {
             Some(_) => Some(self.noted_under_its_write()?),
+            None if begin && self.epoch_not_begun() => self.locked_if(wait, |hold| {
+                let copy = hold.ready()?;
+                let copy = hold.begun(copy)?;
+                hold.noting(copy.committed, copy.tail)
+            })?,
             None => match self.noted_without_the_lock() {
                 Some(noted) => Some(noted),
                 None => self.locked_if(wait, |hold| {
@@ -1916,6 +1928,14 @@ impl<S: System> Hold<S> {
             self.lock.store_durable_at(to);
         }
         Ok(Some(durable))
+    }
+
+    /// The session's epoch, as the lock file has it, has no commit published yet: it is to be begun, or its writer
+    /// died before its epoch commit was. Read without the lock, so a writer may begin it after: [`Hold::begun`],
+    /// under the lock, begins nothing then.
+    fn epoch_not_begun(&self) -> bool {
+        let epoch = self.lock.session_epoch();
+        epoch.is_some_and(|epoch| self.lock.committed().epoch() < epoch)
     }
 
     /// What a sync notes on the thread whose write is open, under the lock it holds: the commit the copy in use names,

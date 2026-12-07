@@ -31,9 +31,15 @@
 //! that fails, having written a prefix of the unsynced stretch, left some after it readable and not written, and
 //! lost the rest; a recovery with processes attached, which keeps what is readable, appends the epoch commit and
 //! begins the new epoch; a power loss at any time, after which a recovery finds nobody there and the epoch commit
-//! is appended at the session's first write; and one caller that holds a number, catches up at any time, and asks,
-//! until a power loss takes it. What is left out is everything `journal.rs`, `failed_sync.rs` and `poison.rs`
-//! hold of how each of those is done.
+//! is appended at the session's first write, or at its first sync if no write comes first; and one caller that holds
+//! a number, catches up at any time, and asks, until a power loss takes it. What is left out is everything
+//! `journal.rs`, `failed_sync.rs` and `poison.rs` hold of how each of those is done.
+//!
+//! **A number is answered without a write.** After a power loss the newest commit of the history is of the epoch
+//! before the session's, and only the session's epoch commit says where that epoch ended. A caller that holds it and
+//! asks to have it made durable is answered by syncs alone: a sync in a session whose epoch commit is yet to be
+//! appended appends it, and syncs it with the rest. Left to the first write, a number held where nothing more is
+//! written is never answered.
 
 use crate::explore::{Parted, Whole};
 
@@ -53,6 +59,9 @@ pub struct Protocol {
     /// since it caught up, and is answered nothing if it has. Without this the durable number read is compared
     /// whatever has happened since.
     pub answered_in_the_session_it_knew: bool,
+    /// A sync in a session whose epoch commit is yet to be appended appends it first. Without this only a commit
+    /// does, and a number of the epoch before is not answered while nothing is committed.
+    pub sync_begins_a_pending_epoch: bool,
 }
 
 impl Protocol {
@@ -62,6 +71,7 @@ impl Protocol {
         end_believed_once_durable: true,
         recovery_begins_an_epoch: true,
         answered_in_the_session_it_knew: true,
+        sync_begins_a_pending_epoch: true,
     };
 }
 
@@ -186,6 +196,8 @@ pub struct Ghost {
     kept_what_was_not_written: bool,
     /// The caller asked after a recovery it had not caught up to, and attached again.
     asked_again_after_a_recovery: bool,
+    /// A sync appended the session's epoch commit, a number of the epoch before being held.
+    a_sync_began_the_epoch: bool,
 }
 
 /// How much of the bounds is spent.
@@ -204,7 +216,8 @@ pub type State = Whole<System, Ghost, Spent>;
 pub enum Action {
     /// The writer commits; first, in a session that has not, the epoch commit.
     Commit,
-    /// A sync writes every commit, and publishes the newest durable.
+    /// A sync writes every commit, and publishes the newest durable; first, in a session whose epoch commit is yet to
+    /// be appended, it appends it.
     Sync,
     /// A sync fails: of the unsynced commits, the oldest `written` reached the disk, the next `readable` are
     /// marked clean and readable from the cache, and the rest are gone.
@@ -229,6 +242,11 @@ pub enum Action {
 }
 
 impl Epochs {
+    /// A sync now appends the session's epoch commit first.
+    fn begins_at_a_sync(&self, system: &System) -> bool {
+        self.protocol.sync_begins_a_pending_epoch && system.epoch_pending
+    }
+
     /// The caller is expired, and attaches again rather than be answered.
     fn refused(&self, system: &System) -> bool {
         self.protocol.answered_in_the_session_it_knew && system.expired()
@@ -289,8 +307,10 @@ impl Parted for Epochs {
             if spent.commits < self.commits {
                 actions.push(Action::Commit);
             }
-            if unsynced > 0 {
+            if unsynced > 0 || self.begins_at_a_sync(system) {
                 actions.push(Action::Sync);
+            }
+            if unsynced > 0 {
                 if spent.failures < self.failures {
                     for written in 0..unsynced {
                         actions.extend((0..unsynced - written).map(|readable| Action::Fails { written, readable }));
@@ -324,6 +344,9 @@ impl Parted for Epochs {
                 system.commit(None);
             }
             Action::Sync => {
+                if self.begins_at_a_sync(&system) {
+                    system.epoch_commit();
+                }
                 system.history.iter_mut().for_each(|commit| commit.written = true);
                 system.durable = system.newest();
             }
@@ -401,7 +424,11 @@ impl Parted for Epochs {
                 ghost.answered_durable_through_a_recovery |= ghost.held_through_a_recovery && answer == Answer::Durable;
                 ghost.answered_lost_through_a_recovery |= ghost.held_through_a_recovery && answer == Answer::Lost;
             }
-            Action::Commit | Action::Sync | Action::CatchesUp => {}
+            Action::Sync => {
+                ghost.a_sync_began_the_epoch |= self.begins_at_a_sync(before)
+                    && before.held.is_some_and(|held| held.epoch < after.epoch);
+            }
+            Action::Commit | Action::CatchesUp => {}
         }
         ghost
     }
@@ -456,11 +483,26 @@ pub mod holds {
     pub fn a_caller_behind_a_recovery_asks_again(state: &State) -> bool {
         state.ghost.asked_again_after_a_recovery
     }
+
+    /// The caller holds a number.
+    pub fn a_number_is_held(state: &State) -> bool {
+        state.system.held.is_some()
+    }
+
+    /// The caller holds none: what it held was answered, or went with its process.
+    pub fn no_number_is_held(state: &State) -> bool {
+        state.system.held.is_none()
+    }
+
+    /// A sync appended the session's epoch commit while a number of the epoch before was held.
+    pub fn a_sync_begins_the_epoch(state: &State) -> bool {
+        state.ghost.a_sync_began_the_epoch
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Epochs, Protocol, holds};
+    use super::{Action, Epochs, Protocol, holds};
     use crate::explore::{Check, Finding, Report};
 
     const RUN: Epochs = Epochs { protocol: Protocol::DESIGN, commits: 4, failures: 2, power_losses: 1 };
@@ -471,6 +513,18 @@ mod tests {
             .always("no number answered durable is lost", holds::no_number_answered_durable_is_lost)
             .always("no kept number is answered lost", holds::no_kept_number_is_answered_lost)
             .always("no number is given twice", holds::no_number_is_given_twice)
+    }
+
+    /// A number held is answered, durable or lost, whatever comes after: fair to syncs, recoveries, catching up and
+    /// asking, and to no writer, which may commit nothing more.
+    fn answered(model: &Epochs) -> Check<'_, Epochs> {
+        Check::new(model)
+            .may_end(|_| true)
+            .fair(|action| matches!(action, Action::Sync))
+            .fair(|action| matches!(action, Action::Recovers))
+            .fair(|action| matches!(action, Action::CatchesUp))
+            .fair(|action| matches!(action, Action::Asks))
+            .leads_to("a number held is answered", holds::a_number_is_held, holds::no_number_is_held)
     }
 
     fn without(rule: fn(&mut Protocol)) -> Epochs {
@@ -509,6 +563,32 @@ mod tests {
             .run();
         report.assert_holds();
         eprintln!("epochs: {} states, depth {}", report.states, report.depth);
+    }
+
+    // holds: durable.answered-by-a-sync
+    #[test]
+    fn a_number_held_is_answered_by_syncs_with_nothing_committed_after_it() {
+        let report = answered(&RUN).sometimes("a sync begins the epoch", holds::a_sync_begins_the_epoch).run();
+        report.assert_holds();
+        eprintln!("epochs: answered: {} states, depth {}", report.states, report.depth);
+    }
+
+    /// Left to the session's first write, the epoch commit that says where the epoch before ended never comes while
+    /// nothing is written, and a number of that epoch held after a power loss is never answered.
+    #[test]
+    fn a_number_held_where_nothing_more_is_written_is_never_answered_if_only_a_write_begins_the_epoch() {
+        let model = without(|rules| rules.sync_begins_a_pending_epoch = false);
+        let report = answered(&model).run();
+        match &report.finding {
+            Finding::Never { property, trace, .. } => {
+                eprintln!("epochs: never: {property}, in {} steps", trace.steps.len());
+                for (action, _) in &trace.steps {
+                    eprintln!("epochs:   {action:?}");
+                }
+                assert_eq!(*property, "a number held is answered");
+            }
+            _ => panic!("{report}"),
+        }
     }
 
     /// Compared with the durable number of a later epoch, a number a recovery lost is before it, and is answered
