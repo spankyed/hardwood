@@ -576,13 +576,19 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   before carry their commit's number for every interval, which stays sound under the rule and is only coarse until
   those pages are written again, so the format's version does not move. A check in `crates/checks` holds the bound
   (one key changed, a split, a range delete) and kills `- with +` and `- with /` in `Db::changed_under`. Stage 5,
-  after the door's unit, `Tx::seq` and the absent tree. Built (2026-12-06), but for that check: the model first
+  after the door's unit, `Tx::seq` and the absent tree. Built (2026-12-06): the model first
   (`Protocol::intervals_kept`, and the claim `stamp.yes-is-owed`, which the kernel as it was breaks), then the
   kernel, where a node read into memory carries the interval its parent's entry had for it (`Read`) and keeps it when
   written back as one page, and a node made in memory, and one in memory that takes the keys of a neighbour a range
   delete cut out, do not. A join keeps the interval of the node joined into, which the item above listed as a move:
   each child under it covers the keys it covered, and a joined leaf is written, so the move was coarse and nothing
-  more, and no check could tell it was gone but one that asserts the coarseness.
+  more, and no check could tell it was gone but one that asserts the coarseness. The check is
+  `crates/checks/tests/owed.rs`: writes drawn over trees of two levels to five, every commit's pages read from the
+  file without the kernel, and each yes held to a page that owes it, as of every commit kept; it kills both mutants.
+  It found a move the model does not make, as `stamps.rs` has no join: a branch `settle` joins to the one before it,
+  which `write_branches` cuts again where they met, is written as two pages, and each takes the commit's interval
+  though neither's keys moved. With pages of few entries the two are joined and cut again at each commit that writes
+  under the second, so the first's interval moves at every one of them.
 - **Nothing has been read past memory.** Every reading so far is of a file the system holds whole. A map read past
   memory is where it does worst (Decisions, the read path): the system evicts as it chooses, a fault blocks, and
   an eviction stops every core. Stage 5, a reading of the point read and the scan on a file larger than the
