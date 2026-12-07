@@ -721,8 +721,11 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     re-exported, as that would make every variant the kernel adds part of the door. The enum is `#[non_exhaustive]`.
     Built (2026-12-07): `Unknown`, `NoLease`, `TooLarge`, `TreeThere`, `OutOfOrder`, `Changed`, `WriteOpen`,
     `Expired`, `Poisoned`, and for what an open finds `NotHardwood`, `UnknownVersion` and `Damaged`, which is also a
-    database that does not verify: a page not whole or not what its parent says, read at any time. A system's
-    refusal is `Io` by its kind. The rest is `Other(Refused)`, whose text says what it was and which has no accessor:
+    database that does not verify: a page not whole or not what its parent says, read at any time, and whose text
+    says which page and what was wrong. A file with no room to grow is `Full`: the system's disk full or quota
+    reached (ENOSPC, EDQUOT, and Windows' disk-full codes), or the 2^48 pages a page number reaches, as design.md's
+    failure table has it (found in review: it was `Other` at first, which a caller cannot match). A system's other
+    refusals are `Io` by their kind. The rest is `Other(Refused)`, whose text says what it was and which has no accessor:
     a mark not set, a unit used once ended, a value linked twice, each a caller's mistake and not acted on.
     `TooLarge` is an operation no record holds, which since long values are written in a write's own pages (#220)
     nothing the door offers makes; it stays, as the kernel answers it. `a_caller_is_told_each_refusal_it_acts_on_apart`

@@ -682,9 +682,9 @@ fn an_open_tells_a_file_not_hardwood_s_one_of_another_version_and_one_damaged() 
     };
     assert_eq!(refused("later-version", &later), Err(Error::UnknownVersion { version: hardwood_format::VERSION + 1 }));
     let flipped = |bytes: &mut Vec<u8>| bytes[20] ^= 1;
-    assert_eq!(refused("damaged-header", &flipped), Err(Error::Damaged));
+    assert!(matches!(refused("damaged-header", &flipped), Err(Error::Damaged(_))));
     let cut = |bytes: &mut Vec<u8>| bytes.truncate(bytes.len() - 100);
-    assert_eq!(refused("cut-short", &cut), Err(Error::Damaged));
+    assert!(matches!(refused("cut-short", &cut), Err(Error::Damaged(_))));
 }
 
 /// Whether a commit is durable is a read, which syncs nothing: a process a recovery expired attaches again and is
