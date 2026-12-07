@@ -289,6 +289,7 @@ fn a_write_held_open_commits_as_a_closure_s_does() {
     assert_eq!(other.transact(|db| db.put(b"t", b"b", b"2")).map(|(seq, _)| seq), Ok(Seq::new(1, 3)));
     assert_eq!(get(&mut other, b"a"), Some(b"1".to_vec()));
     assert_eq!(one.begin(), Ok(Seq::new(1, 4)), "it follows what the other committed");
+    one.tree().put(b"t", b"c", b"3").expect("it is put");
     assert_eq!(one.commit(), Ok(Seq::new(1, 4)));
 }
 
@@ -306,6 +307,7 @@ fn while_a_write_is_held_open_its_process_takes_the_lock_for_nothing_else() {
     assert_eq!(one.lease(1).map(|_| ()), open.map(|_| ()));
     assert_eq!(one.checkpoint().map(|_| ()), open.map(|_| ()));
     assert!(one.writing(), "the write is open still");
+    one.tree().put(b"t", b"held", b"0").expect("it is put");
     assert_eq!(one.commit(), Ok(Seq::new(1, 2)));
     assert_eq!(one.transact(|db| db.put(b"t", b"a", b"1")).map(|(seq, _)| seq), Ok(Seq::new(1, 3)));
 }

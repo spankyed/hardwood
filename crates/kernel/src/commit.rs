@@ -1242,15 +1242,17 @@ impl<S: System> Hold<S> {
     ///
     /// A write that did nothing, or whose rollbacks undid all it did, is given up as well, and answered with the
     /// newest commit, which it read: no number is taken, no record appended, and nothing woken. One that says it
-    /// maintains has done that.
+    /// maintains has done that. A load's sync that failed under it ends the session all the same.
     fn close_write(&mut self, ran: Result<(), tree::Error>) -> Result<Seq, Error> {
         let Open { seq, began } = self.open.take().expect("a write is open");
-        if ran.is_ok() && !self.tree.sync_failed() && self.tree.done()?.is_empty() {
-            let read = self.tree.seq(At::Newest);
-            let given_up = self.tree.abort();
+        if ran.is_ok() && self.tree.done()?.is_empty() {
+            let given_up = self.loads_synced().and_then(|()| {
+                let read = self.tree.seq(At::Newest);
+                self.tree.abort()?;
+                Ok(read?)
+            });
             self.lock.clear();
-            given_up?;
-            return Ok(read?);
+            return given_up;
         }
         match self.write(seq, began, ran) {
             Ok(()) => Ok(seq),
@@ -1999,6 +2001,18 @@ impl<S: System> Hold<S> {
         }
     }
 
+    /// A sync of what a load inside the write filled that failed ends the session, as any failed sync of the data file
+    /// does: the system may have marked pages clean that it did not write, this write's or another's. The write is
+    /// given up and refused as poisoned. Asked once a write: the tree tells it once.
+    fn loads_synced(&mut self) -> Result<(), Error> {
+        if self.tree.sync_failed() {
+            self.lock.poison();
+            self.tree.abort()?;
+            return Err(Error::Poisoned);
+        }
+        Ok(())
+    }
+
     /// Write, commit and publish as `seq`, the in-progress word set and the writer lock held.
     fn write(
         &mut self,
@@ -2006,13 +2020,7 @@ impl<S: System> Hold<S> {
         began: (Place, Option<Hash128>),
         answer: Result<(), tree::Error>,
     ) -> Result<(), Error> {
-        // A sync of what a load inside it filled that failed ends the session, as any failed sync of the data file does:
-        // the system may have marked pages clean that it did not write, this write's or another's.
-        if self.tree.sync_failed() {
-            self.lock.poison();
-            self.tree.abort()?;
-            return Err(Error::Poisoned);
-        }
+        self.loads_synced()?;
         if let Err(refused) = answer {
             self.tree.abort()?;
             return Err(Error::Tree(refused));

@@ -764,7 +764,8 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     (`done`), which a rollback cuts back. A write that says it maintains is not empty, so the vacuum's steps and the
     steps that move nothing are made. Built (2026-12-07): `Hold::close_write`, which every write of a caller's ends in
     and an epoch commit does not, gives up a write whose closure answered `Ok` with nothing done, no load's sync
-    failed, and answers the newest commit, clearing the commit in progress as a give-up does. An epoch commit that ends
+    failed, and answers the newest commit, clearing the commit in progress as a give-up does. A load's sync that failed under
+    such a write ends the session all the same, as it does under any write. An epoch commit that ends
     no epoch does nothing too, and is made, as it is the epoch's first. `a_write_that_does_nothing_commits_nothing`
     (`crates/kernel/tests/commit.rs`) and `a_write_that_changes_nothing_commits_nothing` (`crates/hardwood/tests/unit.rs`)
     hold it. A delete, a range cut or a drop that finds nothing does nothing, as the tree records none of them. A put
