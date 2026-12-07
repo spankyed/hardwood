@@ -868,6 +868,9 @@ fn a_process_that_joins_before_the_epoch_is_begun_answers_a_number_by_its_own_ep
         // It joins with the session's own epoch not begun: nothing has written or synced.
         let mut joined = Hold::open(machine.process(), WHICH, LEAST).expect("it joins");
         assert!(joined.lock_file().pending_epoch().is_some(), "seed {seed}: the epoch is begun");
+        // Nothing believes where the epoch lost from ended until the commit that says so is durable.
+        assert_eq!(recovered.durable(lost), Ok(Durability::NotYet), "seed {seed}: the one that recovered, before");
+        assert_eq!(joined.durable(lost), Ok(Durability::NotYet), "seed {seed}: the one that joined, before");
         // The sync begins it, and the commit that says where the epoch lost from ended is durable.
         recovered.sync().expect("it is synced");
         assert_eq!(joined.lock_file().pending_epoch(), None, "seed {seed}: the sync began the epoch");
