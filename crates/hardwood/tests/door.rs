@@ -121,6 +121,57 @@ fn a_database_is_the_same_opened_again_and_after_it_is_let_go() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A commit said durable before the database was let go is never lost after it is opened again: asked before
+/// anything is synced, it is not yet answered, as its epoch is the one before the session's; a wait answers it
+/// durable, the sync beginning the session's epoch, with nothing of the caller's written.
+#[test]
+fn a_commit_durable_before_it_was_let_go_is_durable_opened_again() {
+    let dir = fresh("durable-again");
+    let db = Db::open(&dir).expect("it opens");
+    let (_, commit) = db.write(|tx| tx.put(b"t", b"k", b"v")).expect("it is committed");
+    assert_eq!(db.wait_durable(commit.seq), Ok(Durability::Durable));
+    drop(db);
+    let opened = Db::open(&dir).expect("it opens");
+    assert_eq!(opened.committed(), commit.seq);
+    assert_eq!(opened.durable(commit.seq), Ok(Durability::NotYet));
+    assert_eq!(opened.wait_durable(commit.seq), Ok(Durability::Durable));
+    assert_eq!(opened.durable(commit.seq), Ok(Durability::Durable));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The newest commit of a database opened again, never synced before it was let go, is made durable by waiting for
+/// it, before anything is written: what a read-only step read is let out.
+#[test]
+fn the_newest_commit_opened_again_is_made_durable_by_waiting_before_any_write() {
+    let dir = fresh("wait-again");
+    let db = Db::open(&dir).expect("it opens");
+    let (_, commit) = db.write(|tx| tx.put(b"t", b"k", b"v")).expect("it is committed");
+    drop(db);
+    let opened = Db::open(&dir).expect("it opens");
+    let (_, seq) = opened.read(|snap| snap.get(b"t", b"k")).expect("read");
+    assert_eq!(seq, commit.seq);
+    assert_eq!(opened.wait_durable(seq), Ok(Durability::Durable));
+    assert_eq!(opened.durable(seq), Ok(Durability::Durable));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// So is it by a second opener that joined the first before anything was written.
+#[test]
+fn the_newest_commit_opened_again_is_made_durable_by_a_second_opener_before_any_write() {
+    let dir = fresh("wait-joined");
+    let db = Db::open(&dir).expect("it opens");
+    let (_, commit) = db.write(|tx| tx.put(b"t", b"k", b"v")).expect("it is committed");
+    drop(db);
+    let opened = Db::open(&dir).expect("it opens");
+    let joined = std::thread::scope(|scope| {
+        let dir = &dir;
+        scope.spawn(move || Db::open(dir).expect("it joins").wait_durable(commit.seq)).join().expect("it answers")
+    });
+    assert_eq!(joined, Ok(Durability::Durable));
+    assert_eq!(opened.durable(commit.seq), Ok(Durability::Durable));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Another opener, on a thread of its own as another process would be, hears this one's commit without polling.
 #[test]
 fn an_opener_hears_another_s_commit() {
