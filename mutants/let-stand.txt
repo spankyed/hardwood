@@ -308,3 +308,38 @@ crates/kernel/src/tree/load.rs: replace > with >= in Load::extents
     why: Equivalent. A load says its extents only once `loaded` has written its last leaf or its branches into the
     extent it is filling, so that extent has a page filled; and one given and filled with nothing is dropped when the
     next is given.
+
+# Not yet entries: survivors of runs narrowed to a file or a pattern, which `mutants/missed.txt` does not hold, since
+# it is the last whole run's alone. Each is entered as it stands here once a whole run misses it, and dropped if that
+# run catches it.
+#
+# sys/map (#222): crates/sys/src/mapped.rs, run 47947060971, and what crates/sys/src/lib.rs's read path and its
+# stand-in for targets with no map gave in run 47947066049, with what they missed then killed by the checks added
+# after them. `hardwood-sys` is not a crate the night mutates, so no whole run enters these: they stand as notes,
+# held to by runs of the mutants workflow by hand.
+#
+# crates/sys/src/mapped.rs: replace | with ^ in handle_faults
+#     why: Equivalent. `SA_SIGINFO` and `SA_ONSTACK` have no bit in common, so `|` and `^` of them are one number.
+#
+# crates/sys/src/mapped.rs: replace & with | in on_fault
+#     why: Equivalent where it is built. `SA_SIGINFO` is not zero, so every handler before is called with the signal,
+#     its information and the context; one written to take the signal alone is then given two arguments more, which
+#     the C conventions of x86-64 and AArch64 pass in registers and let a function that takes fewer leave unread.
+#
+# crates/sys/src/mapped.rs: replace & with ^ in on_fault
+#     why: A handler given with `SA_SIGINFO` is called with the signal alone, and one given without it with all
+#     three, which is the mutant above. The first is told the information and context all the same where the
+#     registers that carry the second and third arguments still hold what `on_fault` was given, as they did here: the
+#     call sets the first alone. A check could catch it only by what the compiler leaves in a register.
+#
+# crates/sys/src/mapped.rs: replace on_fault with ()
+#     why: Timeout: a handler that does nothing returns to the instruction that faulted, which faults again, so the
+#     copy that faults never ends. Caught in effect; listed because a hang is not a failure.
+#
+# crates/sys/src/lib.rs: delete -
+# crates/sys/src/lib.rs: replace mapped::Mapped::of -> Option<std::sync::Arc<Mapped>> with Some(Arc::new(Default::default()))
+# crates/sys/src/lib.rs: replace mapped::Mapped::covers -> bool with true
+# crates/sys/src/lib.rs: replace mapped::Mapped::covers -> bool with false
+# crates/sys/src/lib.rs: replace mapped::Mapped::copy_out -> Result<(), ()> with Ok(())
+#     why: Not built where they are run. The stand-in `mapped` for Windows, 32-bit processes and other architectures
+#     is compiled only there, and the mutants workflow runs on Linux on x86-64, so every mutant of it passes unbuilt.
