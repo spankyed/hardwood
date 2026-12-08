@@ -210,7 +210,7 @@ mod unix {
         Ok(())
     }
 
-    fn the_rows(db: &Db, keys: &[u64], into: &mut [Duration; 2]) -> Result<(), String> {
+    fn the_rows(db: &Db, [keys, apart]: [&[u64]; 2], into: &mut [Duration; 2]) -> Result<(), String> {
         let read = |snap: &mut hardwood::Snap<'_>, row: u64| -> Result<(), Wrong> {
             match snap.get(b"rows", &row_key(row))? {
                 Some(value) if value.len() == READ_VALUE => Ok(()),
@@ -221,14 +221,14 @@ mod unix {
         db.read(|snap| keys.iter().try_for_each(|row| read(snap, *row))).map_err(wrong)?;
         into[0] = began.elapsed() / keys.len() as u32;
         let began = Instant::now();
-        for row in keys {
+        for row in apart {
             db.read(|snap| read(snap, *row)).map_err(wrong)?;
         }
-        into[1] = began.elapsed() / keys.len() as u32;
+        into[1] = began.elapsed() / apart.len() as u32;
         Ok(())
     }
 
-    fn lmdb_rows(env: &Env, keys: &[u64], into: &mut [Duration; 2]) -> Result<(), String> {
+    fn lmdb_rows(env: &Env, [keys, apart]: [&[u64]; 2], into: &mut [Duration; 2]) -> Result<(), String> {
         let rows = env.rows();
         let read = |reading: &hardwood_measure::lmdb::Reading<'_>, row: u64| -> io::Result<()> {
             match reading.get(rows, &row_key(row))? {
@@ -243,11 +243,11 @@ mod unix {
         }
         into[0] = began.elapsed() / keys.len() as u32;
         let began = Instant::now();
-        for row in keys {
+        for row in apart {
             let reading = env.read().map_err(failed)?;
             read(&reading, *row).map_err(failed)?;
         }
-        into[1] = began.elapsed() / keys.len() as u32;
+        into[1] = began.elapsed() / apart.len() as u32;
         Ok(())
     }
 
@@ -262,8 +262,8 @@ mod unix {
         // Every row and every entry is read once on both before anything is timed, so both files are in memory.
         let every: Vec<u64> = (0..READ_KEYS).collect();
         let mut unused = [Duration::ZERO; 2];
-        lmdb_rows(&env, &every, &mut unused)?;
-        the_rows(&db, &every, &mut unused)?;
+        lmdb_rows(&env, [&every, &every], &mut unused)?;
+        the_rows(&db, [&every, &every], &mut unused)?;
         let whole = (Bound::Included(index_key(0).to_vec()), Bound::Excluded(index_key(READ_KEYS).to_vec()));
         let (scanned, _) = db.read(|snap| snap.scan(b"index", &whole, false, usize::MAX)).map_err(door_failed)?;
         let walked = env.read().and_then(|reading| reading.count(index, &index_key(0), &index_key(READ_KEYS)));
@@ -275,13 +275,16 @@ mod unix {
         let (mut lmdb, mut door) =
             ([Vec::new(), Vec::new(), Vec::new(), Vec::new()], [Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
         for round in 0..READ_ROUNDS {
+            // The reads with a snapshot around each are of keys of their own, so that neither kind reads what the
+            // other has just brought into the cache.
             let keys: Vec<u64> = (0..BATCH).map(|_| random.below(READ_KEYS)).collect();
+            let apart: Vec<u64> = (0..BATCH).map(|_| random.below(READ_KEYS)).collect();
             let from = random.below(READ_KEYS - RANGE);
             let range = (Bound::Included(index_key(from).to_vec()), Bound::Excluded(index_key(from + RANGE).to_vec()));
             let (mut on_lmdb, mut on_door) = ([Duration::ZERO; 4], [Duration::ZERO; 4]);
             let mut lmdb_round = || -> Result<(), String> {
                 let mut points = [Duration::ZERO; 2];
-                lmdb_rows(&env, &keys, &mut points)?;
+                lmdb_rows(&env, [&keys, &apart], &mut points)?;
                 on_lmdb[..2].copy_from_slice(&points);
                 let reading = env.read().map_err(failed)?;
                 let began = Instant::now();
@@ -307,7 +310,7 @@ mod unix {
             };
             let mut door_round = || -> Result<(), String> {
                 let mut points = [Duration::ZERO; 2];
-                the_rows(&db, &keys, &mut points)?;
+                the_rows(&db, [&keys, &apart], &mut points)?;
                 on_door[..2].copy_from_slice(&points);
                 let ((counted, rows), _) = db
                     .read(|snap| {
@@ -359,8 +362,8 @@ mod unix {
                 "On each, what `baseline.point-read` and `baseline.range-count` read of LMDB, the two taking turns \
                  round by round. A point read is of a row chosen at random among {READ_KEYS}, each a {READ_VALUE}-byte \
                  value under a 48-byte key whose first 36 bytes every key shares: {BATCH} of them make a round, read \
-                 inside one snapshot and then each with a snapshot of its own, and a round's time is divided by \
-                 {BATCH}. LMDB's read sums the bytes it finds where they lie; the door's copies them out, which is \
+                 inside one snapshot, and {BATCH} others each with a snapshot of its own, and a round's time is \
+                 divided by {BATCH}. LMDB's read sums the bytes it finds where they lie; the door's copies them out, which is \
                  what its interface gives. A count and a scan are of a range of {RANGE} keys of an index of \
                  {READ_KEYS} entries, each an 8-byte value under a 32-byte key whose first 24 bytes every key \
                  shares, from a start chosen at random each round: LMDB's count steps a cursor over every key, as \
