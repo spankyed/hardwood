@@ -86,6 +86,8 @@ fn read_at(op: &Op, at: At) -> Op {
 #[derive(Default)]
 struct Touched {
     trees: BTreeSet<Vec<u8>>,
+    /// The trees whose keys it changed: put, or deleted and there.
+    keys: BTreeSet<Vec<u8>>,
     catalog: bool,
 }
 
@@ -98,6 +100,10 @@ impl Touched {
         match op {
             Op::Put { tree, .. } | Op::Delete { tree, .. } | Op::DeleteRange { tree, .. } => {
                 self.trees.insert(tree.clone());
+                // A delete that found nothing changed no key, and is not kept.
+                if matches!(op, Op::Put { .. }) || !matches!(answer, Answer::Was(false) | Answer::Number(0)) {
+                    self.keys.insert(tree.clone());
+                }
                 self.catalog |= !there.contains(tree);
             }
             Op::Drop { tree } => {
@@ -135,8 +141,13 @@ struct Seen {
     /// Begun with commits since, while the journal held them all, and once it did not.
     begun_by_journal: u64,
     begun_by_stamps: u64,
-    /// Begun where a commit since touched a tree it read, its answers the same.
-    begun_though_touched: u64,
+    /// Begun where a commit since changed keys of a tree whose keys it read, its answers the same, while the journal
+    /// held every commit since, and once it did not: the journal's ranges, finer than a tree, let the first through.
+    begun_though_keys_by_journal: u64,
+    begun_though_keys_by_stamps: u64,
+    /// Begun where a commit since touched a tree it read otherwise: changed keys of one whose name alone it read, or
+    /// renamed or swapped it.
+    begun_though_named: u64,
     /// Refused `Changed` with nothing it read changed.
     refused_unchanged: u64,
     /// Refused `Expired`, and a read refused as expired before it.
@@ -269,7 +280,14 @@ impl Run<'_> {
             let (seq, ()) = self.holds[of]
                 .transact(|db| db.put(FILLER, &[n], &vec![n; FILL]).map(|_| ()))
                 .unwrap_or_else(|failed| panic!("seed {seed}, {step}: {failed:?}"));
-            self.commits.push((seq, Touched { trees: BTreeSet::from([FILLER.to_vec()]), catalog: false }));
+            self.commits.push((
+                seq,
+                Touched {
+                    trees: BTreeSet::from([FILLER.to_vec()]),
+                    keys: BTreeSet::from([FILLER.to_vec()]),
+                    catalog: false,
+                },
+            ));
             self.seen.fillers += 1;
             self.holds[of].checkpoint().unwrap_or_else(|failed| panic!("seed {seed}, {step}: {failed:?}"));
         }
@@ -405,6 +423,23 @@ impl Run<'_> {
         let made = self.made_now(of, &unit.made, step) != unit.made;
         let changed = answered || made;
         let listed = unit.reads.iter().any(|(op, _)| matches!(op, Op::Trees { .. }));
+        // The trees whose keys it read: a read refused, the tree not there, or of a range with no keys in it, reads its
+        // name alone.
+        let empty = |range: &(Bound<Vec<u8>>, Bound<Vec<u8>>)| matches!(range, (Bound::Included(start), Bound::Excluded(end)) if start >= end);
+        let read_keys: BTreeSet<Vec<u8>> = unit
+            .reads
+            .iter()
+            .filter(|(_, answer)| !matches!(answer, Answer::Refused(_)))
+            .filter_map(|(op, _)| match op {
+                Op::Scan { range, .. } | Op::Count { range, .. } if empty(range) => None,
+                Op::Get { tree, .. }
+                | Op::Scan { tree, .. }
+                | Op::Count { tree, .. }
+                | Op::Rank { tree, .. }
+                | Op::Select { tree, .. } => Some(tree.clone()),
+                _ => None,
+            })
+            .collect();
         let read: BTreeSet<Vec<u8>> = unit
             .reads
             .iter()
@@ -422,6 +457,7 @@ impl Run<'_> {
             self.commits.iter().filter(|(seq, _)| *seq > unit.since).map(|(_, touched)| touched).collect();
         let touched = since.iter().any(|touched| touched.trees.intersection(&read).next().is_some())
             || (listed && since.iter().any(|touched| touched.catalog));
+        let keys = since.iter().any(|touched| touched.keys.intersection(&read_keys).next().is_some());
         let journal = self.holds[of].changes(unit.since).expect("it is read").is_some();
         let newest = self.commits.last().map(|(seq, _)| *seq).expect("a commit was made");
         let expired = unit.expired;
@@ -431,10 +467,12 @@ impl Run<'_> {
                 assert!(!expired, "seed {seed}, {step}: a unit whose snapshot expired was begun");
                 assert!(!changed, "seed {seed}, {step}: a unit was begun though a commit since changed what it read");
                 assert!(seq > newest, "seed {seed}, {step}: {seq:?} is not after {newest:?}");
-                match (journal, touched) {
-                    (_, true) => self.seen.begun_though_touched += 1,
-                    (true, false) => self.seen.begun_by_journal += u64::from(!since.is_empty()),
-                    (false, false) => self.seen.begun_by_stamps += 1,
+                match (journal, keys, touched) {
+                    (true, true, _) => self.seen.begun_though_keys_by_journal += 1,
+                    (false, true, _) => self.seen.begun_though_keys_by_stamps += 1,
+                    (_, false, true) => self.seen.begun_though_named += 1,
+                    (true, false, false) => self.seen.begun_by_journal += u64::from(!since.is_empty()),
+                    (false, false, false) => self.seen.begun_by_stamps += 1,
                 }
                 self.written(of, seq, newest, marks, step);
             }
@@ -609,7 +647,7 @@ fn a_unit_held_across_calls_becomes_a_write_only_if_nothing_it_read_changed() {
             && seen.changed_by_stamps > 20
             && seen.begun_by_journal > 50
             && seen.begun_by_stamps > 20
-            && seen.begun_though_touched > 20
+            && seen.begun_though_keys_by_journal > 20
             && seen.expired > 20
             && seen.read_expired > 10
             && seen.made_or_gone > 50
