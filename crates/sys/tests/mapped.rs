@@ -96,6 +96,7 @@ const PLAIN: i32 = 41;
 /// What the child's handler given the fault's information ends it with, told where it faulted.
 const TOLD: i32 = 42;
 /// What a child that went on as it should ends with.
+#[cfg(target_os = "linux")]
 const WENT_ON: i32 = 44;
 /// What the child's handler given the fault's information ends it with, told elsewhere.
 const NOT_TOLD: i32 = 43;
@@ -131,6 +132,20 @@ fn put_for(signals: &[libc::c_int], handler: libc::sighandler_t, flags: libc::c_
     }
 }
 
+/// `signal` sent to this thread with the code `kill` gives it (`SI_USER`), and handled before this returns. `kill`
+/// itself sends it to the process, which may handle it on another thread at any time after.
+#[cfg(target_os = "linux")]
+fn sent_as_kill_sends(signal: libc::c_int) {
+    // SAFETY: all zeroes is a `siginfo_t`, whose number and code are then set.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    info.si_signo = signal;
+    info.si_code = libc::SI_USER;
+    // SAFETY: a valid `siginfo_t`, which the call only reads; a process may send itself any code at or above zero.
+    let sent =
+        unsafe { libc::syscall(libc::SYS_rt_tgsigqueueinfo, libc::getpid(), libc::gettid(), signal, &raw const info) };
+    assert_eq!(sent, 0, "{}", std::io::Error::last_os_error());
+}
+
 /// A read of memory no one may read, which faults.
 fn read_the_unreadable() {
     // SAFETY: the system chooses the address of a private, anonymous page no one may read.
@@ -164,13 +179,13 @@ fn the_child() {
     assert_eq!(page(&one, 0), Ok(vec![0; 4096]));
     match how.as_str() {
         "unreadable" | "default" | "plain" | "told" => read_the_unreadable(),
+        #[cfg(target_os = "linux")]
         "sent-ignored" => {
-            // By `raise`, to this thread, and by `kill`, to the process: each code a signal sent has here.
+            // Each code a signal sent has here, `SI_TKILL` by `raise` and `SI_USER` as by `kill`, each sent to this
+            // thread and so handled before the call returns, and before the read after it.
             // SAFETY: sending a signal is always allowed; that it is ignored is the point.
-            unsafe {
-                libc::raise(libc::SIGBUS);
-                libc::kill(libc::getpid(), libc::SIGBUS);
-            }
+            unsafe { libc::raise(libc::SIGBUS) };
+            sent_as_kill_sends(libc::SIGBUS);
             let (_other, mut two) = data(&dir);
             one.grow(8192).expect("it grows");
             assert_eq!(page(&one, 4096), Ok(vec![0; 4096]));

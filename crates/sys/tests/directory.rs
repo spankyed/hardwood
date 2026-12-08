@@ -337,13 +337,19 @@ fn made_with(dir: &std::path::Path, name: &str, mode: u32) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("its mode is set");
 }
 
-/// `dir` given `mode`, and back to one that may be written and removed once `then` is done.
+/// `dir` given `mode`, and back to one that may be written and removed once `then` is done, or has failed.
 #[cfg(unix)]
 fn with_mode(dir: &std::path::Path, mode: u32, then: impl FnOnce()) {
     use std::os::unix::fs::PermissionsExt;
+    struct Back<'d>(&'d std::path::Path);
+    impl Drop for Back<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("its mode is set");
+    let _back = Back(dir);
     then();
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).expect("its mode is set");
 }
 
 /// What the system refuses is told as its error, and not taken for a file that is not there: a segment, another

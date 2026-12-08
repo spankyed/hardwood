@@ -709,6 +709,12 @@ mod tests {
             .trim()
             .parse()
             .expect("a number");
+        // Where the system lets a process hold maps without number, as some systems set it, the maps a leak would
+        // hold are more than a check can make in its time.
+        if most > 1 << 22 {
+            eprintln!("a process may hold {most} maps here, too many to make one past them");
+            return;
+        }
         let path = std::env::temp_dir().join(format!("hardwood-words-given-back-{}", std::process::id()));
         let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).expect("made");
         file.set_len(4096).expect("it grows");
