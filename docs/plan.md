@@ -699,8 +699,10 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     given up, and `Hold::begin`, `Hold::commit`, `Hold::give_up` and `Hold::abandon` are the same two halves with the
     lock held between calls; while a write is open, whatever else of the process would take the lock is refused
     `WriteOpen` rather than waiting on it. The door's `Unit` reads through its snapshot's reader with tracking on, and at
-    its first write takes the writer and checks what it read against `Hold::changes`, or the stamps where those are
-    gone, as the live query's exemplar does a watch. `Db::write` is a unit that writes from its start. `Db::read` and
+    its first write hands the reader to the kernel's `Hold::begin_from`, which takes the writer and checks what was
+    read against `Hold::changes`, or the stamps where those are gone, as the live query's exemplar does a watch, and
+    gives the write up if it refuses. The check was the door's at first; it is the kernel's (2026-12-07) so that a
+    simulation drives it on the simulated system, which the door is not generic over (below, Decisions). `Db::write` is a unit that writes from its start. `Db::read` and
     `Db::read_tracked` are a unit that never writes, by the same reader, and are not rebuilt on the `Unit` value: what
     one would add is a snapshot that cannot write, which they are already. A unit's first write takes the writer and
     then asks whether its slot holds its snapshot still, so that no look expires it after the answer.
@@ -1049,6 +1051,7 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 | What holds a claim is found in the tree, never declared | A declared status drifts; a found one cannot say more than is there | None foreseen |
 | A crate appears at the stage that needs it | An empty crate states a shape nothing has tested | None foreseen |
 | A unit that writes holds off staging and loading aside, in every thread and process, as it holds off writers; a lease is taken under the writer lock as before (2026-12-07; stage 5, the owed item that a unit that writes holds off staging) | A lease grows the file past its end and is read by whoever gives out space, both under the writer lock alone (design.md, Staged values; the file grows under the writer lock, as set after another process grew it further it is cut short). Taken without the writer, a lease needs a lock of its own over the file's end and the table, which the writer takes too each time it grows the file or gives out space, and reads the table again under: a split of the writer lock, with a model of its own (`linking.rs` and the space's models as they stand assume one lock). Nothing asks for it: inside a unit's write a long value is put from the write's own pages (#220), elmdb's write path stages before its unit writes, and a load aside waiting for a held unit is what LMDB, whose loads are writes, does. The sync was taken off the lock because apack-state's durability gate waits while the next step's unit is open; no consumer waits on a lease so | A consumer that stages or loads aside on one thread while another holds a unit across calls, read to wait; then the lease lock, modelled first |
+| A unit's first write is checked against the commits since its snapshot by the kernel (`Hold::begin_from`, answering `commit::Error::Changed`), and the door maps the answer (2026-12-07) | `unit.reads-hold` needs a simulation in `crates/checks`, which runs the kernel on the simulated system; the door is over the real one, so a check in the door could be simulated only as a copy. It is kernel logic: it reads the journal's ranges and the stamps. What stays the door's, a second unit of a thread refused and a unit dropped given up, is its `RefCell` and `Drop`, held by the door's tests | Making the door generic over its system, which would let a simulation drive it whole and change the API elmdb sees |
 
 ## Decisions reversed from the earlier design
 
