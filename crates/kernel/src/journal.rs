@@ -902,6 +902,7 @@ mod tests {
     /// zeros are written in their place: from and to the middle of a block, a block's edge and the file's ends, within
     /// a block and over many, and over more than one write of zeros.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for every byte of every case: it holds no unsafe code")]
     fn zeroing_makes_zeros_of_what_is_asked_and_of_nothing_else() {
         let size = 2 * ZEROS.len() as u64 + 3 * BLOCK + 123;
         let edge = ZEROS.len() as u64;
