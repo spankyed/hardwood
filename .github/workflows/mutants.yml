@@ -94,8 +94,10 @@ jobs:
         #
         # A model's module reaches no other but `explore`, and the models' integration test reaches only `explore`: a
         # mutant of one is caught by that module's own tests or by none. So a file of the models other than `explore.rs`
-        # and `lib.rs` is run against its module's tests alone, which nextest fails on if there are none. They are run one
-        # at a time, as the heap they are each held to is the runner's (above).
+        # and `lib.rs` is run against its module's tests alone, and nextest is told to fail if there are none. They are
+        # run one at a time, as the heap they are each held to is the runner's (above), so a mutant is given three times
+        # what they took unmutated and not ten minutes: every test of the models in turn, which `explore.rs` and `lib.rs`
+        # are run against, takes longer than that, and a mutant none of them catches would be told as timed out.
         run: |
           set +e
           only=()
@@ -120,12 +122,14 @@ jobs:
           tests=()
           for user in "${users[@]}"; do tests+=(--test-package "$user"); done
           filter=()
+          timeout=(--timeout 600)
           if [ "$package" = hardwood-models ]; then
             export NEXTEST_TEST_THREADS=1
+            timeout=(--timeout-multiplier 3)
             module=$(basename "$FILE" .rs)
             case "$module" in
               explore|lib) ;;
-              *) filter=(-- -E "test(/^$module::/)") ;;
+              *) filter=(-- -E "test(/^$module::/)" --no-tests=fail) ;;
             esac
           fi
           found=$(cargo mutants --list --package "$package" --file "$FILE" "${only[@]}" | wc -l)
@@ -133,7 +137,7 @@ jobs:
           if [ "$found" -eq 0 ]; then echo "no mutant to test"; exit 1; fi
           cargo mutants --package "$package" "${tests[@]}" \
             --test-tool nextest --file "$FILE" "${only[@]}" \
-            --shard "$SHARD/$SHARDS" --timeout 600 --no-shuffle "${filter[@]}"
+            --shard "$SHARD/$SHARDS" "${timeout[@]}" --no-shuffle "${filter[@]}"
           code=$?
           echo "--- missed"
           cat mutants.out/missed.txt
