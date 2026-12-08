@@ -32,6 +32,7 @@ use std::fmt;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use hardwood_format::Malformed;
 use hardwood_format::file::{Database, Header};
@@ -1439,20 +1440,36 @@ impl Db {
         self.inner.hold.borrow().lock_file().committed()
     }
 
-    /// Sleep until a commit after `after` is published, by any process, and say the newest then.
+    /// Sleep until a commit after `after` is published, by any process, and say the newest then; or until `within`
+    /// has gone by, and say nothing, so that a thread blocked here looks up at least that often (to stop when its
+    /// database is closed, say). A commit there is is said however little time was given, none at all included.
     ///
     /// # Errors
     ///
     /// What the kernel refused, after recovering and attaching again.
-    pub fn wait_for_commit(&self, after: Seq) -> Result<Seq, Error> {
-        for _ in 0..AGAIN {
-            let waited = self.inner.hold.borrow_mut().wait_for(after);
+    pub fn wait_for_commit(&self, after: Seq, within: Duration) -> Result<Option<Seq>, Error> {
+        let until = Instant::now().checked_add(within);
+        let mut mended = 0;
+        loop {
+            // The kernel's time is the system's clock, in whole milliseconds: what is left is rounded up, and the
+            // wait is made again if it comes back before the time has gone by here.
+            let left = until.map_or(Some(u64::MAX), |until| {
+                let left = until.saturating_duration_since(Instant::now());
+                (!left.is_zero()).then(|| u64::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX))
+            });
+            let waited = self.inner.hold.borrow_mut().wait_for(after, left.unwrap_or(0));
             match waited {
+                Ok(None) if left.is_some() => {}
                 Ok(seq) => return Ok(seq),
-                Err(refused) => self.mend(&refused)?,
+                Err(refused) => {
+                    self.mend(&refused)?;
+                    mended += 1;
+                    if mended == AGAIN {
+                        return Err(Error::Poisoned);
+                    }
+                }
             }
         }
-        Err(Error::Poisoned)
     }
 
     /// The database outside a write, for staging.

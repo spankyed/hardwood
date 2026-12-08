@@ -5,6 +5,7 @@
 
 use std::ops::Bound;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use hardwood::{Db, Durability, Error, Seq};
 
@@ -184,7 +185,7 @@ fn an_opener_hears_another_s_commit() {
         let db = Db::open(&there).expect("it opens");
         let seen = db.committed();
         ready.send(()).expect("the writer is there");
-        let heard = db.wait_for_commit(seen).expect("it hears");
+        let heard = db.wait_for_commit(seen, Duration::MAX).expect("it hears");
         let value = db.read(|snap| snap.get(b"t", b"b")).map(|(found, _)| found);
         (seen, heard, value)
     });
@@ -193,8 +194,27 @@ fn an_opener_hears_another_s_commit() {
     let (_, second) = db.write(|tx| tx.put(b"t", b"b", b"2")).expect("it is committed");
     let (seen, heard, value) = listener.join().expect("it ran");
     assert_eq!(seen, first.seq);
-    assert_eq!(heard, second.seq);
+    assert_eq!(heard, Some(second.seq));
     assert_eq!(value, Ok(Some(b"2".to_vec())));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A wait given a time and no commit after what it waits past says nothing once the time has gone by, and not long
+/// after; one with a commit there says it, however little time it was given.
+#[test]
+fn a_wait_given_a_time_says_nothing_once_it_has_gone_by() {
+    let dir = fresh("wait-within");
+    let db = Db::open(&dir).expect("it opens");
+    let (_, first) = db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+    for within in [Duration::ZERO, Duration::from_millis(30), Duration::from_millis(250)] {
+        let began = Instant::now();
+        assert_eq!(db.wait_for_commit(first.seq, within), Ok(None), "{within:?}");
+        let took = began.elapsed();
+        // A wait of the system's comes back when it is told, and the time is the system's clock's.
+        assert!(took >= within && took < within + Duration::from_millis(100), "{within:?}: {took:?}");
+    }
+    let (_, second) = db.write(|tx| tx.put(b"t", b"b", b"2")).expect("it is committed");
+    assert_eq!(db.wait_for_commit(first.seq, Duration::ZERO), Ok(Some(second.seq)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -317,7 +317,10 @@ impl Waker {
         Ok(handle)
     }
 
-    pub(crate) fn wait(&self, index: usize, word: &AtomicU64, while_it_holds: u64) -> io::Result<()> {
+    pub(crate) fn wait(&self, index: usize, word: &AtomicU64, while_it_holds: u64, at_most: u64) -> io::Result<()> {
+        if at_most == 0 {
+            return Ok(());
+        }
         let event = self.event(index)?;
         // SAFETY: the handle is open until `self` drops.
         unsafe { ResetEvent(event) };
@@ -326,7 +329,7 @@ impl Waker {
         }
         // A wait comes back after a while whatever happens, since a wake can be lost: the numbers are the truth.
         // SAFETY: the handle is open until `self` drops.
-        unsafe { WaitForSingleObject(event, 100) };
+        unsafe { WaitForSingleObject(event, at_most.min(100) as u32) };
         Ok(())
     }
 

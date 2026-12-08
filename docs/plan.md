@@ -705,7 +705,16 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     wake: a second consumer of the door database that is one thread's (Decisions), with the code index's worker
     thread. And `wait_for_commit` takes a time it waits no longer than, answering none at it, so that a close stops a
     thread blocked there by the next time it wakes. A wait that a close interrupts at once is not built: a deadline
-    is a call, and an interrupt is a second wake. Stage 5, with threads.
+    is a call, and an interrupt is a second wake. Stage 5, with threads. The wait is built (2026-12-08), the threads
+    not: `Db::wait_for_commit(after, within)` answers the commit after `after`, or none once `within` has gone by,
+    and a commit there is however little time is given. The kernel's `Hold::wait_for` takes the time in milliseconds
+    of the system's clock, and the system's `wait` the most it may sleep, which each system's wait takes as its
+    timeout where it is less than the tenth of a second it sleeps at most anyway (the futex, the wait on an address,
+    the named event) and the simulator as a time on its clock past which the wait is ready. The door rounds what is
+    left up to the millisecond and waits again if the kernel comes back before the time has gone by on its own
+    clock, so a wait answers none no sooner than it was told. `crates/hardwood/tests/door.rs`,
+    `crates/kernel/tests/commit.rs` (under the schedule, every order of sixteen seeds), `crates/sys/tests/directory.rs`
+    and `crates/sim/tests/machine.rs` hold it.
   - **Reads without a copy of each row.** A point read and a scan that hand a closure each key and value as bytes of
     the page's copy for the length of the call, a scan stopped by the closure and started from a key. A borrow kept
     past the call is not offered: nothing holds a reference into the map (Decisions, the read path), and a closure is

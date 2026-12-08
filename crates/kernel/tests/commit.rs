@@ -6,6 +6,7 @@ use hardwood_format::journal::{Kind, Op, Record};
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold};
 use hardwood_kernel::journal::{Journal, LEAST};
+use hardwood_kernel::system::System as _;
 use hardwood_kernel::tree::At;
 use hardwood_sim::machine::{Machine, Name, Process};
 use hardwood_sim::schedule::{self, Deaths, Ended, Part};
@@ -299,7 +300,7 @@ fn a_process_waiting_for_a_commit_hears_the_next_one_made_by_another() {
         let parts: Vec<Part> = vec![
             Box::new(move |process: &mut Process| {
                 let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
-                *into.lock().expect("held") = Some(hold.wait_for(seen));
+                *into.lock().expect("held") = Some(hold.wait_for(seen, u64::MAX));
             }),
             Box::new(move |process: &mut Process| {
                 let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
@@ -310,7 +311,43 @@ fn a_process_waiting_for_a_commit_hears_the_next_one_made_by_another() {
         let outcome = schedule::run(&machine, seed, Deaths::None, parts);
         assert_eq!(outcome.finding, None, "seed {seed}: a waiter that never woke");
         let made = made.lock().expect("held").expect("it committed");
-        assert_eq!(*heard.lock().expect("held"), Some(Ok(made)), "seed {seed}");
+        assert_eq!(*heard.lock().expect("held"), Some(Ok(Some(made))), "seed {seed}");
+    }
+}
+
+/// A wait given a time says a commit there is however little time is left, and nothing once the system's clock has
+/// passed the time, though no commit is made and nothing wakes it: in every order a seed draws, beside a process
+/// that does nothing but look at the clock while it moves.
+#[test]
+fn a_wait_given_a_time_says_nothing_once_the_clock_has_passed_it() {
+    use std::sync::{Arc, Mutex};
+    for seed in 0..16 {
+        let machine = Machine::new();
+        let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        let (seen, ()) = maker.transact(|db| db.put(b"t", b"a", b"1").map(|_| ())).expect("it is committed");
+        assert_eq!(maker.wait_for(Seq::NONE, 0), Ok(Some(seen)), "a commit there is is said at no time left");
+        assert_eq!(maker.wait_for(seen, 0), Ok(None));
+        drop(maker);
+        let heard = Arc::new(Mutex::new(None));
+        let into = Arc::clone(&heard);
+        let parts: Vec<Part> = vec![
+            Box::new(move |process: &mut Process| {
+                let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+                let began = hold.system().now();
+                let waited = hold.wait_for(seen, 60_000);
+                *into.lock().expect("held") = Some((waited, hold.system().now() - began));
+            }),
+            Box::new(move |process: &mut Process| {
+                for _ in 0..400 {
+                    process.now();
+                }
+            }),
+        ];
+        let outcome = schedule::run(&machine, seed, Deaths::None, parts);
+        assert_eq!(outcome.finding, None, "seed {seed}");
+        let (waited, took) = heard.lock().expect("held").take().expect("it waited");
+        assert_eq!(waited, Ok(None), "seed {seed}");
+        assert!(took >= 60_000, "seed {seed}: {took}");
     }
 }
 

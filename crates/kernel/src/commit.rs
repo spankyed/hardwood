@@ -1108,14 +1108,17 @@ impl<S: System> Hold<S> {
         Ok(held.then_some(changes))
     }
 
-    /// Sleep until a commit after `after` is published, by any process, and say the committed number then. It
-    /// sleeps on the wake word, which every commit bumps after storing its number: the word is loaded before the
-    /// number, so a commit published after the load of the number changes the word, and the sleep ends.
+    /// Sleep until a commit after `after` is published, by any process, and say the committed number then; or
+    /// until `within` milliseconds have gone by on the system's clock, and say nothing. It sleeps on the wake word,
+    /// which every commit bumps after storing its number: the word is loaded before the number, so a commit
+    /// published after the load of the number changes the word, and the sleep ends. A commit there is is said
+    /// whatever the time: one published as the time runs out is not missed for it.
     ///
     /// # Errors
     ///
     /// [`Error::Poisoned`] and [`Error::Expired`], as a read is refused, and what the system refuses.
-    pub fn wait_for(&mut self, after: Seq) -> Result<Seq, Error> {
+    pub fn wait_for(&mut self, after: Seq, within: u64) -> Result<Option<Seq>, Error> {
+        let until = self.system.now().saturating_add(within);
         loop {
             let generation = self.lock.generation();
             if generation.poisoned {
@@ -1127,9 +1130,13 @@ impl<S: System> Hold<S> {
             let wake = self.lock.wake();
             let committed = self.lock.committed();
             if committed != after {
-                return Ok(committed);
+                return Ok(Some(committed));
             }
-            self.system.wait(WAKE, wake)?;
+            let left = until.saturating_sub(self.system.now());
+            if left == 0 {
+                return Ok(None);
+            }
+            self.system.wait(WAKE, wake, left)?;
         }
     }
 
