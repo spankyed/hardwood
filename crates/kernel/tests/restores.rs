@@ -292,3 +292,34 @@ fn trees_loaded_inside_a_write_are_on_the_medium_before_its_record() {
         opened.tree().verify(Seq::NONE).expect("it is what it says");
     }
 }
+
+/// A value too long for a record, put in the midst of a load inside the same write, lies in the room the write takes
+/// between the load's extents, the first of which ends where the value begins: one that ends where another begins is
+/// not over it, and the tree and the value are both kept.
+#[test]
+fn a_value_put_between_a_load_s_extents_is_kept_with_the_tree() {
+    let machine = Machine::new();
+    let mut one = made(&machine);
+    let all = rows(1, 40_000);
+    let long = vec![7; 3 << 19];
+    let (mut planted, mut taken) = (Vec::<Extent>::new(), Vec::new());
+    one.transact(|db| {
+        let mut load = db.load_inside(Layout::default())?;
+        for (n, (key, value)) in all.iter().enumerate() {
+            if n == 5_000 {
+                db.put(b"other", b"long", &long)?;
+            }
+            db.load_row(&mut load, key, value)?;
+        }
+        let tree = db.loaded(&mut load)?.expect("rows were loaded");
+        db.plant(b"loaded", &tree)?;
+        (planted, taken) = (tree.extents().collect(), db.taken().to_vec());
+        Ok(())
+    })
+    .expect("the tree and the value are both kept");
+    let pages = (long.len() as u64).div_ceil(u64::from(PAGE));
+    let value = taken.iter().find(|(_, held)| *held == pages).expect("the value has room of its own");
+    assert!(planted.iter().any(|(at, held)| at + held == value.0), "{planted:?} {taken:?}");
+    assert_eq!(read(&mut one, b"loaded"), Some(all));
+    assert_eq!(one.tree().get(At::Newest, b"other", b"long").expect("it is read"), Some(long));
+}

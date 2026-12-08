@@ -768,8 +768,8 @@ fn a_unit_whose_tree_changed_only_in_a_leaf_it_did_not_read_is_begun_with_the_jo
 }
 
 /// A unit that read the first key of a tree of several leaves, that key taken away since with others after it, and
-/// the journal trimmed past it, is refused: however many keys go, the first leaf whole and nothing of the next among
-/// them, whose entry then covers the keys the first did and has its interval moved.
+/// the journal trimmed past it, is refused: however many keys from the first go, the first leaf whole and nothing of
+/// the next among them included.
 #[test]
 fn a_unit_whose_first_leaf_was_cut_whole_is_refused_with_the_journal_trimmed() {
     for gone in 1..=6 {
@@ -787,7 +787,8 @@ fn a_unit_whose_first_leaf_was_cut_whole_is_refused_with_the_journal_trimmed() {
                 db.get(tree::At::Newest, b"t", &[0])
             })
             .expect("it is read");
-        let range = (Bound::Included(vec![0]), Bound::Excluded(vec![gone]));
+        // From no key at all: the first leaf of a tree covers every key before its own, the empty one included.
+        let range = (Bound::Unbounded, Bound::Excluded(vec![gone]));
         writer.transact(|db| db.delete_range(b"t", &range).map(drop)).expect("it is committed");
         for n in 0..=u8::MAX {
             if writer.changes(since).expect("it is read").is_none() {
