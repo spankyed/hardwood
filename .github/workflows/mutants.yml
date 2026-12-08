@@ -64,9 +64,15 @@ jobs:
           cargo install cargo-mutants --version 27.1.0 --locked
           cargo install cargo-nextest --version 0.9.148 --locked
       # Each test binary's heap held to its share of the runner's memory, as the night holds it (`nightly.yml`,
-      # mutants).
-      - run: |
-          cap=$(( $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) * 3 / 4 / $(nproc) ))
+      # mutants). The models' tests, which the night does not run, are run one at a time (below), and each is held to
+      # the whole of it: the largest of them, staging's recovery with writers attached, holds more than 3 GiB, past a
+      # share of four.
+      - env:
+          FILE: ${{ inputs.file || 'crates/format/src/head.rs' }}
+        run: |
+          share=$(nproc)
+          case "$FILE" in crates/models/*) share=1 ;; esac
+          cap=$(( $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) * 3 / 4 / share ))
           echo "each test's heap is held to $cap KiB"
           printf '#!/bin/sh\nulimit -d %s\nexec "$@"\n' "$cap" > "$RUNNER_TEMP/capped"
           chmod +x "$RUNNER_TEMP/capped"
@@ -85,6 +91,11 @@ jobs:
         # directly or through another: the night's do not link it, and pass every mutant of it after running for as
         # long as they take. A run that finds no mutant to test fails here, since it would otherwise pass having tested
         # nothing.
+        #
+        # A model's module reaches no other but `explore`, and the models' integration test reaches only `explore`: a
+        # mutant of one is caught by that module's own tests or by none. So a file of the models other than `explore.rs`
+        # and `lib.rs` is run against its module's tests alone, which nextest fails on if there are none. They are run one
+        # at a time, as the heap they are each held to is the runner's (above).
         run: |
           set +e
           only=()
@@ -108,12 +119,21 @@ jobs:
           if [ ${#users[@]} -eq 0 ]; then echo "no crate is found to test $package"; exit 1; fi
           tests=()
           for user in "${users[@]}"; do tests+=(--test-package "$user"); done
+          filter=()
+          if [ "$package" = hardwood-models ]; then
+            export NEXTEST_TEST_THREADS=1
+            module=$(basename "$FILE" .rs)
+            case "$module" in
+              explore|lib) ;;
+              *) filter=(-- -E "test(/^$module::/)") ;;
+            esac
+          fi
           found=$(cargo mutants --list --package "$package" --file "$FILE" "${only[@]}" | wc -l)
-          echo "$found mutants of $FILE in $package, tested by ${tests[*]}"
+          echo "$found mutants of $FILE in $package, tested by ${tests[*]} ${filter[*]}"
           if [ "$found" -eq 0 ]; then echo "no mutant to test"; exit 1; fi
           cargo mutants --package "$package" "${tests[@]}" \
             --test-tool nextest --file "$FILE" "${only[@]}" \
-            --shard "$SHARD/$SHARDS" --timeout 600 --no-shuffle
+            --shard "$SHARD/$SHARDS" --timeout 600 --no-shuffle "${filter[@]}"
           code=$?
           echo "--- missed"
           cat mutants.out/missed.txt
