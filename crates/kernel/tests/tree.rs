@@ -979,6 +979,134 @@ fn a_spill_puts_its_single_pages_into_the_free_extents_it_takes() {
     assert_eq!(db.count(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(10));
 }
 
+/// A write that changes again what it spilled spills it again into the pages it spilled before: what it read back of
+/// them is reached by nothing, and free at its next spill. So the file holds what the write has, however often it
+/// spills, and not every spill of it.
+#[test]
+fn a_write_spilled_again_and_again_takes_no_more_than_it_holds() {
+    let mut db = made(Sim::new());
+    db.set_bound(2);
+    db.begin().expect("no write is open");
+    let mut ends = Vec::new();
+    for round in 0..40_u8 {
+        for n in 0..20_u32 {
+            db.put(b"t", &n.to_be_bytes(), &[round; 1000]).expect("it is put");
+        }
+        ends.push(db.store().end());
+    }
+    assert!(ends.iter().all(|end| *end == ends[0]), "the file grew as the write spilled again: {ends:?}");
+    db.commit().expect("it is committed");
+    db.forget();
+    assert_eq!(db.verify(Seq::NONE), Ok(()));
+    for n in 0..20_u32 {
+        assert_eq!(db.get(At::Newest, b"t", &n.to_be_bytes()), Ok(Some(vec![39; 1000])));
+    }
+}
+
+/// So it is with values in pages of their own: one put over, or taken away, since its leaf was read back is free at
+/// the next spill, and one carried on, or appended to, is not.
+#[test]
+fn a_write_that_puts_long_values_over_and_over_takes_no_more_than_it_holds() {
+    let mut db = made(Sim::new());
+    db.set_bound(2);
+    db.begin().expect("no write is open");
+    let long = |round: u8, n: u32| vec![round ^ n as u8; 9_000 + n as usize];
+    for n in 100..104_u32 {
+        db.put(b"t", &n.to_be_bytes(), &long(7, n)).expect("it is put");
+    }
+    db.put(b"t", b"grown", &long(9, 0)).expect("it is put");
+    let mut ends = Vec::new();
+    for round in 0..40_u8 {
+        // Each round puts over all but the last key of each four, and puts the last back as it was or takes it away.
+        for n in 0..20_u32 {
+            let _ = match (n % 4, round % 2) {
+                (3, 0) => db.put(b"t", &n.to_be_bytes(), &long(0, n)).expect("it is put"),
+                (3, _) => db.delete(b"t", &n.to_be_bytes()).expect("a write is open"),
+                _ => db.put(b"t", &n.to_be_bytes(), &long(round, n)).expect("it is put"),
+            };
+        }
+        let _ = db.append(b"t", b"grown", &[round; 500]).expect("a write is open");
+        ends.push(db.store().end());
+    }
+    db.commit().expect("it is committed");
+    db.forget();
+    assert_eq!(db.verify(Seq::NONE), Ok(()));
+    for n in (0..20_u32).chain(100..104) {
+        let wanted = match n {
+            100.. => Some(long(7, n)),
+            _ => (n % 4 != 3).then(|| long(39, n)),
+        };
+        assert_eq!(db.get(At::Newest, b"t", &n.to_be_bytes()), Ok(wanted), "{n}");
+    }
+    let grown: Vec<u8> = long(9, 0).into_iter().chain((0..40_u8).flat_map(|round| [round; 500])).collect();
+    assert_eq!(db.get(At::Newest, b"t", b"grown"), Ok(Some(grown)));
+    // What is appended grows the value by 19,500 bytes, five pages, and its tail wants its pages together as it grows,
+    // a few rounds' worth at a time: twice that, and nothing else. Every spill kept, it grew by 84.
+    let grew = ends.last().copied().unwrap_or_default() - ends[1];
+    assert!(grew <= 10, "the file grew by {grew} as the write spilled again: {ends:?}");
+}
+
+/// A value of the commit before is that commit's: the write that puts it over after spilling its leaf, and spills
+/// again, leaves it where it lies for whoever reads that commit, and its commit is what frees it.
+#[test]
+fn a_value_of_the_commit_before_put_over_after_a_spill_is_left_where_it_lies() {
+    let mut db = made(Sim::new());
+    let long = |byte: u8| vec![byte; 9_000];
+    db.begin().expect("no write is open");
+    for n in 0..4_u32 {
+        db.put(b"t", &n.to_be_bytes(), &long(1)).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    db.set_bound(2);
+    db.begin().expect("no write is open");
+    for round in 2..12_u8 {
+        // A row beside them brings their leaf into memory, to be spilled with them; then they are put over.
+        for n in 100..110_u32 {
+            db.put(b"t", &n.to_be_bytes(), &[round; 1000]).expect("it is put");
+        }
+        for n in 0..4_u32 {
+            db.put(b"t", &n.to_be_bytes(), &long(round)).expect("it is put");
+        }
+    }
+    // Spills that take every page there is free, and more.
+    for n in 200..260_u32 {
+        db.put(b"t", &n.to_be_bytes(), &long(n as u8)).expect("it is put");
+    }
+    for n in 0..4_u32 {
+        assert_eq!(db.get(At::Newest, b"t", &n.to_be_bytes()), Ok(Some(long(1))), "{n}, of the commit before");
+    }
+    db.commit().expect("it is committed");
+    db.forget();
+    assert_eq!(db.verify(Seq::NONE), Ok(()));
+    assert_eq!(db.get(At::Newest, b"t", &0_u32.to_be_bytes()), Ok(Some(long(11))));
+}
+
+/// What a write spilled before a mark is the mark's: spilled again after it, it is not given back, and a rollback to
+/// the mark reads it as it was.
+#[test]
+fn what_was_spilled_before_a_mark_is_kept_for_it_through_every_spill_after() {
+    let mut db = made(Sim::new());
+    db.set_bound(2);
+    db.begin().expect("no write is open");
+    for n in 0..20_u32 {
+        db.put(b"t", &n.to_be_bytes(), &[1; 1000]).expect("it is put");
+    }
+    assert!(!db.spilled_pages().is_empty(), "it spilled before the mark");
+    let mark = db.savepoint().expect("a write is open");
+    for round in 2..12_u8 {
+        for n in 0..20_u32 {
+            db.put(b"t", &n.to_be_bytes(), &[round; 1000]).expect("it is put");
+        }
+    }
+    db.rollback(mark).expect("it is set");
+    for n in 0..20_u32 {
+        assert_eq!(db.get(At::Writing, b"t", &n.to_be_bytes()), Ok(Some(vec![1; 1000])), "{n}");
+    }
+    db.commit().expect("it is committed");
+    db.forget();
+    assert_eq!(db.verify(Seq::NONE), Ok(()));
+}
+
 /// What a checkpointer writes again is what it does not vouch for: of a commit after the last it vouches for, nothing,
 /// not the pages of its trees nor what it says of the space; of those up to it, every page the newest commit reaches.
 #[test]
