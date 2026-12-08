@@ -1529,19 +1529,26 @@ mod tests {
     /// The states visited are exactly the states there are, each made the one that stands for it. A part of the
     /// state that names an extent or a writer and is left out of the renaming fails this.
     ///
-    /// Three sets of bounds, small enough to visit unreduced, that between them fill every such part: two
+    /// Four sets of bounds, small enough to visit unreduced, that between them fill every such part: two
     /// writers, a death and a lease lost with the power in one; a read, a delete and a checkpoint whose sync lies
-    /// in another; a recovery with both writers there, and an extent one of them lets go of, in the third. And a
-    /// protocol that breaks, whose broken states have to be stood for too.
+    /// in another; a recovery with both writers there, and an extent one of them lets go of, in the third; and a
+    /// sync that fails while a write holds the writer, the recovery waiting with what it dropped, in the fourth,
+    /// which is held to reach it. And a protocol that breaks, whose broken states have to be stood for too.
     #[test]
     fn the_states_visited_stand_for_every_state_there_is_and_for_no_other() {
         let writers = Staging { commits: 1, values: 2, deaths: 1, power_losses: 1, ..NONE };
         let checkpoints = Staging { commits: 1, values: 1, reads: 1, deletes: 1, ..NONE };
         let checkpoints = Staging { checkpoints: 2, lying_syncs: 1, power_losses: 1, ..checkpoints };
         let attached = Staging { commits: 1, values: 2, failed_syncs: 1, ..NONE };
+        let waiting = Staging { commits: 1, values: 1, failed_syncs: 1, in_write: true, ..NONE };
         let broken = without(|rules| rules.allocator_honours_leases = false, writers);
-        for model in [writers, checkpoints, attached, broken] {
+        let models = [(writers, false), (checkpoints, false), (attached, false), (waiting, true), (broken, false)];
+        for (model, waits) in models {
             let (each, one) = (reached(&model, false), reached(&model, true));
+            if waits {
+                let dropped = each.iter().any(|state| state.system.dropped_waiting != 0);
+                assert!(dropped, "a recovery waits with what a failed sync dropped");
+            }
             eprintln!("staging: {} states, {} visited for them", each.len(), one.len());
             assert!(one.len() * 4 < each.len(), "{} for {}", one.len(), each.len());
             let stood: HashSet<_> = each.into_iter().map(|state| model.canonical(state)).collect();
