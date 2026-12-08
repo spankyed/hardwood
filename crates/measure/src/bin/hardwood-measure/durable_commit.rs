@@ -18,7 +18,7 @@ pub fn work(_: &std::path::Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-pub use unix::{Seal, read, work};
+pub use unix::{KEYS, PROCESSES, ROUNDS, SETTLING, Seal, Store, Taken, VALUE, read, taken, work};
 
 #[cfg(unix)]
 mod unix {
@@ -30,7 +30,9 @@ mod unix {
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
     use std::time::{Duration, Instant};
 
+    use hardwood::{Db, Durability};
     use hardwood_measure::conditions::{Conditions, volume};
+    use hardwood_measure::door::refused;
     use hardwood_measure::lmdb::Env;
     use hardwood_measure::record::Record;
     use hardwood_measure::timing::{Timing, say};
@@ -43,12 +45,12 @@ mod unix {
     /// The commit of elmdb whose way of opening LMDB and of making a commit durable this follows.
     const ELMDB: &str = "dbee3136";
     /// Keys in the tree before anything is timed, so that a commit copies a path of an ordinary depth.
-    const KEYS: u64 = 100_000;
-    const VALUE: usize = 100;
-    const ROUNDS: usize = 200;
+    pub const KEYS: u64 = 100_000;
+    pub const VALUE: usize = 100;
+    pub const ROUNDS: usize = 200;
     /// Rounds at the head of a run that are not kept.
-    const SETTLING: usize = 20;
-    const PROCESSES: usize = 4;
+    pub const SETTLING: usize = 20;
+    pub const PROCESSES: usize = 4;
     /// The slot elmdb v2 writes beside the data to seal a durable commit.
     const SLOT: usize = 4096;
 
@@ -96,25 +98,105 @@ mod unix {
         }
     }
 
-    /// One writer: its environment, its seal, and the rows it has written.
+    /// What is committed to: LMDB as elmdb v2 uses it, or the door.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Store {
+        Lmdb,
+        Door,
+    }
+
+    impl Store {
+        /// How a process started to commit beside this one is told which, and how it reads it.
+        const NAMED: &str = "HARDWOOD_MEASURE_STORE";
+
+        fn said(self) -> &'static str {
+            match self {
+                Store::Lmdb => "lmdb",
+                Store::Door => "door",
+            }
+        }
+
+        fn heard() -> Store {
+            if std::env::var(Store::NAMED).as_deref() == Ok("door") { Store::Door } else { Store::Lmdb }
+        }
+    }
+
+    /// Where one writer commits.
+    enum Opened {
+        Lmdb { env: Env, seal: Seal },
+        Door(Db),
+    }
+
+    /// One writer: what it commits to, and the rows it has written.
     struct Writer {
-        env: Env,
-        seal: Seal,
+        opened: Opened,
         id: u8,
         written: u64,
     }
 
     impl Writer {
-        fn open(dir: &Path, id: u8) -> io::Result<Writer> {
-            Ok(Writer { env: Env::open(dir)?, seal: Seal::open(dir)?, id, written: 0 })
+        fn open(dir: &Path, id: u8, store: Store) -> io::Result<Writer> {
+            let opened = match store {
+                Store::Lmdb => Opened::Lmdb { env: Env::open(dir)?, seal: Seal::open(dir)? },
+                Store::Door => Opened::Door(Db::open(dir).map_err(|error| refused(&error))?),
+            };
+            Ok(Writer { opened, id, written: 0 })
         }
 
-        /// One small durable commit: one row put and committed, then sealed.
+        /// Rows put in commits of `at_once`, and made durable once.
+        fn fill(&mut self, rows: &[[u8; 20]], at_once: usize) -> io::Result<()> {
+            for batch in rows.chunks(at_once) {
+                match &self.opened {
+                    Opened::Lmdb { env, .. } => {
+                        let puts: Vec<(&[u8], &[u8])> =
+                            batch.iter().map(|key| (key.as_slice(), [0xa5; VALUE].as_slice())).collect();
+                        env.commit(&puts)?;
+                    }
+                    Opened::Door(db) => {
+                        db.write(|tx| {
+                            for key in batch {
+                                tx.put(b"rows", key, &[0xa5; VALUE])?;
+                            }
+                            Ok::<_, hardwood::Error>(())
+                        })
+                        .map_err(|error| refused(&error))?;
+                    }
+                }
+            }
+            self.durable()
+        }
+
+        /// Make what is committed durable.
+        fn durable(&mut self) -> io::Result<()> {
+            match &mut self.opened {
+                Opened::Lmdb { env, seal } => seal.seal(env),
+                Opened::Door(db) => match db.wait_durable(db.committed()).map_err(|error| refused(&error))? {
+                    Durability::Durable => Ok(()),
+                    other => Err(io::Error::other(format!("a commit of the door was answered {other:?}"))),
+                },
+            }
+        }
+
+        /// One small durable commit: one row put and committed, then sealed, or on the door waited for until it
+        /// is durable.
         fn commit(&mut self) -> io::Result<()> {
             let key = key(self.id, self.written);
             self.written += 1;
-            self.env.commit(&[(&key, &[0xa5; VALUE])])?;
-            self.seal.seal(&self.env)
+            match &mut self.opened {
+                Opened::Lmdb { env, seal } => {
+                    env.commit(&[(&key, &[0xa5; VALUE])])?;
+                    seal.seal(env)
+                }
+                Opened::Door(db) => {
+                    let ((), commit) = db
+                        .write(|tx| tx.put(b"rows", &key, &[0xa5; VALUE]).map(|_| ()))
+                        .map_err(|error| refused(&error))?;
+                    match db.wait_durable(commit.seq).map_err(|error| refused(&error))? {
+                        Durability::Durable => Ok(()),
+                        other => Err(io::Error::other(format!("a commit of the door was answered {other:?}"))),
+                    }
+                }
+            }
         }
 
         /// How long each of the kept rounds took.
@@ -139,11 +221,12 @@ mod unix {
     }
 
     impl Beside {
-        fn start(dir: &Path, id: u8) -> io::Result<Beside> {
+        fn start(dir: &Path, id: u8, store: Store) -> io::Result<Beside> {
             let mut process = Command::new(std::env::current_exe()?)
                 .arg(WORKER)
                 .arg(dir)
                 .env("HARDWOOD_MEASURE_WRITER", id.to_string())
+                .env(Store::NAMED, store.said())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()?;
@@ -183,7 +266,7 @@ mod unix {
     pub fn work(dir: &Path) -> Result<(), String> {
         let id: u8 = std::env::var("HARDWOOD_MEASURE_WRITER").ok().and_then(|id| id.parse().ok()).unwrap_or(1);
         let worked = (|| -> io::Result<()> {
-            let mut writer = Writer::open(dir, id)?;
+            let mut writer = Writer::open(dir, id, Store::heard())?;
             let mut out = io::stdout();
             writeln!(out, "ready")?;
             out.flush()?;
@@ -203,41 +286,57 @@ mod unix {
         worked.map_err(|error| format!("a writer failed: {error}"))
     }
 
-    pub fn read(repository: &Path, command: &str, conditions: &Conditions) -> Result<Record, String> {
-        let dir = repository.join("target").join("measure").join("durable-commit");
-        let failed = |error: io::Error| format!("the reading failed: {error}");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).map_err(failed)?;
+    /// What one store's commits came to: alone, from [`PROCESSES`] at once, and the rate between those, with LMDB's
+    /// page size if it was LMDB.
+    pub struct Taken {
+        pub alone: Timing,
+        pub together: Timing,
+        pub rate: f64,
+        pub page_size: Option<usize>,
+    }
 
-        let mut writer = Writer::open(&dir, 0).map_err(failed)?;
-        let page_size = writer.env.page_size();
+    /// Small durable commits to `store` in `dir`, emptied first and taken away after: alone, then from
+    /// [`PROCESSES`] processes at once.
+    pub fn taken(dir: &Path, store: Store) -> io::Result<Taken> {
+        let _ = fs::remove_dir_all(dir);
+        fs::create_dir_all(dir)?;
+
+        let mut writer = Writer::open(dir, 0, store)?;
+        let page_size = match &writer.opened {
+            Opened::Lmdb { env, .. } => Some(env.page_size()),
+            Opened::Door(_) => None,
+        };
         // The tree as it is before anything is timed, made durable once.
-        for batch in 0..KEYS / 1000 {
-            let keys: Vec<[u8; 20]> = (0..1000).map(|at| key(b'_', batch * 1000 + at)).collect();
-            let puts: Vec<(&[u8], &[u8])> = keys.iter().map(|key| (key.as_slice(), [0xa5; VALUE].as_slice())).collect();
-            writer.env.commit(&puts).map_err(failed)?;
-        }
-        writer.seal.seal(&writer.env).map_err(failed)?;
+        let rows: Vec<[u8; 20]> = (0..KEYS).map(|at| key(b'_', at)).collect();
+        writer.fill(&rows, 1000)?;
 
-        let alone = Timing::of(writer.run().map_err(failed)?);
+        let alone = Timing::of(writer.run()?);
 
         let mut beside = Vec::new();
         for id in 1..PROCESSES {
-            beside.push(Beside::start(&dir, id as u8).map_err(failed)?);
+            beside.push(Beside::start(dir, id as u8, store)?);
         }
         let began = Instant::now();
         for other in &mut beside {
-            writeln!(other.hears, "go").and_then(|()| other.hears.flush()).map_err(failed)?;
+            writeln!(other.hears, "go").and_then(|()| other.hears.flush())?;
         }
-        let mut together = writer.run().map_err(failed)?;
+        let mut together = writer.run()?;
         for other in beside {
-            together.extend(other.samples().map_err(failed)?);
+            together.extend(other.samples()?);
         }
         let took = began.elapsed();
         let together = Timing::of(together);
         let rate = (PROCESSES * (SETTLING + ROUNDS)) as f64 / took.as_secs_f64();
         drop(writer);
-        fs::remove_dir_all(&dir).map_err(failed)?;
+        fs::remove_dir_all(dir)?;
+        Ok(Taken { alone, together, rate, page_size })
+    }
+
+    pub fn read(repository: &Path, command: &str, conditions: &Conditions) -> Result<Record, String> {
+        let dir = repository.join("target").join("measure").join("durable-commit");
+        let failed = |error: io::Error| format!("the reading failed: {error}");
+        let Taken { alone, together, rate, page_size } = taken(&dir, Store::Lmdb).map_err(failed)?;
+        let page_size = page_size.unwrap_or_default();
 
         let reading = format!(
             "alone, a small durable commit took {} at the median of {ROUNDS}; from {PROCESSES} processes at once it \

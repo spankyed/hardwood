@@ -9,11 +9,12 @@ Stages 0 and 1 have passed their gates. Stages 2, 3 and 4 hold every claim they 
 and `gate 4` pass, but none is passed yet: `working_on` is still 2, since the only whole run the mutants stand on is the
 one of 2026-12-02 at d9fdd34, from before most of what stage 4 wrote. Each is passed by the change that raises
 `working_on` past it and names a whole run, started by hand, at a commit after #180, the nightly in 48 shards. Stage 5
-is being built meanwhile, and its gate still needs 5 claims held (`cargo xtask gate 5`): the three speed records, that
-reads are no slower than LMDB's baselines and that a durable commit and a step with its streamed reply are faster
-(`speed.reads-no-slower`, `speed.durable-commit-faster`, `speed.step-and-reply`); `tree.matches-lmdb` held on
-Windows, which links no LMDB, as on the other two; and `unit.reads-hold` held by a simulation as well as by its
-model.
+is being built meanwhile, and its gate still needs 3 claims held (`cargo xtask gate 5`): two speed records, that
+reads are no slower than LMDB's baselines and that a step with its streamed reply is faster (`speed.reads-no-slower`,
+`speed.step-and-reply`); and `tree.matches-lmdb` held on Windows, which links no LMDB, as on the other two. A durable
+commit is faster (`speed.durable-commit-faster`, read with LMDB beside it on a hosted runner: 0.45 of LMDB's time alone
+and 0.38 from four processes). Reads are not yet: read beside LMDB, a point read was 16 times LMDB's time inside one
+snapshot and some 80 times with a snapshot begun around it, and a scan of 100,000 rows 4 times; a count held.
 
 The kernel is a page store, a tree over it with counts and summaries, savepoints, and free space. The journal's records
 and a segment's header are laid out (`format::journal`), and the journal is written and read over the system (`kernel::journal`): appended at its
