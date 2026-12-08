@@ -95,11 +95,6 @@ crates/kernel/src/journal.rs: replace + with * in Journal<F>::write
     to that or the segment's end: past the tail are zeros wherever no write was cut short, and a cut one is zeroed
     at open. A cost.
 
-crates/kernel/src/journal.rs: replace - with + in zero
-    why: Equivalent where `File::punch` keeps its word. The punch asked is past the end of what is zeroed, and past
-    the file's end too, since the whole blocks end before the file does: refused with nothing done, and the zeros are
-    written instead, over the bytes asked. The same mutant in that write is caught.
-
 crates/kernel/src/journal.rs: replace - with / in Journal<F>::cut_past
     why: A cost, or a timeout. The pieces looked at are the end over the place, fewer bytes as it goes on and one at
     a time past half way: the same bytes are looked at, a megabyte in up to half a million reads.
