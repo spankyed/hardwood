@@ -205,7 +205,7 @@ impl Machine {
         let number = state.next;
         state.next += 1;
         state.processes.insert(number, true);
-        Process { machine: self.clone(), number }
+        Process { machine: self.clone(), number, syncs: true }
     }
 
     /// Draw from `seed` from here, for every file there is and every one made after: which sectors a sync that fails
@@ -424,6 +424,12 @@ impl Machine {
         Some(state.stored[at].as_ref()?.file.bytes().to_vec())
     }
 
+    /// The lock file's memory, word by word, if it has been made.
+    #[must_use]
+    pub fn shared(&self) -> Option<Vec<u64>> {
+        self.state().shared.clone()
+    }
+
     /// The bytes of the file of this name that are surely on the medium, if there is one.
     #[must_use]
     pub fn synced(&self, name: Name) -> Option<Vec<u8>> {
@@ -494,13 +500,29 @@ impl State {
 pub struct Process {
     machine: Machine,
     number: u64,
+    /// Whether a sync of a file or of the directory puts anything on the medium.
+    syncs: bool,
 }
 
 impl Process {
+    /// The same process, as a system that does not sync: design.md's `test_no_sync`. A sync of a file or of the
+    /// directory returns without writing, so what it writes lasts its death, the machine keeping it, and not a loss
+    /// of power ([`Machine::restart`]).
+    #[must_use]
+    pub fn without_sync(self) -> Process {
+        Process { syncs: false, ..self }
+    }
+
     /// The machine it runs on.
     #[must_use]
     pub fn machine(&self) -> &Machine {
         &self.machine
+    }
+
+    /// Its number, which [`Machine::kill`] is given.
+    #[must_use]
+    pub fn number(&self) -> u64 {
+        self.number
     }
 
     /// Its turn to make a call, and whether it lives to make it. A dead process's thread is unwound once a run is
@@ -523,7 +545,7 @@ impl Process {
     fn descriptor(&self, at: usize) -> Descriptor {
         let mut state = self.machine.state();
         let failures = state.file(at).failures;
-        Descriptor { machine: self.machine.clone(), process: self.number, at, reported: failures }
+        Descriptor { machine: self.machine.clone(), process: self.number, at, reported: failures, syncs: self.syncs }
     }
 }
 
@@ -593,6 +615,9 @@ impl System for Process {
     fn sync_directory(&mut self) -> Result<(), Fault> {
         if !self.turn() {
             return Err(Fault::Io(EIO));
+        }
+        if !self.syncs {
+            return Ok(());
         }
         let mut state = self.machine.state();
         state.durable = state.names.clone();
@@ -750,6 +775,8 @@ pub struct Descriptor {
     at: usize,
     /// How many of the file's failed syncs this descriptor has been told of, or opened after.
     reported: u64,
+    /// Whether a sync puts anything on the medium: as its process's.
+    syncs: bool,
 }
 
 impl Descriptor {
@@ -842,6 +869,9 @@ impl File for Descriptor {
         if !self.turn() {
             return Err(Fault::Io(EIO));
         }
+        if !self.syncs {
+            return Ok(());
+        }
         let mut state = self.machine.state();
         state.counted(self.at, crate::Call::Sync);
         let stored = state.file(self.at);
@@ -857,6 +887,10 @@ impl File for Descriptor {
             }
             Ok(()) => Ok(()),
         }
+    }
+
+    fn syncs(&self) -> bool {
+        self.syncs
     }
 }
 

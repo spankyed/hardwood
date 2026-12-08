@@ -111,6 +111,13 @@ pub enum Error {
     /// A write would begin while a unit of this database holds the writer: it would wait on a lock its own thread
     /// holds. Nothing of the call is done.
     WriteOpen,
+    /// The database was made with [`Options::test_no_sync`] and is opened without it, or the other way: whether a
+    /// database syncs is chosen when it is made. Nothing of it was read but its data file's header, and nothing
+    /// written.
+    TestNoSync {
+        /// Whether the database was made to sync.
+        file_syncs: bool,
+    },
 }
 
 impl fmt::Display for Error {
@@ -137,6 +144,12 @@ impl fmt::Display for Error {
             Error::Length { staged, written } => write!(f, "a value staged as {staged} bytes would have {written}"),
             Error::Changed => write!(f, "a commit since the unit's snapshot changed what it read"),
             Error::WriteOpen => write!(f, "a unit of this database holds the writer"),
+            Error::TestNoSync { file_syncs: true } => {
+                write!(f, "the database was made to sync, and is opened with test_no_sync")
+            }
+            Error::TestNoSync { file_syncs: false } => {
+                write!(f, "the database was made with test_no_sync, and is opened without it")
+            }
         }
     }
 }
@@ -185,6 +198,7 @@ fn stored(error: store::Error) -> Error {
         | store::Error::NotTheChild { .. }
         | store::Error::Poisoned) => Error::Damaged(Refused(commit::Error::Tree(tree::Error::Store(found)))),
         store::Error::System(fault) => faulted(fault),
+        store::Error::TestNoSync { file_syncs } => Error::TestNoSync { file_syncs },
         error => Error::Other(Refused(commit::Error::Tree(tree::Error::Store(error)))),
     }
 }
@@ -938,6 +952,8 @@ impl fmt::Debug for Db {
 
 struct Inner {
     dir: PathBuf,
+    /// What it was opened with, and is attached again with: a later open's feed cap among them.
+    options: Cell<Options>,
     hold: RefCell<Hold<Directory>>,
     /// Whether this thread has committed to it since it opened it.
     wrote: Cell<bool>,
@@ -999,8 +1015,51 @@ fn drawn() -> Database {
     x.to_le_bytes()
 }
 
+/// How a database is opened ([`Db::open_with`]): as [`Db::open`] opens one, but for what is said.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Options {
+    feed_cap_segments: Option<u64>,
+    test_no_sync: bool,
+}
+
+impl Options {
+    /// The journal kept for a feed's cursors no more than `segments` of its segments behind its tail, where it is
+    /// otherwise kept for 64: a cursor further behind is answered that the journal no longer holds what followed
+    /// it, and its consumer reads the tree again. For a test whose cursors fall behind, without writing so much. It
+    /// is this process's, as what is trimmed is trimmed by the process that takes the checkpoint.
+    #[must_use]
+    pub fn feed_cap_segments(self, segments: u64) -> Options {
+        Options { feed_cap_segments: Some(segments), ..self }
+    }
+
+    /// design.md's one unsafe mode, for tests: the database is made by a system that does not sync, whose sync of a
+    /// file or of the directory returns without writing. What is committed lasts the process's death, as the system
+    /// keeps it, and nothing is promised of it after the machine's crash or a loss of power: what the system kept.
+    /// The data file says so in its first bytes, and the database is opened only with it, as one made without it
+    /// is opened only without ([`Error::TestNoSync`]).
+    #[must_use]
+    pub fn test_no_sync(self) -> Options {
+        Options { test_no_sync: true, ..self }
+    }
+}
+
+/// This process's system for the database in `dir`, as `options` say.
+fn system(dir: &Path, options: Options) -> std::io::Result<Directory> {
+    let system = Directory::open(dir)?;
+    Ok(if options.test_no_sync { system.without_sync() } else { system })
+}
+
 /// This process attached to the database in `dir`: made if there is none, joined or recovered if there is.
-fn attach(dir: &Path) -> Result<Hold<Directory>, Error> {
+fn attach(dir: &Path, options: Options) -> Result<Hold<Directory>, Error> {
+    let mut hold = attached(dir, options)?;
+    if let Some(segments) = options.feed_cap_segments {
+        hold.set_feed_cap(segments);
+    }
+    Ok(hold)
+}
+
+/// What [`attach`] attaches, with the kernel's feed cap.
+fn attached(dir: &Path, options: Options) -> Result<Hold<Directory>, Error> {
     // The header's bytes alone, and not the whole file, which may be large.
     let header = |dir: &Path| -> Option<Header> {
         let mut bytes = [0; Header::BYTES];
@@ -1008,14 +1067,14 @@ fn attach(dir: &Path) -> Result<Hold<Directory>, Error> {
         Header::from_bytes(&bytes).ok()
     };
     if let Some(header) = header(dir) {
-        return Ok(Hold::open(Directory::open(dir)?, header.database(), LEAST)?);
+        return Ok(Hold::open(system(dir, options)?, header.database(), LEAST)?);
     }
-    match Hold::make(Directory::open(dir)?, Header::PAGE, drawn(), LEAST, 1) {
+    match Hold::make(system(dir, options)?, Header::PAGE, drawn(), LEAST, 1) {
         Ok(hold) => Ok(hold),
         // Another process made it first: open what it made.
         Err(commit::Error::Tree(tree::Error::Store(_))) if header(dir).is_some() => {
             let header = header(dir).expect("it is there");
-            Ok(Hold::open(Directory::open(dir)?, header.database(), LEAST)?)
+            Ok(Hold::open(system(dir, options)?, header.database(), LEAST)?)
         }
         Err(error) => Err(error.into()),
     }
@@ -1032,15 +1091,35 @@ impl Db {
     ///
     /// What the system refuses, and what recovering the database refuses.
     pub fn open(path: impl AsRef<Path>) -> Result<Db, Error> {
+        Db::open_with(path, Options::default())
+    }
+
+    /// Open the database in the directory `path` as `options` say, made if it is not there. A database this thread
+    /// has open already is the same one, and a feed cap given takes the place of the one it had.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TestNoSync`] if the database was made with [`Options::test_no_sync`] and `options` do not have it, or
+    /// the other way; what the system refuses; and what recovering the database refuses.
+    pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Db, Error> {
         let dir = path.as_ref();
         std::fs::create_dir_all(dir)?;
         let key = std::fs::canonicalize(dir)?;
         if let Some(inner) = OPEN.with(|open| open.borrow().get(&key).and_then(Weak::upgrade)) {
+            let had = inner.options.get();
+            if had.test_no_sync != options.test_no_sync {
+                return Err(Error::TestNoSync { file_syncs: !had.test_no_sync });
+            }
+            if let Some(segments) = options.feed_cap_segments {
+                inner.hold.borrow_mut().set_feed_cap(segments);
+                inner.options.set(Options { feed_cap_segments: Some(segments), ..had });
+            }
             return Ok(Db { inner });
         }
-        let hold = attach(dir)?;
+        let hold = attach(dir, options)?;
         let inner = Rc::new(Inner {
             dir: dir.to_path_buf(),
+            options: Cell::new(options),
             restored: hold.restored(),
             hold: RefCell::new(hold),
             wrote: Cell::new(false),
@@ -1059,13 +1138,13 @@ impl Db {
             commit::Error::Poisoned => match hold.recover() {
                 Ok(_) => Ok(()),
                 Err(commit::Error::Expired) => {
-                    *hold = attach(&self.inner.dir)?;
+                    *hold = attach(&self.inner.dir, self.inner.options.get())?;
                     Ok(())
                 }
                 Err(error) => Err(error.into()),
             },
             commit::Error::Expired => {
-                *hold = attach(&self.inner.dir)?;
+                *hold = attach(&self.inner.dir, self.inner.options.get())?;
                 Ok(())
             }
             other => Err((*other).into()),

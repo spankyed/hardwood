@@ -690,8 +690,9 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     and which writes only its reader slots, as every reader does; on one it cannot write, nothing at all, a recovery
     replayed into memory and no slot, since no process can write there to be held back. `stat`'s numbers: the file's
     length, pages kept, free and waiting, the journal's length, and readers. `Db::vacuum`, a step taken when asked,
-    once the vacuum is in. And a hot backup is a kept read (`Db::read_kept`) exported, which `export` says. Stage 5,
-    with `verify`, `stat`, `dump` and `export`; the vacuum's call once it lands.
+    once the vacuum is in. And a hot backup is a kept read (`Db::read_kept`) exported, which `export` says. An export
+    of a database made with `test_no_sync` is one too: its file begins as the database's does. Stage 5, with
+    `verify`, `stat`, `dump` and `export`; the vacuum's call once it lands.
 - **What v3's write path asks besides** (hardwood#204, from v3's write path spiked over the door: spankyed/elmdb,
   `spike/hardwood-v3-write-path` at bd044c4f). Each is decided here and built at stage 5 with the door's interface.
   - **A unit held, and not only a closure.** elmdb-node drives a unit from JavaScript one call at a time, and a closure
@@ -964,7 +965,16 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
       unsafe mode, `test_no_sync`: a system whose sync returns without writing, durable against a process's death and
       not the power's loss, which stamps the file so that an open without it refuses it. The kernel is not changed but
       for the stamp; the sync is the system's. Stage 5, after the error variants, as both change how the door is
-      opened and the stamp is refused by a variant of its own.
+      opened and the stamp is refused by a variant of its own. Built (2026-12-08): `Db::open_with(path, Options)`,
+      `Options::feed_cap_segments` and `Options::test_no_sync`. The mode is chosen when a database is made, and an
+      open of the other mode is refused both ways, `Error::TestNoSync { file_syncs }`, from the kernel's
+      `store::Error::TestNoSync`: the system says whether it syncs (`File::syncs`, hardwood-sys's
+      `Directory::without_sync`, the simulator's `Process::without_sync`), `Store::create` writes the header by it,
+      and `Hold::open` and `Hold::join` compare it first, under the recovery lock where there is one, before anything
+      else of the database is read or written. A file not yet made is answered as before by either.
+      `crates/kernel/tests/no_sync.rs` and `crates/hardwood/tests/opens.rs` hold it: the header, a refused open
+      changing no file of the database, a no-sync file opened again after its process died, and the cap keeping the
+      journal for a cursor or not.
     - **A number a recovery kept is answered by a sync.** Found by elmdb's agent, as apack-state waits on a read-only
       unit's number right after a reopen: after a recovery that found nobody there, `wait_durable` of the newest commit
       kept answered not yet, for good, until something wrote. The number is of the epoch before the session's, answered
@@ -1095,6 +1105,7 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 | What holds a claim is found in the tree, never declared | A declared status drifts; a found one cannot say more than is there | None foreseen |
 | A crate appears at the stage that needs it | An empty crate states a shape nothing has tested | None foreseen |
 | A unit that writes holds off staging and loading aside, in every thread and process, as it holds off writers; a lease is taken under the writer lock as before (2026-12-07; stage 5, the owed item that a unit that writes holds off staging) | A lease grows the file past its end and is read by whoever gives out space, both under the writer lock alone (design.md, Staged values; the file grows under the writer lock, as set after another process grew it further it is cut short). Taken without the writer, a lease needs a lock of its own over the file's end and the table, which the writer takes too each time it grows the file or gives out space, and reads the table again under: a split of the writer lock, with a model of its own (`linking.rs` and the space's models as they stand assume one lock). Nothing asks for it: inside a unit's write a long value is put from the write's own pages (#220), elmdb's write path stages before its unit writes, and a load aside waiting for a held unit is what LMDB, whose loads are writes, does. The sync was taken off the lock because apack-state's durability gate waits while the next step's unit is open; no consumer waits on a lease so | A consumer that stages or loads aside on one thread while another holds a unit across calls, read to wait; then the lease lock, modelled first |
+| Whether a database syncs, `test_no_sync`, is chosen when it is made, said by its data file's first eight bytes, and an open of the other mode is refused either way before anything else is read or written (2026-12-08; stage 5, opens for tests) | A file made to sync and opened by a system that does not would hold commits no sync wrote, and no open would refuse it; stamping it at such an open instead would have another process, attached to sync, told durable of commits that never were. The stamp is the magic, `hardtest` for `hardwood`, so a file that syncs is byte for byte as before, the format's version does not move, and a build that knows no stamp refuses a stamped file as not a data file. The header is written once, when the file is made, and only there (`Store::create`) | A test that must open a file made to sync without syncing; it copies the file's rows into one made for it |
 | A unit's first write is checked against the commits since its snapshot by the kernel (`Hold::begin_from`, answering `commit::Error::Changed`), and the door maps the answer (2026-12-07) | `unit.reads-hold` needs a simulation in `crates/checks`, which runs the kernel on the simulated system; the door is over the real one, so a check in the door could be simulated only as a copy. It is kernel logic: it reads the journal's ranges and the stamps. What stays the door's, a second unit of a thread refused and a unit dropped given up, is its `RefCell` and `Drop`, held by the door's tests | Making the door generic over its system, which would let a simulation drive it whole and change the API elmdb sees |
 
 ## Decisions reversed from the earlier design

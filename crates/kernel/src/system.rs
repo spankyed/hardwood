@@ -160,6 +160,14 @@ pub trait File {
     ///
     /// [`Fault::Io`] if the system says it could not. What is on the medium is then unknown.
     fn sync(&mut self) -> Result<(), Fault>;
+
+    /// Whether [`File::sync`] puts anything on the medium. A file of a system whose sync returns without writing,
+    /// design.md's `test_no_sync`, says not: what is written to it lasts a process's death and not a loss of power.
+    /// A database is made as its data file says, and opened only through a data file that says what its maker's
+    /// did (`store`, [`file::Header::syncs`](hardwood_format::file::Header::syncs)).
+    fn syncs(&self) -> bool {
+        true
+    }
 }
 
 /// A file that is lent is a file: whoever lends it has it again when the borrower is done, or has failed.
@@ -194,6 +202,10 @@ impl<F: File + ?Sized> File for &mut F {
 
     fn sync(&mut self) -> Result<(), Fault> {
         (**self).sync()
+    }
+
+    fn syncs(&self) -> bool {
+        (**self).syncs()
     }
 }
 
