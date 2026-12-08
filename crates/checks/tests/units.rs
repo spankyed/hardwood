@@ -226,7 +226,11 @@ impl Run<'_> {
         };
         match self.drawn.below(20) {
             0..=11 => {
-                let value = vec![self.drawn.below(4) as u8; 1 + self.drawn.below(20) as usize];
+                // Most large enough, at most a quarter of a page and kept in the leaf, that a tree of five keys or more
+                // spans leaves, and the stamps, asked of the pages under a range read, can tell a change to keys it
+                // read from one to other keys of the tree.
+                let len = if self.drawn.once_in(3) { 1 + self.drawn.below(20) } else { 900 + self.drawn.below(101) };
+                let value = vec![self.drawn.below(4) as u8; len as usize];
                 Op::Put { tree, key, value }
             }
             12..=15 => Op::Delete { tree, key },
@@ -290,6 +294,9 @@ impl Run<'_> {
             ));
             self.seen.fillers += 1;
             self.holds[of].checkpoint().unwrap_or_else(|failed| panic!("seed {seed}, {step}: {failed:?}"));
+        }
+        if self.holds[of].changes(since).expect("it is read").is_none() {
+            return;
         }
         panic!("seed {seed}, {step}: the journal still holds every commit after {since:?}");
     }
@@ -355,7 +362,6 @@ impl Run<'_> {
 
     /// `reads` reads more of unit `at`, each answered as the reference answers of its snapshot.
     fn read_more(&mut self, at: usize, reads: u64, step: &str) {
-        let seed = self.seed;
         for _ in 0..reads {
             if self.drawn.once_in(8) {
                 let name = self.name();
@@ -363,23 +369,46 @@ impl Run<'_> {
                 continue;
             }
             let op = self.read();
-            let unit = &mut self.units[at];
-            let answered = unit.reader.read(|tree| ask(tree, &op));
-            match answered {
-                Ok(answer) => {
-                    assert!(!unit.expired, "seed {seed}, {step}: a unit whose snapshot expired read {op:?}");
-                    let expected = self.reference.ask(&read_at(&op, At::Held(unit.held)));
-                    assert_eq!(answer, expected, "seed {seed}, {step}: {op:?} of {:?}", unit.since);
-                    unit.reads.push((op, answer));
-                }
-                Err(Error::Expired) => {
-                    assert!(self.leases_run_out, "seed {seed}, {step}: a lease that never runs out expired");
-                    self.seen.read_expired += u64::from(!unit.expired);
-                    unit.expired = true;
-                }
-                Err(failed) => panic!("seed {seed}, {step}: {op:?}: {failed:?}"),
-            }
+            self.read_one(at, op, step);
         }
+    }
+
+    /// Unit `at` reads `op`, answered as the reference answers of its snapshot.
+    fn read_one(&mut self, at: usize, op: Op, step: &str) {
+        let seed = self.seed;
+        let unit = &mut self.units[at];
+        let answered = unit.reader.read(|tree| ask(tree, &op));
+        match answered {
+            Ok(answer) => {
+                assert!(!unit.expired, "seed {seed}, {step}: a unit whose snapshot expired read {op:?}");
+                let expected = self.reference.ask(&read_at(&op, At::Held(unit.held)));
+                assert_eq!(answer, expected, "seed {seed}, {step}: {op:?} of {:?}", unit.since);
+                unit.reads.push((op, answer));
+            }
+            Err(Error::Expired) => {
+                assert!(self.leases_run_out, "seed {seed}, {step}: a lease that never runs out expired");
+                self.seen.read_expired += u64::from(!unit.expired);
+                unit.expired = true;
+            }
+            Err(failed) => panic!("seed {seed}, {step}: {op:?}: {failed:?}"),
+        }
+    }
+
+    /// A unit begun reading one key at the low end of a tree, a commit since of a key at the high end, the journal
+    /// trimmed past them, and the unit's write: the stamps asked of the pages under the key it read, which are not
+    /// those written where the tree spans leaves and the write split or joined none.
+    fn far_leaf(&mut self, of: usize, step: &str) {
+        self.begin(of, 0, step);
+        let at = self.units.len() - 1;
+        let tree = NAMES[self.drawn.below(3) as usize].to_vec();
+        let read = Op::Get { at: At::Newest, key: vec![self.drawn.below(3) as u8], tree: tree.clone() };
+        self.read_one(at, read, step);
+        let value = vec![self.drawn.below(4) as u8; 900 + self.drawn.below(101) as usize];
+        let op = Op::Put { key: vec![(KEYS - 1 - self.drawn.below(3)) as u8], value, tree };
+        let by = self.drawn.below(self.holds.len() as u64) as usize;
+        self.commit(by, &[op], step);
+        self.trim(step);
+        self.write_unit(at, step);
     }
 
     /// Unit `at` asks when `name` was made: a read of the name alone, whose answer the reference has no part in, and
@@ -581,12 +610,22 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
         units: Vec::new(),
         leases_run_out,
     };
+    // Trees of two leaves or more from the start, values of a quarter of a page each: what the stamps are asked of a
+    // tree is the pages under each range read, and a tree of one leaf answers every range alike.
     let start: Vec<Op> = NAMES[..3]
         .iter()
-        .chain([&FILLER])
         .flat_map(|tree| {
-            (0..KEYS as u8).step_by(2).map(|key| Op::Put { tree: tree.to_vec(), key: vec![key], value: vec![key] })
+            (0..KEYS as u8).step_by(2).map(|key| Op::Put {
+                tree: tree.to_vec(),
+                key: vec![key],
+                value: vec![key; 1000],
+            })
         })
+        .chain((0..KEYS as u8).step_by(2).map(|key| Op::Put {
+            tree: FILLER.to_vec(),
+            key: vec![key],
+            value: vec![key],
+        }))
         .collect();
     run.commit(0, &start, "the start");
     for step in 0..steps {
@@ -615,6 +654,7 @@ fn run(seed: u64, steps: usize, seen: &mut Seen) {
             6 => run.trim(step),
             // Alone, so that the journal is trimmed past its own snapshot.
             9 if run.units.is_empty() => run.made_or_gone(of, step),
+            10 if run.units.is_empty() => run.far_leaf(of, step),
             7 => {
                 run.machine.advance(60_000);
                 let ops = vec![run.write()];
@@ -648,6 +688,7 @@ fn a_unit_held_across_calls_becomes_a_write_only_if_nothing_it_read_changed() {
             && seen.begun_by_journal > 50
             && seen.begun_by_stamps > 20
             && seen.begun_though_keys_by_journal > 20
+            && seen.begun_though_keys_by_stamps > 100
             && seen.expired > 20
             && seen.read_expired > 10
             && seen.made_or_gone > 50
@@ -689,5 +730,39 @@ fn a_unit_that_read_only_a_name_is_refused_once_its_tree_came_or_went_with_the_j
         let after = writer.read().expect("it reads").read(|db| db.made(tree::At::Newest, tree)).expect("it is read");
         assert_ne!(before, after, "{change:?} changed what it read");
         assert_eq!(reading.begin_from(reader, 0), Err(Error::Changed), "{change:?}");
+    }
+}
+
+/// A unit that read one key of a tree of several leaves, and a commit since that changed another key, in another
+/// leaf, with the journal trimmed past it: the stamps, asked of the pages under what it read, let it through; and
+/// one that changed the key it read is refused.
+#[test]
+fn a_unit_whose_tree_changed_only_in_a_leaf_it_did_not_read_is_begun_with_the_journal_trimmed() {
+    for (key, begun) in [(11, true), (0, false)] {
+        let machine = Machine::new();
+        let mut writer = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        writer
+            .transact(|db| (0..KEYS as u8).try_for_each(|key| db.put(b"t", &[key], &[key; 1000]).map(drop)))
+            .expect("it is committed");
+        let mut reading = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+        let mut reader = reading.read().expect("it reads");
+        let since = reader.seq();
+        reader
+            .read(|db| {
+                db.track();
+                db.get(tree::At::Newest, b"t", &[0])
+            })
+            .expect("it is read");
+        writer.transact(|db| db.put(b"t", &[key], &[1; 1000]).map(drop)).expect("it is committed");
+        for n in 0..=u8::MAX {
+            if writer.changes(since).expect("it is read").is_none() {
+                break;
+            }
+            writer.transact(|db| db.put(FILLER, &[n], &vec![n; FILL]).map(drop)).expect("it is committed");
+            writer.checkpoint().expect("it is taken");
+        }
+        assert!(writer.changes(since).expect("it is read").is_none(), "the journal is trimmed");
+        let expected = if begun { Ok(()) } else { Err(Error::Changed) };
+        assert_eq!(reading.begin_from(reader, 0).map(drop), expected, "key {key} changed");
     }
 }
