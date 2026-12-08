@@ -408,8 +408,8 @@ enum Node {
 /// What a node in memory was read from: its pages, none if it was made in memory and more than one if nodes were
 /// joined, and the interval stamp its parent's entry had for it. A node made in memory, or come to cover keys another
 /// covered without the pages under it saying so, has none, and its entry's interval is the commit's. So has one others
-/// were joined to, which covers keys none of them covered alone; it keeps each one's in `parts`, for a page written
-/// again over exactly what that one covered.
+/// were joined to, which covers keys none of them covered alone; it keeps each one's in `parts`, for each page it is
+/// written again as to take the newest of those whose keys it covers.
 #[derive(Clone, Debug, Default)]
 struct Read {
     pages: Vec<PageNumber>,
@@ -417,6 +417,13 @@ struct Read {
     /// Of a node others were joined to, each in order: where it began, as its parent's separator had it, and its
     /// entry's interval, none if it came to cover keys another covered. The node's own interval is then none.
     parts: Vec<(Bytes, Option<Seq>)>,
+}
+
+/// Whether two runs of keys, each from its separator to where the next begins, none for the last, have a key in
+/// common: each begins before the other ends.
+fn meets((low, high): (&Bytes, Option<&Bytes>), (from, to): (&Bytes, Option<&Bytes>)) -> bool {
+    let before = |begins: &Bytes, ends: Option<&Bytes>| ends.is_none_or(|ends| begins < ends);
+    before(low, to) && before(from, high)
 }
 
 impl Read {
@@ -3690,25 +3697,32 @@ impl<F: File> Db<F> {
 
     /// A node written as one page over the keys it covered when it was read keeps the interval its parent's entry had
     /// for it: its page is written again, and its keys have not moved. As more than one its keys moved, and each page
-    /// has the commit's; but for a node others were joined to, a page over exactly the keys one of them covered, which
-    /// keeps that one's (`stamps.rs`, `a_join_cut_where_it_met_keeps`).
+    /// has the commit's; but for a node others were joined to, each page takes the newest interval of the parts whose
+    /// keys it covers, the commit's if any of them has none (`stamps.rs`, `a_join_takes_the_newer`): a join moves no
+    /// key from one child to another, so what each part's interval said of its keys is said of them still, and over
+    /// exactly one part's keys that is the part's own (`a_join_cut_where_it_met_keeps`).
     fn kept(mut written: Vec<(Bytes, Under)>, read: &Read) -> Vec<(Bytes, Under)> {
         if let ([(_, under)], Some(interval)) = (&mut written[..], read.interval) {
             under.child.interval = interval;
             return written;
         }
-        // Written as more than one, a page over the keys one joined to it covered keeps that one's interval.
-        for at in 0..written.len() {
-            let upper = written.get(at + 1).map(|(begins, _)| begins.clone());
-            for (nth, (begins, interval)) in read.parts.iter().enumerate() {
-                let lower = (at == 0) == (nth == 0) && (at == 0 || written[at].0 == *begins);
-                let above = read.parts.get(nth + 1).map(|(begins, _)| begins);
-                if lower
-                    && upper.as_ref() == above
-                    && let Some(interval) = interval
-                {
-                    written[at].1.child.interval = *interval;
-                }
+        let newest: Vec<Option<Seq>> = (0..written.len())
+            .map(|at| {
+                // Each covers from its separator to where the next begins. The first page's and the first part's is
+                // where the node begins, or no key, and every other begins after it.
+                let page = (&written[at].0, written.get(at + 1).map(|(begins, _)| begins));
+                let mut parts =
+                    read.parts.iter().enumerate().filter(|&(nth, (from, _))| {
+                        meets(page, (from, read.parts.get(nth + 1).map(|(begins, _)| begins)))
+                    });
+                parts
+                    .try_fold(None, |newest: Option<Seq>, (_, (_, interval))| interval.map(|it| newest.max(Some(it))))
+                    .flatten()
+            })
+            .collect();
+        for ((_, under), newest) in written.iter_mut().zip(newest) {
+            if let Some(newest) = newest {
+                under.child.interval = newest;
             }
         }
         written
@@ -3831,8 +3845,9 @@ impl<F: File> Db<F> {
             let (separator, joined) = entries.remove(from);
             let begins = entries[into].0.clone();
             // The two together cover keys neither covered alone, and with them whatever the other's interval said of
-            // keys its children came to cover unwritten: written as one page, its interval moves (`stamps.rs`,
-            // `a_join_moves_its_interval`). Cut again where they met, each page keeps its own.
+            // keys its children came to cover unwritten: a page written over keys of both takes the newer of the two
+            // intervals, and the commit's where either has none (`stamps.rs`, `a_join_moves_its_interval`,
+            // `a_join_takes_the_newer`). Cut again where they met, each page keeps its own (`kept`).
             let parts = |read: &mut Read, also: &mut Read| {
                 if read.parts.is_empty() {
                     read.parts.push((begins.clone(), read.interval));
@@ -4399,22 +4414,27 @@ mod tests {
         Db::<Memory>::kept(written.collect(), &read).iter().map(|(_, under)| under.child.interval.place()).collect()
     }
 
-    /// A node others were joined to, written as pages: one over exactly the keys one of them covered keeps its
-    /// interval, and every other has the commit's, its keys having moved. A part that came to cover keys another
-    /// covered has none to keep.
+    /// A node others were joined to, written as pages: each takes the newest interval of the parts whose keys it
+    /// covers, over exactly one's that one's, and the commit's where one of them came to cover keys another covered
+    /// and has none.
     #[test]
-    fn a_join_written_again_keeps_the_interval_of_a_part_only_over_exactly_its_keys() {
+    fn a_join_written_again_takes_the_newest_interval_of_the_parts_each_page_covers() {
         let two = [(&b""[..], Some(3)), (b"m", Some(5))];
+        assert_eq!(kept_of(&two, &[b""]), [5], "as one page");
         assert_eq!(kept_of(&two, &[b"", b"m"]), [3, 5], "cut where they met");
-        assert_eq!(kept_of(&two, &[b"", b"f"]), [9, 9], "cut before");
-        assert_eq!(kept_of(&two, &[b"", b"t"]), [9, 9], "cut after");
-        assert_eq!(kept_of(&[(b"", Some(3)), (b"m", None)], &[b"", b"m"]), [3, 9], "one with none");
+        assert_eq!(kept_of(&two, &[b"", b"f"]), [3, 5], "cut before");
+        assert_eq!(kept_of(&two, &[b"", b"t"]), [5, 5], "cut after");
+        assert_eq!(kept_of(&[(b"", Some(5)), (b"m", Some(3))], &[b"", b"t"]), [5, 3], "the newer first, cut after");
+        assert_eq!(kept_of(&[(b"", Some(3)), (b"m", None)], &[b"", b"m"]), [3, 9], "one with none, where they met");
+        assert_eq!(kept_of(&[(b"", Some(3)), (b"m", None)], &[b""]), [9], "one with none, as one page");
         let three = [(&b""[..], Some(3)), (b"h", Some(5)), (b"p", Some(7))];
         assert_eq!(kept_of(&three, &[b"", b"h", b"p"]), [3, 5, 7], "where each met");
-        assert_eq!(kept_of(&three, &[b"", b"p"]), [9, 7], "the first two together");
-        assert_eq!(kept_of(&three, &[b"", b"h"]), [3, 9], "the last two together");
-        assert_eq!(kept_of(&three, &[b"", b"d", b"p"]), [9, 9, 7], "the first two cut elsewhere");
-        assert_eq!(kept_of(&three, &[b"", b"h", b"k"]), [3, 9, 9], "the last two cut elsewhere");
+        assert_eq!(kept_of(&three, &[b"", b"p"]), [5, 7], "the first two together");
+        assert_eq!(kept_of(&three, &[b"", b"h"]), [3, 7], "the last two together");
+        assert_eq!(kept_of(&three, &[b"", b"d", b"p"]), [3, 5, 7], "the first two cut elsewhere");
+        assert_eq!(kept_of(&three, &[b"", b"h", b"k"]), [3, 5, 7], "the last two cut elsewhere");
+        let between = [(&b""[..], Some(3)), (b"h", None), (b"p", Some(7))];
+        assert_eq!(kept_of(&between, &[b"", b"d", b"q"]), [3, 9, 7], "one with none between");
     }
 
     /// A file in memory that, once told to, refuses every write and every growth.
