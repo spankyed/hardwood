@@ -1163,6 +1163,8 @@ mod tests {
             holds::the_tree_has_three_levels,
         ];
         assert!(reached.iter().all(|holds| !holds(start)));
-        assert!(!holds::a_range_is_pruned(&EIGHT)(start) && !holds::a_range_under_a_written_entry_is_pruned(&EIGHT)(start));
+        assert!(
+            !holds::a_range_is_pruned(&EIGHT)(start) && !holds::a_range_under_a_written_entry_is_pruned(&EIGHT)(start)
+        );
     }
 }
