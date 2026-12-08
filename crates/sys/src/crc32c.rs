@@ -47,6 +47,8 @@ impl Instruction {
     }
 
     fn crc32c(self, before: u32, input: &[u8]) -> u32 {
+        #[cfg(test)]
+        tests::TAKEN.with(|taken| taken.set(taken.get() + 1));
         // SAFETY: `by_instruction` is sound to call on a processor that has the feature it is built with, and
         // on no other. `self` is an `Instruction`, which only `Instruction::here` makes, and it makes one only
         // where the processor this runs on said it has that feature. A process does not move to another
@@ -108,9 +110,17 @@ fn by_instruction(before: u32, input: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use hardwood_kernel::hash;
 
     use super::{Instruction, crc32c};
+
+    thread_local! {
+        /// How many sums the instruction has taken on this thread, which is this test's: nothing a sum says
+        /// tells which took it.
+        pub(super) static TAKEN: Cell<u64> = const { Cell::new(0) };
+    }
 
     /// Bytes that are the same on every run.
     fn bytes(seed: u64, len: usize) -> Vec<u8> {
@@ -177,9 +187,10 @@ mod tests {
         }
     }
 
-    /// A processor that has the instruction is given it. Nothing a sum says tells which took it, so this asks.
+    /// A processor that has the instruction is asked, and what it has takes every sum. Nothing a sum says tells
+    /// which took it, so the instruction's are counted.
     #[test]
-    fn the_instruction_is_what_takes_it_wherever_the_processor_has_one() {
+    fn the_instruction_takes_every_sum_wherever_the_processor_has_one() {
         #[cfg(target_arch = "aarch64")]
         let has = std::arch::is_aarch64_feature_detected!("crc");
         #[cfg(target_arch = "x86_64")]
@@ -189,6 +200,12 @@ mod tests {
         assert_eq!(Instruction::here().is_some(), has);
         // Every Apple processor of this kind has it, so there the question has one answer.
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        assert!(Instruction::here().is_some());
+        assert!(has);
+
+        let before = TAKEN.with(Cell::get);
+        for input in [&b""[..], b"a", b"eight by", b"a word and more"] {
+            assert_eq!(crc32c(7, input), hash::crc32c(7, input));
+        }
+        assert_eq!(TAKEN.with(Cell::get) - before, if has { 4 } else { 0 });
     }
 }
