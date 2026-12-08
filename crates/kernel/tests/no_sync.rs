@@ -63,6 +63,31 @@ fn an_open_by_a_system_that_syncs_otherwise_than_the_maker_is_refused_and_change
     }
 }
 
+/// Its maker dead and every lock let go, an open of the same mode would recover the database: one of the other mode
+/// is refused before the recovery, and nothing of the database is changed; one of the same mode recovers it.
+#[test]
+fn an_open_of_the_other_mode_is_refused_before_it_would_recover() {
+    for made_syncs in [true, false] {
+        let machine = Machine::new();
+        let maker = process(&machine, made_syncs);
+        let number = maker.number();
+        let mut hold = Hold::make(maker, PAGE, WHICH, LEAST, 1).expect("it is made");
+        hold.transact(|db| db.put(b"t", b"a", b"1").map(|_| ())).expect("it is committed");
+        machine.kill(number);
+        drop(hold);
+        for (lock, process) in machine.held_by_the_dead() {
+            machine.let_go(lock, process);
+        }
+        let before = everything(&machine);
+        let refused = Err(Error::Tree(tree::Error::Store(store::Error::TestNoSync { file_syncs: made_syncs })));
+        assert_eq!(Hold::open(process(&machine, !made_syncs), WHICH, LEAST).map(drop), refused, "{made_syncs}");
+        assert_eq!(everything(&machine), before, "{made_syncs}");
+        let mut other = Hold::open(process(&machine, made_syncs), WHICH, LEAST).expect("it recovers");
+        other.catch_up().expect("it follows");
+        assert_eq!(other.tree().get(At::Newest, b"t", b"a"), Ok(Some(b"1".to_vec())), "{made_syncs}");
+    }
+}
+
 /// A data file a database was to be made in and has not been, empty or grown and all zeros, holds no header to say
 /// how it was made: an open by either system answers as one did before there was a stamp, that there is no
 /// database, and not that it syncs otherwise.

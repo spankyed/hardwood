@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
+use hardwood_format::file::Header;
 use hardwood_format::leaf::{Cell, Part, Writer};
 use hardwood_format::page;
 use hardwood_format::seq::Seq;
@@ -530,4 +531,49 @@ fn a_file_lent_is_synced_when_the_borrower_syncs() {
         File::sync(&mut lent).expect("it is synced");
     }
     assert_eq!(file.asked(Call::Sync).0, synced + 1);
+}
+
+/// A simulated file of a system that does not sync, design.md's `test_no_sync`.
+struct NotSyncing(Sim);
+
+impl File for NotSyncing {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+        self.0.copy_out(at, into)
+    }
+
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+        self.0.write(at, bytes)
+    }
+
+    fn grow(&mut self, len: u64) -> Result<(), Fault> {
+        self.0.grow(len)
+    }
+
+    fn sync(&mut self) -> Result<(), Fault> {
+        Ok(())
+    }
+
+    fn syncs(&self) -> bool {
+        false
+    }
+}
+
+/// A database is made as the file it is made in says it syncs, the file given or lent: a file of a system that
+/// syncs, as a file is unless it says otherwise, and one of a system that does not, each says so in its header.
+#[test]
+fn a_database_s_header_says_whether_the_file_it_was_made_in_syncs() {
+    let syncs = |file: &Sim| Header::from_bytes(&file.bytes()[..Header::BYTES]).map(Header::syncs);
+    assert_eq!(syncs(made().file()), Ok(true), "given");
+    let mut lent = Sim::new();
+    Store::create(&mut lent, PAGE as u32, WHICH).expect("an empty file takes a database");
+    assert_eq!(syncs(&lent), Ok(true), "lent");
+    let given = Store::create(NotSyncing(Sim::new()), PAGE as u32, WHICH).expect("an empty file takes a database");
+    assert_eq!(syncs(&given.file().0), Ok(false), "given, of a system that does not sync");
+    let mut lent = NotSyncing(Sim::new());
+    Store::create(&mut lent, PAGE as u32, WHICH).expect("an empty file takes a database");
+    assert_eq!(syncs(&lent.0), Ok(false), "lent, of a system that does not sync");
 }
