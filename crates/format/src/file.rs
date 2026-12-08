@@ -10,9 +10,15 @@
 //! database until a checksum happened to object. The identity is sixteen bytes the system draws once, when the
 //! file is made, and every journal segment and the lock file carry it too: an open refuses files that disagree.
 //!
+//! It says too whether the system it was made by syncs. One made by a system whose sync returns without writing,
+//! design.md's `test_no_sync`, begins `hardtest` where any other begins `hardwood`: what is committed to it is
+//! durable against a process's death and not a loss of power, and an open by a system that syncs refuses it, as one
+//! that does not refuses a file made to sync. Nothing else of the file is other, and a build that knows no stamp
+//! refuses it as not a data file.
+//!
 //! | bytes | holds |
 //! | --- | --- |
-//! | 0..8 | `hardwood` |
+//! | 0..8 | `hardwood`, or `hardtest` for a file made by a system that does not sync |
 //! | 8..12 | the format version |
 //! | 12..16 | the page size |
 //! | 16..32 | which database this is |
@@ -24,11 +30,15 @@ use crate::{Malformed, VERSION, first, u32_at};
 /// What a data file begins with.
 pub const MAGIC: [u8; 8] = *b"hardwood";
 
+/// What a data file made by a system that does not sync begins with instead.
+pub const TEST_NO_SYNC: [u8; 8] = *b"hardtest";
+
 /// The data file's header.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Header {
     page_size: u32,
     database: Database,
+    syncs: bool,
 }
 
 /// Which database a file is of: sixteen bytes drawn once, by the system, when the database is made.
@@ -48,7 +58,7 @@ impl Header {
     /// [`Malformed::PageSize`] unless it is a power of two from 4 KiB to 64 KiB.
     pub fn new(page_size: u32, database: Database) -> Result<Header, Malformed> {
         if page_size.is_power_of_two() && (4096..=65536).contains(&page_size) {
-            Ok(Header { page_size, database })
+            Ok(Header { page_size, database, syncs: true })
         } else {
             Err(Malformed::PageSize(page_size))
         }
@@ -66,11 +76,23 @@ impl Header {
         self.database
     }
 
+    /// Whether the system the file was made by syncs.
+    #[must_use]
+    pub fn syncs(self) -> bool {
+        self.syncs
+    }
+
+    /// The same, of a file made by a system that syncs or one that does not.
+    #[must_use]
+    pub fn made_by(self, syncs: bool) -> Header {
+        Header { syncs, ..self }
+    }
+
     /// As it is stored.
     #[must_use]
     pub fn to_bytes(self) -> [u8; Header::BYTES] {
         let mut bytes = [0; Header::BYTES];
-        bytes[..8].copy_from_slice(&MAGIC);
+        bytes[..8].copy_from_slice(if self.syncs { &MAGIC } else { &TEST_NO_SYNC });
         bytes[8..12].copy_from_slice(&VERSION.to_le_bytes());
         bytes[12..16].copy_from_slice(&self.page_size.to_le_bytes());
         bytes[16..32].copy_from_slice(&self.database);
@@ -88,9 +110,11 @@ impl Header {
     /// since its header is whole.
     pub fn from_bytes(bytes: &[u8]) -> Result<Header, Malformed> {
         let bytes = first::<{ Header::BYTES }>(bytes)?;
-        if bytes[..8] != MAGIC {
-            return Err(Malformed::NotADataFile);
-        }
+        let syncs = match &bytes[..8] {
+            magic if *magic == MAGIC => true,
+            magic if *magic == TEST_NO_SYNC => false,
+            _ => return Err(Malformed::NotADataFile),
+        };
         let (carried, computed) = (u32_at(bytes, 32), crc32c(0, &bytes[..32]));
         if carried != computed {
             return Err(Malformed::Checksum { carried, computed });
@@ -99,7 +123,7 @@ impl Header {
             VERSION => {
                 let mut database = [0; 16];
                 database.copy_from_slice(&bytes[16..32]);
-                Header::new(u32_at(bytes, 12), database)
+                Header::new(u32_at(bytes, 12), database).map(|header| header.made_by(syncs))
             }
             other => Err(Malformed::UnknownVersion(other)),
         }
@@ -135,6 +159,20 @@ mod tests {
         let mut page = [0; 64];
         page[..36].copy_from_slice(&GOLDEN);
         assert_eq!(Header::from_bytes(&page), Ok(header));
+    }
+
+    /// The same file made by a system that does not sync: its first eight bytes and its checksum are other.
+    #[test]
+    fn the_bytes_of_a_header_of_a_file_made_by_a_system_that_does_not_sync() {
+        let mut golden = GOLDEN;
+        golden[..8].copy_from_slice(b"hardtest");
+        golden[32..].copy_from_slice(&[0x15, 0x05, 0xF3, 0x1E]);
+        let header = Header::new(Header::PAGE, WHICH).expect("4 KiB is a page size").made_by(false);
+        assert_eq!(header.to_bytes(), golden);
+        assert_eq!(Header::from_bytes(&golden), Ok(header));
+        assert_eq!((header.syncs(), header.page_size(), header.database()), (false, 4096, WHICH));
+        assert_eq!(Header::from_bytes(&GOLDEN).map(Header::syncs), Ok(true));
+        assert_eq!(header.made_by(true).to_bytes(), GOLDEN);
     }
 
     #[test]

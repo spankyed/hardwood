@@ -420,3 +420,18 @@ fn a_file_that_cannot_be_forgotten_yet_is_left_and_a_directory_refused() {
     drop(one);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A directory opened without sync puts nothing on the medium when it is asked to sync itself: asked once the
+/// directory is gone, it answers as though it had, where one that syncs opens the directory to sync it and is refused.
+#[cfg(unix)]
+#[test]
+fn a_directory_opened_without_sync_syncs_nothing() {
+    for syncs in [true, false] {
+        let dir = fresh(if syncs { "syncs" } else { "syncs-not" });
+        let opened = Directory::open(&dir).expect("there");
+        let mut system = if syncs { opened } else { opened.without_sync() };
+        assert_eq!(system.sync_directory(), Ok(()), "{syncs}: it is there");
+        std::fs::remove_dir_all(&dir).expect("it is removed");
+        assert_eq!(system.sync_directory().is_ok(), !syncs, "{syncs}: it is gone");
+    }
+}

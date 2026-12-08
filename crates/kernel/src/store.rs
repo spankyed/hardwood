@@ -85,6 +85,13 @@ pub enum Error {
     },
     /// A page was found that is not to be believed, and nothing more is read or written.
     Poisoned,
+    /// The database was made by a system that syncs and is opened by one that does not, or the other way: whether
+    /// it syncs, design.md's `test_no_sync`, is chosen when a database is made. Nothing was read but the data file's
+    /// header, and nothing written.
+    TestNoSync {
+        /// Whether the system the database was made by syncs.
+        file_syncs: bool,
+    },
 }
 
 impl From<Fault> for Error {
@@ -156,9 +163,10 @@ impl<F: File> Store<F> {
     /// # Errors
     ///
     /// [`Error::NotEmpty`] if the file's first page holds anything, [`Error::NotADatabase`] if `page_size` is not
-    /// one, and [`Error::System`] if the system refused: it is then made again, and comes out the same.
+    /// one, and [`Error::System`] if the system refused: it is then made again, and comes out the same. Its header
+    /// says whether the file syncs ([`File::syncs`]).
     pub fn create(mut file: F, page_size: u32, database: Database) -> Result<Store<F>, Error> {
-        let header = file::Header::new(page_size, database).map_err(Error::NotADatabase)?;
+        let header = file::Header::new(page_size, database).map_err(Error::NotADatabase)?.made_by(file.syncs());
         let mut first = vec![0; (file.len().min(u64::from(page_size))) as usize];
         file.copy_out(0, &mut first)?;
         if !is_zeros(&first) {
@@ -198,6 +206,23 @@ impl<F: File> Store<F> {
         let room = file.len() / u64::from(page);
         // Every page the file has may be a tree's: which are is the journal's to say.
         Ok(Store::over(file, header, room, room))
+    }
+
+    /// Whether the database `file` holds was made by a system that syncs as `file`'s does ([`File::syncs`]), read
+    /// from its header alone, before anything else of the database is read or written. Of a file that holds no
+    /// database, or none this build reads, nothing is said: an open refuses it for what it is.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TestNoSync`] if it was not; [`Error::System`] if the system refused.
+    pub fn syncs_as_made(file: &F) -> Result<(), Error> {
+        let mut bytes = [0; file::Header::BYTES];
+        let has = file.len().min(bytes.len() as u64) as usize;
+        file.copy_out(0, &mut bytes[..has])?;
+        match file::Header::from_bytes(&bytes[..has]) {
+            Ok(header) if header.syncs() != file.syncs() => Err(Error::TestNoSync { file_syncs: header.syncs() }),
+            _ => Ok(()),
+        }
     }
 
     fn over(file: F, header: file::Header, room: u64, next: u64) -> Store<F> {
