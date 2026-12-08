@@ -6,10 +6,10 @@ use std::cell::Cell;
 
 use hardwood_format::journal::Kind;
 use hardwood_format::seq::Seq;
-use hardwood_kernel::commit::Hold;
+use hardwood_kernel::commit::{Error, Hold};
 use hardwood_kernel::journal::{Journal, LEAST};
 use hardwood_kernel::system::{Lock, System};
-use hardwood_kernel::tree::At;
+use hardwood_kernel::tree::{self, At};
 use hardwood_sim::machine::{Machine, Process};
 
 use crate::hooked::{Call, Hooked};
@@ -180,4 +180,40 @@ fn what_is_left_of_a_commit_the_journal_begins_inside_is_not_kept() {
     trims(&mut hold);
     assert_eq!(first_kept(&machine), ends);
     assert!(hold.changes(cut).expect("read").is_some(), "the other's are there");
+}
+
+/// A cursor ended is kept for no longer: the journal is kept from the oldest cursor left, and the commits after the
+/// ended one are no longer all there.
+#[test]
+fn an_ended_cursor_is_kept_for_no_longer() {
+    let (machine, mut hold) = made();
+    let commits: Vec<Seq> = (0..6).map(|n| large(&mut hold, n)).collect();
+    for (name, seq) in [(b"one", commits[1]), (b"two", commits[4])] {
+        hold.transact(|db| db.advance(name, None, seq)).expect("it is committed");
+    }
+    hold.transact(|db| db.end_cursor(b"one", commits[1])).expect("it is committed");
+    let kept = segment_of(&machine, commits[4]);
+    trims(&mut hold);
+    assert_eq!(first_kept(&machine), kept);
+    assert_eq!(hold.changes(commits[1]).expect("read"), None);
+}
+
+/// An end is moved from where its consumer read the cursor, as an advance is: from anywhere else, or where there is
+/// no cursor, it is refused and nothing changes; once ended, a consumer of the name begins again with none.
+#[test]
+fn an_end_from_where_the_cursor_is_not_is_refused() {
+    let (_machine, mut hold) = made();
+    let commits: Vec<Seq> = (0..3).map(|n| large(&mut hold, n)).collect();
+    hold.transact(|db| db.advance(b"one", None, commits[1])).expect("it is committed");
+    let moved = || Err(Error::Tree(tree::Error::CursorMoved));
+    for (name, after) in [(b"one", commits[0]), (b"one", commits[2]), (b"two", commits[1])] {
+        assert_eq!(hold.transact(|db| db.end_cursor(name, after)).map(|_| ()), moved());
+    }
+    let cursors = |hold: &mut Hold<Process>| hold.transact(|db| db.cursors(At::Writing)).expect("read").0;
+    assert_eq!(cursors(&mut hold), vec![(b"one".to_vec(), commits[1])]);
+    hold.transact(|db| db.end_cursor(b"one", commits[1])).expect("it is committed");
+    assert_eq!(cursors(&mut hold), vec![]);
+    assert_eq!(hold.transact(|db| db.end_cursor(b"one", commits[1])).map(|_| ()), moved());
+    hold.transact(|db| db.advance(b"one", None, commits[2])).expect("it begins again");
+    assert_eq!(cursors(&mut hold), vec![(b"one".to_vec(), commits[2])]);
 }
