@@ -58,6 +58,10 @@ crates/kernel/src/commit.rs: replace += with *= in Hold<S>::sealed
     why: Timeout: the place read from starts at nothing and stays there, so the loop reads the first piece for
     ever, and every check that seals a value hangs. Caught in effect; listed because a hang is not a failure.
 
+crates/kernel/src/commit.rs: replace < with <= in Hold<S>::durable
+    why: Equivalent. A process with no write open catches up where the commit asked of is of the session's own
+    epoch too, and that epoch's commits are answered by the durable number alone, which catching up does not move.
+
 crates/kernel/src/commit.rs: replace < with <= in Hold<S>::give_back_if
     why: A cost. It parts from `<` only where the free pages that end what was given out begin where the file ends
     already, as a giving back that cut it there leaves it until a write grows it again. The system is then asked to
@@ -72,6 +76,11 @@ crates/kernel/src/commit.rs: replace << with >>
     the end of the value. The checks that seal a staged value hang. That is caught in effect; it is listed because a
     hang is not a failure.
 
+crates/kernel/src/commit.rs: replace > with >= in Hold<S>::close (x2)
+    why: Equivalent, both. Where the newest commit is checkpointed already, a checkpoint writes the copy again and
+    returns at its sync, which has nothing to do, since a checkpoint is of a durable commit: no record is appended.
+    Where it is durable already, the sync has nothing to do. A cost.
+
 crates/kernel/src/commit.rs: replace > with >= in Hold<S>::joined
     why: Equivalent. They part only where the epoch being begun is the committed number's own, and the first number
     of that epoch is then no later than the next number, a later place of it or the first of the epoch after: the
@@ -80,6 +89,38 @@ crates/kernel/src/commit.rs: replace > with >= in Hold<S>::joined
 crates/kernel/src/commit.rs: replace Hold<S>::room -> Result<(), Error> with Ok(())
     why: Timeout: a load told there is no room is given none, so `load` asks again for ever, and every check that
     loads past its first lease hangs. Caught in effect; listed because a hang is not a failure.
+
+crates/kernel/src/journal.rs: replace + with * in Journal<F>::write
+    why: Equivalent. The furthest byte this process wrote is said further on in its segment, and a give-up zeroes
+    to that or the segment's end: past the tail are zeros wherever no write was cut short, and a cut one is zeroed
+    at open. A cost.
+
+crates/kernel/src/journal.rs: replace - with + in zero
+    why: Equivalent where `File::punch` keeps its word. The punch asked is past the end of what is zeroed, and past
+    the file's end too, since the whole blocks end before the file does: refused with nothing done, and the zeros are
+    written instead, over the bytes asked. The same mutant in that write is caught.
+
+crates/kernel/src/journal.rs: replace - with / in Journal<F>::cut_past
+    why: A cost, or a timeout. The pieces looked at are the end over the place, fewer bytes as it goes on and one at
+    a time past half way: the same bytes are looked at, a megabyte in up to half a million reads.
+
+crates/kernel/src/journal.rs: replace < with <= in Journal<F>::cut_past
+    why: Timeout: where the looking reaches its end the piece is of no bytes, so the place does not move on and the
+    loop never ends.
+
+crates/kernel/src/journal.rs: replace < with <= in Journal<F>::give_up
+    why: Equivalent. Where what was given up in a segment is nothing, a zeroing of no bytes is done, and the segment
+    is synced as the process closes though nothing in it changed. A cost.
+
+crates/kernel/src/journal.rs: replace < with <= in Journal<F>::zero_past
+    why: As in `give_up`: a segment that ends where the tail is has no bytes zeroed, and is synced at close.
+
+crates/kernel/src/journal.rs: replace < with <= in write_zeros
+    why: Timeout: once all is written the write is of no bytes, so the place does not move on and the loop never
+    ends.
+
+crates/kernel/src/journal.rs: replace > with >= in zero
+    why: Equivalent. Where no whole block lies within what is zeroed the punch is of no bytes, which does nothing.
 
 crates/kernel/src/lockfile.rs: replace | with ^ in LockFile<S>::lease
     why: The entry is the first whose bit is not set (`trailing_ones`), so its bit and `leased` share none and `|` and
@@ -194,16 +235,9 @@ crates/kernel/src/tree.rs: delete match arm Value::Here(bytes) in Db<F>::summary
     of none, which is what `Summary::of` makes with no field to read; of one that keeps one it is read, which for a
     value in a cell is its bytes, cloned.
 
-crates/kernel/src/tree.rs: replace != with == in Db<F>::write_tree
-    why: Changes only `swapped`, the commit a tree's root was last put in place whole, which is written and which
-    nothing reads until `changed_since` at stage 3 (docs/plan.md, Owed). It is held there.
-
 crates/kernel/src/tree.rs: replace && with || in Db<F>::settle
     why: A cost. Above the leaves' parents the children are then gone down into though none is a branch in memory,
     each of which answers at once; the branch's entries are copied where they need not be.
-
-crates/kernel/src/tree.rs: replace && with || in Db<F>::write_tree
-    why: As the one before it: only `swapped` changes, and nothing reads it until stage 3.
 
 crates/kernel/src/tree.rs: replace * with + in Db<F>::did
     why: A cost. What a write has is then counted each time a page is brought, and not an eighth of the bound: a walk
@@ -217,6 +251,10 @@ crates/kernel/src/tree.rs: replace * with / in Value::in_memory
     doubling of its length (format/src/head.rs), so a few hundred bytes at most. Only when a write spills moves, by
     less than a page a value, and no answer changes.
 
+crates/kernel/src/tree.rs: replace + with * in Db<F>::search (x2)
+    why: Timeout. `low * ...` is nothing from the start and stays there, and `middle * 1` does not move `low` past
+    the middle: either way the loop never narrows to an end.
+
 crates/kernel/src/tree.rs: replace + with * in Db<F>::settle
     why: A cost. A branch that had another joined to it is settled again as if it were not the end of the tree when
     it is, so the tree's last leaf may be joined to the one before it once: a leaf read and written again.
@@ -229,33 +267,19 @@ crates/kernel/src/tree.rs: replace + with * in Db<F>::write_leaves (x2)
     why: One is equivalent: a leaf is begun with no row and the loop then adds the first, where it was begun with
     one. The other is a timeout: the count of rows in the leaf does not rise, so the packing never ends.
 
-crates/kernel/src/tree.rs: replace + with * in evened
-    why: A cost. The cut between the last two pages falls one thing earlier, so one page is a row fuller and the
-    other a row emptier, or the two are left as they were packed. account.rs holds how full pages are within a
-    band this stays in.
-
 crates/kernel/src/tree.rs: replace += with *= in Db<F>::cut
     why: Timeout: the place in the branch does not move on, so the loop over its entries never ends.
 
-crates/kernel/src/tree.rs: replace += with *= in Db<F>::reopened
-    why: Timeout: where a value with no head is read again to be appended to, the place read from stays at zero, so
-    the loop over its whole pages never ends.
-
 crates/kernel/src/tree.rs: replace += with *= in Db<F>::settle
     why: Timeout: the place among the entries does not move on past one that is not small, so the loop never ends.
-
-crates/kernel/src/tree.rs: replace - with + in Db<F>::changed_under
-    why: Equivalent. The level given a child is read only if its stamp is after `since` and its interval stamp is
-    not, and below a root no child is so: a page is written with both stamps its commit's, and an entry's interval
-    only moves on after that. A child that is newer is answered by its interval before its level is used.
 
 crates/kernel/src/tree.rs: replace - with + in Db<F>::refence_if (x2)
     why: Equivalent. The two are the level a child is read at to be written again, both where the root gives way and
     where a branch is first anew. Nothing is read so below level 3, so the child is a branch, and `load` holds a
     branch page to no level but that it is 2 or more: one above reads the same branch.
 
-crates/kernel/src/tree.rs: replace - with / in Db<F>::changed_under
-    why: As `- with +` there: `level / 1` is the parent's level, and the level given a child is never read.
+crates/kernel/src/tree.rs: replace - with + in Db<F>::search
+    why: Timeout: the middle is past the half that is left, and the range searched does not narrow.
 
 crates/kernel/src/tree.rs: replace - with / in Db<F>::refence_if (x2)
     why: As `- with +` there: `level / 1` is the parent's level, one above the child's, and the same branch is read.
@@ -271,6 +295,9 @@ crates/kernel/src/tree.rs: replace < with <= in Db<F>::leaves
     why: Equivalent. Where the pages kept of a run are all of it, the mutant frees a run of no pages after it, and
     a queue takes nothing of no pages (`Space::queue`).
 
+crates/kernel/src/tree.rs: replace < with <= in Db<F>::search
+    why: Timeout: with nothing left between them the middle is where the search ends, asked again for ever.
+
 crates/kernel/src/tree.rs: replace < with <= in evened
     why: Equivalent. The cut can fall at the very end only if the last thing weighs more than half of two pages,
     and nothing a cell or an entry may hold is that large.
@@ -279,8 +306,13 @@ crates/kernel/src/tree.rs: replace <impl core::fmt::Debug for Grown>::fmt -> cor
     why: What a `Db` prints of a value appended to, which its derived `Debug` reaches through the write that is open.
     It is for whoever reads it, and nothing holds it to a form.
 
-crates/kernel/src/tree.rs: replace > with >= in Db<F>::changed_under
-    why: Equivalent. The two part only at the entry a range with an included end begins in. Its separator is not
+crates/kernel/src/tree.rs: replace > with >= in Db<F>::append
+    why: Equivalent. A value exactly a record's worth is appended as one chunk, the chunk the whole of it, within a
+    mark set and let go: what is done is the same.
+
+crates/kernel/src/tree.rs: replace > with >= in Db<F>::changed_under (x2)
+    why: Equivalent, both: `at > first` of a range with an included end, and of one with an excluded end. Each
+    parts from `>` only at the entry the range begins in. Its separator is not
     past the range's start, or it is a branch's fence: empty down the leftmost spine, and otherwise the separator its
     parent has for it, which the parent did not find past the range. So it is past the end only of a range that ends
     before it begins, which holds no key, and no is as true of that as yes.
@@ -308,6 +340,9 @@ crates/kernel/src/tree/load.rs: replace > with >= in Load::extents
     why: Equivalent. A load says its extents only once `loaded` has written its last leaf or its branches into the
     extent it is filling, so that extent has a page filled; and one given and filled with nothing is dropped when the
     next is given.
+
+crates/kernel/src/tree/load.rs: replace Db<F>::room_inside -> Result<(), Error> with Ok(())
+    why: Timeout: a load inside a write that needs room is given none, and asks again for ever.
 
 # Not yet entries: survivors of runs narrowed to a file or a pattern, which `mutants/missed.txt` does not hold, since
 # it is the last whole run's alone. Each is entered as it stands here once a whole run misses it, and dropped if that

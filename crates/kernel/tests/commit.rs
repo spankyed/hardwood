@@ -462,3 +462,29 @@ fn a_write_held_open_and_abandoned_is_mended_by_the_next_writer() {
     assert_eq!((get(&mut other, b"a"), get(&mut other, b"b")), (None, Some(b"2".to_vec())));
     assert_eq!(one.catch_up(), Ok(made));
 }
+
+/// A process that wrote closes with what was committed checkpointed and durable.
+#[test]
+fn a_process_that_wrote_closes_with_its_commits_checkpointed_and_durable() {
+    let machine = Machine::new();
+    let mut one = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    one.transact(|db| db.put(b"t", b"a", b"1")).expect("it is committed");
+    let committed = one.lock_file().committed();
+    assert!(one.lock_file().checkpoints().0 < committed, "not checkpointed yet");
+    one.close(true);
+    assert_eq!((one.lock_file().checkpoints().0, one.lock_file().durable()), (committed, committed));
+}
+
+/// A process that wrote nothing takes no checkpoint as it closes, of what another committed; it makes it durable.
+#[test]
+fn a_process_that_wrote_nothing_closes_with_no_checkpoint_taken() {
+    let machine = Machine::new();
+    let mut one = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let mut other = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+    one.transact(|db| db.put(b"t", b"a", b"1")).expect("it is committed");
+    let (committed, checkpointed) = (one.lock_file().committed(), one.lock_file().checkpoints().0);
+    assert!(checkpointed < committed, "not checkpointed yet");
+    other.catch_up().expect("it follows");
+    other.close(false);
+    assert_eq!((other.lock_file().checkpoints().0, other.lock_file().durable()), (checkpointed, committed));
+}

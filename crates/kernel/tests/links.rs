@@ -404,3 +404,22 @@ fn what_a_write_links_and_does_not_keep_is_free() {
         }
     }
 }
+
+/// Values that lie side by side, each in a lease of its own, are linked in one write, the later of the two first:
+/// one that ends where the other begins is not over it.
+#[test]
+fn values_that_lie_side_by_side_are_linked_in_one_write() {
+    let machine = Machine::new();
+    let mut one = made(&machine);
+    let (first, second) = (3 * PAGE as usize, 2 * PAGE as usize + 10);
+    let (_, earlier) = staged(&mut one, 1, first);
+    let (_, later) = staged(&mut one, 2, second);
+    assert_eq!(later.page.get(), earlier.page.get() + 3, "leased one after the other");
+    let linked = one.transact(|db| {
+        db.link(b"v", b"later", later)?;
+        db.link(b"v", b"earlier", earlier).map(|_| ())
+    });
+    assert!(linked.is_ok(), "{linked:?}");
+    assert_eq!(read(&mut one, b"earlier"), Some(value(1, first)));
+    assert_eq!(read(&mut one, b"later"), Some(value(2, second)));
+}

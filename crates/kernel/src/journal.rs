@@ -843,3 +843,85 @@ impl<F: File> Reading<'_, F> {
         (self.at, self.follows)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::{BLOCK, ZEROS, zero};
+    use crate::system::{Fault, File};
+
+    /// Bytes written in place, never longer or shorter, by a system that punches holes or one that refuses to.
+    struct Written {
+        bytes: Vec<u8>,
+        punches: bool,
+    }
+
+    impl File for Written {
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+            if let Some(fault) = Fault::past_the_end(at, into.len(), self.len()) {
+                return Err(fault);
+            }
+            into.copy_from_slice(&self.bytes[at as usize..at as usize + into.len()]);
+            Ok(())
+        }
+
+        fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+            if let Some(fault) = Fault::past_the_end(at, bytes.len(), self.len()) {
+                return Err(fault);
+            }
+            self.bytes[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+
+        fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
+            if !self.punches {
+                return Err(Fault::Io(95));
+            }
+            if at.checked_add(len).is_none_or(|end| end > self.len()) {
+                return Err(Fault::PastTheEnd { at, len, file: self.len() });
+            }
+            self.bytes[at as usize..(at + len) as usize].fill(0);
+            Ok(())
+        }
+
+        fn grow(&mut self, _: u64) -> Result<(), Fault> {
+            Err(Fault::Full)
+        }
+
+        fn sync(&mut self) -> Result<(), Fault> {
+            Ok(())
+        }
+    }
+
+    /// Zeroing makes the bytes asked for zeros and leaves every other as it was, whether the system punches holes or
+    /// zeros are written in their place: from and to the middle of a block, a block's edge and the file's ends, within
+    /// a block and over many, and over more than one write of zeros.
+    #[test]
+    fn zeroing_makes_zeros_of_what_is_asked_and_of_nothing_else() {
+        let size = 2 * ZEROS.len() as u64 + 3 * BLOCK + 123;
+        let edge = ZEROS.len() as u64;
+        // From the furthest in: one that starts at nothing comes last.
+        let ats = [70_001, edge + 1, edge, edge - 1, BLOCK + 1, BLOCK, BLOCK - 1, 1, 0];
+        let lens = [0, 1, 100, BLOCK - 1, BLOCK, BLOCK + 1, 2 * BLOCK, edge, edge + 1, 70_000, 140_000];
+        for punches in [false, true] {
+            for at in ats {
+                for len in lens.into_iter().chain([size - at]).filter(|len| at + len <= size) {
+                    let mut file = Written { bytes: alloc::vec![0xaa; size as usize], punches };
+                    assert_eq!(zero(&mut file, at, len), Ok(()), "{at} for {len}, punches {punches}");
+                    let (at, end) = (at as usize, (at + len) as usize);
+                    let wrong = file
+                        .bytes
+                        .iter()
+                        .enumerate()
+                        .position(|(n, byte)| *byte != if (at..end).contains(&n) { 0 } else { 0xaa });
+                    assert_eq!(wrong, None, "{at} for {len}, punches {punches}");
+                }
+            }
+        }
+    }
+}
