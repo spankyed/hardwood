@@ -937,7 +937,7 @@ fn answered_by_syncs_alone(seed: u64, asked: &mut [u64; 3]) {
             syncs += 1;
             answer = asker.durable(seq).expect("it is answered");
         }
-        let there = rows.contains_key(&key.to_be_bytes().to_vec());
+        let there = rows.contains_key(key.to_be_bytes().as_slice());
         assert_eq!(answer == Durability::Durable, there, "seed {seed}: {seq:?} answered {answer:?}");
         assert!(!durable || there, "seed {seed}: {seq:?} was answered durable and is lost");
         asked[usize::from(there)] += 1;
