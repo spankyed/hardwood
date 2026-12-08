@@ -84,7 +84,7 @@ pub const LAYERS: &[Layer] = &[
         package: "hardwood-measure",
         sees: Sees::Std,
         unsafe_code: true,
-        deps: &["libc", "lmdb-master-sys", "zstd"],
+        deps: &["hardwood", "libc", "lmdb-master-sys", "zstd"],
         dev: &[],
     },
     Layer {
