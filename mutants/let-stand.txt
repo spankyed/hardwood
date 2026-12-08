@@ -179,10 +179,13 @@ crates/kernel/src/tree.rs: replace | with ^ in Summary::field
 # added after it.
 #
 # crates/sys/src/lib.rs: replace <impl system::File for Handle>::sync -> Result<(), Fault> with Ok(())
-# crates/sys/src/lib.rs: replace <impl System for Directory>::sync_directory -> Result<(), Fault> with Ok(())
-#     why: What a sync does shows only once the machine has stopped before the system wrote what it held, which no
-#     check in a running process sees: a read after it is answered from the system's cache either way. The replay of a
-#     crash at the level of blocks, which would, is owed (`docs/plan.md`, What is not in the tier yet).
+# crates/sys/src/lib.rs: delete ! in <impl system::File for Handle>::sync
+#     why: What a sync of a file does shows only once the machine has stopped before the system wrote what it held,
+#     which no check in a running process sees: a read after it is answered from the system's cache either way. The
+#     replay of a crash at the level of blocks, which would, is owed (`docs/plan.md`, What is not in the tier yet).
+#     `test_no_sync`'s guard is one: a file of a directory opened without sync that syncs after all, or one that
+#     syncs that does not. A sync of the directory is seen, as one that is gone is refused
+#     (`a_directory_opened_without_sync_syncs_nothing`, on Unix).
 #
 # crates/sys/src/lib.rs: replace match guard error.kind() == io::ErrorKind::AlreadyExists with false in Directory::open
 #     why: The file it is refused is a starter's still unnamed under the number just drawn: two draws alike, a chance
