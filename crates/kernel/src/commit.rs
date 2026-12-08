@@ -557,10 +557,13 @@ impl<S: System> Hold<S> {
     /// replayed is not what it says; what [`Hold::join`] answers; and what the system refuses.
     pub fn open(mut system: S, database: Database, segment: u64) -> Result<Hold<S>, Error> {
         system.lock(Lock::Recovery, How::Exclusive, true)?;
-        let parts = Self::anybody(&mut system).and_then(|anybody| match anybody {
-            true => Self::joined(&mut system, database, segment, 1).map(|parts| (parts, None)),
-            false => Self::recovered(&mut system, database, segment),
-        });
+        let parts =
+            Self::syncs_as_made(&mut system).and_then(|()| Self::anybody(&mut system)).and_then(
+                |anybody| match anybody {
+                    true => Self::joined(&mut system, database, segment, 1).map(|parts| (parts, None)),
+                    false => Self::recovered(&mut system, database, segment),
+                },
+            );
         let ((lock, journal, tree, epoch, opened_after), restored) = match parts {
             Ok(parts) => parts,
             Err(refused) => {
@@ -609,6 +612,13 @@ impl<S: System> Hold<S> {
         }
     }
 
+    /// Whether the system syncs as the one the database was made by did, asked before anything else of the database
+    /// is read or written: a database made by a system that does not sync, design.md's `test_no_sync`, is opened only
+    /// by one that does not, and the other way ([`store::Error::TestNoSync`]).
+    fn syncs_as_made(system: &mut S) -> Result<(), Error> {
+        Ok(store::Store::syncs_as_made(&system.data()?).map_err(tree::Error::Store)?)
+    }
+
     /// Whether any other process has the database open: one whose own lock, tried shared and without waiting, is
     /// refused. One whose lock is given is gone, and its file is tidied away.
     fn anybody(system: &mut S) -> Result<bool, Error> {
@@ -631,6 +641,7 @@ impl<S: System> Hold<S> {
     ///
     /// [`Error::NotLaidOut`], and what the system, the tree and the journal refuse.
     pub fn join(mut system: S, database: Database, segment: u64, epoch: u32) -> Result<Hold<S>, Error> {
+        Self::syncs_as_made(&mut system)?;
         let (lock, journal, tree, epoch, opened_after) = Self::joined(&mut system, database, segment, epoch)?;
         system.lock(Lock::Own, How::Exclusive, true)?;
         let attached = lock.generation().number;
