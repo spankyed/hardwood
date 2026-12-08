@@ -208,6 +208,7 @@ impl From<commit::Error> for Error {
             commit::Error::TooLarge => Error::TooLarge,
             commit::Error::Expired => Error::Expired,
             commit::Error::Poisoned => Error::Poisoned,
+            commit::Error::Changed => Error::Changed,
             error => Error::Other(Refused(error)),
         }
     }
@@ -877,42 +878,12 @@ impl Unit<'_> {
             Is::Ended => return Err(Error::from(tree::Error::NoWrite)),
             Is::Reading { .. } => {}
         }
-        let Is::Reading { mut reader, marks } = core::mem::replace(&mut self.is, Is::Ended) else {
+        let Is::Reading { reader, marks } = core::mem::replace(&mut self.is, Is::Ended) else {
             unreachable!("a unit reading was matched")
         };
-        let mut hold = self.db.inner.hold.borrow_mut();
-        if let Err(refused) = hold.begin() {
-            return Err(match refused {
-                // A recovery to be run expires its snapshot, as one since the unit began does. The next call mends it.
-                commit::Error::Poisoned => Error::Expired,
-                refused => refused.into(),
-            });
-        }
-        // What it read was of its snapshot only if the slot holds it still; with the writer held, no look expires it
-        // after this.
-        let read = match reader.read(|tree| Ok(tree.tracked().unwrap_or_default())) {
-            Ok(read) => read,
-            Err(refused) => {
-                let _ = hold.give_up();
-                return Err(refused.into());
-            }
-        };
-        let since = reader.seq();
-        drop(reader);
-        let changed = match hold.changes(since) {
-            Ok(Some(commits)) => Ok(commits.iter().any(|(_, changed)| read.meets(changed))),
-            Ok(None) => changed_by_stamps(hold.tree(), &read, since),
-            Err(refused) => Err(refused.into()),
-        };
-        let refused = match changed {
-            Ok(false) => (0..marks).try_for_each(|_| hold.tree().savepoint().map(|_| ())).err().map(Error::from),
-            Ok(true) => Some(Error::Changed),
-            Err(refused) => Some(refused),
-        };
-        if let Some(refused) = refused {
-            let _ = hold.give_up();
-            return Err(refused);
-        }
+        // The kernel checks what it read against the commits since, and gives the write up if it refuses: a recovery
+        // to be run expires its snapshot as one since the unit began does, and the next call mends it.
+        self.db.inner.hold.borrow_mut().begin_from(*reader, marks)?;
         self.is = Is::Writing;
         Ok(())
     }
@@ -939,36 +910,6 @@ impl Drop for Unit<'_> {
             }
         }
     }
-}
-
-/// Whether the stamps say a commit after `since` may have changed what `read` holds: each range of each tree it read,
-/// and of a name it read whose tree's keys it did not, the whole tree. A read of the names in a range has no stamp,
-/// and is answered changed.
-fn changed_by_stamps(tree: &mut Tree<Handle>, read: &Ranges, since: Seq) -> Result<bool, Error> {
-    let trees: Vec<&[u8]> = read.of_trees().map(|(name, _)| name).collect();
-    for (name, ranges) in read.of_trees() {
-        for range in ranges {
-            match tree.changed_since(At::Newest, name, range, since) {
-                Ok(false) => {}
-                Ok(true) | Err(tree::Error::NoSuchTree) => return Ok(true),
-                Err(refused) => return Err(refused.into()),
-            }
-        }
-    }
-    for names in read.of_catalog() {
-        // A tree whose keys were read is answered by them: its root says when it was made, swapped or named again,
-        // and its name's entry, which every commit that changes it writes, would be changed by any key.
-        if let (Bound::Included(name), Bound::Included(end)) = names
-            && name == end
-            && trees.contains(&name.as_slice())
-        {
-            continue;
-        }
-        if tree.names_changed_since(At::Newest, names, since)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// A database, as this thread has it open.
@@ -1738,12 +1679,13 @@ mod tests {
         let damaged = |why| tree::Error::Store(store::Error::NotADatabase(why));
         let found = |error: store::Error| Error::Damaged(Refused(commit::Error::Tree(tree::Error::Store(error))));
         let ragged = store::Error::Ragged { file: 5, page: 4096 };
-        let told: [(commit::Error, Error); 19] = [
+        let told: [(commit::Error, Error); 20] = [
             (commit::Error::Unknown, Error::Unknown),
             (commit::Error::NoLease, Error::NoLease),
             (commit::Error::TooLarge, Error::TooLarge),
             (commit::Error::Expired, Error::Expired),
             (commit::Error::Poisoned, Error::Poisoned),
+            (commit::Error::Changed, Error::Changed),
             (commit::Error::Tree(tree::Error::WriteOpen), Error::WriteOpen),
             (commit::Error::Tree(tree::Error::TreeThere), Error::TreeThere),
             (commit::Error::Tree(tree::Error::OutOfOrder), Error::OutOfOrder),
