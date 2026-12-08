@@ -1,7 +1,7 @@
 //! The data file read through a map (`crates/sys/src/mapped.rs`): what another open grows it with is read, what
 //! another cuts off is answered as past the end and not a fault that ends the process, and a fault anywhere but the
-//! copy is the system's as it was, a stack that overflows included, or goes to the handler that was there before, of
-//! either kind.
+//! copy, or a signal sent, is the system's as it was, a stack that overflows included, or goes to the handler that was
+//! there before for it, of either kind.
 
 #![cfg(all(unix, target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
@@ -112,7 +112,12 @@ extern "C" fn told(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_v
 
 /// `handler` put for both signals a fault is, with `flags`.
 fn put(handler: libc::sighandler_t, flags: libc::c_int) {
-    for signal in [libc::SIGBUS, libc::SIGSEGV] {
+    put_for(&[libc::SIGBUS, libc::SIGSEGV], handler, flags);
+}
+
+/// `handler` put for each of `signals`, with `flags`.
+fn put_for(signals: &[libc::c_int], handler: libc::sighandler_t, flags: libc::c_int) {
+    for &signal in signals {
         // SAFETY: all zeroes is a `sigaction`, whose mask is then emptied; the handler is of the kind `flags` say.
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_sigaction = handler;
@@ -146,6 +151,8 @@ fn the_child() {
         "default" => put(libc::SIG_DFL, 0),
         "plain" => put(plain as *const () as libc::sighandler_t, 0),
         "told" => put(told as *const () as libc::sighandler_t, libc::SA_SIGINFO),
+        "sent-default" => put(libc::SIG_DFL, 0),
+        "sent-plain" => put_for(&[libc::SIGBUS], plain as *const () as libc::sighandler_t, 0),
         _ => {}
     }
     let dir = PathBuf::from(dir);
@@ -154,6 +161,11 @@ fn the_child() {
     assert_eq!(page(&one, 0), Ok(vec![0; 4096]));
     match how.as_str() {
         "unreadable" | "default" | "plain" | "told" => read_the_unreadable(),
+        "sent-default" | "sent-plain" => {
+            // SAFETY: raising a signal is always allowed; what it does is the point.
+            unsafe { libc::raise(libc::SIGBUS) };
+            eprintln!("went on past a signal raised");
+        }
         "overflow" => {
             fn deeper(n: u64) -> u64 {
                 // Never so deep, but the compiler is not to know.
@@ -207,6 +219,22 @@ fn a_fault_goes_to_a_plain_handler_that_was_there_before() {
 fn a_fault_goes_to_a_handler_that_was_there_before_told_what_it_was() {
     let output = child("told");
     assert_eq!(output.status.code(), Some(TOLD), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// A signal sent, and not made by a fault, in a process whose handler was put in place where the system's was, ends
+/// the process by that signal: it does not come again as a fault does, and is not lost.
+#[test]
+fn a_signal_sent_where_the_system_s_handler_was_ends_the_process_as_it_would() {
+    let output = child("sent-default");
+    assert_eq!(output.status.signal(), Some(libc::SIGBUS), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// A signal sent, in a process whose handler was put in place after a plain handler of its own for that signal
+/// alone, goes to that handler, and not to the one before for the other signal.
+#[test]
+fn a_signal_sent_goes_to_the_handler_that_was_there_before_for_it() {
+    let output = child("sent-plain");
+    assert_eq!(output.status.code(), Some(PLAIN), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// A stack that overflows, in a process whose handler is in place, is the standard library's to say, and ends the

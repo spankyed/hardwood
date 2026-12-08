@@ -18,7 +18,10 @@
 //! are those of one copy, written in assembly so that where they lie is known ([`copy`]), and a handler for both
 //! signals, put in place once, sends a fault at one of them to the copy's way out, which says it failed. A fault
 //! anywhere else is not this crate's: the handler does what the handler before it would have, and with none, puts
-//! the system's back and returns, so that the fault comes again and is the system's. The handler runs on the
+//! the system's back and raises the signal again, so that it is the system's, a fault or a signal sent by `kill` or
+//! `raise` alike. Where the handler before was to ignore the signal, that is put back and the handler returns: a fault
+//! comes again and is the system's, and a signal sent leaves this crate's handler gone, so that a fault of the copy
+//! after it ends the process. The handler runs on the
 //! signal stack if the thread has one, as the standard library's stack overflow handler, which it may pass a fault
 //! to, needs. A handler passed a fault is called as this one runs, with this one's mask, and what the flags it was
 //! given with say of how it is called, `SA_RESETHAND` and `SA_NODEFER`, is not done. It is written for handlers that send a fault on
@@ -193,8 +196,16 @@ extern "C" fn on_fault(signal: c_int, info: *mut libc::siginfo_t, context: *mut 
         return;
     };
     let handler = before.sa_sigaction;
-    if handler == libc::SIG_DFL || handler == libc::SIG_IGN {
-        // The system's again: the fault comes again as the handler returns, and does what the system does.
+    if handler == libc::SIG_DFL {
+        // The system's again, and the signal raised again, held until the handler returns: then it does what the
+        // system does, whether a fault made it, which would come again, or it was sent, which would not.
+        // SAFETY: `before` is the `sigaction` the system gave for this signal, and `raise` may be called in a handler.
+        unsafe {
+            libc::sigaction(signal, &raw const before, std::ptr::null_mut());
+            libc::raise(signal);
+        }
+    } else if handler == libc::SIG_IGN {
+        // Ignored again: a fault comes again as the handler returns, which the system does not ignore.
         // SAFETY: `before` is the `sigaction` the system gave for this signal.
         unsafe { libc::sigaction(signal, &raw const before, std::ptr::null_mut()) };
     } else if before.sa_flags & libc::SA_SIGINFO != 0 {
@@ -228,6 +239,10 @@ unsafe fn counter<'c>(context: *mut libc::ucontext_t) -> &'c mut usize {
     }
 }
 
+/// Each file mapped in this process, by its device and inode, and those of files no longer mapped let go of as a file
+/// is mapped.
+static MAPS: Mutex<BTreeMap<(u64, u64), Weak<Mapped>>> = Mutex::new(BTreeMap::new());
+
 /// A file mapped shared and read-only from its first byte, over a range far longer than it is.
 #[derive(Debug)]
 pub(crate) struct Mapped {
@@ -244,8 +259,6 @@ impl Mapped {
     /// The map of `file` this process has, or one made of it over [`MOST`] bytes, or the most the system will give
     /// of at least [`LEAST`]; none if it gives less.
     pub(crate) fn of(file: &File) -> Option<Arc<Mapped>> {
-        /// Each file mapped in this process, by its device and inode.
-        static MAPS: Mutex<BTreeMap<(u64, u64), Weak<Mapped>>> = Mutex::new(BTreeMap::new());
         let metadata = file.metadata().ok()?;
         let mut maps = MAPS.lock().unwrap_or_else(PoisonError::into_inner);
         let maps = &mut *maps;
@@ -346,7 +359,8 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// Every open of a file in a process reads through one map of it, and a file of its own through another.
+    /// Every open of a file in a process reads through one map of it, and a file of its own through another, which
+    /// mapping leaves the first as it was.
     #[test]
     fn every_open_of_a_file_shares_one_map() {
         let (one, file) = made("shared", 4096);
@@ -358,7 +372,74 @@ mod tests {
         // As much as the system gives, which a system of fewer addresses, or a process held to fewer, halves.
         assert!((LEAST..=MOST).contains(&first.len), "{}", first.len);
         assert!(!Arc::ptr_eq(&first, &Mapped::of(&apart).expect("it is mapped")));
+        assert!(Arc::ptr_eq(&first, &Mapped::of(&File::open(&one).expect("it opens")).expect("it is mapped")));
         drop((maps, first));
         let _ = (std::fs::remove_file(one), std::fs::remove_file(other));
+    }
+
+    /// A file no open maps any more is let go of as another is mapped: what the process keeps of files it mapped
+    /// does not grow with each it has.
+    #[test]
+    fn a_file_no_longer_mapped_is_let_go_of() {
+        let (one, file) = made("let-go", 4096);
+        let (other, apart) = made("mapped-after", 4096);
+        let metadata = file.metadata().expect("it is there");
+        drop(Mapped::of(&file).expect("it is mapped"));
+        // Another test may map a file between, and let go of it first.
+        let after = Mapped::of(&apart).expect("it is mapped");
+        let kept = MAPS.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&(metadata.dev(), metadata.ino()));
+        assert!(!kept, "let go of once another is mapped");
+        drop((after, file, apart));
+        let _ = (std::fs::remove_file(one), std::fs::remove_file(other));
+    }
+
+    /// A map let go of gives back what it reserved: more reservations made and let go of, one after another, than
+    /// the 2^48 bytes of addresses a process has on any system this is built for would hold at once, are each made.
+    #[test]
+    fn a_map_let_go_of_gives_back_its_addresses() {
+        let (path, file) = made("given-back", 4096);
+        let len = Mapped::reserve(&file, MOST, LEAST).expect("it is mapped").len;
+        for n in 0..=(1_usize << 48) / len {
+            assert!(Mapped::reserve(&file, len, len).is_some(), "reservation {n} of {len} bytes");
+        }
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Which test this process is to run as a child, if it is one.
+    #[cfg(target_os = "linux")]
+    const HELD: &str = "HARDWOOD_MAPPED_HELD";
+
+    /// A process the system gives less than a gibibyte more of addresses maps nothing, and reads every file with
+    /// `pread`: run as a child of its own, held to half a gibibyte more than it has.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_given_less_than_the_least_maps_nothing() {
+        const NAME: &str = "mapped::tests::a_process_given_less_than_the_least_maps_nothing";
+        if std::env::var_os(HELD).is_some() {
+            let status = std::fs::read_to_string("/proc/self/status").expect("it is read");
+            let has = status
+                .lines()
+                .find_map(|line| line.strip_prefix("VmSize:"))
+                .and_then(|kib| kib.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+                .expect("the size of its addresses")
+                << 10;
+            let limit = libc::rlimit { rlim_cur: has + (512 << 20), rlim_max: has + (512 << 20) };
+            // SAFETY: a valid `rlimit`, which the call only reads.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const limit) }, 0);
+            let (path, file) = made("held", 4096);
+            let map = Mapped::of(&file);
+            let _ = std::fs::remove_file(path);
+            assert!(map.is_none(), "{:?} bytes mapped", map.map(|map| map.len));
+            return;
+        }
+        let this = std::env::current_exe().expect("it is known");
+        let output = std::process::Command::new(this)
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(HELD, "1")
+            .output()
+            .expect("it runs and is waited for");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "the child ran it");
     }
 }

@@ -629,6 +629,39 @@ mod tests {
         drop(handle);
         let _ = std::fs::remove_file(path);
     }
+
+    /// A read the map covers, within the length last seen, is made through the map and asks nothing of the file:
+    /// here a handle's map is of one file and the handle another, shorter and of other bytes, and a read the map
+    /// covers is the first's, past the second's end included, and one it does not is answered by the second.
+    #[cfg(all(unix, target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn a_read_the_map_covers_is_made_through_it() {
+        use hardwood_kernel::system::File as _;
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::AtomicU64;
+
+        let made = |name: &str, byte: u8, len: usize| {
+            let path = std::env::temp_dir().join(format!("hardwood-through-the-map-{name}-{}", std::process::id()));
+            let file = std::fs::File::create_new(&path).expect("it is made");
+            file.write_all_at(&vec![byte; len], 0).expect("it is written");
+            (path, file)
+        };
+        let ((mapped, of_the_map), (read, of_the_handle)) = (made("mapped", 1, 1 << 17), made("read", 2, 1 << 15));
+        let map = super::mapped::Mapped::reserve(&of_the_map, 1 << 16, 1 << 12).map(std::sync::Arc::new);
+        let handle = super::Handle { file: of_the_handle, map, known: AtomicU64::new(1 << 16) };
+        // Past the second's end first, the first to the end last seen: a read that asked the length would be refused,
+        // and would then hold the handle to the second's length.
+        for at in [(1 << 16) - 4096, 1 << 15, 0] {
+            let mut page = vec![0; 4096];
+            assert_eq!(handle.copy_out(at, &mut page), Ok(()), "{at}");
+            assert_eq!(page, vec![1; 4096], "{at}");
+        }
+        let mut page = vec![0; 4096];
+        let past = super::Fault::PastTheEnd { at: 1 << 16, len: 4096, file: 1 << 15 };
+        assert_eq!(handle.copy_out(1 << 16, &mut page), Err(past), "the map does not cover it");
+        drop((handle, of_the_map));
+        let _ = (std::fs::remove_file(mapped), std::fs::remove_file(read));
+    }
 }
 
 #[cfg(unix)]
