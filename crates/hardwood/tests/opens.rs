@@ -98,3 +98,37 @@ fn a_feed_cap_keeps_the_journal_for_a_cursor_no_further_behind_than_it_says() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A feed cap given by a second open of a database this thread has open is the one it keeps once its process
+/// attaches again: opened with none, opened again with a cap of two segments, its process expired by a recovery
+/// another made, its cursor's journal is not kept past the cap however much is written after.
+#[test]
+fn a_feed_cap_given_by_a_later_open_is_kept_when_the_process_attaches_again() {
+    use hardwood_format::file::Header;
+    use hardwood_kernel::commit::Hold;
+    use hardwood_kernel::journal::LEAST;
+    let dir = fresh("feed-cap-again");
+    let db = Db::open(&dir).expect("it opens");
+    let again = Db::open_with(&dir, Options::default().feed_cap_segments(2)).expect("it is the same one");
+    db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+    let bytes = std::fs::read(dir.join("data")).expect("it is there");
+    let header = Header::from_bytes(&bytes[..Header::BYTES]).expect("it is whole");
+    let mut other = Hold::join(hardwood_sys::Directory::open(&dir).expect("it opens"), header.database(), LEAST, 1)
+        .expect("it is joined");
+    other.lock_file().poison();
+    other.recover().expect("it recovers, and the door's process is expired");
+    drop(other);
+    let (_, first) = again
+        .write(|tx| {
+            tx.put(b"t", b"first", b"1")?;
+            let at = tx.reads_from()?;
+            tx.advance(b"consumer", None, at)
+        })
+        .expect("it attaches again and is committed");
+    for n in 0..120u32 {
+        db.write(|tx| tx.put(b"t", &n.to_be_bytes(), &[n as u8; 300 << 10])).expect("it is committed");
+    }
+    assert_eq!(db.changes(first.seq).expect("read"), None, "the journal is not kept past the cap");
+    drop((db, again));
+    let _ = std::fs::remove_dir_all(&dir);
+}
