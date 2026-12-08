@@ -4505,6 +4505,57 @@ mod tests {
         assert!(unchanged > 100, "{unchanged} of 141 kept their interval");
     }
 
+    /// A commit refused after it joined, the write going on: the root's third entry made small and joined into the
+    /// second, the second's part then made small too, and the first entry cut out whole before them, and committed.
+    /// The joined node comes to cover the keys cut, under its first part, and is written again cut where the two met:
+    /// the keys cut have changed, and the third's keys, which the cut did not reach, have not.
+    #[test]
+    #[cfg_attr(miri, ignore = "minutes under Miri, for the size of its tree: see `three_levels`")]
+    fn a_join_a_refused_commit_left_has_changed_the_keys_of_the_first_entry_cut_out_before_it() {
+        let armed = Rc::new(core::cell::Cell::new(false));
+        let file = Refusing { file: Memory::default(), armed: armed.clone() };
+        let mut db = Db::create(file, 4096, *b"a database's own").expect("it is made");
+        db.begin().expect("it begins");
+        for key in 0..2000_u32 {
+            db.put(b"t", &key.to_be_bytes(), &[7; 1000]).expect("it is put");
+        }
+        db.commit().expect("it is committed");
+        let newest = db.commits[db.commits.len() - 1];
+        let tree = db.committed(newest, b"t").expect("it is read").expect("it is there");
+        let Some(Node::Page(root)) = tree.root else { panic!("a tree committed is a page") };
+        let (entries, _) = entries_of(&mut db, &root.child, tree.height);
+        let at = |nth: usize| u32::from_be_bytes(entries[nth].0[..].try_into().expect("a key is four bytes"));
+        let (second, third, fourth) = (at(1), at(2), at(3));
+        // The third is joined into the second only if the second is not small when the commit is refused, and they
+        // are cut where they met only for what is left of each, found by a search over both: a tree of another shape
+        // is another case.
+        assert_eq!((second, third, fourth), (276, 560, 844), "the shape the case was found in");
+        let range = |from: u32, to: u32| {
+            (Bound::Included(from.to_be_bytes().to_vec()), Bound::Excluded(to.to_be_bytes().to_vec()))
+        };
+        db.begin().expect("it begins");
+        assert!(db.delete_range(b"t", &range(third + 140, fourth)).expect("it is deleted") > 0);
+        armed.set(true);
+        assert!(db.commit().is_err(), "the commit is refused, after it joined");
+        armed.set(false);
+        assert!(db.delete_range(b"t", &range(second + 144, third)).expect("it is deleted") > 0);
+        let first = (Bound::Unbounded, Bound::Excluded(second.to_be_bytes().to_vec()));
+        assert!(db.delete_range(b"t", &first).expect("it is deleted") > 0);
+        db.commit().expect("it is committed");
+        let mut changed = |key: u32| {
+            let one = (Bound::Included(key.to_be_bytes().to_vec()), Bound::Included(key.to_be_bytes().to_vec()));
+            db.changed_since(At::Newest, b"t", &one, newest.seq)
+        };
+        for key in 0..second {
+            assert_eq!(changed(key), Ok(true), "{key}");
+        }
+        // Only the part they came to has its interval cleared: the third's, which the cut did not reach, keeps its
+        // own, and most of its keys are answered unchanged once it is written again as a page of its own. Clearing
+        // the other part's answers them changed.
+        let unchanged = (third..third + 140).filter(|key| changed(*key) == Ok(false)).count();
+        assert!(unchanged > 100, "{unchanged} of 140 kept their interval");
+    }
+
     /// How many keys of `three_levels` lie under its root's first entry, before `second`.
     fn under_first(second: &[u8]) -> u32 {
         (0..2000_u32).take_while(|key| key.to_be_bytes()[..] < *second).count() as u32
