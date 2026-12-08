@@ -281,6 +281,20 @@ fn every_word_of_every_block_of_slots_is_its_own() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Another process's slots file that holds its header and no words yet, saying another size than the one asked, is
+/// refused by what the header says, as one with words is.
+#[test]
+fn slots_of_another_that_hold_only_a_header_saying_another_size_are_refused() {
+    use hardwood_kernel::system::Fault;
+    let dir = fresh("slots-header");
+    let mut one = Directory::open(&dir).expect("there");
+    let other = 0xfeed;
+    std::fs::write(dir.join(format!("own-{other:016x}")), 8u64.to_le_bytes()).expect("it is written");
+    assert!(matches!(one.slots(other, 0, 4), Err(Fault::Words { asked: 4, has: 8 })));
+    drop(one);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A process's own lock let go and taken again is held: another asking is refused.
 #[test]
 fn a_process_s_own_lock_let_go_and_taken_again_is_held() {
