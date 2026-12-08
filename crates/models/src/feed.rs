@@ -28,7 +28,8 @@
 //!
 //! The claims: no consumer processes a commit twice; none passes a commit without processing it or rebuilding past
 //! it; none has stored what it derived from a commit that was lost; none is told to rebuild while its cursor is
-//! within the cap; and no trim keeps the journal for a consumer whose end the database holds. The first holds by the cursor being written
+//! within the cap; no trim keeps the journal for a consumer whose end the database holds; and an end a recovery
+//! loses puts the cursor back. The first holds by the cursor being written
 //! with what was derived, which the model takes as one step. The second needs the read to say when the journal does
 //! not hold everything after the cursor, and the rebuild to read the tree in the write that stores the cursor. The third
 //! needs a cursor never to be put at a commit that was lost: the write that would is given up, and the consumer reads
@@ -155,6 +156,10 @@ pub struct Ghost {
     kept_for_the_ended: bool,
     /// An end was refused, its cursor elsewhere.
     end_refused: bool,
+    /// A recovery lost an end and left the cursor gone.
+    lost_end_kept: bool,
+    /// A recovery lost an end.
+    end_lost: bool,
     /// A trim was made with a consumer ended.
     trimmed_past_an_end: bool,
 }
@@ -204,8 +209,7 @@ impl Feed {
             Read::Given { cursor, first, last, .. } => (cursor, (first <= last).then_some(last)),
             Read::Behind { cursor, .. } | Read::Ending { cursor } => (cursor, None),
         };
-        let moved =
-            Some(read_at) != system.cursors[consumer] && self.protocol.a_cursor_is_moved_from_where_it_was_read;
+        let moved = Some(read_at) != system.cursors[consumer] && self.protocol.a_cursor_is_moved_from_where_it_was_read;
         let lost = last.is_some_and(|last| system.lost & 1 << last != 0);
         !moved && !(lost && self.protocol.a_cursor_is_not_put_at_a_lost_commit)
     }
@@ -363,7 +367,8 @@ impl Parted for Feed {
                     }
                     _ => {}
                 }
-                ghost.end_refused |= matches!(before.read[consumer], Read::Ending { .. }) && !self.stored(before, consumer);
+                ghost.end_refused |=
+                    matches!(before.read[consumer], Read::Ending { .. }) && !self.stored(before, consumer);
                 let cursor = after.cursors[consumer].unwrap_or(0);
                 let wanted = bits(1, cursor) & !after.lost;
                 ghost.passed |= cursor > 0 && ghost.covered[consumer] & wanted != wanted;
@@ -378,7 +383,14 @@ impl Parted for Feed {
                 (ghost.covered_durably, ghost.ended_durably) = (ghost.covered, ghost.ended);
             }
             Action::Sync => (ghost.covered_durably, ghost.ended_durably) = (ghost.covered, ghost.ended),
-            Action::Lose => (ghost.covered, ghost.ended) = (ghost.covered_durably, ghost.ended_durably),
+            Action::Lose => {
+                for consumer in 0..CONSUMERS {
+                    let lost = ghost.ended[consumer] && !ghost.ended_durably[consumer];
+                    ghost.end_lost |= lost;
+                    ghost.lost_end_kept |= lost && after.cursors[consumer].is_none();
+                }
+                (ghost.covered, ghost.ended) = (ghost.covered_durably, ghost.ended_durably);
+            }
             Action::Commit | Action::Ends(_) => {}
         }
         ghost
@@ -455,6 +467,16 @@ pub mod holds {
     pub fn an_end_was_refused(state: &State) -> bool {
         state.ghost.end_refused
     }
+
+    /// A recovery that loses an end puts the cursor back as it was durable.
+    pub fn an_end_lost_puts_the_cursor_back(state: &State) -> bool {
+        !state.ghost.lost_end_kept
+    }
+
+    /// A recovery lost an end.
+    pub fn an_end_was_lost(state: &State) -> bool {
+        state.ghost.end_lost
+    }
 }
 
 #[cfg(test)]
@@ -472,6 +494,7 @@ mod tests {
             .always("nothing derived is of a lost commit", holds::nothing_derived_is_of_a_lost_commit)
             .always("a consumer within the cap is never sent back", holds::a_consumer_within_the_cap_is_never_sent_back)
             .always("no trim keeps the journal for the ended", holds::no_trim_keeps_the_journal_for_the_ended)
+            .always("an end lost puts the cursor back", holds::an_end_lost_puts_the_cursor_back)
     }
 
     fn broken(model: &Feed) -> String {
@@ -582,6 +605,7 @@ mod tests {
         let model = Feed { commits: 3, losses: 1, ends: 2, ..ENDING };
         let report = check(&model)
             .sometimes("an end was refused", holds::an_end_was_refused)
+            .sometimes("an end was lost", holds::an_end_was_lost)
             .sometimes("a trim passed an end", holds::a_trim_passed_an_end)
             .run();
         report.assert_holds();

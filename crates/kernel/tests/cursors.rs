@@ -209,7 +209,7 @@ fn an_end_from_where_the_cursor_is_not_is_refused() {
     for (name, after) in [(b"one", commits[0]), (b"one", commits[2]), (b"two", commits[1])] {
         assert_eq!(hold.transact(|db| db.end_cursor(name, after)).map(|_| ()), moved());
     }
-    let cursors = |hold: &mut Hold<Process>| hold.transact(|db| db.cursors(At::Writing)).expect("read").0;
+    let cursors = |hold: &mut Hold<Process>| hold.transact(|db| db.cursors(At::Writing)).expect("read").1;
     assert_eq!(cursors(&mut hold), vec![(b"one".to_vec(), commits[1])]);
     hold.transact(|db| db.end_cursor(b"one", commits[1])).expect("it is committed");
     assert_eq!(cursors(&mut hold), vec![]);
