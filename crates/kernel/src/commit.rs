@@ -1139,8 +1139,9 @@ impl<S: System> Hold<S> {
     /// Begin a write held open from what `reader` read, its reads tracked ([`Db::track`]), as [`Hold::begin`] does,
     /// and say the number it commits as: what a unit held across calls becomes at its first write. It is refused if a
     /// commit since the reader's snapshot changed what was read: by the ranges the journal says each commit changed
-    /// while it holds every one since ([`Hold::changes`]), and by the stamps once it does not, a range of names read
-    /// being answered changed. What was read is taken under the writer lock, while the reader's slot holds its
+    /// while it holds every one since ([`Hold::changes`]), and by the stamps once it does not: a range read of a tree
+    /// by that tree's pages, and a name read without its tree's keys, or a range of names, by the catalog's. What was
+    /// read is taken under the writer lock, while the reader's slot holds its
     /// snapshot, so that no look expires it after. Then `marks` marks are set ([`Db::savepoint`]), marks set before
     /// the write being marks at its start. The reader ends either way, and a refusal gives the write up.
     ///
@@ -2263,16 +2264,14 @@ impl<S: System> Drop for Locked<'_, S> {
 }
 
 /// Whether the stamps say a commit after `since` may have changed what `read` holds: each range of each tree it read,
-/// and of a name it read whose tree's keys it did not, the whole tree. A read of the names in a range has no stamp,
-/// and is answered changed.
+/// by the tree's pages, a tree not there by its name's entry; and each name it read whose tree's keys it did not, and
+/// each range of names, by the catalog's pages.
 fn changed_by_stamps<F: File>(tree: &mut Db<F>, read: &tracked::Ranges, since: Seq) -> Result<bool, Error> {
     let trees: Vec<&[u8]> = read.of_trees().map(|(name, _)| name).collect();
     for (name, ranges) in read.of_trees() {
         for range in ranges {
-            match tree.changed_since(At::Newest, name, range, since) {
-                Ok(false) => {}
-                Ok(true) | Err(tree::Error::NoSuchTree) => return Ok(true),
-                Err(refused) => return Err(refused.into()),
+            if tree.changed_since(At::Newest, name, range, since)? {
+                return Ok(true);
             }
         }
     }
