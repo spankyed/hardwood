@@ -841,7 +841,8 @@ fn a_process_that_joined_before_a_segment_was_made_makes_durable_what_is_in_it()
 }
 
 /// A process joins a session whose epoch is not begun, since the one that recovered it has written nothing: it
-/// answers a number of an epoch before as the one that recovered does, and never against the durable number.
+/// answers a number of an epoch before as the one that recovered does, and never against the durable number, once a
+/// sync by the one that recovered has begun the epoch and made durable where the epochs before ended.
 // holds: durable.answered-by-its-epoch
 #[test]
 fn a_process_that_joins_before_the_epoch_is_begun_answers_a_number_by_its_own_epoch() {
@@ -864,10 +865,15 @@ fn a_process_that_joins_before_the_epoch_is_begun_answers_a_number_by_its_own_ep
         drop(next);
         machine.restart(seed);
         let mut recovered = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
-        // The commit that says where its epoch ended is durable, and the session's own epoch is not begun by it.
-        recovered.sync().expect("it is synced");
+        // It joins with the session's own epoch not begun: nothing has written or synced.
         let mut joined = Hold::open(machine.process(), WHICH, LEAST).expect("it joins");
-        assert!(joined.lock_file().pending_epoch().is_some(), "seed {seed}: a sync began the epoch");
+        assert!(joined.lock_file().pending_epoch().is_some(), "seed {seed}: the epoch is begun");
+        // Nothing believes where the epoch lost from ended until the commit that says so is durable.
+        assert_eq!(recovered.durable(lost), Ok(Durability::NotYet), "seed {seed}: the one that recovered, before");
+        assert_eq!(joined.durable(lost), Ok(Durability::NotYet), "seed {seed}: the one that joined, before");
+        // The sync begins it, and the commit that says where the epoch lost from ended is durable.
+        recovered.sync().expect("it is synced");
+        assert_eq!(joined.lock_file().pending_epoch(), None, "seed {seed}: the sync began the epoch");
         assert_eq!(recovered.durable(lost), Ok(Durability::Lost), "seed {seed}: the one that recovered");
         assert_eq!(joined.durable(lost), Ok(Durability::Lost), "seed {seed}: the one that joined");
         asked += 1;
