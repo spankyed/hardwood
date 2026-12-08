@@ -349,6 +349,12 @@ const CLAIMS: &[Claim] = &[
         &[by(1, Model), by(2, Sim)],
     ),
     claim(
+        "durable.answered-by-a-sync",
+        "A number held through a recovery is answered, durable or lost, by syncs alone, with nothing committed after \
+         it: a session a recovery began appends its epoch commit at its first sync if no write has.",
+        &[by(1, Model), by(2, Sim)],
+    ),
+    claim(
         "reader.starts",
         "A reader that starts and is not stopped for a lease's time has its snapshot at some time, however long \
          commits and expiries go on, if it and the writer are each run while they have a step to take.",
