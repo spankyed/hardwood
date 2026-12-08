@@ -75,10 +75,11 @@ fn closed(machine: &Machine, hold: Hold<Process>) {
 }
 
 /// A value is linked in a commit whose record names where it lies: it reads as it was filled, by another process too, it
-/// is no longer free or leased, and after the database is opened again it is there.
+/// is no longer free or leased, and after the database is opened again it is there. Of a few pages, or of more than a
+/// megabyte and not a whole number of them.
 #[test]
 fn a_linked_value_reads_as_it_was_filled_and_is_the_tree_s() {
-    for len in [1025, 4097, 40_000, 300_000] {
+    for len in [1025, 4097, 40_000, 300_000, (1 << 20) + 5000] {
         let machine = Machine::new();
         let mut one = made(&machine);
         let mut two = joined(&machine);
@@ -402,4 +403,23 @@ fn what_a_write_links_and_does_not_keep_is_free() {
             assert!(lengths[19] <= lengths[4], "{how}: {lengths:?}");
         }
     }
+}
+
+/// Values that lie side by side, each in a lease of its own, are linked in one write, the later of the two first:
+/// one that ends where the other begins is not over it.
+#[test]
+fn values_that_lie_side_by_side_are_linked_in_one_write() {
+    let machine = Machine::new();
+    let mut one = made(&machine);
+    let (first, second) = (3 * PAGE as usize, 2 * PAGE as usize + 10);
+    let (_, earlier) = staged(&mut one, 1, first);
+    let (_, later) = staged(&mut one, 2, second);
+    assert_eq!(later.page.get(), earlier.page.get() + 3, "leased one after the other");
+    let linked = one.transact(|db| {
+        db.link(b"v", b"later", later)?;
+        db.link(b"v", b"earlier", earlier).map(|_| ())
+    });
+    assert!(linked.is_ok(), "{linked:?}");
+    assert_eq!(read(&mut one, b"earlier"), Some(value(1, first)));
+    assert_eq!(read(&mut one, b"later"), Some(value(2, second)));
 }

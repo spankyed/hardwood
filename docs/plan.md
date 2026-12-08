@@ -182,7 +182,8 @@ every night.
 
 **What is not in the tier yet.** The replay of a crash at the level of blocks, on Linux, and the simulator's
 long seeds for the commit protocol: stage 2, with the journal. Miri runs the kernel's own tests and not those
-in `crates/kernel/tests`, which are hours under it.
+in `crates/kernel/tests`, which are hours under it, nor those of its own built on trees of many levels, each of
+them hours there too and marked so.
 
 From stage 1 on, mutation testing over the kernel is part of every gate: a surviving mutant is killed by a check or
 listed with its reason. The nightly tier runs every mutant of the format and the kernel. What its last whole run
