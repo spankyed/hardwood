@@ -419,11 +419,10 @@ struct Read {
     parts: Vec<(Bytes, Option<Seq>)>,
 }
 
-/// Whether two runs of keys, each from where it begins to where the next begins, none for the first and the last,
-/// have a key in common: each begins before the other ends.
-fn meets((low, high): (Option<&Bytes>, Option<&Bytes>), (from, to): (Option<&Bytes>, Option<&Bytes>)) -> bool {
-    let before =
-        |begins: Option<&Bytes>, ends: Option<&Bytes>| begins.zip(ends).is_none_or(|(begins, ends)| begins < ends);
+/// Whether two runs of keys, each from its separator to where the next begins, none for the last, have a key in
+/// common: each begins before the other ends.
+fn meets((low, high): (&Bytes, Option<&Bytes>), (from, to): (&Bytes, Option<&Bytes>)) -> bool {
+    let before = |begins: &Bytes, ends: Option<&Bytes>| ends.is_none_or(|ends| begins < ends);
     before(low, to) && before(from, high)
 }
 
@@ -3709,13 +3708,13 @@ impl<F: File> Db<F> {
         }
         let newest: Vec<Option<Seq>> = (0..written.len())
             .map(|at| {
-                // Each covers from where it begins, the first from where the node does, to where the next begins.
-                let page = ((at > 0).then(|| &written[at].0), written.get(at + 1).map(|(begins, _)| begins));
-                let mut parts = read.parts.iter().enumerate().filter(|&(nth, _)| {
-                    let part =
-                        ((nth > 0).then(|| &read.parts[nth].0), read.parts.get(nth + 1).map(|(begins, _)| begins));
-                    meets(page, part)
-                });
+                // Each covers from its separator to where the next begins. The first page's and the first part's is
+                // where the node begins, or no key, and every other begins after it.
+                let page = (&written[at].0, written.get(at + 1).map(|(begins, _)| begins));
+                let mut parts =
+                    read.parts.iter().enumerate().filter(|&(nth, (from, _))| {
+                        meets(page, (from, read.parts.get(nth + 1).map(|(begins, _)| begins)))
+                    });
                 parts
                     .try_fold(None, |newest: Option<Seq>, (_, (_, interval))| interval.map(|it| newest.max(Some(it))))
                     .flatten()
