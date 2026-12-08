@@ -315,3 +315,98 @@ fn a_process_that_joined_before_the_last_place_begins_the_next_epoch_when_it_wri
     assert_eq!(opened.tree().scan(At::Newest, b"t", &all, false, 9), rows);
     assert_eq!(opened.tree().ends(At::Newest), Ok(vec![(1, u32::MAX, 2)]));
 }
+
+/// A database with two commits made and synced, the machine restarted, and a recovery that found nobody there: the
+/// session's epoch, 2, is left to its first write. Say the newest commit the recovery kept.
+fn recovered() -> (Machine, Hold<Process>, Seq) {
+    let (machine, mut hold) = made();
+    hold.transact(|db| db.put(b"t", b"a", b"1")).expect("it is committed");
+    let (newest, _) = hold.transact(|db| db.put(b"t", b"b", b"2")).expect("it is committed");
+    assert_eq!(hold.sync(), Ok(newest));
+    drop(hold);
+    machine.restart(0);
+    let opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+    assert_eq!((opened.lock_file().committed(), opened.lock_file().pending_epoch()), (newest, Some(2)));
+    (machine, opened, newest)
+}
+
+/// After a recovery that found nobody there, the newest commit it kept is of the epoch before the session's, and only
+/// the session's epoch commit says where that epoch ended. A sync before any write begins the epoch, its record and
+/// its commit, as the first write would: the number is answered with nothing written after it.
+#[test]
+fn a_sync_after_a_recovery_begins_the_session_s_epoch_and_answers_what_it_kept() {
+    let (machine, mut opened, newest) = recovered();
+    assert_eq!(opened.durable(newest), Ok(Durability::NotYet), "nothing says where epoch 1 ended");
+    let before = records(&machine).len();
+    assert_eq!(opened.sync(), Ok(Seq::new(2, 1)));
+    let lock = opened.lock_file();
+    assert_eq!((lock.pending_epoch(), lock.epoch(), lock.committed()), (None, Some((2, false)), Seq::new(2, 1)));
+    assert_eq!(opened.durable(newest), Ok(Durability::Durable));
+    assert_eq!(opened.durable(newest.next().expect("a place")), Ok(Durability::Lost));
+    let all = records(&machine);
+    assert_eq!(all.len(), before + 2, "{all:?}");
+    assert!(matches!(all[before].0, Kind::Epoch { .. }), "{all:?}");
+    assert!(matches!(all[before + 1].0, Kind::Commit { seq, .. } if seq == Seq::new(2, 1)), "{all:?}");
+    assert_eq!(all[before + 1].1, first_end(1, newest.place()));
+    let (next, _) = opened.transact(|db| db.put(b"t", b"c", b"3")).expect("it is committed");
+    assert_eq!(next, Seq::new(2, 2), "the epoch is begun once");
+}
+
+/// A process that joined the session before anything was written begins the epoch at its sync too, for the session:
+/// the one that recovered is answered by it, and a sync after begins nothing again.
+#[test]
+fn a_sync_by_a_process_that_joined_before_any_write_begins_the_epoch_for_the_session() {
+    let (machine, mut opened, newest) = recovered();
+    let mut joined = Hold::open(machine.process(), WHICH, LEAST).expect("it joins");
+    assert_eq!(joined.durable(newest), Ok(Durability::NotYet));
+    assert_eq!(joined.sync(), Ok(Seq::new(2, 1)));
+    assert_eq!(opened.durable(newest), Ok(Durability::Durable));
+    assert_eq!(joined.durable(newest), Ok(Durability::Durable));
+    assert_eq!(opened.sync(), Ok(Seq::new(2, 1)));
+    let (next, _) = opened.transact(|db| db.put(b"t", b"c", b"3")).expect("it is committed");
+    assert_eq!(next, Seq::new(2, 2));
+}
+
+/// A session that only reads appends nothing: a process that reads, asks without a sync, and closes leaves the journal
+/// as the recovery left it, though its close syncs what was not durable, and the epoch to the next write or sync.
+#[test]
+fn a_session_that_only_reads_and_asks_appends_nothing() {
+    let (machine, mut opened, newest) = recovered();
+    let before = records(&machine).len();
+    assert_eq!(opened.tree().get(At::Newest, b"t", b"b"), Ok(Some(b"2".to_vec())));
+    assert_eq!(opened.durable(newest), Ok(Durability::NotYet));
+    assert!(opened.lock_file().durable() < newest, "the close has something to sync");
+    opened.close(false);
+    assert_eq!(opened.lock_file().durable(), newest, "the close synced it");
+    assert_eq!(records(&machine).len(), before);
+    assert_eq!(opened.lock_file().pending_epoch(), Some(2));
+}
+
+/// A loss of power right after a database is made can take its first commit, which the epoch record is synced
+/// before and the commit is not: the history is lost whole, and the next epoch's commit says where no epoch ended. A
+/// number of the first epoch a caller kept is lost, and is answered so once that commit is durable, and not before.
+#[test]
+fn a_number_of_a_history_lost_whole_is_lost_once_the_next_epoch_s_commit_is_durable() {
+    let mut lost_whole = 0;
+    for seed in 0..32 {
+        let (machine, hold) = made();
+        let first = hold.lock_file().committed();
+        assert_eq!(first, Seq::new(1, 1));
+        drop(hold);
+        machine.restart(seed);
+        let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+        if opened.lock_file().committed() != Seq::NONE {
+            continue;
+        }
+        lost_whole += 1;
+        assert_eq!(opened.durable(first), Ok(Durability::NotYet), "seed {seed}: epoch 2 is not begun");
+        let (written, _) = opened.transact(|db| db.put(b"t", b"k", b"v")).expect("it is committed");
+        assert_eq!(written, Seq::new(2, 2), "seed {seed}");
+        assert_eq!(opened.durable(first), Ok(Durability::NotYet), "seed {seed}: epoch 2's commit is not durable");
+        assert_eq!(opened.sync(), Ok(written), "seed {seed}");
+        assert_eq!(opened.tree().ends(At::Newest), Ok(Vec::new()), "seed {seed}: no epoch ended");
+        assert_eq!(opened.durable(first), Ok(Durability::Lost), "seed {seed}");
+        assert_eq!(opened.durable(Seq::new(2, 1)), Ok(Durability::Durable), "seed {seed}");
+    }
+    assert!(lost_whole > 0, "no seed lost the first commit");
+}

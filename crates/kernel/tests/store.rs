@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
+use hardwood_format::file::Header;
 use hardwood_format::leaf::{Cell, Part, Writer};
 use hardwood_format::page;
 use hardwood_format::seq::Seq;
@@ -144,6 +145,17 @@ fn a_store_is_given_out_to_the_end_a_commit_says_and_never_grown_for_it() {
     // One past the last end a page number allows is no page, and the store refuses it without asking.
     assert_eq!(store.given_out((1 << 48) + 1), Err(Error::System(Fault::Full)));
     assert_eq!((store.end(), grows(&store)), (7, grown));
+}
+
+/// A store just made knows the room its file has, as long as the file is: the least a database begins with, or more
+/// where the file was longer already.
+#[test]
+fn a_store_just_made_has_the_room_of_its_whole_file() {
+    assert_eq!(made().room(), GROWS_BY);
+    let mut file = Sim::new();
+    file.grow(3 * GROWS_BY * PAGE as u64).expect("the system has room");
+    let store = Store::create(file, PAGE as u32, WHICH).expect("a file of zeros takes a database");
+    assert_eq!((store.room(), store.file().asked(Call::Grow).0), (3 * GROWS_BY, 1));
 }
 
 /// Under the writer lock the file is made to hold what is written: a chunk at a time where it has no room, and not
@@ -572,4 +584,49 @@ fn a_page_read_from_the_file_is_counted_and_one_kept_is_not() {
     store.page(&mut kept, number(2), None).expect("it is there");
     store.page(&mut Kept::new(1), number(1), None).expect("it is there");
     assert_eq!(store.pages_read(), 3);
+}
+
+/// A simulated file of a system that does not sync, design.md's `test_no_sync`.
+struct NotSyncing(Sim);
+
+impl File for NotSyncing {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+        self.0.copy_out(at, into)
+    }
+
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+        self.0.write(at, bytes)
+    }
+
+    fn grow(&mut self, len: u64) -> Result<(), Fault> {
+        self.0.grow(len)
+    }
+
+    fn sync(&mut self) -> Result<(), Fault> {
+        Ok(())
+    }
+
+    fn syncs(&self) -> bool {
+        false
+    }
+}
+
+/// A database is made as the file it is made in says it syncs, the file given or lent: a file of a system that
+/// syncs, as a file is unless it says otherwise, and one of a system that does not, each says so in its header.
+#[test]
+fn a_database_s_header_says_whether_the_file_it_was_made_in_syncs() {
+    let syncs = |file: &Sim| Header::from_bytes(&file.bytes()[..Header::BYTES]).map(Header::syncs);
+    assert_eq!(syncs(made().file()), Ok(true), "given");
+    let mut lent = Sim::new();
+    Store::create(&mut lent, PAGE as u32, WHICH).expect("an empty file takes a database");
+    assert_eq!(syncs(&lent), Ok(true), "lent");
+    let given = Store::create(NotSyncing(Sim::new()), PAGE as u32, WHICH).expect("an empty file takes a database");
+    assert_eq!(syncs(&given.file().0), Ok(false), "given, of a system that does not sync");
+    let mut lent = NotSyncing(Sim::new());
+    Store::create(&mut lent, PAGE as u32, WHICH).expect("an empty file takes a database");
+    assert_eq!(syncs(&lent.0), Ok(false), "lent, of a system that does not sync");
 }

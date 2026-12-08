@@ -69,13 +69,15 @@ pub struct Handle {
     /// How long the file was last seen to be, by this handle's own growing and cutting or by asking: a read within it
     /// through the map asks nothing of the system.
     known: AtomicU64,
+    /// Whether a sync puts what was written on the medium: not in a directory opened without ([`Directory::without_sync`]).
+    syncs: bool,
 }
 
 impl Handle {
-    fn of(file: File, map: bool) -> Handle {
+    fn of(file: File, map: bool, syncs: bool) -> Handle {
         let map = if map { mapped::Mapped::of(&file) } else { None };
         let known = AtomicU64::new(file.metadata().map_or(0, |metadata| metadata.len()));
-        Handle { file, map, known }
+        Handle { file, map, known, syncs }
     }
 
     /// The bytes at `at` read through the map, if it covers them: answered as `pread` answers, but that a read past
@@ -157,7 +159,14 @@ impl system::File for Handle {
     }
 
     fn sync(&mut self) -> Result<(), Fault> {
+        if !self.syncs {
+            return Ok(());
+        }
         self.file.sync_all().map_err(|error| fault(&error))
+    }
+
+    fn syncs(&self) -> bool {
+        self.syncs
     }
 }
 
@@ -251,6 +260,8 @@ pub struct Directory {
     named: bool,
     /// What a wait sleeps on and a wake wakes, where the system needs more than the word's address.
     waker: os::Waker,
+    /// Whether a sync of a file or of the directory puts anything on the medium.
+    syncs: bool,
 }
 
 impl Drop for Directory {
@@ -304,7 +315,26 @@ impl Directory {
         tidy(dir, me)?;
         let opens = HashMap::from([(Lock::Own, file)]);
         let waker = os::Waker::new(dir);
-        Ok(Directory { dir: dir.to_path_buf(), me, named: false, opens, held: HashSet::new(), lock: None, waker })
+        Ok(Directory {
+            dir: dir.to_path_buf(),
+            me,
+            named: false,
+            opens,
+            held: HashSet::new(),
+            lock: None,
+            waker,
+            syncs: true,
+        })
+    }
+
+    /// The same, as a system that does not sync: design.md's one unsafe mode, `test_no_sync`, for tests. A sync of a
+    /// file or of the directory returns without writing, so what is written lasts a process's death, the system
+    /// keeping it, and not a loss of power, of which nothing is promised. A database made through it says so in its
+    /// data file's header, and is opened only through another such ([`File::syncs`](system::File::syncs)).
+    #[must_use]
+    pub fn without_sync(mut self) -> Directory {
+        self.syncs = false;
+        self
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -413,7 +443,7 @@ impl System for Directory {
     type Shared = Words;
 
     fn data(&mut self) -> Result<Handle, Fault> {
-        self.file("data", true).map(|file| Handle::of(file, true)).map_err(|error| fault(&error))
+        self.file("data", true).map(|file| Handle::of(file, true, self.syncs)).map_err(|error| fault(&error))
     }
 
     fn segments(&self) -> Result<Vec<u64>, Fault> {
@@ -433,7 +463,7 @@ impl System for Directory {
 
     fn segment(&mut self, number: u64, make: bool) -> Result<Option<Handle>, Fault> {
         match self.file(&segment_name(number), make) {
-            Ok(file) => Ok(Some(Handle::of(file, false))),
+            Ok(file) => Ok(Some(Handle::of(file, false, self.syncs))),
             Err(error) if os::gone(&error) => Ok(None),
             Err(error) => Err(fault(&error)),
         }
@@ -447,6 +477,9 @@ impl System for Directory {
     }
 
     fn sync_directory(&mut self) -> Result<(), Fault> {
+        if !self.syncs {
+            return Ok(());
+        }
         os::sync_directory(&self.dir).map_err(|error| fault(&error))
     }
 
@@ -620,7 +653,7 @@ mod tests {
         file.write_all_at(&bytes, 0).expect("it is written");
         let map = super::mapped::Mapped::reserve(&file, 1 << 16, 1 << 12).map(std::sync::Arc::new);
         assert!(map.is_some());
-        let handle = super::Handle { file, map, known: AtomicU64::new(1 << 20) };
+        let handle = super::Handle { file, map, known: AtomicU64::new(1 << 20), syncs: true };
         for at in [0, (1 << 16) - 4096, (1 << 16) - 2048, 1 << 16, (1 << 19) + 7, (1 << 20) - 4096] {
             let mut page = vec![0; 4096];
             assert_eq!(handle.copy_out(at, &mut page), Ok(()), "{at}");
@@ -648,7 +681,7 @@ mod tests {
         };
         let ((mapped, of_the_map), (read, of_the_handle)) = (made("mapped", 1, 1 << 17), made("read", 2, 1 << 15));
         let map = super::mapped::Mapped::reserve(&of_the_map, 1 << 16, 1 << 12).map(std::sync::Arc::new);
-        let handle = super::Handle { file: of_the_handle, map, known: AtomicU64::new(1 << 16) };
+        let handle = super::Handle { file: of_the_handle, map, known: AtomicU64::new(1 << 16), syncs: true };
         // Past the second's end first, the first to the end last seen: a read that asked the length would be refused,
         // and would then hold the handle to the second's length.
         for at in [(1 << 16) - 4096, 1 << 15, 0] {
@@ -661,6 +694,68 @@ mod tests {
         assert_eq!(handle.copy_out(1 << 16, &mut page), Err(past), "the map does not cover it");
         drop((handle, of_the_map));
         let _ = (std::fs::remove_file(mapped), std::fs::remove_file(read));
+    }
+
+    /// The system's error is told as the kernel's: a full disk as full, any other code as itself, and an error with
+    /// no code as -1.
+    #[test]
+    fn the_system_s_error_is_told_as_the_kernel_s() {
+        use super::{Fault, fault};
+        // ENOSPC on Unix, ERROR_DISK_FULL on Windows; EIO, and ERROR_ACCESS_DENIED.
+        let (full, other) = if cfg!(windows) { (112, 5) } else { (28, 5) };
+        assert_eq!(fault(&std::io::Error::from_raw_os_error(full)), Fault::Full);
+        assert_eq!(fault(&std::io::Error::from_raw_os_error(other)), Fault::Io(other));
+        assert_eq!(fault(&std::io::Error::other("no code")), Fault::Io(-1));
+    }
+
+    /// A read with `pread` that the system refuses is told as its error, a directory's here, and one cut short by a
+    /// file shorter than it says it is, as a file of the kernel's on Linux may be, as past the end.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_refused_is_the_system_s_error_and_one_cut_short_past_the_end() {
+        use hardwood_kernel::system::File as _;
+        use std::sync::atomic::AtomicU64;
+        let of = |file: std::fs::File| super::Handle { file, map: None, known: AtomicU64::new(0), syncs: true };
+        let dir = std::fs::File::open(std::env::temp_dir()).expect("it opens");
+        let mut byte = [0; 1];
+        if std::fs::metadata(std::env::temp_dir()).expect("it is there").len() > 0 {
+            let refused = of(dir).copy_out(0, &mut byte);
+            assert!(matches!(refused, Err(super::Fault::Io(code)) if code > 0), "{refused:?}");
+        }
+        // Said to be a page long, and holding a line.
+        let short = std::path::Path::new("/sys/devices/system/cpu/online");
+        if cfg!(target_os = "linux") && short.exists() {
+            let mut page = vec![0; 4096];
+            let handle = of(std::fs::File::open(short).expect("it opens"));
+            assert_eq!(handle.len(), 4096);
+            assert_eq!(handle.copy_out(0, &mut page), Err(super::Fault::PastTheEnd { at: 0, len: 4096, file: 4096 }));
+        }
+    }
+
+    /// A map of the lock file or of slots let go of gives back what it held: more maps made and let go of, one after
+    /// another, than the system lets a process hold at once, are each made.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_map_of_words_let_go_of_is_given_back() {
+        let most: usize = std::fs::read_to_string("/proc/sys/vm/max_map_count")
+            .expect("it is read")
+            .trim()
+            .parse()
+            .expect("a number");
+        // Where the system lets a process hold maps without number, as some systems set it, the maps a leak would
+        // hold are more than a check can make in its time.
+        if most > 1 << 22 {
+            eprintln!("a process may hold {most} maps here, too many to make one past them");
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("hardwood-words-given-back-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).expect("made");
+        file.set_len(4096).expect("it grows");
+        for n in 0..=most {
+            drop(super::Map::of(&file, 4096).unwrap_or_else(|error| panic!("map {n} of {most}: {error}")));
+        }
+        drop(file);
+        let _ = std::fs::remove_file(path);
     }
 }
 
