@@ -60,10 +60,40 @@ fn fault(error: &io::Error) -> Fault {
     }
 }
 
-/// A file of the database, as one open of it.
+/// A file of the database, as one open of it: the data file read through a map where the system has one
+/// (`crates/sys/src/mapped.rs`), and every other file, and every file elsewhere, with `pread`.
 #[derive(Debug)]
 pub struct Handle {
     file: File,
+    map: Option<std::sync::Arc<mapped::Mapped>>,
+    /// How long the file was last seen to be, by this handle's own growing and cutting or by asking: a read within it
+    /// through the map asks nothing of the system.
+    known: AtomicU64,
+}
+
+impl Handle {
+    fn of(file: File, map: bool) -> Handle {
+        let map = if map { mapped::Mapped::of(&file) } else { None };
+        let known = AtomicU64::new(file.metadata().map_or(0, |metadata| metadata.len()));
+        Handle { file, map, known }
+    }
+
+    /// The bytes at `at` read through the map, if it covers them: answered as `pread` answers, but that a read past
+    /// the end the system's last page holds reads zeros there, as a map of it does.
+    fn mapped(&self, at: u64, into: &mut [u8]) -> Option<Result<(), Fault>> {
+        let map = self.map.as_ref().filter(|map| map.covers(at, into.len()))?;
+        let within = at.checked_add(into.len() as u64).is_some_and(|end| end <= self.known.load(Ordering::Acquire));
+        if within && map.copy_out(at, into).is_ok() {
+            return Some(Ok(()));
+        }
+        // Past what was last seen, or a fault: the length asked again, and the read answered by it.
+        let file = system::File::len(self);
+        self.known.store(file, Ordering::Release);
+        if let Some(past) = Fault::past_the_end(at, into.len(), file) {
+            return Some(Err(past));
+        }
+        Some(map.copy_out(at, into).map_err(|()| Fault::Io(mapped::FAULTED)))
+    }
 }
 
 impl system::File for Handle {
@@ -72,6 +102,9 @@ impl system::File for Handle {
     }
 
     fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+        if let Some(read) = self.mapped(at, into) {
+            return read;
+        }
         let file = self.len();
         if let Some(past) = Fault::past_the_end(at, into.len(), file) {
             return Err(past);
@@ -101,7 +134,9 @@ impl system::File for Handle {
         if len == file {
             return Ok(());
         }
-        self.file.set_len(len).map_err(|error| fault(&error))
+        self.file.set_len(len).map_err(|error| fault(&error))?;
+        self.known.store(len, Ordering::Release);
+        Ok(())
     }
 
     fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
@@ -116,7 +151,9 @@ impl system::File for Handle {
         if len > file {
             return Err(Fault::PastTheEnd { at: len, len: 0, file });
         }
-        self.file.set_len(len).map_err(|error| fault(&error))
+        self.file.set_len(len).map_err(|error| fault(&error))?;
+        self.known.store(len, Ordering::Release);
+        Ok(())
     }
 
     fn sync(&mut self) -> Result<(), Fault> {
@@ -376,7 +413,7 @@ impl System for Directory {
     type Shared = Words;
 
     fn data(&mut self) -> Result<Handle, Fault> {
-        self.file("data", true).map(|file| Handle { file }).map_err(|error| fault(&error))
+        self.file("data", true).map(|file| Handle::of(file, true)).map_err(|error| fault(&error))
     }
 
     fn segments(&self) -> Result<Vec<u64>, Fault> {
@@ -396,7 +433,7 @@ impl System for Directory {
 
     fn segment(&mut self, number: u64, make: bool) -> Result<Option<Handle>, Fault> {
         match self.file(&segment_name(number), make) {
-            Ok(file) => Ok(Some(Handle { file })),
+            Ok(file) => Ok(Some(Handle::of(file, false))),
             Err(error) if os::gone(&error) => Ok(None),
             Err(error) => Err(fault(&error)),
         }
@@ -567,11 +604,157 @@ mod tests {
         drop((asks, copies));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A handle whose map covers less of the file than is read reads what the map covers through it and the rest
+    /// with `pread`, a read that runs past the map's end included, each as written.
+    #[cfg(all(unix, target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn what_lies_past_the_map_is_read_with_pread() {
+        use hardwood_kernel::system::File as _;
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::AtomicU64;
+
+        let path = std::env::temp_dir().join(format!("hardwood-past-the-map-{}", std::process::id()));
+        let file = std::fs::File::create_new(&path).expect("it is made");
+        let bytes: Vec<u8> = (0..1_u32 << 20).map(|at| (at / 4096 + at % 251) as u8).collect();
+        file.write_all_at(&bytes, 0).expect("it is written");
+        let map = super::mapped::Mapped::reserve(&file, 1 << 16, 1 << 12).map(std::sync::Arc::new);
+        assert!(map.is_some());
+        let handle = super::Handle { file, map, known: AtomicU64::new(1 << 20) };
+        for at in [0, (1 << 16) - 4096, (1 << 16) - 2048, 1 << 16, (1 << 19) + 7, (1 << 20) - 4096] {
+            let mut page = vec![0; 4096];
+            assert_eq!(handle.copy_out(at, &mut page), Ok(()), "{at}");
+            assert!(page == bytes[at as usize..at as usize + 4096], "{at}");
+        }
+        drop(handle);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A read the map covers, within the length last seen, is made through the map and asks nothing of the file:
+    /// here a handle's map is of one file and the handle another, shorter and of other bytes, and a read the map
+    /// covers is the first's, past the second's end included, and one it does not is answered by the second.
+    #[cfg(all(unix, target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn a_read_the_map_covers_is_made_through_it() {
+        use hardwood_kernel::system::File as _;
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::AtomicU64;
+
+        let made = |name: &str, byte: u8, len: usize| {
+            let path = std::env::temp_dir().join(format!("hardwood-through-the-map-{name}-{}", std::process::id()));
+            let file = std::fs::File::create_new(&path).expect("it is made");
+            file.write_all_at(&vec![byte; len], 0).expect("it is written");
+            (path, file)
+        };
+        let ((mapped, of_the_map), (read, of_the_handle)) = (made("mapped", 1, 1 << 17), made("read", 2, 1 << 15));
+        let map = super::mapped::Mapped::reserve(&of_the_map, 1 << 16, 1 << 12).map(std::sync::Arc::new);
+        let handle = super::Handle { file: of_the_handle, map, known: AtomicU64::new(1 << 16) };
+        // Past the second's end first, the first to the end last seen: a read that asked the length would be refused,
+        // and would then hold the handle to the second's length.
+        for at in [(1 << 16) - 4096, 1 << 15, 0] {
+            let mut page = vec![0; 4096];
+            assert_eq!(handle.copy_out(at, &mut page), Ok(()), "{at}");
+            assert_eq!(page, vec![1; 4096], "{at}");
+        }
+        let mut page = vec![0; 4096];
+        let past = super::Fault::PastTheEnd { at: 1 << 16, len: 4096, file: 1 << 15 };
+        assert_eq!(handle.copy_out(1 << 16, &mut page), Err(past), "the map does not cover it");
+        drop((handle, of_the_map));
+        let _ = (std::fs::remove_file(mapped), std::fs::remove_file(read));
+    }
+
+    /// The system's error is told as the kernel's: a full disk as full, any other code as itself, and an error with
+    /// no code as -1.
+    #[test]
+    fn the_system_s_error_is_told_as_the_kernel_s() {
+        use super::{Fault, fault};
+        // ENOSPC on Unix, ERROR_DISK_FULL on Windows; EIO, and ERROR_ACCESS_DENIED.
+        let (full, other) = if cfg!(windows) { (112, 5) } else { (28, 5) };
+        assert_eq!(fault(&std::io::Error::from_raw_os_error(full)), Fault::Full);
+        assert_eq!(fault(&std::io::Error::from_raw_os_error(other)), Fault::Io(other));
+        assert_eq!(fault(&std::io::Error::other("no code")), Fault::Io(-1));
+    }
+
+    /// A read with `pread` that the system refuses is told as its error, a directory's here, and one cut short by a
+    /// file shorter than it says it is, as a file of the kernel's on Linux may be, as past the end.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_refused_is_the_system_s_error_and_one_cut_short_past_the_end() {
+        use hardwood_kernel::system::File as _;
+        use std::sync::atomic::AtomicU64;
+        let of = |file: std::fs::File| super::Handle { file, map: None, known: AtomicU64::new(0) };
+        let dir = std::fs::File::open(std::env::temp_dir()).expect("it opens");
+        let mut byte = [0; 1];
+        if std::fs::metadata(std::env::temp_dir()).expect("it is there").len() > 0 {
+            let refused = of(dir).copy_out(0, &mut byte);
+            assert!(matches!(refused, Err(super::Fault::Io(code)) if code > 0), "{refused:?}");
+        }
+        // Said to be a page long, and holding a line.
+        let short = std::path::Path::new("/sys/devices/system/cpu/online");
+        if cfg!(target_os = "linux") && short.exists() {
+            let mut page = vec![0; 4096];
+            let handle = of(std::fs::File::open(short).expect("it opens"));
+            assert_eq!(handle.len(), 4096);
+            assert_eq!(handle.copy_out(0, &mut page), Err(super::Fault::PastTheEnd { at: 0, len: 4096, file: 4096 }));
+        }
+    }
+
+    /// A map of the lock file or of slots let go of gives back what it held: more maps made and let go of, one after
+    /// another, than the system lets a process hold at once, are each made.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_map_of_words_let_go_of_is_given_back() {
+        let most: usize = std::fs::read_to_string("/proc/sys/vm/max_map_count")
+            .expect("it is read")
+            .trim()
+            .parse()
+            .expect("a number");
+        // Where the system lets a process hold maps without number, as some systems set it, the maps a leak would
+        // hold are more than a check can make in its time.
+        if most > 1 << 22 {
+            eprintln!("a process may hold {most} maps here, too many to make one past them");
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("hardwood-words-given-back-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).expect("made");
+        file.set_len(4096).expect("it grows");
+        for n in 0..=most {
+            drop(super::Map::of(&file, 4096).unwrap_or_else(|error| panic!("map {n} of {most}: {error}")));
+        }
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod os;
+
+#[cfg(all(unix, target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod mapped;
+
+/// Where no map is built, there is none: every read is made with `pread`.
+#[cfg(not(all(unix, target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+mod mapped {
+    #[derive(Debug)]
+    pub(crate) enum Mapped {}
+
+    pub(crate) const FAULTED: i32 = -1;
+
+    impl Mapped {
+        pub(crate) fn of(_: &std::fs::File) -> Option<std::sync::Arc<Mapped>> {
+            None
+        }
+
+        pub(crate) fn covers(&self, _: u64, _: usize) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn copy_out(&self, _: u64, _: &mut [u8]) -> Result<(), ()> {
+            match *self {}
+        }
+    }
+}
 
 #[cfg(windows)]
 #[path = "windows.rs"]
