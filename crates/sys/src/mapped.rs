@@ -13,19 +13,20 @@
 //! them. A file is not given the number of one still mapped, since the map keeps it, so a file put in another's
 //! place is mapped apart.
 //!
-//! **A fault is an error.** A read of the map that fails is a signal and not an error: `SIGBUS` for a page past the
-//! end or one the device could not give, `SIGSEGV` for one outside any map. The only instructions that read the map
-//! are those of one copy, written in assembly so that where they lie is known ([`copy`]), and a handler for both
-//! signals, put in place once, sends a fault at one of them to the copy's way out, which says it failed. A fault
-//! anywhere else is not this crate's: the handler does what the handler before it would have, and with none, puts
-//! the system's back and raises the signal again, so that it is the system's, a fault or a signal sent by `kill` or
-//! `raise` alike. Where the handler before was to ignore the signal, that is put back and the handler returns: a fault
-//! comes again and is the system's, and a signal sent leaves this crate's handler gone, so that a fault of the copy
-//! after it ends the process. The handler runs on the
-//! signal stack if the thread has one, as the standard library's stack overflow handler, which it may pass a fault
-//! to, needs. A handler passed a fault is called as this one runs, with this one's mask, and what the flags it was
-//! given with say of how it is called, `SA_RESETHAND` and `SA_NODEFER`, is not done. It is written for handlers that send a fault on
-//! or end the process, as the standard library's and a host runtime's do, which ask for neither.
+//! **A fault is an error.** A read of the map that fails is a signal and not an error: `SIGBUS` for a page past the end
+//! or one the device could not give, `SIGSEGV` for one outside any map. The only instructions that read the map are
+//! those of one copy, written in assembly so that where they lie is known ([`copy`]), and a handler for both signals,
+//! put in place once, sends a fault at one of them to the copy's way out, which says it failed. A fault anywhere else
+//! is not this crate's: the handler does what the handler before it would have, and with none, puts the system's back
+//! and raises the signal again, so that it is the system's, a fault or a signal sent by `kill` or `raise` alike. Where
+//! the handler before was to ignore the signal, a signal sent is ignored and the handler stays, on Linux, where its
+//! code tells it from a fault; a fault, and on other systems a signal sent too, has that put back and the handler
+//! returns, so that a fault comes again and is the system's, and a signal sent there leaves this crate's handler gone,
+//! and a fault of the copy after it ends the process. The handler runs on the signal stack if the thread has one, as
+//! the standard library's stack overflow handler, which it may pass a fault to, needs. A handler passed a fault is
+//! called as this one runs, with this one's mask, and what the flags it was given with say of how it is called,
+//! `SA_RESETHAND` and `SA_NODEFER`, is not done. It is written for handlers that send a fault on or end the process, as
+//! the standard library's and a host runtime's do, which ask for neither.
 
 #![cfg(all(unix, target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
@@ -205,6 +206,15 @@ extern "C" fn on_fault(signal: c_int, info: *mut libc::siginfo_t, context: *mut 
             libc::raise(signal);
         }
     } else if handler == libc::SIG_IGN {
+        // A signal sent is ignored, and this handler stays: on Linux, where a sent one's code is zero or less
+        // (`SI_USER`, `SI_TKILL`, `SI_QUEUE`) and a fault's more.
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: the system gives a handler put with `SA_SIGINFO` the signal's information.
+            if unsafe { (*info).si_code } <= 0 {
+                return;
+            }
+        }
         // Ignored again: a fault comes again as the handler returns, which the system does not ignore.
         // SAFETY: `before` is the `sigaction` the system gave for this signal.
         unsafe { libc::sigaction(signal, &raw const before, std::ptr::null_mut()) };
