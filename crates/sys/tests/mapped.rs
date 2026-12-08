@@ -95,6 +95,8 @@ static FAULTS_AT: AtomicUsize = AtomicUsize::new(0);
 const PLAIN: i32 = 41;
 /// What the child's handler given the fault's information ends it with, told where it faulted.
 const TOLD: i32 = 42;
+/// What a child that went on as it should ends with.
+const WENT_ON: i32 = 44;
 /// What the child's handler given the fault's information ends it with, told elsewhere.
 const NOT_TOLD: i32 = 43;
 
@@ -153,6 +155,7 @@ fn the_child() {
         "told" => put(told as *const () as libc::sighandler_t, libc::SA_SIGINFO),
         "sent-default" => put(libc::SIG_DFL, 0),
         "sent-plain" => put_for(&[libc::SIGBUS], plain as *const () as libc::sighandler_t, 0),
+        "sent-ignored" => put(libc::SIG_IGN, 0),
         _ => {}
     }
     let dir = PathBuf::from(dir);
@@ -161,6 +164,20 @@ fn the_child() {
     assert_eq!(page(&one, 0), Ok(vec![0; 4096]));
     match how.as_str() {
         "unreadable" | "default" | "plain" | "told" => read_the_unreadable(),
+        "sent-ignored" => {
+            // By `raise`, to this thread, and by `kill`, to the process: each code a signal sent has here.
+            // SAFETY: sending a signal is always allowed; that it is ignored is the point.
+            unsafe {
+                libc::raise(libc::SIGBUS);
+                libc::kill(libc::getpid(), libc::SIGBUS);
+            }
+            let (_other, mut two) = data(&dir);
+            one.grow(8192).expect("it grows");
+            assert_eq!(page(&one, 4096), Ok(vec![0; 4096]));
+            two.cut(4096).expect("it is cut");
+            assert_eq!(page(&one, 4096), Err(Fault::PastTheEnd { at: 4096, len: 4096, file: 4096 }));
+            std::process::exit(WENT_ON);
+        }
         "sent-default" | "sent-plain" => {
             // SAFETY: raising a signal is always allowed; what it does is the point.
             unsafe { libc::raise(libc::SIGBUS) };
@@ -235,6 +252,16 @@ fn a_signal_sent_where_the_system_s_handler_was_ends_the_process_as_it_would() {
 fn a_signal_sent_goes_to_the_handler_that_was_there_before_for_it() {
     let output = child("sent-plain");
     assert_eq!(output.status.code(), Some(PLAIN), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// A signal sent, in a process whose handler was put in place where the signal was ignored, is ignored, and the
+/// handler stays: a read through the map that faults after it is answered as past the end. On Linux, where a signal
+/// sent is told from a fault.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_signal_sent_that_was_ignored_is_ignored_and_the_handler_stays() {
+    let output = child("sent-ignored");
+    assert_eq!(output.status.code(), Some(WENT_ON), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// A stack that overflows, in a process whose handler is in place, is the standard library's to say, and ends the

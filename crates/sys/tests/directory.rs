@@ -218,3 +218,185 @@ fn a_wait_sleeps_until_another_process_wakes_it() {
     assert!(fastest < Duration::from_millis(40), "woken, the fastest of five slept {fastest:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A punch to the file's end is done and one past it refused; a cut to the file's own length is done and one past it
+/// refused, the file as it was.
+#[test]
+fn a_punch_or_a_cut_to_the_end_is_done_and_one_past_it_refused() {
+    use hardwood_kernel::system::{Fault, File as _};
+    let dir = fresh("ends");
+    let mut data = Directory::open(&dir).expect("there").data().expect("it opens");
+    data.grow(1 << 16).expect("it grows");
+    assert_eq!(data.punch(1 << 15, 1 << 15), Ok(()));
+    let past = (1 << 15) + 1;
+    assert_eq!(data.punch(1 << 15, past), Err(Fault::PastTheEnd { at: 1 << 15, len: past, file: 1 << 16 }));
+    assert_eq!(data.cut(1 << 16), Ok(()));
+    assert_eq!(data.cut((1 << 16) + 1), Err(Fault::PastTheEnd { at: (1 << 16) + 1, len: 0, file: 1 << 16 }));
+    assert_eq!(data.len(), 1 << 16);
+    drop(data);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What is not there is answered as nothing, and not as an error: a segment not made, deleting one, another
+/// process's own file, whose lock is then free, and forgetting it.
+#[test]
+fn what_is_not_there_is_answered_as_nothing() {
+    let dir = fresh("not-there");
+    let mut one = Directory::open(&dir).expect("there");
+    assert_eq!(one.segment(7, false).map(|segment| segment.is_none()), Ok(true));
+    assert_eq!(one.delete_segment(7), Ok(()));
+    assert_eq!(one.lock(Lock::Of(0xdead), How::Shared, false), Ok(true));
+    one.unlock(Lock::Of(0xdead)).expect("it is let go");
+    assert_eq!(one.forget(0xdead), Ok(()));
+    assert!(matches!(one.slots(0xdead, 0, 64), Ok(None)));
+    drop(one);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Each word of each block of a process's slots is its own, and not its file's header: written through its own
+/// open, every one is read as written through another's, and a block asked of another size is refused by what the
+/// header says.
+#[test]
+fn every_word_of_every_block_of_slots_is_its_own() {
+    use hardwood_kernel::system::Fault;
+    let dir = fresh("slots");
+    let mut one = Directory::open(&dir).expect("there");
+    let mut two = Directory::open(&dir).expect("there");
+    assert_eq!(one.lock(Lock::Own, How::Exclusive, false), Ok(true));
+    let me = one.me();
+    let word = |block: u32, at: usize| u64::from(block) * 10 + at as u64 + 1;
+    let blocks: Vec<_> = (0..3).map(|block| one.slots(me, block, 4).expect("asked").expect("made")).collect();
+    for (block, words) in (0..).zip(&blocks) {
+        (0..4).for_each(|at| words.store(at, word(block, at)));
+    }
+    for block in 0..3 {
+        let theirs = two.slots(me, block, 4).expect("asked").expect("there");
+        assert_eq!(
+            (0..4).map(|at| theirs.load(at)).collect::<Vec<_>>(),
+            (0..4).map(|at| word(block, at)).collect::<Vec<_>>()
+        );
+    }
+    assert!(matches!(two.slots(me, 0, 8), Err(Fault::Words { asked: 8, has: 4 })));
+    drop((blocks, one, two));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A process's own lock let go and taken again is held: another asking is refused.
+#[test]
+fn a_process_s_own_lock_let_go_and_taken_again_is_held() {
+    let dir = fresh("own-again");
+    let mut one = Directory::open(&dir).expect("there");
+    let mut two = Directory::open(&dir).expect("there");
+    assert_eq!(one.lock(Lock::Own, How::Exclusive, false), Ok(true));
+    one.unlock(Lock::Own).expect("it is let go");
+    assert_eq!(one.lock(Lock::Own, How::Exclusive, false), Ok(true));
+    assert_eq!(two.lock(Lock::Of(one.me()), How::Shared, false), Ok(false));
+    drop((one, two));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The clock goes on, in milliseconds: read a little apart, it has moved by about as much.
+#[test]
+fn the_clock_goes_on_in_milliseconds() {
+    let dir = fresh("clock");
+    let one = Directory::open(&dir).expect("there");
+    let before = one.now();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let after = one.now();
+    assert!(after >= before + 40 && after < before + 10_000, "{before} then {after}");
+    drop(one);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A directory says where it is and which process it is, for whoever reads it in a failure.
+#[test]
+fn a_directory_says_where_and_who_it_is() {
+    let dir = fresh("said");
+    let mut one = Directory::open(&dir).expect("there");
+    let said = format!("{one:?}");
+    assert!(said.contains(&format!("{:?}", dir)) && said.contains(&format!("me: {}", one.me())), "{said}");
+    let words = format!("{:?}", one.shared(8).expect("made"));
+    assert!(words.contains("words: 8"), "{words}");
+    drop(one);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Whether this process may open anything, as root may: such a process cannot be refused, and is not asked.
+#[cfg(unix)]
+fn root() -> bool {
+    // SAFETY: the call only answers.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// A file of `dir` made with `mode`.
+#[cfg(unix)]
+fn made_with(dir: &std::path::Path, name: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, [0; 8]).expect("written");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("its mode is set");
+}
+
+/// `dir` given `mode`, and back to one that may be written and removed once `then` is done.
+#[cfg(unix)]
+fn with_mode(dir: &std::path::Path, mode: u32, then: impl FnOnce()) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("its mode is set");
+    then();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).expect("its mode is set");
+}
+
+/// What the system refuses is told as its error, and not taken for a file that is not there: a segment, another
+/// process's own file and its slots, and a starter's file, each that this process may not open.
+#[cfg(unix)]
+#[test]
+fn what_the_system_refuses_is_told_and_not_taken_for_gone() {
+    if root() {
+        return;
+    }
+    let dir = fresh("refused");
+    let mut one = Directory::open(&dir).expect("there");
+    made_with(&dir, "journal-0000000000000007", 0o000);
+    assert!(one.segment(7, false).is_err());
+    made_with(&dir, "own-000000000000beef", 0o000);
+    assert!(one.lock(Lock::Of(0xbeef), How::Shared, false).is_err());
+    assert!(one.slots(0xbeef, 0, 64).is_err());
+    made_with(&dir, "own-000000000000cafe.new", 0o000);
+    assert!(Directory::open(&dir).is_err(), "a starter's file it cannot open fails the open");
+    drop(one);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A directory nothing may be written in makes no process: the open is refused, and does not draw for ever.
+#[cfg(unix)]
+#[test]
+fn no_process_is_made_where_nothing_may_be_written() {
+    if root() {
+        return;
+    }
+    let dir = fresh("shut");
+    std::fs::create_dir_all(&dir).expect("made");
+    with_mode(&dir, 0o555, || assert!(Directory::open(&dir).is_err()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Forgetting a gone process's file that may not be removed yet leaves it for the next opener; one that is a
+/// directory, which no process's file is, is refused, on Linux, where removing a directory as a file says so.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_forgotten_yet_is_left_and_a_directory_refused() {
+    if root() {
+        return;
+    }
+    let dir = fresh("forgets");
+    let mut one = Directory::open(&dir).expect("there");
+    std::fs::create_dir(dir.join("own-000000000000f00d")).expect("made");
+    if cfg!(target_os = "linux") {
+        assert!(one.forget(0xf00d).is_err());
+    }
+    made_with(&dir, "own-0000000000000abc", 0o644);
+    with_mode(&dir, 0o555, || assert_eq!(one.forget(0xabc), Ok(())));
+    assert!(dir.join("own-0000000000000abc").exists(), "left for the next opener");
+    drop(one);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -174,3 +174,58 @@ crates/kernel/src/tree.rs: replace | with ^ in Summary::field
 # crates/sys/src/lib.rs: replace mapped::Mapped::copy_out -> Result<(), ()> with Ok(())
 #     why: Not built where they are run. The stand-in `mapped` for Windows, 32-bit processes and other architectures
 #     is compiled only there, and the mutants workflow runs on Linux on x86-64, so every mutant of it passes unbuilt.
+#
+# sys/mutants: the rest of crates/sys/src/lib.rs's in run 47947066049, with what it missed then killed by the checks
+# added after it.
+#
+# crates/sys/src/lib.rs: replace <impl system::File for Handle>::sync -> Result<(), Fault> with Ok(())
+# crates/sys/src/lib.rs: replace <impl System for Directory>::sync_directory -> Result<(), Fault> with Ok(())
+#     why: What a sync does shows only once the machine has stopped before the system wrote what it held, which no
+#     check in a running process sees: a read after it is answered from the system's cache either way. The replay of a
+#     crash at the level of blocks, which would, is owed (`docs/plan.md`, What is not in the tier yet).
+#
+# crates/sys/src/lib.rs: replace match guard error.kind() == io::ErrorKind::AlreadyExists with false in Directory::open
+#     why: The file it is refused is a starter's still unnamed under the number just drawn: two draws alike, a chance
+#     of one in 2^64, which no check can arrange without drawing the number itself.
+#
+# crates/sys/src/lib.rs: replace match guard error.kind() == io::ErrorKind::AlreadyExists with true in Directory::open
+# crates/sys/src/lib.rs: replace == with != in Directory::open
+#     why: Timeout: in a directory nothing may be written in, every error draws again, for ever. Caught in effect;
+#     listed because a hang is not a failure.
+#
+# crates/sys/src/lib.rs: replace own -> String with String::new()
+# crates/sys/src/lib.rs: replace own -> String with "xyzzy".into()
+# crates/sys/src/lib.rs: replace unnamed -> String with "xyzzy".into()
+#     why: Timeout: every number drawn is taken, the directory itself or a file all share, and the open draws for
+#     ever. Caught in effect; listed because a hang is not a failure.
+#
+# crates/sys/src/lib.rs: replace drawn -> u64 with 0
+# crates/sys/src/lib.rs: replace drawn -> u64 with 1
+#     why: Timeout: the second process to open draws the first's number for ever. Caught in effect; listed because a
+#     hang is not a failure.
+#
+# crates/sys/src/lib.rs: replace << with >> in drawn
+# crates/sys/src/lib.rs: replace >> with << in drawn
+# crates/sys/src/lib.rs: replace ^ with & in drawn
+# crates/sys/src/lib.rs: replace ^ with | in drawn
+# crates/sys/src/lib.rs: replace ^= with &= in drawn
+# crates/sys/src/lib.rs: replace ^= with |= in drawn
+#     why: A number mixed worse is still drawn from the clock's nanoseconds, which differ between any two draws the
+#     checks make, and a number already taken is drawn again: how far apart two draws fall is not a property a check
+#     can hold short of a bound on chance. One `^` with `&` hangs (a timeout), the others pass.
+#
+# crates/sys/src/lib.rs: replace match guard map.len == words * 8 with true in <impl System for Directory>::shared
+# crates/sys/src/lib.rs: replace match guard map.len == words * 8 with false in <impl System for Directory>::shared
+# crates/sys/src/lib.rs: replace == with != in <impl System for Directory>::shared
+# crates/sys/src/lib.rs: replace * with + in <impl System for Directory>::shared
+# crates/sys/src/lib.rs: replace * with / in <impl System for Directory>::shared
+#     why: Equivalent. A map kept is reached only once the lock file is `words` long, since one of another length is
+#     refused before it, so a kept map is always that long; and a map made again is of the same file, shared, whose
+#     words, a wait's and a wake's included (each keyed by the file and not the address), are the same memory.
+#
+# crates/sys/src/lib.rs: replace match guard !mine && os::gone(&error) with true in <impl System for Directory>::slots
+# crates/sys/src/lib.rs: replace match guard !mine && os::gone(&error) with false in <impl System for Directory>::slots
+# crates/sys/src/lib.rs: replace && with || in <impl System for Directory>::slots
+# crates/sys/src/lib.rs: delete ! in <impl System for Directory>::slots
+#     why: Reached only on Windows. A map of a file opened fails as gone only where a file being removed refuses a
+#     mapping; `mmap` of an open file never answers that it is not there, and the mutants workflow runs on Linux.

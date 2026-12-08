@@ -662,6 +662,62 @@ mod tests {
         drop((handle, of_the_map));
         let _ = (std::fs::remove_file(mapped), std::fs::remove_file(read));
     }
+
+    /// The system's error is told as the kernel's: a full disk as full, any other code as itself, and an error with
+    /// no code as -1.
+    #[test]
+    fn the_system_s_error_is_told_as_the_kernel_s() {
+        use super::{Fault, fault};
+        // ENOSPC on Unix, ERROR_DISK_FULL on Windows; EIO, and ERROR_ACCESS_DENIED.
+        let (full, other) = if cfg!(windows) { (112, 5) } else { (28, 5) };
+        assert_eq!(fault(&std::io::Error::from_raw_os_error(full)), Fault::Full);
+        assert_eq!(fault(&std::io::Error::from_raw_os_error(other)), Fault::Io(other));
+        assert_eq!(fault(&std::io::Error::other("no code")), Fault::Io(-1));
+    }
+
+    /// A read with `pread` that the system refuses is told as its error, a directory's here, and one cut short by a
+    /// file shorter than it says it is, as a file of the kernel's on Linux may be, as past the end.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_refused_is_the_system_s_error_and_one_cut_short_past_the_end() {
+        use hardwood_kernel::system::File as _;
+        use std::sync::atomic::AtomicU64;
+        let of = |file: std::fs::File| super::Handle { file, map: None, known: AtomicU64::new(0) };
+        let dir = std::fs::File::open(std::env::temp_dir()).expect("it opens");
+        let mut byte = [0; 1];
+        if std::fs::metadata(std::env::temp_dir()).expect("it is there").len() > 0 {
+            let refused = of(dir).copy_out(0, &mut byte);
+            assert!(matches!(refused, Err(super::Fault::Io(code)) if code > 0), "{refused:?}");
+        }
+        // Said to be a page long, and holding a line.
+        let short = std::path::Path::new("/sys/devices/system/cpu/online");
+        if cfg!(target_os = "linux") && short.exists() {
+            let mut page = vec![0; 4096];
+            let handle = of(std::fs::File::open(short).expect("it opens"));
+            assert_eq!(handle.len(), 4096);
+            assert_eq!(handle.copy_out(0, &mut page), Err(super::Fault::PastTheEnd { at: 0, len: 4096, file: 4096 }));
+        }
+    }
+
+    /// A map of the lock file or of slots let go of gives back what it held: more maps made and let go of, one after
+    /// another, than the system lets a process hold at once, are each made.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_map_of_words_let_go_of_is_given_back() {
+        let most: usize = std::fs::read_to_string("/proc/sys/vm/max_map_count")
+            .expect("it is read")
+            .trim()
+            .parse()
+            .expect("a number");
+        let path = std::env::temp_dir().join(format!("hardwood-words-given-back-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).expect("made");
+        file.set_len(4096).expect("it grows");
+        for n in 0..=most {
+            drop(super::Map::of(&file, 4096).unwrap_or_else(|error| panic!("map {n} of {most}: {error}")));
+        }
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(unix)]
