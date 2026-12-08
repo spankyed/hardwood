@@ -870,7 +870,7 @@ pub mod holds {
 #[cfg(test)]
 mod tests {
     use super::holds;
-    use super::{Action, Entry, Ghost, Moves, Node, Protocol, Seen, Spent, Stamped, State, System, range};
+    use super::{Action, Did, Entry, Ghost, Moves, Node, Protocol, Seen, Spent, Stamped, State, System, range};
     use crate::explore::{Check, Finding, Parted, Whole};
 
     fn check(model: &Stamped) -> Check<'_, Stamped> {
@@ -1082,5 +1082,87 @@ mod tests {
         // A change under one entry of a root whose children are branches: the entry's interval moves, and every key
         // under it is a yes, though no leaf beside the one written changed.
         assert!(breaks(&Stamped { protocol, keys: 6, commits: 6, ..TREE }, "a yes is owed"));
+    }
+
+    /// Eight keys and pages of four, joined by commit 3.
+    const EIGHT: Stamped = Stamped { keys: 8, fanout: 4, commits: 3, joins: true, ..TREE };
+
+    /// An entry of a leaf holding `keys`, its page written by `written` and its interval by `interval`.
+    fn leaf(low: u8, written: u8, interval: u8, keys: &[u8]) -> Entry {
+        let keys = keys.iter().fold(0, |keys, key| keys | 1 << key);
+        Entry { low, child_stamp: written, interval_stamp: interval, child: Node::Leaf { stamp: written, keys } }
+    }
+
+    /// The branch over `[0, 8)` of `entries` after commit 3 joins the two at `at`, cut at `cut`, and what it did.
+    fn joined(entries: Vec<Entry>, at: usize, cut: u8) -> (Vec<Entry>, Did) {
+        let (mut node, mut did) = (Node::Branch { stamp: 1, entries }, Did::default());
+        EIGHT.join(&mut node, (0, 8), at, cut, 3, &mut did);
+        let Node::Branch { entries, .. } = node else { unreachable!("a join leaves a branch") };
+        (entries, did)
+    }
+
+    /// A join is offered of each two neighbours the commit wrote either of, and of no two it wrote neither of.
+    #[test]
+    fn a_join_is_of_two_one_of_which_the_commit_wrote() {
+        let root = Node::Branch {
+            stamp: 3,
+            entries: vec![leaf(0, 1, 1, &[0, 1]), leaf(2, 3, 3, &[2, 3]), leaf(4, 1, 1, &[4, 5]), leaf(6, 1, 1, &[6])],
+        };
+        let mut found = Vec::new();
+        Stamped::joins(&root, 3, &mut Vec::new(), &mut found);
+        assert_eq!(found, vec![(vec![], 0), (vec![], 1)]);
+    }
+
+    /// Two leaves cut again inside the first: the page over the first's keys alone keeps the first's older interval,
+    /// and the page over both takes the newer, each owed as of the interval it takes.
+    #[test]
+    fn a_join_cut_inside_the_first_gives_its_first_page_the_first_s_interval() {
+        let (entries, did) = joined(vec![leaf(0, 1, 1, &[0, 1, 2]), leaf(4, 3, 2, &[4, 5])], 0, 1);
+        let stamps: Vec<(u8, u8)> = entries.iter().map(|entry| (entry.low, entry.interval_stamp)).collect();
+        assert_eq!(stamps, vec![(0, 1), (1, 2)]);
+        assert_eq!((did.owed, did.owed_as_of), (range(0, 8), [(1, range(0, 1)), (2, range(1, 8))]));
+        let seen = did.seen;
+        assert!(seen.joined && !seen.joined_and_cut_where_it_met);
+        assert!(!seen.joined_newer_into_older && !seen.branches_joined_over_both);
+    }
+
+    /// Two leaves written as one page take the newer interval, and are seen as the newer joined into the older only
+    /// where the second's is newer.
+    #[test]
+    fn a_join_as_one_page_takes_the_newer_interval() {
+        let (entries, did) = joined(vec![leaf(0, 1, 1, &[0, 1]), leaf(4, 3, 2, &[4])], 0, 0);
+        assert_eq!((entries.len(), entries[0].interval_stamp, did.owed_as_of[0]), (1, 2, (2, range(0, 8))));
+        assert!(did.seen.joined_newer_into_older && !did.seen.branches_joined_over_both);
+        let (entries, did) = joined(vec![leaf(0, 1, 2, &[0, 1]), leaf(4, 3, 2, &[4])], 0, 0);
+        assert_eq!((entries[0].interval_stamp, did.seen.joined_newer_into_older), (2, false));
+    }
+
+    /// A first entry's low is not what it covers, which begins where its branch does: a join of it owes from there,
+    /// and a join of two after it owes from the first's own low.
+    #[test]
+    fn a_join_owes_from_where_its_first_entry_s_interval_begins() {
+        let entries = vec![leaf(2, 1, 1, &[2, 3]), leaf(4, 3, 3, &[5]), leaf(6, 1, 1, &[6, 7])];
+        assert_eq!(joined(entries.clone(), 0, 0).1.owed, range(0, 6));
+        assert_eq!(joined(entries, 1, 0).1.owed, range(4, 8));
+    }
+
+    /// What a run is held to reach is not reached by a tree no commit has written: each says something.
+    #[test]
+    fn nothing_the_runs_are_held_to_reach_holds_at_the_start() {
+        let start = &EIGHT.initial()[0];
+        let reached: [fn(&State) -> bool; 10] = [
+            holds::a_leaf_splits,
+            holds::an_entry_absorbs_a_removed_neighbour,
+            holds::a_subtree_is_cut_out,
+            holds::a_root_collapses,
+            holds::a_tree_is_swapped_in,
+            holds::two_are_joined,
+            holds::a_join_is_cut_where_it_met,
+            holds::a_newer_interval_is_joined_into_an_older,
+            holds::branches_are_joined_over_both,
+            holds::the_tree_has_three_levels,
+        ];
+        assert!(reached.iter().all(|holds| !holds(start)));
+        assert!(!holds::a_range_is_pruned(&EIGHT)(start) && !holds::a_range_under_a_written_entry_is_pruned(&EIGHT)(start));
     }
 }

@@ -229,3 +229,19 @@ crates/kernel/src/tree.rs: replace | with ^ in Summary::field
 # crates/sys/src/lib.rs: delete ! in <impl System for Directory>::slots
 #     why: Reached only on Windows. A map of a file opened fails as gone only where a file being removed refuses a
 #     mapping; `mmap` of an open file never answers that it is not there, and the mutants workflow runs on Linux.
+#
+# kernel/join-interval (#245): crates/models/src/stamps.rs's `join` and `joins`, run 48106369448 (`--re 'join|note'`),
+# with what it missed then killed by the checks added after it. `hardwood-models` is not a crate the night mutates.
+#
+# crates/models/src/stamps.rs: replace | with ^ in Stamped::join
+#     why: Equivalent, both of them: the keys of two neighbouring leaves are under intervals that do not meet, so no
+#     key is in both, and `|` and `^` of them are one number; the keys folded into a page are each a key once.
+#
+# crates/models/src/stamps.rs: replace < with <= in Stamped::join
+#     why: Equivalent, both of them. The model cuts a join into at most two pieces, so a piece that only touches one of
+#     the two parts at a bound has the place they met as its cut, and its other bound is that part's: it is the part,
+#     `was` is found, and what overlaps it is not read.
+#
+# crates/models/src/stamps.rs: replace == with != in Stamped::join
+#     why: Timeout: `was` is then a part the piece is not, and the run is stopped at its time before it has told
+#     which property broke. Not a pass; listed because a timeout is not a failure.
