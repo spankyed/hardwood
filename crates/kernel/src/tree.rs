@@ -2176,6 +2176,24 @@ impl<F: File> Db<F> {
         self.put(CURSORS, name, &seq.to_bytes()).map(|_| ())
     }
 
+    /// End the cursor of the consumer `name`, which is at `after` where the consumer read it, in the write that is
+    /// open: the journal is no longer kept for it once this commits. Refused if the cursor is elsewhere or there is
+    /// none, the write to be given up and the consumer to read its cursor again (the model of the feed, `feed.rs`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CursorMoved`], and as [`Db::delete`].
+    pub fn end_cursor(&mut self, name: &[u8], after: Seq) -> Result<(), Error> {
+        let held = match self.get(At::Writing, CURSORS, name) {
+            Err(Error::NoSuchTree) => None,
+            held => held?,
+        };
+        if held.as_deref() != Some(after.to_bytes().as_slice()) {
+            return Err(Error::CursorMoved);
+        }
+        self.delete(CURSORS, name).map(|_| ())
+    }
+
     /// Every consumer's cursor as of a commit, by name.
     ///
     /// # Errors

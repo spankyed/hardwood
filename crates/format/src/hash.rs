@@ -8,7 +8,8 @@
 //!
 //! Both are written here from those documents, with no `unsafe` and nothing for a particular processor. Each is
 //! held to its official test vectors by a check its author did not write (`docs/design.md`, Commit, durability
-//! and recovery).
+//! and recovery). The real system has the CRC by the processor's own instruction as well, held to this one on
+//! every input it is tried with (`hardwood_sys::crc32c`).
 
 /// The first sixteen bytes of a BLAKE3 hash.
 pub type Hash128 = [u8; 16];
@@ -282,9 +283,14 @@ impl Blake3 {
 /// The Castagnoli polynomial, reflected.
 const CASTAGNOLI: u32 = 0x82F6_3B78;
 
-/// For each byte, what eight steps of the division come to.
-const TABLE: [u32; 256] = {
-    let mut table = [0; 256];
+/// For each byte, what the division comes to once the byte and so many bytes after it have gone in: `TABLES[0]`
+/// of the byte alone, which is eight steps, and `TABLES[n]` of the byte with `n` bytes of zeros after it.
+///
+/// A CRC is linear over XOR, so the eight bytes of a word are divided each on its own, as the byte it is with
+/// zeros where the bytes after it in the word lie, and the eight answers XORed (Kounavis and Berry, *A
+/// Systematic Approach to Building High Performance Software-based CRC Generators*, 2005: slicing by eight).
+const TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0; 256]; 8];
     let mut byte = 0;
     while byte < 256 {
         let mut crc = byte as u32;
@@ -293,18 +299,46 @@ const TABLE: [u32; 256] = {
             crc = if crc & 1 == 1 { (crc >> 1) ^ CASTAGNOLI } else { crc >> 1 };
             bit += 1;
         }
-        table[byte] = crc;
+        tables[0][byte] = crc;
         byte += 1;
     }
-    table
+    let mut zeros = 1;
+    while zeros < 8 {
+        let mut byte = 0;
+        while byte < 256 {
+            // One more byte of zeros: the eight steps of a byte, the byte being the low eight bits.
+            let crc = tables[zeros - 1][byte];
+            tables[zeros][byte] = (crc >> 8) ^ tables[0][(crc & 0xFF) as usize];
+            byte += 1;
+        }
+        zeros += 1;
+    }
+    tables
 };
 
 /// The CRC32C of `input` after `before`, which is the CRC32C of everything before it, or 0 if nothing is.
+///
+/// It takes eight bytes at a step, and what is left after the last eight a byte at a step. A page is 4 KiB of
+/// it on every read that first meets the page, which is why it is not the one table a byte at a time it was
+/// (`docs/plan.md`, Decisions made in this repository).
 #[must_use]
 pub fn crc32c(before: u32, input: &[u8]) -> u32 {
     let mut crc = !before;
-    for byte in input {
-        crc = (crc >> 8) ^ TABLE[usize::from((crc as u8) ^ byte)];
+    let (eights, rest) = input.as_chunks::<8>();
+    for &[a, b, c, d, e, f, g, h] in eights {
+        // The sum so far goes into the first four bytes, as it goes into each byte a byte at a time.
+        let [a, b, c, d] = (crc ^ u32::from_le_bytes([a, b, c, d])).to_le_bytes();
+        crc = TABLES[7][usize::from(a)]
+            ^ TABLES[6][usize::from(b)]
+            ^ TABLES[5][usize::from(c)]
+            ^ TABLES[4][usize::from(d)]
+            ^ TABLES[3][usize::from(e)]
+            ^ TABLES[2][usize::from(f)]
+            ^ TABLES[1][usize::from(g)]
+            ^ TABLES[0][usize::from(h)];
+    }
+    for byte in rest {
+        crc = (crc >> 8) ^ TABLES[0][usize::from((crc as u8) ^ byte)];
     }
     !crc
 }
@@ -411,6 +445,36 @@ mod tests {
         up.reverse();
         assert_eq!(crc32c(0, &up), 0x113F_DB5C);
         assert_eq!(crc32c(0, &[]), 0);
+    }
+
+    /// The CRC as RFC 3720 defines it, a bit at a step with no table: what the tables are a faster way to.
+    fn a_bit_at_a_step(input: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for byte in input {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0x82F6_3B78 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    /// Every length from none to past a hundred words, so every count of whole words with every count of bytes
+    /// left over, from every place in a word a first byte can lie.
+    #[test]
+    fn a_crc_is_the_one_a_bit_at_a_step_gives_at_every_length_from_every_place_in_a_word() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut bytes = [0u8; 840];
+        for byte in &mut bytes {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            *byte = (state >> 56) as u8;
+        }
+        for from in 0..8 {
+            for len in 0..=bytes.len() - from {
+                let input = &bytes[from..from + len];
+                assert_eq!(crc32c(0, input), a_bit_at_a_step(input), "of {len} bytes from {from}");
+            }
+        }
     }
 
     #[test]
