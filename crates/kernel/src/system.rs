@@ -22,7 +22,8 @@
 //! it and the simulated system under it, by two hands, and neither can be begun without it.
 //!
 //! **Every call of [`System`], [`Shared`] and [`File`] is a place a process can be stopped,** and the only
-//! places. A process that dies is one whose call does not return: no line of the kernel runs after it, no error
+//! places, but for [`File::crc32c`], which reads no file and asks nothing of the system: it is the system's way of
+//! taking a sum, of bytes the kernel already has. A process that dies is one whose call does not return: no line of the kernel runs after it, no error
 //! is handed back to be handled, nothing is let go. So the kernel is never told that it is dead, and what it
 //! leaves behind is whatever it had done by the call before. That is why shared memory is reached by calls and
 //! not through a reference: between a load and a swap another process may run, and must be able to.
@@ -47,6 +48,8 @@
 
 use core::cmp::Ordering;
 use core::fmt;
+
+use crate::hash;
 
 /// One file, as the kernel uses it.
 ///
@@ -96,6 +99,14 @@ pub trait File {
             }
         }
         Ok(len.cmp(&with.len()))
+    }
+
+    /// The CRC32C of `input` after `before`, which is the CRC32C of everything before it, or 0 if nothing is: the
+    /// format's [`hash::crc32c`], which this is. It is how the page store checks a page it reads, and a system with a
+    /// faster way of taking the same sum puts it here, held to the format's on inputs drawn at random. It reads no
+    /// file, and is no place a process is stopped.
+    fn crc32c(&self, before: u32, input: &[u8]) -> u32 {
+        hash::crc32c(before, input)
     }
 
     /// Write `bytes` at `at`, over what is there.
@@ -182,6 +193,10 @@ impl<F: File + ?Sized> File for &mut F {
 
     fn compare(&self, at: u64, len: usize, with: &[u8]) -> Result<Ordering, Fault> {
         (**self).compare(at, len, with)
+    }
+
+    fn crc32c(&self, before: u32, input: &[u8]) -> u32 {
+        (**self).crc32c(before, input)
     }
 
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {

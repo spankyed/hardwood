@@ -103,7 +103,7 @@ The journal is the only root. A commit, a checkpoint and the start of a session 
 - One 128-bit function for all three means one set of vectors and one place to be wrong. It needs no key, and it is collision resistant, so the content hash is never weak in its `lift`.
 - The content hash is for finding damage and a replay that went wrong. It is not for keeping out someone who chooses the keys: a sum of lifts is not that, whatever the lift.
 - CRC32C is what tells a torn or rotted record or page from a whole one, at a few bytes of it and a fraction of the time. What it cannot tell, a page left at its earlier valid content, the parent's copy of it does.
-- CRC32C is taken eight bytes at a step: by eight tables it is of the order of two gigabytes a second, and by the instruction of the order of eight, so a 4 KiB page is about two microseconds or half of one. A page is summed when it is written and when a reader first meets it, so this is in every commit and every cold read.
+- CRC32C is taken eight bytes at a step: by eight tables it is of the order of two gigabytes a second, and by the instruction of the order of eight, so a 4 KiB page is about two microseconds or half of one. A page is summed when it is written and when a reader first meets it, so this is in every commit and every cold read. The page store checks what it reads by the sum its file takes (`File::crc32c`), which is the format's by default and the instruction in the real system; the simulated one keeps the format's, so a run of it is the same on every processor. A page is sealed by the format's writers, as a record is, at the format's speed: what is summed when it is written is a commit's pages, and what is summed on a read is what every reader meets.
 - Scalar BLAKE3 is of the order of a gigabyte a second, and about a tenth of a microsecond for a small row. A commit does not notice. A bulk load and a large staged value might, a 64 MiB value being tens of milliseconds of hashing, and a reading of either at stage 5 that shows it is what would bring vector code in.
 
 Replay is logical, not bit for bit: it is free to lay pages out and allocate differently from the first time. Page layout is therefore no part of the journal's format, and a new build can replay a tail an older one wrote.
@@ -423,6 +423,28 @@ Indexes split into two classes by what they cost a commit. Cheap ones are update
 
 Precedent: Lucene and Tantivy segments for text; FreshDiskANN and LanceDB for vectors.
 
+## What each operation costs
+
+The kernel is held to bounds as well as to readings. A reading says how fast one machine was on one day; a bound
+says what a cost may grow with, and it is counted, never timed: at the system (what the simulated system is asked
+for: an open, a listing, a read, a write, a sync) and by the kernel's own counts of what it did (pages copied out,
+pages summed, rows hashed, free extents looked at), as the page store counts the pages it reads.
+
+| Operation | What it may grow with | What it never grows with |
+| --- | --- | --- |
+| A snapshot begun and ended | Nothing: once its process has begun one, it opens no file and maps none | The file, the journal, the snapshots before it |
+| A read | The tree's height | The rows of the pages on its path beyond what a search probes; the reads before it |
+| A write begun | The reader slots a look looks at | The files in the directory and the journal's segments: no process is listed unless one attached or went since a writer last asked |
+| A put, a delete, a get in a write | The tree's height and the bytes of one page | How many rows the leaf holds: a leaf a write changes is kept as its page's bytes |
+| A commit | The pages and the rows it changed: each page written once, and once more at each spill of its write, and summed as often as written; each row it changed hashed, the free extents it takes and gives looked at | The file's size, how many extents are free, how many pages wait, the rows it left alone |
+| A commit's pages | One call to the system for each run of pages that lie one after another | How many pages a run holds |
+
+- **Counted where a consumer is.** The bounds are held on the simulated system by checks that run the same change
+  against a file with few free extents and one with many, a leaf of few rows and one of many, a directory of few
+  files and one of many, and compare the counts.
+- **What a bound does not say.** How long a page takes to sum or a call to return. That is a reading, and the three
+  speed claims are held by records ([plan.md](plan.md)).
+
 ## Verification
 
 Every guarantee has a check that fails if the guarantee breaks, and the protocol models are written before the code they model. The models of the journal (commit, checkpoint and recovery), of staged values, of leases and links in a session that goes on, of giving space back, of folding an index, of which checkpoint records count, of opening, of recovery after a failed sync and of what such a sync leaves unwritten, of reclamation, of what a commit says of the space as a chain, of stamps and of tracked reads are in `crates/models`, and each rule above that a model was run without is a test there.
@@ -444,6 +466,7 @@ Every guarantee has a check that fails if the guarantee breaks, and the protocol
 | Behaviour matches LMDB where both apply | The same operation sequences run against the LMDB wrapper and a `BTreeMap` model |
 | Nothing is left behind by a death | `kill -9` at every step of commit, checkpoint and recovery, with other processes waiting, on Linux, macOS and Windows |
 | Tests that mean something | Mutation testing over the kernel; a survivor is killed or listed with its reason |
+| A cost grows only with what it should | The same change made in a small file and a large one, a full leaf and a sparse one, a short journal and a long one, and what the system was asked and what the kernel counted compared |
 
 Real faults run in CI as well: sync failures injected with device-mapper targets, LazyFS for lost and torn writes, truncation under readers, and flipped bits.
 

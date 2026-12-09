@@ -30,11 +30,31 @@
 //!
 //! A run answers only when it has seen everything. One stopped by its limit is [`Finding::Unfinished`], which
 //! [`Report::assert_holds`] refuses as it refuses a broken property.
+//!
+//! A run keeps every state it visits until it answers. Past [`LARGE`] of them it waits for any other run of the
+//! process that is past as many to answer before it goes on, so that a process holds one large run at a time: what
+//! its runs keep at once is one large run and the small ones beside it, however many run together. What a run finds
+//! is the same; only when it finds it moves.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
 use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// How many states a run keeps before it waits for its turn as a large one.
+///
+/// What it spends against: GitHub's macOS runner has 7 GB and three threads. This crate's tests in the profile
+/// `cargo xtask check` uses, at three threads, peaked at 8.2 GB with no turns, 6.8 GB with turns past a million
+/// states, and 5.5 GB with turns past this many, near the 5.3 GB of the tests one at a time (2026-12-09, macOS). The
+/// largest runs measured alone are 3.4 GB (`staging`'s with writers attached, 13.6 million states) and 3.1 GB (the
+/// shared store's, 17.2 million): what lies between those and 5.3 GB is a run not measured alone, or what one run
+/// freed and the process did not give back. A model that makes a larger run raises the peak by as much. Turns cost
+/// time: the crate at three threads took 338 s with none and 754 s with these.
+pub const LARGE: usize = 100_000;
+
+/// The turn of the one large run a process goes on with at a time.
+static LARGE_RUN: Mutex<()> = Mutex::new(());
 
 /// A system small enough to visit every state of.
 pub trait Model {
@@ -346,7 +366,12 @@ impl<'m, M: Model> Check<'m, M> {
 
         // `seen.states` is the queue as well: a state is appended when first reached and visited in that order.
         let mut next = 0;
+        let mut turn: Option<MutexGuard<'static, ()>> = None;
         while next < seen.states.len() {
+            if turn.is_none() && seen.states.len() >= LARGE {
+                // A run that panicked in its turn ended it: the turn is had all the same.
+                turn = Some(LARGE_RUN.lock().unwrap_or_else(PoisonError::into_inner));
+            }
             let from = next;
             next += 1;
             let state = Rc::clone(&seen.states[from]);

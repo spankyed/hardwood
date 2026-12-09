@@ -128,9 +128,27 @@ mod unix {
         }
     }
 
+    /// One figure as a record holds it: what it is, its row, and whether the door's holds.
+    struct Held {
+        what: String,
+        row: String,
+        holds: bool,
+    }
+
+    impl From<&Beside> for Held {
+        fn from(figure: &Beside) -> Held {
+            Held { what: figure.what.clone(), row: figure.row(), holds: figure.holds }
+        }
+    }
+
     /// The record, if every figure holds; if one does not, the record printed and refused, and nothing written.
     fn held(record: Record, figures: &[Beside]) -> Result<Record, String> {
-        let record = figures.iter().fold(record, |record, figure| record.with("", &figure.what, &figure.row()));
+        held_all(record, &figures.iter().map(Held::from).collect::<Vec<_>>())
+    }
+
+    /// As [`held`], of figures of any kind.
+    fn held_all(record: Record, figures: &[Held]) -> Result<Record, String> {
+        let record = figures.iter().fold(record, |record, figure| record.with("", &figure.what, &figure.row));
         let short: Vec<&str> =
             figures.iter().filter(|figure| !figure.holds).map(|figure| figure.what.as_str()).collect();
         if short.is_empty() {
@@ -487,6 +505,47 @@ mod unix {
         }
     }
 
+    /// How much more of its data file the door may have than LMDB has of its own, as a share of LMDB's: a quarter.
+    const SIZE_SHARE: u64 = 4;
+    /// How much the steps may grow the door's data file past what they grow LMDB's, beyond that share: 16 MiB.
+    const SIZE_SLACK: u64 = 16 << 20;
+
+    /// How long each data file is: LMDB's `data.mdb` and the door's `data`, what each has given out of the file.
+    #[derive(Clone, Copy)]
+    struct Sizes {
+        lmdb: u64,
+        door: u64,
+    }
+
+    impl Sizes {
+        fn of(lmdb: &Path, door: &Path) -> io::Result<Sizes> {
+            Ok(Sizes { lmdb: fs::metadata(lmdb.join("data.mdb"))?.len(), door: fs::metadata(door.join("data"))?.len() })
+        }
+
+        /// The door's no longer than LMDB's and a quarter of it.
+        fn held(self, what: &str) -> Held {
+            let holds = self.door <= self.lmdb + self.lmdb / SIZE_SHARE;
+            Held { what: what.to_string(), row: self.row(holds), holds }
+        }
+
+        /// What the steps grew the door's by, from `before`, no more than they grew LMDB's, a quarter of LMDB's
+        /// besides, and 16 MiB: a file whose free space is said again and again takes its own pages, and no more.
+        fn grown(self, before: Sizes, what: &str) -> Held {
+            let (lmdb, door) = (self.lmdb.saturating_sub(before.lmdb), self.door.saturating_sub(before.door));
+            let holds = door <= lmdb + self.lmdb / SIZE_SHARE + SIZE_SLACK;
+            Held { what: what.to_string(), row: Sizes { lmdb, door }.row(holds), holds }
+        }
+
+        fn row(self, holds: bool) -> String {
+            format!(
+                "The door: {} bytes. LMDB: {} bytes. {}",
+                self.door,
+                self.lmdb,
+                if holds { "It holds." } else { "It does not hold." }
+            )
+        }
+    }
+
     /// The `n`th flush of a reply as the exemplar writes one: 40 to 120 bytes, about 80.
     fn flush(n: u64) -> Vec<u8> {
         let len = 40 + (n * 37 % 81);
@@ -513,6 +572,7 @@ mod unix {
         }
         both.seal.seal(&env).map_err(failed)?;
         both.db.wait_durable(both.db.committed()).map_err(door_failed)?;
+        let loaded = Sizes::of(&lmdb_dir, &door_dir).map_err(failed)?;
 
         let mut steps = |sealed: bool| -> io::Result<(Timing, Timing)> {
             let (mut lmdb, mut door) = (Vec::new(), Vec::new());
@@ -527,6 +587,7 @@ mod unix {
         };
         let (step_lmdb, step_door) = steps(false).map_err(failed)?;
         let (step_lmdb_sealed, step_door_sealed) = steps(true).map_err(failed)?;
+        let stepped = Sizes::of(&lmdb_dir, &door_dir).map_err(failed)?;
 
         let mut replies = |in_segments: bool, sealed: bool| -> io::Result<(Timing, Timing)> {
             let (mut lmdb, mut door) = (Vec::new(), Vec::new());
@@ -595,6 +656,12 @@ mod unix {
             Beside::faster("A reply appended to, made durable at every flush", plain_lmdb_sealed, plain_door_sealed),
         ];
         let reading = figures.iter().map(Beside::said).collect::<Vec<_>>().join("; ");
+        let steps = 2 * (STEP_SETTLING + STEP_ROUNDS);
+        let sizes = [
+            loaded.held("The data file after the load"),
+            stepped.held(&format!("The data file after {steps} steps")),
+            stepped.grown(loaded, &format!("What {steps} steps grew the data file by")),
+        ];
         let record = Record::new(
             "speed.step-and-reply",
             "The step and the streamed reply, as their exemplars, are faster than LMDB's baselines for them.",
@@ -627,7 +694,16 @@ mod unix {
              what the same work costs on both.",
         )
         .with("What was timed", "Asked", &format!("elmdb at `{ELMDB}`, as `baseline.step` and `baseline.streamed-reply` follow it; `Shape::APACK`, seed {:#x}", shape.seed))
-        .with("Asked", "The exemplar's reply", &format!("Appended to, nothing synced: {}. Made durable at every flush: {}", exemplar.phrase(), exemplar_sealed.phrase()));
-        held(about(record, Some(page), repository), &figures)
+        .with("Asked", "The exemplar's reply", &format!("Appended to, nothing synced: {}. Made durable at every flush: {}", exemplar.phrase(), exemplar_sealed.phrase()))
+        .with(
+            "The exemplar's reply",
+            "The data files",
+            "Each is held as well: a door faster than LMDB that grows its file without bound is not the store the \
+             claim is of. LMDB's `data.mdb` and the door's `data`, read after the load is made durable and after \
+             the steps: the door's no longer than LMDB's and a quarter of it, and what the steps grew it by no more \
+             than they grew LMDB's, a quarter of LMDB's besides, and 16 MiB",
+        );
+        let held_too: Vec<Held> = figures.iter().map(Held::from).chain(sizes).collect();
+        held_all(about(record, Some(page), repository), &held_too)
     }
 }
