@@ -225,15 +225,18 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   live reader a page written wrong and unsummed in 14; one store kept across a recovery refuses readers after it
   by the earlier poison in 11.
 
-- **2026-12-09, the reviewer's whole runs and the kernel's writer. A mutant caught or timed out by timing.** `*=`
-  for `+=` where a value with no head is hashed again in pieces (`Db::reopened`) left the place at 0, and the loop
-  spun. Whether cargo-mutants called it caught or timed out turned on whether another test failed first and stopped
-  the run before 600 s: caught, timed out, then caught again over three hand-started whole runs (47929175854,
-  48051067296, 48222839287), so its entry among those let stand went stale and the run failed the other way round.
-  No whole run can be relied on while one mutant's answer is timing. The loop is now bounded by how many pieces
-  there are, not by a place it moves on, so a mutant of it reads wrong bytes, which the hash refuses at once, or
-  ends. A mutant that only spins says nothing about the tests; a loop whose bound a mutant can take away is what
-  made it spin.
+- **2026-12-09, the reviewer's mutant run and the kernel's writer. Five survivors in what W1 keeps of the space,
+  and a test that never reached what it was for.** The reviewer's run of `space.rs` left five: in holding out and in
+  claiming, `at < end` and `first < at + held` each made `<=`, and a filter of pieces of no pages made `>=`. A test
+  that a lease or a claim only touching an extent changes nothing of it killed the four comparisons. Writing it found
+  a defect: a lease of no pages inside a free extent split it in two that touch, which a commit would then say. The
+  filter was equivalent, since joining takes a piece of no pages as nothing, and is gone. The two sites now share one
+  test of whether extents overlap. The space now holds itself whole after each change in a build that checks itself.
+  `abandoned.rs`, which stops a commit at each of its calls, had reached no stop after a page of the stopped commit's
+  chain was written (59 stops, none after a chain page), though the test said that was what it was for: the stopped
+  commit's chain was one page. It now frees a row from every other leaf of a table scattered over hundreds, so its
+  chain takes more pages; 3 of 665 stops come after one, and the test asserts at least one does. An ordinary test
+  would have found the split lease only by asking for it; the mutant run is what asked.
 
 ## What review changed
 
