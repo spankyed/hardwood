@@ -995,6 +995,12 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
       that is there: the kernel's make, under the recovery lock, refuses anything but a file of zeros or none, so
       what reaches it is refused as what it is, and nothing is written. The door's open read the whole data file to
       tell whether a header is there; it reads the header's bytes alone (2026-12-07).
+    - **The page size of a database an open makes.** `Options::page_size(bytes)`, a power of two from 4 to 64 KiB
+      as the format takes (`file::Header::new`), and `Error::PageSize` for another, before the directory is made. A
+      database that is there is opened at its own size whatever the option says, as SQLite's `page_size` is, and
+      `Db::page_size()` says which: a refusal on a difference would have the caller remember what each database was
+      made with, which its file says already. The default stays 4 KiB until track.md's E2 (hardwood#275) reads what
+      a larger page buys and decides. Built (2026-12-09): `crates/hardwood/tests/page_size.rs`.
     - **Opens for tests: a feed cap and no sync.** An open takes options, and these are two: the journal kept for
       the feed's cursors no more than so many segments behind its tail (`Hold::set_feed_cap`), and design.md's one
       unsafe mode, `test_no_sync`: a system whose sync returns without writing, durable against a process's death and
