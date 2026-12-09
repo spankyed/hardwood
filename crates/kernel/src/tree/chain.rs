@@ -42,7 +42,8 @@ pub(super) struct Said {
     pub(super) chain: Vec<Before>,
     /// How many of the chain's first pages are its whole: the change from nothing it began with.
     whole: usize,
-    /// What it said is free and waits, whole, in a build that checks itself: what what changed since is held to.
+    /// What it said is free and waits, whole: here only to hold what the space kept of what changed to what
+    /// comparing finds (`Diff::between`), and no state. A build that does not check itself never computes it.
     #[cfg(debug_assertions)]
     lists: (Vec<Extent>, Vec<(u64, Extent)>),
 }
