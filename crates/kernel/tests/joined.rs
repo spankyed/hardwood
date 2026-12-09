@@ -229,11 +229,17 @@ fn a_commit_of_one_key_writes_past_its_path_only_to_even_out_what_was_small() {
                 let neighbours = db.neighbours_read();
                 for round in 0..ONE_KEY {
                     let n = (rows / 3 + round * 7) % rows;
+                    let read_before = db.neighbours_read();
                     let wrote = tree_pages(&mut db, |db| {
                         db.put(TREE, &key(n, keys), &value(round + pass as u64, 32)).expect("it is put");
                     });
                     let path = path(&db);
                     let branches = shape(&db).len() - 1;
+                    let reads = db.neighbours_read() - read_before;
+                    assert!(
+                        reads <= branches as u64 + 1,
+                        "{keys:?}: a commit of one key read {reads} pages beside its path, more than one a level"
+                    );
                     assert!(
                         wrote.len() >= path,
                         "{keys:?}: a commit of one key wrote {} for a path of {path}",

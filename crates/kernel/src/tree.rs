@@ -4054,6 +4054,13 @@ impl<F: File> Db<F> {
             }
             let joined_last = last && from + 1 == entries.len();
             let fences = (&entries[into].0, &entries[from].0);
+            // Two that end the tree are cut filling the first, and are two only where the first is small: then
+            // the even cut and the filling one both cut past where they meet, or neither cuts, so which the two
+            // are weighed by does not change whether they are joined.
+            debug_assert!(
+                !joined_last || self.cuts_back(&both, fences, wide, true) == self.cuts_back(&both, fences, wide, false),
+                "two at the end of the tree are cut back by one cut and not the other"
+            );
             if !self.join_as_before && self.cuts_back(&both, fences, wide, joined_last) {
                 at += 1;
                 continue;
