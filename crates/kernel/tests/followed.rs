@@ -419,3 +419,49 @@ fn a_chain_said_in_no_pages_or_in_part_of_one_is_refused() {
     assert_eq!(adopted(&[(3, &bytes)], 3, size + 1), REFUSED, "a page and a byte");
     assert_eq!(adopted(&[(3, &bytes)], 3, 2 * size - 1), REFUSED, "a byte short of two pages");
 }
+
+/// A writer's store meets the end of the file only where a commit names a page past it, as a file cut short under
+/// the lock leaves: a chain whose newest page lies past the end of the file, or a tree's page within the end a chain
+/// says and past the file's. Each is given out to be read, and the read is the system's refusal, not damage: the
+/// writer's store is not poisoned, and the space is as it was. Only a reading store answers a page cut off as damage.
+#[test]
+fn a_page_a_commit_names_past_the_file_is_the_systems_refusal_to_a_writer_and_poisons_nothing() {
+    fn past_the_file<T>(refused: &Result<T, Error>) -> bool {
+        matches!(
+            refused,
+            Err(Error::Store(hardwood_kernel::store::Error::System(hardwood_kernel::system::Fault::PastTheEnd { .. })))
+        )
+    }
+    let mut db = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
+    let pages = db.store().file().len() / u64::from(PAGE);
+    // A chain of one page, at page 3, that says pages are given out twenty past the end of the file.
+    let (bytes, _) = page(Seq::new(1, 2), None, &Change { end: pages + 20, ..Change::default() });
+    db.store_mut().file_mut().write(3 * u64::from(PAGE), &bytes).expect("it is written");
+    let at = |page: u64| Spill {
+        len: u64::from(PAGE),
+        page: PageNumber::new(page).expect("not zero"),
+        hash: Blake3::of(&bytes),
+        head: false,
+    };
+    // Its newest page past the file.
+    let (end, space) = (db.store().end(), followers(&db));
+    let refused = db.adopt_space(at(pages + 5));
+    assert!(past_the_file(&refused), "{refused:?}");
+    assert!(!db.store().is_poisoned(), "the writer's store is not poisoned");
+    assert_eq!((db.store().end(), followers(&db)), (end, space), "the space is as it was");
+    // A catalog's root within the end the chain says, and past the file's.
+    let seq = Seq::new(1, 2);
+    let root = Child {
+        page: PageNumber::new(pages + 5).expect("not zero"),
+        checksum: 1,
+        stamp: seq,
+        interval: seq,
+        count: 0,
+        hash: [0; 16],
+    };
+    assert_eq!(db.follow(seq, Some((root, 1)), Some(at(3))), Ok(()));
+    assert_eq!(db.store().end(), pages + 20);
+    let refused = db.get(At::Newest, b"t", b"k").map(|value| value.is_some());
+    assert!(past_the_file(&refused), "{refused:?}");
+    assert!(!db.store().is_poisoned(), "the writer's store is not poisoned");
+}

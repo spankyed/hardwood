@@ -772,11 +772,86 @@ fn a_reading_store_answers_a_page_cut_off_the_file_as_damage_and_poisons_nothing
         store.write(number(page), &leaf(page, Seq::new(1, 2))).expect("it was given out");
     }
     let mut reading = Store::reading(store.file().clone()).expect("it is a database");
-    assert!(reading.is_reading());
     assert!(reading.page(&mut Kept::new(8), number(3), None).is_ok());
     reading.file_mut().cut(3 * u64::from(PAGE as u32)).expect("it is cut");
     let cut = reading.page(&mut Kept::new(8), number(3), None).err();
     assert_eq!(cut, Some(Error::Damaged { page: number(3), why: Malformed::OutOfPage }));
     assert!(!reading.is_poisoned());
     assert!(reading.page(&mut Kept::new(8), number(2), None).is_ok());
+}
+
+/// A file in memory that counts how many times its length is asked.
+struct Measured {
+    sim: Sim,
+    asked: std::cell::Cell<u64>,
+}
+
+impl File for Measured {
+    fn len(&self) -> u64 {
+        self.asked.set(self.asked.get() + 1);
+        self.sim.len()
+    }
+
+    fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+        self.sim.copy_out(at, into)
+    }
+
+    fn crc32c(&self, before: u32, input: &[u8]) -> u32 {
+        self.sim.crc32c(before, input)
+    }
+
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+        self.sim.write(at, bytes)
+    }
+
+    fn grow(&mut self, len: u64) -> Result<(), Fault> {
+        self.sim.grow(len)
+    }
+
+    fn sync(&mut self) -> Result<(), Fault> {
+        self.sim.sync()
+    }
+
+    fn syncs(&self) -> bool {
+        self.sim.syncs()
+    }
+}
+
+/// A reading store over a file of a header and three leaves, its length counted.
+fn reading_three() -> Store<Measured> {
+    let mut store = made();
+    store.take(3).expect("there is room");
+    for page in 1..=3 {
+        store.write(number(page), &leaf(page, Seq::new(1, 2))).expect("it was given out");
+    }
+    let mut sim = store.file().clone();
+    sim.cut(4 * PAGE as u64).expect("it is cut to what was written");
+    Store::reading(Measured { sim, asked: std::cell::Cell::new(0) }).expect("it is a database")
+}
+
+/// A reading store measures the file only when a read passes the end it knows: one of the last page it knows of asks
+/// the system nothing more.
+#[test]
+fn a_reading_store_measures_the_file_only_when_a_read_passes_the_end_it_knows() {
+    let mut reading = reading_three();
+    assert_eq!(reading.end(), 4);
+    let asked = reading.file().asked.get();
+    assert!(reading.page(&mut Kept::new(8), number(3), None).is_ok());
+    assert!(reading.page(&mut Kept::new(8), number(1), None).is_ok());
+    assert_eq!(reading.file().asked.get(), asked, "a read within the end known measures nothing");
+    assert_eq!(reading.page(&mut Kept::new(8), number(4), None).err(), Some(Error::NoSuchPage(number(4))));
+    assert_eq!(reading.file().asked.get(), asked + 1, "one past it measures the file once");
+}
+
+/// A reading store asked for a page past the end of the file, measured, answers that there is no such page: it is
+/// not read, and is not damage.
+#[test]
+fn a_reading_store_asked_for_a_page_past_the_file_answers_there_is_none() {
+    let mut reading = reading_three();
+    for page in [4, 5, 9, 4096] {
+        let past = reading.page(&mut Kept::new(8), number(page), None).err();
+        assert_eq!(past, Some(Error::NoSuchPage(number(page))), "page {page}");
+    }
+    assert_eq!(reading.end(), 4, "the end is the file's");
+    assert!(!reading.is_poisoned());
 }

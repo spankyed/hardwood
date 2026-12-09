@@ -143,15 +143,19 @@ fn a_damaged_page_refuses_the_reads_that_reach_it_and_no_others() {
 fn a_page_written_wrong_where_a_believed_number_was_used_again_is_summed_and_refused() {
     let machine = Machine::new();
     let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
-    rewrite(&mut hold, b"a", 1);
+    // A few commits first, so that the tree's leaf is written at pages the commits before it freed, and not only at
+    // the end of the file or at pages something else keeps.
+    for n in 1..=3 {
+        rewrite(&mut hold, b"a", n);
+    }
     // A reader reads the tree, and the store believes its leaf by what it summed there.
     let mut reader = hold.read().expect("it starts");
-    assert_eq!(get(&mut reader, b"a"), Ok(Some(value(1))));
-    let believed = pages_of(&machine, 1);
+    assert_eq!(get(&mut reader, b"a"), Ok(Some(value(3))));
+    let believed = pages_of(&machine, 3);
     drop(reader);
     // Commits until one writes the tree's leaf at a number the store believed: free once nothing holds it.
     let mut used_again = None;
-    for n in 2..60 {
+    for n in 4..60 {
         rewrite(&mut hold, b"a", n);
         if let Some(page) = pages_of(&machine, n).into_iter().find(|page| believed.contains(page)) {
             used_again = Some((n, page));

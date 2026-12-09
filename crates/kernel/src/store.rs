@@ -264,12 +264,6 @@ impl<F: File> Store<F> {
         Ok(Store { reading: true, ..Store::open(file)? })
     }
 
-    /// Whether this is a store a hold's readers share.
-    #[must_use]
-    pub fn is_reading(&self) -> bool {
-        self.reading
-    }
-
     /// Whether the database `file` holds was made by a system that syncs as `file`'s does ([`File::syncs`]), read
     /// from its header alone, before anything else of the database is read or written. Of a file that holds no
     /// database, or none this build reads, nothing is said: an open refuses it for what it is.
