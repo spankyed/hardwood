@@ -4215,6 +4215,8 @@ impl<F: File> Db<F> {
         // without acting: it runs with the store kept quiet, so it asks the system for nothing and moves nothing of
         // what is kept, and a commit it would need the file for is not compared.
         #[cfg(debug_assertions)]
+        let mut whole_refused = None;
+        #[cfg(debug_assertions)]
         if self.wholes.on {
             let quiet = self.store.quiet();
             self.plan = Plan { counting: true, whole: true, ..Plan::default() };
@@ -4230,7 +4232,9 @@ impl<F: File> Db<F> {
                     self.wholes.compared += 1;
                 }
                 Err(Error::Store(store::Error::Quiet)) => self.wholes.skipped += 1,
-                Err(other) => panic!("the whole count is refused only for what the file has: {other:?}"),
+                // What only building a page finds, a cell that is not to be laid out: the pass that writes is to be
+                // refused it as well, which is held once it has been.
+                Err(refused) => whole_refused = Some(refused),
             }
         }
         let Left { freed, dropped, live } = self.left(write, &catalog)?;
@@ -4250,6 +4254,10 @@ impl<F: File> Db<F> {
         self.plan = Plan { taken, runs, kept, ..Plan::default() };
         let built = self.build(write);
         let plan = core::mem::take(&mut self.plan);
+        #[cfg(debug_assertions)]
+        if let Some(whole) = whole_refused {
+            assert_eq!(built.as_ref().err(), Some(&whole), "what the whole count is refused, the pass that writes is");
+        }
         let (catalog, height, _) = match built {
             Ok(built) => {
                 #[cfg(debug_assertions)]
