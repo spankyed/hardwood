@@ -142,11 +142,11 @@ mod tests {
     /// The header of a file of 4 KiB pages, byte for byte.
     const GOLDEN: [u8; 36] = [
         b'h', b'a', b'r', b'd', b'w', b'o', b'o', b'd', // what a data file begins with
-        6, 0, 0, 0, // version 6
+        7, 0, 0, 0, // version 7
         0, 0x10, 0, 0, // pages of 4096 bytes
         0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, // which database,
         0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, // sixteen bytes of it
-        0x8F, 0x0C, 0xF6, 0x5C, // CRC32C of the thirty-two bytes before
+        0x01, 0xCE, 0xB9, 0xE6, // CRC32C of the thirty-two bytes before
     ];
 
     #[test]
@@ -166,7 +166,7 @@ mod tests {
     fn the_bytes_of_a_header_of_a_file_made_by_a_system_that_does_not_sync() {
         let mut golden = GOLDEN;
         golden[..8].copy_from_slice(b"hardtest");
-        golden[32..].copy_from_slice(&[0x15, 0x05, 0xF3, 0x1E]);
+        golden[32..].copy_from_slice(&[0x9B, 0xC7, 0xBC, 0xA4]);
         let header = Header::new(Header::PAGE, WHICH).expect("4 KiB is a page size").made_by(false);
         assert_eq!(header.to_bytes(), golden);
         assert_eq!(Header::from_bytes(&golden), Ok(header));
@@ -199,7 +199,7 @@ mod tests {
         let mut other = GOLDEN;
         other[0] = b'H';
         assert_eq!(Header::from_bytes(&other), Err(Malformed::NotADataFile));
-        for other in [0, 1, 2, 3, 4, 5, 7] {
+        for other in [0, 1, 2, 3, 4, 5, 6, 8] {
             let mut version = GOLDEN;
             version[8] = other;
             assert_eq!(Header::from_bytes(&sealed(version)), Err(Malformed::UnknownVersion(u32::from(other))));

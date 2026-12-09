@@ -32,9 +32,10 @@ use hardwood_format::catalog::{self, Field, Layout};
 use hardwood_format::file;
 use hardwood_format::hash::Blake3;
 use hardwood_format::head::Head;
-use hardwood_format::leaf::{Leaf, Part};
+use hardwood_format::leaf::{Leaf, Part, Spill};
 use hardwood_format::page::{self, Kind};
 use hardwood_format::seq::Seq;
+use hardwood_format::space::{self, Before};
 
 /// What a walk of one commit found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -485,9 +486,65 @@ pub struct Said {
     /// The pages the kernel says wait to be free: those in its queue, and those under subtrees it has yet to
     /// take apart.
     pub waiting: BTreeSet<u64>,
-    /// The pages the newest commit's free space is written in, as an extent, which that commit reaches as it
-    /// reaches its trees: none before anything is committed.
-    pub space: Option<(u64, u64)>,
+    /// The pages of the chain the newest commit's free space is said in, which that commit reaches as it reaches
+    /// its trees: none before anything is committed.
+    pub space: Vec<u64>,
+}
+
+/// The pages of the chain a commit names for its space, its newest first: the newest held to the hash the commit
+/// says, and each before it to what the page after it names, to the chain's first, in no more pages than the commit
+/// says it has.
+///
+/// # Errors
+///
+/// A page that is past the end of the file, is not a page of a chain, or is not what names it; and a chain longer
+/// than the commit says.
+pub fn chain_pages(file: &[u8], spill: Spill, page_size: u64) -> Result<Vec<u64>, String> {
+    let (mut at, mut named) = (spill.page.get(), None);
+    let mut pages = Vec::new();
+    loop {
+        if pages.len() as u64 >= spill.len / page_size {
+            return Err(format!("the chain is longer than the {} pages its commit says", spill.len / page_size));
+        }
+        let start = (at * page_size) as usize;
+        let bytes = file.get(start..start + page_size as usize).ok_or(format!("the chain's page {at} is past the end"))?;
+        let read = space::read(bytes).map_err(|why| format!("the chain's page {at}: {why}"))?;
+        let held = match named {
+            None => Blake3::of(bytes) == spill.hash,
+            Some(Before { checksum, stamp, .. }) => {
+                u32::from_le_bytes(bytes[4..8].try_into().expect("four bytes")) == checksum && read.stamp == stamp
+            }
+        };
+        if !held {
+            return Err(format!("the chain's page {at} is not what names it"));
+        }
+        pages.push(at);
+        match read.before {
+            Some(before) => (at, named) = (before.page.get(), Some(before)),
+            None => return Ok(pages),
+        }
+    }
+}
+
+/// Hold the newest commit's chain to `space.chain-bounded`: its pages after its whole, and before the newest
+/// commit's own, are fewer than its whole's, where the whole is the pages of the commit that wrote its first. A
+/// commit begins the chain again once they come to as many, so a chain read back from nothing is never more than
+/// twice its whole and what the newest commit wrote.
+///
+/// # Errors
+///
+/// How many there are, if they are as many as the whole's or more.
+pub fn chain_bounded(chain: &[(u64, Seq)]) -> Result<(), String> {
+    let (Some((_, first)), Some((_, newest))) = (chain.first(), chain.last()) else { return Ok(()) };
+    let whole = chain.iter().take_while(|(_, stamp)| stamp == first).count();
+    let newest_own = chain.iter().rev().take_while(|(_, stamp)| stamp == newest).count();
+    let between = chain.len() - whole - if newest == first { 0 } else { newest_own };
+    if between >= whole {
+        return Err(format!(
+            "the chain has {between} pages after its whole of {whole} and before the newest commit's {newest_own}"
+        ));
+    }
+    Ok(())
 }
 
 /// Hold the file to `space.every-page-accounted`: every page before the end is exactly one of the file's own,
@@ -509,8 +566,8 @@ pub fn accounted(newest: &Walked, held: &[Walked], said: &Said) -> Result<(), St
     for page in &said.waiting {
         account(*page, "waiting")?;
     }
-    for page in said.space.iter().flat_map(|(first, pages)| *first..first + pages) {
-        account(page, "the newest commit's space")?;
+    for page in &said.space {
+        account(*page, "the newest commit's space")?;
     }
     let mut free = BTreeSet::new();
     for (first, pages) in &said.free {

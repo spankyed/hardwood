@@ -255,7 +255,10 @@ fn a_checkpoint_gives_back_and_one_that_does_not_wait_punches_nothing() {
     let before = data(&machine);
     assert!(hold.checkpoint_unless_writing().expect("it is taken").is_some());
     assert!(given.iter().all(|extent| zeros(&data(&machine), *extent) == zeros(&before, *extent)));
+    // What the commit takes of it is not free when the checkpoint gives back.
     put(&mut hold, 22, 1, 600);
+    let given = as_long(&mut hold, &machine, GIVES_BACK);
+    assert!(!given.is_empty());
     hold.checkpoint().expect("it is taken");
     assert!(given.iter().all(|extent| zeros(&data(&machine), *extent)));
 }
@@ -314,9 +317,13 @@ fn the_largest_free_extents_are_punched_through_half_the_lease_entries_at_most()
         .expect("it is committed");
     put(&mut hold, 1, 1, 600);
     put(&mut hold, 2, 1, 600);
+    // A commit that begins the chain of what the space is said in again leaves the chain before waiting under it, and
+    // what nothing was free for lies at the end: the next commit frees it.
+    put(&mut hold, 3, 1, 600);
     let leased = hold.lease(1).expect("it is leased");
     let before = data(&machine);
     // The free extent that ends what was given out is cut off the file, and what the file had past it with it.
+    let end = hold.tree().store().end();
     let end = hold.tree().store().end();
     let tail = hold.tree().space().free().last().filter(|(first, pages)| first + pages == end);
     let (cut_at, _) = tail.expect("free pages end what was given out");
@@ -347,6 +354,9 @@ fn with_free_pages_at_the_end(machine: &Machine) -> Hold<Process> {
     drop_tree(&mut hold, b"a");
     put(&mut hold, 20, 1, 600);
     put(&mut hold, 21, 1, 600);
+    // A commit that begins the chain of what the space is said in again leaves the chain before waiting under it, and
+    // what nothing was free for lies at the end: the next commit frees it.
+    put(&mut hold, 22, 1, 600);
     hold
 }
 

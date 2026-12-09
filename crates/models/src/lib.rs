@@ -10,6 +10,7 @@
 //! - [`journal`]: commit, durability, checkpoint and recovery, with a process dying or the power going at any step.
 //! - [`staging`]: a staged value's extents under replay and under a fall back.
 //! - [`linking`]: leases and links in a session that goes on, with a writer dying at any step.
+//! - [`space_log`]: what a commit says of the space as a chain of pages, followed and recovered.
 //! - [`session`]: which process recovers at open and which joins, under two locks.
 //! - [`poison`]: recovery after a failed sync, with processes still attached.
 //! - [`feed`]: the journal as a feed, consumers with cursors, and a trim that keeps it for them up to a cap.
@@ -44,6 +45,7 @@ pub mod progress;
 pub mod publish;
 pub mod reclaim;
 pub mod session;
+pub mod space_log;
 pub mod staging;
 pub mod stamps;
 pub mod stands;
