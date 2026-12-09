@@ -17,7 +17,9 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 cargo xtask <task>
 
-  check            everything below, then format, lints, tests and docs: what CI runs
+  check            everything below, then format, lints, tests and docs: what CI runs, in sum
+  check --except-models
+                   check without hardwood-models' tests, which CI runs apart and only where they can change
   layers           each crate is listed in xtask/src/layers.rs and sees and depends on only what it says
   claims           the ledger in xtask/src/claims.rs is sound, and docs/claims.md is what it and the tree give
   claims --write   write docs/claims.md
@@ -32,7 +34,8 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let root = root();
     let outcome = match args.as_slice() {
-        ["check"] => check::all(&root),
+        ["check"] => check::all(&root, false),
+        ["check", "--except-models"] => check::all(&root, true),
         ["layers"] => layers::check(&root, layers::LAYERS),
         ["claims"] => ledger::check(&root, &claims::LEDGER),
         ["claims", "--write"] => ledger::write(&root, &claims::LEDGER),

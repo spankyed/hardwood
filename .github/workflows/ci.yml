@@ -1,8 +1,17 @@
 name: ci
 
-# One job, three systems, one command: what `cargo xtask check` runs here is what it runs on a desk. A pull request
-# that changes only documents runs what reads them, on one system: nothing a document changes is compiled or tested,
-# and the three systems take a runner each for most of an hour.
+# What `cargo xtask check` runs on a desk, this runs in sum: on three systems, with two parts set apart on a pull
+# request, each because nothing else it changes can change their outcome.
+#
+# - A pull request that changes only documents runs what reads them, on one system: nothing a document changes is
+#   compiled or tested.
+# - The models' tests (`hardwood-models`, half of a leg) run once, on one system, and only where they can change.
+#   That rests on their crate depending on no other in the workspace, which `cargo xtask check --except-models`
+#   holds on every run that leaves them out: a row of `xtask/src/layers.rs` that gives it a dependency fails the
+#   check until the paths below are widened with it. What they compute is then the same on every system, and
+#   changes only with the paths that run them.
+#
+# A push to master runs the whole check on three systems, the models with it.
 on:
   push:
     branches: [master]
@@ -16,13 +25,15 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Whether every file the pull request changes is a document: under docs/, or Markdown. What reads documents is
-  # `cargo xtask`'s claims (docs/claims.md, written from the ledger), rows (a table's row left twice by a merge) and
-  # layers; no build and no test reads one. A push to master is never documents alone.
+  # What the pull request changes. Documents: every changed file under docs/, or Markdown; what reads them is
+  # `cargo xtask`'s claims, rows and layers, and no build or test reads one. Models: any changed file under
+  # crates/models, xtask (the layer table and the check), .github/workflows, the toolchain or the workspace's
+  # manifest and lock. Where the changes cannot be listed, everything runs.
   scope:
     runs-on: ubuntu-latest
     outputs:
       documents: ${{ steps.scope.outputs.documents }}
+      models: ${{ steps.scope.outputs.models }}
       systems: ${{ steps.scope.outputs.systems }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -35,14 +46,19 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           documents=false
-          if [ "$EVENT" = pull_request ]; then
-            changed=$(git diff --name-only "$BASE"...HEAD)
+          models=true
+          if [ "$EVENT" = pull_request ] && changed=$(git diff --name-only "$BASE"...HEAD) && [ -n "$changed" ]; then
             echo "$changed"
-            if [ -n "$changed" ] && ! echo "$changed" | grep -qvE '^docs/|\.md$'; then
+            if ! echo "$changed" | grep -qvE '^docs/|\.md$'; then
               documents=true
             fi
+            if ! echo "$changed" | grep -qE '^crates/models/|^xtask/|^\.github/workflows/|^rust-toolchain\.toml$|^Cargo\.(toml|lock)$'; then
+              models=false
+            fi
           fi
+          [ "$EVENT" = pull_request ] || models=whole
           echo "documents=$documents" >> "$GITHUB_OUTPUT"
+          echo "models=$models" >> "$GITHUB_OUTPUT"
           if [ "$documents" = true ]; then
             echo 'systems=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
           else
@@ -63,7 +79,26 @@ jobs:
           # All of history: the check holds that the commit the mutants were last run on is before this one.
           fetch-depth: 0
       # rustup reads rust-toolchain.toml and installs the pinned toolchain on first use.
-      - if: needs.scope.outputs.documents != 'true'
-        run: cargo xtask check
       - if: needs.scope.outputs.documents == 'true'
         run: cargo xtask layers && cargo xtask claims && cargo xtask rows
+      - if: needs.scope.outputs.documents != 'true' && needs.scope.outputs.models == 'whole'
+        run: cargo xtask check
+      - if: needs.scope.outputs.documents != 'true' && needs.scope.outputs.models != 'whole'
+        run: cargo xtask check --except-models
+
+  # Always reports, so the merge condition is one name more to read: green when the models' tests ran and passed,
+  # or when they had nothing to run for, with why in its summary.
+  models:
+    needs: scope
+    runs-on: ubuntu-latest
+    steps:
+      - if: needs.scope.outputs.models == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - if: needs.scope.outputs.models == 'true'
+        run: cargo test -p hardwood-models
+      - if: needs.scope.outputs.models == 'false'
+        run: echo "Not run: this pull request changes nothing under crates/models, xtask, .github/workflows, the toolchain or the workspace's manifest, and the models depend on no other crate (cargo xtask check --except-models holds that)." >> "$GITHUB_STEP_SUMMARY"
+      - if: needs.scope.outputs.models == 'whole'
+        run: echo "Run in each leg of check, the whole check of a push to master." >> "$GITHUB_STEP_SUMMARY"
