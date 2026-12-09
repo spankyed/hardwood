@@ -9,6 +9,9 @@ use hardwood_sim::{Asked, Sim};
 
 const WHICH: [u8; 16] = *b"a database's own";
 
+/// Everything asked of the file, in order, and whether each was done.
+type Calls = Vec<(Asked, Result<(), Fault>)>;
+
 /// A draw of numbers from a seed.
 struct Draw(u64);
 
@@ -21,7 +24,7 @@ impl Draw {
 
 /// Commits that put, put over, delete one at a time and by range, and grow and drop a tree, keeping `keeps` pages in
 /// memory and counting each commit whole or not: everything asked of the file, in order, and what the counts were.
-fn drive(keeps: usize, whole: bool) -> (Vec<(Asked, Result<(), Fault>)>, Wholes) {
+fn drive(keeps: usize, whole: bool) -> (Calls, Wholes) {
     let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
     db.keep_pages(keeps);
     db.count_whole(whole);
