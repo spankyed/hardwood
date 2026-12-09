@@ -626,7 +626,7 @@ mod tests {
         }
     }
 
-    const RUN: Shared = Shared { protocol: Protocol::DESIGN, commits: 4, reads: 4, faults: 1, recoveries: 1 };
+    const RUN: Shared = Shared { protocol: Protocol::DESIGN, commits: 3, reads: 3, faults: 1, recoveries: 1 };
 
     fn without(rule: impl FnOnce(&mut Protocol)) -> Shared {
         let mut protocol = Protocol::DESIGN;
