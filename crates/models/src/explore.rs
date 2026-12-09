@@ -44,13 +44,20 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// How many states a run keeps before it waits for its turn as a large one.
 ///
-/// What it spends against: GitHub's macOS runner has 7 GB and three threads. This crate's tests in the profile
-/// `cargo xtask check` uses, at three threads, peaked at 8.2 GB with no turns, 6.8 GB with turns past a million
-/// states, and 5.5 GB with turns past this many, near the 5.3 GB of the tests one at a time (2026-12-09, macOS). The
-/// largest runs measured alone are 3.4 GB (`staging`'s with writers attached, 13.6 million states) and 3.1 GB (the
-/// shared store's, 17.2 million): what lies between those and 5.3 GB is a run not measured alone, or what one run
-/// freed and the process did not give back. A model that makes a larger run raises the peak by as much. Turns cost
-/// time: the crate at three threads took 338 s with none and 754 s with these.
+/// What it spends against: GitHub's macOS runner has 7 GB and three threads. What is read is the process's peak
+/// memory footprint, which is what the system holds a process to, and not its greatest resident size: resident
+/// size counts pages a finished run freed until the system takes them back, and leaves out what it compressed or
+/// swapped. This crate's tests in the profile `cargo xtask check` uses, at three threads (2026-12-09, macOS, each
+/// figure one run, under other load):
+///
+/// - with no turns, 7.35 GB of footprint (6.8 GB resident): past the runner;
+/// - with turns past this many states, 4.05 GB (5.05 GB resident).
+///
+/// One test at a time in one process is 3.5 GB of footprint and 6.3 GB resident, and the largest runs alone are
+/// 3.4 GB (the shared store's, 17.2 million states) and 3.3 GB (`staging`'s with writers attached, 13.6 million):
+/// no run is unmeasured and nothing builds up from test to test, and what resident size shows past that is
+/// pages already freed. A model that makes a larger run raises the peak by as much. Turns cost time: the crate at
+/// three threads took 338 s with none and 754 s with these, on a machine doing little else.
 pub const LARGE: usize = 100_000;
 
 /// The turn of the one large run a process goes on with at a time.
