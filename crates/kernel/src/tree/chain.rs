@@ -21,6 +21,13 @@ use hardwood_format::space::{self, Before, Change};
 use hardwood_format::{Malformed, PageNumber};
 
 use super::{Db, Error, FULL};
+
+/// How many rounds of taking pages a commit's chain is given to find as many as its change needs. A round takes what
+/// the change then needs. A page taken from what is free changes one free extent at most, said as one gone and one
+/// come, 32 bytes, and one from the end of the file changes the end alone; a page of 4 KiB or more says over a hundred
+/// such, so each round needs at most a hundredth as many more pages as the one before took, and any change is found in
+/// a handful of rounds.
+pub(super) const ROUNDS: usize = 64;
 use crate::space::{Extent, Space};
 use crate::system::File;
 
@@ -238,22 +245,30 @@ impl<F: File> Db<F> {
             }
             None => &nothing,
         };
+        // Taking its pages changes what the change says, so it is found again with them taken, and more are taken
+        // while it needs more. A page taken changes at most one extent of what is free, a few bytes of a page's change,
+        // so each round needs far fewer more than the one before, and the rounds are few. They are counted, and each
+        // round's pages too, so that no change to how either ends can keep a commit from ending.
         let mut taken: Vec<u64> = Vec::new();
-        let (now, diff) = loop {
+        let mut found = None;
+        for round in 1..=ROUNDS {
             let now = self.now();
             let diff = Diff::between(from, &now);
             let needs = diff.change(now.end).pages(size);
             if taken.len() >= needs {
-                break (now, diff);
+                found = Some((now, diff));
+                self.rounds = self.rounds.max(round);
+                break;
             }
-            while taken.len() < needs {
+            for _ in taken.len()..needs {
                 let page = match self.space.take(1) {
                     Some(page) => page,
                     None => self.store.take(1)?.get(),
                 };
                 taken.push(page);
             }
-        };
+        }
+        let (now, diff) = found.expect("a commit's chain pages are found in a few rounds");
         let mut chain = match said {
             Some(said) if !again => said.chain.clone(),
             _ => Vec::new(),
