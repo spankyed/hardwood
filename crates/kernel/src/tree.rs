@@ -793,7 +793,9 @@ pub struct Db<F: File> {
 }
 
 /// What a build with debug assertions held the count of each commit's pages from its cuts to: the count of every
-/// page built whole, which reads only what is in memory. It is for a check.
+/// page built whole, which reads only what is in memory. It is for a check. The whole count covers the commits whose
+/// pages are all in memory; for the rest, the pass that writes, which places exactly the pages counted, is what holds
+/// the count.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1133,7 +1135,8 @@ impl<F: File> Db<F> {
         self.wholes.on = on;
     }
 
-    /// Keep no more than `keeps` pages in memory from now on, for a check that wants what is kept to run short.
+    /// Keep no more than `keeps` pages in memory from now on, for a check that wants what is kept to run short. What
+    /// is kept now is forgotten.
     #[doc(hidden)]
     pub fn keep_pages(&mut self, keeps: usize) {
         self.kept = Kept::new(keeps);
@@ -4268,7 +4271,8 @@ impl<F: File> Db<F> {
         let (catalog, height, _) = match built {
             Ok(built) => {
                 #[cfg(debug_assertions)]
-                assert!(plan.placed <= counted, "what is written is no more pages than were counted");
+                // Every page counted is placed. A root that gives way is placed and then given back as unused.
+                assert_eq!(plan.placed, counted, "what is written is the pages counted");
                 built
             }
             Err(refused) => {
