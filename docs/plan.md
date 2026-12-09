@@ -1,7 +1,9 @@
 # Plan
 
 The order of work, what closes each stage, what is still open, and what was decided against. [design.md](design.md)
-is what is being built; [claims.md](claims.md) is each gate as the claims it needs held and what holds each so far.
+is what is being built; [claims.md](claims.md) is each gate as the claims it needs held and what holds each so far;
+[track.md](track.md) is what is left, piece by piece in the order it is to be done, each with what to change and
+what closes it.
 
 ## Where it stands
 

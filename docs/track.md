@@ -1,0 +1,547 @@
+# What is left
+
+The work that is left, in the order it is to be done, and for each piece what is wrong, what to change, what must
+be there before any code, and what closes it. [plan.md](plan.md) is the record of what was built and decided;
+[design.md](design.md) is what is being built; [claims.md](claims.md) is what each gate still needs. This file is
+neither: it is the list to work from, and a piece that lands is cut down here to one line under
+[Landed](#landed) in the change that lands it.
+
+Read [How a piece is worked](#how-a-piece-is-worked) once, then take the first piece under
+[The order](#the-order) that is not landed and not somebody's already.
+
+## Who does what
+
+One writer for each area, so two changes never meet in one file. A piece names its writer by the area it is in.
+
+| Who | Writes | Does not write |
+| --- | --- | --- |
+| The kernel's writer | `crates/kernel`, `crates/format`, `crates/sys`, `crates/hardwood` (the door), `crates/models`; `docs/design.md` and `docs/plan.md` for what those change | Checks, workflows, the measure crate |
+| The reviewer | `crates/checks`, the simulated system, `crates/probes`, `fuzz/`, `crates/exemplars`, `crates/measure`, `.github/workflows`, the mutants' files; reviews every pull request, dispatches its mutant run, merges it | Kernel, format, door or model code |
+| The measurer | Readings on a branch as it stands, before and after each piece; the review of a design before it is modelled; `hardwood_sys::crc32c` | Kernel, format, door or model code |
+
+Nobody merges a pull request of their own, and nobody pushes to a branch that is another's.
+
+## How a piece is worked
+
+Every piece below is worked the same way. Do the steps in order and do not skip one because a piece looks small.
+
+1. **Read the piece whole**, and the parts of design.md it names. If what it says is wrong no longer matches the
+   code, stop and say so in the pull request that would have done it: the piece is corrected here first.
+2. **If the piece is marked *protocol*, the model comes first** (`crates/models`, one file a model). A protocol is
+   anything two processes, or a process and a crash, can see part-way: the lock file's words, the journal, reader
+   slots, the chain of space pages. The model has a field in its `Protocol` for each rule the piece adds, a
+   property the rule keeps, and a test that turns the rule off and asserts that property broken. A property no run
+   can break is a defect in the model. The model is a pull request of its own, or the first commit of the piece's,
+   and it is reviewed before the code is written.
+3. **If the piece is marked *bookkeeping*, the old computation stays as the definition.** What is kept as it
+   changes (a total, a list of changes, an undo list) is held equal to what the old code computes whole, at every
+   commit of a run drawn from a seed, in `crates/checks`. The old function is kept for that and called nowhere
+   else.
+4. **Write the check that closes the piece before the code, and see it fail on master.** Each piece names its
+   claim. The check carries `// holds: <claim>` above it, in the directory that is its kind of evidence
+   ([repository.md](repository.md)), and `cargo xtask claims --write` then moves the claim to held in claims.md. A
+   check that passes before the piece is built checks nothing.
+5. **Change only the files the piece lists.** If it cannot be done without another, the piece is wrong or the
+   other file's writer does that part: say which in the pull request.
+6. **Plant mutants by hand in the new lines** before asking for review: one plant for each line that decides
+   something (a comparison, a bound, a branch taken or not). Commit first, plant, run the tests that should catch
+   it, and reverse the edit by editing; never by `git checkout` or a stash. The pull request's description lists
+   each plant and whether it was caught, and says of each that was not why no test can tell.
+7. **`cargo xtask check` passes in CI.** Mutant runs, Miri, the whole test run and every reading run there and not
+   on a shared machine. On a shared machine a run is short and bounded, and the others are told before it starts.
+8. **The same change updates the documents**: design.md where the design now says something else, plan.md's
+   [Owed](plan.md#owed) entry for the piece taken out or cut down, a row in plan.md's Decisions where something was
+   decided, the ledger if a claim was added or reworded, and this file.
+9. **The reviewer** reads it, dispatches a mutant run over the files and functions it touched, and merges it once
+   every survivor on its new lines is killed or let stand with a why: `gh pr merge --merge --match-head-commit`,
+   after a review comment, never a squash, never a force-push, never on a red check.
+10. **The measurer reads it** once it is on master: the figures the piece names, beside the ones before it. A
+    figure that did not move as the piece said is a finding, and the next piece waits for it to be explained.
+
+**A number is a record.** The figures in this file were read by a scratch program on one Apple M-series machine
+under load, as processor time on the thread, at `kernel/space-log` with `kernel/record-and-spill` merged
+(2026-12-08). They size the work and decide its order. They are not readings of record: those are the runner's
+(`readings.yml`), in `records/`, and a claim of speed is held by nothing else.
+
+## Where it stands
+
+2026-12-09, master at 6dd94d0.
+
+**Gates.** Stages 0 and 1 are passed. Stages 2, 3 and 4 hold every claim and are not passed: `working_on` is 2
+until a whole nightly run started by hand is named. Stage 5 still needs two claims of speed and
+`tree.matches-lmdb` on Windows, and from this change five more, of cost and of what a read believes
+([The bounds](#the-bounds)). `cargo xtask gate 5` lists them.
+
+**The three claims of speed.**
+
+| Claim | Stands | What is between it and held |
+| --- | --- | --- |
+| `speed.durable-commit-faster` | Held by its record: 0.45 of LMDB's time alone, 0.38 from four processes | Nothing |
+| `speed.reads-no-slower` | Not held. A point read in a snapshot is about 9 times LMDB's after #251, a snapshot around each read about 40 times, a scan of 100,000 rows about 3 times; a count holds | [The read path](#the-read-path), R1 to R9 |
+| `speed.step-and-reply` | Not held. A step with nothing synced is 11 to 13 times LMDB's, and a commit of one row 47 to 63 times | [The write path](#the-write-path), W1 to W6. It is the tightest of the three: [The step's budget](#the-steps-budget) |
+
+**Open pull requests**, and what each waits on:
+
+| Pull request | What | Waits on |
+| --- | --- | --- |
+| #252 `kernel/record-and-spill` | A key said once in a run of puts and deletes; what a write spilled is read back | CI, then merged |
+| #253 `kernel/space-log` | What a commit says of the space is a chain of pages, each the change since the one before | Three mutant runs (`chain.rs`, `tree.rs` space and follow, `format/space.rs`), one commit to be pushed, CI |
+| #254 `checks/chain-golden` | The chain's page written by hand | #253; then retargeted to master |
+| #255 `measure/size-bound` | The step-and-reply reading holds the data files' sizes beside LMDB's | CI, a review |
+| #256 `kernel/crc32c-by-the-system` | A page is summed by `File::crc32c`: the instruction in the real system | Mutant runs, the check of `Handle`'s sum, CI |
+| `kernel/space-recorded` (no pull request yet) | W1 below, on #253 | Being written |
+| #194 `kernel/vacuum`, #195 `plan/snapshot-cost` | The vacuum; a snapshot's cost in the plan | Each conflicts with master: its writer merges master, then a review |
+| #210, #226 (throwaway) | Hand plants of #194 and #225 run in CI | Their bases; closed or retargeted when those land |
+
+**Runs owed.**
+
+- The whole nightly run started by hand on 6dd94d0. From it: the mutants that were missed written down, the
+  let-stand list reconciled with it, and `working_on` raised past stages 2 to 4 in a change that names the run.
+- The nightly workflow's concurrency group: a scheduled run cancels one started by hand. Fixed after that run ends.
+- `speed-step-and-reply` and `speed-reads` read again on the runner after each piece below lands.
+- `tree.matches-lmdb` on Windows, which links no LMDB: a reference that is not LMDB, or the claim's reach said.
+
+## The bounds
+
+What each operation may grow with is in design.md, [What each operation costs](design.md#what-each-operation-costs),
+and is five claims of stage 5. Each is counted on the simulated system and never timed.
+
+| Claim | Says, in short | Closed by |
+| --- | --- | --- |
+| `cost.commit-by-what-it-changed` | A commit's work is bounded by the pages and rows it changed, never by the file, its free extents, what waits, or rows left alone | W1, W2, W3, W5, W6 |
+| `cost.page-written-once` | Each page written once, summed once; a run of pages in one call | W3 |
+| `cost.write-begins-without-a-listing` | No listing of processes unless one attached or went | W4 |
+| `cost.snapshot-opens-nothing` | A snapshot opens no file and maps none; a page's content is summed once in an attachment | R1, R4 |
+| `read.believed-by-content` | No read is answered from bytes not summed as those bytes in that attachment | R1 |
+
+**How a bound is checked.** The same change is made twice on the simulated system, in two databases that differ
+only in what the bound says must not matter (few free extents and many; a leaf of few rows and of many; a
+directory of few files and of many), and what was counted is compared. Two kinds of count:
+
+- **What the system was asked**, counted by the simulated system: opens, listings (`System::others`), writes and
+  their bytes, sums (`File::crc32c`, once #256 is in), syncs. The reviewer adds the counts to the simulated system
+  where it has none.
+- **What the kernel did**, counted by the kernel beside `Store::pages_read`: pages copied out, pages summed, rows
+  hashed, free extents looked at. The kernel's writer adds each count in the piece that needs it, as a plain
+  number that is read and never acted on.
+
+## The order
+
+1. Land what is open: #252, #253 with #254, #256, #255.
+2. The write path: W1, W2, W3.
+3. R1, whose design is reviewed and whose model is next. It touches no file W4 to W6 touch, so it may go beside
+   them.
+4. W4 (its model first), W5 (its design note first), W6.
+5. The read path: R3 to R9, then R10 if a reading asks for it.
+6. C1 and C2, the checkpoint.
+7. [After the speed work](#after-the-speed-work).
+
+After each of W1 to W6 and R1 to R9 the measurer reads the step and the reads again, and the runner's reading is
+dispatched. The order is by what each returns, largest first, except where one piece makes the next one smaller.
+
+## The write path
+
+A step of ten handlers with nothing synced is about 3.9 ms on the door and 0.25 to 0.34 ms on LMDB. It asks 55
+gets, 43 puts in 40 units, and its commit changes about 39 pages: 25 leaves and 14 branches. Where the 3.9 ms
+goes:
+
+| Part | µs a step | Piece |
+| --- | --- | --- |
+| The commit: what it says of the space | 1,300 | W1 |
+| The commit: the space copied to put back if refused, and dropped | 220 | W1 |
+| The commit: its pages built to be counted | 640 | W2 |
+| The commit: its pages built to be written | 780 | W3 |
+| The commit: what it stops using, found by walking the commit before | 100 | W6 |
+| The commit: the record and publishing | 70 | W6 |
+| The commit: the write's rows dropped | 190 | W5 |
+| Begin | 93 | W4 |
+| 43 puts, of which pages turned into rows 160 | 300 | W5 |
+| 55 gets | 225 | R1, R3, R7 |
+| 40 units | 90 | Holds: LMDB's child transactions cost it more |
+
+A commit of one new row is 1.5 to 1.6 ms on that file and 0.11 ms on an empty one: the charge is fixed for each
+commit and grows with the file. LMDB's is 24 to 35 µs.
+
+### W1. What a commit says of the space, from what changed
+
+*Bookkeeping.* Writer: the kernel's. Branch `kernel/space-recorded`, on #253. Being written.
+
+**What is wrong.** Every commit reads the whole of the free space four times and sorts part of it. In
+`tree/chain.rs`, `Db::now()` collects and sorts every extent that waits (`space.queued()`), copies the whole
+`Space` in `free_and_out()`, and copies what was dropped; `write_space_after` calls it twice, since taking the
+chain's own pages changes what is free; `Diff::between` then walks both whole lists. In `tree.rs`, `commit_of`
+copies the whole `Space` so that a refused commit can put it back. `Hold::wants_checkpoint` sums every extent
+that waits after each commit. On a file with 10,700 free extents and 14,400 waiting, that is 1.5 ms of each
+commit, whatever the commit changed.
+
+**What to do.**
+
+1. `Space` records each change as it is made, since the last commit: an extent given, taken, queued, released;
+   and `Db` records each subtree dropped or read. The record is what `Diff` holds now: what went out of free and
+   what came in, the same for what waits and for what was dropped.
+2. `write_space_after` writes the chain's page from that record. Taking the chain's own pages adds to the record,
+   and the loop runs until the record fits the pages taken, as now.
+3. `commit_of` keeps an undo list in place of `space.clone()`: each change, undone in reverse if the commit is
+   refused.
+4. `Space` keeps a total of the pages that wait, raised by `queue` and lowered by `release`, and `tree::Db::waiting`
+   answers from it. Where the oldest reader bounds what counts, keep a total for each commit that queued, in the
+   map that is there already.
+5. Begin the chain again (`again`) from the record of everything, which is the one place the whole is read.
+
+**Before code.** Nothing is modelled: the chain's pages hold the same bytes. `Diff::between` stays, as the
+definition.
+
+**What closes it.**
+
+- An equality check in `crates/checks`: at every commit of a run from a seed, the recorded changes equal
+  `Diff::between(before, after)`, and the kept total equals the sum. The run must include a commit refused at its
+  last step, which holds the undo list to leaving the space and the record as they were; a commit that begins the
+  chain again; a checkpoint that releases; and a recovery, after which the record is empty and the totals are
+  those of what was read.
+- `cost.commit-by-what-it-changed`, in part: the same commit in a file with 100 free extents and in one with
+  10,000 looks at the same number of extents. The kernel counts the extents it looks at.
+- #254's golden page still passes: the bytes did not change.
+
+**How it is measured.** The step falls by about 1.5 ms, and a commit of one row to about 0.25 ms.
+
+**Traps.** `hold_out`, `hold_out_again` and `claim` change what is free without going through `give` and `take`:
+each is a change to record or is shown not to change what a commit says. A replay releases what waited in its
+checkpoint. The record is of what the commit says, which counts what is leased as free (`Db::now`'s comment).
+
+### W2. A commit's pages counted without being built
+
+*Bookkeeping.* Writer: the kernel's. After W1.
+
+**What is wrong.** `commit_claimed` calls `build` twice: once with `Plan { counting: true }` to learn how many
+pages the commit needs, so that `runs` can take them from the smallest free extent that holds them all
+(`space.commit-in-runs`), and once to write. The counting pass does everything the writing pass does but the
+write: it cuts every changed leaf and branch, lays each page out, seals it and sums it again. It is 640 µs of a
+step, and plan.md owes it as "A commit is packed twice".
+
+**What to do.** Either of two, and the first is the one to try:
+
+1. Keep what the counting pass made. A leaf's page holds no page number, so a leaf laid out to be counted is the
+   leaf that is written: keep its bytes and its sum, and in the second pass place it and write it. A branch names
+   its children's pages, so branches are laid out once their children are placed; counting them needs only their
+   cuts.
+2. Or count from the cuts alone: the cut of a leaf or a branch says how many pages it comes to without laying one
+   out.
+
+**Before code.** Nothing is modelled. The count the new code reaches is held equal to the old counting pass's at
+every commit of a seeded run, in `crates/checks`, with the old pass kept behind the check.
+
+**What closes it.** `cost.page-written-once`, in part: the kernel's count of pages summed and of pages laid out at
+a commit is the number it wrote, where today it is twice that. `space.commit-in-runs` still holds.
+
+**How it is measured.** The step falls by about 0.6 ms.
+
+**Traps.** A value that spills (`Value::Here` longer than a cell holds, `Value::Grown`) takes pages in the pass
+that writes it: the count of those (`values`) is separate from the count of single pages (`singles`) and must stay
+right. A leaf kept from the first pass must not be laid out again if a later step fails and the commit is refused:
+what it took is given back as now.
+
+### W3. The pass that writes
+
+*Bookkeeping.* Writer: the kernel's; the simulated system's part is the reviewer's. After W2.
+
+**What is wrong.** In `write_leaves` and `write_branches` (`tree.rs`):
+
+- The search for where to cut is quadratic. `fit(from, to + 1)` sums the size of every row from `from` again each
+  time `to` moves on: about a thousand calls of `sizes` for a leaf of 44 rows. 140 µs a step.
+- Every row of every leaf written is hashed again (`value.lift(key)`), changed or not: about 1,090 rows a step
+  for 43 changed. design.md has the content hash kept incrementally. 200 µs a step with building the cells.
+- Each page is summed twice: `writer.finish()` seals it and its sum is dropped, then `page::checksum(&page)` sums
+  it again. 61 µs a step.
+- Each page goes to the system in a call of its own, though `runs` took them one after another. 98 µs a step,
+  where runs in one call each are about half.
+
+**What to do.**
+
+1. The cut, in one pass: keep the sum of the sizes as `to` moves. When the shared prefix shortens by `d` bytes,
+   each of the `n` rows counted so far grows by `d`: add `n * d`. A key that goes on elsewhere does not grow;
+   handle it apart. `evened` is given the same sums.
+2. The hash: a leaf's hash is a wrapping sum of its rows' lifts, and its parent's entry has it. Carry each node's
+   hash with it in memory; on a put, a delete or a put over, add the new row's lift and take away the old row's,
+   which the write has since it read the leaf. A leaf that is cut sums the lifts of the smaller part and takes
+   them from the whole for the other.
+3. One sum: take what `writer.finish()` returns. Once #256 is in, the sum is `File::crc32c`'s, as a read's is.
+4. A run in one call: the pages of a run are written by one call. `File` gains a write of several buffers at one
+   place, with a default that calls `write` for each, so the simulated system needs nothing until it counts calls;
+   the real system's is `pwritev`. A page torn within a run is as a page torn alone: say so in the model's terms,
+   and have the crash simulation tear inside a run.
+
+**Before code.** Nothing is modelled. Three equality checks on a seeded run: the cuts equal the old search's; each
+node's carried hash equals the sum over its rows; the bytes written are the bytes the old pass wrote.
+
+**What closes it.** `cost.page-written-once`: one sum a page, one call a run, counted by the simulated system.
+`cost.commit-by-what-it-changed`, in part: rows hashed at a commit are no more than rows changed plus the rows of
+one part of each leaf cut.
+
+**How it is measured.** The step falls by about 0.65 ms. After W1 to W3 it is about 1.1 ms.
+
+**Traps.** The content hash of the database is also in every record and is compared at replay: an error in the
+carried hash is found there, which is late. The equality check is what finds it early. `Summary` (`summary_of`)
+is recomputed beside the hash and is not additive for every built-in summary: leave it as it is unless a count
+shows it matters.
+
+### W4. A write that begins without listing the directory
+
+*Protocol.* Writer: the kernel's, the model first. After W3, or beside it.
+
+**What is wrong.** Every write's `Hold::look` calls `readers::look`, which calls `System::others`: in the real
+system `fs::read_dir` over the database's directory, to learn which processes have a lock file of their own. The
+directory holds the journal's segments as well. So a write's begin is 87 to 93 µs with 19 segments, all but 2 µs of it the listing, and a whole write that asks
+nothing is about 25 µs once a checkpoint has trimmed them to one or two. On LMDB a write that asks nothing is
+2.4 µs.
+
+**What to do.** A membership word in the lock file's memory (`kernel::lockfile`):
+
+1. A process that attaches makes its own lock file, then adds one to the word, and only then may any of its
+   readers mark a slot. A process whose own file is forgotten (`System::forget`) adds one as well.
+2. A writer keeps the list `others` last gave it and the word's value when it asked. Under the writer lock it
+   loads the word: if it has not moved, it looks at the slots of the processes it knows and asks the system
+   nothing; if it has, it lists again and keeps the new value, loaded before the listing.
+3. Nothing else of the look changes.
+
+**Before code.** A model, in `crates/models/src/reclaim.rs` or beside it: a writer that skips the listing while
+the word stands, processes that attach and go at every step, readers that start in a process the writer has not
+listed. The property is `reclaim.no-reuse-under-holder`'s: no page is given out again while a reader that holds a
+snapshot can read it. The rule to break alone: the word is added to before the first slot is marked. The argument
+to hold the model to is the one `readers.rs` makes for a block made during a look: a slot marked after the look
+loads a number no older than `newest`. plan.md's open question on which rules a reader's start needs is decided
+with this model or before it, not after.
+
+**What closes it.** `cost.write-begins-without-a-listing`: a model, and a count on the simulated system that 100
+writes with no process attaching or going call `System::others` once.
+
+**How it is measured.** Begin falls to a few microseconds, and a write that asks nothing with it.
+
+**Traps.** A process that dies leaves its file; the word does not move for a death, and need not: the dead
+process's slots are still looked at, and expire by their leases. A recovery raises the generation, and a process
+that attaches again is a process attaching. The word must not wrap into a value a writer still holds: 64 bits.
+
+### W5. A leaf a write changes is kept as its page's bytes
+
+*Design first.* Writer: the kernel's. After W3. The largest piece: it takes in what W3 leaves.
+
+**What is wrong.** `Db::load` turns each page a write changes into rows: a vector for every key, put together
+from the page's prefix, and a vector for every value. 40 pages a step, 4 µs each, and all of it dropped at the
+commit's end (190 µs). Then the leaf is cut, built into cells and laid out again from the rows. A leaf of 51 rows
+that one row was put into costs about 45 µs from load to written. plan.md owes it as "The tree as first written
+is right before it is fast".
+
+**What it should cost.** Measured on 6,474 leaves of the door's own file, 51 rows each:
+
+| How the leaf is written again | µs a leaf |
+| --- | --- |
+| As now | about 45 |
+| Its cells left in the page's bytes and merged with the change through `leaf::Writer` | 3.9 |
+| The row put into a copy of the page where it lies | 1.4 |
+
+The third is: copy the page; move the cells below the new one down by its length (`copy_within`); write the cell;
+move the slots after it on, each lowered by that length; raise the header's count; sum. 234 pages written so
+passed `Leaf::whole`, so the format's one way to write a leaf is kept and no byte of the file's format changes.
+
+**What to do.**
+
+1. Write the design note first, in design.md under Trees and Operations, and have it reviewed: what a leaf under
+   a write is (its page's bytes, copied once when first changed, and shared by a savepoint until changed again);
+   when a change is made in place (the prefix stands and there is room); when the leaf is written again through
+   `leaf::Writer` from cells borrowed from the old page (the prefix must shorten, or there is no room and it is
+   cut); how a delete is made (the cell taken out and those below moved up, so the leaf stays as the writer lays
+   one); what of a written tree is promised (how full a page is, which pages are joined, that a leaf's prefix is
+   the longest its keys share) and which checks hold each (`owed.rs`, `stamps.rs`, the golden files).
+2. Build it for leaves, behind the calls `get_in`, `put`, `delete`, scan and count already make of a node, so
+   nothing above `Node` changes. Branches after, the same way: an entry's child, checksum, count and hash are of
+   one size, so a child written again is an overwrite in place.
+3. Take `Db::load`'s rows out last, once nothing reads them.
+
+**Before code.** No protocol changes: the file's bytes are a leaf's as now. The simulations that hold
+`tree.matches-reference` and `tree.matches-lmdb` are the definition, with the fuzz target over a page's bytes
+(`file.any-bytes-safe`).
+
+**What closes it.** `cost.commit-by-what-it-changed`, the rest: a put into a leaf of 10 rows and into one of 200
+copies out the same pages and hashes the same rows; and the reading. A count of allocations is not asked for.
+
+**How it is measured.** The step falls by about 0.6 ms, to about 0.35 ms with W4 and W6.
+
+**Traps.** A savepoint shares nodes by a count of references and copies where changed
+(design.md, Savepoints): a page changed in place must be the write's own copy, never one a mark still holds. A
+write spills nodes past a bound (plan.md, "The bound on a write's nodes in memory"): a leaf as bytes spills as
+its page. A value that lies elsewhere stays where it lies (`Value::There`). `owed.rs` holds how many pages a tree
+may need: a leaf changed in place is not evened with its neighbour, so read what `owed.rs` promises before the
+note says what is promised.
+
+### W6. What a commit stops using, and its record
+
+*Bookkeeping.* Writer: the kernel's. After W5.
+
+**What is wrong.** `left()` finds what a commit stops using by walking the commit before again along every page
+the write read: 100 µs a step. The record and publishing are 65 to 76 µs, where hashing a record of that size,
+lifting its rows and appending it is 15.
+
+**What to do.** Note each page as the write replaces it: a node loaded from a page that is then changed has
+stopped using that page. Find what the record's 50 µs is before changing it: `tree.done()` is copied whole
+(`to_vec`), and the ops are built from it.
+
+**What closes it.** `cost.commit-by-what-it-changed`: pages read at a commit do not grow with pages the write
+read and left alone. An equality check of what is noted against `left()`.
+
+## The read path
+
+After #251 a point read in a snapshot is about 9.6 µs (LMDB 1.1), a snapshot around each read 87 µs (LMDB 2.1), a
+snapshot begun and ended 70 µs (LMDB 1.0), a scan of 100,000 rows 18 ms (LMDB 6.6), and a count holds. The floor
+of a point read on this format, with the pages above the leaf kept and the leaf copied, is 0.9 to 1.2 µs.
+
+| Piece | What | Moves |
+| --- | --- | --- |
+| R1 | A process's readers share one open store | A snapshot's 70 µs, most of it three opens; the sum of a page another reader has summed |
+| R2 | The checksum, eight bytes at a step | Landed (#251); on the read path with #256 |
+| R3 | A page held to its structure once, when it is believed | 3 to 4 µs of a point read |
+| R4 | A snapshot begun with no call to the system | What R1 leaves of the 70 µs |
+| R5 | The catalog's root not summed twice or turned into rows at each begin | About 20 µs of a snapshot |
+| R6 | A tree found in the catalog once in a snapshot | A catalog lookup at each read |
+| R7 | No second copy of a page, and no cache of pages for each reader | About 1 µs of a point read |
+| R8 | A scan, a count, a rank and a write's reads walk pages in their bytes | A scan from 18 ms toward 7.5 ms |
+| R9 | A scan that allocates nothing for a row | A scan toward 2 to 3 ms |
+| R10 | The whole program optimised together | Read after the rest; nothing on the door as it stands |
+
+### R1. A process's readers share one open store
+
+*Protocol.* Writer: the kernel's. The design is written and reviewed; the model is next.
+
+**What is wrong.** Each `Hold::read` opens the data file, a `Store` and a map of the lock file, and believes
+nothing: three opens, and every page summed again by every reader.
+
+**What to do.** A `Hold` keeps one reading store for an attachment; each reader is a tree over it with pages of
+its own. Three rules, each with its reason:
+
+1. **The store's end follows the file.** A read at or past the end measures the file once and raises the end,
+   never lowering it. A live reader never meets a cut, because a cut takes only free pages and a page a live
+   holder reaches waits and is never free. A read between a cut file's length and the store's end is answered as
+   damage is, by rule 2.
+2. **Damage poisons only when the reader is live.** The store answers damage without poisoning; the reader's
+   check after the read (`Reader::check`) decides: if its slot no longer holds, the answer is expired and nothing
+   is poisoned; if it holds, the damage is real. The order is what makes it sound: read, then check.
+3. **Belief is of content.** The store keeps for each page the checksum it summed, and a read is spared the sum
+   only where that is the checksum the page's parent has. By number alone, bytes written at a number used again
+   would never be summed in a store that lives for days: that is `read.believed-by-content`, and it is not
+   optional. A read with no parent is given the root's checksum from the commit's words, or summed every time.
+
+**Before code.** The model (`crates/models/src/shared_store.rs`): one shared store, two readers that start, read,
+expire and attach again after a recovery; another process that commits, gives pages out again, grows the file
+and cuts it, and whose writes a copy can catch part-way. It must have:
+
+- a cut while an old snapshot is held;
+- a read past a cut by an expired reader;
+- a page that reads as zeros because it was punched;
+- an expiry between the copy and the check;
+- a begin that reads the root before its hold is confirmed, and loses;
+- a reader of the attachment before still reading after the process has attached again: it poisons nothing of
+  the new store and sets no belief in it;
+- a page written wrong at a number already believed, its header right and its body not: belief by number breaks
+  `read.believed-by-content` there and belief by content does not.
+
+**What closes it.** `read.believed-by-content` (the model, and a simulation), and `cost.snapshot-opens-nothing`
+in part: a second snapshot in a process opens no file, and a page one snapshot summed is not summed for the next.
+
+**Traps.** The writer's store stays apart: it moves its end under the lock and forgets what it believed of a page
+it writes. The belief bits are grown under `&mut self` today; shared by a count of references they need a cell,
+and no more, since a door's database is one thread's.
+
+### R3 to R9
+
+Each is a piece of its own, in this order, and none is a protocol. For each: the count that shows it, then the
+code.
+
+- **R3.** `Store::page` holds a page to its structure (`Leaf::whole`'s pass over every cell) where it sums it,
+  and never again while it is believed. With R1's belief by content, structure checked is of that content too.
+- **R4.** The process keeps its slots' map and the lock file's words open; a snapshot is a slot marked, the
+  number loaded, the root loaded. Closed by `cost.snapshot-opens-nothing`.
+- **R5.** A snapshot's begin sums the catalog's root once and reads the tree it needs from the root's bytes.
+- **R6.** A snapshot keeps each tree's root once it has found it.
+- **R7.** `Store::page` copies a page out into a vector and then into a counted slice: one allocation and one
+  copy. Whether a reader keeps pages at all above the leaf is decided here: kept for the process and the leaf
+  copied (design.md stands), or searched through small copies (design.md's "copied out of the map whole"
+  changes). Decide by a reading of both.
+- **R8.** `scan`, `count`, `rank` and the reads a write makes walk `Leaf::cells` and `Branch` entries in a page's
+  bytes. W5 does this for a write; R8 is the rest.
+- **R9.** The door's scan gives each row to a closure, or fills one buffer: plan.md already owes reads by
+  closure. This changes the door, so its exemplars change with it.
+
+## The checkpoint
+
+A checkpoint is taken about every 370 steps, as design.md's backpressure says, and is three syncs: the data file
+(41 ms), the journal (5 ms), and the journal again after the checkpoint's record (7 ms). The write that passes the
+bound waits for all of it.
+
+- **C1. In the background.** design.md has a checkpointer in the background and plan.md owes it ("Checkpoints are
+  not taken in the background"). A door's database is one thread's, so this is a decision about whose thread
+  takes it before it is code. *Protocol*: the journal model's checkpointer already runs beside a writer.
+- **C2. Two syncs or three.** design.md appends a checkpoint's record only once its commit is published durable,
+  and says why ("A checkpoint record is of a durable commit"). One sync of the journal after the record would
+  cover both. Read that paragraph and the model's rule for it before proposing it: if the rule can be turned off
+  with nothing broken, it is a saving; if not, it stays three.
+
+## The step's budget
+
+`speed.step-and-reply` holds only if a step with nothing synced is faster than LMDB's at the median, and LMDB's is
+0.25 to 0.34 ms. With every piece above landed the step is 0.32 to 0.38 ms: about level. So every part is at its
+floor or the claim does not hold, and what is still loose after W1 to W6 is this:
+
+| Part | After W1 to W6 | At its floor | By |
+| --- | --- | --- | --- |
+| 55 gets | 60 | 30: a page the write holds is not copied again | R7, R8 |
+| 40 units | 90 | 20: a mark is a note of where the write stands | A piece to be written once W5 says what a mark holds |
+| 39 pages written | 97, a call each | 41, a call a run | W3 |
+| 25 leaves and 14 branches | 45 | 45 | W5 |
+| The record, the space, begin, publishing | 30 | 30 | W1, W4, W6 |
+| 43 descents for puts | 30 | 30 | W5 |
+| Packing what is put (zstd) | 21 | 21 | The caller's, the same on both |
+
+That is about 0.22 ms. A reply as the app writes one is 240 commits of a few rows each, so it stands or falls on
+the commit of one row: 20 to 25 µs at its floor (a path of four pages changed in place, written, a record, the
+space) against LMDB's 24 to 35. If the runner's reading, with everything landed, has the step or the reply level
+with LMDB's and not faster, the claim's words are what is decided next, in plan.md, with the reading beside it.
+
+## After the speed work
+
+In this order.
+
+1. Stage 5's gate: `tree.matches-lmdb` on Windows, the five claims of [The bounds](#the-bounds), then a whole
+   run started by hand at the commit that holds the gate.
+2. The vacuum (#194) with its plants (#210), and the plan for a snapshot's cost (#195).
+3. Restore while open (`use.restore-while-open`): `Db::restored` has no simulation, and #214's checks of the
+   restore's design are owed.
+4. The staged joiner's invariant, written down; `replay.spares-staged-extents`, which nothing holds yet.
+5. The format's specification and golden files, and a reader written from the specification alone. The claim
+   `format.second-reader` is withdrawn; bringing it back is a decision, as [not-building.md](not-building.md)
+   says.
+6. `owed.rs` tightened after #245 (pages a join alone writes, counts, plants), and the rest of plan.md's Owed by
+   the stage each gates.
+
+## Merged, and not right yet
+
+Each is small, and each is somebody's to close when they are next in that file.
+
+- The let-stand notes for crates the night does not mutate: the feed's flags that only reach, and the trim's
+  `oldest + 1`. The trim is better held by a property, that it keeps no more than it must.
+- `+=` for `*=` in `Db::reopened` is let stand as a timeout one run caught and one did not. A timeout is not a
+  kill: a test with a bounded loop makes it one.
+- The seven mutants of `sys/src/crc32c.rs` that a runner of the other kind of processor cannot compile are noted
+  and not killed. A runner of each kind would kill them.
+- plan.md's figures for reads are from before #251; #255 corrects them.
+- `crates/measure`'s `door::run` copies out the value a get finds, where LMDB points into its map. The door is
+  measured doing more. It is right for the claim; say it beside any figure.
+
+## Not this repository's
+
+What elmdb's v3 does above the door is elmdb's plan, and two things found there cost more than anything above: a
+call to the store crosses to an owner thread and back for each get (5 to 10 µs each), and each read of the engine
+is a snapshot of its own (a thread opened is 150 to 450 of them). Neither is fixed here. What they ask of the
+door is in #204 and plan.md's "What v3 asks of the door": a snapshot that many reads share is there already, and
+R1 and R4 are what make one cheap.
+
+## Landed
+
+- R2, the checksum eight bytes at a step: #251.
