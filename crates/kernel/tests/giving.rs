@@ -324,7 +324,6 @@ fn the_largest_free_extents_are_punched_through_half_the_lease_entries_at_most()
     let before = data(&machine);
     // The free extent that ends what was given out is cut off the file, and what the file had past it with it.
     let end = hold.tree().store().end();
-    let end = hold.tree().store().end();
     let tail = hold.tree().space().free().last().filter(|(first, pages)| first + pages == end);
     let (cut_at, _) = tail.expect("free pages end what was given out");
     let cut = before.len() as u64 / PAGE - cut_at;

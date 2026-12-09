@@ -380,8 +380,7 @@ impl Parted for Chained {
             }
             Action::Commit(_) => {
                 let began = after.newest.as_ref().is_some_and(|(commit, _)| {
-                    commit.chain.first().is_some_and(|(_, id)| id.0 == commit.number)
-                        && before.newest.is_some()
+                    commit.chain.first().is_some_and(|(_, id)| id.0 == commit.number) && before.newest.is_some()
                 });
                 ghost.began_again |= began;
             }

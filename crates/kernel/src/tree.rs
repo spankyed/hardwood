@@ -1524,8 +1524,12 @@ impl<F: File> Db<F> {
                     child = branch.entry(past)?.child;
                     level -= 1;
                 }
-                (Kind::Leaf, _) | (Kind::Head | Kind::Space, 2..) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
-                (Kind::Branch | Kind::Head | Kind::Space, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
+                (Kind::Leaf, _) | (Kind::Head | Kind::Space, 2..) => {
+                    return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch)));
+                }
+                (Kind::Branch | Kind::Head | Kind::Space, _) => {
+                    return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf)));
+                }
             }
         }
     }
@@ -3013,7 +3017,9 @@ impl<F: File> Db<F> {
                     children.push(entry.child);
                 }
             }
-            (Kind::Leaf, _) | (Kind::Head | Kind::Space, 2..) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
+            (Kind::Leaf, _) | (Kind::Head | Kind::Space, 2..) => {
+                return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch)));
+            }
             (Kind::Branch | Kind::Head | Kind::Space, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
         }
         let written = child.stamp <= again;
@@ -3306,7 +3312,9 @@ impl<F: File> Db<F> {
                     children.push(entry.child);
                 }
             }
-            (Kind::Leaf, _) | (Kind::Head | Kind::Space, 2..) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
+            (Kind::Leaf, _) | (Kind::Head | Kind::Space, 2..) => {
+                return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch)));
+            }
             (Kind::Branch | Kind::Head | Kind::Space, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
         }
         // Nothing is said to wait or to be free that is not a page of the file.

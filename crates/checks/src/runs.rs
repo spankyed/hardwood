@@ -179,9 +179,9 @@ pub fn in_runs(taken: &Taken) -> Result<(), String> {
 /// The first page past the end, if a page was free.
 pub fn space_placed(end_before: u64, free_after: &[(u64, u64)], pages: &[u64]) -> Result<(), String> {
     match (pages.iter().find(|page| **page >= end_before), free_after.first()) {
-        (Some(page), Some((at, held))) => Err(format!(
-            "the commit's chain went past the end, at page {page}, with {held} free at {at}"
-        )),
+        (Some(page), Some((at, held))) => {
+            Err(format!("the commit's chain went past the end, at page {page}, with {held} free at {at}"))
+        }
         _ => Ok(()),
     }
 }

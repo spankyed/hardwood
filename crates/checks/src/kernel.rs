@@ -241,9 +241,9 @@ impl Kernel {
                 return Err(format!("the newest commit's chain is longer than the {count} pages it says"));
             }
             let start = at as usize * size;
-            let bytes = file.get(start..start + size).ok_or_else(|| {
-                format!("the newest commit's chain, at page {at}, is past the end of the file")
-            })?;
+            let bytes = file
+                .get(start..start + size)
+                .ok_or_else(|| format!("the newest commit's chain, at page {at}, is past the end of the file"))?;
             let read = space::read(bytes).map_err(|why| format!("the chain's page {at}: {why}"))?;
             let held = match named {
                 None => hardwood_format::hash::Blake3::of(bytes) == spill.hash,

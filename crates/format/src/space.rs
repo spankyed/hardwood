@@ -258,7 +258,8 @@ pub fn read(page: &[u8]) -> Result<Space<'_>, Malformed> {
         return Err(Malformed::Reserved);
     }
     let space = Space { stamp: header.stamp, before, end, lists };
-    let within = |(first, pages): Extent| first > 0 && pages > 0 && first.checked_add(pages).is_some_and(|last| last <= end);
+    let within =
+        |(first, pages): Extent| first > 0 && pages > 0 && first.checked_add(pages).is_some_and(|last| last <= end);
     for free in [lists[0], lists[1]].map(Space::extents) {
         let mut after = 0;
         for extent in free {
@@ -351,7 +352,8 @@ mod tests {
         }
     }
 
-    const BEFORE: Before = Before { page: PageNumber::new(5).expect("a page"), checksum: 0x0A0B_0C0D, stamp: Seq::new(1, 6) };
+    const BEFORE: Before =
+        Before { page: PageNumber::new(5).expect("a page"), checksum: 0x0A0B_0C0D, stamp: Seq::new(1, 6) };
     const FREE_OUT: [Extent; 1] = [(3, 2)];
     const FREE_IN: [Extent; 2] = [(4, 1), (9, 1)];
     const WAITING_IN: [(u64, Extent); 2] = [(4, (6, 1)), (4, (12, 3))];

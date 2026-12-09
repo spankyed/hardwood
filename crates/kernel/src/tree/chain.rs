@@ -284,15 +284,7 @@ impl<F: File> Db<F> {
             Some(said) if !again => said.whole,
             _ => chain.len(),
         };
-        let said = Said {
-            seq,
-            end: now.end,
-            free: now.free,
-            waiting: now.waiting,
-            dropped: now.dropped,
-            chain,
-            whole,
-        };
+        let said = Said { seq, end: now.end, free: now.free, waiting: now.waiting, dropped: now.dropped, chain, whole };
         Ok((spill, said))
     }
 

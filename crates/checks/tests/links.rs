@@ -20,7 +20,8 @@ fn somebodys(machine: &Machine, hold: &mut Hold<Process>, at: &str) {
     let words = lock.words(lock.state().in_use);
     let newest = walk(&file, words.catalog).unwrap_or_else(|failed| panic!("{at}: {failed}"));
     let db = hold.tree();
-    let space = words.space.map(|spill| chain_pages(&file, spill, PAGE).unwrap_or_else(|failed| panic!("{at}: {failed}")));
+    let space =
+        words.space.map(|spill| chain_pages(&file, spill, PAGE).unwrap_or_else(|failed| panic!("{at}: {failed}")));
     let space = space.unwrap_or_default();
     let mut said = Said { end: db.store().end(), free: db.space().free_and_out(), waiting: BTreeSet::new(), space };
     for (_, (first, pages)) in db.space().queued() {

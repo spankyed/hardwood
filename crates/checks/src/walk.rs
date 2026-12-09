@@ -507,7 +507,8 @@ pub fn chain_pages(file: &[u8], spill: Spill, page_size: u64) -> Result<Vec<u64>
             return Err(format!("the chain is longer than the {} pages its commit says", spill.len / page_size));
         }
         let start = (at * page_size) as usize;
-        let bytes = file.get(start..start + page_size as usize).ok_or(format!("the chain's page {at} is past the end"))?;
+        let bytes =
+            file.get(start..start + page_size as usize).ok_or(format!("the chain's page {at} is past the end"))?;
         let read = space::read(bytes).map_err(|why| format!("the chain's page {at}: {why}"))?;
         let held = match named {
             None => Blake3::of(bytes) == spill.hash,
