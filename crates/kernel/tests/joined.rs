@@ -147,6 +147,7 @@ fn a_commit_of_one_key_over_a_settled_tree_writes_its_path() {
         }
         eprintln!("keys of {key_len}: commits of one key that wrote past their path: none, against {} before", more[1]);
         assert_eq!(more[0], 0);
+        assert!(more[1] > 0, "keys of {key_len}: by the old rule no commit wrote past its path, so nothing is shown");
     }
 }
 
