@@ -63,12 +63,12 @@ whoever writes this up.
   the scratch program.
 
 - **2026-12-09, the kernel's writer. A model kinder than the system.** W4's model (`membership.rs`) first let a
-  process that went and came back keep its place in a writer's kept listing, under the index it had: the writer
-  then looked at the slots of a file it had never listed, and the model held with a process adding to the word
-  only the first time it attached. design.md has a process make a new file under a name never used twice each
-  time it opens, so a kept listing has the old name and not the new one. With names, adding at every attach is a
-  rule of its own, and taking it away breaks the model in 20 steps. Each rule was taken away alone to see that it
-  is one; this one could not have been until the model was as strict as the system.
+  process that went and came back keep its place in a writer's kept listing, under the index it had, so the
+  writer looked at the slots of a file it had never listed. design.md has a process make a new file under a name
+  never used twice each time it opens, and the model now keeps names. I wrote at first that the rule to add at
+  every attach could not break without names. Checked before it went in, it breaks either way, in 20 steps: a
+  writer that lists while the process is gone has no name for it at all. What names change is that no run of
+  the model passes by a look the kernel would not make.
 
 ## What a check caught
 
