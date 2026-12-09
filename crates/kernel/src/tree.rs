@@ -774,6 +774,8 @@ pub struct Db<F: File> {
     plan: Plan,
     /// How many times a read of what was dropped was put off.
     put_off: u64,
+    /// The most rounds of taking pages any commit's chain has taken, of the [`chain::ROUNDS`] it is given.
+    rounds: usize,
     /// The oldest commit held from outside this process, if any is: the checkpoint before the newest, which a
     /// recovery may have to start from.
     floor: Option<Seq>,
@@ -1046,6 +1048,7 @@ impl<F: File> Db<F> {
             said: None,
             plan: Plan::default(),
             put_off: 0,
+            rounds: 0,
             floor: None,
             bound: BOUND,
             tracking: None,
@@ -1076,6 +1079,7 @@ impl<F: File> Db<F> {
             said: None,
             plan: Plan::default(),
             put_off: 0,
+            rounds: 0,
             floor: None,
             bound: BOUND,
             tracking: None,
@@ -1133,6 +1137,13 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn put_off(&self) -> u64 {
         self.put_off
+    }
+
+    /// The most rounds of taking pages a commit's chain has taken to find as many as its change needs, of the 64 it is
+    /// given: a check holds the margin by it.
+    #[must_use]
+    pub fn rounds(&self) -> usize {
+        self.rounds
     }
 
     /// The number of the newest commit.
@@ -2352,12 +2363,11 @@ impl<F: File> Db<F> {
             None => {
                 let mut hashing = Blake3::new();
                 let mut piece = vec![0; usize::try_from(size * 256).expect("a megabyte or so")];
-                let mut at = 0;
-                while at < before {
-                    let take = (piece.len() as u64).min(before - at) as usize;
+                // Bounded by how many pieces there are, not by a place it moves on: whatever it is changed to, it ends.
+                for at in (0..before).step_by(piece.len()) {
+                    let take = usize::try_from((before - at).min(piece.len() as u64)).expect("a piece or less");
                     self.store.read_spilled(spill.page, at, &mut piece[..take])?;
                     hashing.update(&piece[..take]);
-                    at += take as u64;
                 }
                 hashing.update(&last);
                 hashing

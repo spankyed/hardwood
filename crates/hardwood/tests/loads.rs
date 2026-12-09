@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use hardwood::{Db, Error};
 use hardwood_kernel::commit;
 use hardwood_kernel::lockfile::LEASES;
+use hardwood_kernel::tree::LOAD_EXTENT;
 
 type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -200,6 +201,59 @@ fn a_restore_of_more_trees_than_there_are_leases_is_planted_in_one_write() {
         .expect("it is sealed");
     let later = db.write(|tx| tx.plant(b"later", &kept));
     assert_eq!(later.map(|_| ()), Err(Error::from(commit::Error::NotLeased)), "planted by the next write");
+    drop(db);
+    let db = Db::open(&dir).expect("it opens again");
+    assert!(names.iter().zip(&given).all(|(name, rows)| read(&db, name) == *rows), "once opened again");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A restore at elmdb's figures (#204): 100 trees in one write, each there taken away and one built inside the write
+/// planted in its place, the largest many extents long. A load inside the write leases nothing, and that is held by
+/// count: every lease is taken before the write and held through it, so a load that asked for one would be refused it
+/// ([`Error::NoLease`]) and the write with it. Each tree reads as it was given, and again once the database is opened
+/// again.
+#[test]
+fn a_restore_of_a_hundred_trees_one_many_extents_long_leases_nothing() {
+    const TREES: usize = 100;
+    let dir = fresh("restore-hundred");
+    let db = Db::open(&dir).expect("it opens");
+    let names: Vec<Vec<u8>> = (0..TREES).map(|n| format!("t{n:03}").into_bytes()).collect();
+    for name in &names {
+        db.write(|tx| tx.put(name, b"old", b"row")).expect("it is committed");
+    }
+    // The largest: a load takes an extent of LOAD_EXTENT pages at a time unless one thing in it needs more
+    // (`hardwood_kernel::tree::load`), and no row here does, so rows of more than sixteen extents' bytes lie in at
+    // least sixteen.
+    let largest = rows(1000, 24_000);
+    let largest_bytes: usize = largest.iter().map(|(key, value)| key.len() + value.len()).sum();
+    let extent_bytes = LOAD_EXTENT as usize * 4096;
+    assert!(largest_bytes > 16 * extent_bytes, "{largest_bytes} bytes is not many extents of {extent_bytes}");
+    let given: Vec<Rows> =
+        (0..TREES as u64).map(|n| if n == TREES as u64 / 2 { largest.clone() } else { rows(2000 + n, 200) }).collect();
+    let held: Vec<_> = (0..LEASES).map(|_| db.stage(5000).expect("a lease is there")).collect();
+    assert_eq!(db.stage(5000).map(|_| ()), Err(Error::NoLease), "every lease is taken");
+    // The control: a load built aside leases as it fills, and with every lease taken it is refused, so a load inside
+    // the write that asked for one would be refused as well.
+    let mut aside = db.load();
+    let refused =
+        largest.iter().try_for_each(|(key, value)| aside.put(key, value)).and_then(|()| aside.seal().map(|_| ()));
+    assert_eq!(refused, Err(Error::NoLease), "a load built aside asks for a lease");
+    db.write(|tx| {
+        for (name, rows) in names.iter().zip(&given) {
+            let mut loading = tx.load();
+            for (key, value) in rows {
+                loading.put(key, value)?;
+            }
+            let loaded = loading.seal()?;
+            tx.drop_tree(name)?;
+            tx.plant(name, &loaded)?;
+        }
+        Ok::<_, Error>(())
+    })
+    .expect("it is restored with no lease free");
+    drop(held);
+    assert!(names.iter().zip(&given).all(|(name, rows)| read(&db, name) == *rows), "as they were given");
     drop(db);
     let db = Db::open(&dir).expect("it opens again");
     assert!(names.iter().zip(&given).all(|(name, rows)| read(&db, name) == *rows), "once opened again");

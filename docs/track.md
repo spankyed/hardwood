@@ -21,6 +21,38 @@ One writer for each area, so two changes never meet in one file. A piece names i
 
 Nobody merges a pull request of their own, and nobody pushes to a branch that is another's.
 
+**A test for a gap is written by whoever found it.** The reviewer and the measurer write pull requests that touch
+only `crates/*/tests` and `crates/checks`: a new file, or cases added to a file that is on master and in no open
+pull request. A test that needs something new of the kernel (an accessor, a hook) is sent to the kernel's writer
+with what it needs. The description names the plant or the crafted input each test fails on, and a `// holds:`
+mark goes only with a test a plant of its claim fails. The kernel's writer reviews and merges them.
+
+**The read path gets a writer of its own once the kernel is split** (decided 2026-12-09). When W1, W2, W3, R1 and
+the two loop bounds are on master, the kernel's writer moves `crates/kernel/src/tree.rs` into a module for each
+path in one pull request that changes no behaviour, and from then the measurer writes R3 to R9 in the read
+modules and the kernel's writer keeps the rest. The reviewer reviews both. A design of the measurer's is read
+before it is modelled by the kernel's writer, and one of the kernel's writer by the measurer, as now. Until
+that pull request merges there is one writer of the kernel.
+
+## What a piece has to be
+
+A piece is done well when its cost is known before it is run and cannot quietly come back.
+
+- **The cost is a count first.** Every operation the piece touches says what it costs as a count of what costs:
+  pages read, pages written, calls to the system, sums, hashes, allocations, each as a function of what it is
+  given (the keys, the tree's height, the pages changed) and of nothing else. Not of the database's size, the
+  file's length, the commits since a checkpoint or the readers open, unless the piece says why it must be.
+- **The count is asserted, and the time follows from it.** A check holds the count on a simulated system that
+  counts its calls, so a change that adds a page read fails a test and not a reading weeks later. The piece
+  says the figure it expects before it is measured, as the count times what each thing costs, and a reading
+  that does not agree is a finding about the count.
+- **Every bound has its reason beside it**, and a check that holds the margin by a number.
+- **Nothing is right by being run a great deal.** What two processes or a crash can see is a model's; what is
+  kept as it changes is held to its definition; a refusal is reached by a crafted input; a loop ends by a range.
+
+The steps below are arranged so that the easy way through a piece is this way: the order makes the model, the
+failing check and the plants come before the code can be called done, and nothing in it waits on one machine.
+
 ## How a piece is worked
 
 Every piece below is worked the same way. Do the steps in order and do not skip one because a piece looks small.
@@ -47,7 +79,8 @@ Every piece below is worked the same way. Do the steps in order and do not skip 
    simulation and every check of a death runs. The piece's check of this is one drive run with the assert on
    and with it off, giving the same calls to the system in the same order.
 4. **Write the check that closes the piece before the code, and see it fail on master.** Each piece names its
-   claim. The check carries `// holds: <claim>` above it, in the directory that is its kind of evidence
+   claim, and the count it comes to ([What a piece has to be](#what-a-piece-has-to-be)). The check carries
+   `// holds: <claim>` above it, in the directory that is its kind of evidence
    ([repository.md](repository.md)), and `cargo xtask claims --write` then moves the claim to held in claims.md. A
    check that passes before the piece is built checks nothing.
 5. **Change only the files the piece lists.** If it cannot be done without another, the piece is wrong or the
@@ -55,19 +88,38 @@ Every piece below is worked the same way. Do the steps in order and do not skip 
 6. **Plant mutants by hand in the new lines** before asking for review: one plant for each line that decides
    something (a comparison, a bound, a branch taken or not). Commit first, plant, run the tests that should catch
    it, and reverse the edit by editing; never by `git checkout` or a stash. The pull request's description lists
-   each plant and whether it was caught, and says of each that was not why no test can tell.
+   each plant and whether it was caught, and says of each that was not why no test can tell. Two kinds no
+   mutant run finds are done here by hand. **Every refusal the piece adds is reached by a crafted input**, and
+   a plant that removes the refusal fails that test: cargo-mutants never deletes a `?`, and a test can reach
+   the same error by another read. **Every loop ends by a range or a counted bound** with its reason: a
+   comparison that ends a loop, changed, spins, and a mutant run then calls it caught or timed out by which
+   test fails first, so no whole run is reliable while one stands (#272, #278).
 7. **`cargo xtask check` passes in CI.** Mutant runs, Miri, the whole test run and every reading run there and not
    on a shared machine. On a shared machine a run is short and bounded, and the others are told before it starts.
+   Before a push, on the machine: the changed crates' tests, the formatter, clippy and `cargo xtask claims
+   --check`. Nobody reads a head, dispatches its mutants or merges it until its CI is green.
 8. **The same change updates the documents**: design.md where the design now says something else, plan.md's
    [Owed](plan.md#owed) entry for the piece taken out or cut down, a row in plan.md's Decisions where something was
    decided, the ledger if a claim was added or reworded, and this file. Where `docs/notebook.md` is in the tree,
    it gets the piece's entry in the same change: what it was before, what it is after, what was not expected,
    and anything believed along the way that was wrong.
-9. **The reviewer** reads it, dispatches a mutant run over the files and functions it touched, and merges it once
+9. **The reviewer** reads it, dispatches a mutant run over the files and functions it touched when the pull
+   request opens and again over the files a push moves, and merges it once
    every survivor on its new lines is killed or let stand with a why: `gh pr merge --merge --match-head-commit`,
    after a review comment, never a squash, never a force-push, never on a red check.
 10. **The measurer reads it** once it is on master: the figures the piece names, beside the ones before it. A
     figure that did not move as the piece said is a finding, and the next piece waits for it to be explained.
+
+**A piece is cut from master and targets master.** One that needs code in an open pull request may sit on it, one
+deep and never two; it is reviewed and its mutants run there, and it merges after its base, with master taken in
+and the files that moved run again. A piece that does not need another's code is never put on it.
+
+**A rule changed in review goes to the model first**, then the code.
+
+**A gap that changes no behaviour does not hold what is built on it.** Once a reviewer has written that the code
+is right (a mutant no input can tell, a refusal that is correct and untested), its test lands as a pull request
+of its own, before the next whole run started by hand. A defect holds, and so does a survivor nobody can yet
+call right or wrong.
 
 **A number is a record.** The figures in this file were read by a scratch program on one Apple M-series machine
 under load, as processor time on the thread, at `kernel/space-log` with `kernel/record-and-spill` merged
@@ -131,6 +183,10 @@ directory of few files and of many), and what was counted is compared. Two kinds
 5. The read path: R3 to R9, then R10 if a reading asks for it.
 6. C1 and C2, the checkpoint.
 7. [After the speed work](#after-the-speed-work).
+
+What elmdb has asked for is [What elmdb asks](#what-elmdb-asks): each of its requests open on this repository is
+closed, landed or refused with why, before hardwood is called landed, and none of them holds W1 to W3. elmdb's
+cutover to hardwood is elmdb's, in its repository, and is not waited for here (the owner, 2026-12-09).
 
 D1, the wait that gives up, touches nothing W1 to W6 touch. It goes where the kernel's writer is waiting on a
 review or a run, and no later than after W6.
@@ -584,6 +640,127 @@ each comparison of a time. design.md's line for `db.wait_for_commit` and plan.md
 in the system's code. A wait given a time that has passed answers none and does not sleep. Windows' wait takes
 its time in milliseconds and the others in finer steps: round up, never down to a wait of none that spins.
 
+### D2. An open that writes nothing
+
+Writer: the kernel's and the door's. Asked for by elmdb in #263; it blocks elmdb's v3 from merging, and no speed
+piece waits on it.
+
+**What is wrong.** design.md (Platform, "Read-only media") says a database opened without its lock file reads
+the newest checkpoint its journal records and nothing newer. Nothing does that. `Db::open_with` goes through
+`hardwood_sys::Directory::open`, which makes the directory, makes and locks a session file in it and opens the
+data file to write, and each of those is refused on a file system mounted read-only.
+
+**Decided: the second way below** (2026-12-09). elmdb said on #263 what it needs: commits already answered
+durable are seen by a read-only open after the writer was killed before its close. A close's checkpoint cannot
+give that, so the open replays the journal in memory. It is a protocol piece: its model comes first, and
+design.md's "Read-only media" is rewritten in the model's pull request.
+
+**What was to be decided.** What such an open sees. elmdb's contract is that a
+database written, made durable and closed, then mounted read-only, answers with everything committed before the
+close, and a small database may never have taken a checkpoint. Two ways, and the first is the smaller:
+
+1. **A close leaves a checkpoint at the newest commit**, where it is the last process out, and a read-only open
+   reads the newest checkpoint, as the design says. Then what is missing is the close's checkpoint and the
+   open. A database not closed (a process killed, power lost) is read at its last checkpoint, which is older
+   than what was acknowledged durable. Through what the caller is told so (what the open answers, or a word
+   it can ask of the open) is one of the things design.md decides here.
+2. **A read-only open replays the journal past the checkpoint in memory**, writing nothing. It sees everything
+   durable whatever happened, and it is a second recovery that writes to memory where the first writes to the
+   file: new protocol, a model first.
+
+**A read with no lease.** Nothing stops two checkpoints passing in the middle of a read. A page the read
+reaches is then given out again, and the read meets one that fails its sum or is not the child. What it is
+answered is decided as R1's reader's is, by a check after the read: it reads the journal's checkpoints again,
+and if its own is no longer the newest or the one before, it expired; if it still is one of those two, the
+page is damaged. A reader that answers damage for both would refuse a sound database for a writer's progress.
+
+**What closes it.** A claim, written before the code: `open.writes-nothing`, due at stage 5, by `Sim`. An
+open of a directory whose system refuses every write, growth, lock file and sync answers reads of the newest
+durable commit, a writer killed before its close among the cases, and asks the system for none of them (a count
+of calls, all zero); every write through it is refused; a read during which a writer through another mount
+moved two checkpoints on is answered that it
+expired, and a read that meets a page written wrong under a checkpoint still the newest or the one before is
+answered damage: the case asserts each answer. Outside the ledger, elmdb's own check, on a mount that is
+read-only in fact, in its repository.
+
+**Traps.** No lock file means no slot and no lease: nothing tells a writer on another mount that the reader is
+there, which is why the reader is safe only on the newest checkpoint or the one before. The open checks (device,
+inode, size) still hold. A reading store (R1) is already never written; the directory and the lock file are what
+is left.
+
+## What elmdb asks
+
+elmdb is what hardwood is for, and what it asks is an issue here. Each is closed one of two ways: landed, by the
+piece named, or refused, with why written on the issue. One that is neither when the rest is done holds the
+landing. A new request gets a row here in the pull request that answers it.
+
+| Issue | What is asked | Where it is | Whose |
+| --- | --- | --- | --- |
+| #263 | An open of a directory mounted read-only | [D2](#d2-an-open-that-writes-nothing), the second way | The kernel's writer |
+| #204 | What an open restored; a restore of many trees | [E1](#e1-what-is-left-of-204) | The kernel's writer |
+| #275 | Larger branch pages, before the format is fixed | [E2](#e2-what-a-larger-page-buys) | The measurer reads; the owner decides |
+| #274 | Reads that hand a closure the bytes | [E3](#e3-reads-by-closure), with R7 to R9 | The read path's writer |
+| #273 | Many sorted keys in one descent | [E4](#e4-many-sorted-keys-in-one-descent), after R8 | The read path's writer |
+
+### E1. What is left of #204
+
+Writer: the kernel's and the door's. The issue's last comment asks two things, and plan.md ("What v3's write
+path asks besides") says both are built. Neither is closed until what elmdb said is held by name.
+
+1. **What an open restored.** `Db::restored` and `Hold::restored`, with `crates/kernel/tests/restored.rs`. Each
+   of elmdb's four sentences is held to a test by name: a clean close and reopen says nothing; a recovery, then
+   a write shorter than the one cut, a clean close and reopen says nothing; a recovery says the commit it came
+   back to; an open syncs nothing. A sentence no test holds is a tests-only pull request.
+2. **A restore of many trees against `LEASES = 64`.** A restore's loads run inside the write that plants them
+   and lease nothing, so the bound does not rise. `crates/hardwood/tests/loads.rs` restores 70 trees
+   (`LEASES + 6`) of a few rows each. elmdb's figures are 100 trees, the largest 300 MB, and the check is made
+   at them: 100 trees in one write, one of them many extents long, with a count that no lease was taken, and
+   what the write holds in memory while it loads said as a figure. The largest tree at its real size is a
+   reading on the runner and not a test.
+
+The issue is then answered with which test holds which, and closed. The simulation `Db::restored` does not
+have is [After the speed work](#after-the-speed-work)'s third item and stays there.
+
+### E2. What a larger page buys
+
+Nothing is to be built to answer this: `file::Header::new` takes a page of any power of two from 4 to 64 KiB
+already. It is a reading, and then a decision, and the decision is due before the format's golden files are
+called fixed.
+
+**The reading.** On the runner, for trees of 100 thousand, 500 thousand and 2 million keys, of keys of 8, 16
+and 64 bytes, at pages of 4, 8 and 16 KiB: the tree's height; pages and bytes read by a point read, cold and
+kept; what a commit of one key writes in pages and bytes, and of a hundred keys spread; a scan of a thousand
+rows; the file's size. Counts first, from the simulated system, and times beside them. The figure expected
+before it is read: at 4 KiB a branch holds a child in 50 bytes and its key, so about 60 of 16-byte keys and 35
+of 64; at 16 KiB four times that, which takes a level off between about 200 thousand and 13 million keys of 16
+bytes, and every page a commit writes is four times the bytes to sum, hash and write.
+
+**What it decides.** One of three, written in design.md with the reading: pages stay 4 KiB; the door makes
+databases at another size by default; or a branch page of its own size, which is a change to the format and a
+piece of its own with golden pages. A value lies in its leaf up to a quarter of a page, so the size also moves
+where elmdb's rows spill: that is read too, on rows of 400 bytes, 2 KiB and 6 KiB.
+
+### E3. Reads by closure
+
+R9 gives a scan's rows to a closure, and plan.md owes it. #274 asks the same of a point read. It is closed by
+R7 to R9 where they come to this, and by a piece after R9 for what they leave: a get and a scan on `Snap` and
+`Tx` that hand a closure the key and value as they lie in the page, or in the value's own pages put together
+once, with a scan stopped by what the closure answers. Its count, asserted on the simulated system and in the
+door's exemplars: no allocation for a row that lies in its leaf, and one for a value in pages of its own. The
+copying `get` and `scan` stay, written over these.
+
+### E4. Many sorted keys in one descent
+
+After R8, since it walks a page's bytes as R8 leaves them. `Snap` and `Tx` take keys in ascending order and
+answer each, going down from the root once and from then only as far up as the next key needs: the next key
+is looked for in the leaf held, then under the branch held, and so on up. It gives values as E3 does. Keys
+out of order are refused, not sorted.
+
+**Its count.** The pages read are the distinct pages on the keys' paths, no more: k keys in one leaf read a
+path once, not k times, and k keys in k leaves under one branch read the branch once. The check counts page
+reads on the simulated system for both, and for keys spread over the whole tree, where it must cost no more
+than k gets. The reading: 150 and 450 keys of a tree of 500 thousand, beside as many gets.
+
 ## The step's budget
 
 `speed.step-and-reply` holds only if a step with nothing synced is faster than LMDB's at the median, and LMDB's is
@@ -619,7 +796,16 @@ In this order.
 5. The format's specification and golden files, and a reader written from the specification alone. The claim
    `format.second-reader` is withdrawn; bringing it back is a decision, as [not-building.md](not-building.md)
    says.
-6. `owed.rs` tightened after #245 (pages a join alone writes, counts, plants), and the rest of plan.md's Owed by
+6. **A load that holds a page a level.** A tree built aside keeps what each leaf it wrote is to its parent until
+   it is sealed, and writes the branches then: 128 bytes a leaf in memory and as much again in the list's
+   slack, 275 a leaf counted on a tree of 1,039 leaves (E1's check, `Load::held`), so a tree of 300 MB holds 10
+   to 20 MB while it loads. Nothing needs the list whole: the plant names the load's extents and not its pages,
+   the seal syncs and reads back by extent, and a branch may lie anywhere in what the load took. Change: a
+   branch being filled for each level, written as it fills and taking its room as a leaf does; the last branch
+   of a level is cut by what is left and not by the whole level. Its count, asserted where `Load::held` is
+   read: what a load holds is at most the tree's height in pages and the leaf being filled, at 1 thousand
+   leaves and at 100 thousand the same. Writer: the kernel's.
+7. `owed.rs` tightened after #245 (pages a join alone writes, counts, plants), and the rest of plan.md's Owed by
    the stage each gates.
 
 ## Merged, and not right yet
@@ -628,8 +814,6 @@ Each is small, and each is somebody's to close when they are next in that file.
 
 - The let-stand notes for crates the night does not mutate: the feed's flags that only reach, and the trim's
   `oldest + 1`. The trim is better held by a property, that it keeps no more than it must.
-- `+=` for `*=` in `Db::reopened` is let stand as a timeout one run caught and one did not. A timeout is not a
-  kill: a test with a bounded loop makes it one.
 - The seven mutants of `sys/src/crc32c.rs` that a runner of the other kind of processor cannot compile are noted
   and not killed. A runner of each kind would kill them.
 - plan.md's figures for reads are from before #251; #255 corrects them.
@@ -644,7 +828,7 @@ What elmdb's v3 does above the door is elmdb's plan, and two things found there 
 call to the store crosses to an owner thread and back for each get (5 to 10 µs each), and each read of the engine
 is a snapshot of its own (a thread opened is 150 to 450 of them). Neither is fixed here. What they ask of the
 door is in #204 and plan.md's "What v3 asks of the door": a snapshot that many reads share is there already, and
-R1 and R4 are what make one cheap.
+R1 and R4 are what make one cheap. What it has asked for here is [What elmdb asks](#what-elmdb-asks).
 
 ## Landed
 
