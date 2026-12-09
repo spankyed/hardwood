@@ -17,38 +17,60 @@ impl Draw {
     }
 }
 
-/// Commits that put, put over and delete, some with values that lie in pages of their own and some with a write that
-/// spills before it commits: the file's bytes at the end, and how many writes it was asked.
-fn drive(by_page: bool) -> (Vec<u8>, usize) {
-    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
-    db.write_by_page(by_page);
-    let mut draw = Draw(3);
+/// The figure expected before it was read: a commit's pages are placed one after another from the smallest free
+/// extent that holds them all, so most commits' pages are one run or a few, and over the drive a run is at least
+/// eight pages long.
+const PAGES_A_RUN_AT_LEAST: u64 = 8;
+
+/// One commit's work: puts, puts over and deletes, some with values that lie in pages of their own, and some with a
+/// write that spills before it commits.
+fn work(db: &mut Db<Sim>, draw: &mut Draw, commit: u64) {
     let row = |n: u64| format!("row/{n:06}").into_bytes();
-    for commit in 0..80u64 {
-        db.begin().expect("no write is open");
-        let base = draw.below(4_000);
-        for n in 0..draw.below(500) {
-            let len = if draw.below(20) == 0 { 3_000 + draw.below(9_000) } else { 40 + draw.below(200) };
-            db.put(b"t", &row(base + n), &vec![commit as u8; len as usize]).expect("a write is open");
-        }
-        for _ in 0..draw.below(200) {
-            db.delete(b"t", &row(draw.below(4_000))).expect("a write is open");
-        }
-        if draw.below(5) == 0 {
-            // More than a write keeps in memory: it spills, and is written as a commit is.
-            (0..6_000).for_each(|n| _ = db.put(b"big", &row(n), &[commit as u8; 300]).expect("a write is open"));
-        }
-        db.commit().expect("it is committed");
+    db.begin().expect("no write is open");
+    let base = draw.below(4_000);
+    for n in 0..draw.below(500) {
+        let len = if draw.below(20) == 0 { 3_000 + draw.below(9_000) } else { 40 + draw.below(200) };
+        db.put(b"t", &row(base + n), &vec![commit as u8; len as usize]).expect("a write is open");
     }
-    let file = db.store().file();
-    (file.bytes().to_vec(), file.asked(Call::Write).0)
+    for _ in 0..draw.below(200) {
+        db.delete(b"t", &row(draw.below(4_000))).expect("a write is open");
+    }
+    if draw.below(5) == 0 {
+        // More than a write keeps in memory: it spills, and is written as a commit is.
+        (0..6_000).for_each(|n| _ = db.put(b"big", &row(n), &[commit as u8; 300]).expect("a write is open"));
+    }
+    db.commit().expect("it is committed");
 }
 
+/// What a commit asked the system: its writes, and the pages its builds wrote and in how many runs.
+fn asked(db: &Db<Sim>) -> (u64, u64, u64) {
+    let (pages, runs) = db.runs_written();
+    (db.store().file().asked(Call::Write).0 as u64, pages, runs)
+}
+
+/// The same commits made twice, their pages written by runs and a page at a time, side by side: at every commit the
+/// files are the same, and the writes differ by exactly the pages less the runs, since everything else a commit
+/// writes it writes alike either way.
 #[test]
-fn pages_written_a_run_at_a_time_are_the_bytes_written_a_page_at_a_time_in_fewer_calls() {
-    let (runs, by_runs) = drive(false);
-    let (pages, by_pages) = drive(true);
-    assert!(runs == pages, "the files differ");
-    assert!(by_runs * 2 < by_pages, "{by_runs} writes by runs, {by_pages} by pages");
-    eprintln!("runs: {by_runs} writes by runs, {by_pages} by pages, of a file of {} pages", runs.len() / 4096);
+fn a_commits_pages_are_written_in_a_call_for_each_run_and_the_file_is_as_if_written_a_page_at_a_time() {
+    let mut by_runs = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    let mut by_pages = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    by_pages.write_by_page(true);
+    let (mut draw_runs, mut draw_pages) = (Draw(3), Draw(3));
+    let (mut runs_before, mut pages_before) = (asked(&by_runs), asked(&by_pages));
+    for commit in 0..80u64 {
+        work(&mut by_runs, &mut draw_runs, commit);
+        work(&mut by_pages, &mut draw_pages, commit);
+        let (runs_now, pages_now) = (asked(&by_runs), asked(&by_pages));
+        let writes = runs_now.0 - runs_before.0;
+        let (pages, runs) = (runs_now.1 - runs_before.1, runs_now.2 - runs_before.2);
+        assert_eq!((pages, runs), (pages_now.1 - pages_before.1, pages_now.2 - pages_before.2), "commit {commit}");
+        let writes_by_page = pages_now.0 - pages_before.0;
+        assert_eq!(writes_by_page - writes, pages - runs, "commit {commit}: {pages} pages in {runs} runs");
+        assert!(by_runs.store().file().bytes() == by_pages.store().file().bytes(), "commit {commit}: the files differ");
+        (runs_before, pages_before) = (runs_now, pages_now);
+    }
+    let (writes, pages, runs) = asked(&by_runs);
+    eprintln!("runs: {pages} pages in {runs} runs, {} a run; {writes} writes, {} by pages", pages / runs, asked(&by_pages).0);
+    assert!(pages >= PAGES_A_RUN_AT_LEAST * runs, "{pages} pages in {runs} runs");
 }

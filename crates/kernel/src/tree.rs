@@ -793,6 +793,9 @@ pub struct Db<F: File> {
     /// Whether a build's pages are written a page at a time: [`Db::write_by_page`].
     #[cfg(debug_assertions)]
     by_page: bool,
+    /// How many pages its builds have written, and in how many runs: [`Db::runs_written`].
+    #[cfg(debug_assertions)]
+    runs_written: (u64, u64),
 }
 
 /// What a build with debug assertions held the count of each commit's pages from its cuts to: the count of every
@@ -1191,6 +1194,8 @@ impl<F: File> Db<F> {
             wholes: Wholes { on: true, compared: 0, skipped: 0 },
             #[cfg(debug_assertions)]
             by_page: false,
+            #[cfg(debug_assertions)]
+            runs_written: (0, 0),
         })
     }
 
@@ -1225,6 +1230,8 @@ impl<F: File> Db<F> {
             wholes: Wholes { on: true, compared: 0, skipped: 0 },
             #[cfg(debug_assertions)]
             by_page: false,
+            #[cfg(debug_assertions)]
+            runs_written: (0, 0),
         })
     }
 
@@ -1256,6 +1263,16 @@ impl<F: File> Db<F> {
     #[doc(hidden)]
     pub fn write_by_page(&mut self, by_page: bool) {
         self.by_page = by_page;
+    }
+
+    /// How many pages its builds have written since it was made or opened, and in how many runs of them one after
+    /// another in the file, each build's runs counted apart: what it has asked the system to write, in a call for
+    /// each run.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn runs_written(&self) -> (u64, u64) {
+        self.runs_written
     }
 
     /// Keep no more than `keeps` pages in memory from now on, for a check that wants what is kept to run short. What
@@ -3545,6 +3562,12 @@ impl<F: File> Db<F> {
     /// system is asked once a run and not once a page. A build that checks itself may be asked to write a page at a
     /// time instead ([`Db::write_by_page`]), for a check that the file comes to the same bytes.
     fn put_out(&mut self, pages: BTreeMap<u64, Vec<u8>>) -> Result<(), Error> {
+        #[cfg(debug_assertions)]
+        {
+            let breaks = pages.keys().zip(pages.keys().skip(1)).filter(|(at, next)| *at + 1 != **next).count();
+            self.runs_written.0 += pages.len() as u64;
+            self.runs_written.1 += (breaks + usize::from(!pages.is_empty())) as u64;
+        }
         #[cfg(debug_assertions)]
         if self.by_page {
             for (page, bytes) in &pages {
