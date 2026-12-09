@@ -336,12 +336,12 @@ a commit of one row. The budget has no part with that much to spare.
 every page written since the one before, and that sync's cost turns on where the pages lie far more than on
 how many they are. Steps scattered over the file are paid for there as well as in calls.
 
-**The reading, before anything is decided.** At W3's head, with timers placed: the time a step spends in calls
-that write pages, and the time of the checkpoint that follows a thousand steps, on a database fresh from the
-end of its file and on one in the steady state above; and the same for LMDB, whose sync is its checkpoint, which writes a commit's changed pages the same way, a call for each stretch of pages one
-after another, from a free list as broken up. If LMDB pays what hardwood pays, the claim is not moved by it and
-the reading of record says which state it measures, as it says the sizes. If it does not, one of the ways
-below is taken.
+**The reading, before anything is decided.** At W3's head, with timers placed: the time a step spends in calls that
+write pages, and the time of the checkpoint that follows a thousand steps, on a database fresh from the end of its
+file and on one in the steady state above; and the same for LMDB, whose sync is its checkpoint, which writes a
+commit's changed pages the same way, a call for each stretch of pages one after another, from a free list as broken
+up. If LMDB pays what hardwood pays, the claim is not moved by it and the reading of record says which state it
+measures, as it says the sizes. If it does not, one of the ways below is taken.
 
 **The ways, none taken.**
 
