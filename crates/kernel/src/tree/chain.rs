@@ -95,11 +95,11 @@ fn which(&(commit, child, _): &(u64, Child, u8)) -> (u64, u64) {
     (commit, child.page.get())
 }
 
+/// A dropped subtree: the commit that dropped it, its root as its parent said it, and its level.
+type Dropped = (u64, Child, u8);
+
 /// The dropped subtrees in `before` and not in `after`, and those in `after` and not in `before`, each in its order.
-fn dropped_diff(
-    before: &[(u64, Child, u8)],
-    after: &[(u64, Child, u8)],
-) -> (Vec<(u64, Child, u8)>, Vec<(u64, Child, u8)>) {
+fn dropped_diff(before: &[Dropped], after: &[Dropped]) -> (Vec<Dropped>, Vec<Dropped>) {
     let had: BTreeSet<(u64, u64)> = before.iter().map(which).collect();
     let has: BTreeSet<(u64, u64)> = after.iter().map(which).collect();
     let out = before.iter().filter(|dropped| !has.contains(&which(dropped))).copied().collect();

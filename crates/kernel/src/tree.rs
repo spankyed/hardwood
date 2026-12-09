@@ -53,6 +53,7 @@
 //! the whole tree in the catalog. So a sum, a least and a greatest over a range are had from the entries of the
 //! pages that lie wholly in it, as a count is, and a key is found by how many come before it the same way.
 
+use alloc::collections::btree_map::Entry;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::vec;
@@ -487,6 +488,12 @@ struct Write {
     /// too long for a record ([`Db::put`]). Its own, as what it spilled is, and the tree's once a plant or a link it
     /// commits names them.
     taken: Vec<Extent>,
+    /// Where in `done` each key put or deleted since the newest mark, and since the last thing done that was neither,
+    /// was last put or deleted: what a put or a delete of it again takes the place of (design.md, The record).
+    latest: BTreeMap<(Bytes, Bytes), usize>,
+    /// Of each page the write spilled, as its leaf was when it was last read back, the values in pages of their own it
+    /// held: what a spill frees of them once that leaf is in memory and none there holds them now.
+    loaded: BTreeMap<u64, Vec<Spill>>,
 }
 
 /// What a write was when a mark was set: its trees, and how much it had done, spilled, read and passed.
@@ -872,6 +879,26 @@ fn in_memory(node: &Node, page: usize) -> usize {
     }
 }
 
+/// What the values of the leaves in memory under `node` hold of pages of their own, as far as a leaf says it: the first
+/// page of each that lies in them, or its head, and every page of the runs one appended to keeps.
+fn values_held(node: &Node, held: &mut BTreeSet<u64>) {
+    match node {
+        Node::Page(_) => {}
+        Node::Leaf(rows, _) => {
+            for (_, value) in rows.iter() {
+                match value {
+                    Value::Here(_) => {}
+                    Value::There(rest) => drop(held.insert(rest.page.get())),
+                    Value::Grown(grown) => {
+                        held.extend(grown.kept.iter().flat_map(|run| run.page.get()..run.page.get() + run.pages));
+                    }
+                }
+            }
+        }
+        Node::Branch(entries, _) => entries.iter().for_each(|(_, child)| values_held(child, held)),
+    }
+}
+
 /// How many bytes a key takes in a page after a prefix of `prefix` bytes, and a value.
 fn sizes(key: &[u8], value: Option<&Value>, prefix: usize, limits: Limits) -> usize {
     let key = key.len() - prefix;
@@ -1147,6 +1174,8 @@ impl<F: File> Db<F> {
             read: Vec::new(),
             passed: Vec::new(),
             taken: Vec::new(),
+            latest: BTreeMap::new(),
+            loaded: BTreeMap::new(),
         });
         Ok(())
     }
@@ -1463,6 +1492,13 @@ impl<F: File> Db<F> {
                     rows.push((key, value));
                 }
                 self.brought += bytes_of(&rows).max(bytes.len());
+                if let Some(write) = self.write.as_mut().filter(|write| write.seq == child.stamp) {
+                    let there = rows.iter().filter_map(|(_, value)| match value {
+                        Value::There(rest) => Some(*rest),
+                        _ => None,
+                    });
+                    write.loaded.insert(child.page.get(), there.collect());
+                }
                 Ok(Node::Leaf(Rc::new(rows), Read::of(child)))
             }
             (Kind::Branch, 2..) => {
@@ -2501,7 +2537,23 @@ impl<F: File> Db<F> {
         if let Done::Put { key, value, .. } | Done::Append { key, bytes: value, .. } = &done {
             self.brought += key.len() + value.len();
         }
-        write.done.push(done);
+        match &done {
+            // Puts and deletes of keys apart, with nothing else between, come to the same whatever their order: one of
+            // a key put or deleted before takes the place of that one, and the record says the key once.
+            Done::Put { tree, key, .. } | Done::Delete { tree, key } => {
+                match write.latest.entry((tree.clone(), key.clone())) {
+                    Entry::Occupied(at) => write.done[*at.get()] = done,
+                    Entry::Vacant(at) => {
+                        at.insert(write.done.len());
+                        write.done.push(done);
+                    }
+                }
+            }
+            _ => {
+                write.latest.clear();
+                write.done.push(done);
+            }
+        }
         // Counting is a walk of every row the write has, so it waits for an eighth of the bound to be brought in, or
         // a page: it is then a few steps for each row brought, and what the write has passes the bound by that and
         // by what one operation brings, and no more.
@@ -2558,6 +2610,41 @@ impl<F: File> Db<F> {
             let tree = write.trees[name].as_ref().expect("it is there");
             Self::pages_of(tree.root.as_ref().expect("it has one"), &mut had);
         }
+        // A page a leaf or a branch in memory was read from is reached by nothing: the node is written again below. So
+        // is a value in pages of its own that such a leaf held when it was read, and no leaf in memory holds now: put
+        // over or taken away. Of them, what the write spilled since its newest mark is free now, for this spill to take,
+        // since no mark has it, a mark's trees being in memory; the rest is the commit's to free. So a write spilled
+        // again and again takes no more than it holds (design.md, A spill).
+        let mut gone = had.read.clone();
+        let mut held = BTreeSet::new();
+        for name in &names {
+            let tree = write.trees[name].as_ref().expect("it is there");
+            values_held(tree.root.as_ref().expect("it has one"), &mut held);
+        }
+        // What was kept of each leaf of the write's own is as it was read, since it was last written.
+        let loaded = core::mem::take(&mut write.loaded);
+        let values: Vec<Spill> = gone.iter().filter_map(|page| loaded.get(page)).flatten().copied().collect();
+        // One still held is held where it lies, its head and every run. One that is not, and was appended to since, has
+        // what it keeps of its runs held by what was appended.
+        // A value appended to whose first run it kept is held by that run, and left whole to the commit: the last page
+        // the append copied away from it too, which is one page.
+        for value in values.iter().filter(|value| !held.contains(&value.page.get())) {
+            // A value that cannot be found where it lies is left to the commit, as one spilled before this is.
+            let Ok((runs, _)) = self.lying(value) else { continue };
+            let pages = runs.iter().flat_map(|run| run.page.get()..run.page.get() + run.pages);
+            let pages = pages.chain(value.head.then_some(value.page.get()));
+            gone.extend(pages.filter(|page| !held.contains(page)));
+        }
+        let floor = write.marks.last().map_or(0, |mark| mark.spilled);
+        let mut after = write.spilled.split_off(floor);
+        after.retain(|page| match gone.contains(page) {
+            true => {
+                self.space.give((*page, 1));
+                false
+            }
+            false => true,
+        });
+        write.spilled.extend(after);
         // Counted first, as a commit's pages are, for the runs that hold them.
         self.plan = Plan { counting: true, ..Plan::default() };
         let mut counted = Ok(());
@@ -3162,6 +3249,8 @@ impl<F: File> Db<F> {
             read: write.read.len(),
             passed: write.passed.len(),
         });
+        // What was done before the mark is what a rollback to it keeps, and nothing after it takes its place.
+        write.latest.clear();
         Ok(write.marks.len())
     }
 
@@ -3179,6 +3268,7 @@ impl<F: File> Db<F> {
         let Mark { trees, done, spilled, read, passed } = write.marks.pop().unwrap_or_default();
         write.trees = trees;
         write.done.truncate(done);
+        write.latest.clear();
         // A mark's trees are in memory and reach nothing spilled after it: that is free now.
         let after: Vec<u64> = write.spilled.drain(spilled..).collect();
         write.read.truncate(read);
