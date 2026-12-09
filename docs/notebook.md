@@ -62,6 +62,17 @@ whoever writes this up.
   What is left of a point read is not the sum: the same key read again, with nothing summed, costs over 5 µs in
   the scratch program.
 
+- **2026-12-09, the reviewer and the kernel's writer. Six pages for a path of five, from a cut and a join
+  that disagreed.** E2's reading had one settled commit of one key, at 4 KiB and 2 million rows of 64-byte keys,
+  write a tree page more than its path. Read page by page, three of 41 such commits did: two leaves of 20 rows
+  where one leaf is written, and twice two branches of about 36 entries. A page that overflows is cut in halves by
+  bytes under the prefix the two share, and each half then takes a longer prefix of its own: 20 rows that weigh
+  2,059 bytes at the pair's prefix weigh 2,040 at their own, under the half of 4,096 that makes a node small. So
+  the next commit to touch either half joined it to its neighbour and cut the two back where they had been. The
+  first remedy, a node left alone down to a quarter, was dropped before it was written: no line set once clears
+  a prefix's gain, which can be the prefix's limit a row. The join is now weighed by the write's own cut, and
+  left alone where that cut is the one already there.
+
 ## What a check caught
 
 For the kernel's writer and the reviewer to fill from their own work: a defect a model found before the code

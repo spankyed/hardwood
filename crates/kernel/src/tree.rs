@@ -41,7 +41,7 @@
 //!
 //! **How full a page is.** What needs more than one page is cut so that its last two are as full as each other,
 //! and what a write leaves under half a page is joined, when the commit is made, to the node before it under
-//! the same branch. The end of a tree is filled and left alone, so rows put in order fill their pages.
+//! the same branch, unless the two, cut as the write cuts them, would be cut back where they meet. The end of a tree is filled and left alone, so rows put in order fill their pages.
 //!
 //! **A mark is the write's trees as they were.** A node in memory is shared, and copied only where it is
 //! changed, so a mark shares every node with the write until the write changes it: setting one costs a count for
@@ -776,6 +776,9 @@ pub struct Db<F: File> {
     put_off: u64,
     /// The most rounds of taking pages any commit's chain has taken, of the [`chain::ROUNDS`] it is given.
     rounds: usize,
+    /// Whether what a write leaves small is joined as it was before a join that the cut gives back was left alone:
+    /// the old rule, kept as the definition the trees are held equal to (`Db::join_as_before`).
+    join_as_before: bool,
     /// The oldest commit held from outside this process, if any is: the checkpoint before the newest, which a
     /// recovery may have to start from.
     floor: Option<Seq>,
@@ -957,6 +960,62 @@ const EPOCH: u32 = 1;
 /// the prefix they share.
 type Cuts = Vec<(usize, usize, usize)>;
 
+/// Where rows are cut into leaves: as many as fit in each, under the prefix they then share, and the last two as full
+/// as each other unless they end the tree. What `write_leaves` writes, and what a join is weighed by.
+fn leaf_cuts(rows: &[Row], size: usize, last: bool) -> Cuts {
+    let limits = Limits::of(size);
+    let cell = |at: usize, prefix: usize| 7 + sizes(&rows[at].0, Some(&rows[at].1), prefix, limits);
+    // The prefix rows share if they fit in a leaf together, which is that of the first and the last.
+    let shared = |from: usize, to: usize| common(&rows[from].0, &rows[to - 1].0).min(limits.prefix);
+    let fit = |from: usize, to: usize| {
+        let prefix = shared(from, to);
+        (18 + prefix + (from..to).map(|at| cell(at, prefix)).sum::<usize>() <= size).then_some(prefix)
+    };
+    let mut cuts = Vec::new();
+    let mut from = 0;
+    while from < rows.len() {
+        let (mut to, mut prefix) = (from + 1, rows[from].0.len().min(limits.prefix));
+        while to < rows.len() {
+            let Some(shared) = fit(from, to + 1) else { break };
+            (to, prefix) = (to + 1, shared);
+        }
+        cuts.push((from, to, prefix));
+        from = to;
+    }
+    if !last {
+        evened(&mut cuts, cell, shared, fit);
+    }
+    cuts
+}
+
+/// Where `count` entries, of the separators `key` gives and summaries `wide` bytes wide, are cut into branches, as
+/// [`leaf_cuts`] cuts rows. What `write_branches` writes, and what a join is weighed by.
+fn branch_cuts<'k>(count: usize, key: impl Fn(usize) -> &'k [u8], wide: usize, size: usize, last: bool) -> Cuts {
+    let limits = Limits::of(size);
+    let entry = |at: usize, prefix: usize| 5 + Child::BYTES + wide + sizes(key(at), None, prefix, limits);
+    // The first separator is a fence, which may be shorter than what the rest share and is never longer.
+    let shared = |from: usize, to: usize| common(key(from), key(to - 1)).min(limits.prefix);
+    let fit = |from: usize, to: usize| {
+        let prefix = shared(from, to);
+        (20 + prefix + (from..to).map(|at| entry(at, prefix)).sum::<usize>() <= size).then_some(prefix)
+    };
+    let mut cuts = Vec::new();
+    let mut from = 0;
+    while from < count {
+        let (mut to, mut prefix) = (from + 1, key(from).len().min(limits.prefix));
+        while to < count {
+            let Some(shared) = fit(from, to + 1) else { break };
+            (to, prefix) = (to + 1, shared);
+        }
+        cuts.push((from, to, prefix));
+        from = to;
+    }
+    if !last {
+        evened(&mut cuts, entry, shared, fit);
+    }
+    cuts
+}
+
 /// Cut the things of the last two pages again so that the two are as full as each other, if they then fit.
 /// `size` is how many bytes one thing takes under a prefix, `shared` is the prefix a run of them shares, and
 /// `fit` is that prefix if the run fits in a page.
@@ -1049,6 +1108,7 @@ impl<F: File> Db<F> {
             plan: Plan::default(),
             put_off: 0,
             rounds: 0,
+            join_as_before: false,
             floor: None,
             bound: BOUND,
             tracking: None,
@@ -1080,6 +1140,7 @@ impl<F: File> Db<F> {
             plan: Plan::default(),
             put_off: 0,
             rounds: 0,
+            join_as_before: false,
             floor: None,
             bound: BOUND,
             tracking: None,
@@ -1301,6 +1362,14 @@ impl<F: File> Db<F> {
     /// Have a write spill what it has in memory once it has more than `bound` pages' worth there.
     pub fn set_bound(&mut self, bound: usize) {
         self.bound = bound;
+    }
+
+    /// Join what a write leaves small as it was joined before a join the write would cut back where it was came to
+    /// be left alone: read, joined and written again. The old rule, kept for a check to hold the trees the new one
+    /// makes equal to it.
+    #[doc(hidden)]
+    pub fn join_as_before(&mut self) {
+        self.join_as_before = true;
     }
 
     /// The pages the write that is open has spilled, which are its own: none outside one. For a check to account
@@ -3638,29 +3707,7 @@ impl<F: File> Db<F> {
         let size = self.store.page_size();
         let limits = Limits::of(size);
         let mut written = Vec::new();
-        let cell = |at: usize, prefix: usize| 7 + sizes(&rows[at].0, Some(&rows[at].1), prefix, limits);
-        // The prefix rows share if they fit in a leaf together, which is that of the first and the last.
-        let shared = |from: usize, to: usize| common(&rows[from].0, &rows[to - 1].0).min(limits.prefix);
-        let fit = |from: usize, to: usize| {
-            let prefix = shared(from, to);
-            (18 + prefix + (from..to).map(|at| cell(at, prefix)).sum::<usize>() <= size).then_some(prefix)
-        };
-        // As many rows as fit in each leaf, under the prefix they then share.
-        let mut cuts = Vec::new();
-        let mut from = 0;
-        while from < rows.len() {
-            let (mut to, mut prefix) = (from + 1, rows[from].0.len().min(limits.prefix));
-            while to < rows.len() {
-                let Some(shared) = fit(from, to + 1) else { break };
-                (to, prefix) = (to + 1, shared);
-            }
-            cuts.push((from, to, prefix));
-            from = to;
-        }
-        if !last {
-            evened(&mut cuts, cell, shared, fit);
-        }
-        for (from, to, prefix) in cuts {
+        for (from, to, prefix) in leaf_cuts(rows, size, last) {
             let mut page = vec![0; size];
             let (mut count, mut hash, mut summary) = (0, 0u128, Summary::NONE);
             {
@@ -3713,28 +3760,7 @@ impl<F: File> Db<F> {
         let size = self.store.page_size();
         let limits = Limits::of(size);
         let mut written = Vec::new();
-        let entry = |at: usize, prefix: usize| 5 + Child::BYTES + wide + sizes(&entries[at].0, None, prefix, limits);
-        // The first separator is a fence, which may be shorter than what the rest share and is never longer.
-        let shared = |from: usize, to: usize| common(&entries[from].0, &entries[to - 1].0).min(limits.prefix);
-        let fit = |from: usize, to: usize| {
-            let prefix = shared(from, to);
-            (20 + prefix + (from..to).map(|at| entry(at, prefix)).sum::<usize>() <= size).then_some(prefix)
-        };
-        let mut cuts = Vec::new();
-        let mut from = 0;
-        while from < entries.len() {
-            let (mut to, mut prefix) = (from + 1, entries[from].0.len().min(limits.prefix));
-            while to < entries.len() {
-                let Some(shared) = fit(from, to + 1) else { break };
-                (to, prefix) = (to + 1, shared);
-            }
-            cuts.push((from, to, prefix));
-            from = to;
-        }
-        if !last {
-            evened(&mut cuts, entry, shared, fit);
-        }
-        for (from, to, prefix) in cuts {
+        for (from, to, prefix) in branch_cuts(entries.len(), |at| &entries[at].0, wide, size, last) {
             let mut page = vec![0; size];
             let (mut count, mut hash, mut summary) = (0u64, 0u128, Summary::NONE);
             {
@@ -3965,14 +3991,26 @@ impl<F: File> Db<F> {
                 at += 1;
                 continue;
             }
+            let (into, from) = if at == 0 { (0, 1) } else { (at - 1, at) };
+            // The two are read aside first: where the write would cut them back where they meet, nothing is joined,
+            // and a page of the two stays a page, neither written again nor its parent's entry changed.
+            let mut both = [Node::Leaf(Rc::default(), Read::default()), Node::Leaf(Rc::default(), Read::default())];
+            for (aside, which) in both.iter_mut().zip([into, from]) {
+                *aside = match &entries[which].1 {
+                    Node::Page(child) => self.load(child, level - 1)?,
+                    node => node.clone(),
+                };
+            }
+            let joined_last = last && from + 1 == entries.len();
+            let fences = (&entries[into].0, &entries[from].0);
+            if !self.join_as_before && self.cuts_back(&both, fences, wide, joined_last) {
+                at += 1;
+                continue;
+            }
             // What is shared with a mark is copied here, as it is where it is changed.
             let entries = Rc::make_mut(entries);
-            let (into, from) = if at == 0 { (0, 1) } else { (at - 1, at) };
-            for which in [into, from] {
-                if let Node::Page(child) = &entries[which].1 {
-                    entries[which].1 = self.load(child, level - 1)?;
-                }
-            }
+            let [one, other] = both;
+            (entries[into].1, entries[from].1) = (one, other);
             let (separator, joined) = entries.remove(from);
             let begins = entries[into].0.clone();
             // The two together cover keys neither covered alone, and with them whatever the other's interval said of
@@ -4018,6 +4056,49 @@ impl<F: File> Db<F> {
             at = into;
         }
         Ok(())
+    }
+
+    /// Whether two nodes side by side, joined and cut as the write cuts them, are cut where they meet: so a join of
+    /// them would read one, and write both again, for the same two pages. `fences` are the separators their parent
+    /// has for each, the first of which the two would have together, and `last` whether they would end the tree.
+    ///
+    /// Of two leaves that is so exactly: the rows each would hold are the rows each holds. Of two branches it is
+    /// weighed by their entries in memory, as `weight` weighs them, and a child small where the two meet, which a
+    /// join would join across them, makes it not so.
+    fn cuts_back(&self, both: &[Node; 2], fences: (&Bytes, &Bytes), wide: usize, last: bool) -> bool {
+        let size = self.store.page_size();
+        match both {
+            [Node::Leaf(rows, _), Node::Leaf(more, _)] => {
+                let joined: Vec<Row> = rows.iter().chain(more.iter()).cloned().collect();
+                matches!(leaf_cuts(&joined, size, last)[..], [_, (cut, _, _)] if cut == rows.len())
+            }
+            [Node::Branch(under, _), Node::Branch(more, _)] => {
+                let small = |child: &Node| (1..size / 2).contains(&weight(child, size, wide));
+                let written = |entries: &[(Bytes, Node)]| -> Vec<(Bytes, Node)> {
+                    entries.iter().filter(|(_, child)| !holds_nothing(child)).cloned().collect()
+                };
+                let (one, other) = (written(under), written(more));
+                if one.last().is_some_and(|(_, child)| small(child))
+                    || other.first().is_some_and(|(_, child)| small(child))
+                {
+                    return false;
+                }
+                // The first of each is a fence: the separator its parent has for it.
+                let keys: Vec<&[u8]> = one
+                    .iter()
+                    .enumerate()
+                    .map(|(at, (key, _))| if at == 0 { fences.0.as_slice() } else { key.as_slice() })
+                    .chain(
+                        other
+                            .iter()
+                            .enumerate()
+                            .map(|(at, (key, _))| if at == 0 { fences.1.as_slice() } else { key.as_slice() }),
+                    )
+                    .collect();
+                matches!(branch_cuts(keys.len(), |at| keys[at], wide, size, last)[..], [_, (cut, _, _)] if cut == one.len())
+            }
+            _ => false,
+        }
     }
 
     /// Write a tree, and say what its root is, how many levels it has, and whether its root gave way to what was
