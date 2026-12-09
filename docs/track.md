@@ -625,7 +625,8 @@ page is damaged. A reader that answers damage for both would refuse a sound data
 **What closes it.** A claim, written before the code: `open.writes-nothing`, due at stage 5, by `Sim`. An
 open of a directory whose system refuses every write, growth, lock file and sync answers reads of the newest
 durable commit, a writer killed before its close among the cases, and asks the system for none of them (a count
-of calls, all zero); every write through it is refused; a read during which a writer through another mount moved two checkpoints on is answered that it
+of calls, all zero); every write through it is refused; a read during which a writer through another mount
+moved two checkpoints on is answered that it
 expired, and a read that meets a page written wrong under a checkpoint still the newest or the one before is
 answered damage: the case asserts each answer. Outside the ledger, elmdb's own check, on a mount that is
 read-only in fact, in its repository.
