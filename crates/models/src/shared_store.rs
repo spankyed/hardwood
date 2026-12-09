@@ -19,8 +19,21 @@
 //!   and a reader of the old attachment keeps the old one. Without the rule a store poisoned before the recovery
 //!   refuses every reader after it.
 //!
+//! A fifth is asked of a read's check:
+//!
+//! - **The check reads the slot.** A reader is live at its check if its hold was confirmed, its slot holds its commit
+//!   still, and it read under the attachment there is. Without the rule, a check that remembers that its hold was
+//!   confirmed poisons every reader's store the first time a lease runs out under a reader that copied damage.
+//!
+//! So a reader is expired in one of three ways: by a recovery, which has the process attach again (its attachment is
+//! not the one there is); by its lease, which a writer that finds the slot stale empties, giving out what it held;
+//! and by never having its hold confirmed, where what it read the root of was freed before its slot held it.
+//!
 //! What is not a rule but is held: a live reader never reads past the end of the file, since a cut takes only free
 //! pages and a page a live holder reaches waits, and is never free.
+//!
+//! A page's checksum here is its commit, so no two writes share one. In the code a parent names both a child's checksum
+//! and its stamp, the commit that wrote it, and belief is keyed on the two: that is what makes it so there.
 //!
 //! The model: a tree of one page, each commit writing it anew at a free place or one past the end of the file, as a
 //! write that may be seen part-way, and that may be written wrong (its header right, its body not); a place freed once
@@ -31,7 +44,9 @@
 //!
 //! What it leaves out: the tree's levels, each page of which is read as this one is; a page that rots after it was
 //! summed, which a store that believes it does not sum again, as the writer's store does not (`verify` and a
-//! checkpoint read with sums); and the writer's own store, which moves its end under the writer lock.
+//! checkpoint read with sums): what is held is that a page is summed once at what it holds and not again while it is
+//! believed, and not that no read is answered from bytes unsummed; and the writer's own store, which moves its end
+//! under the writer lock.
 
 use crate::explore::{Parted, Whole};
 
@@ -48,15 +63,19 @@ pub struct Protocol {
     /// A recovery has the process open a store of its own for the attachment after it. Without it, the one store
     /// lives on.
     pub a_store_for_each_attachment: bool,
+    /// A read's check takes its reader to be live only if its slot holds its commit still. Without it, the check
+    /// remembers that the hold was confirmed.
+    pub the_check_reads_the_slot: bool,
 }
 
 impl Protocol {
-    /// All four.
+    /// All five.
     pub const DESIGN: Protocol = Protocol {
         the_end_follows_the_file: true,
         only_a_live_reader_poisons: true,
         belief_is_by_content: true,
         a_store_for_each_attachment: true,
+        the_check_reads_the_slot: true,
     };
 }
 
@@ -73,6 +92,8 @@ pub struct Shared {
     pub faults: u8,
     /// Recoveries in the run.
     pub recoveries: u8,
+    /// Leases run out in the run.
+    pub expiries: u8,
 }
 
 /// How many places the file may have.
@@ -84,15 +105,18 @@ const COMMITS: usize = 6;
 /// No place.
 const NOWHERE: u8 = u8::MAX;
 
-/// What a place of the file holds: a commit's page, by the commit, whole or not. Of no commit, it is zeros.
+/// What a place of the file holds: a commit's page, by the commit, whole or not, and if not, written wrong or only
+/// part-way. Of no commit, it is zeros.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 struct Cell {
     version: u8,
     whole: bool,
+    /// Written to the end, and wrong: its header right and its body not.
+    wrong: bool,
 }
 
 /// What a place holds that was never written, or was punched.
-const ZEROS: Cell = Cell { version: 0, whole: false };
+const ZEROS: Cell = Cell { version: 0, whole: false, wrong: false };
 
 /// A store opened over the file.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -116,8 +140,8 @@ impl Store {
 enum Outcome {
     /// The page, held to what its parent says.
     Page(Cell),
-    /// A page that is not whole, or not the child its parent names.
-    Damaged,
+    /// A page that is not whole, or not the child its parent names; `wrong` if it was a page written wrong.
+    Damaged { wrong: bool },
     /// A place past the end the store knows, which it did not measure.
     NoRoom,
     /// A place past the end of the file.
@@ -145,9 +169,11 @@ enum Reading {
         commit: u8,
         place: u8,
     },
-    /// It has copied the page, from a hold confirmed or not.
+    /// It has copied the page of a commit, from a hold confirmed or not, and its sum was spared or not.
     Copied {
+        commit: u8,
         confirmed: bool,
+        spared: bool,
         outcome: Outcome,
     },
 }
@@ -207,6 +233,8 @@ pub enum Action {
     Cuts,
     /// A recovery: what was written wrong is made again, every reader expires, and the process attaches again.
     Recovers,
+    /// A reader's lease runs out: a writer that finds its slot stale empties it, and what it held may be given out.
+    Expires(usize),
 }
 
 /// The file, the writer, the stores and the readers.
@@ -228,8 +256,6 @@ pub struct System {
 /// What the checks keep.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct Ghost {
-    /// A page was written wrong since the last recovery.
-    faulted: bool,
     /// A live reader was answered a page that is not whole, or not its snapshot's.
     answered_wrong: bool,
     /// A live reader was refused a page for want of room.
@@ -240,6 +266,7 @@ pub struct Ghost {
     poisoned_with_nothing_wrong: bool,
     /// A reader was refused by a poison of an attachment before its own.
     refused_by_an_earlier_poison: bool,
+    /// What the step that reached the state did, of what a run must sometimes do.
     seen: Seen,
 }
 
@@ -252,6 +279,17 @@ struct Seen {
     poisoned_by_a_fault: bool,
     read_after_a_recovery: bool,
     raised_the_end: bool,
+    answered_live_with_its_sum_spared: bool,
+    cut_under_an_older_snapshot: bool,
+    expired_read_past_the_end: bool,
+    read_zeros_punched: bool,
+    expired_between_its_copy_and_its_check: bool,
+    an_earlier_attachment_read_after_another: bool,
+    answered_live_after_a_recovery: bool,
+    expired_by_its_lease_found_damage: bool,
+    copied_whole_and_then_expired: bool,
+    lease_ran_out_between_a_copy_and_its_check: bool,
+    expired_copied_a_page_written_wrong: bool,
 }
 
 /// How much of the run's bounds is spent.
@@ -261,6 +299,7 @@ pub struct Spent {
     reads: u8,
     faults: u8,
     recoveries: u8,
+    expiries: u8,
 }
 
 /// The whole of a state.
@@ -277,36 +316,43 @@ impl Shared {
 
     /// Copy the page a reader means to read, through its store: what the store believes and how far it knows the
     /// file change as they would.
-    fn copy(&self, system: &mut System, reader: usize, commit: u8, place: u8) -> Outcome {
+    fn copy(&self, system: &mut System, reader: usize, commit: u8, place: u8) -> (Outcome, bool) {
         let file = system.file;
         let len = system.len;
         let store = &mut system.stores[self.store_of(&system.readers[reader])];
         if store.poisoned.is_some() {
-            return Outcome::Poisoned;
+            return (Outcome::Poisoned, false);
         }
         if place >= store.end && self.protocol.the_end_follows_the_file {
             store.end = store.end.max(len);
         }
         if place >= store.end {
-            return if self.protocol.the_end_follows_the_file { Outcome::PastTheEnd } else { Outcome::NoRoom };
+            return (if self.protocol.the_end_follows_the_file { Outcome::PastTheEnd } else { Outcome::NoRoom }, false);
         }
         if place >= len {
-            return Outcome::PastTheEnd;
+            return (Outcome::PastTheEnd, false);
         }
         let cell = file[usize::from(place)];
+        // What the store believes is of what lies at the place, whoever asked: a reader expired or not, of any commit.
         let believed = store.believed[usize::from(place)];
         let spared = if self.protocol.belief_is_by_content { believed == commit } else { believed != 0 };
         if !spared {
             if !cell.whole || cell.version == 0 {
-                return Outcome::Damaged;
+                return (Outcome::Damaged { wrong: cell.wrong }, false);
             }
             store.believed[usize::from(place)] = cell.version;
         }
         // The header is held to what the parent names, summed or not.
         if cell.version != commit {
-            return Outcome::Damaged;
+            return (Outcome::Damaged { wrong: cell.wrong }, spared);
         }
-        Outcome::Page(cell)
+        (Outcome::Page(cell), spared)
+    }
+
+    /// Whether a reader that copied `commit` from a hold `confirmed` or not is live at its check.
+    fn live(&self, system: &System, reader: &Reader, commit: u8, confirmed: bool) -> bool {
+        let held = !self.protocol.the_check_reads_the_slot || reader.slot == Some(commit);
+        confirmed && held && reader.attachment == system.generation
     }
 
     fn held_by_a_slot(system: &System, commit: u8) -> bool {
@@ -324,7 +370,7 @@ impl Parted for Shared {
         let mut at = [NOWHERE; COMMITS];
         at[1] = 0;
         let system = System {
-            file: [Cell { version: 1, whole: true }, ZEROS, ZEROS],
+            file: [Cell { version: 1, whole: true, wrong: false }, ZEROS, ZEROS],
             len: 1,
             at,
             newest: 1,
@@ -353,6 +399,9 @@ impl Parted for Shared {
                 }
                 Reading::Held { .. } => actions.push(Action::Copies(at)),
                 Reading::Copied { .. } => actions.push(Action::Checks(at)),
+            }
+            if reader.slot.is_some() && spent.expiries < self.expiries {
+                actions.push(Action::Expires(at));
             }
         }
         match system.writer {
@@ -426,16 +475,16 @@ impl Parted for Shared {
                     Reading::Held { commit, place } => (commit, place, true),
                     _ => unreachable!("a reader copies what it read the root of"),
                 };
-                let outcome = self.copy(&mut system, at, commit, place);
-                system.readers[at].reading = Reading::Copied { confirmed, outcome };
+                let (outcome, spared) = self.copy(&mut system, at, commit, place);
+                system.readers[at].reading = Reading::Copied { commit, confirmed, spared, outcome };
             }
             Action::Checks(at) => {
                 let reader = system.readers[at];
-                let Reading::Copied { confirmed, outcome } = reader.reading else {
+                let Reading::Copied { commit, confirmed, outcome, .. } = reader.reading else {
                     unreachable!("a reader checks what it copied")
                 };
-                let live = confirmed && reader.attachment == system.generation;
-                if matches!(outcome, Outcome::Damaged | Outcome::PastTheEnd)
+                let live = self.live(&system, &reader, commit, confirmed);
+                if matches!(outcome, Outcome::Damaged { .. } | Outcome::PastTheEnd)
                     && (live || !self.protocol.only_a_live_reader_poisons)
                 {
                     let store = self.store_of(&reader);
@@ -449,12 +498,13 @@ impl Parted for Shared {
                 }
                 system.free &= !bit(place);
                 let version = system.newest + 1;
-                system.file[usize::from(place)] = Cell { version, whole: false };
+                system.file[usize::from(place)] = Cell { version, whole: false, wrong: false };
                 system.writer = Writing::Part { place, version };
             }
             Action::Finishes { wrong } => {
                 if let Writing::Part { place, version } = system.writer {
                     system.file[usize::from(place)].whole = !wrong;
+                    system.file[usize::from(place)].wrong = wrong;
                     system.writer = Writing::Written { place, version };
                 }
             }
@@ -481,7 +531,8 @@ impl Parted for Shared {
                 // attaches again.
                 for place in system.at {
                     if place != NOWHERE {
-                        system.file[usize::from(place)].whole = true;
+                        system.file[usize::from(place)] =
+                            Cell { whole: true, wrong: false, ..system.file[usize::from(place)] };
                     }
                 }
                 system.generation += 1;
@@ -489,15 +540,16 @@ impl Parted for Shared {
                     system.stores[usize::from(system.generation)] = Store::open(system.len);
                 }
             }
+            Action::Expires(at) => system.readers[at].slot = None,
         }
         system
     }
 
     fn note(&self, ghost: &Ghost, before: &System, action: &Action, after: &System) -> Ghost {
-        let mut ghost = *ghost;
+        // What was seen is of the step alone: a state that a step reached it in is reached, and kept, it would be had
+        // again with every other mark it might carry.
+        let mut ghost = Ghost { seen: Seen::default(), ..*ghost };
         match *action {
-            Action::Finishes { wrong: true } => ghost.faulted = true,
-            Action::Recovers => ghost.faulted = false,
             Action::Copies(at) => {
                 let reader = after.readers[at];
                 let store = before.stores[self.store_of(&reader)];
@@ -514,30 +566,68 @@ impl Parted for Shared {
                     ghost.refused_by_an_earlier_poison |= by < reader.attachment;
                 }
                 ghost.seen.read_after_a_recovery |= reader.attachment > 0;
+                ghost.seen.an_earlier_attachment_read_after_another |= reader.attachment < before.generation;
+                if let Reading::Seen { place, .. } | Reading::Marked { place, .. } | Reading::Held { place, .. } =
+                    before.readers[at].reading
+                {
+                    ghost.seen.read_zeros_punched |= place < before.len && before.file[usize::from(place)] == ZEROS;
+                }
             }
             Action::Checks(at) => {
                 let reader = before.readers[at];
-                let Reading::Copied { confirmed, outcome } = reader.reading else { return ghost };
-                let live = confirmed && reader.attachment == before.generation;
+                let Reading::Copied { commit, confirmed, spared, outcome } = reader.reading else { return ghost };
+                let live = self.live(before, &reader, commit, confirmed);
+                // Expired by its lease: confirmed, of the attachment there is, its slot emptied.
+                let lease = confirmed && reader.attachment == before.generation && reader.slot != Some(commit);
                 match outcome {
                     Outcome::Page(cell) if live => {
                         ghost.answered_wrong |= !cell.whole;
                         ghost.seen.answered_live = true;
+                        ghost.seen.answered_live_with_its_sum_spared |= spared;
+                        ghost.seen.answered_live_after_a_recovery |= reader.attachment > 0;
                     }
+                    Outcome::Page(_) => ghost.seen.copied_whole_and_then_expired |= lease,
                     Outcome::NoRoom if live => ghost.refused_for_room = true,
                     Outcome::PastTheEnd if live => ghost.read_past_the_end = true,
-                    Outcome::Damaged | Outcome::PastTheEnd if !live => ghost.seen.expired_found_damage = true,
+                    Outcome::Damaged { .. } | Outcome::PastTheEnd if !live => {
+                        ghost.seen.expired_found_damage = true;
+                        ghost.seen.expired_copied_a_page_written_wrong |= outcome == Outcome::Damaged { wrong: true };
+                        ghost.seen.expired_read_past_the_end |= outcome == Outcome::PastTheEnd;
+                        ghost.seen.expired_by_its_lease_found_damage |= lease;
+                    }
                     _ => {}
                 }
                 let poisoned_now =
                     (0..2).any(|at| before.stores[at].poisoned.is_none() && after.stores[at].poisoned.is_some());
                 if poisoned_now {
-                    ghost.poisoned_with_nothing_wrong |= !ghost.faulted;
-                    ghost.seen.poisoned_by_a_fault |= ghost.faulted;
+                    // Rightly only where the page its reader's snapshot names is that commit's, written wrong: by the
+                    // page and the reader, and not by whether anything anywhere was written wrong.
+                    let place = before.at[usize::from(commit)];
+                    let cell = (place != NOWHERE).then(|| before.file[usize::from(place)]);
+                    let wrong = cell.is_some_and(|cell| cell.version == commit && cell.wrong);
+                    ghost.poisoned_with_nothing_wrong |= !wrong;
+                    ghost.seen.poisoned_by_a_fault |= wrong;
                 }
             }
             Action::Confirms(at) => {
                 ghost.seen.went_round |= after.readers[at].reading == Reading::Idle;
+            }
+            Action::Expires(at) => {
+                ghost.seen.lease_ran_out_between_a_copy_and_its_check |=
+                    matches!(before.readers[at].reading, Reading::Copied { .. });
+            }
+            Action::Cuts => {
+                let older = |reader: &Reader| {
+                    reader.attachment == before.generation && reader.slot.is_some_and(|commit| commit < before.newest)
+                };
+                ghost.seen.cut_under_an_older_snapshot |= before.readers.iter().any(older);
+            }
+            Action::Recovers => {
+                let copied = |reader: &Reader| {
+                    matches!(reader.reading, Reading::Copied { confirmed: true, .. })
+                        && reader.attachment == before.generation
+                };
+                ghost.seen.expired_between_its_copy_and_its_check |= before.readers.iter().any(copied);
             }
             _ => {}
         }
@@ -551,6 +641,7 @@ impl Parted for Shared {
             Action::Takes(_) => spent.commits += 1,
             Action::Finishes { wrong: true } => spent.faults += 1,
             Action::Recovers => spent.recoveries += 1,
+            Action::Expires(_) => spent.expiries += 1,
             _ => {}
         }
         spent
@@ -626,7 +717,8 @@ mod tests {
         }
     }
 
-    const RUN: Shared = Shared { protocol: Protocol::DESIGN, commits: 3, reads: 3, faults: 1, recoveries: 1 };
+    const RUN: Shared =
+        Shared { protocol: Protocol::DESIGN, commits: 3, reads: 3, faults: 1, recoveries: 1, expiries: 1 };
 
     fn without(rule: impl FnOnce(&mut Protocol)) -> Shared {
         let mut protocol = Protocol::DESIGN;
@@ -638,22 +730,89 @@ mod tests {
         move |state: &State| what(&state.ghost.seen)
     }
 
+    /// The design, with a fault, an expiry and a recovery, two of the three at a time: each pair of them is in a run.
+    fn pair(faults: u8, expiries: u8, recoveries: u8) -> Shared {
+        Shared { faults, expiries, recoveries, ..RUN }
+    }
+
+    /// What every run of the design reaches.
+    fn design(model: &Shared) -> Check<'_, Shared> {
+        check(model)
+            .sometimes("a live reader is answered", seen(|seen| seen.answered_live))
+            .sometimes(
+                "a live reader is answered with its sum spared",
+                seen(|seen| seen.answered_live_with_its_sum_spared),
+            )
+            .sometimes("a store's end is raised", seen(|seen| seen.raised_the_end))
+            .sometimes("the file is cut under an older snapshot held", seen(|seen| seen.cut_under_an_older_snapshot))
+            .sometimes("a page punched reads as zeros", seen(|seen| seen.read_zeros_punched))
+            .sometimes("an expired reader finds damage", seen(|seen| seen.expired_found_damage))
+            .sometimes("an expired reader reads past the end", seen(|seen| seen.expired_read_past_the_end))
+    }
+
     #[test]
     fn readers_sharing_a_store_are_answered_their_snapshots_and_poison_only_for_what_is_wrong() {
-        let report = check(&RUN)
-            .sometimes("a live reader is answered", seen(|seen| seen.answered_live))
+        let model = pair(1, 0, 1);
+        let report = design(&model)
             .sometimes(
                 "a page is read where another commit was believed",
                 seen(|seen| seen.read_where_another_commit_was_believed),
             )
-            .sometimes("an expired reader finds damage", seen(|seen| seen.expired_found_damage))
             .sometimes("a begin that lost the race goes round", seen(|seen| seen.went_round))
             .sometimes("a page written wrong poisons", seen(|seen| seen.poisoned_by_a_fault))
             .sometimes("a reader reads after a recovery", seen(|seen| seen.read_after_a_recovery))
-            .sometimes("a store's end is raised", seen(|seen| seen.raised_the_end))
+            .sometimes(
+                "a reader expires by a recovery between its copy and its check",
+                seen(|seen| seen.expired_between_its_copy_and_its_check),
+            )
+            .sometimes(
+                "a reader of an earlier attachment reads after the process attached again",
+                seen(|seen| seen.an_earlier_attachment_read_after_another),
+            )
+            .sometimes("a live reader is answered after a recovery", seen(|seen| seen.answered_live_after_a_recovery))
             .run();
         report.assert_holds();
-        eprintln!("shared store: {} states, depth {}", report.states, report.depth);
+        eprintln!("shared store, a fault and a recovery: {} states, depth {}", report.states, report.depth);
+    }
+
+    #[test]
+    fn a_reader_whose_lease_runs_out_poisons_nothing_and_is_answered_expired() {
+        let model = pair(0, 1, 1);
+        let report = design(&model)
+            .sometimes(
+                "a reader expired by its lease finds damage and poisons nothing",
+                seen(|seen| seen.expired_by_its_lease_found_damage),
+            )
+            .sometimes(
+                "a reader that copied a whole page and then expired is answered expired",
+                seen(|seen| seen.copied_whole_and_then_expired),
+            )
+            .sometimes(
+                "a lease runs out between a copy and its check",
+                seen(|seen| seen.lease_ran_out_between_a_copy_and_its_check),
+            )
+            .sometimes("a live reader is answered after a recovery", seen(|seen| seen.answered_live_after_a_recovery))
+            .run();
+        report.assert_holds();
+        eprintln!("shared store, an expiry and a recovery: {} states, depth {}", report.states, report.depth);
+    }
+
+    #[test]
+    fn a_reader_whose_lease_runs_out_over_a_page_written_wrong_poisons_nothing() {
+        let model = pair(1, 1, 0);
+        let report = design(&model)
+            .sometimes(
+                "an expired reader copies a page written wrong and poisons nothing",
+                seen(|seen| seen.expired_copied_a_page_written_wrong),
+            )
+            .sometimes(
+                "a reader expired by its lease finds damage and poisons nothing",
+                seen(|seen| seen.expired_by_its_lease_found_damage),
+            )
+            .sometimes("a page written wrong poisons", seen(|seen| seen.poisoned_by_a_fault))
+            .run();
+        report.assert_holds();
+        eprintln!("shared store, a fault and an expiry: {} states, depth {}", report.states, report.depth);
     }
 
     #[test]
@@ -672,6 +831,28 @@ mod tests {
     fn a_store_that_believes_a_number_answers_a_page_written_wrong_there_unsummed() {
         let model = without(|rules| rules.belief_is_by_content = false);
         assert_eq!(broken(&model), "a live reader is answered only whole pages");
+    }
+
+    #[test]
+    fn a_check_that_remembers_its_hold_was_confirmed_poisons_a_store_when_a_lease_runs_out() {
+        let model = without(|rules| rules.the_check_reads_the_slot = false);
+        assert_eq!(broken(&model), "a store is poisoned only by a page written wrong");
+    }
+
+    /// Deeper into a place used again, the end raised and the file cut, with nothing written wrong and no recovery.
+    #[test]
+    fn with_nothing_written_wrong_readers_of_four_commits_are_answered_their_snapshots() {
+        let model = Shared { commits: 4, reads: 4, faults: 0, recoveries: 0, expiries: 0, ..RUN };
+        let report = check(&model)
+            .sometimes(
+                "a live reader is answered with its sum spared",
+                seen(|seen| seen.answered_live_with_its_sum_spared),
+            )
+            .sometimes("the file is cut under an older snapshot held", seen(|seen| seen.cut_under_an_older_snapshot))
+            .sometimes("a begin that lost the race goes round", seen(|seen| seen.went_round))
+            .run();
+        report.assert_holds();
+        eprintln!("shared store, four commits: {} states, depth {}", report.states, report.depth);
     }
 
     #[test]
