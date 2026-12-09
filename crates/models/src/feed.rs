@@ -29,13 +29,13 @@
 //! The claims: no consumer processes a commit twice; none passes a commit without processing it or rebuilding past
 //! it; none has stored what it derived from a commit that was lost; none is told to rebuild while its cursor is
 //! within the cap; no trim keeps the journal for a consumer whose end the database holds; and an end a recovery
-//! loses puts the cursor back. The first holds by the cursor being written
-//! with what was derived, which the model takes as one step. The second needs the read to say when the journal does
-//! not hold everything after the cursor, and the rebuild to read the tree in the write that stores the cursor. The third
-//! needs a cursor never to be put at a commit that was lost: the write that would is given up, and the consumer reads
-//! again. The fourth needs the trim to keep the journal for the cursors. The fifth needs an end to remove the cursor,
-//! and not to put it back at none: a cursor at none is the oldest there is, and the journal would be kept for it, up
-//! to the cap, for good.
+//! loses puts the cursor back. The first holds by the cursor being written with what was derived, which the model
+//! takes as one step. The second needs the read to say when the journal does not hold everything after the cursor,
+//! and the rebuild to read the tree in the write that stores the cursor. The third needs a cursor never to be put at
+//! a commit that was lost: the write that would is given up, and the consumer reads again. The fourth needs the trim
+//! to keep the journal for the cursors. The fifth needs an end to remove the cursor, and not to put it back at none:
+//! a cursor at none is the oldest there is, and the journal would be kept for it, up to the cap, for good. The sixth
+//! needs a recovery to put every cursor back as it was durable, an end it lost among them.
 //!
 //! What it leaves out: how a consumer reads (the kernel's `Hold::changes`), what it derives, and a death, which
 //! loses only what a consumer had read and not yet committed: it reads again from its cursor.
@@ -59,6 +59,9 @@ pub struct Protocol {
     pub a_cursor_is_moved_from_where_it_was_read: bool,
     /// An end removes the cursor, and does not put it back at none.
     pub an_end_removes_the_cursor: bool,
+    /// A recovery puts every cursor back as it was durable, an end it loses among them: a cursor is a row of the
+    /// database, lost with the commit that moved or removed it.
+    pub a_recovery_puts_the_cursors_back: bool,
 }
 
 impl Protocol {
@@ -70,6 +73,7 @@ impl Protocol {
         a_cursor_is_not_put_at_a_lost_commit: true,
         a_cursor_is_moved_from_where_it_was_read: true,
         an_end_removes_the_cursor: true,
+        a_recovery_puts_the_cursors_back: true,
     };
 }
 
@@ -310,7 +314,9 @@ impl Parted for Feed {
             }
             Action::Lose => {
                 system.lost |= bits(system.durable + 1, system.committed);
-                system.cursors = system.durable_cursors;
+                if self.protocol.a_recovery_puts_the_cursors_back {
+                    system.cursors = system.durable_cursors;
+                }
             }
             Action::Commits(consumer) => {
                 system.cursors[consumer] = match system.read[consumer] {
@@ -610,6 +616,16 @@ mod tests {
             .run();
         report.assert_holds();
         eprintln!("feed: ends and a loss: {} states, depth {}", report.states, report.depth);
+    }
+
+    /// A recovery that loses an end and leaves the cursors as they were before it leaves the end's cursor removed, though
+    /// the commit that removed it is gone: a recovery of a database restores its rows as they were durable, and a
+    /// cursor is a row.
+    #[test]
+    fn a_recovery_that_leaves_an_end_it_lost_keeps_the_cursor_removed() {
+        let protocol = Protocol { a_recovery_puts_the_cursors_back: false, ..Protocol::DESIGN };
+        let model = Feed { protocol, commits: 3, losses: 1, ends: 2, ..ENDING };
+        assert_eq!(broken(&model), "an end lost puts the cursor back");
     }
 
     /// An end that puts the cursor back at none leaves the oldest cursor there is: every trim after keeps the

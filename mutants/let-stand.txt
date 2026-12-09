@@ -248,3 +248,39 @@ crates/kernel/src/tree.rs: replace | with ^ in Summary::field
 # crates/models/src/stamps.rs: replace == with != in Stamped::join
 #     why: Timeout: `was` is then a part the piece is not, and the run is stopped at its time before it has told
 #     which property broke. Not a pass; listed because a timeout is not a failure.
+#
+# door-cursor-ended (#250): crates/models/src/feed.rs, run 48156934804, what it missed on the lines #250 added, after
+# `holds::an_end_lost_puts_the_cursor_back` was given the rule whose absence breaks it (a recovery puts the cursors
+# back as they were durable), which kills its `-> true` and `lost_end_kept`'s `|=` to `&=`. `hardwood-models` is not a
+# crate the night mutates.
+#
+# crates/models/src/feed.rs: replace < with <= in <impl Parted for Feed>::actions (the reads' and the ends' bounds)
+# crates/models/src/feed.rs: replace && with || in <impl Parted for Feed>::actions (the ends' bound and the cursor)
+# crates/models/src/feed.rs: replace += with *= in <impl Parted for Feed>::spend (the ends spent)
+#     why: Each widens a run past its bound: a read or an end more than the bound allows, or ends offered whatever was
+#     spent, to any consumer that still has a cursor. The design holds under every read and end, which is what the
+#     runs with ends are for; they stay finite, since a consumer that ends is gone unless a loss refused its end, and
+#     losses are bounded. A run that lets more happen and still holds is not one the checks can tell apart.
+#
+# crates/models/src/feed.rs: replace > with >= in <impl Parted for Feed>::note (`passed`'s `cursor > 0`)
+#     why: Equivalent. At cursor 0 what is wanted is the commits from 1 to 0, none, so nothing can be missing from what
+#     was covered, and the flag is not set either way.
+#
+# crates/models/src/feed.rs: replace && with || in <impl Parted for Feed>::note (`end_refused`)
+# crates/models/src/feed.rs: delete ! in <impl Parted for Feed>::note (`end_refused`)
+# crates/models/src/feed.rs: replace && with || in <impl Parted for Feed>::note (`trimmed_past_an_end`)
+# crates/models/src/feed.rs: replace > with == in <impl Parted for Feed>::note (`trimmed_past_an_end`)
+# crates/models/src/feed.rs: replace > with < in <impl Parted for Feed>::note (`trimmed_past_an_end`)
+# crates/models/src/feed.rs: replace > with >= in <impl Parted for Feed>::note (`trimmed_past_an_end`)
+# crates/models/src/feed.rs: replace holds::a_trim_passed_an_end -> bool with true
+# crates/models/src/feed.rs: replace holds::an_end_was_refused -> bool with true
+# crates/models/src/feed.rs: replace holds::an_end_was_lost -> bool with true
+#     why: These feed only what a run must reach for the rest to mean anything, never a property that must hold. A
+#     flag set more often, or a reach said true, is still reached, and the run passes: they say the runs went where
+#     they are meant to, which the runs' own traces show (an end refused, an end lost and a trim past an end each
+#     appear in the run that asks for it), and a mutant cannot make a reach fail by setting it.
+#
+# crates/models/src/feed.rs: replace + with * in Feed::trimmed_from (`oldest + 1`)
+#     why: Conservative: the trim keeps from the oldest cursor itself, one commit more than any consumer needs, and the
+#     cap and every consumer's claims hold. Nothing holds a trim to keeping no more than it must; what the journal
+#     costs is read at stage 5, not claimed of the model.
