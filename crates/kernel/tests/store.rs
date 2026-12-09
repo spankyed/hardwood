@@ -630,3 +630,66 @@ fn a_database_s_header_says_whether_the_file_it_was_made_in_syncs() {
     Store::create(&mut lent, PAGE as u32, WHICH).expect("an empty file takes a database");
     assert_eq!(syncs(&lent.0), Ok(false), "lent, of a system that does not sync");
 }
+
+/// A file that takes its sums as the format does, with `off` put into each, and counts them.
+struct Summing {
+    file: Sim,
+    off: u32,
+    sums: std::cell::Cell<u64>,
+}
+
+impl File for Summing {
+    fn len(&self) -> u64 {
+        self.file.len()
+    }
+
+    fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+        self.file.copy_out(at, into)
+    }
+
+    fn crc32c(&self, before: u32, input: &[u8]) -> u32 {
+        self.sums.set(self.sums.get() + 1);
+        hardwood_kernel::hash::crc32c(before, input) ^ self.off
+    }
+
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+        self.file.write(at, bytes)
+    }
+
+    fn grow(&mut self, len: u64) -> Result<(), Fault> {
+        self.file.grow(len)
+    }
+
+    fn sync(&mut self) -> Result<(), Fault> {
+        self.file.sync()
+    }
+}
+
+/// A page read from the file is held to the sum the file takes, once, the first time it is read: a system that
+/// has a faster way of taking it is what checks every page it reads, and one whose sum is not the format's would
+/// find every page damaged.
+#[test]
+fn a_page_read_from_the_file_is_held_to_the_sum_the_file_takes() {
+    let mut store = made();
+    store.take(2).expect("there is room");
+    store.write(number(1), &leaf(1, Seq::NONE)).expect("it was given out");
+    store.write(number(2), &leaf(2, Seq::NONE)).expect("it was given out");
+    let summing = |off: u32| Summing { file: store.file().clone(), off, sums: std::cell::Cell::new(0) };
+    let reader = Store::open(summing(0)).expect("it is a database");
+    let mut kept = Kept::new(8);
+    assert_eq!(reader.page(&mut kept, number(1), None).ok().as_deref(), Some(&leaf(1, Seq::NONE)[..]));
+    // A page's sum is taken in three: what is before the four bytes that carry it, them as zero, and the rest.
+    assert_eq!(reader.file().sums.get(), 3);
+    assert!(reader.page(&mut kept, number(1), None).is_ok());
+    assert!(reader.page(&mut Kept::new(8), number(1), None).is_ok());
+    assert_eq!(reader.file().sums.get(), 3, "a page believed is not summed again");
+    assert!(reader.page(&mut kept, number(2), None).is_ok());
+    assert_eq!(reader.file().sums.get(), 6);
+    // So it is of a file lent to the store.
+    let mut lent = summing(1);
+    let wrong = Store::open(&mut lent).expect("it is a database");
+    let damaged = wrong.page(&mut Kept::new(8), number(1), None).err();
+    assert!(matches!(damaged, Some(Error::Damaged { why: Malformed::Checksum { .. }, .. })), "{damaged:?}");
+    drop(wrong);
+    assert_eq!(lent.sums.get(), 3);
+}
