@@ -15,6 +15,15 @@
 //! 3. Nothing else of the look changes: a slot found pending is given the newest commit, and the oldest number
 //!    held is the floor below which what commits freed is reused.
 //!
+//! **The word only grows, and is compared for equality.** A writer's "moved since I listed" is the word loaded now
+//! being other than the value it kept. The word is added to once at each attach and set nowhere else. The lock file's
+//! memory is laid out, with the word at zero, only by an opener that found by their locks that nobody is there, so no
+//! process keeps a value from before it. A recovery raises the generation and leaves the word as it is, and a writer
+//! that attaches again after one keeps nothing from its attachment before: its first write lists. In the kernel the
+//! word is 64 bits: to come round to a value a writer kept, 2^64 attaches would have to come between two of its
+//! writes, which at a million a second is more than half a million years. So that is ruled out by its width, and the
+//! model's word, a number that never comes round, is the kernel's.
+//!
 //! **Why it holds.** A process the kept listing did not find made its lock file after that listing began, since a
 //! listing finds a file made before it began and not gone. It added to the word after it made its file, so after
 //! the value kept was loaded. Either the writer's load of the word comes after the add, and it sees the word moved
