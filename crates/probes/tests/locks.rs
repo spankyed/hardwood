@@ -252,7 +252,9 @@ fn an_unlocked_lock_is_free_at_once_while_children_are_started(name: &str) -> us
             self.0.store(true, Ordering::Relaxed);
         }
     }
-    /// Far longer than the rounds take: a thread still starting children past it was never told they were over.
+    /// Far longer than the rounds take, which is written to the run's log each time: a thread still starting
+    /// children past it was never told they were over. Rounds that pass but take a tenth of it fail as well, so a
+    /// slow climb is seen long before the deadline is what ends it.
     const LONGEST: Duration = Duration::from_secs(600);
 
     let path = file(name);
@@ -270,6 +272,7 @@ fn an_unlocked_lock_is_free_at_once_while_children_are_started(name: &str) -> us
             }
         });
         let _over = Over(&done);
+        let rounds_began = Instant::now();
         let round = |unlocked: bool| {
             let (first, second, asker) = (open(&path), open(&path), open(&path));
             assert!(asked(try_lock_shared(&first)) && asked(try_lock_shared(&second)));
@@ -295,7 +298,12 @@ fn an_unlocked_lock_is_free_at_once_while_children_are_started(name: &str) -> us
         for _ in 0..ROUNDS {
             assert!(round(true), "a lock that was unlocked was still held");
         }
-        (0..ROUNDS).filter(|_| !round(false)).count()
+        let held = (0..ROUNDS).filter(|_| !round(false)).count();
+        let took = rounds_began.elapsed();
+        writeln!(std::io::stderr(), "the rounds took {took:?} while children were started, against {LONGEST:?}")
+            .expect("what was seen is written");
+        assert!(took < LONGEST / 10, "the rounds took {took:?}, more than a tenth of {LONGEST:?}");
+        held
     })
 }
 
