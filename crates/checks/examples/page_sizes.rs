@@ -15,6 +15,8 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 
+use hardwood_checks::walk::walk;
+use hardwood_format::page::{self, Kind};
 use hardwood_kernel::commit::Hold;
 use hardwood_kernel::journal::LEAST;
 use hardwood_kernel::system::{Fault, File};
@@ -33,6 +35,8 @@ const VALUE: usize = 32;
 const BATCH: u64 = 10_000;
 /// How many point reads, and rows of a scan.
 const READS: u64 = 1000;
+/// How many commits of the same kind follow the first after the build, before the one read as settled.
+const MORE: usize = 10;
 
 /// The key numbered `n`, of `len` bytes: eight bytes that differ from key to key, in no order, then a filler.
 fn key(n: u64, len: usize) -> Vec<u8> {
@@ -46,8 +50,8 @@ fn value(n: u64, len: usize) -> Vec<u8> {
     (0..len).map(|at| (n as usize + at) as u8).collect()
 }
 
-/// The simulated file, with the bytes the kernel has summed of it counted: every page it writes and every page it
-/// reads that it does not yet believe is held to its CRC32C, which the file takes.
+/// The simulated file, with the bytes the kernel asks it to sum counted: every page it reads that it does not yet
+/// believe is held to its CRC32C, which the file takes. A page written is sealed in the kernel, not here.
 struct Counting {
     sim: Sim,
     summed: Cell<u64>,
@@ -144,13 +148,42 @@ fn made(page: u32, count: u64, key_len: usize) -> Db<Counting> {
 /// One row of the table.
 struct Counted {
     height: u8,
+    catalog: u8,
+    branch_entries: f64,
     cold_pages: usize,
     cold_bytes: usize,
     kept_pages_per_read: f64,
-    one_key: (usize, usize, u64),
-    hundred_spread: (usize, usize, u64),
+    one_key: [Wrote; 2],
+    hundred_spread: [Wrote; 2],
     scan_pages: usize,
     file_bytes: u64,
+    end_bytes: u64,
+}
+
+/// What one commit wrote, its pages told apart by the kind each says it is, and the space as the commit began.
+#[derive(Clone, Copy, Default)]
+struct Wrote {
+    calls: usize,
+    /// Leaves and branches: the tree's path and the catalog's.
+    tree: usize,
+    /// Pages of the space chain: what the commit says of the file's space.
+    space: usize,
+    /// Any other kind, or a page whose header does not read.
+    other: usize,
+    summed: u64,
+    free_extents: usize,
+    waiting_extents: usize,
+}
+
+impl std::fmt::Display for Wrote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let other = if self.other == 0 { String::new() } else { format!(" +{} other", self.other) };
+        write!(
+            f,
+            "{}, {}+{}{other}, {}; {}/{}",
+            self.calls, self.tree, self.space, self.summed, self.free_extents, self.waiting_extents
+        )
+    }
 }
 
 fn counted(page: u32, count: u64, key_len: usize) -> Counted {
@@ -165,6 +198,7 @@ fn counted(page: u32, count: u64, key_len: usize) -> Counted {
     // The tree's own height: the pages a cold read takes, less the catalog's. No row here lies in pages of its own.
     let catalog = db.root(At::Newest).expect("it is read").expect("there is a tree").height;
     let height = u8::try_from(cold_pages).expect("a few levels") - catalog;
+    // `catalog` is its height: what a commit of a key in the tree changes is the tree's path and the catalog's.
 
     // Point reads kept: a thousand more after a thousand to warm what is kept, averaged.
     for n in 0..READS {
@@ -176,19 +210,36 @@ fn counted(page: u32, count: u64, key_len: usize) -> Counted {
     }
     let kept_pages_per_read = moved(&db, Call::CopyOut).0 as f64 / READS as f64;
 
-    // A commit of one key, and of a hundred spread over the tree: what is written, in pages and bytes.
-    forget_log(&mut db);
-    db.begin().expect("it begins");
-    db.put(TREE, &key(count / 3, key_len), &value(1, VALUE)).expect("it is put");
-    db.commit().expect("it is committed");
-    let one_key = written(&db);
-    forget_log(&mut db);
-    db.begin().expect("it begins");
-    for n in 0..100 {
-        db.put(TREE, &key(n * (count / 100), key_len), &value(2, VALUE)).expect("it is put");
-    }
-    db.commit().expect("it is committed");
-    let hundred_spread = written(&db);
+    // A commit of one key, and of a hundred spread over the tree: the first after the build, which frees what the
+    // build's last commit left waiting, and the last of `MORE` more of the same kind, read as settled.
+    let one = |db: &mut Db<Counting>, round: u64| {
+        db.put(TREE, &key((count / 3 + round * 7) % count, key_len), &value(round, VALUE)).map(|_| ())
+    };
+    let one_key = [
+        committed(&mut db, 0, one),
+        (1..=MORE as u64).fold(Wrote::default(), |_, round| committed(&mut db, round, one)),
+    ];
+    let spread = |db: &mut Db<Counting>, round: u64| {
+        (0..100).try_for_each(|n| {
+            db.put(TREE, &key((n * (count / 100) + round) % count, key_len), &value(round, VALUE)).map(|_| ())
+        })
+    };
+    let hundred_spread = [
+        committed(&mut db, 0, spread),
+        (1..=MORE as u64).fold(Wrote::default(), |_, round| committed(&mut db, round, spread)),
+    ];
+
+    // What a branch holds, on average, of the tree and the catalog as they stand: every page but the roots is an
+    // entry of a branch.
+    let root = db.root(At::Newest).expect("it is read").expect("there is a tree");
+    let walked = walk(db.store().file().sim.bytes(), Some((root.child, root.height))).expect("it walks");
+    let roots = walked.trees + 1;
+    let branch_entries = if walked.branches == 0 {
+        0.0
+    } else {
+        (walked.leaves + walked.branches - roots) as f64 / walked.branches as f64
+    };
+    let end_bytes = db.store().end() * u64::from(page);
 
     // A scan of a thousand rows, cold.
     db.forget();
@@ -198,13 +249,48 @@ fn counted(page: u32, count: u64, key_len: usize) -> Counted {
     assert_eq!(rows.len(), READS as usize);
     let scan_pages = moved(&db, Call::CopyOut).0;
 
-    Counted { height, cold_pages, cold_bytes, kept_pages_per_read, one_key, hundred_spread, scan_pages, file_bytes }
+    Counted {
+        height,
+        catalog,
+        branch_entries,
+        cold_pages,
+        cold_bytes,
+        kept_pages_per_read,
+        one_key,
+        hundred_spread,
+        scan_pages,
+        file_bytes,
+        end_bytes,
+    }
 }
 
-/// What a commit wrote, in calls and bytes, and the bytes it summed.
-fn written(db: &Db<Counting>) -> (usize, usize, u64) {
-    let (calls, bytes) = moved(db, Call::Write);
-    (calls, bytes, summed(db))
+/// Commit what `write` puts, and say what it wrote, each page told apart by its header's kind.
+fn committed(
+    db: &mut Db<Counting>,
+    round: u64,
+    write: impl Fn(&mut Db<Counting>, u64) -> Result<(), hardwood_kernel::tree::Error>,
+) -> Wrote {
+    let space = db.space();
+    let (free_extents, waiting_extents) = (space.free().count(), space.queued().count());
+    forget_log(db);
+    db.begin().expect("it begins");
+    write(db, round).expect("it is put");
+    db.commit().expect("it is committed");
+    let size = db.store().page_size();
+    let mut wrote = Wrote { free_extents, waiting_extents, summed: summed(db), ..Wrote::default() };
+    for (asked, _) in db.store().file().sim.log() {
+        if let Asked::Write { bytes, .. } = asked {
+            wrote.calls += 1;
+            for one in bytes.chunks(size) {
+                match page::Header::read(one).map(|header| header.kind) {
+                    Ok(Kind::Leaf | Kind::Branch) => wrote.tree += 1,
+                    Ok(Kind::Space) => wrote.space += 1,
+                    _ => wrote.other += 1,
+                }
+            }
+        }
+    }
+    wrote
 }
 
 /// The tree's height E2's arithmetic gives, of full pages: a leaf holds rows of the key, the value and seven bytes
@@ -257,8 +343,9 @@ fn spill_pages(page: u32, len: usize) -> usize {
 }
 
 fn main() {
+    let mut commits = Vec::new();
     println!(
-        "| page | rows | key | height: counted, E2's | cold read: pages, bytes | kept: pages a read | commit of 1: writes, bytes, summed | commit of 100 spread: writes, bytes, summed | scan of 1000: pages | file bytes |"
+        "| page | rows | key | height: counted, E2's | branch: entries, counted | cold read: pages, bytes | kept: pages a read | scan of 1000: pages | file bytes | given out: end x page |"
     );
     println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     for page in PAGES {
@@ -268,22 +355,37 @@ fn main() {
                 let expected = expected_height(page, count, key_len);
                 let as_said = if c.height == expected { "as said" } else { "NOT as said" };
                 println!(
-                    "| {page} | {count} | {key_len} | {}, {expected} ({as_said}) | {}, {} | {:.2} | {}, {}, {} | {}, {}, {} | {} | {} |",
+                    "| {page} | {count} | {key_len} | {}, {expected} ({as_said}) | {:.1} | {}, {} | {:.2} | {} | {} | {} |",
                     c.height,
+                    c.branch_entries,
                     c.cold_pages,
                     c.cold_bytes,
                     c.kept_pages_per_read,
-                    c.one_key.0,
-                    c.one_key.1,
-                    c.one_key.2,
-                    c.hundred_spread.0,
-                    c.hundred_spread.1,
-                    c.hundred_spread.2,
                     c.scan_pages,
-                    c.file_bytes
+                    c.file_bytes,
+                    c.end_bytes
                 );
+                commits.push((page, count, key_len, c));
             }
         }
+    }
+    println!();
+    println!(
+        "Each commit: calls, pages written as tree (leaves and branches) + space chain, bytes summed on reads; then the free and the waiting extents as it began. The first is the first commit after the build; the settled is the last of {MORE} more of the same kind. A path is the tree's height and the catalog's: what a one-key commit's tree pages must be."
+    );
+    println!();
+    println!(
+        "| page | rows | key | path | one key: first | one key: settled | 100 spread: first | 100 spread: settled |"
+    );
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    for (page, count, key_len, c) in &commits {
+        let path = c.height + c.catalog;
+        let mark =
+            if c.one_key.iter().all(|w| w.tree == usize::from(path)) { "" } else { " (tree pages NOT the path)" };
+        println!(
+            "| {page} | {count} | {key_len} | {path}{mark} | {} | {} | {} | {} |",
+            c.one_key[0], c.one_key[1], c.hundred_spread[0], c.hundred_spread[1]
+        );
     }
     println!();
     println!("| page | journal bytes, commit of 1 | commit of 100 spread |");
@@ -301,6 +403,6 @@ fn main() {
     }
     println!();
     println!(
-        "Bytes hashed are not counted: the tree's hashes are taken in the kernel, where no file sees them. Bytes summed are, as every CRC32C the store asks of the file."
+        "Bytes hashed are not counted: the tree's hashes are taken in the kernel, where no file sees them. Bytes summed are counted only as the file is asked for a CRC32C, which is when a page is read and checked (store.rs) or a root followed: a page written is sealed by `page::seal` and `page::checksum` in the kernel, so what a commit sums of what it writes is not in the column."
     );
 }
