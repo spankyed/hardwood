@@ -259,13 +259,47 @@ fn page(stamp: Seq, before: Option<Before>, change: &Change<'_>) -> (Vec<u8>, u3
 /// What a database that has nothing of the space comes to of a chain whose pages lie at `pages` and whose newest
 /// is said to be `len` bytes: pages from 3 on, in a file of 16.
 fn adopted(pages: &[(u64, &[u8])], newest: u64, len: u64) -> Result<(), Error> {
+    let hash = Blake3::of(pages.iter().find(|(at, _)| *at == newest).expect("the newest is written").1);
+    adopted_as(pages, newest, len, hash)
+}
+
+/// As [`adopted`], the commit naming its newest page by `hash`.
+fn adopted_as(pages: &[(u64, &[u8])], newest: u64, len: u64, hash: [u8; 16]) -> Result<(), Error> {
     let mut db = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
     assert!(db.store().file().len() >= 16 * u64::from(PAGE), "a new file has room for the pages");
     for (at, bytes) in pages {
         db.store_mut().file_mut().write(at * u64::from(PAGE), bytes).expect("it is written");
     }
-    let hash = Blake3::of(pages.iter().find(|(at, _)| *at == newest).expect("the newest is written").1);
     db.adopt_space(Spill { len, page: PageNumber::new(newest).expect("not zero"), hash, head: false })
+}
+
+/// A chain of a page for each change, the oldest first, at pages from 3 on: each names the one before it, and the
+/// commit says it is `pages` pages long.
+fn chained(changes: &[Change<'_>], pages: u64) -> Result<(), Error> {
+    let mut written: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut before = None;
+    for (n, change) in changes.iter().enumerate() {
+        let (at, stamp) = (3 + n as u64, Seq::new(1, 2 + n as u32));
+        let (bytes, checksum) = page(stamp, before, change);
+        before = Some(Before { page: PageNumber::new(at).expect("not zero"), checksum, stamp });
+        written.push((at, bytes));
+    }
+    let pages_at: Vec<(u64, &[u8])> = written.iter().map(|(at, bytes)| (*at, bytes.as_slice())).collect();
+    adopted(&pages_at, 2 + changes.len() as u64, pages * u64::from(PAGE))
+}
+
+/// A subtree dropped, as a chain page says it: its root at `page`.
+fn dropped_at(page: u64) -> (u64, Child, u8) {
+    let stamp = Seq::new(1, 1);
+    let root = Child {
+        page: PageNumber::new(page).expect("not zero"),
+        checksum: 1,
+        stamp,
+        interval: stamp,
+        count: 0,
+        hash: [0; 16],
+    };
+    (1, root, 1)
 }
 
 /// A chain of one page that says these extents are free, of a file of ten pages.
@@ -300,6 +334,47 @@ fn a_free_extent_outside_the_file_or_touching_another_is_refused() {
     assert_eq!(free_in_two((10, &[(5, 1)]), &[(7, 1)]), Ok(()));
     assert_eq!(free_in_two((10, &[(5, 1)]), &[(6, 1)]), REFUSED, "touching, in two pages");
     assert_eq!(free_in_two((10, &[(8, 2)]), &[(5, 3)]), REFUSED, "touching, the later first");
+}
+
+/// Each page of a chain changes what the pages before it come to: it takes out only what is there and puts in only what
+/// is not, and the chain comes to what a commit's space is, with nothing waiting past its end.
+#[test]
+fn a_page_that_takes_out_what_is_not_there_or_puts_in_what_is_is_refused() {
+    let at = |end: u64| Change { end, ..Change::default() };
+    let free = [(5, 1)];
+    let waiting = [(2, (5, 1))];
+    let dropped = [dropped_at(7)];
+    let (free_in, free_out) = (Change { free_in: &free, ..at(10) }, Change { free_out: &free, ..at(10) });
+    assert_eq!(chained(&[free_in, free_out], 2), Ok(()));
+    assert_eq!(chained(&[free_out], 1), REFUSED, "free no longer, and not free");
+    assert_eq!(chained(&[free_in, free_in], 2), REFUSED, "free, and free already");
+    let (waits, waits_no_longer) =
+        (Change { waiting_in: &waiting, ..at(10) }, Change { waiting_out: &waiting, ..at(10) });
+    assert_eq!(chained(&[waits, waits_no_longer], 2), Ok(()));
+    assert_eq!(chained(&[waits_no_longer], 1), REFUSED, "waiting no longer, and not waiting");
+    assert_eq!(chained(&[waits, waits], 2), REFUSED, "waiting, and waiting already");
+    let (drops, read) = (Change { dropped_in: &dropped, ..at(10) }, Change { dropped_out: &dropped, ..at(10) });
+    assert_eq!(chained(&[drops, read], 2), Ok(()));
+    assert_eq!(chained(&[read], 1), REFUSED, "dropped no longer, and not dropped");
+    assert_eq!(chained(&[drops, drops], 2), REFUSED, "dropped, and dropped already");
+    // What waits within the end an older page said, past the end the chain comes to.
+    let far = [(2, (12, 3))];
+    assert_eq!(chained(&[Change { waiting_in: &far, ..at(20) }, at(20)], 2), Ok(()));
+    assert_eq!(chained(&[Change { waiting_in: &far, ..at(20) }, at(10)], 2), REFUSED, "waiting past the end");
+}
+
+/// A chain is as long as its commit says, and its newest page is the one the commit's hash names.
+#[test]
+fn a_chain_not_as_long_as_its_commit_says_or_not_the_one_it_names_is_refused() {
+    let nothing = Change { end: 10, ..Change::default() };
+    assert_eq!(chained(&[nothing, nothing], 2), Ok(()));
+    assert_eq!(chained(&[nothing, nothing], 1), REFUSED, "longer than its commit says");
+    assert_eq!(chained(&[nothing], 2), REFUSED, "shorter than its commit says");
+    let (bytes, _) = page(Seq::new(1, 2), None, &nothing);
+    assert_eq!(adopted_as(&[(3, &bytes)], 3, u64::from(PAGE), Blake3::of(&bytes)), Ok(()));
+    let mut other = bytes.clone();
+    other[PAGE as usize - 1] ^= 1;
+    assert_eq!(adopted_as(&[(3, &bytes)], 3, u64::from(PAGE), Blake3::of(&other)), REFUSED, "not the page named");
 }
 
 #[test]
