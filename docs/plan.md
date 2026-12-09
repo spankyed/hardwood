@@ -16,7 +16,14 @@ reads are no slower than LMDB's baselines and that a step with its streamed repl
 `speed.step-and-reply`); and `tree.matches-lmdb` held on Windows, which links no LMDB, as on the other two. A durable
 commit is faster (`speed.durable-commit-faster`, read with LMDB beside it on a hosted runner: 0.45 of LMDB's time alone
 and 0.38 from four processes). Reads are not yet: read beside LMDB, a point read was 16 times LMDB's time inside one
-snapshot and some 80 times with a snapshot begun around it, and a scan of 100,000 rows 4 times; a count held.
+snapshot and some 80 times with a snapshot begun around it, and a scan of 100,000 rows 4 times; a count held. With
+CRC32C by tables (#251) a point read was 8.6 times LMDB's, read by hand. A step with its streamed reply is not yet
+either: read beside LMDB at a fifth of the file's scale with the record said once a key (#252) and the space said as a
+chain (#253), a step was 15 times LMDB's time with nothing synced and 1.10 made durable, and a reply 1.40 to 14.6
+times. Its reading holds the data files too, since a door faster than LMDB that grows its file without bound is not the
+store claimed: the door's no longer than LMDB's and a quarter, after the load and after the steps, and the steps
+growing it no more than LMDB's, a quarter of LMDB's, and 16 MiB. In that run it was 336 MB against 345 MB, and the
+steps grew it by 256 KB, where before the two changes it was 1.55 GB after the load and 3.4 GB after the steps.
 
 The kernel is a page store, a tree over it with counts and summaries, savepoints, and free space. The journal's records
 and a segment's header are laid out (`format::journal`), and the journal is written and read over the system (`kernel::journal`): appended at its
