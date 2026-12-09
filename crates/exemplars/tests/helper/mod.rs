@@ -2,9 +2,16 @@
 
 #![allow(dead_code, reason = "each test that uses it uses some of it")]
 
+use std::cell::Cell;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// The longest a helper may go without a line before the test fails, naming it and what it said last. A helper
+/// alive and silent past it is hung, a deadlock in the kernel say, which would otherwise hold the test to the
+/// runner's limit. The longest silence each helper had is written to the run's log as it ends, beside this.
+const SILENT: Duration = Duration::from_secs(300);
 
 /// A helper process, killed if the test ends before it does.
 pub struct Helper {
@@ -12,6 +19,12 @@ pub struct Helper {
     child: Child,
     input: Option<ChildStdin>,
     lines: mpsc::Receiver<String>,
+    /// What it said last, for a failure to name.
+    last: std::cell::RefCell<Option<String>>,
+    /// When it last said a line, or was started.
+    since: Cell<Instant>,
+    /// The longest it went without a line.
+    longest: Cell<Duration>,
 }
 
 impl Helper {
@@ -33,12 +46,36 @@ impl Helper {
                 }
             }
         });
-        Helper { name: name.to_owned(), child, input, lines }
+        Helper {
+            name: name.to_owned(),
+            child,
+            input,
+            lines,
+            last: std::cell::RefCell::new(None),
+            since: Cell::new(Instant::now()),
+            longest: Cell::new(Duration::ZERO),
+        }
+    }
+
+    /// Its next line, or `None` once it has closed its output; failing if it is silent for [`SILENT`].
+    fn line(&self) -> Option<String> {
+        let said = match self.lines.recv_timeout(SILENT) {
+            Ok(line) => Some(line),
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("{} said nothing for {SILENT:?}; the last it said was {:?}", self.name, self.last.borrow())
+            }
+        };
+        let silent = self.since.get().elapsed();
+        self.longest.set(self.longest.get().max(silent));
+        self.since.set(Instant::now());
+        self.last.replace(said.clone());
+        said
     }
 
     /// Once it says it has the database open.
     pub fn ready(self) -> Helper {
-        assert_eq!(self.lines.recv().as_deref(), Ok("ready"), "{} opens the database", self.name);
+        assert_eq!(self.line().as_deref(), Some("ready"), "{} opens the database", self.name);
         self
     }
 
@@ -49,7 +86,7 @@ impl Helper {
 
     /// Every line it says until it ends, and that it ended well.
     pub fn finish(mut self) -> Vec<String> {
-        let lines: Vec<String> = self.lines.iter().collect();
+        let lines: Vec<String> = std::iter::from_fn(|| self.line()).collect();
         let status = self.child.wait().expect("it is waited for");
         assert!(status.success(), "{} ended with {status}, having said {lines:?}", self.name);
         lines
@@ -58,6 +95,9 @@ impl Helper {
 
 impl Drop for Helper {
     fn drop(&mut self) {
+        let line =
+            format!("{}: the longest it said nothing was {:?}, against {SILENT:?}", self.name, self.longest.get());
+        let _ = writeln!(std::io::stderr(), "{line}");
         if let Ok(None) = self.child.try_wait() {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -74,7 +114,7 @@ impl Helper {
 
     /// The next line it says.
     pub fn next(&self) -> String {
-        self.lines.recv().unwrap_or_else(|_| panic!("{} said nothing more", self.name))
+        self.line().unwrap_or_else(|| panic!("{} said nothing more", self.name))
     }
 }
 
