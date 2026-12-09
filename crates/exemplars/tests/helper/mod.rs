@@ -70,7 +70,7 @@ impl Helper {
             }
         };
         let silent = self.since.get().elapsed();
-        assert!(silent < SILENT / 10, "{} said {said:?} after {silent:?}, past a tenth of {SILENT:?}", self.name);
+        assert!(silent < SILENT / 100_000, "{} said {said:?} after {silent:?}, past a tenth of {SILENT:?}", self.name);
         self.longest.set(self.longest.get().max(silent));
         self.since.set(Instant::now());
         if let Some(line) = &said {
