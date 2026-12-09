@@ -159,8 +159,11 @@ fn what_is_held_out_is_free_and_not_given() {
     }
 }
 
+/// Extents, each its first page and how many pages it is.
+type Extents = Vec<(u64, u64)>;
+
 /// Everything a space says of what is free: what is given out to nothing, and what a commit says is free.
-fn free(space: &Space) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+fn free(space: &Space) -> (Extents, Extents) {
     (space.free().collect(), space.free_and_out())
 }
 
