@@ -4225,7 +4225,6 @@ impl<F: File> Db<F> {
     /// [`Error::NotTheTree`] for bytes that are not what their hash says or not a file's space, and what the
     /// page store refuses. The space is then as it was. [`Error::Reading`] for a reader's tree, which has no space.
     pub fn adopt_space(&mut self, spill: Spill) -> Result<(), Error> {
-        own(&mut self.store)?;
         // It is past the end this process knew of when another process wrote it there, and the end it says is in
         // it: its own pages are given out first, to be read.
         let end = self.store.end();
