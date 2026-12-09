@@ -17,19 +17,19 @@ was believed and turned out wrong, and how the work itself was done. It is kept 
 
 ## What was found
 
-- **2026-12-08, the measurer. A checksum a byte at a step was half of a point read.** A point read through the
+- **2026-12-08, the measurer. A checksum a byte at a step came to half of a point read, timed by a scratch program.** A point read through the
   door took about 22 µs where LMDB's took about 1; about 11 µs of it was CRC32C over a 4 KiB page, one table, a
   byte at a step, and a point read meets four pages. Eight tables brought a page to about 2.3 µs and the
   processor's instruction to about 0.5 µs (scratch program, an Apple M-series, under load). #251 and #256; the
   decision is in plan.md. Found by timing the parts of one read, after a reading of the whole had said only
   "slow".
-- **2026-12-08, the measurer. The floor of a point read on this format is LMDB's.** With the pages above the
+- **2026-12-08, the measurer. The floor of a point read on this format came to LMDB's in a scratch program.** With the pages above the
   leaf kept and the leaf copied and its sum taken by the instruction, a point read came to 0.9 to 1.2 µs in a
   scratch program against LMDB's 1.1. So summing every page costs nothing that shows against a map that sums
   none, once the sum is the instruction's and a page is summed once. Everything between 9.6 µs and that floor
   is work the design does not ask for: a store opened for each reader, a page copied twice, a page's structure
   walked at each read.
-- **2026-12-08, the measurer. An unsynced step was 11 to 13 times LMDB's, and none of it was the design.** A
+- **2026-12-08, the measurer. An unsynced step read 11 to 13 times LMDB's in a scratch program, and none of it was the design.** A
   step of ten handlers with nothing synced: about 3.9 ms on the door, 0.25 to 0.34 ms on LMDB (processor time on
   the thread, 200 steps, a fifth-scale copy of the app's store). 3.2 ms was the commit. Of that, 1.3 ms was
   saying what changed in the free space, by reading all of it twice and comparing; 1.4 ms was building the
@@ -40,13 +40,13 @@ was believed and turned out wrong, and how the work itself was done. It is kept 
   list, the directory, the rows of a leaf beside the one changed. A reading finds such a cost only once it is
   slow, and only on the file it was read on. That is why the bounds became claims counted on the simulated
   system (`cost.*`, #257) and not only records.
-- **2026-12-08, the measurer. A leaf changed in place is the writer's leaf, byte for byte.** A row put into a
+- **2026-12-08, the measurer. A leaf changed in place was the writer's leaf, byte for byte, in a scratch run.** A row put into a
   copy of a page where it lies, the cells below moved and the slots after it rewritten, gave exactly the bytes
   `leaf::Writer` lays for the same rows in 18,833 of 18,833 cases over 6,474 leaves of the door's own file
   (scratch program; the prefix standing). It costs about 1.4 µs a leaf against about 45 µs for turning the page
   into rows and laying it out again. So the format's "one way to write a leaf" does not have to mean one piece
   of code that writes it.
-- **2026-12-08, the measurer. What sits above the door can cost more than the door.** In elmdb's v3 build on
+- **2026-12-08, the measurer. What sat above the door cost more than the door, in one build read by a scratch program.** In elmdb's v3 build on
   the door, each get crossed to an owner thread and back (5 to 10 µs each), and each read of the engine was a
   snapshot of its own. Neither is this repository's, and both were larger than anything in the kernel's read
   path once the checksum was fixed. #204.
@@ -90,6 +90,31 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   one. The first two were caught twice over, by the seeded test and by the kernel's own assert at commit. The
   third only by the seeded test, since the total is asserted only where it is asked for: an assert sees what
   the runs that reach it do.
+- **2026-12-08, the reviewer. A model property no run could break.** In the feed's model (#250), a mutant run
+  (48156934804) left alive the property "an end lost puts the cursor back" made always true. A recovery
+  restored the cursors from the durable ones by how the model was built, so the property could never fail. The
+  fix was a rule of the protocol, a recovery puts the cursors back, whose absence breaks the property in three
+  steps; the run after (48196350219) killed the mutant. No test of the ordinary kind would have found it: the
+  property passed.
+- **2026-12-08, the reviewer. A mutant run checks only what its runner compiles.** Seven mutants of the
+  system's CRC32C (#251) survived on an x86-64 runner: they were in the AArch64 path and in the path for a
+  processor with no instruction, which that runner never builds. The AArch64 path is held by the check on
+  macOS, which asserts the instruction took every sum. The survivors are noted and not killed.
+- **2026-12-08, the reviewer. A refused spill, and a page given twice.** Review of #252 asked what a refused
+  spill leaves, now that a spill frees pages before it writes. The check that answered it refuses the write,
+  commits and walks the space; a hand mutant that keeps a given page in the spilled list is caught there, as
+  pages both given and free.
+- **2026-12-08, the reviewer. A hang is not a kill.** A mutant of `Db::reopened` (`+=` made `*=`, #224) loops
+  for ever. One run (47929175854) marked it caught and another (48051067296) timed out, by what stopped the run
+  first. It is let stand as a timeout with both runs named, until a test with a bounded loop makes it a kill.
+- **2026-12-09, the reviewer. A page format checked from its description.** The chain's page (#253, #254) was
+  written byte by byte from the format's table by a hand that did not write the encoder, and held to the
+  encoder both ways.
+- **2026-12-08, the reviewer. Five points of review that went into the chain's design.** #253: a follow only
+  under the writer lock; every commit writes at least one chain page, so a follower always finds its own;
+  chain pages taken singly from the smallest free extents, so the chain does not grow the map it records; a
+  bump of the format's version with golden bytes; and checks in the walk for a page both in the chain and
+  free, and for the chain's bound.
 
 ## What was believed and was wrong
 
@@ -123,9 +148,20 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   cut pages."** That is not the invariant: a live reader of an old snapshot reaches pages the newest commit
   does not. What holds is that a cut takes only free pages, and a page a live holder reaches waits and is
   never free. Corrected in the measurer's review of the shared store's design.
-- **2026-12-08, the kernel's writer. A failing run taken for a passing one, twice.** Test output piped through
-  a search and cut to its first twenty lines hid failures past the twentieth. Since then every run goes on
+- **2026-12-08, the kernel's writer. A failing run taken for a passing one.** During #253, test output piped through a search and cut to its first twenty lines hid the failures of the plants' test past the twentieth. Since then every run goes on
   past its first failure and the whole of the search is read.
+- **2026-12-08, the reviewer. "A whole run started by hand finishes."** The scheduled nightly cancelled one
+  (48150512531) after seven hours: both share a concurrency group that cancels what is in progress. Started
+  again by hand (48222839287); the group's fix is owed. Before that, a run for a pull request had been taken to
+  count for a gate, which only a run started by hand does.
+- **2026-12-08, the reviewer. "CI reports no checks, so it is waiting."** GitHub runs no checks on a pull
+  request that conflicts with its base (#224). Merging master in started them.
+- **2026-12-08, the reviewer. "It is slow."** The first local run of the step-and-reply reading never finished
+  its load: it filled the disk, the door's directory passing 1.3 GB at the fifth of 69 load commits. The growth
+  was found before the speed, and became #252 and #253.
+- **2026-12-09, the reviewer. "Show the size bound failing on master first."** On master before #252 and #253
+  the door's journal fills a runner's disk at full scale before any size is read (#255). The before is the
+  figures at a fifth of the scale.
 
 ## How the work was done
 
@@ -144,3 +180,12 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   kernel where debug assertions are, so every simulation, fuzz target and check of several processes checks it
   at every commit, with a seeded run that asserts it reached the hard cases. A check of its own in another
   crate would have covered only the runs written for it.
+- **2026-12-09, the reviewer. A merge names the commit it merges.** The reviewer dispatches every mutant run
+  and reading to CI and merges naming the head it reviewed. A head that moves under a waiting merge stops the
+  merge, which happened twice on #257 and is what the rule is for.
+- **2026-12-08, the reviewer. Heavy work left the shared machine at the user's word.** While the read floor was
+  being measured the user had tests and readings kept off the machine. From then everything heavy ran in CI and
+  runs here were short and announced. The API's rate limit is shared as well, so nothing polls oftener than
+  every five minutes.
+- **2026-12-08, the reviewer. The disk.** It went to 4 GiB free, from build directories and one run of the
+  growth bug, and was freed to 49. Build directories now live in a scratch place and are deleted after.
