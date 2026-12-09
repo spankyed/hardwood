@@ -12,6 +12,8 @@
 //! - [`linking`]: leases and links in a session that goes on, with a writer dying at any step.
 //! - [`session`]: which process recovers at open and which joins, under two locks.
 //! - [`poison`]: recovery after a failed sync, with processes still attached.
+//! - [`shared_store`]: a process's readers sharing one open page store, with the file written, grown, punched and cut
+//!   under it, a page written wrong, and a recovery.
 //! - [`feed`]: the journal as a feed, consumers with cursors, and a trim that keeps it for them up to a cap.
 //! - [`failed_sync`]: what a sync that fails leaves unwritten, and how nothing is acknowledged on it.
 //! - [`publish`]: how a commit is published in the lock file, with its writer dying at any step.
@@ -44,6 +46,7 @@ pub mod progress;
 pub mod publish;
 pub mod reclaim;
 pub mod session;
+pub mod shared_store;
 pub mod staging;
 pub mod stamps;
 pub mod stands;

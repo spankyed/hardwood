@@ -68,6 +68,19 @@ For the kernel's writer and the reviewer to fill from their own work: a defect a
 was written, a survivor of a mutant run that showed a test checked nothing, a property no run could break. Each
 with what kind of check it was, and whether a test of the ordinary kind would have found it.
 
+- **2026-12-09, the measurer and the kernel's writer. A review found a check the model could not tell from a wrong
+  one; the model then broke it in 11 steps.** The first model of a store a process's readers share (#264) had a
+  reader stop being live only by a recovery, so a check that reads its slot again and a check that remembers its
+  hold was confirmed were the same program in it. The measurer's review asked for a lease's expiry as a step and for
+  "live" to be read from the slot. With that in, and the rule off, a confirmed reader whose lease runs out, its
+  commit freed and the place written by the next commit, copies damage and poisons a store with nothing wrong:
+  Begins, Marks, Confirms, Expires, Takes, Finishes, Publishes, Frees, Takes, Copies, Checks. The design holds with
+  two of fault, expiry and recovery at a time (17.2M, 14.2M and 5.9M states), and at four commits and four reads
+  with no fault, expiry or recovery (5.2M, depth 33); all three together pass the 20M limit at three commits and
+  three reads, and hold at three commits and two reads (9.0M), where one reader's read has all three in it. What
+  took the counts down was making a mark of what was reached a mark of the step alone, so marks no longer
+  multiplied states. A test of the ordinary kind would not have found it: a lease runs out only under a reader
+  stalled past it, and the code would have been the check that remembers.
 - **2026-12-09, the measurer. A review of a design found a read that would never be summed.** The first design
   for a store that a process's readers share remembered which page numbers it had summed. A page number is used
   again once its page is freed, so in a store that lives for days, bytes written at a number used again would
@@ -312,6 +325,10 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
 - **2026-12-08, the kernel's writer, from the pull request's text. #232, #237: the durable number read after the
   lock was let go.** So a lost number could be answered durable. And after a reopen that recovered, a wait for
   durability answered "not yet" until something wrote.
+- **2026-12-09, the kernel's writer. "A check that fails says which test."** The script that ran the full check
+  before a push kept only its last three lines. A check of #264 failed once in its tests step and passed when run
+  again, and those lines said only that the step failed, so which test it was is lost (#266). The script keeps the
+  whole log of each check now.
 
 ## How the work was done
 
