@@ -779,9 +779,11 @@ pub struct Db<F: File> {
     /// Whether what a write leaves small is joined as it was before a join that the cut gives back was left alone:
     /// the old rule, kept for a check to measure the new one against (`Db::join_as_before`).
     join_as_before: bool,
-    /// How many joins by the old rule left a page they wrote small, which by the new one none may: counted only in
+    /// How many joins by the old rule wrote the two pages they read, which by the new one none may: counted only in
     /// a build with checks.
-    joins_left_small: u64,
+    joins_cut_back: u64,
+    /// How many nodes joins made of more than two: counted only in a build with checks.
+    joins_of_more: u64,
     /// The oldest commit held from outside this process, if any is: the checkpoint before the newest, which a
     /// recovery may have to start from.
     floor: Option<Seq>,
@@ -921,6 +923,12 @@ fn holds_nothing(node: &Node) -> bool {
 /// The entries of a branch in memory that are written: an entry whose node holds nothing is not.
 fn written(entries: &[(Bytes, Node)]) -> impl DoubleEndedIterator<Item = &(Bytes, Node)> {
     entries.iter().filter(|(_, child)| !holds_nothing(child))
+}
+
+/// The separators a branch in memory is written with: those of its written entries, the first under `fence`, the
+/// separator its parent has for it.
+fn fenced<'a>(entries: &'a [(Bytes, Node)], fence: &'a Bytes) -> Vec<&'a [u8]> {
+    written(entries).enumerate().map(|(at, (key, _))| if at == 0 { fence.as_slice() } else { key.as_slice() }).collect()
 }
 
 /// How many bytes of a page a node in memory would take if it were one page, by what it holds itself.
@@ -1116,7 +1124,8 @@ impl<F: File> Db<F> {
             put_off: 0,
             rounds: 0,
             join_as_before: false,
-            joins_left_small: 0,
+            joins_cut_back: 0,
+            joins_of_more: 0,
             floor: None,
             bound: BOUND,
             tracking: None,
@@ -1149,7 +1158,8 @@ impl<F: File> Db<F> {
             put_off: 0,
             rounds: 0,
             join_as_before: false,
-            joins_left_small: 0,
+            joins_cut_back: 0,
+            joins_of_more: 0,
             floor: None,
             bound: BOUND,
             tracking: None,
@@ -1381,11 +1391,17 @@ impl<F: File> Db<F> {
         self.join_as_before = true;
     }
 
-    /// How many joins by the old rule left a page they would write small, in a build with checks: what the new rule
+    /// How many joins by the old rule wrote back the two pages they read, in a build with checks: what the new rule
     /// asserts never happens, counted where it does.
     #[doc(hidden)]
-    pub fn joins_left_small(&self) -> u64 {
-        self.joins_left_small
+    pub fn joins_cut_back(&self) -> u64 {
+        self.joins_cut_back
+    }
+
+    /// How many nodes joins made of more than two, in a build with checks.
+    #[doc(hidden)]
+    pub fn joins_of_more(&self) -> u64 {
+        self.joins_of_more
     }
 
     /// The pages the write that is open has spilled, which are its own: none outside one. For a check to account
@@ -4000,8 +4016,9 @@ impl<F: File> Db<F> {
                 self.settle(child, level - 1, wide, last && at + 1 == count)?;
             }
         }
-        // Where each join began, to look at once the joining is done.
-        let mut joined_at: Vec<Bytes> = Vec::new();
+        // Each node made by joins, by where it begins, and where what was joined into it met, in rows or written
+        // entries from its start: looked at once the joining is done.
+        let mut joined_at: Vec<(Bytes, Vec<usize>)> = Vec::new();
         let mut at = 0;
         while at < entries.len() {
             let ends = last && at + 1 == entries.len();
@@ -4032,7 +4049,20 @@ impl<F: File> Db<F> {
             let (separator, joined) = entries.remove(from);
             let begins = entries[into].0.clone();
             if cfg!(debug_assertions) {
-                joined_at.push(begins.clone());
+                let met = match &entries[into].1 {
+                    Node::Leaf(rows, _) => rows.len(),
+                    Node::Branch(under, _) => written(under).count(),
+                    Node::Page(_) => 0,
+                };
+                // What was met in the one joined from, if joins made it, is met further along now.
+                let later = joined_at.iter().position(|(key, _)| *key == separator).map(|at| joined_at.remove(at).1);
+                let mut boundaries = match joined_at.iter().position(|(key, _)| *key == begins) {
+                    Some(at) => joined_at.remove(at).1,
+                    None => Vec::new(),
+                };
+                boundaries.push(met);
+                boundaries.extend(later.into_iter().flatten().map(|at| met + at));
+                joined_at.push((begins.clone(), boundaries));
             }
             // The two together cover keys neither covered alone, and with them whatever the other's interval said of
             // keys its children came to cover unwritten: a page written over keys of both takes the newer of the two
@@ -4076,53 +4106,37 @@ impl<F: File> Db<F> {
             // the one before held nothing.
             at = into;
         }
-        // A join either makes one page of what it joined or evens it out: none of the pages it will be written as is
-        // small, except at the end of the tree, which is filled first. Two pages cut back where they were are.
-        for begins in &joined_at {
-            // One joined again to the one before is looked at there.
+        // What joins made is never cut, as the write cuts it, at just the places where what was joined met: that
+        // writes again the pages that were read. Looked at as each node finally stands, so what the skip above
+        // foresaw is held to what is written.
+        for (begins, met) in &joined_at {
             let Some(at) = entries.iter().position(|(key, _)| key == begins) else { continue };
-            if last && at + 1 == entries.len() {
-                continue;
-            }
-            let left_small = self.cut_small(&entries[at].1, begins, wide);
+            let ends = last && at + 1 == entries.len();
+            let cut_back = self.cut_at(&entries[at].1, begins, wide, ends).is_some_and(|cut| cut == *met);
+            self.joins_of_more += u64::from(met.len() > 1);
             if self.join_as_before {
-                self.joins_left_small += u64::from(left_small);
+                self.joins_cut_back += u64::from(cut_back);
             } else {
-                assert!(!left_small, "a join left a page it writes small");
+                assert!(!cut_back, "a join wrote again the pages it read");
             }
         }
         Ok(())
     }
 
-    /// Whether a node in memory, cut as the write cuts it, comes to more than one page and one of them is under half
-    /// a page. `fence` is the separator its parent has for it.
-    fn cut_small(&self, node: &Node, fence: &Bytes, wide: usize) -> bool {
+    /// Where a node in memory is cut, as the write cuts it, between the pages it comes to: for each page after the
+    /// first, the rows or written entries before it. `fence` is the separator its parent has for it, and `last`
+    /// whether it ends the tree.
+    fn cut_at(&self, node: &Node, fence: &Bytes, wide: usize, last: bool) -> Option<Vec<usize>> {
         let size = self.store.page_size();
-        let limits = Limits::of(size);
-        let small = |bytes: usize| bytes < size / 2;
-        match node {
-            Node::Leaf(rows, _) => {
-                let cuts = leaf_cuts(rows, size, false);
-                let cell = |at: usize, prefix: usize| 7 + sizes(&rows[at].0, Some(&rows[at].1), prefix, limits);
-                cuts.len() > 1
-                    && cuts.iter().any(|&(from, to, prefix)| {
-                        small(18 + prefix + (from..to).map(|at| cell(at, prefix)).sum::<usize>())
-                    })
-            }
+        let cuts = match node {
+            Node::Leaf(rows, _) => leaf_cuts(rows, size, last),
             Node::Branch(entries, _) => {
-                let keys: Vec<&[u8]> = written(entries)
-                    .enumerate()
-                    .map(|(at, (key, _))| if at == 0 { fence.as_slice() } else { key.as_slice() })
-                    .collect();
-                let cuts = branch_cuts(keys.len(), |at| keys[at], wide, size, false);
-                let entry = |at: usize, prefix: usize| 5 + Child::BYTES + wide + sizes(keys[at], None, prefix, limits);
-                cuts.len() > 1
-                    && cuts.iter().any(|&(from, to, prefix)| {
-                        small(20 + prefix + (from..to).map(|at| entry(at, prefix)).sum::<usize>())
-                    })
+                let keys = fenced(entries, fence);
+                branch_cuts(keys.len(), |at| keys[at], wide, size, last)
             }
-            Node::Page(_) => false,
-        }
+            Node::Page(_) => return None,
+        };
+        Some(cuts.iter().skip(1).map(|&(from, _, _)| from).collect())
     }
 
     /// Whether two nodes side by side, joined and cut as the write cuts them, are cut where they meet: so a join of
@@ -4139,16 +4153,7 @@ impl<F: File> Db<F> {
                 matches!(leaf_cuts(&joined, size, last)[..], [_, (cut, _, _)] if cut == rows.len())
             }
             [Node::Branch(one, _), Node::Branch(other, _)] => {
-                // The first of each is written under its fence: the separator its parent has for it.
-                let keys: Vec<&[u8]> = written(one)
-                    .enumerate()
-                    .map(|(at, (key, _))| if at == 0 { fences.0.as_slice() } else { key.as_slice() })
-                    .chain(
-                        written(other)
-                            .enumerate()
-                            .map(|(at, (key, _))| if at == 0 { fences.1.as_slice() } else { key.as_slice() }),
-                    )
-                    .collect();
+                let keys: Vec<&[u8]> = fenced(one, fences.0).into_iter().chain(fenced(other, fences.1)).collect();
                 let one = written(one).count();
                 matches!(branch_cuts(keys.len(), |at| keys[at], wide, size, last)[..], [_, (cut, _, _)] if cut == one)
             }

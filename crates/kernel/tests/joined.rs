@@ -184,8 +184,10 @@ fn a_commit_of_one_key_writes_past_its_path_only_to_even_out_what_was_small() {
     for (rows, keys) in SETTLED {
         let mut passes = [[0u64; PASSES]; 2];
         let mut left_small = [0u64; 2];
+        let mut cut_back = 0;
         for (as_before, rule) in [false, true].into_iter().enumerate() {
             let mut db = made(rows, keys, rule);
+            let made_cut_back = db.joins_cut_back();
             for (pass, past) in passes[as_before].iter_mut().enumerate() {
                 for round in 0..ONE_KEY {
                     let n = (rows / 3 + round * 7) % rows;
@@ -212,6 +214,7 @@ fn a_commit_of_one_key_writes_past_its_path_only_to_even_out_what_was_small() {
                     }
                 }
             }
+            cut_back += db.joins_cut_back() - made_cut_back;
         }
         let [now, before] = passes;
         eprintln!(
@@ -221,6 +224,9 @@ fn a_commit_of_one_key_writes_past_its_path_only_to_even_out_what_was_small() {
         assert_eq!(now[PASSES - 1], 0, "{keys:?}: the last pass wrote past its path");
         assert_eq!(left_small[0], 0, "{keys:?}: a commit past its path left what it wrote small");
         assert!(before[PASSES - 1] > 0 && left_small[1] > 0, "{keys:?}: the old rule's waste was not seen");
+        // The new rule asserts, in a build with checks, that no join writes again the pages it read; the old rule
+        // counts them, and does here.
+        assert!(cut_back > 0, "{keys:?}: no join by the old rule wrote again what it read");
     }
     eprintln!(
         "by the old rule the last passes wrote past their paths at branches {at_branches} times, at leaves only {at_leaves}"
@@ -236,6 +242,7 @@ fn a_commit_of_one_key_writes_past_its_path_only_to_even_out_what_was_small() {
 #[test]
 fn a_tree_is_no_larger_than_by_the_old_rule() {
     let (mut differed, mut commits, mut pages) = (0, 0, [0usize; 2]);
+    let (mut more, mut old_cut_back) = ([0u64; 2], 0);
     for seed in 1..=4u64 {
         let mut drawn = Drawn(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut dbs = [false, true].map(|as_before| made(4000, SHARING_ONE(16), as_before));
@@ -271,7 +278,14 @@ fn a_tree_is_no_larger_than_by_the_old_rule() {
         assert!(now * 100 <= before * 101, "seed {seed}: {now} pages against {before} by the old rule");
         pages[0] += now;
         pages[1] += before;
+        for (of_more, db) in more.iter_mut().zip(&dbs) {
+            *of_more += db.joins_of_more();
+        }
+        old_cut_back += dbs[1].joins_cut_back();
     }
+    eprintln!(
+        "joins of more than two, by the new rule and the old: {more:?}; by the old, joins that wrote again what they read: {old_cut_back}"
+    );
     eprintln!(
         "of {commits} commits the leaves differed from the old rule's after {differed}; pages at the ends {pages:?}"
     );
