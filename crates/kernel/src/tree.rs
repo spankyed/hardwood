@@ -758,6 +758,8 @@ pub struct Db<F: File> {
     space: Space,
     /// Subtrees a commit stopped using whole, which nothing has read since: the commit, the subtree's root as
     /// its parent said it, and its level. Their pages wait as the queue's do, and are put in it as they are read.
+    /// Its order is said in the chain: what stays keeps its place and what comes goes at the end, so it is only
+    /// pushed, popped from its end, kept in part or replaced whole, and a follower walks the subtrees as the writer did.
     dropped: Vec<(u64, Child, u8)>,
     /// What the newest commit this process has the space of said of it, and the chain it said it in.
     said: Option<chain::Said>,
