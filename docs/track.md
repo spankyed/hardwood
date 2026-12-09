@@ -127,7 +127,8 @@ directory of few files and of many), and what was counted is compared. Two kinds
 2. The write path: W1, W2, W3.
 3. R1, whose design is reviewed and whose model is next. It touches no file W4 to W6 touch, so it may go beside
    them.
-4. W4 (its model first), W5 (its design note first), W6. W7 goes beside any of them once W1 is in.
+4. W4 (its model first), W5 (its design note first), W6. W7 goes beside any of them once W1 is in, and so does
+   W3b once W3 is. W3a is a reading at W3's head.
 5. The read path: R3 to R9, then R10 if a reading asks for it.
 6. C1 and C2, the checkpoint.
 7. [After the speed work](#after-the-speed-work).
@@ -323,9 +324,8 @@ falls to the largest first, which is already the fewest extents the free space a
 a call a page to a call a run, 12 to 3.3 here. It cannot take it to one.
 
 Those are the tree's pages. A commit's pages of the space chain, one or a few, are written by a call of their
-own (`write_space_after`), so a steady step is about 4.3 calls before its record, not 3.3. Whether a chain page
-placed beside the commit's last run can go out in that run's call is a question for W3's writer, and worth a
-call a commit if it can.
+own (`write_space_after`), so a steady step is about 4.3 calls before its record, not 3.3. That call is
+[W3b](#w3b-the-chains-pages-in-the-last-runs-call).
 
 **What it does to the budget.** [The step's budget](#the-steps-budget) has 39 pages written at 41 µs, a call a
 run, and took a run to be most of a commit. At 3.5 pages a run that is about eleven calls, twelve with the
@@ -359,6 +359,28 @@ measures, as it says the sizes. If it does not, one of the ways below is taken.
 What is weighed is the calls, the checkpoint's sync and the file's size: the first way pays in size and in the
 vacuum's writes, the third at every commit and every checkpoint. A read of a page already in memory costs the
 same wherever the page lies; a cold read's locality is a smaller third thing, and is read with E2 if at all.
+
+### W3b. The chain's pages in the last run's call
+
+*Bookkeeping.* Writer: the kernel's. After W1 and W3 are on master: W1 changes `write_space_after` again.
+
+**What is wrong.** A commit's pages of the space chain go out by a call of their own, a call a commit that
+W3 leaves.
+
+**What to do.**
+
+1. The order: W3's build writes its pages (`put_out`) before `write_space_after` lays out the chain, and the
+   chain's bytes are known only once its pages are taken. `put_out` moves after the chain is laid out, and the
+   chain's pages go into the same map of pages, written with the tree's runs. Neither is synced or named before
+   the record, so the order between them changes nothing a crash can see; the crash simulation is what holds
+   that, and it is run with the order changed before anything else is.
+2. The place: the chain's page is taken by `space.take(1)`, the smallest free extent, so it lies apart. It is
+   taken instead where it is free past the end of the commit's last run, and by `take(1)` where it is not: a
+   new operation of the space, with its undo, which W2's count from cuts reads.
+
+**What closes it.** The count W3's `runs.rs` has: a steady step's calls fall from its runs and its chain pages
+to its runs alone, wherever the page past the last run's end was free, and the test says how often that was.
+The bytes of the file after the commit are the same as before the piece but for where the chain's pages lie.
 
 ### W4. A write that begins without listing the directory
 
