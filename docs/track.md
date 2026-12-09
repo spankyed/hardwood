@@ -179,7 +179,8 @@ directory of few files and of many), and what was counted is compared. Two kinds
 2. The write path: W1, W2, W3.
 3. R1, whose design is reviewed and whose model is next. It touches no file W4 to W6 touch, so it may go beside
    them.
-4. W4 (its model first), W5 (its design note first), W6. W7 goes beside any of them once W1 is in.
+4. W4 (its model first), W5 (its design note first), W6. W7 goes beside any of them once W1 is in, and so does
+   W3b once W3 is. W3a is a reading at W3's head.
 5. The read path: R3 to R9, then R10 if a reading asks for it.
 6. C1 and C2, the checkpoint.
 7. [After the speed work](#after-the-speed-work).
@@ -363,6 +364,79 @@ pages and within any one. The crash simulation tears there, and the journal's mo
 written or not" is anywhere taken for granted of pages a commit writes. `Summary` (`summary_of`)
 is recomputed beside the hash and is not additive for every built-in summary: leave it as it is unless a count
 shows it matters.
+
+### W3a. Where a commit's pages lie
+
+Writer: none yet. It is a reading first, the measurer's, at W3's head, and then a decision.
+
+**What was found** (2026-12-09, W3's `runs.rs`, written down first as nine commits in ten in at most two runs,
+and wrong). On a database in its steady state, 100 thousand rows with every seventh deleted and then a thousand
+commits of five scattered puts, the next thousand such commits wrote 11.8 pages each in 3.3 runs: none in one,
+nine in ten in four or fewer, four the most. One commit's pages lay at 142 to 144, 590, 1227 to 1230 and 3788
+to 3791. The file does not grow, and that is why: a step frees the pages the steps before it wrote, a root, a
+few branches and a few leaves each written at another time and so lying apart, and what comes free is holes of
+a few pages. No free extent holds a whole commit, so the smallest that would is never found, and placement
+falls to the largest first, which is already the fewest extents the free space allows. W3 takes a commit from
+a call a page to a call a run, 12 to 3.3 here. It cannot take it to one.
+
+Those are the tree's pages. A commit's pages of the space chain, one or a few, are written by a call of their
+own (`write_space_after`), so a steady step is about 4.3 calls before its record, not 3.3. That call is
+[W3b](#w3b-the-chains-pages-in-the-last-runs-call).
+
+**What it does to the budget.** [The step's budget](#the-steps-budget) has 39 pages written at 41 µs, a call a
+run, and took a run to be most of a commit. At 3.5 pages a run that is about eleven calls, twelve with the
+chain's, and not one or two; at about 1.5 µs a call that W3 does not save, about 15 µs a step, and 1 to 2 µs on
+a commit of one row. The budget has no part with that much to spare.
+
+**What it does to the checkpoint.** design.md ("A commit's pages are taken in runs") has a checkpoint sync
+every page written since the one before, and that sync's cost turns on where the pages lie far more than on
+how many they are. Steps scattered over the file are paid for there as well as in calls.
+
+**The reading, before anything is decided.** At W3's head, with timers placed: the time a step spends in calls that
+write pages, and the time of the checkpoint that follows a thousand steps, on a database fresh from the end of its
+file and on one in the steady state above; and the same for LMDB (its sync is its checkpoint), which writes a
+commit's changed pages the same way, a call for each stretch of pages one after another, from a free list as broken
+up. If LMDB pays what hardwood pays, the claim is not moved by it and the reading of record says which state it
+measures, as it says the sizes. If it does not, one of the ways below is taken.
+
+**The ways, none taken.**
+
+1. **A commit's pages from the end of the file, and the holes left to the vacuum** (#194). One run a commit.
+   The file grows by what steady work leaves in holes until the vacuum moves the tail into them, so the vacuum
+   stops being a tool run by hand and becomes part of every database's cost: its writes are what is paid, later.
+2. **An extent kept for runs.** Placement holds back one free extent of a commit's size or more where it has
+   one, and takes a commit's run from it, filling holes only with what does not fit. It moves nothing, and it
+   only helps while such an extent exists, which steady work does not make; so it defers the first way's
+   growth and does not replace it.
+3. **The holes, and the calls counted.** As W3 leaves it: the bound of four runs for such a commit asserted, as
+   it is, and the budget's row for pages written says twelve calls and not two. It is paid again at every
+   checkpoint's sync.
+
+What is weighed is the calls, the checkpoint's sync and the file's size: the first way pays in size and in the
+vacuum's writes, the third at every commit and every checkpoint. A read of a page already in memory costs the
+same wherever the page lies; a cold read's locality is a smaller third thing, and is read with E2 if at all.
+
+### W3b. The chain's pages in the last run's call
+
+*Bookkeeping.* Writer: the kernel's. After W1 and W3 are on master: W1 changes `write_space_after` again.
+
+**What is wrong.** A commit's pages of the space chain go out by a call of their own, a call a commit that
+W3 leaves.
+
+**What to do.**
+
+1. The order: W3's build writes its pages (`put_out`) before `write_space_after` lays out the chain, and the
+   chain's bytes are known only once its pages are taken. `put_out` moves after the chain is laid out, and the
+   chain's pages go into the same map of pages, written with the tree's runs. Neither is synced or named before
+   the record, so the order between them changes nothing a crash can see; the crash simulation is what holds
+   that, and it is run with the order changed before anything else is.
+2. The place: the chain's page is taken by `space.take(1)`, the smallest free extent, so it lies apart. It is
+   taken instead where it is free past the end of the commit's last run, and by `take(1)` where it is not: a
+   new operation of the space, with its undo, which W2's count from cuts reads.
+
+**What closes it.** The count W3's `runs.rs` has: a steady step's calls fall from its runs and its chain pages
+to its runs alone, wherever the page past the last run's end was free, and the test says how often that was.
+The bytes of the file after the commit are the same as before the piece but for where the chain's pages lie.
 
 ### W4. A write that begins without listing the directory
 
@@ -771,17 +845,17 @@ floor or the claim does not hold, and what is still loose after W1 to W6 is this
 | --- | --- | --- | --- |
 | 55 gets | 60 | 30: a page the write holds is not copied again | R7, R8 |
 | 40 units | 90 | 20: a mark is a note of where the write stands | A piece to be written once W5 says what a mark holds |
-| 39 pages written | 97, a call each | 41, a call a run | W3 |
+| 39 pages written | 97, a call each | 41, a call a run, if a run is most of a commit; about 56 at the 3.5 pages a run a database in its steady state gives | W3, [W3a](#w3a-where-a-commits-pages-lie) |
 | 25 leaves and 14 branches | 45 | 45 | W5 |
 | The record, the space, begin, publishing | 30 | 30 | W1, W4, W6 |
 | 43 descents for puts | 30 | 30 | W5 |
 | Packing what is put (zstd) | 21 | 21 | The caller's, the same on both |
 
-That is about 0.22 ms. A reply as the app writes one is 240 commits of a few rows each, so it stands or falls on
-the commit of one row: 20 to 25 µs at its floor (a path of four pages changed in place, written, a record, the
-space) against LMDB's 24 to 35. If the runner's reading, with everything landed, has the step or the reply level
-with LMDB's and not faster, that is a finding for the user, with the reading beside it: whether the claim's
-words change is theirs to decide, and nobody working from this file changes them.
+That is about 0.22 ms, or 0.235 with the steady state's runs. A reply as the app writes one is 240 commits of a few
+rows each, so it stands or falls on the commit of one row: 20 to 25 µs at its floor (a path of four pages changed in
+place, written, a record, the space) against LMDB's 24 to 35. If the runner's reading, with everything landed, has
+the step or the reply level with LMDB's and not faster, that is a finding for the user, with the reading beside it:
+whether the claim's words change is theirs to decide, and nobody working from this file changes them.
 
 ## After the speed work
 
