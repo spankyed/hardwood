@@ -180,7 +180,7 @@ directory of few files and of many), and what was counted is compared. Two kinds
 3. R1, whose design is reviewed and whose model is next. It touches no file W4 to W6 touch, so it may go beside
    them.
 4. W4 (its model first), W5 (its design note first), W6. W7 goes beside any of them once W1 is in. W8 goes
-   where the kernel's writer waits, and before E2's decision is read.
+   where the kernel's writer waits.
 5. The read path: R3 to R9, then R10 if a reading asks for it.
 6. C1 and C2, the checkpoint.
 7. [After the speed work](#after-the-speed-work).
@@ -510,38 +510,43 @@ follower comes to.
 **Traps.** What is leased and held out is this process's own and is held out again after following, as now. A
 recovery, and a follower that finds no page of its own commit, still read the whole.
 
-### W8. A node is joined only where the pair fits
+### W8. A join that would cut back where it was joins nothing
 
-Writer: the kernel's. Before E2's decision is read, since it moves how full a branch is.
+Writer: the kernel's. Bookkeeping: the old rule is kept as the definition and the trees are held equal.
 
 **What is wrong** (found 2026-12-09 by E2's reading: a settled commit of one key at 4 KiB, 2 million rows and
 keys of 64 bytes wrote six tree pages for a path of five). A node that overflows is cut into two even halves,
-and each half is then just under the half of a page below which a node counts as small: a leaf of 20 rows of
-such keys weighs about 2,040 of 4,096. So a later commit that loads either half takes it for small, joins it
-to its neighbour, finds the pair over a page, and cuts it back into the same two halves: a neighbour read and
-a page written, for nothing, and again at every touch. Of 41 settled commits of one key, three wrote a page
-past their path, one at the leaves (20 and 20 rows) and two at the branches above them (36 and 35 entries).
-A tree's cut and its join meet at the same line, so a node sits on it.
+and each half then takes a longer prefix than the pair it was cut from, so it weighs less than it was cut as:
+20 rows of such keys weigh 2,059 at the pair's prefix and 2,040 at their own, under the half of 4,096 below
+which a node counts as small. So a later commit that loads either half takes it for small, joins it to its
+neighbour, finds the pair over a page, and cuts it back into the same two halves: a neighbour read and a page
+written, for nothing, and again at every touch. Of 41 settled commits of one key, three wrote a page past
+their path, one at the leaves (20 and 20 rows) and two at the branches above them (36 and 35 entries).
 
-**What to do.** A node is joined to its neighbour only where the two fit in one page, and is cut again, to
-even it with its neighbour, only where it is under a quarter of a page. Between a quarter and a half it is
-left as it is.
+**What to do.** Settling a small node cuts it and its neighbour aside, as the write would. Where the cut gives
+the boundary that is already there, nothing is joined and the neighbour is not written. The floor stays a
+half, so the narrowest tree and the golden pages do not change.
 
-**Before code.** Read what the design and the claims say of how full a node is kept (design.md, and
-`tree.matches-lmdb`'s walk if it holds a floor): a floor of half a page said anywhere becomes a quarter, in
-the same change. The reference changes with the kernel, or the two differ on every tree's shape.
+**Why not a wider band** (a node left alone between a quarter and a half, which this piece first said). A
+half's own prefix makes it lighter than it was cut as by up to the prefix's limit a row, so no line set once
+clears every pair; and a tree that only shrinks could then sit a quarter full. The cut aside changes no shape
+at the leaves and needs no new floor.
 
-**What closes it.** Counted on the simulated system: over a thousand settled commits of one key, at keys of 8
-and of 64 bytes, each writes exactly its path, the tree's height and the catalog's, and reads no neighbour.
-And a seeded run of deletes that asserts no node but a root is left under a quarter where its neighbour could
-take it.
+**What it leaves.** The neighbour is still read at every touch of such a half: the write is saved and the read
+is not. To save the read the node would have to say it is a half already settled, or its smallness be weighed
+at a prefix the parent can give without the neighbour. Neither is taken until the count below, and the step's
+reading after it, say what the read costs: it is a page the store most often believes already, so a decode
+and a cut over two nodes, with no sum and no call.
 
-**How it is measured.** E2's entries a branch and its heights are read again after it, and the step, which
-pays this page wherever its puts land on such a half.
+**What closes it.** Counted on the simulated system, before the reading: over a thousand settled commits of
+one key, at keys of 8, 16 and 64 bytes, each writes exactly its path, the tree's height and the catalog's;
+and reads at most one page past its path at each level where it touched a small node, with how many commits
+of the thousand did so said beside it. At the leaves the tree is the old rule's, asserted equal over seeded
+runs, the old rule kept as the definition. At the branches, where a join also settled children across the old
+boundary, the shapes may differ, and how many branches differ in a seeded run is counted and said.
 
-**Traps.** A delete-heavy tree is the other side: the wider the band a node is left alone in, the emptier a
-tree that only shrinks may sit, down to a quarter full. That is the price of not writing a page twice, and
-design.md says so where it says how full a node is kept.
+**How it is measured.** The step, which pays the page wherever a put lands on such a half. E2's entries a
+branch are read once more after it to show they have not moved; the decision does not wait on it.
 
 ## The read path
 
