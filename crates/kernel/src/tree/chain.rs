@@ -8,6 +8,10 @@
 //! process follows the newest commit under the writer lock by reading back from its newest page, each page held to
 //! what the page after it names, to a page of exactly the commit it has the space of, and doing what each page after
 //! it says; reaching the chain's first page instead, it does all of it from nothing.
+//!
+//! What a commit changed is what the space kept of what changed as it changed (`Space::changed`), and not what is
+//! found by comparing the space with what the commit before said, which reads all of both. In a build that checks
+//! itself, the two are held to be the same at every commit.
 
 use alloc::collections::BTreeSet;
 use alloc::vec;
@@ -24,35 +28,33 @@ use super::{Db, Error, FULL};
 use crate::space::{Extent, Space};
 use crate::system::File;
 
-/// What a commit said of the file's space, and the chain it said it in.
+/// What a commit said of the file's space, and the chain it said it in. What it said is free and waits is what the
+/// space is with what changed since undone (`Space::as_said`).
 #[derive(Clone, Debug, Default)]
 pub(super) struct Said {
     /// The commit.
     pub(super) seq: Seq,
     /// How many pages had been given out.
     end: u64,
-    /// The free extents, in the order they lie in.
-    free: Vec<Extent>,
-    /// The waiting extents, in order of commit and then of place.
-    waiting: Vec<(u64, Extent)>,
     /// The dropped subtrees, in the order they were dropped.
     dropped: Vec<(u64, Child, u8)>,
     /// The chain's pages, its first first.
     pub(super) chain: Vec<Before>,
     /// How many of the chain's first pages are its whole: the change from nothing it began with.
     whole: usize,
+    /// What it said is free and waits, whole, in a build that checks itself: what what changed since is held to.
+    #[cfg(debug_assertions)]
+    lists: (Vec<Extent>, Vec<(u64, Extent)>),
 }
 
-/// What is so of the space now, as a commit would say it.
+/// What is so of the space now, as a commit would say it, whole.
 struct Now {
-    end: u64,
     free: Vec<Extent>,
     waiting: Vec<(u64, Extent)>,
-    dropped: Vec<(u64, Child, u8)>,
 }
 
 /// What changed from one saying of the space to another.
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq, Eq)]
 struct Diff {
     free_out: Vec<Extent>,
     free_in: Vec<Extent>,
@@ -92,14 +94,44 @@ fn which(&(commit, child, _): &(u64, Child, u8)) -> (u64, u64) {
     (commit, child.page.get())
 }
 
+/// The dropped subtrees in `before` and not in `after`, and those in `after` and not in `before`, each in its order.
+fn dropped_diff(
+    before: &[(u64, Child, u8)],
+    after: &[(u64, Child, u8)],
+) -> (Vec<(u64, Child, u8)>, Vec<(u64, Child, u8)>) {
+    let had: BTreeSet<(u64, u64)> = before.iter().map(which).collect();
+    let has: BTreeSet<(u64, u64)> = after.iter().map(which).collect();
+    let out = before.iter().filter(|dropped| !has.contains(&which(dropped))).copied().collect();
+    let into = after.iter().filter(|dropped| !had.contains(&which(dropped))).copied().collect();
+    (out, into)
+}
+
 impl Diff {
-    fn between(before: &Said, after: &Now) -> Diff {
-        let (free_out, free_in) = sorted_diff(&before.free, &after.free);
-        let (waiting_out, waiting_in) = sorted_diff(&before.waiting, &after.waiting);
-        let had: BTreeSet<(u64, u64)> = before.dropped.iter().map(which).collect();
-        let has: BTreeSet<(u64, u64)> = after.dropped.iter().map(which).collect();
-        let dropped_out = before.dropped.iter().filter(|dropped| !has.contains(&which(dropped))).copied().collect();
-        let dropped_in = after.dropped.iter().filter(|dropped| !had.contains(&which(dropped))).copied().collect();
+    /// What changed since `said`, as the space kept it as it changed.
+    fn since(said: &Said, space: &Space, dropped: &[(u64, Child, u8)]) -> Diff {
+        let changed = space.changed();
+        let (dropped_out, dropped_in) = dropped_diff(&said.dropped, dropped);
+        Diff {
+            free_out: changed.free_out.iter().copied().collect(),
+            free_in: changed.free_in.iter().copied().collect(),
+            waiting_out: changed.waiting_out.iter().copied().collect(),
+            waiting_in: changed.waiting_in.iter().copied().collect(),
+            dropped_out,
+            dropped_in,
+        }
+    }
+
+    /// All of the space, as a change from nothing.
+    fn whole(now: Now, dropped: &[(u64, Child, u8)]) -> Diff {
+        Diff { free_in: now.free, waiting_in: now.waiting, dropped_in: dropped.to_vec(), ..Diff::default() }
+    }
+
+    /// What changed from what `before` said to what is so `now`, found by comparing them whole.
+    #[cfg(debug_assertions)]
+    fn between(before: &Said, now: &Now, dropped: &[(u64, Child, u8)]) -> Diff {
+        let (free_out, free_in) = sorted_diff(&before.lists.0, &now.free);
+        let (waiting_out, waiting_in) = sorted_diff(&before.lists.1, &now.waiting);
+        let (dropped_out, dropped_in) = dropped_diff(&before.dropped, dropped);
         Diff { free_out, free_in, waiting_out, waiting_in, dropped_out, dropped_in }
     }
 
@@ -125,13 +157,20 @@ struct Building {
 }
 
 impl Building {
-    fn from(said: &Said) -> Building {
-        Building {
-            end: said.end,
-            free: said.free.iter().copied().collect(),
-            waiting: said.waiting.iter().copied().collect(),
-            dropped: said.dropped.clone(),
-        }
+    /// What `said` said, the space having kept what changed since.
+    fn from(said: &Said, space: &Space) -> Building {
+        let (free, waiting) = space.as_said();
+        #[cfg(debug_assertions)]
+        assert!(
+            free.iter().eq(&said.lists.0) && waiting.iter().eq(&said.lists.1),
+            "what the space was when it was said is what was said"
+        );
+        Building { end: said.end, free, waiting, dropped: said.dropped.clone() }
+    }
+
+    /// Nothing.
+    fn empty() -> Building {
+        Building { end: 0, free: BTreeSet::new(), waiting: BTreeSet::new(), dropped: Vec::new() }
     }
 
     /// Do what a page says: what leaves a list was in it, and what joins it was not, or the chain is not one.
@@ -166,8 +205,8 @@ impl Building {
     }
 
     /// What it comes to, held to what a commit's space is: its extents within the end, and the free ones none
-    /// touching another.
-    fn done(self, seq: Seq, chain: Vec<Before>, whole: usize) -> Result<Said, Malformed> {
+    /// touching another; and what it says is free and waits.
+    fn done(self, seq: Seq, chain: Vec<Before>, whole: usize) -> Result<Read, Malformed> {
         let mut after = 1;
         for &(first, pages) in &self.free {
             if first < after || first + pages > self.end {
@@ -178,25 +217,35 @@ impl Building {
         if self.waiting.iter().any(|&(_, (first, pages))| first + pages > self.end) {
             return Err(Malformed::Reserved);
         }
-        Ok(Said {
+        let (free, waiting): (Vec<Extent>, Vec<(u64, Extent)>) =
+            (self.free.into_iter().collect(), self.waiting.into_iter().collect());
+        let said = Said {
             seq,
             end: self.end,
-            free: self.free.into_iter().collect(),
-            waiting: self.waiting.into_iter().collect(),
             dropped: self.dropped,
             chain,
             whole,
-        })
+            #[cfg(debug_assertions)]
+            lists: (free.clone(), waiting.clone()),
+        };
+        Ok(Read { said, free, waiting })
     }
 }
 
+/// A commit's chain as it is read: what it said, and what it said is free and waits.
+struct Read {
+    said: Said,
+    free: Vec<Extent>,
+    waiting: Vec<(u64, Extent)>,
+}
+
 impl<F: File> Db<F> {
-    /// What is so of the space now, as a commit says it: what is leased is free by what a commit says, since its
-    /// lease is all that keeps it, and may end with no link.
+    /// What is so of the space now, as a commit says it, whole: what is leased is free by what a commit says, since
+    /// its lease is all that keeps it, and may end with no link.
     fn now(&self) -> Now {
         let mut waiting: Vec<(u64, Extent)> = self.space.queued().collect();
         waiting.sort_unstable();
-        Now { end: self.store.end(), free: self.space.free_and_out(), waiting, dropped: self.dropped.clone() }
+        Now { free: self.space.told().collect(), waiting }
     }
 
     /// Write what the commit `seq`, numbered `number`, changed of the file's space, after everything else it
@@ -212,6 +261,7 @@ impl<F: File> Db<F> {
         match written {
             Ok((spill, now)) => {
                 self.said = Some(now);
+                self.space.said();
                 Ok(spill)
             }
             Err(refused) => {
@@ -225,26 +275,34 @@ impl<F: File> Db<F> {
         let size = self.store.page_size();
         // The chain is begun again once its pages after its whole are as many as the whole was when it began.
         let again = said.is_none_or(|said| said.chain.len() - said.whole >= said.whole);
-        let nothing = Said::default();
         let from = match said {
-            Some(said) if !again => said,
+            Some(said) if !again => Some(said),
             Some(said) => {
                 // The chain before waits as any page a commit stops using: a checkpoint a recovery may go back to may
                 // name it.
                 for before in &said.chain {
                     self.space.queue(number, (before.page.get(), 1));
                 }
-                &nothing
+                None
             }
-            None => &nothing,
+            None => None,
         };
         let mut taken: Vec<u64> = Vec::new();
-        let (now, diff) = loop {
-            let now = self.now();
-            let diff = Diff::between(from, &now);
-            let needs = diff.change(now.end).pages(size);
+        let (end, diff) = loop {
+            let end = self.store.end();
+            let diff = match from {
+                Some(said) => Diff::since(said, &self.space, &self.dropped),
+                None => Diff::whole(self.now(), &self.dropped),
+            };
+            #[cfg(debug_assertions)]
+            assert_eq!(
+                diff,
+                Diff::between(from.unwrap_or(&Said::default()), &self.now(), &self.dropped),
+                "what the space kept of what changed is what comparing finds"
+            );
+            let needs = diff.change(end).pages(size);
             if taken.len() >= needs {
-                break (now, diff);
+                break (end, diff);
             }
             while taken.len() < needs {
                 let page = match self.space.take(1) {
@@ -258,7 +316,7 @@ impl<F: File> Db<F> {
             Some(said) if !again => said.chain.clone(),
             _ => Vec::new(),
         };
-        let mut left = Some(diff.change(now.end));
+        let mut left = Some(diff.change(end));
         let mut last = Vec::new();
         for page in taken {
             // Pages taken that the change does not fill say the end alone.
@@ -268,7 +326,7 @@ impl<F: File> Db<F> {
                     left = rest;
                     here
                 }
-                None => Change { end: now.end, ..Change::default() },
+                None => Change { end, ..Change::default() },
             };
             let mut bytes = vec![0; size];
             let checksum = space::write(&mut bytes, seq, chain.last().copied(), &part);
@@ -284,7 +342,18 @@ impl<F: File> Db<F> {
             Some(said) if !again => said.whole,
             _ => chain.len(),
         };
-        let said = Said { seq, end: now.end, free: now.free, waiting: now.waiting, dropped: now.dropped, chain, whole };
+        let said = Said {
+            seq,
+            end,
+            dropped: self.dropped.clone(),
+            chain,
+            whole,
+            #[cfg(debug_assertions)]
+            lists: {
+                let now = self.now();
+                (now.free, now.waiting)
+            },
+        };
         Ok((spill, said))
     }
 
@@ -318,10 +387,11 @@ impl<F: File> Db<F> {
     pub fn adopt_space(&mut self, spill: Spill) -> Result<(), Error> {
         let end = self.store.end();
         match self.read_chain(spill) {
-            Ok(said) => {
+            Ok(Read { said, free, waiting }) => {
                 let mut space = Space::new();
-                said.free.iter().for_each(|extent| space.give(*extent));
-                said.waiting.iter().for_each(|(commit, extent)| space.queue(*commit, *extent));
+                free.iter().for_each(|extent| space.give(*extent));
+                waiting.iter().for_each(|(commit, extent)| space.queue(*commit, *extent));
+                space.said();
                 self.store.given_out(said.end)?;
                 self.space = space;
                 self.dropped = said.dropped.clone();
@@ -337,7 +407,7 @@ impl<F: File> Db<F> {
 
     /// Read a commit's chain back from its newest page, to the newest page of the commit this process has the space
     /// of, or else to its first, and say what it comes to.
-    fn read_chain(&mut self, spill: Spill) -> Result<Said, Error> {
+    fn read_chain(&mut self, spill: Spill) -> Result<Read, Error> {
         let size = self.store.page_size() as u64;
         if spill.len == 0 || !spill.len.is_multiple_of(size) {
             return Err(Error::NotTheTree(Malformed::Reserved));
@@ -373,14 +443,16 @@ impl<F: File> Db<F> {
         }
         let Some((newest, _)) = read.first().map(|(this, bytes)| (*this, bytes)) else {
             // The commit this process has is the newest: nothing changed.
-            return Ok(self.said.clone().expect("it has one"));
+            let said = self.said.clone().expect("it has one");
+            let (free, waiting) = self.space.as_said();
+            return Ok(Read { said, free: free.into_iter().collect(), waiting: waiting.into_iter().collect() });
         };
         let (mut building, mut chain, whole) = match (stopped, &self.said) {
-            (true, Some(said)) => (Building::from(said), said.chain.clone(), said.whole),
+            (true, Some(said)) => (Building::from(said, &self.space), said.chain.clone(), said.whole),
             _ => {
                 let first = read.last().expect("a page was read").0.stamp;
                 let whole = read.iter().filter(|(this, _)| this.stamp == first).count();
-                (Building::from(&Said::default()), Vec::new(), whole)
+                (Building::empty(), Vec::new(), whole)
             }
         };
         for (this, bytes) in read.iter().rev() {
