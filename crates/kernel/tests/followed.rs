@@ -68,7 +68,7 @@ fn work(db: &mut Db<Sim>, c: u64) {
     let row = |n: u64| format!("row/{n:06}").into_bytes();
     let base = (c * 397) % 3_000;
     for n in 0..150 + (c * 31) % 300 {
-        let len = if (n + c) % 37 == 0 { 5_000 } else { 60 + (n * c) % 200 };
+        let len = if (n + c).is_multiple_of(37) { 5_000 } else { 60 + (n * c) % 200 };
         db.put(b"t", &row(base + n), &vec![c as u8; len as usize]).expect("a write is open");
     }
     for n in 0..(c * 13) % 120 {
