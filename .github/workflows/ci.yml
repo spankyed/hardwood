@@ -9,5 +9,5 @@ jobs:
       - run: rustup show
       - run: |
           set +e
-          cargo test -p hardwood-exemplars 2>&1 | grep -E "said nothing for|test result" | head -20
+          cargo test -p hardwood-exemplars --no-fail-fast 2>&1 | grep -E "Running|said nothing for|test result|^test .* (ok|FAILED)$" | head -120
         shell: bash
