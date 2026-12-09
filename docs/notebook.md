@@ -150,10 +150,13 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
 - **2026-12-06, the kernel's writer, from the pull request's text. #217: an open that says it restored after clean
   deaths.** An open looks only a bounded distance past where reading stopped. The next session's records can reach
   a later record a power loss kept, in 15 steps. A session's first write now zeros past its tail.
-- **2026-12-07, the kernel's writer, from the pull request's text. #229: the model found a hole in the change and
-  in the reviewer's fix for it.** In the model of stamps, with intervals not kept, which was what the kernel did,
-  "a yes is owed" breaks in 5 steps. Modelling the join found the change unsound as first pushed, and the
-  reviewer's fix alone unsound too.
+- **2026-12-07, the kernel's writer and the reviewer, from the pull request's text. #229, #230: a check, then a
+  fix, then a model, each finding the one before unsound.** First the reviewer's check of what a tree is owed
+  (#230) found a yes that nothing owes: with pages of few entries, settling joins two branches and the write cuts
+  them again where they met, so the first's interval moved though its keys had not. The reviewer's fix kept each
+  joined part's own interval. Then the join was modelled, and the model of stamps found both #229 as first pushed
+  and that fix alone unsound: a join written as one page kept the interval of the node joined into. With intervals
+  not kept, which was what the kernel did, "a yes is owed" breaks in 5 steps.
 - **2026-12-08, the kernel's writer, from the pull request's text. #237: an epoch's first commit was never
   synced.** A new liveness check in the model of epochs found that making a hold synced the epoch's record and not
   its first commit, so a number from a history lost whole was never answered. Two rules were added; 928,811
@@ -165,19 +168,25 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
 - **2026-12-02, the kernel's writer, from the pull request's text. #104: a test that never required what it was
   named for.** The first mutant run on the commit showed the test of a dying writer never required a whole record
   to count as a commit. The test now reads the journal itself.
-- **2026-12-03, the kernel's writer, from the pull request's text. #118, #120: a statement deleted by hand, and
-  every test passed.** The reviewer deleted one arm of the replay by hand and every test of the kernel passed. The
-  mutant tool deletes no statement, so its run could not have found it. A test with two power losses was added
-  that fails without the arm.
+- **2026-12-03, the kernel's writer and the reviewer, from the pull request's text. #118, #120: an arm no mutant
+  run could reach, deleted by hand, and every test passed.** The reviewer deleted the wildcard arm of the replay
+  that clears a transaction's parts, and every test of the kernel passed. The mutant tool deletes match arms but
+  never a wildcard one, since that leaves the match not exhaustive, so no run of it could have reached this. The
+  reviewer's test in #120 has two power losses: a writer dies at each call of a transaction of three records,
+  power is lost, recovery opens, a small commit follows, power is lost again, and recovery must find that commit
+  and none of the parts. It asserts that more than 10 of its runs left parts with no commit; 62 did.
 - **2026-12-03, the kernel's writer, from the pull request's text. #111: a surviving plant showed a flag was
   redundant, and wrong.** A plant that hid a forgotten process's slots by a flag survived. The flag said what the
   file's name already said, and said it wrongly once a restart brings the file back. It was removed.
 - **2026-12-04, the kernel's writer, from the pull request's text. #160: two tests that asserted nothing.**
   Survivors showed two tests asserted nothing and one rule was needless. A golden epoch record of 40 bytes would
   have passed while unreadable.
-- **2026-12-06, the kernel's writer, from the pull request's text. #220: a sync moved by hand, and four suites
-  passed.** The reviewer moved the sync of staged values before the write of what was spilled and four suites
-  passed. Two tests of power loss were added.
+- **2026-12-06, the kernel's writer and the reviewer, from the pull request's text. #220: syncs moved and deleted
+  by hand, and most suites passed.** The reviewer moved the sync of staged values before the write of what was
+  spilled, and four suites passed. A second plant moved a load's sync before its leaves and branches were written:
+  one suite caught it, and only through a load outside a write; two others passed. Deleting the sync of staged
+  values outright was caught only because the case of a failed sync then saw no sync to fail. The review asked for
+  cases of power loss in the suites that had passed.
 - **2026-12-07, the kernel's writer, from the pull request's text. #232: a check only a model can hold.** A check
   in the lock file's noting of a commit survives every suite without its comparison, since no call of the system
   lets a test stop the writer in the middle of publishing. Only the model of publishing holds it, at 12 steps.
