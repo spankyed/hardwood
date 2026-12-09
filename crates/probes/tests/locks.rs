@@ -47,13 +47,31 @@ fn let_go(file: File) {
 struct Holder {
     process: Child,
     says: BufReader<ChildStdout>,
-    hears: ChildStdin,
+    /// What it is sent; `None` once it is hung up on.
+    hears: Option<ChildStdin>,
+}
+
+/// A holder a check did not kill, because the check failed first, is killed and waited for as the check unwinds,
+/// and not left holding its lock on the runner. A child it started reads what the check sent it, and ends once
+/// that is closed with the rest.
+impl Drop for Holder {
+    fn drop(&mut self) {
+        if matches!(self.process.try_wait(), Ok(None)) {
+            let _ = self.process.kill();
+        }
+        let _ = self.process.wait();
+    }
 }
 
 impl Holder {
     /// Start the helper as `command` on the file at `path`, and wait until it says it holds the lock.
     fn start(command: &[&str], path: &Path) -> Holder {
         Holder::start_until(command, path, "held")
+    }
+
+    /// Close what it is sent: a helper that reads it ends at its end, and so does a child it started.
+    fn hang_up(&mut self) {
+        drop(self.hears.take());
     }
 
     /// Start the helper as `command` on the file at `path`, and wait until it says `ready`.
@@ -68,7 +86,7 @@ impl Holder {
             .expect("the other process starts");
         let says = BufReader::new(process.stdout.take().expect("its output is piped"));
         let hears = process.stdin.take().expect("its input is piped");
-        let mut holder = Holder { process, says, hears };
+        let mut holder = Holder { process, says, hears: Some(hears) };
         assert_eq!(holder.said(), ready);
         holder
     }
@@ -96,7 +114,8 @@ impl Holder {
 
     /// What it, or a child with its input and output, says to a line.
     fn answers(&mut self) -> String {
-        writeln!(self.hears, "are you there").and_then(|()| self.hears.flush()).expect("it is sent a line");
+        let hears = self.hears.as_mut().expect("it is not hung up on");
+        writeln!(hears, "are you there").and_then(|()| hears.flush()).expect("it is sent a line");
         self.said()
     }
 
@@ -167,8 +186,7 @@ fn a_child_that_inherited_the_descriptor_keeps_the_lock(name: &str) {
     assert!(holder.child_answers());
     assert!(!asked(try_lock(&ours)));
     // The child ends when nothing more can be sent to it, and the lock with it.
-    let Holder { hears, .. } = holder;
-    drop(hears);
+    holder.hang_up();
     given(&ours, Instant::now());
 }
 
@@ -319,9 +337,8 @@ fn a_lock_file_is_removed_under_processes_that_have_it_open(name: &str) -> Remov
         assert_eq!(mapper.answers(), "7");
         assert!(open(&path).metadata().is_ok());
         // With the map gone, and the file still open and locked by the other process, it is removed.
-        let Holder { mut process, hears, .. } = mapper;
-        drop(hears);
-        process.wait().expect("the mapping process ends");
+        mapper.hang_up();
+        mapper.process.wait().expect("the mapping process ends");
         std::fs::remove_file(&path).expect("the file is removed while another process has it open and locked");
         mapper = Holder::start_until(&["linger"], &path, "lingering");
     } else {
