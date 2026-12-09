@@ -290,7 +290,7 @@ pub struct Hold<S: System> {
     attached: u64,
     /// The commit this process's open came back to, if its recovery found a write cut short past the journal's tail.
     restored: Option<Seq>,
-    /// The store this process's readers share, and the attachment it was opened under: opened by the first read of
+    /// The store this hold's readers share, and the attachment it was opened under: opened by the first read of
     /// an attachment, and again by the first after the process attaches again, so that a reader of the attachment
     /// before reads its own and sets nothing in this one.
     reading: Option<(u64, Rc<Store<S::File>>)>,

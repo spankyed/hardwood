@@ -724,6 +724,26 @@ fn a_page_written_is_summed_again_however_it_was_believed() {
     assert_eq!(store.pages_read(), before + 1);
 }
 
+/// Pages written whole in a run, as a big value's are, are forgotten as a tree's page written is: a page believed
+/// and then written over by a run is held to its checksum again.
+#[test]
+fn a_page_written_over_by_a_run_is_summed_again_however_it_was_believed() {
+    let mut store = made();
+    store.take(2).expect("there is room");
+    let bytes = leaf(2, Seq::new(1, 2));
+    store.write(number(2), &bytes).expect("it was given out");
+    let read = |store: &Store<Sim>| store.page(&mut Kept::new(8), number(2), named(&bytes)).map(|page| page.to_vec());
+    assert_eq!(read(&store), Ok(bytes.clone()));
+    // A run over pages 1 and 2 whose second page is the leaf as it was, then written wrong under its header.
+    let mut run = vec![0; PAGE];
+    run.extend_from_slice(&bytes);
+    store.write_spilled(number(1), &run).expect("they were given out");
+    let mut wrong = bytes.clone();
+    wrong[PAGE - 1] ^= 1;
+    store.file_mut().write(u64::from(PAGE as u32) * 2, &wrong).expect("it is written");
+    assert!(matches!(read(&store), Err(Error::Damaged { .. })), "a page written in a run is held to its checksum");
+}
+
 /// A reading store answers a page the file no longer holds, cut short since its end was raised, as damage, which a
 /// reader's check after it decides, and poisons nothing.
 #[test]

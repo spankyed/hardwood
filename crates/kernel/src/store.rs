@@ -23,7 +23,7 @@
 //! **Damage poisons a writer's store, and no reading store.** The read answers [`Error::Damaged`] or
 //! [`Error::NotTheChild`]. In a store a tree is written through, every call after it answers [`Error::Poisoned`]:
 //! what the write builds next rests on what it read, and what is damaged is not written over, since the store writes
-//! nothing more. A store a process's readers share ([`Store::reading`]) is poisoned by nothing: a reader builds
+//! nothing more. A store a hold's readers share ([`Store::reading`]) is poisoned by nothing: a reader builds
 //! nothing, a page that fails its sum is never believed, and what is believed is of bytes summed whole, which stays
 //! so whatever the page holds later. So a damaged page refuses the reads that reach it and no others, and whether a
 //! reader is answered the damage or that it expired is its check's to say, after the read. It is the answer a fault
@@ -169,20 +169,20 @@ pub struct Store<F: File> {
     /// What was summed whole of each page, by runs of [`RUN`] pages, a run made when one of its pages is first
     /// summed: a store that believes nothing has eight bytes for each run, and one that believes a page sixteen more.
     believed: RefCell<Vec<Option<Box<[Belief; RUN]>>>>,
-    /// Whether the store is one a process's readers share: it poisons nothing, and its end follows the file.
+    /// Whether the store is one a hold's readers share: it poisons nothing, and its end follows the file.
     reading: bool,
     poisoned: AtomicBool,
     /// How many pages have been copied out of the file: a read that found the page kept in memory is not one.
     read: AtomicU64,
 }
 
-/// The store a tree reads through: its own, which a write goes through too, or one its process's readers share,
+/// The store a tree reads through: its own, which a write goes through too, or one its hold's readers share,
 /// which is only read.
 #[derive(Debug)]
 pub enum Access<F: File> {
     /// The tree's own.
     Own(Store<F>),
-    /// A reading store ([`Store::reading`]) the process's readers share.
+    /// A reading store ([`Store::reading`]) the hold's readers share.
     Shared(Rc<Store<F>>),
 }
 
@@ -193,20 +193,6 @@ impl<F: File> core::ops::Deref for Access<F> {
         match self {
             Access::Own(store) => store,
             Access::Shared(store) => store,
-        }
-    }
-}
-
-/// Only a store of the tree's own is changed through it.
-///
-/// # Panics
-///
-/// Asked of a store readers share: a tree over one is read and never written.
-impl<F: File> core::ops::DerefMut for Access<F> {
-    fn deref_mut(&mut self) -> &mut Store<F> {
-        match self {
-            Access::Own(store) => store,
-            Access::Shared(_) => panic!("a store a process's readers share is never written"),
         }
     }
 }
@@ -268,7 +254,7 @@ impl<F: File> Store<F> {
         Ok(Store::over(file, header, room, room))
     }
 
-    /// Open the database a file holds as a store a process's readers share, for as long as the process is attached:
+    /// Open the database a file holds as a store a hold's readers share, for as long as the process is attached:
     /// it is read and never written, damage poisons nothing of it, and its end follows the file.
     ///
     /// # Errors
@@ -278,7 +264,7 @@ impl<F: File> Store<F> {
         Ok(Store { reading: true, ..Store::open(file)? })
     }
 
-    /// Whether this is a store a process's readers share.
+    /// Whether this is a store a hold's readers share.
     #[must_use]
     pub fn is_reading(&self) -> bool {
         self.reading
@@ -571,9 +557,10 @@ impl<F: File> Store<F> {
         }
         let at = self.within(page, 1)?;
         self.room_for(page.get() + 1)?;
-        self.file.write(at, bytes)?;
-        // What is read back is held to its checksum again: it is the file that is believed, not what was meant.
+        // What is read back is held to its checksum again: it is the file that is believed, not what was meant. It
+        // is forgotten before the write, so that a write refused part-way leaves nothing believed of the page either.
         self.believe(page.get(), NOTHING);
+        self.file.write(at, bytes)?;
         Ok(())
     }
     /// Write bytes that lie in pages of their own, from `first` on: a big value, or the rest of a long key. What
@@ -600,7 +587,10 @@ impl<F: File> Store<F> {
     pub fn fill(&mut self, first: PageNumber, bytes: &[u8]) -> Result<(), Error> {
         self.live()?;
         let page = self.page_size();
-        let at = self.within(first, (bytes.len() as u64).div_ceil(page as u64))?;
+        let pages = (bytes.len() as u64).div_ceil(page as u64);
+        let at = self.within(first, pages)?;
+        // As for a page of a tree: what was believed of each page written is forgotten, before the write.
+        (first.get()..first.get() + pages).for_each(|number| self.believe(number, NOTHING));
         let whole = bytes.len() - bytes.len() % page;
         if whole > 0 {
             self.file.write(at, &bytes[..whole])?;

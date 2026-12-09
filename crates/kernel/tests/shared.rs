@@ -1,4 +1,4 @@
-//! A process's readers share one store, opened by the first read of an attachment: a second snapshot opens no data
+//! A hold's readers share one store, opened by the first read of an attachment: a second snapshot opens no data
 //! file, and one after the process attaches again opens a store of its own. The store's end follows the file, so a
 //! reader of a commit that grew the file reads it. A page that is damaged refuses the reads that reach it and no
 //! others. And what the store believes of a page is what it summed there: a page written wrong where a number was
@@ -76,7 +76,7 @@ fn a_second_snapshot_opens_no_data_file_and_one_after_the_process_attaches_again
     rewrite(&mut hold, b"a", 1);
     let made = opened.get();
     let mut first = hold.read().expect("it starts");
-    assert_eq!(opened.get(), made + 1, "the first read opens the store its process's readers share");
+    assert_eq!(opened.get(), made + 1, "the first read opens the store its hold's readers share");
     let mut second = hold.read().expect("it starts");
     rewrite(&mut hold, b"a", 2);
     let mut third = hold.read().expect("it starts");
@@ -163,4 +163,33 @@ fn a_page_written_wrong_where_a_believed_number_was_used_again_is_summed_and_ref
     let mut reader = hold.read().expect("it starts");
     let answer = get(&mut reader, b"a");
     assert!(damaged(&answer), "commit {n}'s leaf at page {page}, written wrong, is summed: {answer:?}");
+}
+
+/// A reader's tree reads through the store its hold's readers share, which is never written: a write begun in it, a
+/// put, a commit, a follow to another commit and a space adopted are refused, and nothing panics. The reader reads on.
+#[test]
+fn a_readers_tree_refuses_what_would_write_its_store_and_reads_on() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    rewrite(&mut hold, b"a", 1);
+    // What the newest commit says of the space, as its writer has it: a reader's tree has none of its own.
+    let (_, space) = hold.transact(|db| db.space_of(At::Newest)).expect("it is committed");
+    let space = space.expect("a commit says what the space is");
+    let mut reader = hold.read().expect("it starts");
+    let refused = reader.read(|db| {
+        let seq = db.seq(At::Newest).expect("it is there");
+        let root = db.root(At::Newest).expect("it is there").map(|root| (root.child, root.height));
+        Ok([
+            db.begin(),
+            db.begin_as(seq),
+            db.put(b"a", &[0], b"x").map(|_| ()),
+            db.commit().map(|_| ()),
+            db.follow(seq, root, Some(space)),
+            db.adopt_space(space),
+        ])
+    });
+    let reading = Err(tree::Error::Reading);
+    let no_write = Err(tree::Error::NoWrite);
+    assert_eq!(refused, Ok([reading, reading, no_write, no_write, reading, reading]));
+    assert_eq!(get(&mut reader, b"a"), Ok(Some(value(1))));
 }
