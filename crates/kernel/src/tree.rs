@@ -3109,7 +3109,7 @@ impl<F: File> Db<F> {
         };
         let bytes = self.store.page(&mut self.kept, page, None)?;
         let seq = page::Header::read(&bytes)?.stamp;
-        let checksum = page::checksum(&bytes)?;
+        let checksum = page::checksum_by(&bytes, |before, input| self.store.file().crc32c(before, input))?;
         let child = Child { page, checksum, stamp: seq, interval: seq, count: 0, hash: [0; 16] };
         // What a parent would say of it, but for the count and the hash, which are of what is under it.
         let node = self.load(&child, height)?;

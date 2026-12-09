@@ -96,9 +96,18 @@ impl Header {
 ///
 /// [`Malformed::TooShort`] if `page` is shorter than a header.
 pub fn checksum(page: &[u8]) -> Result<u32, Malformed> {
+    checksum_by(page, crc32c)
+}
+
+/// [`checksum`], with CRC32C taken by `sum`: a function that gives what [`crc32c`] gives, on every input.
+///
+/// # Errors
+///
+/// As [`checksum`].
+pub fn checksum_by(page: &[u8], sum: impl Fn(u32, &[u8]) -> u32) -> Result<u32, Malformed> {
     first::<{ Header::BYTES }>(page)?;
-    let before = crc32c(0, &page[..4]);
-    Ok(crc32c(crc32c(before, &[0; 4]), &page[8..]))
+    let before = sum(0, &page[..4]);
+    Ok(sum(sum(before, &[0; 4]), &page[8..]))
 }
 
 /// Give `page` its checksum. It is the last thing done to a page before it is written.
@@ -118,7 +127,16 @@ pub fn seal(page: &mut [u8]) -> Result<u32, Malformed> {
 ///
 /// A checksum that is not the bytes', before anything the bytes say is believed; then as [`Header::read`].
 pub fn check(page: &[u8]) -> Result<Header, Malformed> {
-    let computed = checksum(page)?;
+    check_by(page, crc32c)
+}
+
+/// [`check`], with CRC32C taken by `sum`: a function that gives what [`crc32c`] gives, on every input.
+///
+/// # Errors
+///
+/// As [`check`].
+pub fn check_by(page: &[u8], sum: impl Fn(u32, &[u8]) -> u32) -> Result<Header, Malformed> {
+    let computed = checksum_by(page, sum)?;
     let carried = u32_at(page, 4);
     if carried != computed {
         return Err(Malformed::Checksum { carried, computed });
