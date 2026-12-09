@@ -1,13 +1,15 @@
 # The notebook
 
 What happened while this was built that no other file keeps: what was found and how, what a check caught, what
-was believed and turned out wrong, and how the work itself was done. It is kept for whoever writes this up.
+review changed, what was believed and turned out wrong, and how the work itself was done. It is kept for whoever writes this up.
 [plan.md](plan.md) has what was decided and why, [not-building.md](not-building.md) what was cut,
 [claims.md](claims.md) what is held and by what, and `records/` the readings. None of that is said again here.
 
 **How it is kept.**
 
 - Entries are added and never rewritten. One that turns out wrong gets an entry that says so, with its date.
+- An entry written later from a pull request's own text says so, and carries the pull request's date. Those
+  here are a third or so of what the 151 merged pull requests on the kernel hold.
 - An entry is dated, says who wrote it (the kernel's writer, the reviewer, the measurer, or the user), is a few
   sentences, and names the pull request, the run or the record it is about.
 - The change that lands a piece adds its entry: what it was before, what it is after, what was not expected.
@@ -115,6 +117,99 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   chain pages taken singly from the smallest free extents, so the chain does not grow the map it records; a
   bump of the format's version with golden bytes; and checks in the walk for a page both in the chain and
   free, and for the chain's bound.
+- **2026-12-01, the kernel's writer, from the pull request's text. #2: the first models found the design wrong or
+  silent in eight places.** Two durable roots were kept in step by the order of syncs, and a replay chose where
+  pages go again. The journal became the only root. The check after found a segment's creation, unsynced, modelled
+  only as gone: two made at once can leave the second without the first, and the open is refused in 4 steps.
+- **2026-12-01, the kernel's writer, from the pull request's text. #11: one lock for who is alive lets an opener
+  join a database nobody recovered.** In the session's model: one liveness lock asked for exclusively, with a dead
+  process's locks let go late and in any order, in 11 steps. Each process now holds a lock of its own and the
+  asker tries each one shared.
+- **2026-12-01, the kernel's writer, from the pull request's text. #32: a recovery published an undurable commit
+  as durable.** The journal's model in parts. The reader's gate had read a ghost value; with that fixed, a
+  recovery that read a checkpoint's record from the page cache published a commit that was not durable. Without
+  the rule that a checkpoint's record is of a durable commit, "what is published as durable is on disk" breaks in
+  12 steps.
+- **2026-12-02, the kernel's writer, from the pull request's text. #90: a torn checkpoint record was never
+  visited.** A checkpoint's append was one step in the model. Made several, a torn record is reached in four. With
+  two rules both off (checkpoints tried by commit, the checkpoint's tree verified) recovery starts from a
+  checkpoint whose pages were used again, in 34 steps; either rule alone holds.
+- **2026-12-02, the kernel's writer, from the pull request's text. #92, #94: durability is not a comparison with
+  the durable number.** In the model of epochs, without an answer given by its epoch's end, a lost number is
+  answered durable in 7 steps. Treating the epoch's record as the epoch's commit gave a number out twice in 8, so
+  the epoch's record numbers nothing.
+- **2026-12-02, the kernel's writer, from the pull request's text. #99, #101: the order the writer's words are
+  stored in.** The catalog's root stored after the number, or loaded with it, each breaks reclamation in 17 steps.
+  Publishing needs a switch between two copies of the writer's words: the root stored before the switch breaks in
+  14, and one copy written in place in 6.
+- **2026-12-02, the kernel's writer, from the pull request's text. #105: a liveness check that passed for
+  nothing.** A stretch appended by a process that died before syncing is vouched for by nobody, and the durable
+  number stops for ever, a loop of 9 steps. The first check of it said "eventually", which the start state met; it
+  passed until it was made "leads to".
+- **2026-12-06, the kernel's writer, from the pull request's text. #217: an open that says it restored after clean
+  deaths.** An open looks only a bounded distance past where reading stopped. The next session's records can reach
+  a later record a power loss kept, in 15 steps. A session's first write now zeros past its tail.
+- **2026-12-07, the kernel's writer, from the pull request's text. #229: the model found a hole in the change and
+  in the reviewer's fix for it.** In the model of stamps, with intervals not kept, which was what the kernel did,
+  "a yes is owed" breaks in 5 steps. Modelling the join found the change unsound as first pushed, and the
+  reviewer's fix alone unsound too.
+- **2026-12-08, the kernel's writer, from the pull request's text. #237: an epoch's first commit was never
+  synced.** A new liveness check in the model of epochs found that making a hold synced the epoch's record and not
+  its first commit, so a number from a history lost whole was never answered. Two rules were added; 928,811
+  states.
+- **2026-12-01, the kernel's writer, from the pull request's text. #83: survivors that were code nobody needed,
+  and one that was a cost.** The first whole mutant run left about 25 mutants alive in redundant code, which was
+  removed. One showed a cost: an emptied branch kept its weight, so its neighbour was written again to join
+  nothing, and that had made the test of a page giving way test something else.
+- **2026-12-02, the kernel's writer, from the pull request's text. #104: a test that never required what it was
+  named for.** The first mutant run on the commit showed the test of a dying writer never required a whole record
+  to count as a commit. The test now reads the journal itself.
+- **2026-12-03, the kernel's writer, from the pull request's text. #118, #120: a statement deleted by hand, and
+  every test passed.** The reviewer deleted one arm of the replay by hand and every test of the kernel passed. The
+  mutant tool deletes no statement, so its run could not have found it. A test with two power losses was added
+  that fails without the arm.
+- **2026-12-03, the kernel's writer, from the pull request's text. #111: a surviving plant showed a flag was
+  redundant, and wrong.** A plant that hid a forgotten process's slots by a flag survived. The flag said what the
+  file's name already said, and said it wrongly once a restart brings the file back. It was removed.
+- **2026-12-04, the kernel's writer, from the pull request's text. #160: two tests that asserted nothing.**
+  Survivors showed two tests asserted nothing and one rule was needless. A golden epoch record of 40 bytes would
+  have passed while unreadable.
+- **2026-12-06, the kernel's writer, from the pull request's text. #220: a sync moved by hand, and four suites
+  passed.** The reviewer moved the sync of staged values before the write of what was spilled and four suites
+  passed. Two tests of power loss were added.
+- **2026-12-07, the kernel's writer, from the pull request's text. #232: a check only a model can hold.** A check
+  in the lock file's noting of a commit survives every suite without its comparison, since no call of the system
+  lets a test stop the writer in the middle of publishing. Only the model of publishing holds it, at 12 steps.
+- **2026-12-08, the kernel's writer, from the pull request's text. #248: mutants of a model.** A mutant run over
+  the models found a survivor in the model of staging. None of its three sets of bounds reached a sync failing
+  while a write holds the writer, so a fourth set was added.
+
+## What review changed
+
+- **2026-12-01, the kernel's writer, from the pull request's text. #14: a lock a dead asker can leave behind.**
+  The asker's shared lock was modelled as one a dead asker can leave, which the writer had argued away. It can
+  keep a process waiting on its own file used again, so each open now makes a new file.
+- **2026-12-01, the kernel's writer, from the pull request's text. #24: what matters is the flag, not the
+  generation.** After #20's review a read also ends by checking the poison flag. Raising the generation before
+  recovery then stopped mattering; keeping the flag until recovery ends is what matters, so the generation is
+  raised as recovery ends.
+- **2026-12-01, the kernel's writer, from the pull request's text. #79: the first fix for a starved reader broke
+  the file's bound.** A starting reader starved by commits was first fixed by never expiring a slot it was given,
+  which broke bounded growth of the file. A given slot now has a lease of its own.
+- **2026-12-02, the kernel's writer, from the pull request's text. #92: kept is not on the medium.** A failed sync
+  on Linux marks pages clean that it never wrote. An epoch's end is believed only once its epoch commit is
+  durable, and an answer of "lost" was added to durable.
+- **2026-12-02, the kernel's writer, from the pull request's text. #101: the checkpointer read outside the lock.**
+  It read the writer's copies outside the writer lock, where a later commit could write over them. It now notes
+  them under the lock.
+- **2026-12-03, the kernel's writer, from the pull request's text. #135: the feed's cap could trim the
+  fall-back.** It could trim the segment of the checkpoint before the newest. It is clamped below it.
+- **2026-12-06, the kernel's writer, from the pull request's text. #216: two things called unsynced.** With a
+  failed sync allowed to mark clean any page the system held dirty, "unsynced" turned out to mean both pages held
+  dirty and pages a lying sync left off the medium. The simulated system gained a mask for the second.
+- **2026-12-07, the kernel's writer, from the pull request's text. #228: the code had drifted from its model.**
+  Passing over the catalog root's interval was unsound, and the same hole was in every tree on master: all 225
+  deleted keys asked of a tree of three levels answered unchanged.
 
 ## What was believed and was wrong
 
@@ -163,6 +258,32 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
 - **2026-12-09, the reviewer. "Show the size bound failing on master first."** On master before #252 and #253
   the door's journal fills a runner's disk at full scale before any size is read (#255). The before is the
   figures at a fifth of the scale.
+- **2026-12-01, the kernel's writer, from the pull request's text. #8: which checkpoint's pages a recovery
+  keeps.** Recovery kept pages from the checkpoint before the one it started from, which is wrong after a fall
+  back. It now counts every checkpoint the journal records.
+- **2026-12-01, the kernel's writer, from the pull request's text. #11, #156: "a lock goes when its holder
+  dies."** It does not while children being started hold copies of its descriptors. Later, a directory closed
+  files without unlocking them, so an open could join a closed process's session.
+- **2026-12-02, the kernel's writer, from the pull request's text. #103, #104: "free space kept in one process's
+  memory is enough."** Not once any process writes. A commit that freed what it stopped using wrote over its own
+  freed page and died. A test that kills the writer at each of 76 calls found it.
+- **2026-12-02, the kernel's writer, from the pull request's text. #109: "nothing need be held before a second
+  checkpoint."** The change said so and the review agreed. The test of a fall back showed the first checkpoint's
+  tree must be whole from the moment it is taken.
+- **2026-12-03, the kernel's writer, from the pull request's text. #112: the epoch's record synced outside the
+  writer lock.** The design had it so, which let a second writer append the epoch's commit first. A crash right
+  after left a journal naming a data file that was not there.
+- **2026-12-03, the kernel's writer, from the pull request's text. #140: "the store's count of pages is the file's
+  length."** Another process's spill can grow the file. One process alone never sees it.
+- **2026-12-03, the kernel's writer, from the pull request's text. #141, #146: "the newest segment is never
+  trimmed."** #141 said so. #146 corrected it: the newest segment of a listing can be, so an open lists the
+  segments again.
+- **2026-12-04, the kernel's writer, from the pull request's text. #154, #160: commits answered durable, and
+  gone.** Pages a dead process wrote could fail to be written back with nobody living told. Asking whether a
+  refused checkpoint record can hide a good checkpoint found six faults.
+- **2026-12-08, the kernel's writer, from the pull request's text. #232, #237: the durable number read after the
+  lock was let go.** So a lost number could be answered durable. And after a reopen that recovered, a wait for
+  durability answered "not yet" until something wrote.
 
 ## How the work was done
 
