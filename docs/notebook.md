@@ -77,7 +77,10 @@ whoever writes this up.
   path (a node beside a fuller one is evened out once, which is the half rule working). Two lines written on the
   way were taken out again because no tree reached them: a join left alone also where the cut would only move the
   split to one no more even, which nothing in thirty-six shapes of tree ever met, and two branches joined anyway
-  where a page at their edge was small, which would read and write the two again to cut them back.
+  where a page at their edge was small, which would read and write the two again to cut them back. The property
+  first asked for, that a join leaves no page it writes small, was false of rebalances: a large row where the
+  cut falls, or a half's longer prefix, leaves one under half. What tells the waste is what the join writes: the
+  pages it read, cut where they met, which is now asserted of every node joins made, as it finally stands.
 
 ## What a check caught
 
