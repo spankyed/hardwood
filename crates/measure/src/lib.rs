@@ -11,6 +11,8 @@
 
 pub mod conditions;
 #[cfg(unix)]
+pub mod door;
+#[cfg(unix)]
 pub mod elmdb_v2;
 pub mod layout;
 #[cfg(unix)]

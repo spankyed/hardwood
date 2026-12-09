@@ -309,6 +309,52 @@ fn stored(document: &BTreeMap<&[u8], Vec<u32>>) -> Vec<u8> {
     bytes
 }
 
+/// What [`Act::Pack`] puts: `head`, then `body`, compressed at zstd level 1 if it is `from` bytes or more, and
+/// `framed`, its length before it where it is compressed and the body as it is where compressing does not shrink it.
+///
+/// # Errors
+///
+/// What zstd refused.
+pub fn packed(head: &[u8], body: &[u8], from: usize, framed: bool) -> io::Result<Vec<u8>> {
+    let mut value = head.to_vec();
+    if body.len() >= from {
+        let packed = zstd::bulk::compress(body, 1)?;
+        if !framed {
+            value.extend_from_slice(&packed);
+        } else if packed.len() + 4 < body.len() || from == 0 {
+            value.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            value.extend_from_slice(&packed);
+        } else {
+            value.extend_from_slice(body);
+        }
+    } else {
+        value.extend_from_slice(body);
+    }
+    Ok(value)
+}
+
+/// What [`Act::Unpack`] does with what it found: one byte, the length the field has, and the field at zstd level 1,
+/// which is what [`Act::Pack`] puts for one, decompressed.
+///
+/// # Errors
+///
+/// What zstd refused.
+pub fn unpacked(held: &[u8]) -> io::Result<()> {
+    match held {
+        [_, a, b, c, d, packed @ ..] => {
+            let len = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+            zstd::bulk::decompress(packed, len).map(|_| ())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The name a database has in the environment, which a reading of the door names its tree by.
+#[must_use]
+pub fn name(db: Db) -> &'static CStr {
+    DATABASES.iter().find(|(held, ..)| *held == db).expect("every database is named").1
+}
+
 /// A put of `bytes` bytes, or a delete where nothing is left to put.
 fn put_or_delete(db: Db, key: Vec<u8>, bytes: Option<usize>) -> Act {
     match bytes {
@@ -412,35 +458,11 @@ impl<'env> ElmdbV2<'env> {
             Act::Child => writing.child(),
             Act::CommitChild => writing.commit_child(),
             Act::Get(db, key) => writing.get(self.database(*db), key).map(|_| ()),
-            Act::Unpack(db, key) => {
-                // One byte, the length the field has, and the field at zstd level 1: what `Pack` puts for one.
-                let unpacked = writing.read(self.database(*db), key, |held| match held {
-                    [_, a, b, c, d, packed @ ..] => {
-                        let len = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
-                        zstd::bulk::decompress(packed, len).map(|_| ())
-                    }
-                    _ => Ok(()),
-                })?;
-                unpacked.unwrap_or(Ok(()))
-            }
+            Act::Unpack(db, key) => writing.read(self.database(*db), key, unpacked)?.unwrap_or(Ok(())),
             Act::Put(db, key, value) => writing.put(self.database(*db), key, value),
             Act::PutIfAbsent(db, key, value) => writing.put_if_absent(self.database(*db), key, value).map(|_| ()),
             Act::Pack { db, key, head, body, from, framed } => {
-                let mut value = head.clone();
-                if body.len() >= *from {
-                    let packed = zstd::bulk::compress(body, 1)?;
-                    if !*framed {
-                        value.extend_from_slice(&packed);
-                    } else if packed.len() + 4 < body.len() || *from == 0 {
-                        value.extend_from_slice(&(body.len() as u32).to_be_bytes());
-                        value.extend_from_slice(&packed);
-                    } else {
-                        value.extend_from_slice(body);
-                    }
-                } else {
-                    value.extend_from_slice(body);
-                }
-                writing.put(self.database(*db), key, &value)
+                writing.put(self.database(*db), key, &packed(head, body, *from, *framed)?)
             }
             Act::Delete(db, key) => writing.delete(self.database(*db), key).map(|_| ()),
             Act::Walk(db, prefix) => writing.walk(self.database(*db), prefix).map(|_| ()),

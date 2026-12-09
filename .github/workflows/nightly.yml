@@ -65,18 +65,39 @@ jobs:
   # for what they are built on, and so that it stays so. The kernel's own tests are run and those in
   # `crates/kernel/tests` are not, and the reference is not run at all: it is safe code over the standard
   # library's map, and under Miri its tests ran past two and a half hours, as the kernel's would.
+  # Side by side: the format and the simulated file a runner each, and the kernel's own tests shared among six by
+  # nextest, which runs each test as a process of its own, since in one they took past four hours under Miri. A run
+  # waits for the slowest runner, and says which tests its time went to.
   miri:
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - "-p hardwood-format"
+          - "-p hardwood-sim"
+          - "-p hardwood-kernel --lib --partition count:1/6"
+          - "-p hardwood-kernel --lib --partition count:2/6"
+          - "-p hardwood-kernel --lib --partition count:3/6"
+          - "-p hardwood-kernel --lib --partition count:4/6"
+          - "-p hardwood-kernel --lib --partition count:5/6"
+          - "-p hardwood-kernel --lib --partition count:6/6"
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - id: tools
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-mutants
+            ~/.cargo/bin/cargo-nextest
+          key: mutants-tools-${{ runner.os }}-cargo-mutants-27.1.0-cargo-nextest-0.9.148
+      - if: steps.tools.outputs.cache-hit != 'true'
+        run: cargo install cargo-nextest --version 0.9.148 --locked
       - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri
-      # A step each, so that a night says which crate its time went to.
-      - run: cargo "+$NIGHTLY" miri test -p hardwood-format
-      - run: cargo "+$NIGHTLY" miri test -p hardwood-sim
-      - run: cargo "+$NIGHTLY" miri test -p hardwood-kernel --lib
+      - run: cargo "+$NIGHTLY" miri nextest run --no-fail-fast ${{ matrix.tests }}
 
   # The crates that may hold `unsafe` (`xtask/src/layers.rs`), their tests run under AddressSanitizer.
   sanitizers:
@@ -104,7 +125,9 @@ jobs:
   # and the kernel's first, the harness's after, and everything stopped at the first that fails. 2,592 mutants in
   # sixteen shards ran past their limit on 2026-12-04 with 1,422 tested, when the tests were run a binary at a time
   # and took 560 seconds unmutated; a mutant caught by a test of the kernel waited out every binary before it. More
-  # shards than run at once wait their turn.
+  # shards than run at once wait their turn. Mutants are dealt to shards in turn (`--sharding round-robin`), not in
+  # runs of the list: on 2026-12-07 shard 29 of 48 was given 71 of the store's mutants in a row, most let stand and
+  # each costing every test, about eleven minutes, and ran past its limit with 15 tested.
   mutants:
     strategy:
       fail-fast: false
@@ -135,11 +158,16 @@ jobs:
             ~/.cargo/bin/cargo-mutants
             ~/.cargo/bin/cargo-nextest
           key: mutants-tools-${{ runner.os }}-cargo-mutants-27.1.0-cargo-nextest-0.9.148
-      # Each test binary is run with its heap held to 8 GiB (`ulimit -d`, which on Linux counts what a process
-      # allocates and not a file it maps, so LMDB's map of 16 GiB is not counted). A mutant that allocates
-      # without end then fails its tests, where in the first run it took the runner down with it.
+      # Each test binary is run with its heap held (`ulimit -d`, which on Linux counts what a process allocates
+      # and not a file it maps, so LMDB's map of 16 GiB is not counted) to three quarters of the runner's memory
+      # shared among the tests nextest runs at once, one to a CPU. A mutant that allocates without end then fails
+      # its tests, where it took the runner down with it: in the first run, and twice on 2026-12-04 under a cap of
+      # 8 GiB each, which four tests at once on a runner of 16 GiB can pass together. A mutant of `begin_read`
+      # that finds no slot free is one: it has the simulator make a block of slots without end.
       - run: |
-          printf '#!/bin/sh\nulimit -d 8388608\nexec "$@"\n' > "$RUNNER_TEMP/capped"
+          cap=$(( $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) * 3 / 4 / $(nproc) ))
+          echo "each test's heap is held to $cap KiB"
+          printf '#!/bin/sh\nulimit -d %s\nexec "$@"\n' "$cap" > "$RUNNER_TEMP/capped"
           chmod +x "$RUNNER_TEMP/capped"
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$RUNNER_TEMP/capped" >> "$GITHUB_ENV"
       - name: mutants
@@ -157,7 +185,7 @@ jobs:
           set +e
           cargo mutants --package hardwood-format --package hardwood-kernel \
             --test-package hardwood-format --test-package hardwood-kernel --test-package hardwood-checks \
-            --test-tool nextest --shard ${{ matrix.shard }}/48 --timeout 600 --no-shuffle
+            --test-tool nextest --shard ${{ matrix.shard }}/48 --sharding round-robin --timeout 600 --no-shuffle
           code=$?
           echo "--- missed"
           cat mutants.out/missed.txt

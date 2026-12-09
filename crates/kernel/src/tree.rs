@@ -4340,6 +4340,10 @@ mod tests {
     }
 
     /// A tree of three levels or more, of keys 0 to 2000, and the separator of its root's second entry.
+    ///
+    /// The tests built on a tree this size, or on the taller ones below, are not run under Miri, each of them one to
+    /// several hours there. What Miri looks at is unsafe code, and the kernel and the format hold none: under these
+    /// tests it is the standard library's, under the same calls the tests of smaller trees make.
     fn three_levels() -> (Db<Memory>, Bytes) {
         let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
         db.begin().expect("it begins");
@@ -4539,6 +4543,57 @@ mod tests {
         assert!(unchanged > 100, "{unchanged} of 141 kept their interval");
     }
 
+    /// A commit refused after it joined, the write going on: the root's third entry made small and joined into the
+    /// second, the second's part then made small too, and the first entry cut out whole before them, and committed.
+    /// The joined node comes to cover the keys cut, under its first part, and is written again cut where the two met:
+    /// the keys cut have changed, and the third's keys, which the cut did not reach, have not.
+    #[test]
+    #[cfg_attr(miri, ignore = "minutes under Miri, for the size of its tree: see `three_levels`")]
+    fn a_join_a_refused_commit_left_has_changed_the_keys_of_the_first_entry_cut_out_before_it() {
+        let armed = Rc::new(core::cell::Cell::new(false));
+        let file = Refusing { file: Memory::default(), armed: armed.clone() };
+        let mut db = Db::create(file, 4096, *b"a database's own").expect("it is made");
+        db.begin().expect("it begins");
+        for key in 0..2000_u32 {
+            db.put(b"t", &key.to_be_bytes(), &[7; 1000]).expect("it is put");
+        }
+        db.commit().expect("it is committed");
+        let newest = db.commits[db.commits.len() - 1];
+        let tree = db.committed(newest, b"t").expect("it is read").expect("it is there");
+        let Some(Node::Page(root)) = tree.root else { panic!("a tree committed is a page") };
+        let (entries, _) = entries_of(&mut db, &root.child, tree.height);
+        let at = |nth: usize| u32::from_be_bytes(entries[nth].0[..].try_into().expect("a key is four bytes"));
+        let (second, third, fourth) = (at(1), at(2), at(3));
+        // The third is joined into the second only if the second is not small when the commit is refused, and they
+        // are cut where they met only for what is left of each, found by a search over both: a tree of another shape
+        // is another case.
+        assert_eq!((second, third, fourth), (276, 560, 844), "the shape the case was found in");
+        let range = |from: u32, to: u32| {
+            (Bound::Included(from.to_be_bytes().to_vec()), Bound::Excluded(to.to_be_bytes().to_vec()))
+        };
+        db.begin().expect("it begins");
+        assert!(db.delete_range(b"t", &range(third + 140, fourth)).expect("it is deleted") > 0);
+        armed.set(true);
+        assert!(db.commit().is_err(), "the commit is refused, after it joined");
+        armed.set(false);
+        assert!(db.delete_range(b"t", &range(second + 144, third)).expect("it is deleted") > 0);
+        let first = (Bound::Unbounded, Bound::Excluded(second.to_be_bytes().to_vec()));
+        assert!(db.delete_range(b"t", &first).expect("it is deleted") > 0);
+        db.commit().expect("it is committed");
+        let mut changed = |key: u32| {
+            let one = (Bound::Included(key.to_be_bytes().to_vec()), Bound::Included(key.to_be_bytes().to_vec()));
+            db.changed_since(At::Newest, b"t", &one, newest.seq)
+        };
+        for key in 0..second {
+            assert_eq!(changed(key), Ok(true), "{key}");
+        }
+        // Only the part they came to has its interval cleared: the third's, which the cut did not reach, keeps its
+        // own, and most of its keys are answered unchanged once it is written again as a page of its own. Clearing
+        // the other part's answers them changed.
+        let unchanged = (third..third + 140).filter(|key| changed(*key) == Ok(false)).count();
+        assert!(unchanged > 100, "{unchanged} of 140 kept their interval");
+    }
+
     /// How many keys of `three_levels` lie under its root's first entry, before `second`.
     fn under_first(second: &[u8]) -> u32 {
         (0..2000_u32).take_while(|key| key.to_be_bytes()[..] < *second).count() as u32
@@ -4617,6 +4672,7 @@ mod tests {
     /// A branch whose first child comes to hold nothing, and whose next child is a branch it keeps as a page: that one is
     /// written again with the branch's fence for its first separator, which is what a branch's first separator is.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_branch_that_comes_first_once_those_before_it_hold_nothing_holds_its_parent_s_fence() {
         let (mut db, second) = three_levels();
         db.begin().expect("it begins");
@@ -4629,6 +4685,7 @@ mod tests {
     /// A root left one child that holds anything gives way to it: one that was not first, and is a branch of more than
     /// one, is written again with the root's fence, which is of no bytes.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_branch_a_root_gives_way_to_holds_the_root_s_fence() {
         let (mut db, _) = three_levels();
         let (entries, level) = root_entries(&mut db);
@@ -4646,6 +4703,7 @@ mod tests {
     /// And to its own in turn while it is a branch of one: the first branch of more than one is the root, and holds
     /// the root's fence, though it was kept as a page under a branch of one, itself kept as a page.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_branch_a_root_gives_way_to_through_a_branch_of_one_holds_the_root_s_fence() {
         let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
         db.begin().expect("it begins");
@@ -4677,6 +4735,7 @@ mod tests {
     /// The same a level further down, under a branch in memory: a tree of four levels whose first branch's first
     /// branch comes to hold nothing.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_branch_further_down_that_comes_first_holds_its_parent_s_fence() {
         let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
         db.begin().expect("it begins");
@@ -4844,6 +4903,7 @@ mod tests {
     /// A root gives way to a branch that was not first: the root's fence is that branch's, and every first branch under
     /// it, kept as a page, is written again to hold it.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_root_gives_way_and_the_branches_down_its_first_entries_hold_the_root_s_fence() {
         let mut db = tall();
         let (entries, level) = root_entries(&mut db);
@@ -4855,6 +4915,7 @@ mod tests {
     /// A root gives way to a branch that was not first, and it to its own first: the second is fenced anew though it was
     /// first, and so is each first branch under it.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_root_gives_way_twice_and_the_branches_down_its_first_entries_hold_the_root_s_fence() {
         let mut db = tall();
         let (entries, level) = root_entries(&mut db);
@@ -4871,6 +4932,7 @@ mod tests {
     /// Under a root that does not give way, a branch whose first child comes to hold nothing: the branch after it, and
     /// every first branch under that, is written again to hold the fence, at each depth it is done at.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_branch_that_comes_first_and_the_branches_down_its_first_entries_hold_the_fence() {
         for depth in 1..=3 {
             let mut db = tall();
@@ -4880,8 +4942,141 @@ mod tests {
         }
     }
 
+    /// Every page of the newest commit's tree `t`, but those of keys and values in pages of their own.
+    fn tree_pages(db: &mut Db<Memory>) -> BTreeSet<PageNumber> {
+        let newest = db.commits[db.commits.len() - 1];
+        let tree = db.committed(newest, b"t").expect("it is read").expect("it is there");
+        let Some(Node::Page(root)) = tree.root else { panic!("a tree committed is a page") };
+        let mut pages = BTreeSet::from([root.child.page]);
+        let (mut children, mut level) = (vec![root.child], tree.height);
+        while level > 1 {
+            let mut below = Vec::new();
+            for child in &children {
+                for (_, entry) in entries_of(db, child, level).0 {
+                    let Node::Page(entry) = entry else { panic!("a branch read has pages under it") };
+                    pages.insert(entry.child.page);
+                    below.push(entry.child);
+                }
+            }
+            (children, level) = (below, level - 1);
+        }
+        pages
+    }
+
+    /// How many pages of tree `t` a write makes anew: those it has that the commit before did not.
+    fn written_anew(db: &mut Db<Memory>, write: impl FnOnce(&mut Db<Memory>)) -> usize {
+        let before = tree_pages(db);
+        db.begin().expect("it begins");
+        write(db);
+        db.commit().expect("it is committed");
+        tree_pages(db).difference(&before).count()
+    }
+
+    /// The last long key before `next`, or the last of all.
+    fn last_before(next: Option<&[u8]>) -> Vec<u8> {
+        let before = (0..40_000).map(long).take_while(|key| next.is_none_or(|next| key[..] < *next));
+        before.last().expect("there is a key before it")
+    }
+
+    /// A row put writes again the pages on the way down to it and no others: down the last entries, and down the first
+    /// and then the last.
+    #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
+    fn a_row_put_writes_again_only_the_pages_on_its_way_down() {
+        let mut db = tall();
+        let (entries, level) = root_entries(&mut db);
+        for key in [last_before(None), last_before(Some(&entries[1].0))] {
+            let anew = written_anew(&mut db, |db| assert_eq!(db.put(b"t", &key, &[8; 8]), Ok(true)));
+            assert_eq!(anew, usize::from(level) + 1);
+        }
+    }
+
+    /// Under a root that does not give way, a branch after its first whose own first child comes to hold nothing: the
+    /// branch it has after that child, kept as a page, is written again to hold its fence, as the root's first is.
+    #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
+    fn a_branch_under_the_root_s_last_entry_whose_first_child_holds_nothing_holds_its_fence() {
+        let mut db = tall();
+        let (root, level) = root_entries(&mut db);
+        let Some((separator, Node::Page(last))) = root.last() else { panic!("a branch read has pages under it") };
+        let (under, _) = entries_of(&mut db, &last.child, level);
+        delete_long(&mut db, separator, Some(&under[1].0));
+        let (root, level) = root_entries(&mut db);
+        let Some((separator, Node::Page(last))) = root.last() else { panic!("a branch read has pages under it") };
+        let (under, below) = entries_of(&mut db, &last.child, level);
+        assert_eq!(&under[0].0, separator, "a branch's first separator is the one its parent holds");
+        let Node::Page(first) = &under[0].1 else { panic!("a branch read has pages under it") };
+        let (first_under, _) = entries_of(&mut db, &first.child, below);
+        assert_eq!(first_under[0].0, under[0].0, "and so is its first branch's");
+    }
+
+    /// A root left one child, a branch of one leaf kept as a page, gives way through it to the leaf: the tree is that
+    /// leaf, and holds what it did.
+    #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
+    fn a_root_gives_way_through_a_branch_of_one_down_to_a_leaf() {
+        let (mut db, _) = three_levels();
+        let (entries, level) = root_entries(&mut db);
+        assert_eq!(level, 2, "a tree of three levels");
+        let Some((separator, Node::Page(last))) = entries.last() else { panic!("a branch read has pages under it") };
+        let (under, _) = entries_of(&mut db, &last.child, level);
+        let delete = |db: &mut Db<Memory>, from: &[u8], to: &[u8]| {
+            db.begin().expect("it begins");
+            let keys = (0..2000_u32).map(u32::to_be_bytes).filter(|key| key[..] >= *from && key[..] < *to);
+            keys.for_each(|key| assert_eq!(db.delete(b"t", &key), Ok(true)));
+            db.commit().expect("it is committed");
+        };
+        // The last branch left one leaf, which is committed so, and then all before it.
+        delete(&mut db, &under[1].0, &[0xFF; 5]);
+        delete(&mut db, &[], separator);
+        let newest = db.commits[db.commits.len() - 1];
+        let tree = db.committed(newest, b"t").expect("it is read").expect("it is there");
+        assert_eq!(tree.height, 1, "the tree is a leaf");
+        let held =
+            (0..2000_u32).map(u32::to_be_bytes).filter(|key| key[..] >= separator[..] && key[..] < under[1].0[..]);
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        assert_eq!(db.count(At::Newest, b"t", &all), Ok(held.count() as u64));
+    }
+
+    /// A root that gives way to its first child, which the write changed below, writes again what it changed and no
+    /// more: that child was first, and its first separator, the root's fence, is as it was.
+    #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
+    fn a_root_that_gives_way_to_its_first_child_writes_again_only_what_was_changed() {
+        let mut db = tall();
+        let (entries, level) = root_entries(&mut db);
+        let key = last_before(Some(&entries[1].0));
+        let anew = written_anew(&mut db, |db| {
+            assert_eq!(db.put(b"t", &key, &[8; 8]), Ok(true));
+            let keys = (0..40_000).map(long).filter(|key| key[..] >= entries[1].0[..]);
+            keys.for_each(|key| assert_eq!(db.delete(b"t", &key), Ok(true)));
+        });
+        assert_eq!(root_entries(&mut db).1, level - 1, "the root gave way");
+        assert_eq!(anew, usize::from(level));
+    }
+
+    /// A branch whose first child comes to hold nothing, and all of whose children the write changed: the branch after
+    /// that child, and every first branch under it, is written again to hold the fence.
+    #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
+    fn a_branch_that_comes_first_among_children_all_changed_holds_the_fence() {
+        let mut db = tall();
+        let (root, _) = root_entries(&mut db);
+        let (entries, _) = first_down(&mut db, 1);
+        assert!(entries.len() > 2, "the branch is not left one child");
+        let next = |nth: usize| entries.get(nth + 1).map_or(&root[1].0, |(separator, _)| separator);
+        let changed: Vec<_> = (1..entries.len()).map(|nth| last_before(Some(next(nth)))).collect();
+        db.begin().expect("it begins");
+        let first = (0..40_000).map(long).take_while(|key| key[..] < entries[1].0[..]);
+        first.for_each(|key| assert_eq!(db.delete(b"t", &key), Ok(true)));
+        changed.iter().for_each(|key| assert_eq!(db.put(b"t", key, &[8; 8]), Ok(true)));
+        db.commit().expect("it is committed");
+        assert!(fenced_down(&mut db) >= 5);
+    }
+
     /// A branch that was first, and is, is kept as it lies when a write changes only what is after it.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_branch_that_was_first_is_kept_as_it_lies() {
         let (mut db, _) = three_levels();
         let (entries, _) = root_entries(&mut db);
@@ -4920,6 +5115,7 @@ mod tests {
 
     /// The same, where the write spills what it has in memory after the deletes: what is spilled is a commit's pages.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_write_that_spills_writes_such_a_branch_with_its_parent_s_fence() {
         let (mut db, second) = three_levels();
         db.set_bound(1);
@@ -4935,6 +5131,7 @@ mod tests {
 
     /// The same, of the catalog: the trees under its root's first entry are taken away, a name at a time.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_catalog_whose_first_trees_are_taken_away_holds_its_fences() {
         let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
         db.begin().expect("it begins");
@@ -5082,6 +5279,10 @@ mod tests {
         let spill = Spill { page: PageNumber::new(9).expect("a page"), len: 50_000, hash: [1; 16], head: false };
         let there = Node::Leaf(Rc::new(vec![(vec![0; 96], Value::There(spill))]), Read::default());
         assert_eq!(in_memory(&there), 96 + Spill::BYTES);
+        // A value appended to, none of it kept as pages, is its bytes and as much as says where it lies.
+        let grown = Value::Grown(Rc::new(Grown::of(&[1; 5000])));
+        let grown = Node::Leaf(Rc::new(vec![(vec![0; 96], grown)]), Read::default());
+        assert_eq!(in_memory(&grown), 96 + Spill::BYTES + 5000);
         let branch = Node::Branch(
             Rc::new(vec![(Vec::new(), leaf(100)), (vec![1], page.clone()), (vec![2], leaf(5000))]),
             Read::default(),
@@ -5150,6 +5351,7 @@ mod tests {
     /// A tree three levels deep or more is searched a page at a time from its root: each key under the separator not
     /// past it, a separator that is the key included.
     #[test]
+    #[cfg_attr(miri, ignore = "hours under Miri, for the size of its tree: see `three_levels`")]
     fn a_tree_of_several_levels_is_searched_a_page_at_a_time() {
         let keys: Vec<Bytes> = (0..5000_u64).map(|n| (n * 3).to_be_bytes().to_vec()).collect();
         let mut db = committed_with(&keys, 200);
@@ -5213,7 +5415,9 @@ mod tests {
 
     /// Every bit of a branch and of two leaves flipped in turn, one with keys and values that lie elsewhere, each page
     /// sealed again so that the store believes it: a key searched for in the page's bytes is found, not found or
-    /// refused exactly as it is when the page is turned into rows, and never answered from bytes those refuse.
+    /// refused exactly as it is when the page is turned into rows, and never answered from bytes those refuse. Under
+    /// Miri, where the 98,304 flips ran past four hours, every 509th bit: each of the three pages' paths, which is what
+    /// Miri looks at, at 65 bits spread over its bytes.
     #[test]
     fn a_page_searched_in_its_bytes_answers_and_refuses_as_its_rows_do() {
         let (file, root, leaves, keys) = searched_tree();
@@ -5229,7 +5433,8 @@ mod tests {
             let at = child.page.get() * 4096;
             let mut original = vec![0; 4096];
             file.copy_out(at, &mut original).expect("it is read");
-            for (nth, flip) in (0..4096 * 8).map(|bit| (bit / 8, 1_u8 << (bit % 8))) {
+            let every = if cfg!(miri) { 509 } else { 1 };
+            for (nth, flip) in (0..4096 * 8).step_by(every).map(|bit| (bit / 8, 1_u8 << (bit % 8))) {
                 let mut page = original.clone();
                 page[nth] ^= flip;
                 let (Ok(checksum), Ok(header)) = (page::seal(&mut page), page::Header::read(&page)) else { continue };
@@ -5252,7 +5457,8 @@ mod tests {
             }
             file.0.borrow_mut().write(at, &original).expect("it is written");
         }
-        assert!(answered > 1000 && refused > 1000, "{answered} answered, {refused} refused");
+        let least = if cfg!(miri) { 10 } else { 1000 };
+        assert!(answered > least && refused > least, "{answered} answered, {refused} refused");
     }
 
     /// Pages written by hand, each sealed: keys said twice, separators said twice, a separator and a leaf's one key

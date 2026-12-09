@@ -458,3 +458,56 @@ fn a_seal_is_the_bytes_it_is_said_to_be() {
         .finish();
     assert_eq!(len as u64, SEAL);
 }
+
+/// What a segment holds, read whole.
+fn bytes_of(process: &mut Process, segment: u64) -> Vec<u8> {
+    let file = process.segment(segment, false).expect("the system answers").expect("it is there");
+    let mut bytes = vec![0; file.len() as usize];
+    file.copy_out(0, &mut bytes).expect("it is read");
+    bytes
+}
+
+/// What is given up across a seal is zeros, from where it began to the end of its segment and in the next past its
+/// header, and every segment is as long as it was, what came before untouched.
+#[test]
+fn what_is_given_up_across_a_seal_is_zeros_and_no_segment_grows() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    journal.append(&mut process, commit(1), 1, Seq::NONE, &put(b"kept")).expect("it is appended");
+    let (from, chain) = (journal.tail(), journal.chain());
+    let before = bytes_of(&mut process, 0);
+    let value = vec![9; FIFTH];
+    while journal.tail().segment == 0 {
+        journal.append(&mut process, Kind::Part, 1, Seq::NONE, &put(&value)).expect("it is appended");
+    }
+    journal.give_up(&mut process, from, chain).expect("it is given up");
+    assert_eq!((journal.tail(), journal.chain()), (from, chain));
+    let (first, next) = (bytes_of(&mut process, 0), bytes_of(&mut process, 1));
+    assert_eq!((first.len() as u64, next.len() as u64), (LEAST, LEAST));
+    assert_eq!(first[..from.at as usize], before[..from.at as usize]);
+    assert!(first[from.at as usize..].iter().all(|byte| *byte == 0), "past where it began");
+    let head = Place::head(1).at as usize;
+    assert!(next[head..].iter().all(|byte| *byte == 0), "past the next segment's header");
+}
+
+/// What a write cut short left past where reading stopped is found wherever it lies within a record's most of it:
+/// past the first piece looked at, and in the last of a segment, shorter than the rest; and zeros there are not.
+#[test]
+fn what_lies_past_where_reading_stopped_is_found_to_the_segment_s_end() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    journal.append(&mut process, commit(1), 1, Seq::NONE, &put(b"read")).expect("it is appended");
+    let stopped = journal.tail();
+    assert_eq!(journal.cut_past(&mut process, stopped), Ok(false));
+    let mut file = process.segment(0, false).expect("the system answers").expect("it is there");
+    let len = file.len();
+    let near_the_end = Place { segment: 0, at: len - 70_000 };
+    for (from, byte) in [(stopped, stopped.at + (1 << 16) + 7), (near_the_end, len - 1)] {
+        file.write(byte, &[1]).expect("it is written");
+        assert_eq!(journal.cut_past(&mut process, from), Ok(true), "a byte at {byte}");
+        file.write(byte, &[0]).expect("it is written");
+        assert_eq!(journal.cut_past(&mut process, from), Ok(false), "none at {byte}");
+    }
+}
