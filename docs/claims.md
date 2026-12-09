@@ -137,12 +137,16 @@ Stage 2 is in progress.
 
 ## Stage 5 · The kernel, whole
 
-6 of 12 held.
+8 of 16 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `stamp.yes-is-owed` | Where `changed_since(range, S)` says yes, the range meets a leaf written since S, or an entry whose keys changed since S: by a split, a neighbour removed or cut out, a join written as one page, or a root swapped or giving way. | a model | `crates/models/src/stamps.rs` |
 | `stamp.yes-is-owed` | Where `changed_since(range, S)` says yes, the range meets a leaf written since S, or an entry whose keys changed since S: by a split, a neighbour removed or cut out, a join written as one page, or a root swapped or giving way. | a simulation | `crates/checks/tests/owed.rs` |
+| `reader.believes-what-it-summed` | A live reader, through the store its hold's readers share, is answered only whole pages of its snapshot, and is never refused a page for want of room or read past the end of the file. A page is spared its sum only where its parent names the checksum and the stamp summed whole there, so one written wrong at a number used again is summed when it is read. A page that rots after it was summed is not held: it is not summed again while it is believed. | a model | `crates/models/src/shared_store.rs` |
+| `reader.believes-what-it-summed` | A live reader, through the store its hold's readers share, is answered only whole pages of its snapshot, and is never refused a page for want of room or read past the end of the file. A page is spared its sum only where its parent names the checksum and the stamp summed whole there, so one written wrong at a number used again is summed when it is read. A page that rots after it was summed is not held: it is not summed again while it is believed. | a simulation | nothing yet |
+| `reader.damage-refuses-what-reaches-it` | A page that fails its sum refuses the reads that reach it and no others: a live reader is answered the damage, any other that it expired, and nothing is poisoned of the store its hold's readers share. | a model | `crates/models/src/shared_store.rs` |
+| `reader.damage-refuses-what-reaches-it` | A page that fails its sum refuses the reads that reach it and no others: a live reader is answered the damage, any other that it expired, and nothing is poisoned of the store its hold's readers share. | a simulation | nothing yet |
 | `unit.reads-hold` | A unit held across calls becomes a write only if no commit since its snapshot changed what it read, by the journal while it holds those commits and by stamps after; a unit whose snapshot expired reads nothing more; a second unit of a thread that writes while the first holds the writer is refused; and one dropped is given up. | a model | `crates/models/src/unit.rs` |
 | `unit.reads-hold` | A unit held across calls becomes a write only if no commit since its snapshot changed what it read, by the journal while it holds those commits and by stamps after; a unit whose snapshot expired reads nothing more; a second unit of a thread that writes while the first holds the writer is refused; and one dropped is given up. | a simulation | `crates/checks/tests/units.rs` |
 | `speed.reads-no-slower` | A point read and a range scan through the door are no slower than LMDB's baselines. | a record | nothing yet |
