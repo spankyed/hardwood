@@ -686,6 +686,21 @@ bound waits for all of it.
   cover both. Read that paragraph and the model's rule for it before proposing it: if the rule can be turned off
   with nothing broken, it is a saving; if not, it stays three.
 
+- **C3. The chain begun again by the checkpoint.** *Protocol.* A commit begins the chain of space pages again,
+  saying the whole space from nothing, once the pages written since its last whole are as many as that whole
+  was (`write_space_after`): so a follower reads at most twice the whole. The whole is every free extent,
+  every waiting one and every dropped subtree, about 16 bytes each, and whichever write trips the ratio writes
+  all of it: 51 pages by a commit of one key in a tree of 2 million rows, which every other such commit says in
+  one (E2's table, 2026-12-09). On average it is under two pages a commit; at the worst nothing bounds it but
+  how broken up the space is, and it is a step that takes several times as long as the ones beside it. Change:
+  the checkpoint writes the whole, which already syncs the data file and is off a step's path, and a commit
+  writes only its change; the bound on what a follower reads is kept, by the checkpoint taking a whole where
+  the chain has passed the ratio, and by a commit doing so still where no checkpoint has come in time, with
+  that said as a count. Its model first: which chain a follower, a recovery and a second writer read while the
+  checkpoint's whole is written and not yet named. What closes it: over a thousand settled one-key commits a
+  commit's chain pages are one at the most, counted, checkpoints among them; and the follower's bound, asserted
+  as it is now. After C1, since whose thread takes a checkpoint decides who writes the whole.
+
 ## Beside the speed work
 
 ### D1. A wait for a commit that gives up
@@ -809,10 +824,24 @@ before it is read: at 4 KiB a branch holds a child in 50 bytes and its key, so a
 of 64; at 16 KiB four times that, which takes a level off between about 200 thousand and 13 million keys of 16
 bytes, and every page a commit writes is four times the bytes to sum, hash and write.
 
-**What it decides.** One of three, written in design.md with the reading: pages stay 4 KiB; the door makes
-databases at another size by default; or a branch page of its own size, which is a change to the format and a
-piece of its own with golden pages. A value lies in its leaf up to a quarter of a page, so the size also moves
-where elmdb's rows spill: that is read too, on rows of 400 bytes, 2 KiB and 6 KiB.
+**What limits a branch** (counted 2026-12-09, the reading's first tables). About 48 entries at 4 KiB whatever
+the key's length, since separators are shortened: what is left of an entry is the child, 50 bytes (the page 6,
+its sum 4, its stamp 8, the interval's stamp 8, the count 8, the hash 16), with 5 of slot and separator
+header. So a larger page is one way to more children a branch, and a thinner child is another, which writes no
+more bytes where a page of four times the size writes four times. Nothing the child says is dropped. The hash
+and the sum have a reason to be as wide as they are. The rest have none that the kernel's writer finds: no
+field is aligned now, a search compares separators and decodes only the child it takes, pages are written whole
+and never in place, and the golden bytes are not yet fixed. The stamp and the interval's as differences from
+the branch's own stamp, never negative and 1 to 4 bytes within an epoch, and the count in the bytes it needs,
+take 15 to 18 bytes off: about a third more children a branch. The reading says, by arithmetic from the
+counted entries and marked as arithmetic, the height each tree would have at 4 KiB with a child of 34 bytes
+and of 26.
+
+**What it decides.** Written in design.md with the reading, one of these or two together: pages stay 4 KiB; the door
+makes databases at another size by default; a branch page of its own size; a thinner child. The last two are changes
+to the format, each a piece of its own with golden pages, the kernel's writer's. A value lies in its leaf up to a
+quarter of a page, so the size also moves where elmdb's rows spill: that is read too, on rows of 400 bytes, 2 KiB
+and 6 KiB.
 
 ### E3. Reads by closure
 
