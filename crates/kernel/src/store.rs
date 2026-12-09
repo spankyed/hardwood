@@ -551,6 +551,7 @@ impl<F: File> Store<F> {
         self.believe(page.get(), false);
         Ok(())
     }
+
     /// Write pages one after another from `first` on, in one call: `bytes` is a whole number of them. Each is held to
     /// its checksum again when it is read back, as one written alone is.
     ///
@@ -562,7 +563,7 @@ impl<F: File> Store<F> {
         self.acts();
         self.live()?;
         let size = self.page_size();
-        if bytes.is_empty() || bytes.len() % size != 0 {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(size) {
             return Err(Error::NotAPage(bytes.len()));
         }
         let pages = (bytes.len() / size) as u64;
