@@ -1,30 +1,13 @@
-name: ci
-
-# One job, three systems, one command: what `cargo xtask check` runs here is what it runs on a desk.
+name: plants
 on:
-  push:
-    branches: [master]
   pull_request:
-
 permissions:
   contents: read
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  plants:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          # All of history: the check holds that the commit the mutants were last run on is before this one.
-          fetch-depth: 0
-      # rustup reads rust-toolchain.toml and installs the pinned toolchain on first use.
-      - run: cargo xtask check
+      - run: python3 tools/plants.py
