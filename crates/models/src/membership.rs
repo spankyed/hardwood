@@ -7,7 +7,8 @@
 //! journal's segments, which lie in the same directory. The protocol this model holds:
 //!
 //! 1. A process that attaches makes its own lock file, then adds one to the word, and only then may any of its
-//!    readers mark a slot.
+//!    readers mark a slot. It does so each time it attaches: its file has a new name each time (design.md, A
+//!    process's own lock says it is there), which a listing made before has not found.
 //! 2. A writer keeps the processes its last listing found and the word's value, loaded before that listing. Under
 //!    the writer lock it loads the word: if it has not moved, it looks at the slots of the processes it kept and
 //!    asks the system nothing; if it has, it loads the word, lists again, and keeps the two.
@@ -22,13 +23,20 @@
 //! committed number no older than the newest the writer has, and the writer reuses nothing at or past that. It is
 //! the argument `readers.rs` makes for a block made during a look, moved from the block to the process.
 //!
-//! **What the model keeps.** Two processes besides the writer's, each attaching (its file made, the word added to),
-//! going (its file deleted once its reader has ended) and attaching again under the same name, as a process id used
-//! again does; each with one reader that marks its slot pending, loads the committed number, and swaps the mark for
-//! it, or takes what a writer gave it. One writer process, writing again and again: it begins under the writer
-//! lock, loads the word, lists a process at a time if the word moved (a listing is not one step: a file made while
-//! it goes may be found or not), looks at each slot it kept, reuses below the oldest number held, and commits. The
+//! **What the model keeps.** Two processes besides the writer's, each attaching (its file made under a new name, the
+//! word added to), going (its file deleted once its reader has ended) and attaching again; each with one reader that
+//! marks its slot pending, loads the committed number, and swaps the mark for it, or takes what a writer gave it. One
+//! writer process, writing again and again: it begins under the writer lock, loads the word, lists a process at a time
+//! if the word moved (a listing is not one step: a file made while it goes may be found or not), looks at the slots of
+//! each file it kept that is still there under the name it found, reuses below the oldest number held, and commits. The
 //! word is a number that only grows.
+//!
+//! **Each rule alone.** Taken away one at a time, every rule above lets a page be reused under a reader, and
+//! listing at every write, as the kernel does today, lists more than the word moved: a reader that marks before its
+//! process adds (17 steps), a process that adds before it makes its file (18), a writer that keeps the word as
+//! loaded after its listing (18), a process that adds only the first time it attaches (20), and the listing at
+//! every write (10). With all of them, two processes, three attaches, three reads and three commits are 3.1 million
+//! states.
 //!
 //! What it leaves out, each the business of a model of its own: leases and expiry (`reclaim.rs`), a process that
 //! dies (its file stays, and its slots are looked at until their leases run out; the word does not move for a
@@ -53,6 +61,9 @@ pub struct Protocol {
     /// The value a writer keeps with what its listing found is the word as it loaded it before the listing, and
     /// not as it loads it after.
     pub word_loaded_before_the_listing: bool,
+    /// A process adds to the word each time it attaches, and not only the first time: one that went and came back,
+    /// as a process id used again does, has a file of a new name that a kept listing did not find.
+    pub added_at_every_attach: bool,
 }
 
 impl Protocol {
@@ -62,6 +73,7 @@ impl Protocol {
         added_before_the_first_mark: true,
         file_before_the_add: true,
         word_loaded_before_the_listing: true,
+        added_at_every_attach: true,
     };
 }
 
@@ -71,6 +83,7 @@ const PROCESSES: usize = 2;
 /// A run: the protocol, and how much may happen.
 #[derive(Clone, Copy, Debug)]
 pub struct Membership {
+    /// The rules it keeps.
     pub protocol: Protocol,
     /// How many commits the writer makes.
     pub commits: u8,
@@ -83,6 +96,7 @@ pub struct Membership {
 /// A reader's slot, as the writer and the reader see it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Slot {
+    /// No reader's.
     Empty,
     /// Marked by its reader, which is loading the committed number.
     Pending,
@@ -95,6 +109,7 @@ pub enum Slot {
 /// Where a reader is in its own steps.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Reader {
+    /// Not reading, its slot empty.
     Idle,
     /// Its slot marked pending.
     Marked,
@@ -109,14 +124,19 @@ pub enum Reader {
 pub struct Process {
     /// Its own lock file is there.
     pub file: bool,
+    /// The name its file was last made under: a new one at each attach, never used twice, so a listing that
+    /// found it before it went and came back did not find the file it has now.
+    pub name: u8,
     /// It has added to the word since it last attached.
     pub added: bool,
+    /// Its reader's slot.
     pub slot: Slot,
+    /// Where its reader is.
     pub reader: Reader,
 }
 
 impl Process {
-    const GONE: Process = Process { file: false, added: false, slot: Slot::Empty, reader: Reader::Idle };
+    const GONE: Process = Process { file: false, name: 0, added: false, slot: Slot::Empty, reader: Reader::Idle };
 
     /// Attached, as far as it can be: its file made and the word added to.
     fn attached(&self) -> bool {
@@ -127,24 +147,33 @@ impl Process {
 /// Where the writer is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Writer {
+    /// Not writing.
     Idle,
     /// The writer lock held, the word not yet loaded.
     Begun,
     /// Listing the processes one at a time: the word's value loaded before it, if it was, and which it has found.
     Listing {
+        /// The word as loaded before the listing, where it is kept so.
         value: Option<u8>,
+        /// The process it lists next.
         at: usize,
-        found: [bool; PROCESSES],
+        /// The name of the file each it has listed has, if it has one.
+        found: [Option<u8>; PROCESSES],
     },
     /// The listing done, to be kept with the word's value: as loaded before it, or loaded now.
     Listed {
+        /// The word as loaded before the listing, where it is kept so.
         value: Option<u8>,
-        found: [bool; PROCESSES],
+        /// The name of the file each process has, if it has one.
+        found: [Option<u8>; PROCESSES],
     },
     /// Looking at the slots of the processes it kept, one at a time, and the oldest number held so far.
     Looking {
-        kept: [bool; PROCESSES],
+        /// The files its kept listing found, by name.
+        kept: [Option<u8>; PROCESSES],
+        /// The process it looks at next.
         at: usize,
+        /// The oldest number a slot it looked at holds.
         oldest: Option<u8>,
     },
 }
@@ -158,10 +187,12 @@ pub struct System {
     pub committed: u8,
     /// What the commits up to here freed is reused: every snapshot before it is gone.
     pub reused: u8,
+    /// The processes besides the writer's.
     pub processes: [Process; PROCESSES],
+    /// Where the writer is.
     pub writer: Writer,
     /// What the writer's last listing found, and the word's value it keeps with it.
-    pub kept: Option<([bool; PROCESSES], u8)>,
+    pub kept: Option<([Option<u8>; PROCESSES], u8)>,
 }
 
 /// What the checks keep.
@@ -178,18 +209,24 @@ pub struct Ghost {
     /// A reader took a snapshot a writer gave it.
     pub given_taken: bool,
     /// A reader held a snapshot in a process the writer's kept listing did not find, while the writer looked at
-    /// slots without listing.
+    /// slots.
     pub held_unlisted: bool,
+    /// A process came back under a new name while the writer's kept listing had its old one.
+    pub came_back_while_kept: bool,
 }
 
 /// How much of the run is spent.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Spent {
+    /// Commits made.
     pub commits: u8,
+    /// Processes attached.
     pub attaches: u8,
+    /// Slots marked.
     pub reads: u8,
 }
 
+/// A state of the model, whole.
 pub type State = Whole<System, Ghost, Spent>;
 
 /// One thing that happens, whole.
@@ -295,12 +332,18 @@ impl Parted for Membership {
     fn step(&self, system: &System, action: &Action) -> System {
         let mut system = system.clone();
         match *action {
-            Action::MakeFile(at) => system.processes[at].file = true,
+            Action::MakeFile(at) => {
+                let process = &mut system.processes[at];
+                process.file = true;
+                process.name += 1;
+                // Come back, and taken to be attached as it was before.
+                process.added |= process.name > 1 && !self.protocol.added_at_every_attach;
+            }
             Action::Add(at) => {
                 system.word += 1;
                 system.processes[at].added = true;
             }
-            Action::Go(at) => system.processes[at] = Process::GONE,
+            Action::Go(at) => system.processes[at] = Process { name: system.processes[at].name, ..Process::GONE },
             Action::Mark(at) => {
                 system.processes[at].slot = Slot::Pending;
                 system.processes[at].reader = Reader::Marked;
@@ -329,13 +372,14 @@ impl Parted for Membership {
                     }
                     _ => {
                         let value = self.protocol.word_loaded_before_the_listing.then_some(word);
-                        Writer::Listing { value, at: 0, found: [false; PROCESSES] }
+                        Writer::Listing { value, at: 0, found: [None; PROCESSES] }
                     }
                 };
             }
             Action::ListOne => {
                 let Writer::Listing { value, at, mut found } = system.writer else { unreachable!("listing") };
-                found[at] = system.processes[at].file;
+                let process = &system.processes[at];
+                found[at] = process.file.then_some(process.name);
                 system.writer = match at + 1 {
                     PROCESSES => Writer::Listed { value, found },
                     next => Writer::Listing { value, at: next, found },
@@ -350,8 +394,9 @@ impl Parted for Membership {
                 let Writer::Looking { kept, at, mut oldest } = system.writer else { unreachable!("looking") };
                 let newest = system.committed;
                 let process = &mut system.processes[at];
-                // A process listed and gone since has no slots to look at.
-                if kept[at] && process.file {
+                // A file listed and gone since has no slots to look at, and one made since under a new name was not
+                // listed.
+                if process.file && kept[at] == Some(process.name) {
                     match process.slot {
                         Slot::Empty => {}
                         Slot::Pending => {
@@ -390,9 +435,17 @@ impl Parted for Membership {
             Action::Swap(at) => ghost.given_taken |= matches!(before.processes[*at].slot, Slot::Given(_)),
             _ => {}
         }
+        if let Some((names, _)) = after.kept {
+            ghost.came_back_while_kept |= (0..PROCESSES).any(|at| {
+                let process = &after.processes[at];
+                names[at].is_some_and(|name| process.file && name != process.name)
+            });
+        }
         if let Writer::Looking { kept, .. } = after.writer {
-            ghost.held_unlisted |=
-                (0..PROCESSES).any(|at| !kept[at] && matches!(after.processes[at].slot, Slot::Holding(_)));
+            ghost.held_unlisted |= (0..PROCESSES).any(|at| {
+                let process = &after.processes[at];
+                kept[at] != Some(process.name) && matches!(process.slot, Slot::Holding(_))
+            });
         }
         ghost
     }
@@ -431,20 +484,29 @@ pub mod holds {
         listings <= 1 + adds
     }
 
+    /// A write looked without listing while a reader held a snapshot.
     pub fn a_write_skips_the_listing_with_a_holder(state: &State) -> bool {
         state.ghost.skipped_with_a_holder
     }
 
+    /// A process added to the word while the writer listed.
     pub fn a_process_adds_while_the_writer_lists(state: &State) -> bool {
         state.ghost.added_during_a_listing
     }
 
+    /// A reader took the snapshot a writer gave it.
     pub fn a_reader_takes_what_it_was_given(state: &State) -> bool {
         state.ghost.given_taken
     }
 
+    /// A reader held a snapshot in a process the writer's kept listing did not find, while it looked.
     pub fn a_reader_holds_in_a_process_the_writer_did_not_list(state: &State) -> bool {
         state.ghost.held_unlisted
+    }
+
+    /// A process came back under a new name while the writer's kept listing had its old one.
+    pub fn a_process_comes_back_under_a_new_name(state: &State) -> bool {
+        state.ghost.came_back_while_kept
     }
 
     /// Something was reused at all: the floor moved.
@@ -486,6 +548,7 @@ mod tests {
                 "a reader holds in a process the writer did not list",
                 holds::a_reader_holds_in_a_process_the_writer_did_not_list,
             )
+            .sometimes("a process comes back under a new name", holds::a_process_comes_back_under_a_new_name)
             .sometimes("something is reused", holds::something_is_reused)
             .run();
         report.assert_holds();
@@ -510,6 +573,14 @@ mod tests {
     fn a_writer_that_keeps_the_word_as_loaded_after_its_listing_misses_an_add_during_it() {
         let protocol = Protocol { word_loaded_before_the_listing: false, ..Protocol::DESIGN };
         broken("the word loaded after the listing", protocol, "no snapshot held is reused");
+    }
+
+    /// A process that adds only the first time it attaches: one that went and came back has a file of a new name,
+    /// which the writer's kept listing did not find, and the word stands.
+    #[test]
+    fn a_process_that_comes_back_without_adding_holds_what_is_reused() {
+        let protocol = Protocol { added_at_every_attach: false, ..Protocol::DESIGN };
+        broken("no add when it comes back", protocol, "no snapshot held is reused");
     }
 
     /// The kernel before W4: it lists at every write. It reuses nothing a reader holds, and lists as often as it

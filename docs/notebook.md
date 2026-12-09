@@ -62,6 +62,14 @@ whoever writes this up.
   What is left of a point read is not the sum: the same key read again, with nothing summed, costs over 5 µs in
   the scratch program.
 
+- **2026-12-09, the kernel's writer. A model kinder than the system.** W4's model (`membership.rs`) first let a
+  process that went and came back keep its place in a writer's kept listing, under the index it had: the writer
+  then looked at the slots of a file it had never listed, and the model held with a process adding to the word
+  only the first time it attached. design.md has a process make a new file under a name never used twice each
+  time it opens, so a kept listing has the old name and not the new one. With names, adding at every attach is a
+  rule of its own, and taking it away breaks the model in 20 steps. Each rule was taken away alone to see that it
+  is one; this one could not have been until the model was as strict as the system.
+
 ## What a check caught
 
 For the kernel's writer and the reviewer to fill from their own work: a defect a model found before the code
