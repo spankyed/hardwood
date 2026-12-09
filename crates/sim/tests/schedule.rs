@@ -282,7 +282,7 @@ fn a_check_that_fails_in_a_process_fails_the_run() {
     parts.push(failing);
     let ran =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| schedule::run(&machine, 7, Deaths::None, parts)));
-    let said = ran.err().expect("the run panics");
+    let said = ran.expect_err("the run panics");
     let said = said.downcast_ref::<String>().expect("a message");
     assert!(
         said.contains("seed 0x7") && said.contains("panicked") && said.contains("the check in the process failed"),
