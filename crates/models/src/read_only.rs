@@ -557,6 +557,7 @@ mod tests {
         eprintln!("read_only: {name}: broken in {} steps", trace.steps.len());
     }
 
+    // holds: open.writes-nothing
     #[test]
     fn a_read_with_no_lease_is_answered_what_it_read_or_that_it_expired_or_damage_where_there_is() {
         let report = safety(&RUN)

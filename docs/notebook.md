@@ -371,6 +371,16 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   minutes, had not begun. Eighteen test binaries from the front of the run passed twelve rounds under a load of
   9 to 37. The cause is not known.
 
+- **2026-12-09, the kernel's writer. A rule a model kept that broke nothing.** D2's model of a read with no lease
+  had five rules, each taken away in a test of its own. Four broke the model. Trimming the journal to the newest
+  checkpoint, not to the one before, broke nothing, because the model's reader always opened on the newest: a trim
+  then took its checkpoint's record along with the records past it, and the reader, reading the journal's
+  checkpoints again, found itself expired, which is true by what it can read. The rule is for a reader or a
+  recovery that passes over the newest for the one before when the newest's tree does not verify. A recovery's
+  model, `journal.rs`, holds it already, broken by a sync that lies. So the rule left this model's protocol, and the
+  reader may now open on the one before at any read. A rule whose test passes with it taken away is either held
+  elsewhere or not a rule.
+
 ## How the work was done
 
 - **2026-12-08. Three agents, one writer for each area.** One writes the kernel, the format, the systems, the

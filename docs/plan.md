@@ -723,7 +723,10 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   - **A read-only open, numbers, the vacuum when asked, and a backup.** An open that makes no file and writes no
     data: on a directory it can write, an attach, refused where there is no database, whose door refuses every write,
     and which writes only its reader slots, as every reader does; on one it cannot write, nothing at all, a recovery
-    replayed into memory and no slot, since no process can write there to be held back. `stat`'s numbers: the file's
+    replayed into memory and no slot, since no process can write there to be held back. Its model is
+    `crates/models/src/read_only.rs` (D2): such a read is safe on the newest checkpoint or the one before, and is
+    answered what it read, that it expired or that a page is damaged by a check of the journal after the read.
+    `open.writes-nothing` is due by the model and by `Sim`. `stat`'s numbers: the file's
     length, pages kept, free and waiting, the journal's length, and readers. `Db::vacuum`, a step taken when asked,
     once the vacuum is in. And a hot backup is a kept read (`Db::read_kept`) exported, which `export` says. An export
     of a database made with `test_no_sync` is one too: its file begins as the database's does. Stage 5, with
