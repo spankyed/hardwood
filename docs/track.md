@@ -584,6 +584,38 @@ each comparison of a time. design.md's line for `db.wait_for_commit` and plan.md
 in the system's code. A wait given a time that has passed answers none and does not sleep. Windows' wait takes
 its time in milliseconds and the others in finer steps: round up, never down to a wait of none that spins.
 
+### D2. An open that writes nothing
+
+Writer: the kernel's and the door's. Asked for by elmdb in #263; it blocks elmdb's v3 from merging, and no speed
+piece waits on it.
+
+**What is wrong.** design.md (Platform, "Read-only media") says a database opened without its lock file reads
+the newest checkpoint its journal records and nothing newer. Nothing does that. `Db::open_with` goes through
+`hardwood_sys::Directory::open`, which makes the directory, makes and locks a session file in it and opens the
+data file to write, and each of those is refused on a file system mounted read-only.
+
+**What is to be decided first, in design.md, before code.** What such an open sees. elmdb's contract is that a
+database written, made durable and closed, then mounted read-only, answers with everything committed before the
+close, and a small database may never have taken a checkpoint. Two ways, and the first is the smaller:
+
+1. **A close leaves a checkpoint at the newest commit**, where it is the last process out, and a read-only open
+   reads the newest checkpoint, as the design says. Then what is missing is the close's checkpoint and the
+   open. A database not closed (a process killed, power lost) is read at its last checkpoint, and that has to
+   be said to the caller, since it is older than what was acknowledged durable.
+2. **A read-only open replays the journal past the checkpoint in memory**, writing nothing. It sees everything
+   durable whatever happened, and it is a second recovery that writes to memory where the first writes to the
+   file: new protocol, a model first.
+
+**What closes it.** A claim, with a sim case: an open of a directory whose system refuses every write, growth,
+lock file and sync answers reads of the newest checkpoint and asks the system for none of them (a count of
+calls, all zero); every write through it is refused; and a writer through another mount moving two checkpoints
+on is met as the design says. And elmdb's own check, on a mount that is read-only in fact, in its repository.
+
+**Traps.** No lock file means no slot and no lease: nothing tells a writer on another mount that the reader is
+there, which is why the reader is safe only on the newest checkpoint or the one before. The open checks (device,
+inode, size) still hold. A reading store (R1) is already never written; the directory and the lock file are what
+is left.
+
 ## The step's budget
 
 `speed.step-and-reply` holds only if a step with nothing synced is faster than LMDB's at the median, and LMDB's is
