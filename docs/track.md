@@ -125,6 +125,9 @@ directory of few files and of many), and what was counted is compared. Two kinds
 6. C1 and C2, the checkpoint.
 7. [After the speed work](#after-the-speed-work).
 
+D1, the wait that gives up, touches nothing W1 to W6 touch. It goes where the kernel's writer is waiting on a
+review or a run, and no later than after W6.
+
 After each of W1 to W6 and R1 to R9 the measurer reads the step and the reads again, and the runner's reading is
 dispatched. The order is by what each returns, largest first, except where one piece makes the next one smaller.
 
@@ -269,8 +272,11 @@ a root and a count of none is refused (`catalog::Entry::is_one`).
    written by one `File::write`. `File` gains nothing, every system is asked the same, and a page costs no
    buffer of its own. A write of several buffers at one place (`pwritev`) is not the way: Windows' gathered
    write asks for unbuffered, page-aligned I/O, so there it would stay a call a page and the claim would hold on
-   two systems of three. A page torn within a run is as a page torn alone: say so in the model's terms, and have
-   the crash simulation tear a write of several pages between any two and within any one.
+   two systems of three. A commit places its pages as it builds them, a leaf, then its parent once its children
+   are placed, then the catalog, so a run fills in the order of the build and not of the file: its buffer goes
+   out once the run is full, or when the build ends. Keeping every run's buffer until the build ends is the
+   simple way, and holds no more than the write's bound on what it keeps in memory lets a commit hold. The pass
+   that spills builds the same way and is written the same way.
 
 **Before code.** Nothing is modelled. Three equality checks on a seeded run: the cuts equal the old search's; each
 node's carried hash equals the sum over its rows; the bytes written are the bytes the old pass wrote.
@@ -285,7 +291,10 @@ one part of each leaf cut.
 carried hash is found there, which is late. The equality check is what finds it early. The carried hash moves
 with the rows wherever rows move between nodes, and a put and a delete are the least of it: a leaf joined to its
 neighbour takes the lifts of the neighbour's rows, and settling moves them again (`Db::join`, `refence`). Those
-are where a carried hash goes wrong, and the seeded run must reach each. `Summary` (`summary_of`)
+are where a carried hash goes wrong, and the seeded run must reach each. A run is now what a write to the file
+is: a write the system refuses refuses the whole run, and a crash tears a run anywhere, between any two of its
+pages and within any one. The crash simulation tears there, and the journal's model is read for whether "a page
+written or not" is anywhere taken for granted of pages a commit writes. `Summary` (`summary_of`)
 is recomputed beside the hash and is not additive for every built-in summary: leave it as it is unless a count
 shows it matters.
 
@@ -510,6 +519,34 @@ bound waits for all of it.
   and says why ("A checkpoint record is of a durable commit"). One sync of the journal after the record would
   cover both. Read that paragraph and the model's rule for it before proposing it: if the rule can be turned off
   with nothing broken, it is a saving; if not, it stays three.
+
+## Beside the speed work
+
+### D1. A wait for a commit that gives up
+
+Writer: the kernel's. Written on `door-wait-deadline` and never built or tested.
+
+**What is wrong.** `Db::wait_for_commit(after)` sleeps on the wake word until a commit is published, with no end.
+A thread blocked there cannot be stopped when its database closes. plan.md owes it under "Threads, and a wait
+that ends".
+
+**What to do.** `Db::wait_for_commit(after, within)` waits no longer than `within` and answers none at it, so a
+blocked thread looks up at least that often and stops once its database is closed: the door's call, the kernel's
+`Hold::wait_for`, the wait of each system given a time, and the simulated system's. A wait that a close
+interrupts at once is not built, as plan.md says.
+
+**Before code.** The wake word and who writes it do not change, so nothing is modelled. If building it shows
+that a word two processes see is added or read differently, it is a protocol and its model comes first.
+
+**What closes it.** It builds on the three systems and its tests run. A check on the simulated system that a
+wait answers none at its time with no commit, answers the commit when one is published first, and that a wake
+lost to the time running out is not a commit lost: the next wait for the same `after` answers at once. A test
+on a real system that a thread blocked in a wait ends within its time of the database's close. Hand plants on
+each comparison of a time. design.md's line for `db.wait_for_commit` and plan.md's entry change with it.
+
+**Traps.** A time on a real system is a clock's: which clock, and what a suspended machine does to it, is said
+in the system's code. A wait given a time that has passed answers none and does not sleep. Windows' wait takes
+its time in milliseconds and the others in finer steps: round up, never down to a wait of none that spins.
 
 ## The step's budget
 
