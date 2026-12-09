@@ -19,12 +19,16 @@ def test():
     run = subprocess.run(["cargo", "test", "-p", "hardwood-kernel", "--test", "followed", "--", "--test-threads=1"],
                          capture_output=True, text=True)
     failed = [line for line in run.stdout.splitlines() if line.endswith("FAILED")]
+    if run.returncode and not failed:
+        print(run.stderr[-6000:])
     return run.returncode, failed
 
 original = open(FILE).read()
 code, failed = test()
 print(f"unplanted: exit {code} {failed}")
-ok = code == 0
+if code:
+    sys.exit("the tests do not pass unplanted")
+ok = True
 both = original.replace(PLANTS[7][1], PLANTS[7][2]).replace(PLANTS[8][1], PLANTS[8][2])
 for name, old, new, caught in PLANTS + [("read_chain: both counts", None, None, True)]:
     planted = both if old is None else original.replace(old, new)
