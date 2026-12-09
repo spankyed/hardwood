@@ -21,7 +21,9 @@ type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 /// `count` rows of tree `tree`, with values of 1 to 60 bytes: about 40 bytes a row.
 fn rows(tree: usize, count: u64) -> Rows {
     (0..count)
-        .map(|n| (format!("key/{n:08}").into_bytes(), vec![(tree as u64 + n) as u8; 1 + (n * 7 + tree as u64) as usize % 60]))
+        .map(|n| {
+            (format!("key/{n:08}").into_bytes(), vec![(tree as u64 + n) as u8; 1 + (n * 7 + tree as u64) as usize % 60])
+        })
         .collect()
 }
 
