@@ -79,7 +79,8 @@ Every piece below is worked the same way. Do the steps in order and do not skip 
    simulation and every check of a death runs. The piece's check of this is one drive run with the assert on
    and with it off, giving the same calls to the system in the same order.
 4. **Write the check that closes the piece before the code, and see it fail on master.** Each piece names its
-   claim, and the count it comes to ([What a piece has to be](#what-a-piece-has-to-be)). The check carries `// holds: <claim>` above it, in the directory that is its kind of evidence
+   claim, and the count it comes to ([What a piece has to be](#what-a-piece-has-to-be)). The check carries
+   `// holds: <claim>` above it, in the directory that is its kind of evidence
    ([repository.md](repository.md)), and `cargo xtask claims --write` then moves the claim to held in claims.md. A
    check that passes before the piece is built checks nothing.
 5. **Change only the files the piece lists.** If it cannot be done without another, the piece is wrong or the
