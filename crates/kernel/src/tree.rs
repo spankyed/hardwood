@@ -4325,6 +4325,13 @@ impl<F: File> Db<F> {
         // Counting, nothing was written to be read, and what gives way was counted: no page is written here.
         while top.len() == 1 && level > 1 && matches!(root, Node::Branch(..)) && !self.plan.counting {
             let over = top[0].1;
+            // A page this build laid out is kept until the build ends: what it kept is written now, so that the one
+            // to be read is read from the file as any page is. Every page kept is placed and whole. A root gives way
+            // rarely, so the run is cut in two only then.
+            if self.plan.pages.contains_key(&over.page.get()) {
+                let pages = core::mem::take(&mut self.plan.pages);
+                self.put_out(pages)?;
+            }
             let Node::Branch(entries, _) = self.load(&over, level)? else { break };
             if entries.len() != 1 {
                 break;
