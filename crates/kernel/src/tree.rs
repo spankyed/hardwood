@@ -784,6 +784,8 @@ pub struct Db<F: File> {
     joins_cut_back: u64,
     /// How many nodes joins made of more than two: counted only in a build with checks.
     joins_of_more: u64,
+    /// How many pages beside a small node a write has read to weigh a join.
+    neighbours_read: u64,
     /// The oldest commit held from outside this process, if any is: the checkpoint before the newest, which a
     /// recovery may have to start from.
     floor: Option<Seq>,
@@ -1126,6 +1128,7 @@ impl<F: File> Db<F> {
             join_as_before: false,
             joins_cut_back: 0,
             joins_of_more: 0,
+            neighbours_read: 0,
             floor: None,
             bound: BOUND,
             tracking: None,
@@ -1160,6 +1163,7 @@ impl<F: File> Db<F> {
             join_as_before: false,
             joins_cut_back: 0,
             joins_of_more: 0,
+            neighbours_read: 0,
             floor: None,
             bound: BOUND,
             tracking: None,
@@ -1396,6 +1400,13 @@ impl<F: File> Db<F> {
     #[doc(hidden)]
     pub fn joins_cut_back(&self) -> u64 {
         self.joins_cut_back
+    }
+
+    /// How many pages beside a small node writes have read to weigh a join: what is left of a join the write would
+    /// cut back, which is left alone and still read.
+    #[doc(hidden)]
+    pub fn neighbours_read(&self) -> u64 {
+        self.neighbours_read
     }
 
     /// How many nodes joins made of more than two, in a build with checks.
@@ -4032,7 +4043,10 @@ impl<F: File> Db<F> {
             let mut both = [Node::Leaf(Rc::default(), Read::default()), Node::Leaf(Rc::default(), Read::default())];
             for (aside, which) in both.iter_mut().zip([into, from]) {
                 *aside = match &entries[which].1 {
-                    Node::Page(child) => self.load(child, level - 1)?,
+                    Node::Page(child) => {
+                        self.neighbours_read += 1;
+                        self.load(child, level - 1)?
+                    }
                     node => node.clone(),
                 };
             }
@@ -4056,6 +4070,13 @@ impl<F: File> Db<F> {
                 };
                 // What was met in the one joined from, if joins made it, is met further along now.
                 let later = joined_at.iter().position(|(key, _)| *key == separator).map(|at| joined_at.remove(at).1);
+                // Joins go from the first entry on, so one made by joins is joined to the one before only if its
+                // first part, passed over then, held nothing: one small would have been joined to the one before
+                // first, and one not small would have kept the two from being small.
+                debug_assert!(
+                    later.as_ref().is_none_or(|met| met.first() == Some(&0)),
+                    "what joins made is joined to the one before only when its first part held nothing"
+                );
                 let mut boundaries = match joined_at.iter().position(|(key, _)| *key == begins) {
                     Some(at) => joined_at.remove(at).1,
                     None => Vec::new(),

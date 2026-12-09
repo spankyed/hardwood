@@ -85,6 +85,41 @@ fn shape(db: &Db<Sim>) -> Vec<Vec<u16>> {
     levels
 }
 
+/// How many pages of the tree are under half a page, the root aside: each a neighbour read when a write touches it.
+fn small_pages(db: &Db<Sim>) -> usize {
+    let file = db.store().file().bytes();
+    let root = db.root(At::Newest).expect("it is read").expect("there is a catalog");
+    let read = |number: PageNumber| {
+        let at = number.get() as usize * PAGE;
+        &file[at..at + PAGE]
+    };
+    let catalog = Leaf::open(read(root.child.page)).expect("the catalog is a leaf");
+    let cell = catalog.cells().next().expect("it names the tree").expect("it is a cell");
+    let (top, _, _) = catalog::Entry::read(cell.value.here).expect("it is an entry").root.expect("it holds rows");
+    let (mut small, mut at_level) = (0, vec![top]);
+    while !at_level.is_empty() {
+        let mut below = Vec::new();
+        for number in at_level {
+            let bytes = read(number);
+            let used = match page::Header::read(bytes).expect("it has a header").kind {
+                Kind::Branch => {
+                    let branch = Branch::open(bytes).expect("it is a branch");
+                    let entries: Vec<_> = branch.entries().map(|entry| entry.expect("an entry")).collect();
+                    below.extend(entries.iter().map(|entry| entry.child.page));
+                    20 + branch.prefix().len() + entries.iter().map(|entry| entry.bytes()).sum::<usize>()
+                }
+                _ => {
+                    let leaf = Leaf::open(bytes).expect("it is a leaf");
+                    18 + leaf.prefix().len() + leaf.cells().map(|cell| cell.expect("a cell").bytes()).sum::<usize>()
+                }
+            };
+            small += usize::from(number != top && used < PAGE / 2);
+        }
+        at_level = below;
+    }
+    small
+}
+
 /// The height of the tree and of the catalog: the pages a commit of one key in it changes.
 fn path(db: &Db<Sim>) -> usize {
     let root = db.root(At::Newest).expect("it is read").expect("there is a catalog");
@@ -173,8 +208,7 @@ const ONE_KEY: u64 = 1000;
 const PASSES: usize = 5;
 
 /// A commit of one key over a settled tree writes past its path only to even out what was left small, once: the
-/// same thousand commits made five times write past their paths no more often each time, and the last time not
-/// at all. And a commit that writes past its path leaves nothing it wrote small, which is what tells evening out
+/// same thousand commits made five times write past their paths in the first time only. And a commit that writes past its path leaves nothing it wrote small, which is what tells evening out
 /// from writing the same two pages again. By the old rule the last time still writes past, at leaves and at
 /// branches, and leaves what it wrote small: the waste came back at every touch.
 #[test]
@@ -185,10 +219,14 @@ fn a_commit_of_one_key_writes_past_its_path_only_to_even_out_what_was_small() {
         let mut passes = [[0u64; PASSES]; 2];
         let mut left_small = [0u64; 2];
         let mut cut_back = 0;
+        let mut read = [[0u64; PASSES]; 2];
+        let mut small = [[0usize; 2]; 2];
         for (as_before, rule) in [false, true].into_iter().enumerate() {
             let mut db = made(rows, keys, rule);
             let made_cut_back = db.joins_cut_back();
+            small[as_before][0] = small_pages(&db);
             for (pass, past) in passes[as_before].iter_mut().enumerate() {
+                let neighbours = db.neighbours_read();
                 for round in 0..ONE_KEY {
                     let n = (rows / 3 + round * 7) % rows;
                     let wrote = tree_pages(&mut db, |db| {
@@ -213,15 +251,20 @@ fn a_commit_of_one_key_writes_past_its_path_only_to_even_out_what_was_small() {
                         }
                     }
                 }
+                read[as_before][pass] = db.neighbours_read() - neighbours;
             }
             cut_back += db.joins_cut_back() - made_cut_back;
+            small[as_before][1] = small_pages(&db);
         }
         let [now, before] = passes;
         eprintln!(
-            "{rows} rows of {keys:?}: commits past their path in each pass {now:?}, by the old rule {before:?}; left small {left_small:?}"
+            "{rows} rows of {keys:?}: commits past their path in each pass {now:?}, by the old rule {before:?}; \
+             left small {left_small:?}; neighbours read in each pass {:?}, by the old rule {:?}; \
+             small pages made and after the passes {:?}, by the old rule {:?}",
+            read[0], read[1], small[0], small[1]
         );
-        assert!(now.windows(2).all(|two| two[1] <= two[0]), "{keys:?}: {now:?} rose");
-        assert_eq!(now[PASSES - 1], 0, "{keys:?}: the last pass wrote past its path");
+        // What is past the path in the first pass evens out a small node beside a fuller one, once.
+        assert!(now[1..].iter().all(|past| *past == 0), "{keys:?}: {now:?} past the path after the first pass");
         assert_eq!(left_small[0], 0, "{keys:?}: a commit past its path left what it wrote small");
         assert!(before[PASSES - 1] > 0 && left_small[1] > 0, "{keys:?}: the old rule's waste was not seen");
         // The new rule asserts, in a build with checks, that no join writes again the pages it read; the old rule
