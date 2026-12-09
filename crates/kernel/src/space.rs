@@ -404,6 +404,12 @@ impl Space {
         self.undo = Some(Undo { steps: Vec::new(), leased: self.leased.clone(), out: self.out.clone() });
     }
 
+    /// Whether a mark is kept: whether [`Space::back`] goes back to anything.
+    #[must_use]
+    pub fn is_marked(&self) -> bool {
+        self.undo.is_some()
+    }
+
     /// Keep what changed since the mark, and no longer what undoes it.
     pub fn keep(&mut self) {
         self.undo = None;
