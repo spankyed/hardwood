@@ -100,7 +100,7 @@ impl Load {
     /// How many bytes it keeps in memory: the rows of the leaf it is filling, the last key of the leaf before, what
     /// each leaf it wrote is to its parent, and the extents it filled. What each leaf is to its parent is kept until
     /// the load is done and its branches are written, so this grows with the leaves, by about a hundred and forty
-    /// bytes a leaf, and nothing else does.
+    /// bytes a leaf, and by sixteen bytes an extent it filled.
     #[must_use]
     pub fn held(&self) -> usize {
         let row = |(key, value): &Row| {

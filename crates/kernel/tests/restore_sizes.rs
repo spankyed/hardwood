@@ -56,9 +56,22 @@ fn a_restore_of_a_hundred_trees_one_several_extents_long_holds_a_small_part_of_i
     hold.transact(|db| {
         for (name, rows) in names.iter().zip(&given) {
             let mut load = db.load_inside(Layout::default())?;
+            // Before its first leaf is written, a load holds every row given, each with its key and its value in a
+            // vector of its own: their bytes and at least 48 bytes a row more, and more with each row.
+            let (mut given, mut before) = (0, 0);
             for (n, (key, value)) in rows.iter().enumerate() {
                 db.load_row(&mut load, key, value)?;
                 rows_loaded += 1;
+                if load.pages() == 0 {
+                    given += key.len() + value.len();
+                    let held = load.held();
+                    assert!(
+                        held >= given + 48 * (n + 1) && held > before,
+                        "{held} bytes for {} rows of {given}",
+                        n + 1
+                    );
+                    before = held;
+                }
                 // Every thousand rows, and after the last, as the load is about to be done.
                 if n % 1_000 == 999 || n + 1 == rows.len() {
                     let (held, leaves) = (load.held(), load.pages() as usize);

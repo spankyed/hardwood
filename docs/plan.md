@@ -971,14 +971,15 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     replay; what it took and planted none of free after a commit, a rollback past a plant and an abort; a plant once and
     by that write; a failed sync answered, ignored and unwound past; the second look; where the extents are taken; and a
     writer that dies at each call of a write that loads, plants and puts beside it, mended where its record is whole.
-    The door's case restores 70 trees, more than there are leases, in one write. What a load holds in memory while it loads, at elmdb's
-    figures (2026-12-09; `crates/kernel/tests/restore_sizes.rs`): a hundred trees in one write, the longest 104,858 rows
-    in 1,039 leaves, held 286,537 bytes at most, 275 bytes a leaf, against at most 300 written before it was read. A
-    load writes each leaf as it fills and keeps what it is to its parent, 128 bytes and its first key, in a list with
-    room for up to twice what it holds; so a tree of 300 MB, about 75,000 leaves, holds about 10 to 20 MB as it loads,
-    and the write's own trees hold none of it. The load copied that list whole to write its branches; it reads it where
-    it lies, so the end of a load holds it once (`Load::held` counts it). That nothing is leased is held at the door,
-    every lease taken through the write (`crates/hardwood/tests/loads.rs`).
+    The door's case restores 70 trees, more than there are leases, in one write. What a load holds in memory while it
+    loads, at elmdb's figures (2026-12-09; `crates/kernel/tests/restore_sizes.rs`): a hundred trees in one write, the
+    longest 104,858 rows in 1,039 leaves, held 286,537 bytes at most, 275 bytes a leaf, against at most 300 written
+    before it was read. A load writes each leaf as it fills and keeps what it is to its parent, 128 bytes and the
+    shortest key that parts it from the one before, in a list with room for up to twice what it holds; so a tree of 300
+    MB, about 75,000 leaves, holds about 10 to 20 MB as it loads, and the write's own trees hold none of it. The load
+    copied that list whole to write its branches; it reads it where it lies, so the end of a load holds it once
+    (`Load::held` counts it). That nothing is leased is held at the door, every lease taken through the write
+    (`crates/hardwood/tests/loads.rs`).
   - **What v3's build on the door found** (elmdb's `master` at 82f2845, 2026-12-07). Five, beside what hardwood#202 and
     #204 hold already.
     - **Whether a commit is durable is answered after an expiry, and stays a read.** `Db::durable` answered a failed
