@@ -36,7 +36,7 @@ jobs:
         run: |
           documents=false
           if [ "$EVENT" = pull_request ]; then
-            changed=$(git diff --name-only "$BASE"...HEAD)
+            changed=$(git diff --name-only --no-renames "$BASE"...HEAD)
             echo "$changed"
             if [ -n "$changed" ] && ! echo "$changed" | grep -qvE '^docs/|\.md$'; then
               documents=true
