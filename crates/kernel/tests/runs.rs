@@ -126,3 +126,44 @@ fn a_commit_of_a_handful_of_rows_on_space_broken_up_by_use_is_written_in_a_call_
     );
     assert!(most <= STEP_RUNS_AT_MOST, "the most, {most} runs");
 }
+
+/// The figure expected before it was read, for the same step on a database fresh from its making: a hundred thousand
+/// rows put, and nothing deleted, so what is free is only what the steps before freed. The step's ten or so pages
+/// were expected in one run in nine commits of ten, taken from the end of the file or from the run the commit before
+/// it wrote and freed.
+const FRESH_ONE_RUN_IN_TEN_AT_LEAST: usize = 9;
+
+#[test]
+fn a_commit_of_a_handful_of_rows_on_a_database_fresh_from_its_making_is_written_in_a_call() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    let row = |n: u64| format!("row/{n:08}").into_bytes();
+    let mut draw = Draw(11);
+    for chunk in 0..20u64 {
+        db.begin().expect("no write is open");
+        (chunk * 5_000..(chunk + 1) * 5_000).for_each(|n| _ = db.put(b"t", &row(n), &[n as u8; 100]).expect("open"));
+        db.commit().expect("it is committed");
+    }
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for _ in 0..1_000 {
+        let before = db.runs_written();
+        db.begin().expect("no write is open");
+        for _ in 0..5 {
+            let n = draw.below(100_000);
+            db.put(b"t", &row(n), &vec![n as u8; 60 + draw.below(120) as usize]).expect("a write is open");
+        }
+        db.commit().expect("it is committed");
+        let after = db.runs_written();
+        runs.push((after.0 - before.0, after.1 - before.1));
+    }
+    let mut by_runs: Vec<u64> = runs.iter().map(|(_, runs)| *runs).collect();
+    by_runs.sort_unstable();
+    let (pages, all): (u64, u64) = runs.iter().fold((0, 0), |(p, r), (pages, runs)| (p + pages, r + runs));
+    let one = by_runs.iter().filter(|runs| **runs == 1).count();
+    let first: usize = runs[..100].iter().filter(|(_, runs)| *runs == 1).count();
+    eprintln!(
+        "fresh step: {pages} pages in {all} runs over 1,000 commits; {one} in one run ({first} of the first 100), nine in \
+         ten in {} or fewer, the most {}",
+        by_runs[899], by_runs[999]
+    );
+    assert!(one * 10 >= FRESH_ONE_RUN_IN_TEN_AT_LEAST * 1_000, "{one} of 1,000 in one run");
+}
