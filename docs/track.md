@@ -179,10 +179,15 @@ directory of few files and of many), and what was counted is compared. Two kinds
 2. The write path: W1, W2, W3.
 3. R1, whose design is reviewed and whose model is next. It touches no file W4 to W6 touch, so it may go beside
    them.
-4. W4 (its model first), W5 (its design note first), W6. W7 goes beside any of them once W1 is in.
+4. W4 (its model first), W5 (its design note first), W6. W7 goes beside any of them once W1 is in, and so does
+   W3b once W3 is. W3a is a reading at W3's head.
 5. The read path: R3 to R9, then R10 if a reading asks for it.
 6. C1 and C2, the checkpoint.
 7. [After the speed work](#after-the-speed-work).
+
+What elmdb has asked for is [What elmdb asks](#what-elmdb-asks): each of its requests open on this repository is
+closed, landed or refused with why, before hardwood is called landed, and none of them holds W1 to W3. elmdb's
+cutover to hardwood is elmdb's, in its repository, and is not waited for here (the owner, 2026-12-09).
 
 D1, the wait that gives up, touches nothing W1 to W6 touch. It goes where the kernel's writer is waiting on a
 review or a run, and no later than after W6.
@@ -359,6 +364,79 @@ pages and within any one. The crash simulation tears there, and the journal's mo
 written or not" is anywhere taken for granted of pages a commit writes. `Summary` (`summary_of`)
 is recomputed beside the hash and is not additive for every built-in summary: leave it as it is unless a count
 shows it matters.
+
+### W3a. Where a commit's pages lie
+
+Writer: none yet. It is a reading first, the measurer's, at W3's head, and then a decision.
+
+**What was found** (2026-12-09, W3's `runs.rs`, written down first as nine commits in ten in at most two runs,
+and wrong). On a database in its steady state, 100 thousand rows with every seventh deleted and then a thousand
+commits of five scattered puts, the next thousand such commits wrote 11.8 pages each in 3.3 runs: none in one,
+nine in ten in four or fewer, four the most. One commit's pages lay at 142 to 144, 590, 1227 to 1230 and 3788
+to 3791. The file does not grow, and that is why: a step frees the pages the steps before it wrote, a root, a
+few branches and a few leaves each written at another time and so lying apart, and what comes free is holes of
+a few pages. No free extent holds a whole commit, so the smallest that would is never found, and placement
+falls to the largest first, which is already the fewest extents the free space allows. W3 takes a commit from
+a call a page to a call a run, 12 to 3.3 here. It cannot take it to one.
+
+Those are the tree's pages. A commit's pages of the space chain, one or a few, are written by a call of their
+own (`write_space_after`), so a steady step is about 4.3 calls before its record, not 3.3. That call is
+[W3b](#w3b-the-chains-pages-in-the-last-runs-call).
+
+**What it does to the budget.** [The step's budget](#the-steps-budget) has 39 pages written at 41 µs, a call a
+run, and took a run to be most of a commit. At 3.5 pages a run that is about eleven calls, twelve with the
+chain's, and not one or two; at about 1.5 µs a call that W3 does not save, about 15 µs a step, and 1 to 2 µs on
+a commit of one row. The budget has no part with that much to spare.
+
+**What it does to the checkpoint.** design.md ("A commit's pages are taken in runs") has a checkpoint sync
+every page written since the one before, and that sync's cost turns on where the pages lie far more than on
+how many they are. Steps scattered over the file are paid for there as well as in calls.
+
+**The reading, before anything is decided.** At W3's head, with timers placed: the time a step spends in calls that
+write pages, and the time of the checkpoint that follows a thousand steps, on a database fresh from the end of its
+file and on one in the steady state above; and the same for LMDB (its sync is its checkpoint), which writes a
+commit's changed pages the same way, a call for each stretch of pages one after another, from a free list as broken
+up. If LMDB pays what hardwood pays, the claim is not moved by it and the reading of record says which state it
+measures, as it says the sizes. If it does not, one of the ways below is taken.
+
+**The ways, none taken.**
+
+1. **A commit's pages from the end of the file, and the holes left to the vacuum** (#194). One run a commit.
+   The file grows by what steady work leaves in holes until the vacuum moves the tail into them, so the vacuum
+   stops being a tool run by hand and becomes part of every database's cost: its writes are what is paid, later.
+2. **An extent kept for runs.** Placement holds back one free extent of a commit's size or more where it has
+   one, and takes a commit's run from it, filling holes only with what does not fit. It moves nothing, and it
+   only helps while such an extent exists, which steady work does not make; so it defers the first way's
+   growth and does not replace it.
+3. **The holes, and the calls counted.** As W3 leaves it: the bound of four runs for such a commit asserted, as
+   it is, and the budget's row for pages written says twelve calls and not two. It is paid again at every
+   checkpoint's sync.
+
+What is weighed is the calls, the checkpoint's sync and the file's size: the first way pays in size and in the
+vacuum's writes, the third at every commit and every checkpoint. A read of a page already in memory costs the
+same wherever the page lies; a cold read's locality is a smaller third thing, and is read with E2 if at all.
+
+### W3b. The chain's pages in the last run's call
+
+*Bookkeeping.* Writer: the kernel's. After W1 and W3 are on master: W1 changes `write_space_after` again.
+
+**What is wrong.** A commit's pages of the space chain go out by a call of their own, a call a commit that
+W3 leaves.
+
+**What to do.**
+
+1. The order: W3's build writes its pages (`put_out`) before `write_space_after` lays out the chain, and the
+   chain's bytes are known only once its pages are taken. `put_out` moves after the chain is laid out, and the
+   chain's pages go into the same map of pages, written with the tree's runs. Neither is synced or named before
+   the record, so the order between them changes nothing a crash can see; the crash simulation is what holds
+   that, and it is run with the order changed before anything else is.
+2. The place: the chain's page is taken by `space.take(1)`, the smallest free extent, so it lies apart. It is
+   taken instead where it is free past the end of the commit's last run, and by `take(1)` where it is not: a
+   new operation of the space, with its undo, which W2's count from cuts reads.
+
+**What closes it.** The count W3's `runs.rs` has: a steady step's calls fall from its runs and its chain pages
+to its runs alone, wherever the page past the last run's end was free, and the test says how often that was.
+The bytes of the file after the commit are the same as before the piece but for where the chain's pages lie.
 
 ### W4. A write that begins without listing the directory
 
@@ -608,6 +686,21 @@ bound waits for all of it.
   cover both. Read that paragraph and the model's rule for it before proposing it: if the rule can be turned off
   with nothing broken, it is a saving; if not, it stays three.
 
+- **C3. The chain begun again by the checkpoint.** *Protocol.* A commit begins the chain of space pages again,
+  saying the whole space from nothing, once the pages written since its last whole are as many as that whole
+  was (`write_space_after`): so a follower reads at most twice the whole. The whole is every free extent,
+  every waiting one and every dropped subtree, about 16 bytes each, and whichever write trips the ratio writes
+  all of it: 51 pages by a commit of one key in a tree of 2 million rows, which every other such commit says in
+  one (E2's table, 2026-12-09). On average it is under two pages a commit; at the worst nothing bounds it but
+  how broken up the space is, and it is a step that takes several times as long as the ones beside it. Change:
+  the checkpoint writes the whole, which already syncs the data file and is off a step's path, and a commit
+  writes only its change; the bound on what a follower reads is kept, by the checkpoint taking a whole where
+  the chain has passed the ratio, and by a commit doing so still where no checkpoint has come in time, with
+  that said as a count. Its model first: which chain a follower, a recovery and a second writer read while the
+  checkpoint's whole is written and not yet named. What closes it: over a thousand settled one-key commits a
+  commit's chain pages are one at the most, counted, checkpoints among them; and the follower's bound, asserted
+  as it is now. After C1, since whose thread takes a checkpoint decides who writes the whole.
+
 ## Beside the speed work
 
 ### D1. A wait for a commit that gives up
@@ -646,7 +739,12 @@ the newest checkpoint its journal records and nothing newer. Nothing does that. 
 `hardwood_sys::Directory::open`, which makes the directory, makes and locks a session file in it and opens the
 data file to write, and each of those is refused on a file system mounted read-only.
 
-**What is to be decided first, in design.md, before code.** What such an open sees. elmdb's contract is that a
+**Decided: the second way below** (2026-12-09). elmdb said on #263 what it needs: commits already answered
+durable are seen by a read-only open after the writer was killed before its close. A close's checkpoint cannot
+give that, so the open replays the journal in memory. It is a protocol piece: its model comes first, and
+design.md's "Read-only media" is rewritten in the model's pull request.
+
+**What was to be decided.** What such an open sees. elmdb's contract is that a
 database written, made durable and closed, then mounted read-only, answers with everything committed before the
 close, and a small database may never have taken a checkpoint. Two ways, and the first is the smaller:
 
@@ -667,8 +765,9 @@ page is damaged. A reader that answers damage for both would refuse a sound data
 
 **What closes it.** A claim, written before the code: `open.writes-nothing`, due at stage 5, by `Sim`. An
 open of a directory whose system refuses every write, growth, lock file and sync answers reads of the newest
-checkpoint and asks the system for none of them (a count of calls, all zero); every write through it is
-refused; a read during which a writer through another mount moved two checkpoints on is answered that it
+durable commit, a writer killed before its close among the cases, and asks the system for none of them (a count
+of calls, all zero); every write through it is refused; a read during which a writer through another mount
+moved two checkpoints on is answered that it
 expired, and a read that meets a page written wrong under a checkpoint still the newest or the one before is
 answered damage: the case asserts each answer. Outside the ledger, elmdb's own check, on a mount that is
 read-only in fact, in its repository.
@@ -677,6 +776,93 @@ read-only in fact, in its repository.
 there, which is why the reader is safe only on the newest checkpoint or the one before. The open checks (device,
 inode, size) still hold. A reading store (R1) is already never written; the directory and the lock file are what
 is left.
+
+## What elmdb asks
+
+elmdb is what hardwood is for, and what it asks is an issue here. Each is closed one of two ways: landed, by the
+piece named, or refused, with why written on the issue. One that is neither when the rest is done holds the
+landing. A new request gets a row here in the pull request that answers it.
+
+| Issue | What is asked | Where it is | Whose |
+| --- | --- | --- | --- |
+| #263 | An open of a directory mounted read-only | [D2](#d2-an-open-that-writes-nothing), the second way | The kernel's writer |
+| #204 | What an open restored; a restore of many trees | [E1](#e1-what-is-left-of-204) | The kernel's writer |
+| #275 | Larger branch pages, before the format is fixed | [E2](#e2-what-a-larger-page-buys) | The measurer reads; the owner decides |
+| #274 | Reads that hand a closure the bytes | [E3](#e3-reads-by-closure), with R7 to R9 | The read path's writer |
+| #273 | Many sorted keys in one descent | [E4](#e4-many-sorted-keys-in-one-descent), after R8 | The read path's writer |
+
+### E1. What is left of #204
+
+Writer: the kernel's and the door's. The issue's last comment asks two things, and plan.md ("What v3's write
+path asks besides") says both are built. Neither is closed until what elmdb said is held by name.
+
+1. **What an open restored.** `Db::restored` and `Hold::restored`, with `crates/kernel/tests/restored.rs`. Each
+   of elmdb's four sentences is held to a test by name: a clean close and reopen says nothing; a recovery, then
+   a write shorter than the one cut, a clean close and reopen says nothing; a recovery says the commit it came
+   back to; an open syncs nothing. A sentence no test holds is a tests-only pull request.
+2. **A restore of many trees against `LEASES = 64`.** A restore's loads run inside the write that plants them
+   and lease nothing, so the bound does not rise. `crates/hardwood/tests/loads.rs` restores 70 trees
+   (`LEASES + 6`) of a few rows each. elmdb's figures are 100 trees, the largest 300 MB, and the check is made
+   at them: 100 trees in one write, one of them many extents long, with a count that no lease was taken, and
+   what the write holds in memory while it loads said as a figure. The largest tree at its real size is a
+   reading on the runner and not a test.
+
+The issue is then answered with which test holds which, and closed. The simulation `Db::restored` does not
+have is [After the speed work](#after-the-speed-work)'s third item and stays there.
+
+### E2. What a larger page buys
+
+Nothing is to be built to answer this: `file::Header::new` takes a page of any power of two from 4 to 64 KiB
+already. It is a reading, and then a decision, and the decision is due before the format's golden files are
+called fixed.
+
+**The reading.** On the runner, for trees of 100 thousand, 500 thousand and 2 million keys, of keys of 8, 16
+and 64 bytes, at pages of 4, 8 and 16 KiB: the tree's height; pages and bytes read by a point read, cold and
+kept; what a commit of one key writes in pages and bytes, and of a hundred keys spread; a scan of a thousand
+rows; the file's size. Counts first, from the simulated system, and times beside them. The figure expected
+before it is read: at 4 KiB a branch holds a child in 50 bytes and its key, so about 60 of 16-byte keys and 35
+of 64; at 16 KiB four times that, which takes a level off between about 200 thousand and 13 million keys of 16
+bytes, and every page a commit writes is four times the bytes to sum, hash and write.
+
+**What limits a branch** (counted 2026-12-09, the reading's first tables). About 48 entries at 4 KiB whatever
+the key's length, since separators are shortened: what is left of an entry is the child, 50 bytes (the page 6,
+its sum 4, its stamp 8, the interval's stamp 8, the count 8, the hash 16), with 5 of slot and separator
+header. So a larger page is one way to more children a branch, and a thinner child is another, which writes no
+more bytes where a page of four times the size writes four times. Nothing the child says is dropped. The hash
+and the sum have a reason to be as wide as they are. The rest have none that the kernel's writer finds: no
+field is aligned now, a search compares separators and decodes only the child it takes, pages are written whole
+and never in place, and the golden bytes are not yet fixed. The stamp and the interval's as differences from
+the branch's own stamp, never negative and 1 to 4 bytes within an epoch, and the count in the bytes it needs,
+take 15 to 18 bytes off: about a third more children a branch. The reading says, by arithmetic from the
+counted entries and marked as arithmetic, the height each tree would have at 4 KiB with a child of 34 bytes
+and of 26.
+
+**What it decides.** Written in design.md with the reading, one of these or two together: pages stay 4 KiB; the door
+makes databases at another size by default; a branch page of its own size; a thinner child. The last two are changes
+to the format, each a piece of its own with golden pages, the kernel's writer's. A value lies in its leaf up to a
+quarter of a page, so the size also moves where elmdb's rows spill: that is read too, on rows of 400 bytes, 2 KiB
+and 6 KiB.
+
+### E3. Reads by closure
+
+R9 gives a scan's rows to a closure, and plan.md owes it. #274 asks the same of a point read. It is closed by
+R7 to R9 where they come to this, and by a piece after R9 for what they leave: a get and a scan on `Snap` and
+`Tx` that hand a closure the key and value as they lie in the page, or in the value's own pages put together
+once, with a scan stopped by what the closure answers. Its count, asserted on the simulated system and in the
+door's exemplars: no allocation for a row that lies in its leaf, and one for a value in pages of its own. The
+copying `get` and `scan` stay, written over these.
+
+### E4. Many sorted keys in one descent
+
+After R8, since it walks a page's bytes as R8 leaves them. `Snap` and `Tx` take keys in ascending order and
+answer each, going down from the root once and from then only as far up as the next key needs: the next key
+is looked for in the leaf held, then under the branch held, and so on up. It gives values as E3 does. Keys
+out of order are refused, not sorted.
+
+**Its count.** The pages read are the distinct pages on the keys' paths, no more: k keys in one leaf read a
+path once, not k times, and k keys in k leaves under one branch read the branch once. The check counts page
+reads on the simulated system for both, and for keys spread over the whole tree, where it must cost no more
+than k gets. The reading: 150 and 450 keys of a tree of 500 thousand, beside as many gets.
 
 ## The step's budget
 
@@ -688,17 +874,17 @@ floor or the claim does not hold, and what is still loose after W1 to W6 is this
 | --- | --- | --- | --- |
 | 55 gets | 60 | 30: a page the write holds is not copied again | R7, R8 |
 | 40 units | 90 | 20: a mark is a note of where the write stands | A piece to be written once W5 says what a mark holds |
-| 39 pages written | 97, a call each | 41, a call a run | W3 |
+| 39 pages written | 97, a call each | 41, a call a run, if a run is most of a commit; about 56 at the 3.5 pages a run a database in its steady state gives | W3, [W3a](#w3a-where-a-commits-pages-lie) |
 | 25 leaves and 14 branches | 45 | 45 | W5 |
 | The record, the space, begin, publishing | 30 | 30 | W1, W4, W6 |
 | 43 descents for puts | 30 | 30 | W5 |
 | Packing what is put (zstd) | 21 | 21 | The caller's, the same on both |
 
-That is about 0.22 ms. A reply as the app writes one is 240 commits of a few rows each, so it stands or falls on
-the commit of one row: 20 to 25 µs at its floor (a path of four pages changed in place, written, a record, the
-space) against LMDB's 24 to 35. If the runner's reading, with everything landed, has the step or the reply level
-with LMDB's and not faster, that is a finding for the user, with the reading beside it: whether the claim's
-words change is theirs to decide, and nobody working from this file changes them.
+That is about 0.22 ms, or 0.235 with the steady state's runs. A reply as the app writes one is 240 commits of a few
+rows each, so it stands or falls on the commit of one row: 20 to 25 µs at its floor (a path of four pages changed in
+place, written, a record, the space) against LMDB's 24 to 35. If the runner's reading, with everything landed, has
+the step or the reply level with LMDB's and not faster, that is a finding for the user, with the reading beside it:
+whether the claim's words change is theirs to decide, and nobody working from this file changes them.
 
 ## After the speed work
 
@@ -713,7 +899,16 @@ In this order.
 5. The format's specification and golden files, and a reader written from the specification alone. The claim
    `format.second-reader` is withdrawn; bringing it back is a decision, as [not-building.md](not-building.md)
    says.
-6. `owed.rs` tightened after #245 (pages a join alone writes, counts, plants), and the rest of plan.md's Owed by
+6. **A load that holds a page a level.** A tree built aside keeps what each leaf it wrote is to its parent until
+   it is sealed, and writes the branches then: 128 bytes a leaf in memory and as much again in the list's
+   slack, 275 a leaf counted on a tree of 1,039 leaves (E1's check, `Load::held`), so a tree of 300 MB holds 10
+   to 20 MB while it loads. Nothing needs the list whole: the plant names the load's extents and not its pages,
+   the seal syncs and reads back by extent, and a branch may lie anywhere in what the load took. Change: a
+   branch being filled for each level, written as it fills and taking its room as a leaf does; the last branch
+   of a level is cut by what is left and not by the whole level. Its count, asserted where `Load::held` is
+   read: what a load holds is at most the tree's height in pages and the leaf being filled, at 1 thousand
+   leaves and at 100 thousand the same. Writer: the kernel's.
+7. `owed.rs` tightened after #245 (pages a join alone writes, counts, plants), and the rest of plan.md's Owed by
    the stage each gates.
 
 ## Merged, and not right yet
@@ -722,8 +917,6 @@ Each is small, and each is somebody's to close when they are next in that file.
 
 - The let-stand notes for crates the night does not mutate: the feed's flags that only reach, and the trim's
   `oldest + 1`. The trim is better held by a property, that it keeps no more than it must.
-- `+=` for `*=` in `Db::reopened` is let stand as a timeout one run caught and one did not. A timeout is not a
-  kill: a test with a bounded loop makes it one.
 - The seven mutants of `sys/src/crc32c.rs` that a runner of the other kind of processor cannot compile are noted
   and not killed. A runner of each kind would kill them.
 - plan.md's figures for reads are from before #251; #255 corrects them.
@@ -738,7 +931,7 @@ What elmdb's v3 does above the door is elmdb's plan, and two things found there 
 call to the store crosses to an owner thread and back for each get (5 to 10 µs each), and each read of the engine
 is a snapshot of its own (a thread opened is 150 to 450 of them). Neither is fixed here. What they ask of the
 door is in #204 and plan.md's "What v3 asks of the door": a snapshot that many reads share is there already, and
-R1 and R4 are what make one cheap.
+R1 and R4 are what make one cheap. What it has asked for here is [What elmdb asks](#what-elmdb-asks).
 
 ## Landed
 
