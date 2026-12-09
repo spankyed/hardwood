@@ -14,8 +14,10 @@
 
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use hardwood_checks::walk::walk;
+use hardwood_format::branch::{Branch, Child};
 use hardwood_format::page::{self, Kind};
 use hardwood_kernel::commit::Hold;
 use hardwood_kernel::journal::LEAST;
@@ -37,6 +39,10 @@ const BATCH: u64 = 10_000;
 const READS: u64 = 1000;
 /// How many commits of the same kind follow the first after the build, before the one read as settled.
 const MORE: usize = 10;
+/// How many settled one-key commits are counted for how often the chain is written whole.
+const SETTLED: usize = 1000;
+/// The children a branch entry might be made thinner to, in bytes, against its 50.
+const THINNER: [usize; 2] = [34, 26];
 
 /// The key numbered `n`, of `len` bytes: eight bytes that differ from key to key, in no order, then a filler.
 fn key(n: u64, len: usize) -> Vec<u8> {
@@ -150,6 +156,10 @@ struct Counted {
     height: u8,
     catalog: u8,
     branch_entries: f64,
+    /// A branch's bytes in entries, on average, and an entry's bytes but its child's, on average.
+    branch_used: f64,
+    entry_beside_child: f64,
+    tree_leaves: u64,
     cold_pages: usize,
     cold_bytes: usize,
     kept_pages_per_read: f64,
@@ -164,6 +174,7 @@ struct Counted {
 #[derive(Clone, Copy, Default)]
 struct Wrote {
     calls: usize,
+    bytes: usize,
     /// Leaves and branches: the tree's path and the catalog's.
     tree: usize,
     /// Pages of the space chain: what the commit says of the file's space.
@@ -242,6 +253,26 @@ fn counted(page: u32, count: u64, key_len: usize) -> Counted {
         (walked.leaves + walked.branches - roots) as f64 / walked.branches as f64
     };
     let end_bytes = db.store().end() * u64::from(page);
+    // A branch's entries counted in bytes, read from every branch the walk reached: what a thinner child would
+    // leave room for is arithmetic from these, and marked so.
+    let file = db.store().file().sim.bytes();
+    let size = page as usize;
+    let (mut used, mut entries) = (0usize, 0usize);
+    for &at in &walked.reached {
+        let bytes = &file[at as usize * size..(at as usize + 1) * size];
+        if page::Header::read(bytes).map(|header| header.kind) == Ok(Kind::Branch) {
+            let branch = Branch::open(bytes).expect("a branch reached opens");
+            for entry in branch.entries() {
+                used += entry.expect("an entry reads").bytes();
+                entries += 1;
+            }
+        }
+    }
+    let branches = walked.branches.max(1) as f64;
+    let branch_used = used as f64 / branches;
+    let entry_beside_child = if entries == 0 { 0.0 } else { used as f64 / entries as f64 - Child::BYTES as f64 };
+    // The catalog of one tree is a leaf.
+    let tree_leaves = walked.leaves - 1;
 
     // A scan of a thousand rows, cold.
     db.forget();
@@ -255,6 +286,9 @@ fn counted(page: u32, count: u64, key_len: usize) -> Counted {
         height,
         catalog,
         branch_entries,
+        branch_used,
+        entry_beside_child,
+        tree_leaves,
         cold_pages,
         cold_bytes,
         kept_pages_per_read,
@@ -284,6 +318,7 @@ fn committed(
     for (asked, _) in db.store().file().sim.log() {
         if let Asked::Write { bytes, .. } = asked {
             wrote.calls += 1;
+            wrote.bytes += bytes.len();
             for one in bytes.chunks(size) {
                 match page::Header::read(one).map(|header| header.kind) {
                     Ok(Kind::Leaf | Kind::Branch) => wrote.tree += 1,
@@ -345,6 +380,60 @@ fn spill_pages(page: u32, len: usize) -> usize {
     moved(&db, Call::Write).0
 }
 
+/// The tree's height if a branch's entries took `child` bytes for their child and the rest as counted, its
+/// branches as full in bytes as counted: arithmetic, not a reading.
+fn height_if(c: &Counted, child: usize) -> u8 {
+    let fanout = c.branch_used / (c.entry_beside_child + child as f64);
+    let mut levels = 1u8;
+    let mut under = c.tree_leaves as f64;
+    while under > 1.0 {
+        under = (under / fanout).ceil();
+        levels += 1;
+    }
+    levels
+}
+
+/// Over `SETTLED` one-key commits after the first `MORE` + 1, the chain's pages each wrote and how often its tree
+/// pages were not the path.
+fn settled(page: u32, count: u64, key_len: usize) -> String {
+    let mut db = made(page, count, key_len);
+    db.forget();
+    forget_log(&mut db);
+    db.get(At::Newest, TREE, &key(count / 2, key_len)).expect("it is read").expect("it is there");
+    let path = moved(&db, Call::CopyOut).0;
+    let one = |db: &mut Db<Counting>, round: u64| {
+        db.put(TREE, &key((count / 3 + round * 7) % count, key_len), &value(round, VALUE)).map(|_| ())
+    };
+    for round in 0..=MORE as u64 {
+        committed(&mut db, round, one);
+    }
+    let (mut chain, mut most, mut whole, mut off_path) = (0usize, 0usize, BTreeMap::new(), BTreeMap::new());
+    for round in 0..SETTLED as u64 {
+        let wrote = committed(&mut db, MORE as u64 + 1 + round, one);
+        chain += wrote.space;
+        most = most.max(wrote.space);
+        if wrote.space > 1 {
+            *whole.entry(wrote.space).or_insert(0) += 1;
+        }
+        if wrote.tree != path {
+            *off_path.entry(wrote.tree).or_insert(0) += 1;
+        }
+    }
+    let said = |map: &BTreeMap<usize, usize>| {
+        if map.is_empty() {
+            "none".to_string()
+        } else {
+            map.iter().map(|(pages, times)| format!("{pages} pages x{times}")).collect::<Vec<_>>().join(", ")
+        }
+    };
+    format!(
+        "| {page} | {count} | {key_len} | {path} | {:.2} | {most} | {} | {} |",
+        chain as f64 / SETTLED as f64,
+        said(&whole),
+        said(&off_path)
+    )
+}
+
 fn main() {
     let mut commits = Vec::new();
     println!(
@@ -391,10 +480,69 @@ fn main() {
         );
     }
     println!();
+    println!(
+        "Arithmetic, not a reading: the height each tree would have if a branch entry's child took fewer bytes than its {}, \
+         the rest of an entry (its separator, slot and summary) and a branch's bytes in entries as counted above.",
+        Child::BYTES
+    );
+    println!();
+    println!(
+        "| page | rows | key | branch: bytes in entries, an entry beside its child | height counted | at {} (check) | at {} | at {} |",
+        Child::BYTES,
+        THINNER[0],
+        THINNER[1]
+    );
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    for (page, count, key_len, c) in &commits {
+        println!(
+            "| {page} | {count} | {key_len} | {:.0}, {:.1} | {} | {} | {} | {} |",
+            c.branch_used,
+            c.entry_beside_child,
+            c.height,
+            height_if(c, Child::BYTES),
+            height_if(c, THINNER[0]),
+            height_if(c, THINNER[1])
+        );
+    }
+    let journal: Vec<(u32, u64, u64)> = PAGES
+        .iter()
+        .map(|&page| {
+            let (one, spread) = journal_bytes(page);
+            (page, one, spread)
+        })
+        .collect();
+    println!();
+    println!(
+        "What a settled commit writes, pages and bytes, beside what the journal takes of it (read at 100 thousand rows of 16-byte keys, and the same at every size)."
+    );
+    println!();
+    println!("| page | rows | key | one key: pages, bytes | journal | 100 spread: pages, bytes | journal |");
+    println!("| --- | --- | --- | --- | --- | --- | --- |");
+    for (page, count, key_len, c) in &commits {
+        let (_, one, spread) = journal.iter().find(|(at, _, _)| at == page).copied().expect("each size is read");
+        let pages = |w: &Wrote| w.tree + w.space + w.other;
+        println!(
+            "| {page} | {count} | {key_len} | {}, {} | {one} | {}, {} | {spread} |",
+            pages(&c.one_key[1]),
+            c.one_key[1].bytes,
+            pages(&c.hundred_spread[1]),
+            c.hundred_spread[1].bytes
+        );
+    }
+    println!();
+    println!(
+        "Over {SETTLED} settled one-key commits: the chain's pages a commit on average and at most, the commits that wrote more than one, and those whose tree pages were not the path."
+    );
+    println!();
+    println!("| page | rows | key | path | chain: pages a commit | most | more than one | tree pages not the path |");
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    for key_len in KEY_LENGTHS {
+        println!("{}", settled(4096, 2_000_000, key_len));
+    }
+    println!();
     println!("| page | journal bytes, commit of 1 | commit of 100 spread |");
     println!("| --- | --- | --- |");
-    for page in PAGES {
-        let (one, spread) = journal_bytes(page);
+    for (page, one, spread) in &journal {
         println!("| {page} | {one} | {spread} |");
     }
     println!();
