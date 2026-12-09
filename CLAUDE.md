@@ -8,6 +8,9 @@ is what to know before changing it. Nothing of the kernel is built: stage 0 of `
 - `docs/design.md` is the design with no history; `docs/plan.md` the stages, their gates, what is open and what was
   decided against; `docs/elmdb.md` what elmdb needs and how it moves onto the kernel; `docs/repository.md` why the
   repository is shaped as it is and which crate arrives at which stage.
+- `docs/notebook.md` is what happened along the way that nothing else keeps: what was found and how, what a check
+  caught, what was believed and was wrong, how the work was done. Add to it in the change that lands a piece; never
+  rewrite an entry.
 - `docs/not-building.md` is what the kernel does not have, on purpose: each entry with why, and what would bring it
   back.
 - `xtask/src/claims.rs` is the ledger: every claim the design makes and the evidence each needs by which stage.
