@@ -290,9 +290,9 @@ shows it matters.
 
 **What is wrong.** Every write's `Hold::look` calls `readers::look`, which calls `System::others`: in the real
 system `fs::read_dir` over the database's directory, to learn which processes have a lock file of their own. The
-directory holds the journal's segments as well. So a write's begin is 87 to 93 µs with 19 segments, all but 2 µs of it the listing, and a whole write that asks
-nothing is about 25 µs once a checkpoint has trimmed them to one or two. On LMDB a write that asks nothing is
-2.4 µs.
+directory holds the journal's segments as well. So a write's begin is 87 to 93 µs with 19 segments, all but 2 µs
+of it the listing, and a whole write that asks nothing is about 25 µs once a checkpoint has trimmed them to one or
+two. On LMDB a write that asks nothing is 2.4 µs.
 
 **What to do.** A membership word in the lock file's memory (`kernel::lockfile`):
 
