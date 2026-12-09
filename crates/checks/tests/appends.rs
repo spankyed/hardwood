@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hardwood_checks::Drawn;
-use hardwood_checks::walk::{Said, Walked, accounted as held, pages_under, walk};
+use hardwood_checks::walk::{Said, Walked, accounted as held, chain_pages, pages_under, walk};
 use hardwood_format::head::Head;
 use hardwood_kernel::tree::{At, Db, LIFTED};
 use hardwood_sim::{Asked, Sim};
@@ -72,7 +72,7 @@ fn lies(db: &Db<Sim>, walked: &Walked, value: &[u8]) -> Lies {
 fn accounted(db: &Db<Sim>, newest: &Walked) -> Result<(), String> {
     let file = db.store().file().bytes();
     let space = db.space_of(At::Newest).map_err(|why| format!("{why:?}"))?;
-    let space = space.map(|space| (space.page.get(), space.len.div_ceil(PAGE as u64)));
+    let space = space.map(|spill| chain_pages(file, spill, PAGE as u64)).transpose()?.unwrap_or_default();
     let mut said = Said { end: db.store().end(), free: db.space().free().collect(), waiting: BTreeSet::new(), space };
     for (_, (first, pages)) in db.space().queued() {
         said.waiting.extend(first..first + pages);

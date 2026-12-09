@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use hardwood_checks::Drawn;
-use hardwood_checks::walk::{Said, accounted, pages_under, walk};
+use hardwood_checks::walk::{Said, accounted, chain_pages, pages_under, walk};
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold, Lease};
 use hardwood_kernel::journal::LEAST;
@@ -169,7 +169,9 @@ impl World {
         let words = lock.words(lock.state().in_use);
         let newest = walk(&file, words.catalog).unwrap_or_else(|failed| panic!("{at}: {failed}"));
         let db = hold.tree();
-        let space = words.space.map(|space| (space.page.get(), space.len.div_ceil(PAGE)));
+        let space =
+            words.space.map(|spill| chain_pages(&file, spill, PAGE).unwrap_or_else(|failed| panic!("{at}: {failed}")));
+        let space = space.unwrap_or_default();
         let mut said = Said { end: db.store().end(), free: db.space().free_and_out(), waiting: BTreeSet::new(), space };
         for (_, (first, pages)) in db.space().queued() {
             said.waiting.extend(first..first + pages);

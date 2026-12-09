@@ -18,6 +18,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use hardwood_format::branch::Child;
+use hardwood_format::seq::Seq;
+use hardwood_format::space::{self, Before};
 use hardwood_kernel::store;
 use hardwood_kernel::tree::{self, Db, Error};
 use hardwood_reference::{Answer, At, Field, Kind, Layout, Op, Reference, Refusal};
@@ -163,7 +166,10 @@ impl Kernel {
                 return Err("the space the newest commit wrote is not the space the kernel goes on with".into());
             }
         }
-        let mut said = Said { end, free, waiting: BTreeSet::new(), space: self.newest_space() };
+        let chain = written.as_ref().map(|read| read.chain.clone()).unwrap_or_default();
+        walk::chain_bounded(&chain)?;
+        let space = chain.into_iter().map(|(page, _)| page).collect();
+        let mut said = Said { end, free, waiting: BTreeSet::new(), space };
         let mut wait = |page: u64, why: &str| match said.waiting.insert(page) {
             true => Ok(()),
             false => Err(format!("page {page} waits twice: the second time {why}")),
@@ -217,26 +223,80 @@ impl Kernel {
         self.held.keys().map(|handle| key(tree::At::Held(*handle))).min().unwrap_or(key(tree::At::Newest))
     }
 
-    /// The newest commit's space, read from the file where the commit says it is and held to its hash: none
-    /// before anything is committed.
+    /// The newest commit's space, read from the file along its chain: the newest page where the commit says it is
+    /// and held to its hash, and each before it held to the checksum and the stamp the page after it names, to the
+    /// chain's first, in as many pages as the commit says; then what each says, done from the first: none before
+    /// anything is committed.
     fn written_space(&self, file: &[u8]) -> Result<Option<WrittenSpace>, String> {
         let Some(spill) = self.db.space_of(tree::At::Newest).map_err(|failed| format!("{failed:?}"))? else {
             return Ok(None);
         };
-        let page = self.db.store().page_size() as u64;
-        let start = spill.page.get() * page;
-        let bytes = file.get(start as usize..(start + spill.len) as usize).ok_or_else(|| {
-            format!("the newest commit's space, at page {}, is past the end of the file", spill.page.get())
-        })?;
-        if hardwood_format::hash::Blake3::of(bytes) != spill.hash {
-            return Err("the newest commit's space does not hash to what the commit says".into());
+        let size = self.db.store().page_size();
+        let count = spill.len / size as u64;
+        // Newest first.
+        let mut pages: Vec<(u64, &[u8])> = Vec::new();
+        let (mut at, mut named) = (spill.page.get(), None);
+        loop {
+            if pages.len() as u64 >= count {
+                return Err(format!("the newest commit's chain is longer than the {count} pages it says"));
+            }
+            let start = at as usize * size;
+            let bytes = file
+                .get(start..start + size)
+                .ok_or_else(|| format!("the newest commit's chain, at page {at}, is past the end of the file"))?;
+            let read = space::read(bytes).map_err(|why| format!("the chain's page {at}: {why}"))?;
+            let held = match named {
+                None => hardwood_format::hash::Blake3::of(bytes) == spill.hash,
+                Some(Before { checksum, stamp, .. }) => {
+                    u32::from_le_bytes(bytes[4..8].try_into().expect("four bytes")) == checksum && read.stamp == stamp
+                }
+            };
+            if !held {
+                return Err(format!("the chain's page {at} is not what the page after it names"));
+            }
+            pages.push((at, bytes));
+            match read.before {
+                Some(before) => (at, named) = (before.page.get(), Some(before)),
+                None => break,
+            }
         }
-        let read = hardwood_format::space::read(bytes).map_err(|why| format!("the newest commit's space: {why}"))?;
+        if pages.len() as u64 != count {
+            return Err(format!("the newest commit's chain is {} pages, and it says {count}", pages.len()));
+        }
+        let (mut end, mut free, mut waiting, mut dropped) = (0, BTreeSet::new(), BTreeSet::new(), Vec::new());
+        let mut chain = Vec::new();
+        for (at, bytes) in pages.into_iter().rev() {
+            let read = space::read(bytes).expect("it was read");
+            let wrong = |what: &str| format!("the chain's page {at} {what}");
+            end = read.end;
+            for extent in read.free_out() {
+                free.remove(&extent).then_some(()).ok_or_else(|| wrong("frees what was not free"))?;
+            }
+            for extent in read.free_in() {
+                free.insert(extent).then_some(()).ok_or_else(|| wrong("says free what was"))?;
+            }
+            for entry in read.waiting_out() {
+                waiting.remove(&entry).then_some(()).ok_or_else(|| wrong("ends a wait that was not"))?;
+            }
+            for entry in read.waiting_in() {
+                waiting.insert(entry).then_some(()).ok_or_else(|| wrong("begins a wait that was"))?;
+            }
+            for out in read.dropped_out() {
+                let had = dropped.len();
+                dropped.retain(|kept: &(u64, Child, u8)| *kept != out);
+                if dropped.len() + 1 != had {
+                    return Err(wrong("takes out a dropped subtree that was not"));
+                }
+            }
+            dropped.extend(read.dropped_in());
+            chain.push((at, read.stamp));
+        }
         Ok(Some(WrittenSpace {
-            end: read.end,
-            free: read.free().collect(),
-            waiting: read.waiting().collect(),
-            dropped: read.dropped().collect(),
+            end,
+            free: free.into_iter().collect(),
+            waiting: waiting.into_iter().collect(),
+            dropped,
+            chain,
         }))
     }
 
@@ -250,11 +310,25 @@ impl Kernel {
         Ok(self.written_space(self.db.store().file().bytes())?.map(|read| read.free))
     }
 
-    /// The pages the newest commit's free space is written in, as an extent.
-    pub fn newest_space(&self) -> Option<(u64, u64)> {
-        let page = self.db.store().page_size() as u64;
-        let space = self.db.space_of(tree::At::Newest).expect("the newest commit is there");
-        space.map(|space| (space.page.get(), space.len.div_ceil(page)))
+    /// The pages of the chain the newest commit says its space in, its first first, each with the commit that
+    /// wrote it: none before anything is committed.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with the space as written.
+    pub fn newest_chain(&self) -> Result<Vec<(u64, Seq)>, String> {
+        Ok(self.written_space(self.db.store().file().bytes())?.map(|read| read.chain).unwrap_or_default())
+    }
+
+    /// The pages of the chain the newest commit wrote itself.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with the space as written.
+    pub fn newest_space(&self) -> Result<Vec<u64>, String> {
+        let newest = self.db.seq(tree::At::Newest).expect("the newest commit is there");
+        let chain = self.newest_chain()?;
+        Ok(chain.into_iter().filter(|(_, stamp)| *stamp == newest).map(|(page, _)| page).collect())
     }
 
     /// The pages the file was asked to write since its log was last forgotten, as each write's first page and
@@ -266,8 +340,8 @@ impl Kernel {
             (Asked::Write { at, bytes }, Ok(())) => Some((at / page, (bytes.len() as u64).div_ceil(page))),
             _ => None,
         });
-        let space = self.newest_space();
-        writes.filter(|(first, _)| space.is_none_or(|(at, _)| at != *first)).collect()
+        let space = self.newest_space().unwrap_or_default();
+        writes.filter(|(first, _)| !space.contains(first)).collect()
     }
 
     /// The database, for a check to say what its file refuses next.
@@ -281,7 +355,9 @@ struct WrittenSpace {
     end: u64,
     free: Vec<(u64, u64)>,
     waiting: Vec<(u64, (u64, u64))>,
-    dropped: Vec<(u64, hardwood_format::branch::Child, u8)>,
+    dropped: Vec<(u64, Child, u8)>,
+    /// The chain's pages, its first first, each with the commit that wrote it.
+    chain: Vec<(u64, Seq)>,
 }
 
 /// Where the kernel reads for a read of the contract's.

@@ -3,6 +3,8 @@
 //! leases ended by the commit that plants it, and what it filled the tree's; and nothing of it left behind once it is
 //! changed, taken away or let go.
 
+mod chain;
+
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
@@ -106,7 +108,9 @@ fn none_free(free: &[(u64, u64)], (first, pages): (u64, u64)) -> bool {
 }
 
 /// Commits and checkpoints until what was taken away has been read and is free: and then how many pages of the file are
-/// not, which are the newest commit's own.
+/// not, which are the newest commit's own. The chain the space is said in is as long as what came before made it, and
+/// what waits, a chain before one begun again among it, waits for the checkpoint before the newest, which a recovery
+/// may start from, to pass it: neither is counted. Nothing waits under a tree taken away.
 fn settled(hold: &mut Hold<Process>) -> u64 {
     for round in 0..400_u32 {
         hold.transact(|db| db.put(b"settling", b"k", &round.to_le_bytes()).map(|_| ())).expect("it is committed");
@@ -120,7 +124,13 @@ fn settled(hold: &mut Hold<Process>) -> u64 {
         hold.checkpoint().expect("a checkpoint");
     }
     let end = hold.tree().store().end();
-    end - free(hold).iter().map(|(_, pages)| pages).sum::<u64>()
+    let free: u64 = free(hold).iter().map(|(_, pages)| pages).sum();
+    let space = hold.tree().space_of(At::Newest).expect("it is there").expect("it has one");
+    let file = hold.system().machine().bytes(Name::Data).expect("it is there");
+    let chain = chain::pages(&file, space, PAGE).len() as u64;
+    assert_eq!(hold.tree().dropped().count(), 0, "a tree taken away is read whole");
+    let waiting: u64 = hold.tree().space().queued().map(|(_, (_, pages))| pages).sum();
+    end - free - chain - waiting
 }
 
 /// How many pages of the file are not free with nothing in it but what `settled` leaves.
@@ -211,11 +221,11 @@ fn a_load_leases_as_it_grows_and_what_it_did_not_fill_is_free_once_planted() {
     let unfilled = (last.first().get() + planted.extents().last().expect("it lies somewhere").1, 0);
     plant(&mut one, b"t", &planted).expect("it is planted");
     let unfilled = (unfilled.0, last.first().get() + last.pages() - unfilled.0);
-    // The commit after takes a page of it, at most.
+    // The commit after writes its own pages in it, at most: a leaf, the catalog's, and its page of the chain.
     one.transact(|db| db.put(b"other", b"k", b"v").map(|_| ())).expect("it is committed");
     let free = free(&mut one);
     let freed = (unfilled.0..unfilled.0 + unfilled.1).filter(|page| is_free(&free, (*page, 1))).count() as u64;
-    assert!(freed + 2 >= unfilled.1, "{freed} of {unfilled:?} free");
+    assert!(freed + 3 >= unfilled.1, "{freed} of {unfilled:?} free");
     assert!(read(&mut one, b"t") == Some(rows));
 }
 

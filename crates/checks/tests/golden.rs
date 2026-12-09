@@ -15,6 +15,7 @@ use hardwood_format::file;
 use hardwood_format::leaf::{self, Cell, Leaf, Part, Spill};
 use hardwood_format::page::Kind;
 use hardwood_format::seq::Seq;
+use hardwood_format::space;
 use hardwood_format::{PageNumber, VERSION};
 
 /// CRC32C, a bit at a time: the Castagnoli polynomial reflected, all ones going in, the result inverted.
@@ -60,10 +61,10 @@ fn page_number(number: u64) -> PageNumber {
 // holds: format.golden
 #[test]
 fn the_bytes_of_the_data_file_s_header() {
-    assert_eq!(VERSION, 6, "these bytes are of version 6: a change of format changes them and the version");
+    assert_eq!(VERSION, 7, "these bytes are of version 7: a change of format changes them and the version");
     let mut bytes = [0_u8; 36];
     put(&mut bytes, 0, b"hardwood");
-    put(&mut bytes, 8, &[6, 0, 0, 0]); // version 6
+    put(&mut bytes, 8, &[7, 0, 0, 0]); // version 7
     put(&mut bytes, 12, &[0x00, 0x10, 0x00, 0x00]); // pages of 4096 bytes
     let database: [u8; 16] =
         [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF];
@@ -236,6 +237,127 @@ fn the_bytes_of_a_branch() {
     assert_eq!(written, page);
 }
 
+/// A page of the chain a commit's space is said in, written by the ninth commit of the second epoch: it names the
+/// page before it, says forty pages given out, and has one entry in each of its six lists.
+fn a_page_of_the_space_chain() -> Vec<u8> {
+    let mut page = vec![0_u8; PAGE];
+    put(&mut page, 0, &[4, 0]); // a page of the space; a byte kept zero
+    put(&mut page, 2, &[0, 0]); // no entries in its header: its lists say how many they have
+    put(&mut page, 8, &[9, 0, 0, 0, 2, 0, 0, 0]); // its stamp: place 9 of epoch 2
+    put(&mut page, 16, &[5, 0, 0, 0, 0, 0]); // the page before it: page 5
+    put(&mut page, 22, &[0x0D, 0x0C, 0x0B, 0x0A]); // the checksum that page carries
+    put(&mut page, 26, &[8, 0, 0, 0, 2, 0, 0, 0]); // its stamp: place 8 of epoch 2
+    put(&mut page, 34, &[40, 0, 0, 0, 0, 0, 0, 0]); // forty pages given out, the file's header page among them
+    put(&mut page, 42, &[1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0]); // one entry in each list
+
+    // Free no longer: pages 10 to 12. Free now: 11 and 12, the first having been taken.
+    put(&mut page, 54, &[10, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
+    put(&mut page, 70, &[11, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+    // Waiting no longer: page 20, under the commit numbered 7. Waiting now: pages 30 to 33, under 9.
+    put(&mut page, 86, &[7, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+    put(&mut page, 110, &[9, 0, 0, 0, 0, 0, 0, 0, 30, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
+
+    // Dropped no longer: the subtree the commit numbered 6 dropped, page 12 at level 1, as a branch holds a child.
+    put(&mut page, 134, &[6, 0, 0, 0, 0, 0, 0, 0]); // the commit that dropped it
+    put(&mut page, 142, &[12, 0, 0, 0, 0, 0]); // its root's page
+    put(&mut page, 148, &[0x44, 0x33, 0x22, 0x11]); // the checksum that page carries
+    put(&mut page, 152, &[3, 0, 0, 0, 2, 0, 0, 0]); // its stamp: place 3 of epoch 2
+    put(&mut page, 160, &[7, 0, 0, 0, 1, 0, 0, 0]); // the interval stamp: place 7 of epoch 1
+    put(&mut page, 168, &[25, 0, 0, 0, 0, 0, 0, 0]); // twenty-five keys under it
+    put(&mut page, 176, &[0x55; 16]); // their content hash
+    put(&mut page, 192, &[1]); // level 1
+
+    // Dropped now: by the commit numbered 9, page 13 at level 2.
+    put(&mut page, 193, &[9, 0, 0, 0, 0, 0, 0, 0]);
+    put(&mut page, 201, &[13, 0, 0, 0, 0, 0]);
+    put(&mut page, 207, &[0x66, 0x77, 0x88, 0x99]);
+    put(&mut page, 211, &[9, 0, 0, 0, 2, 0, 0, 0]); // place 9 of epoch 2
+    put(&mut page, 219, &[2, 0, 0, 0, 2, 0, 0, 0]); // place 2 of epoch 2
+    put(&mut page, 227, &[0x58, 0x02, 0, 0, 0, 0, 0, 0]); // six hundred keys
+    put(&mut page, 235, &[0x77; 16]);
+    put(&mut page, 251, &[2]); // level 2
+    // Zeros from 252 to the end of the page.
+    seal(&mut page);
+    page
+}
+
+// holds: format.golden
+#[test]
+fn the_bytes_of_a_page_of_the_space_chain() {
+    let page = a_page_of_the_space_chain();
+    let before = space::Before { page: page_number(5), checksum: 0x0A0B_0C0D, stamp: Seq::new(2, 8) };
+    let gone = Child {
+        page: page_number(12),
+        checksum: 0x1122_3344,
+        stamp: Seq::new(2, 3),
+        interval: Seq::new(1, 7),
+        count: 25,
+        hash: [0x55; 16],
+    };
+    let new = Child {
+        page: page_number(13),
+        checksum: 0x9988_7766,
+        stamp: Seq::new(2, 9),
+        interval: Seq::new(2, 2),
+        count: 600,
+        hash: [0x77; 16],
+    };
+    let (free_out, free_in) = ([(10, 3)], [(11, 2)]);
+    let (waiting_out, waiting_in) = ([(7, (20, 1))], [(9, (30, 4))]);
+    let (dropped_out, dropped_in) = ([(6, gone, 1)], [(9, new, 2)]);
+    let change = space::Change {
+        end: 40,
+        free_out: &free_out,
+        free_in: &free_in,
+        waiting_out: &waiting_out,
+        waiting_in: &waiting_in,
+        dropped_out: &dropped_out,
+        dropped_in: &dropped_in,
+    };
+
+    let read = space::read(&page).expect("it is a page of the chain");
+    assert_eq!((read.stamp, read.before, read.end), (Seq::new(2, 9), Some(before), 40));
+    assert_eq!(read.free_out().collect::<Vec<_>>(), free_out);
+    assert_eq!(read.free_in().collect::<Vec<_>>(), free_in);
+    assert_eq!(read.waiting_out().collect::<Vec<_>>(), waiting_out);
+    assert_eq!(read.waiting_in().collect::<Vec<_>>(), waiting_in);
+    assert_eq!(read.dropped_out().collect::<Vec<_>>(), dropped_out);
+    assert_eq!(read.dropped_in().collect::<Vec<_>>(), dropped_in);
+
+    let mut written = vec![0xEE_u8; PAGE];
+    let checksum = space::write(&mut written, Seq::new(2, 9), Some(before), &change);
+    assert_eq!(written, page);
+    assert_eq!(checksum.to_le_bytes(), page[4..8], "the checksum said is the one the page carries");
+}
+
+/// The first page of a chain names none before it, and a commit that changed nothing of the space but its end says
+/// that alone.
+// holds: format.golden
+#[test]
+fn the_bytes_of_the_first_page_of_a_space_chain_that_says_the_end_alone() {
+    let mut page = vec![0_u8; PAGE];
+    put(&mut page, 0, &[4, 0]); // a page of the space
+    put(&mut page, 8, &[1, 0, 0, 0, 1, 0, 0, 0]); // place 1 of epoch 1
+    // Bytes 16 to 34 are zero: no page before it, so no checksum and no stamp of one.
+    put(&mut page, 34, &[0x00, 0x01, 0, 0, 0, 0, 0, 0]); // 256 pages given out
+    // Bytes 42 to 54 are zero: every list is empty, and so is the rest of the page.
+    seal(&mut page);
+
+    let read = space::read(&page).expect("it is a page of the chain");
+    assert_eq!((read.stamp, read.before, read.end), (Seq::new(1, 1), None, 256));
+    assert_eq!(read.free_in().count() + read.waiting_in().count() + read.dropped_in().count(), 0);
+
+    let mut written = vec![0xEE_u8; PAGE];
+    space::write(&mut written, Seq::new(1, 1), None, &space::Change { end: 256, ..space::Change::default() });
+    assert_eq!(written, page);
+
+    // Naming no page before it, it carries no checksum or stamp of one.
+    let mut stray = page.clone();
+    put(&mut stray, 26, &[1, 0, 0, 0, 1, 0, 0, 0]);
+    seal(&mut stray);
+    assert!(space::read(&stray).is_err(), "a stamp of a page before, where none is named, is not read");
+}
+
 // holds: format.golden
 #[test]
 fn the_bytes_of_a_catalog_entry() {
@@ -306,7 +428,7 @@ mod journal {
     fn the_bytes_of_a_segments_header() {
         let mut bytes = [0_u8; 44];
         put(&mut bytes, 0, b"hwjournl");
-        put(&mut bytes, 8, &[6, 0, 0, 0]); // version 6
+        put(&mut bytes, 8, &[7, 0, 0, 0]); // version 7
         // 12..16 zero
         put(&mut bytes, 16, &[0x5A; 16]); // the database
         put(&mut bytes, 32, &[7, 0, 0, 0, 0, 0, 0, 0]); // segment 7

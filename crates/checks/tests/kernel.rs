@@ -194,6 +194,7 @@ fn the_kernel_answers_as_the_reference_stopped_at_every_call_of_every_operation(
 /// every page whole and what its parent says, every leaf as deep as every other, keys in order, counts and
 /// hashes as said, and every page of the file exactly one of the file's own, reached, waiting or free.
 // holds: space.every-page-accounted
+// holds: space.said-as-a-chain
 #[test]
 fn every_page_is_accounted_for_after_every_commit() {
     use hardwood_checks::{Subject, draw};
@@ -293,7 +294,7 @@ fn the_walk_finds_a_file_that_is_not_as_it_should_be() {
     let end = kernel.db().store().end();
     let reached = *whole.reached.iter().next().expect("a page is reached");
     let rest: Vec<(u64, u64)> = (1..end).filter(|page| !whole.reached.contains(page)).map(|page| (page, 1)).collect();
-    let said = |free: Vec<(u64, u64)>| Said { end, free, waiting: Default::default(), space: None };
+    let said = |free: Vec<(u64, u64)>| Said { end, free, waiting: Default::default(), space: Vec::new() };
     assert_eq!(accounted(&whole, &[], &said(rest.clone())), Ok(()));
     let both = [rest.clone(), vec![(reached, 1)]].concat();
     assert!(accounted(&whole, &[], &said(both)).unwrap_err().contains("reached from the newest commit and is free"));
@@ -402,6 +403,7 @@ fn every_summary_a_branch_keeps_is_what_its_rows_come_to() {
 /// another; or, where none does, in the largest free extents first and then at the end of the file. Read from
 /// outside: what was free when the commit began, and the writes the simulated file saw.
 // holds: space.commit-in-runs
+// holds: space.chain-bounded
 #[test]
 fn every_commit_takes_its_pages_in_runs() {
     use hardwood_checks::runs::{Taken, in_runs};
@@ -430,9 +432,10 @@ fn every_commit_takes_its_pages_in_runs() {
                 let written: Vec<u64> = taken.writes.iter().map(|(first, _)| *first).collect();
                 let valued = taken.values.iter().any(|(first, pages)| *pages > 1 && written.contains(first));
                 in_runs(&taken).unwrap_or_else(|what| panic!("seed {seed}, step {step}: {what}\n{taken:?}"));
-                if let Some(space) = kernel.newest_space() {
+                let space = kernel.newest_space().expect("the space reads");
+                if !space.is_empty() {
                     let free = kernel.newest_free().expect("the space reads").expect("there is one");
-                    hardwood_checks::runs::space_placed(taken.end, &free, space)
+                    hardwood_checks::runs::space_placed(taken.end, &free, &space)
                         .unwrap_or_else(|what| panic!("seed {seed}, step {step}: {what}\n{taken:?}"));
                     spaces += 1;
                 }

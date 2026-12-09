@@ -26,7 +26,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 use hardwood_checks::Drawn;
-use hardwood_checks::walk::{Said, accounted, pages_under, walk};
+use hardwood_checks::walk::{Said, accounted, chain_pages, pages_under, walk};
 use hardwood_format::journal::Kind;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Durability, Error, Hold, Reader};
@@ -456,7 +456,10 @@ fn every_page_is_somebodys(world: &mut World, which: usize) {
     let db = hold.tree();
     let end = db.store().end();
     let free: Vec<(u64, u64)> = db.space().free().collect();
-    let space = words.space.map(|space| (space.page.get(), space.len.div_ceil(u64::from(PAGE))));
+    let space = words
+        .space
+        .map(|spill| chain_pages(&file, spill, u64::from(PAGE)).unwrap_or_else(|failed| panic!("{at}: {failed}")));
+    let space = space.unwrap_or_default();
     let mut said = Said { end, free, waiting: BTreeSet::new(), space };
     for (_, (first, pages)) in db.space().queued() {
         said.waiting.extend(first..first + pages);

@@ -315,6 +315,19 @@ const CLAIMS: &[Claim] = &[
         &[by(1, Sim)],
     ),
     claim(
+        "space.said-as-a-chain",
+        "What a commit says of the space is a chain of pages each a change: a writer that follows has what the \
+         newest commit said, a recovery to either checkpoint held reads no page of its chain written over, and every \
+         commit writes a page of it.",
+        &[by(1, Model), by(1, Sim)],
+    ),
+    claim(
+        "space.chain-bounded",
+        "A chain's pages after its whole and before the newest commit's are fewer than its whole's, and no page of it \
+         goes past the end of the file while a page is free.",
+        &[by(1, Sim)],
+    ),
+    claim(
         "space.commit-in-runs",
         "A commit's pages are taken from free space in runs: all in one where a free extent holds them, and in no \
          more than the free space forces where none does.",

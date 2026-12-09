@@ -2,6 +2,7 @@
 //! and is not believed, and one that did not verify is not kept as the one before.
 
 mod between;
+mod chain;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -440,14 +441,12 @@ fn a_checkpoint_a_recovery_passed_over_is_not_tried() {
     assert_eq!(opened.lock_file().checkpoints(), (stands_on, Seq::NONE), "its pages are as they were, and it is none");
 }
 
-/// The pages a commit's words name: its catalog's root, and what says its space.
-fn named(hold: &Hold<Process>) -> Vec<u64> {
+/// The pages a commit's words name: its catalog's root, and the chain that says its space.
+fn named(machine: &Machine, hold: &Hold<Process>) -> Vec<u64> {
     let words = hold.lock_file().words(hold.lock_file().state().in_use);
-    let space = words.space.map(|space| {
-        let first = space.page.get();
-        first..first + space.len.div_ceil(u64::from(PAGE))
-    });
-    space.into_iter().flatten().chain([root(hold)]).collect()
+    let file = machine.bytes(Name::Data).expect("it is there");
+    let space = words.space.map(|space| chain::pages(&file, space, u64::from(PAGE)));
+    space.into_iter().flatten().map(|(page, _)| page).chain([root(hold)]).collect()
 }
 
 /// Every page of the data file written over that is the same in two copies of it, and not all zeros, but for some.
@@ -510,7 +509,7 @@ fn an_open_walks_of_the_newest_what_was_stamped_since_the_one_before() {
         put(&mut hold, n, 1);
     }
     let previous = hold.checkpoint().expect("a checkpoint").expect("there is something newer");
-    let (first, said) = (machine.bytes(Name::Data).expect("it is there"), named(&hold));
+    let (first, said) = (machine.bytes(Name::Data).expect("it is there"), named(&machine, &hold));
     put(&mut hold, 0, 2);
     let newest = hold.checkpoint().expect("a checkpoint").expect("there is something newer");
     let second = machine.bytes(Name::Data).expect("it is there");

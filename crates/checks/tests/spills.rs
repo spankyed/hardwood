@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use hardwood_checks::walk::{Said, accounted, pages_under, walk};
+use hardwood_checks::walk::{Said, accounted, chain_pages, pages_under, walk};
 use hardwood_kernel::tree::{At, Db};
 use hardwood_sim::{Asked, Call, Sim};
 
@@ -17,8 +17,8 @@ fn every_page_once(db: &Db<Sim>) -> Result<(), String> {
     let root = db.root(At::Newest).map_err(|why| format!("{why:?}"))?.map(|root| (root.child, root.height));
     let newest = walk(file, root)?;
     let space = db.space_of(At::Newest).map_err(|why| format!("{why:?}"))?;
-    let space = space.map(|space| (space.page.get(), space.len.div_ceil(PAGE)));
-    let mut said = Said { end: db.store().end(), free: db.space().free().collect(), waiting: BTreeSet::new(), space };
+    let space = space.map(|spill| chain_pages(file, spill, PAGE)).transpose()?.unwrap_or_default();
+    let mut said = Said { end: db.store().end(), free: db.space().free_and_out(), waiting: BTreeSet::new(), space };
     for (_, (first, pages)) in db.space().queued() {
         said.waiting.extend(first..first + pages);
     }

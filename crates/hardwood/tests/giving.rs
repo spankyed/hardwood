@@ -54,8 +54,10 @@ fn kept(hold: &mut Hold<Directory>) {
 fn drop_tree(hold: &mut Hold<Directory>, tree: &[u8]) {
     hold.transact(|db| db.drop_tree(tree).map(|_| ())).expect("it is committed");
     // What the drop freed is free by the commit after it, nothing holding the commits before; and what that commit
-    // stopped using, by the one after it.
-    for _ in 0..2 {
+    // stopped using, by the one after it. A commit that says so much of the space begins its chain again, and the
+    // chain before, written at the end of the file while the tree grew and nothing was free, waits under it: free by
+    // the one after that.
+    for _ in 0..3 {
         hold.transact(|db| db.put(b"kept", b"after", b"it").map(|_| ())).expect("it is committed");
     }
 }
@@ -127,10 +129,19 @@ fn the_free_pages_rows_are_kept_after_are_punched() {
     let mut hold = made(&dir);
     large(&mut hold, b"a", 0xA1);
     kept(&mut hold);
+    // A few rows find room in what the tree's writes left, and lie before its end: a tree as large lies after it.
+    large(&mut hold, b"z", 0xD1);
     drop_tree(&mut hold, b"a");
+    // The pages the space was said in while the tree was dropped and nothing else was free lie at the end, and are
+    // free once the chain begins again: a few, which a give back of more than them leaves where they are.
+    hold.catch_up().expect("it follows");
+    let end = hold.tree().store().end();
+    let tail =
+        hold.tree().space().free().last().filter(|(first, pages)| first + pages == end).map_or(0, |(_, pages)| pages);
+    assert!(tail < LARGE / 4, "{tail} free pages end the file");
     let (long, before) = (len(&dir), held(&dir));
-    let given = hold.give_back(GIVES_BACK).expect("it gives back");
-    assert_eq!(len(&dir), long, "nothing that ends the file is free");
+    let given = hold.give_back(GIVES_BACK.max(tail + 1)).expect("it gives back");
+    assert_eq!(len(&dir), long, "nothing that ends the file is free in as many pages as are given back");
     if cfg!(any(target_os = "linux", target_os = "macos")) {
         assert!(given >= LARGE, "{given}");
         let after = held(&dir);
@@ -138,6 +149,7 @@ fn the_free_pages_rows_are_kept_after_are_punched() {
     }
     large(&mut hold, b"b", 0xB1);
     assert_eq!(rows(&mut hold, b"b", 0xB1), (ROWS.into(), ROWS.into()));
+    assert_eq!(rows(&mut hold, b"z", 0xD1), (ROWS.into(), ROWS.into()));
     drop(hold);
     assert_eq!(the_door_reads(&dir), (50, Some(b"it".to_vec())));
     let _ = std::fs::remove_dir_all(&dir);
