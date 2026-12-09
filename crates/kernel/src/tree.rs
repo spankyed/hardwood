@@ -4029,7 +4029,9 @@ impl<F: File> Db<F> {
         }
         // Each node made by joins, by where it begins, and where what was joined into it met, in rows or written
         // entries from its start: looked at once the joining is done.
-        let mut joined_at: Vec<(Bytes, Vec<usize>)> = Vec::new();
+        // Whether its first part weighed nothing when it was passed over, a page unread or a node that held nothing,
+        // is kept with it.
+        let mut joined_at: Vec<(Bytes, Vec<usize>, bool)> = Vec::new();
         let mut at = 0;
         while at < entries.len() {
             let ends = last && at + 1 == entries.len();
@@ -4058,6 +4060,7 @@ impl<F: File> Db<F> {
             }
             // What is shared with a mark is copied here, as it is where it is changed.
             let entries = Rc::make_mut(entries);
+            let unweighed = cfg!(debug_assertions) && weight(&entries[into].1, size, wide) == 0;
             let [one, other] = both;
             (entries[into].1, entries[from].1) = (one, other);
             let (separator, joined) = entries.remove(from);
@@ -4069,21 +4072,25 @@ impl<F: File> Db<F> {
                     Node::Page(_) => 0,
                 };
                 // What was met in the one joined from, if joins made it, is met further along now.
-                let later = joined_at.iter().position(|(key, _)| *key == separator).map(|at| joined_at.remove(at).1);
+                let later = joined_at.iter().position(|(key, ..)| *key == separator).map(|at| joined_at.remove(at));
                 // Joins go from the first entry on, so one made by joins is joined to the one before only if its
-                // first part, passed over then, held nothing: one small would have been joined to the one before
-                // first, and one not small would have kept the two from being small.
+                // first part weighed nothing when it was passed over: one small would have been joined to the one
+                // before first, and one in memory and not small would have kept the two from being small. A page
+                // not read is weighed as nothing, and may be small once read.
                 debug_assert!(
-                    later.as_ref().is_none_or(|met| met.first() == Some(&0)),
-                    "what joins made is joined to the one before only when its first part held nothing"
+                    later.as_ref().is_none_or(|(.., unweighed)| *unweighed),
+                    "what joins made is joined to the one before only when its first part was passed over unweighed"
                 );
-                let mut boundaries = match joined_at.iter().position(|(key, _)| *key == begins) {
-                    Some(at) => joined_at.remove(at).1,
-                    None => Vec::new(),
+                let (mut boundaries, unweighed) = match joined_at.iter().position(|(key, ..)| *key == begins) {
+                    Some(at) => {
+                        let (_, boundaries, first) = joined_at.remove(at);
+                        (boundaries, first)
+                    }
+                    None => (Vec::new(), unweighed),
                 };
                 boundaries.push(met);
-                boundaries.extend(later.into_iter().flatten().map(|at| met + at));
-                joined_at.push((begins.clone(), boundaries));
+                boundaries.extend(later.into_iter().flat_map(|(_, met, _)| met).map(|at| met + at));
+                joined_at.push((begins.clone(), boundaries, unweighed));
             }
             // The two together cover keys neither covered alone, and with them whatever the other's interval said of
             // keys its children came to cover unwritten: a page written over keys of both takes the newer of the two
@@ -4130,7 +4137,7 @@ impl<F: File> Db<F> {
         // What joins made is never cut, as the write cuts it, at just the places where what was joined met: that
         // writes again the pages that were read. Looked at as each node finally stands, so what the skip above
         // foresaw is held to what is written.
-        for (begins, met) in &joined_at {
+        for (begins, met, _) in &joined_at {
             let Some(at) = entries.iter().position(|(key, _)| key == begins) else { continue };
             let ends = last && at + 1 == entries.len();
             let cut_back = self.cut_at(&entries[at].1, begins, wide, ends).is_some_and(|cut| cut == *met);
