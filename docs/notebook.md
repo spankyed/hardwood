@@ -252,6 +252,17 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   Passing over the catalog root's interval was unsound, and the same hole was in every tree on master: all 225
   deleted keys asked of a tree of three levels answered unchanged.
 
+- **2026-12-09, the reviewer and the kernel's writer. Two more loops a mutant could keep from ending, and a stop
+  no case reached.** #253's mutant run timed out where a commit takes the pages its chain needs: the inner loop's
+  `<` made `==` or `>` took no page, and the outer `loop` found the change needing more for ever. The same class as
+  `Db::reopened` (#272): caught or timed out by timing. Both loops are now counted, the inner by a range from what
+  was taken to what is needed and the outer by 64 rounds, so a mutant of either ends in a refusal or a panic. The
+  review asked that the bound's argument be held by a number and not only by its comment: a change of 2,942
+  extents, said in 18 pages of the chain, found its pages in 2 rounds, and a check holds it to 3 at most. The same
+  run let a follower's stop at `&&` made `||` live: a follower would stop at any page with its commit's stamp. No
+  case had a page of that stamp that was not the one it had; one made again after a recovery went back past it,
+  and one written again elsewhere, now kill it.
+
 ## What was believed and was wrong
 
 - **2026-12-08, the measurer. "Checkpoints are taken too often."** Five full syncs in 200 steps looked high.
