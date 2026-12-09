@@ -22,6 +22,13 @@ impl Draw {
     }
 }
 
+/// What a commit says of the space: the free extents, and what waits under which commit.
+type Said = (BTreeSet<(u64, u64)>, BTreeSet<(u64, (u64, u64))>);
+
+/// What is put aside at a mark, to be had again on going back: the space, its pages, what is leased, what is held out,
+/// and what was said.
+type Marked = (Space, [Page; PAGES], [bool; PAGES], [bool; PAGES], Said);
+
 /// What a page is: used, free, or waiting under a commit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
@@ -44,7 +51,7 @@ fn runs(pages: &[Page], is: impl Fn(usize, Page) -> bool) -> Vec<(u64, u64)> {
 
 /// What a commit would say of the space, found whole: the free extents with what is held out among them, by letting
 /// back all that is held out of a copy; and what waits.
-fn whole(space: &Space) -> (BTreeSet<(u64, u64)>, BTreeSet<(u64, (u64, u64))>) {
+fn whole(space: &Space) -> Said {
     let mut all = space.clone();
     all.hold_out(&[]);
     (all.free().collect(), space.queued().collect())
@@ -67,7 +74,7 @@ fn what_the_space_keeps_of_what_changed_is_what_comparing_finds() {
         // What is leased, and what of it was free when it was last held out and has not been claimed since.
         let (mut leased, mut out) = ([false; PAGES], [false; PAGES]);
         let mut said = whole(&space);
-        let mut marked: Option<(Space, [Page; PAGES], [bool; PAGES], [bool; PAGES], (BTreeSet<_>, BTreeSet<_>))> = None;
+        let mut marked: Option<Marked> = None;
         for change in 0..80 {
             let commit = change / 8;
             match draw.below(12) {
