@@ -134,7 +134,7 @@ Stage 2 is in progress.
 
 ## Stage 5 · The kernel, whole
 
-5 of 7 held.
+5 of 14 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -145,6 +145,13 @@ Stage 2 is in progress.
 | `speed.reads-no-slower` | A point read and a range scan through the door are no slower than LMDB's baselines. | a record | nothing yet |
 | `speed.durable-commit-faster` | A small durable commit, alone and from four processes, is faster than LMDB's baseline. | a record | `records/speed.durable-commit-faster.md` |
 | `speed.step-and-reply` | The step and the streamed reply, as their exemplars, are faster than LMDB's baselines for them. | a record | nothing yet |
+| `cost.commit-by-what-it-changed` | What a commit does is bounded by what it changed and never by the file: the pages it writes, the sums it takes, the rows it hashes and the free extents it looks at are each bounded by the pages and the rows it changed, with the tree's height where a path is walked, whatever the file's size, the free extents it holds, the pages that wait and the rows it left alone. | a simulation | nothing yet |
+| `cost.page-written-once` | A commit writes each page it changed once and sums it once, and pages that lie one after another go to the system in one call. | a simulation | nothing yet |
+| `cost.write-begins-without-a-listing` | A write begins without asking the system which processes there are, unless one has attached or gone since a writer last asked: what beginning costs does not grow with the files in the directory or the journal's segments. | a model | nothing yet |
+| `cost.write-begins-without-a-listing` | A write begins without asking the system which processes there are, unless one has attached or gone since a writer last asked: what beginning costs does not grow with the files in the directory or the journal's segments. | a simulation | nothing yet |
+| `cost.snapshot-opens-nothing` | A snapshot begun in a process that has begun one before opens no file and maps none, and a page whose content any snapshot of the attachment has summed is not summed again for another. | a simulation | nothing yet |
+| `read.believed-by-content` | No read is answered from a page whose bytes were not held to their checksum, as those bytes, in the attachment that answers: what is remembered of a page is of its content and not of its number, so bytes written at a number used again are summed before they are believed. | a model | nothing yet |
+| `read.believed-by-content` | No read is answered from a page whose bytes were not held to their checksum, as those bytes, in the attachment that answers: what is remembered of a page is of its content and not of its number, so bytes written at a number used again are summed before they are believed. | a simulation | nothing yet |
 
 ## Withdrawn
 

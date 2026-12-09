@@ -478,6 +478,42 @@ const CLAIMS: &[Claim] = &[
         "The step and the streamed reply, as their exemplars, are faster than LMDB's baselines for them.",
         &[by(5, Record)],
     ),
+    // What each operation may cost: counted, at the system and by the kernel's own counts, and never timed. A reading
+    // says how fast a machine was; these say what a cost may grow with.
+    claim(
+        "cost.commit-by-what-it-changed",
+        "What a commit does is bounded by what it changed and never by the file: the pages it writes, the sums it \
+         takes, the rows it hashes and the free extents it looks at are each bounded by the pages and the rows it \
+         changed, with the tree's height where a path is walked, whatever the file's size, the free extents it \
+         holds, the pages that wait and the rows it left alone.",
+        &[by(5, Sim)],
+    ),
+    claim(
+        "cost.page-written-once",
+        "A commit writes each page it changed once and sums it once, and pages that lie one after another go to the \
+         system in one call.",
+        &[by(5, Sim)],
+    ),
+    claim(
+        "cost.write-begins-without-a-listing",
+        "A write begins without asking the system which processes there are, unless one has attached or gone since \
+         a writer last asked: what beginning costs does not grow with the files in the directory or the journal's \
+         segments.",
+        &[by(5, Model), by(5, Sim)],
+    ),
+    claim(
+        "cost.snapshot-opens-nothing",
+        "A snapshot begun in a process that has begun one before opens no file and maps none, and a page whose \
+         content any snapshot of the attachment has summed is not summed again for another.",
+        &[by(5, Sim)],
+    ),
+    claim(
+        "read.believed-by-content",
+        "No read is answered from a page whose bytes were not held to their checksum, as those bytes, in the \
+         attachment that answers: what is remembered of a page is of its content and not of its number, so bytes \
+         written at a number used again are summed before they are believed.",
+        &[by(5, Model), by(5, Sim)],
+    ),
     Claim {
         id: "format.second-reader",
         says: "A second reader, written from the format specification alone, passes the golden files.",
