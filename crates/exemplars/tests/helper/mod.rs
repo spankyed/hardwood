@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 
 /// The longest a helper may go without a line before the test fails, naming it and what it said last. A helper
 /// alive and silent past it is hung, a deadlock in the kernel say, which would otherwise hold the test to the
-/// runner's limit. The longest silence each helper had is written to the run's log as it ends, beside this.
+/// runner's limit. The longest silence each helper had is written to the run's log as it ends, beside this: the
+/// longest seen is the bulk load's, 1.2 s on macOS, 1.5 s on Linux and 2.7 s on Windows (CI, 2026-12-09), and it is
+/// measured between the lines the test takes, so it overstates the helper's own silence. A line that comes after a
+/// tenth of this, about eleven times the longest seen, fails as well, so a slow climb is seen before a hang is.
 const SILENT: Duration = Duration::from_secs(300);
 
 /// A helper process, killed if the test ends before it does.
@@ -67,6 +70,7 @@ impl Helper {
             }
         };
         let silent = self.since.get().elapsed();
+        assert!(silent < SILENT / 10, "{} said {said:?} after {silent:?}, past a tenth of {SILENT:?}", self.name);
         self.longest.set(self.longest.get().max(silent));
         self.since.set(Instant::now());
         if let Some(line) = &said {
