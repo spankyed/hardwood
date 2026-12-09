@@ -2582,6 +2582,8 @@ impl<F: File> Db<F> {
         let values: Vec<Spill> = gone.iter().filter_map(|page| loaded.get(page)).flatten().copied().collect();
         // One still held is held where it lies, its head and every run. One that is not, and was appended to since, has
         // what it keeps of its runs held by what was appended.
+        // A value appended to whose first run it kept is held by that run, and left whole to the commit: the last page
+        // the append copied away from it too, which is one page.
         for value in values.iter().filter(|value| !held.contains(&value.page.get())) {
             // A value that cannot be found where it lies is left to the commit, as one spilled before this is.
             let Ok((runs, _)) = self.lying(value) else { continue };
