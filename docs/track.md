@@ -600,16 +600,26 @@ close, and a small database may never have taken a checkpoint. Two ways, and the
 
 1. **A close leaves a checkpoint at the newest commit**, where it is the last process out, and a read-only open
    reads the newest checkpoint, as the design says. Then what is missing is the close's checkpoint and the
-   open. A database not closed (a process killed, power lost) is read at its last checkpoint, and that has to
-   be said to the caller, since it is older than what was acknowledged durable.
+   open. A database not closed (a process killed, power lost) is read at its last checkpoint, which is older
+   than what was acknowledged durable. Through what the caller is told so (what the open answers, or a word
+   it can ask of the open) is one of the things design.md decides here.
 2. **A read-only open replays the journal past the checkpoint in memory**, writing nothing. It sees everything
    durable whatever happened, and it is a second recovery that writes to memory where the first writes to the
    file: new protocol, a model first.
 
-**What closes it.** A claim, with a sim case: an open of a directory whose system refuses every write, growth,
-lock file and sync answers reads of the newest checkpoint and asks the system for none of them (a count of
-calls, all zero); every write through it is refused; and a writer through another mount moving two checkpoints
-on is met as the design says. And elmdb's own check, on a mount that is read-only in fact, in its repository.
+**A read with no lease.** Nothing stops two checkpoints passing in the middle of a read. A page the read
+reaches is then given out again, and the read meets one that fails its sum or is not the child. What it is
+answered is decided as R1's reader's is, by a check after the read: it reads the journal's checkpoints again,
+and if its own is no longer the newest or the one before, it expired; if it still is one of those two, the
+page is damaged. A reader that answers damage for both would refuse a sound database for a writer's progress.
+
+**What closes it.** A claim, written before the code: `open.writes-nothing`, due at stage 5, by `Sim`. An
+open of a directory whose system refuses every write, growth, lock file and sync answers reads of the newest
+checkpoint and asks the system for none of them (a count of calls, all zero); every write through it is
+refused; a read during which a writer through another mount moved two checkpoints on is answered that it
+expired, and a read that meets a page written wrong under a checkpoint still the newest or the one before is
+answered damage: the case asserts each answer. Outside the ledger, elmdb's own check, on a mount that is
+read-only in fact, in its repository.
 
 **Traps.** No lock file means no slot and no lease: nothing tells a writer on another mount that the reader is
 there, which is why the reader is safe only on the newest checkpoint or the one before. The open checks (device,
