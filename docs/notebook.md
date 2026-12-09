@@ -62,6 +62,14 @@ whoever writes this up.
   What is left of a point read is not the sum: the same key read again, with nothing summed, costs over 5 µs in
   the scratch program.
 
+- **2026-12-09, the kernel's writer. A model kinder than the system.** W4's model (`membership.rs`) first let a
+  process that went and came back keep its place in a writer's kept listing, under the index it had, so the
+  writer looked at the slots of a file it had never listed. design.md has a process make a new file under a name
+  never used twice each time it opens, and the model now keeps names. I wrote at first that the rule to add at
+  every attach could not break without names. Checked before it went in, it breaks either way, in 20 steps: a
+  writer that lists while the process is gone has no name for it at all. What names change is that no run of
+  the model passes by a look the kernel would not make.
+
 ## What a check caught
 
 For the kernel's writer and the reviewer to fill from their own work: a defect a model found before the code
@@ -225,6 +233,37 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   live reader a page written wrong and unsummed in 14; one store kept across a recovery refuses readers after it
   by the earlier poison in 11.
 
+- **2026-12-09, the reviewer's whole runs and the kernel's writer. A mutant caught or timed out by timing.** `*=`
+  for `+=` where a value with no head is hashed again in pieces (`Db::reopened`) left the place at 0, and the loop
+  spun. Whether cargo-mutants called it caught or timed out turned on whether another test failed first and stopped
+  the run before 600 s: caught, timed out, then caught again over three hand-started whole runs (47929175854,
+  48051067296, 48222839287), so its entry among those let stand went stale and the run failed the other way round.
+  No whole run can be relied on while one mutant's answer is timing. The loop is now bounded by how many pieces
+  there are, not by a place it moves on, so a mutant of it reads wrong bytes, which the hash refuses at once, or
+  ends. A mutant that only spins says nothing about the tests; a loop whose bound a mutant can take away is what
+  made it spin.
+
+- **2026-12-09, the reviewer and the kernel's writer. A page size the door could not be asked for.** To read what
+  a larger page buys (hardwood#275), the times needed the door to make a database at 8 and 16 KiB, which the format
+  had always taken and the door never offered. Two rules were weighed for an open that asks a size of a database
+  made at another: refuse it, or open the file at its own. Refusing would have the caller keep what each database
+  was made with, which the file's header says already, so the file's own size wins and the door says which it is.
+
+- **2026-12-09, the kernel's writer. A race one schedule in two hundred reached.** W3 changed no journal code, and
+  its push failed a test of the journal: a process joins while another trims. With fewer calls a commit, the
+  schedule's seed 13 put another process's making of a segment between two reads an open made of it, the header
+  and then a record past it, and the open called a whole journal damaged. The base passed all two hundred seeds and
+  W3's head failed one. A change that moves when calls fall finds what was there; the fix is in the order of the
+  reads, and the test that holds it makes the other process act between them by hand.
+- **2026-12-09, the kernel's writer. Five plants that hung where they should have failed.** Of #261's twelve
+  plants on CI, seven failed within minutes and five ran to the job's two hours. Each tripped a count asserted in a
+  commit. In `a_process_joins_while_another_trims_the_journal`, the commit panicked in the part that commits,
+  the schedule caught it and ran the others on, and they looked for ever for a flag only that part's finish set.
+  `tracked.rs` had the same shape. The flag is now set by a guard dropped when the part ends, finished or
+  panicked, and each looking part has a counted bound, held to four times what it comes to (61 and 72 looks at
+  most, of 4,096). Planted again, the same count fails in a hundredth of a second. A test that waits on another
+  part's success hides that part's failure as a timeout.
+
 ## What review changed
 
 - **2026-12-01, the kernel's writer, from the pull request's text. #14: a lock a dead asker can leave behind.**
@@ -267,6 +306,16 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   breaks. The model now has the rule, off in the design, and the property that a live reader is refused only a page
   written wrong, whatever was answered before it in its store; with poisoning on, a run breaks it, and the design
   runs show a live reader answered its page after another was answered damage in the same store.
+- **2026-12-09, the reviewer and the kernel's writer. Two more loops a mutant could keep from ending, and a stop
+  no case reached.** #253's mutant run timed out where a commit takes the pages its chain needs: the inner loop's
+  `<` made `==` or `>` took no page, and the outer `loop` found the change needing more for ever. The same class as
+  `Db::reopened` (#272): caught or timed out by timing. Both loops are now counted, the inner by a range from what
+  was taken to what is needed and the outer by 64 rounds, so a mutant of either ends in a refusal or a panic. The
+  review asked that the bound's argument be held by a number and not only by its comment: a change of 2,942
+  extents, said in 18 pages of the chain, found its pages in 2 rounds, and a check holds it to 3 at most. The same
+  run let a follower's stop at `&&` made `||` live: a follower would stop at any page with its commit's stamp. No
+  case had a page of that stamp that was not the one it had; one made again after a recovery went back past it,
+  and one written again elsewhere, now kill it.
 
 ## What was believed and was wrong
 
