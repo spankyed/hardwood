@@ -63,6 +63,33 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   be believed without ever being held to their checksum. Found by reading the design against the reuse rule,
   before a model or a line of code. The model now has both rules and the property that tells them apart
   ([track.md](track.md), R1).
+- **2026-12-08, the kernel's writer. A model found two rules of the chain of space pages before the code.** In
+  the model of the chain (#253, `space_log.rs`): a follow that stops at the first chain page of a commit no
+  newer than its own, and not at exactly its own, breaks in five steps, since a recovery went back past its
+  commit and what came after is no longer on the chain. And the chain before a chain's first page, freed at
+  once and not left waiting under the commit that begins the chain again, breaks in six: the checkpoint before
+  the newest may name it, and a recovery go back to it. Both rules are in design.md because the model found
+  them.
+- **2026-12-08, the kernel's writer. A stand-in that said it was empty.** Counting a commit's pages from its
+  cuts (W2), the child a counted page hands its parent said it held no rows. The catalog refuses an entry with
+  a root and no rows, so every commit failed. The unit tests found it at once.
+- **2026-12-08, the kernel's writer. An assert that failed on right code.** The first assert for "writing takes
+  nothing that was not counted" (W2) held the pass that writes to the runs it was given. It failed at once and
+  the code was right: where no free run holds a commit, its single pages are meant to come one at a time from
+  the file's end. The check became "pages placed are no more than pages counted", with the old counting pass
+  kept in debug builds as the definition.
+- **2026-12-08, the kernel's writer. The test's model was wrong before the code was.** The randomized test of
+  the recorded space (W1) took every free page inside a lease for held out. A page given back inside a lease
+  is free and not held out until the lease is held out again. The test now tracks what is held out as the
+  kernel does.
+- **2026-12-08, the kernel's writer. Two changes that each passed alone.** #252's new test of spills built the
+  checks' account of the space as one extent; on #253's chain it is the chain's pages. Neither pull request's
+  CI could see it. The merge's compile did.
+- **2026-12-08, the kernel's writer. Three hand plants in the recorded space, all caught.** A change that comes
+  and goes not cancelling in the record; a release not undone on going back; the waiting total's bound off by
+  one. The first two were caught twice over, by the seeded test and by the kernel's own assert at commit. The
+  third only by the seeded test, since the total is asserted only where it is asked for: an assert sees what
+  the runs that reach it do.
 
 ## What was believed and was wrong
 
@@ -92,6 +119,13 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
 - **2026-12-09, the measurer. "Passes `Leaf::whole`" taken for "is the writer's leaf".** The first run of the
   in-place row held 234 pages to the format's check of a whole leaf. The kernel's writer asked whether that was
   byte equality with the writer. It was not; the stronger run was then made (above).
+- **2026-12-08, the kernel's writer. "A live reader never meets a cut, since the newest commit does not reach
+  cut pages."** That is not the invariant: a live reader of an old snapshot reaches pages the newest commit
+  does not. What holds is that a cut takes only free pages, and a page a live holder reaches waits and is
+  never free. Corrected in the measurer's review of the shared store's design.
+- **2026-12-08, the kernel's writer. A failing run taken for a passing one, twice.** Test output piped through
+  a search and cut to its first twenty lines hid failures past the twentieth. Since then every run goes on
+  past its first failure and the whole of the search is read.
 
 ## How the work was done
 
