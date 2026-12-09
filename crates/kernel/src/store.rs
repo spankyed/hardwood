@@ -398,7 +398,7 @@ impl<F: File> Store<F> {
         self.read.fetch_add(1, Ordering::Relaxed);
         let bytes: Rc<[u8]> = bytes.into();
         if !self.is_believed(number) {
-            if let Err(why) = page::check(&bytes) {
+            if let Err(why) = page::check_by(&bytes, |before, input| self.file.crc32c(before, input)) {
                 return self.poison(Error::Damaged { page, why });
             }
             self.believe(number, true);

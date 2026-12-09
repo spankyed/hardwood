@@ -137,17 +137,24 @@ Stage 2 is in progress.
 
 ## Stage 5 · The kernel, whole
 
-5 of 7 held.
+7 of 14 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `stamp.yes-is-owed` | Where `changed_since(range, S)` says yes, the range meets a leaf written since S, or an entry whose keys changed since S: by a split, a neighbour removed or cut out, a join written as one page, or a root swapped or giving way. | a model | `crates/models/src/stamps.rs` |
 | `stamp.yes-is-owed` | Where `changed_since(range, S)` says yes, the range meets a leaf written since S, or an entry whose keys changed since S: by a split, a neighbour removed or cut out, a join written as one page, or a root swapped or giving way. | a simulation | `crates/checks/tests/owed.rs` |
+| `open.writes-nothing` | An open of a directory whose system refuses every write, growth, lock file and sync answers reads of the newest commit made durable, a writer killed before its close among them, and asks the system for none of those; every write through it is refused. A read during which a writer through another mount moved its checkpoints past the read's is answered that it expired, and a read that met a page written wrong under a checkpoint still the newest or the one before is answered that the page is damaged: never the one for the other. | a model | `crates/models/src/read_only.rs` |
+| `open.writes-nothing` | An open of a directory whose system refuses every write, growth, lock file and sync answers reads of the newest commit made durable, a writer killed before its close among them, and asks the system for none of those; every write through it is refused. A read during which a writer through another mount moved its checkpoints past the read's is answered that it expired, and a read that met a page written wrong under a checkpoint still the newest or the one before is answered that the page is damaged: never the one for the other. | a simulation | nothing yet |
 | `unit.reads-hold` | A unit held across calls becomes a write only if no commit since its snapshot changed what it read, by the journal while it holds those commits and by stamps after; a unit whose snapshot expired reads nothing more; a second unit of a thread that writes while the first holds the writer is refused; and one dropped is given up. | a model | `crates/models/src/unit.rs` |
 | `unit.reads-hold` | A unit held across calls becomes a write only if no commit since its snapshot changed what it read, by the journal while it holds those commits and by stamps after; a unit whose snapshot expired reads nothing more; a second unit of a thread that writes while the first holds the writer is refused; and one dropped is given up. | a simulation | `crates/checks/tests/units.rs` |
 | `speed.reads-no-slower` | A point read and a range scan through the door are no slower than LMDB's baselines. | a record | nothing yet |
 | `speed.durable-commit-faster` | A small durable commit, alone and from four processes, is faster than LMDB's baseline. | a record | `records/speed.durable-commit-faster.md` |
 | `speed.step-and-reply` | The step and the streamed reply, as their exemplars, are faster than LMDB's baselines for them. | a record | nothing yet |
+| `cost.commit-by-what-it-changed` | What a commit does is bounded by what it changed and never by the file: the pages it writes, the sums it takes, the rows it hashes and the free extents it looks at are each bounded by the pages and the rows it changed, with the tree's height where a path is walked, whatever the file's size, the free extents it holds, the pages that wait and the rows it left alone. | a simulation | nothing yet |
+| `cost.page-written-once` | A write writes a page it changed no more than once at each spill and once at its commit, sums it once each time it writes it, and gives the system pages that lie one after another in one call. | a simulation | nothing yet |
+| `cost.write-begins-without-a-listing` | A write begins without asking the system which processes there are, unless one has attached or gone since a writer last asked: what beginning costs does not grow with the files in the directory or the journal's segments. | a model | `crates/models/src/membership.rs` |
+| `cost.write-begins-without-a-listing` | A write begins without asking the system which processes there are, unless one has attached or gone since a writer last asked: what beginning costs does not grow with the files in the directory or the journal's segments. | a simulation | nothing yet |
+| `cost.snapshot-opens-nothing` | A snapshot begun in a process that has begun one before opens no file and maps none. | a simulation | nothing yet |
 
 ## Withdrawn
 

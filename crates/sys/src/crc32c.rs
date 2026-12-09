@@ -208,4 +208,24 @@ mod tests {
         }
         assert_eq!(TAKEN.with(Cell::get) - before, if has { 4 } else { 0 });
     }
+    /// A file of the real system takes its sums by the instruction too: it is what the page store holds every page
+    /// it reads to. The sum is the format's either way, so the instruction's are counted.
+    #[test]
+    fn a_file_s_sum_is_the_instruction_s_wherever_the_processor_has_one() {
+        use hardwood_kernel::system::File as _;
+
+        let path = std::env::temp_dir().join(format!("hardwood-sum-by-instruction-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).expect("made");
+        let handle = crate::Handle::of(file, false, true);
+        let page = bytes(0xF11E, 4096);
+
+        let before = TAKEN.with(Cell::get);
+        assert_eq!(handle.crc32c(0, &page), hash::crc32c(0, &page));
+        assert_eq!(handle.crc32c(7, &page[..9]), hash::crc32c(7, &page[..9]));
+        assert_eq!(TAKEN.with(Cell::get) - before, if Instruction::here().is_some() { 2 } else { 0 });
+
+        drop(handle);
+        let _ = std::fs::remove_file(path);
+    }
 }

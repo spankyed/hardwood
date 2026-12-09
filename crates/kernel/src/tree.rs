@@ -774,6 +774,8 @@ pub struct Db<F: File> {
     plan: Plan,
     /// How many times a read of what was dropped was put off.
     put_off: u64,
+    /// The most rounds of taking pages any commit's chain has taken, of the [`chain::ROUNDS`] it is given.
+    rounds: usize,
     /// The oldest commit held from outside this process, if any is: the checkpoint before the newest, which a
     /// recovery may have to start from.
     floor: Option<Seq>,
@@ -1090,6 +1092,7 @@ impl<F: File> Db<F> {
             said: None,
             plan: Plan::default(),
             put_off: 0,
+            rounds: 0,
             floor: None,
             bound: BOUND,
             tracking: None,
@@ -1122,6 +1125,7 @@ impl<F: File> Db<F> {
             said: None,
             plan: Plan::default(),
             put_off: 0,
+            rounds: 0,
             floor: None,
             bound: BOUND,
             tracking: None,
@@ -1206,6 +1210,13 @@ impl<F: File> Db<F> {
         self.put_off
     }
 
+    /// The most rounds of taking pages a commit's chain has taken to find as many as its change needs, of the 64 it is
+    /// given: a check holds the margin by it.
+    #[must_use]
+    pub fn rounds(&self) -> usize {
+        self.rounds
+    }
+
     /// The number of the newest commit.
     #[must_use]
     pub fn newest(&self) -> u64 {
@@ -1217,6 +1228,10 @@ impl<F: File> Db<F> {
     /// # Errors
     ///
     /// [`Error::WriteOpen`] if one is open.
+    ///
+    /// # Panics
+    ///
+    /// If a write was abandoned and no commit has been followed since ([`Db::is_abandoned`]).
     pub fn begin(&mut self) -> Result<(), Error> {
         self.begin_as(Seq::new(EPOCH, self.commits.len() as u32))
     }
@@ -1227,10 +1242,16 @@ impl<F: File> Db<F> {
     /// # Errors
     ///
     /// [`Error::WriteOpen`] if one is open.
+    ///
+    /// # Panics
+    ///
+    /// If a write was abandoned and no commit has been followed since ([`Db::is_abandoned`]).
     pub fn begin_as(&mut self, seq: Seq) -> Result<(), Error> {
         if self.write.is_some() {
             return Err(Error::WriteOpen);
         }
+        // What an abandoned write left of the space may have given out pages the newest commit reaches.
+        assert!(!self.abandoned, "a commit is followed after a write is abandoned and before one is begun");
         self.write = Some(Write {
             seq,
             trees: BTreeMap::new(),
@@ -1358,6 +1379,9 @@ impl<F: File> Db<F> {
     /// followed is followed whatever its number, and the space is loaded from what it says
     /// ([`Db::is_abandoned`]).
     pub fn abandon(&mut self) {
+        // A commit stopped between its mark and its keep leaves the mark. It is let go and nothing is put back by it:
+        // the space is loaded again, whole, from what the commit followed next says, before anything is begun.
+        self.space.keep();
         self.write = None;
         self.abandoned = true;
     }
@@ -2410,12 +2434,11 @@ impl<F: File> Db<F> {
             None => {
                 let mut hashing = Blake3::new();
                 let mut piece = vec![0; usize::try_from(size * 256).expect("a megabyte or so")];
-                let mut at = 0;
-                while at < before {
-                    let take = (piece.len() as u64).min(before - at) as usize;
+                // Bounded by how many pieces there are, not by a place it moves on: whatever it is changed to, it ends.
+                for at in (0..before).step_by(piece.len()) {
+                    let take = usize::try_from((before - at).min(piece.len() as u64)).expect("a piece or less");
                     self.store.read_spilled(spill.page, at, &mut piece[..take])?;
                     hashing.update(&piece[..take]);
-                    at += take as u64;
                 }
                 hashing.update(&last);
                 hashing
@@ -3293,7 +3316,7 @@ impl<F: File> Db<F> {
         };
         let bytes = self.store.page(&mut self.kept, page, None)?;
         let seq = page::Header::read(&bytes)?.stamp;
-        let checksum = page::checksum(&bytes)?;
+        let checksum = page::checksum_by(&bytes, |before, input| self.store.file().crc32c(before, input))?;
         let child = Child { page, checksum, stamp: seq, interval: seq, count: 0, hash: [0; 16] };
         // What a parent would say of it, but for the count and the hash, which are of what is under it.
         let node = self.load(&child, height)?;
