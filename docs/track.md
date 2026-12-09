@@ -322,14 +322,23 @@ a few pages. No free extent holds a whole commit, so the smallest that would is 
 falls to the largest first, which is already the fewest extents the free space allows. W3 takes a commit from
 a call a page to a call a run, 12 to 3.3 here. It cannot take it to one.
 
+Those are the tree's pages. A commit's pages of the space chain, one or a few, are written by a call of their
+own (`write_space_after`), so a steady step is about 4.3 calls before its record, not 3.3. Whether a chain page
+placed beside the commit's last run can go out in that run's call is a question for W3's writer, and worth a
+call a commit if it can.
+
 **What it does to the budget.** [The step's budget](#the-steps-budget) has 39 pages written at 41 µs, a call a
-run, and took a run to be most of a commit. At 3.5 pages a run that is about eleven calls and not one or two;
-at about 1.5 µs a call that W3 does not save, about 15 µs a step, and 1 to 2 µs on a commit of one row. The
-budget has no part with that much to spare.
+run, and took a run to be most of a commit. At 3.5 pages a run that is about eleven calls, twelve with the
+chain's, and not one or two; at about 1.5 µs a call that W3 does not save, about 15 µs a step, and 1 to 2 µs on
+a commit of one row. The budget has no part with that much to spare.
+
+**What it does to the checkpoint.** design.md ("A commit's pages are taken in runs") has a checkpoint sync
+every page written since the one before, and that sync's cost turns on where the pages lie far more than on
+how many they are. Steps scattered over the file are paid for there as well as in calls.
 
 **The reading, before anything is decided.** At W3's head, with timers placed: the time a step spends in calls
-that write pages, on a database fresh from the end of its file and on one in the steady state above; and the
-same two for LMDB, which writes a commit's changed pages the same way, a call for each stretch of pages one
+that write pages, and the time of the checkpoint that follows a thousand steps, on a database fresh from the
+end of its file and on one in the steady state above; and the same for LMDB, whose sync is its checkpoint, which writes a commit's changed pages the same way, a call for each stretch of pages one
 after another, from a free list as broken up. If LMDB pays what hardwood pays, the claim is not moved by it and
 the reading of record says which state it measures, as it says the sizes. If it does not, one of the ways
 below is taken.
@@ -344,10 +353,12 @@ below is taken.
    only helps while such an extent exists, which steady work does not make; so it defers the first way's
    growth and does not replace it.
 3. **The holes, and the calls counted.** As W3 leaves it: the bound of four runs for such a commit asserted, as
-   it is, and the budget's row for pages written says eleven calls and not two.
+   it is, and the budget's row for pages written says twelve calls and not two. It is paid again at every
+   checkpoint's sync.
 
-A page's place has no cost to a read, since a read is by page number from memory the system keeps, so nothing
-but the calls and the file's size is weighed here.
+What is weighed is the calls, the checkpoint's sync and the file's size: the first way pays in size and in the
+vacuum's writes, the third at every commit and every checkpoint. A read of a page already in memory costs the
+same wherever the page lies; a cold read's locality is a smaller third thing, and is read with E2 if at all.
 
 ### W4. A write that begins without listing the directory
 
