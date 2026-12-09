@@ -235,6 +235,13 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   ends. A mutant that only spins says nothing about the tests; a loop whose bound a mutant can take away is what
   made it spin.
 
+- **2026-12-09, the kernel's writer. A race one schedule in two hundred reached.** W3 changed no journal code, and
+  its push failed a test of the journal: a process joins while another trims. With fewer calls a commit, the
+  schedule's seed 13 put another process's making of a segment between two reads an open made of it, the header
+  and then a record past it, and the open called a whole journal damaged. The base passed all two hundred seeds and
+  W3's head failed one. A change that moves when calls fall finds what was there; the fix is in the order of the
+  reads, and the test that holds it makes the other process act between them by hand.
+
 ## What review changed
 
 - **2026-12-01, the kernel's writer, from the pull request's text. #14: a lock a dead asker can leave behind.**
