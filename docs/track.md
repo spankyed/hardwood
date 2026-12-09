@@ -683,11 +683,11 @@ floor or the claim does not hold, and what is still loose after W1 to W6 is this
 | 43 descents for puts | 30 | 30 | W5 |
 | Packing what is put (zstd) | 21 | 21 | The caller's, the same on both |
 
-That is about 0.22 ms, or 0.235 with the steady state's runs. A reply as the app writes one is 240 commits of a few rows each, so it stands or falls on
-the commit of one row: 20 to 25 µs at its floor (a path of four pages changed in place, written, a record, the
-space) against LMDB's 24 to 35. If the runner's reading, with everything landed, has the step or the reply level
-with LMDB's and not faster, that is a finding for the user, with the reading beside it: whether the claim's
-words change is theirs to decide, and nobody working from this file changes them.
+That is about 0.22 ms, or 0.235 with the steady state's runs. A reply as the app writes one is 240 commits of a few
+rows each, so it stands or falls on the commit of one row: 20 to 25 µs at its floor (a path of four pages changed in
+place, written, a record, the space) against LMDB's 24 to 35. If the runner's reading, with everything landed, has
+the step or the reply level with LMDB's and not faster, that is a finding for the user, with the reading beside it:
+whether the claim's words change is theirs to decide, and nobody working from this file changes them.
 
 ## After the speed work
 
