@@ -1,7 +1,8 @@
 # The notebook
 
 What happened while this was built that no other file keeps: what was found and how, what a check caught, what
-review changed, what was believed and turned out wrong, and how the work itself was done. It is kept for whoever writes this up.
+review changed, what was believed and turned out wrong, and how the work itself was done. It is kept for
+whoever writes this up.
 [plan.md](plan.md) has what was decided and why, [not-building.md](not-building.md) what was cut,
 [claims.md](claims.md) what is held and by what, and `records/` the readings. None of that is said again here.
 
