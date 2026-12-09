@@ -69,7 +69,9 @@ impl Helper {
         let silent = self.since.get().elapsed();
         self.longest.set(self.longest.get().max(silent));
         self.since.set(Instant::now());
-        self.last.replace(said.clone());
+        if let Some(line) = &said {
+            self.last.replace(Some(line.clone()));
+        }
         said
     }
 
@@ -114,7 +116,8 @@ impl Helper {
 
     /// The next line it says.
     pub fn next(&self) -> String {
-        self.line().unwrap_or_else(|| panic!("{} said nothing more", self.name))
+        self.line()
+            .unwrap_or_else(|| panic!("{} said nothing more; the last it said was {:?}", self.name, self.last.borrow()))
     }
 }
 
