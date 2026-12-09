@@ -118,6 +118,12 @@ pub enum Error {
         /// Whether the database was made to sync.
         file_syncs: bool,
     },
+    /// A page size no database is made with ([`Options::page_size`]): a power of two from 4 to 64 KiB is. Nothing was
+    /// made or opened.
+    PageSize {
+        /// The size asked for.
+        bytes: u32,
+    },
 }
 
 impl fmt::Display for Error {
@@ -149,6 +155,9 @@ impl fmt::Display for Error {
             }
             Error::TestNoSync { file_syncs: false } => {
                 write!(f, "the database was made with test_no_sync, and is opened without it")
+            }
+            Error::PageSize { bytes } => {
+                write!(f, "no database is made with pages of {bytes} bytes: a power of two from 4 to 64 KiB is")
             }
         }
     }
@@ -952,6 +961,8 @@ impl fmt::Debug for Db {
 
 struct Inner {
     dir: PathBuf,
+    /// How many bytes its pages are: what the file was made with.
+    page_size: u32,
     /// What it was opened with, and is attached again with: a later open's feed cap among them.
     options: Cell<Options>,
     hold: RefCell<Hold<Directory>>,
@@ -1020,6 +1031,7 @@ fn drawn() -> Database {
 pub struct Options {
     feed_cap_segments: Option<u64>,
     test_no_sync: bool,
+    page_size: Option<u32>,
 }
 
 impl Options {
@@ -1040,6 +1052,14 @@ impl Options {
     #[must_use]
     pub fn test_no_sync(self) -> Options {
         Options { test_no_sync: true, ..self }
+    }
+
+    /// Pages of `bytes` for a database this open makes, where they are otherwise 4 KiB: a power of two from 4 to 64
+    /// KiB ([`Error::PageSize`] for another, before anything is made). A database that is there already is opened at
+    /// the size it was made with, whatever this says, as a page's size is the file's ([`Db::page_size`] says which).
+    #[must_use]
+    pub fn page_size(self, bytes: u32) -> Options {
+        Options { page_size: Some(bytes), ..self }
     }
 }
 
@@ -1069,7 +1089,7 @@ fn attached(dir: &Path, options: Options) -> Result<Hold<Directory>, Error> {
     if let Some(header) = header(dir) {
         return Ok(Hold::open(system(dir, options)?, header.database(), LEAST)?);
     }
-    match Hold::make(system(dir, options)?, Header::PAGE, drawn(), LEAST, 1) {
+    match Hold::make(system(dir, options)?, options.page_size.unwrap_or(Header::PAGE), drawn(), LEAST, 1) {
         Ok(hold) => Ok(hold),
         // Another process made it first: open what it made.
         Err(commit::Error::Tree(tree::Error::Store(_))) if header(dir).is_some() => {
@@ -1100,9 +1120,13 @@ impl Db {
     /// # Errors
     ///
     /// [`Error::TestNoSync`] if the database was made with [`Options::test_no_sync`] and `options` do not have it, or
-    /// the other way; what the system refuses; and what recovering the database refuses.
+    /// the other way; [`Error::PageSize`] for a page size no database is made with, before anything is made; what the
+    /// system refuses; and what recovering the database refuses.
     pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Db, Error> {
         let dir = path.as_ref();
+        if let Some(bytes) = options.page_size.filter(|bytes| Header::new(*bytes, [0; 16]).is_err()) {
+            return Err(Error::PageSize { bytes });
+        }
         std::fs::create_dir_all(dir)?;
         let key = std::fs::canonicalize(dir)?;
         if let Some(inner) = OPEN.with(|open| open.borrow().get(&key).and_then(Weak::upgrade)) {
@@ -1116,9 +1140,11 @@ impl Db {
             }
             return Ok(Db { inner });
         }
-        let hold = attach(dir, options)?;
+        let mut hold = attach(dir, options)?;
+        let page_size = hold.tree().store().page_size() as u32;
         let inner = Rc::new(Inner {
             dir: dir.to_path_buf(),
+            page_size,
             options: Cell::new(options),
             restored: hold.restored(),
             hold: RefCell::new(hold),
@@ -1253,6 +1279,13 @@ impl Db {
     #[must_use]
     pub fn restored(&self) -> Option<Commit> {
         self.inner.restored.map(|seq| Commit { seq })
+    }
+
+    /// How many bytes the database's pages are: what it was made with ([`Options::page_size`]), whatever the open that
+    /// opened it asked.
+    #[must_use]
+    pub fn page_size(&self) -> u32 {
+        self.inner.page_size
     }
 
     /// What the last checkpoint one of this thread's writes took was refused with, if it was: the commit was made

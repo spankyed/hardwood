@@ -235,6 +235,12 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   ends. A mutant that only spins says nothing about the tests; a loop whose bound a mutant can take away is what
   made it spin.
 
+- **2026-12-09, the reviewer and the kernel's writer. A page size the door could not be asked for.** To read what
+  a larger page buys (hardwood#275), the times needed the door to make a database at 8 and 16 KiB, which the format
+  had always taken and the door never offered. Two rules were weighed for an open that asks a size of a database
+  made at another: refuse it, or open the file at its own. Refusing would have the caller keep what each database
+  was made with, which the file's header says already, so the file's own size wins and the door says which it is.
+
 ## What review changed
 
 - **2026-12-01, the kernel's writer, from the pull request's text. #14: a lock a dead asker can leave behind.**
