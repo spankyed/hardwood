@@ -35,8 +35,12 @@ Every piece below is worked the same way. Do the steps in order and do not skip 
    and it is reviewed before the code is written.
 3. **If the piece is marked *bookkeeping*, the old computation stays as the definition.** What is kept as it
    changes (a total, a list of changes, an undo list) is held equal to what the old code computes whole, at every
-   commit of a run drawn from a seed, in `crates/checks`. The old function is kept for that and called nowhere
-   else.
+   commit. Where the kernel can say it of itself, that is an assert in the kernel compiled only where debug
+   assertions are, so every simulation, fuzz target and check of several processes drives it, a recovery and a
+   checkpoint's release with the rest; and a run drawn from a seed beside it that asserts it reached what the
+   piece names as hard (a commit refused, a mark rolled back, a tree dropped, the chain begun again). Where the
+   kernel cannot say it of itself, it is a check in `crates/checks`. The old function is kept for that and called
+   nowhere else.
 4. **Write the check that closes the piece before the code, and see it fail on master.** Each piece names its
    claim. The check carries `// holds: <claim>` above it, in the directory that is its kind of evidence
    ([repository.md](repository.md)), and `cargo xtask claims --write` then moves the claim to held in claims.md. A
@@ -149,7 +153,8 @@ commit and grows with the file. LMDB's is 24 to 35 µs.
 
 ### W1. What a commit says of the space, from what changed
 
-*Bookkeeping.* Writer: the kernel's. Branch `kernel/space-recorded`, on #253. Being written.
+*Bookkeeping.* Writer: the kernel's. Branch `kernel/space-recorded`, on #253. Built there, with one count owed;
+not yet a pull request.
 
 **What is wrong.** Every commit reads the whole of the free space four times and sorts part of it. In
 `tree/chain.rs`, `Db::now()` collects and sorts every extent that waits (`space.queued()`), copies the whole
@@ -161,9 +166,10 @@ commit, whatever the commit changed.
 
 **What to do.**
 
-1. `Space` records each change as it is made, since the last commit: an extent given, taken, queued, released;
-   and `Db` records each subtree dropped or read. The record is what `Diff` holds now: what went out of free and
-   what came in, the same for what waits and for what was dropped.
+1. `Space` records each change as it is made, since the last commit: an extent given, taken, queued, released.
+   The record is what `Diff` holds now: what went out of free and what came in, and the same for what waits. As
+   built, `Space` keeps `told`, what a commit says is free: what is free and what is held out, joined. What was
+   dropped is a short list and is still compared, which costs what was dropped and no more.
 2. `write_space_after` writes the chain's page from that record. Taking the chain's own pages adds to the record,
    and the loop runs until the record fits the pages taken, as now.
 3. `commit_of` keeps an undo list in place of `space.clone()`: each change, undone in reverse if the commit is
@@ -178,24 +184,30 @@ definition.
 
 **What closes it.**
 
-- An equality check in `crates/checks`: at every commit of a run from a seed, the recorded changes equal
-  `Diff::between(before, after)`, and the kept total equals the sum. The run must include a commit refused at its
-  last step, which holds the undo list to leaving the space and the record as they were; a commit that begins the
-  chain again; a checkpoint that releases; and a recovery, after which the record is empty and the totals are
-  those of what was read.
+- The equality, as step 3 has it: an assert in the kernel, where debug assertions are, that at every commit the
+  recorded changes equal `Diff::between(before, after)` and the kept total equals the sum; and
+  `crates/kernel/tests/changed.rs`, drawn from a seed, which asserts it reached a commit refused at its last
+  step (the undo list leaves the space and the record as they were), a mark rolled back, a tree dropped and the
+  chain begun again. A checkpoint that releases and a recovery, after which the record is empty and the totals
+  are those of what was read, are reached by the simulations that drive the assert.
+- A test of `Space` against a model, drawn at random, that holding out and holding out again never change what
+  a commit says is free.
 - `cost.commit-by-what-it-changed`, in part: the same commit in a file with 100 free extents and in one with
-  10,000 looks at the same number of extents. The kernel counts the extents it looks at.
+  10,000 looks at the same number of extents. The kernel counts the extents it looks at: that count is owed,
+  and is added once the claim is on master.
 - #254's golden page still passes: the bytes did not change.
 
 **How it is measured.** The step falls by about 1.5 ms, and a commit of one row to about 0.25 ms.
 
-**Traps.** `hold_out`, `hold_out_again` and `claim` change what is free without going through `give` and `take`:
-each is a change to record or is shown not to change what a commit says. A replay releases what waited in its
-checkpoint. The record is of what the commit says, which counts what is leased as free (`Db::now`'s comment).
+**Traps.** `hold_out` and `hold_out_again` move extents between what is free and what is held out and never
+change the two joined, so they record nothing. `claim` does change the two joined, by the part of the extent that
+was held out, and records that. A replay releases what waited in its checkpoint, through `release`, which
+records; a recovery ends in `adopt_space`, which leaves the record empty. The record is of what the commit says,
+which counts what is leased as free (`Db::now`'s comment).
 
 ### W2. A commit's pages counted without being built
 
-*Bookkeeping.* Writer: the kernel's. After W1.
+*Bookkeeping.* Writer: the kernel's. After W1. Being built on `kernel/space-recorded`.
 
 **What is wrong.** `commit_claimed` calls `build` twice: once with `Plan { counting: true }` to learn how many
 pages the commit needs, so that `runs` can take them from the smallest free extent that holds them all
@@ -203,17 +215,18 @@ pages the commit needs, so that `runs` can take them from the smallest free exte
 write: it cuts every changed leaf and branch, lays each page out, seals it and sums it again. It is 640 µs of a
 step, and plan.md owes it as "A commit is packed twice".
 
-**What to do.** Either of two, and the first is the one to try:
+**What to do.** Count from the cuts alone. The counting pass does the cuts, the spills and the placing, and
+hands the level above a child that stands in for each page it would write; laying out, lifting, summarising,
+sealing and summing are done once, in the pass that writes.
 
-1. Keep what the counting pass made. A leaf's page holds no page number, so a leaf laid out to be counted is the
-   leaf that is written: keep its bytes and its sum, and in the second pass place it and write it. A branch names
-   its children's pages, so branches are laid out once their children are placed; counting them needs only their
-   cuts.
-2. Or count from the cuts alone: the cut of a leaf or a branch says how many pages it comes to without laying one
-   out.
+Keeping the pages the counting pass laid out, to write them in the second, does not hold for every leaf, and is
+not what is built. A cell that names a spill holds the spill's page number, and that number is given in the pass
+that writes: a value over a quarter of a page, the rest of a long key, the head of a value that grew. So such a
+leaf's bytes as counted are not its bytes as written.
 
-**Before code.** Nothing is modelled. The count the new code reaches is held equal to the old counting pass's at
-every commit of a seeded run, in `crates/checks`, with the old pass kept behind the check.
+**Before code.** Nothing is modelled. As step 3 has it: the old counting pass, whole, is kept where debug
+assertions are, and the counts the new code reaches (`singles` and `values`) are held equal to its at every
+commit.
 
 **What closes it.** `cost.page-written-once`, in part: the kernel's count of pages summed and of pages laid out at
 a commit is the number it wrote, where today it is twice that. A write that spilled is counted from its last
@@ -224,8 +237,8 @@ spill: a page the spill wrote and the write then changed is written once more at
 
 **Traps.** A value that spills (`Value::Here` longer than a cell holds, `Value::Grown`) takes pages in the pass
 that writes it: the count of those (`values`) is separate from the count of single pages (`singles`) and must stay
-right. A leaf kept from the first pass must not be laid out again if a later step fails and the commit is refused:
-what it took is given back as now.
+right. The child that stands in for a counted page must say it holds a row, a count of one: a catalog entry with
+a root and a count of none is refused (`catalog::Entry::is_one`).
 
 ### W3. The pass that writes
 
@@ -252,10 +265,12 @@ what it took is given back as now.
    which the write has since it read the leaf. A leaf that is cut sums the lifts of the smaller part and takes
    them from the whole for the other.
 3. One sum: take what `writer.finish()` returns. Once #256 is in, the sum is `File::crc32c`'s, as a read's is.
-4. A run in one call: the pages of a run are written by one call. `File` gains a write of several buffers at one
-   place, with a default that calls `write` for each, so the simulated system needs nothing until it counts calls;
-   the real system's is `pwritev`. A page torn within a run is as a page torn alone: say so in the model's terms,
-   and have the crash simulation tear inside a run.
+4. A run in one call: the pages of a run are laid out in one buffer, one after another, and the buffer is
+   written by one `File::write`. `File` gains nothing, every system is asked the same, and a page costs no
+   buffer of its own. A write of several buffers at one place (`pwritev`) is not the way: Windows' gathered
+   write asks for unbuffered, page-aligned I/O, so there it would stay a call a page and the claim would hold on
+   two systems of three. A page torn within a run is as a page torn alone: say so in the model's terms, and have
+   the crash simulation tear a write of several pages between any two and within any one.
 
 **Before code.** Nothing is modelled. Three equality checks on a seeded run: the cuts equal the old search's; each
 node's carried hash equals the sum over its rows; the bytes written are the bytes the old pass wrote.
@@ -267,7 +282,10 @@ one part of each leaf cut.
 **How it is measured.** The step falls by about 0.65 ms. After W1 to W3 it is about 1.1 ms.
 
 **Traps.** The content hash of the database is also in every record and is compared at replay: an error in the
-carried hash is found there, which is late. The equality check is what finds it early. `Summary` (`summary_of`)
+carried hash is found there, which is late. The equality check is what finds it early. The carried hash moves
+with the rows wherever rows move between nodes, and a put and a delete are the least of it: a leaf joined to its
+neighbour takes the lifts of the neighbour's rows, and settling moves them again (`Db::join`, `refence`). Those
+are where a carried hash goes wrong, and the seeded run must reach each. `Summary` (`summary_of`)
 is recomputed beside the hash and is not additive for every built-in summary: leave it as it is unless a count
 shows it matters.
 
@@ -326,8 +344,11 @@ is right before it is fast".
 | The row put into a copy of the page where it lies | 1.4 |
 
 The third is: copy the page; move the cells below the new one down by its length (`copy_within`); write the cell;
-move the slots after it on, each lowered by that length; raise the header's count; sum. 234 pages written so
-passed `Leaf::whole`, so the format's one way to write a leaf is kept and no byte of the file's format changes.
+move the slots after it on, each lowered by that length; raise the header's count; sum. design.md has it that a
+leaf has one way to be written, so a change in place must leave exactly the bytes `leaf::Writer` lays for the
+same rows, and passing `Leaf::whole` is less than that. On those leaves a row put in at the middle, before the
+first and after the last, 18,833 in all, came to the writer's bytes in every one; 589 more had no room and are
+the writer's to cut. That is a scratch program's word and no check in the tree: the check is below.
 
 **What to do.**
 
@@ -347,8 +368,16 @@ passed `Leaf::whole`, so the format's one way to write a leaf is kept and no byt
 `tree.matches-reference` and `tree.matches-lmdb` are the definition, with the fuzz target over a page's bytes
 (`file.any-bytes-safe`).
 
-**What closes it.** `cost.commit-by-what-it-changed`, the rest: a put into a leaf of 10 rows and into one of 200
-copies out the same pages and hashes the same rows; and the reading. A count of allocations is not asked for.
+**What closes it.**
+
+- Byte for byte: a leaf changed in place is the bytes `leaf::Writer` lays for the same rows under the same stamp
+  and prefix. A property test in the format or the kernel, over drawn leaves and drawn changes: a put, a put
+  over with a value longer and shorter, a delete, at the first place, the last and between, a key that goes on
+  elsewhere, a value that lies elsewhere, a leaf left empty. And the same as an assert where debug assertions
+  are, as step 3 has it, so every simulation holds every leaf it changes in place to the writer.
+- `cost.commit-by-what-it-changed`, the rest: a put into a leaf of 10 rows and into one of 200 copies out the
+  same pages and hashes the same rows.
+- The reading. A count of allocations is not asked for.
 
 **How it is measured.** The step falls by about 0.6 ms, to about 0.35 ms with W4 and W6.
 
@@ -372,7 +401,12 @@ stopped using that page. Find what the record's 50 µs is before changing it: `t
 (`to_vec`), and the ops are built from it.
 
 **What closes it.** `cost.commit-by-what-it-changed`: pages read at a commit do not grow with pages the write
-read and left alone. An equality check of what is noted against `left()`.
+read and left alone. What is noted is held equal to `left()` at every commit, as step 3 has it.
+
+**Traps.** What is noted is the write's, and is taken back with the write: a mark rolled back takes back every
+page noted since the mark; and a commit refused leaves the write standing with what it noted, so committing it
+again notes nothing twice. A page noted, then its node changed again, is noted once. A node spilled and read back is a
+page of this write's own and never one the commit before used.
 
 ## The read path
 
@@ -411,12 +445,13 @@ its own. Three rules, each with its reason:
 2. **Damage poisons only when the reader is live.** The store answers damage without poisoning; the reader's
    check after the read (`Reader::check`) decides: if its slot no longer holds, the answer is expired and nothing
    is poisoned; if it holds, the damage is real. The order is what makes it sound: read, then check.
-3. **What the store remembers of a page.** Not settled. The design as written remembers a page by its number.
-   The measurer's review holds that by number alone, bytes written at a number used again are never summed in a
-   store that lives for days, and proposes that the store keep for each page the checksum it summed and spare a
-   read the sum only where that is the checksum the page's parent has; a read with no parent is given the root's
-   checksum from the commit's words, or summed every time. The model has both, and what it shows is what is
-   built.
+3. **What the store remembers of a page.** Not settled until the model is reviewed. The design as first written
+   remembers a page by its number. The measurer's review holds that by number alone, bytes written at a number
+   used again are never summed in a store that lives for days, and proposes that the store keep for each page
+   the checksum it summed and spare a read the sum only where that is the checksum the page's parent has; a read
+   with no parent is given the root's checksum from the commit's words, or summed every time. The kernel's
+   writer takes the proposal. The model has both, each as a rule that can be turned off, and what it shows is
+   what is built.
 
 **Before code.** The model (`crates/models/src/shared_store.rs`): one shared store, two readers that start, read,
 expire and attach again after a recovery; another process that commits, gives pages out again, grows the file
