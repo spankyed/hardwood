@@ -437,6 +437,9 @@ pub fn run(machine: &Machine, seed: u64, deaths: Deaths, parts: Vec<Part>) -> Ou
         panic!("seed {seed:#x}: {panicked}");
     }
     let mut outcome = std::mem::take(&mut inner.outcome);
+    if outcome.turns >= 10_000 {
+        eprintln!("SIMTURNS {} {}", outcome.turns, std::thread::current().name().unwrap_or("?"));
+    }
     for (process, is) in &inner.is {
         let ended = match is {
             Is::Over(ended) => *ended,
