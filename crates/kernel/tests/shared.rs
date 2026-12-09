@@ -185,11 +185,12 @@ fn a_readers_tree_refuses_what_would_write_its_store_and_reads_on() {
             db.put(b"a", &[0], b"x").map(|_| ()),
             db.commit().map(|_| ()),
             db.follow(seq, root, Some(space)),
+            db.follow(seq, root, None),
             db.adopt_space(space),
         ])
     });
     let reading = Err(tree::Error::Reading);
     let no_write = Err(tree::Error::NoWrite);
-    assert_eq!(refused, Ok([reading, reading, no_write, no_write, reading, reading]));
+    assert_eq!(refused, Ok([reading, reading, no_write, no_write, reading, reading, reading]));
     assert_eq!(get(&mut reader, b"a"), Ok(Some(value(1))));
 }
