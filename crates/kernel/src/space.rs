@@ -356,7 +356,9 @@ impl Space {
         self.queued.iter().flat_map(|(&commit, extents)| extents.iter().map(move |&extent| (commit, extent)))
     }
 
-    /// How many pages wait under the commits up to `oldest`, or under any if none is named.
+    /// How many pages wait under the commits up to `oldest`, or under any if none is named. It sums one count for
+    /// each commit that has pages waiting: its cost is in those commits, which the commits between checkpoints
+    /// bound, and not in the extents or the pages.
     #[must_use]
     pub fn waiting(&self, oldest: Option<u64>) -> u64 {
         match oldest {
@@ -399,8 +401,9 @@ impl Space {
         self.step(Step::Said(changed));
     }
 
-    /// Keep what undoes each change from here, for [`Space::back`]. A mark kept already is put aside.
+    /// Keep what undoes each change from here, for [`Space::back`]. Marks do not nest: one is taken with none kept.
     pub fn mark(&mut self) {
+        assert!(self.undo.is_none(), "a mark is taken with none kept");
         self.undo = Some(Undo { steps: Vec::new(), leased: self.leased.clone(), out: self.out.clone() });
     }
 

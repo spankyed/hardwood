@@ -1287,6 +1287,8 @@ impl<F: File> Db<F> {
     /// followed is followed whatever its number, and the space is loaded from what it says
     /// ([`Db::is_abandoned`]).
     pub fn abandon(&mut self) {
+        // A commit stopped between its mark and its keep leaves the mark: nothing is put back by it.
+        self.space.keep();
         self.write = None;
         self.abandoned = true;
     }
