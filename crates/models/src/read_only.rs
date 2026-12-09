@@ -548,7 +548,10 @@ mod tests {
             .may_end(|_| true)
             .limit(20_000_000)
             .always("a read is answered what its checkpoint holds", holds::a_read_is_answered_what_its_checkpoint_holds)
-            .always("damage is answered only of a page written wrong", holds::damage_is_answered_only_of_a_page_written_wrong)
+            .always(
+                "damage is answered only of a page written wrong",
+                holds::damage_is_answered_only_of_a_page_written_wrong,
+            )
             .always(
                 "expiry is answered only where the writer moved on",
                 holds::expiry_is_answered_only_where_the_writer_moved_on,
