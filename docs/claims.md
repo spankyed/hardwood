@@ -137,12 +137,14 @@ Stage 2 is in progress.
 
 ## Stage 5 · The kernel, whole
 
-5 of 12 held.
+6 of 14 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `stamp.yes-is-owed` | Where `changed_since(range, S)` says yes, the range meets a leaf written since S, or an entry whose keys changed since S: by a split, a neighbour removed or cut out, a join written as one page, or a root swapped or giving way. | a model | `crates/models/src/stamps.rs` |
 | `stamp.yes-is-owed` | Where `changed_since(range, S)` says yes, the range meets a leaf written since S, or an entry whose keys changed since S: by a split, a neighbour removed or cut out, a join written as one page, or a root swapped or giving way. | a simulation | `crates/checks/tests/owed.rs` |
+| `open.writes-nothing` | An open of a directory whose system refuses every write, growth, lock file and sync answers reads of the newest commit made durable, a writer killed before its close among them, and asks the system for none of those; every write through it is refused. A read during which a writer through another mount moved its checkpoints past the read's is answered that it expired, and a read that met a page written wrong under a checkpoint still the newest or the one before is answered that the page is damaged: never the one for the other. | a model | `crates/models/src/read_only.rs` |
+| `open.writes-nothing` | An open of a directory whose system refuses every write, growth, lock file and sync answers reads of the newest commit made durable, a writer killed before its close among them, and asks the system for none of those; every write through it is refused. A read during which a writer through another mount moved its checkpoints past the read's is answered that it expired, and a read that met a page written wrong under a checkpoint still the newest or the one before is answered that the page is damaged: never the one for the other. | a simulation | nothing yet |
 | `unit.reads-hold` | A unit held across calls becomes a write only if no commit since its snapshot changed what it read, by the journal while it holds those commits and by stamps after; a unit whose snapshot expired reads nothing more; a second unit of a thread that writes while the first holds the writer is refused; and one dropped is given up. | a model | `crates/models/src/unit.rs` |
 | `unit.reads-hold` | A unit held across calls becomes a write only if no commit since its snapshot changed what it read, by the journal while it holds those commits and by stamps after; a unit whose snapshot expired reads nothing more; a second unit of a thread that writes while the first holds the writer is refused; and one dropped is given up. | a simulation | `crates/checks/tests/units.rs` |
 | `speed.reads-no-slower` | A point read and a range scan through the door are no slower than LMDB's baselines. | a record | nothing yet |
