@@ -41,8 +41,10 @@ const READS: u64 = 1000;
 const MORE: usize = 10;
 /// How many settled one-key commits are counted for how often the chain is written whole.
 const SETTLED: usize = 1000;
-/// The children a branch entry might be made thinner to, in bytes, against its 50.
-const THINNER: [usize; 2] = [34, 26];
+/// The children a branch entry might be made thinner to, in bytes, against its 50: 34, the stamps as differences
+/// and the count in the bytes it needs (track.md E2); and 30, the least a thinned child can be. 26 would be the page,
+/// its sum and the hash alone, which is not a way.
+const THINNER: [usize; 2] = [34, 30];
 
 /// The key numbered `n`, of `len` bytes: eight bytes that differ from key to key, in no order, then a filler.
 fn key(n: u64, len: usize) -> Vec<u8> {
