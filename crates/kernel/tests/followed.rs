@@ -4,6 +4,8 @@
 
 mod chain;
 
+use std::collections::BTreeSet;
+
 use hardwood_format::branch::Child;
 use hardwood_format::hash::Blake3;
 use hardwood_format::leaf::Spill;
@@ -101,6 +103,37 @@ fn stamps(db: &Db<Sim>) -> Vec<Seq> {
     chain::pages(db.store().file().bytes(), spill, u64::from(PAGE)).into_iter().map(|(_, stamp)| stamp).collect()
 }
 
+/// What is said to have changed: the extents that are no longer free and those that came to be, and what no longer
+/// waits and what came to.
+type Changed = (BTreeSet<(u64, u64)>, BTreeSet<(u64, u64)>, BTreeSet<(u64, (u64, u64))>, BTreeSet<(u64, (u64, u64))>);
+
+/// What the pages of the newest commit's chain that `seq` wrote say changed, each said once.
+fn said_changed(db: &Db<Sim>, seq: Seq) -> Changed {
+    let spill = db.space_of(At::Newest).expect("it is there").expect("a commit says what the space is");
+    let (bytes, size) = (db.store().file().bytes(), PAGE as usize);
+    let mut changed = Changed::default();
+    for (at, stamp) in chain::pages(bytes, spill, u64::from(PAGE)) {
+        if stamp != seq {
+            continue;
+        }
+        let read = space::read(&bytes[at as usize * size..][..size]).expect("a page of the chain");
+        read.free_out().for_each(|extent| assert!(changed.0.insert(extent), "{extent:?} said twice"));
+        read.free_in().for_each(|extent| assert!(changed.1.insert(extent), "{extent:?} said twice"));
+        read.waiting_out().for_each(|waiting| assert!(changed.2.insert(waiting), "{waiting:?} said twice"));
+        read.waiting_in().for_each(|waiting| assert!(changed.3.insert(waiting), "{waiting:?} said twice"));
+    }
+    changed
+}
+
+/// What changed from what one commit said to what the next says, and nothing that did not.
+fn changed_between(before: &Said, after: &Said) -> Changed {
+    let gone = |one: &[(u64, u64)], other: &[(u64, u64)]| one.iter().filter(|e| !other.contains(e)).copied().collect();
+    let left = |one: &[(u64, (u64, u64))], other: &[(u64, (u64, u64))]| {
+        one.iter().filter(|e| !other.contains(e)).copied().collect()
+    };
+    (gone(&before.1, &after.1), gone(&after.1, &before.1), left(&before.2, &after.2), left(&after.2, &before.2))
+}
+
 /// The chain is begun again by the commit after one whose pages after its whole are as many as the whole: the
 /// whole is the pages of the commit that began it, the oldest.
 fn begun_again_as_said(before: &[Seq], after: &[Seq], seq: Seq) -> bool {
@@ -115,6 +148,7 @@ fn a_follower_a_commit_behind_reads_that_commits_pages_and_has_the_writers_space
     let mut behind: Option<Db<Sim>> = None;
     let mut held = std::collections::BTreeMap::new();
     let mut before: Option<(Seq, Vec<Seq>)> = None;
+    let mut said = Said::default();
     let (mut again, mut on, mut past, mut waited, mut dropped, mut freed) = (0, 0, 0, false, false, false);
     for c in 0..90u64 {
         // Holds let go before a commit, so that what waits is released in the commit that frees and drops.
@@ -139,6 +173,14 @@ fn a_follower_a_commit_behind_reads_that_commits_pages_and_has_the_writers_space
         assert_eq!(follower.adopt_space(spill), Ok(()), "commit {c}");
         assert_eq!(followers(follower), wanted, "commit {c}: a commit behind");
         let new = now.iter().take_while(|stamp| **stamp == seq).count();
+        // A commit's pages say what changed since the commit before, and nothing that did not: an extent that went and
+        // came back is not said to have done either. Begun again, they say all of it, as changed from nothing.
+        let from = match &before {
+            Some((last, _)) if now.contains(last) => said,
+            _ => Said::default(),
+        };
+        assert_eq!(said_changed(&writer, seq), changed_between(&from, &wanted), "commit {c}: what its pages say");
+        said = wanted.clone();
         let reads = match &before {
             Some((last, _)) if now.contains(last) => {
                 on += 1;
