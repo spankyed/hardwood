@@ -44,6 +44,12 @@
 //! recovery, which expires the readers, mends what was written wrong and has the process attach again. A page's
 //! checksum is its commit, and its bytes are whole or not.
 //!
+//! The bounds, and what each run covers. Two readers and three places throughout. A fault, an expiry and a recovery
+//! together pass the 20M-state limit at three commits and three reads, so at those bounds the design runs with two
+//! of the three at a time, and each pair is together in a run; all three are together at three commits and two reads,
+//! where one reader's read has all three in it; and four commits and four reads run with none of them. The pairs are
+//! not the whole: what needs all three and a third read is not run.
+//!
 //! What it leaves out: the tree's levels, each page of which is read as this one is; a page that rots after it was
 //! summed, which a store that believes it does not sum again, as the writer's store does not (`verify` and a
 //! checkpoint read with sums): what is held is that a page is summed once at what it holds and not again while it is
@@ -292,6 +298,7 @@ struct Seen {
     copied_whole_and_then_expired: bool,
     lease_ran_out_between_a_copy_and_its_check: bool,
     expired_copied_a_page_written_wrong: bool,
+    all_three: bool,
 }
 
 /// How much of the run's bounds is spent.
@@ -596,6 +603,12 @@ impl Parted for Shared {
                         ghost.seen.expired_copied_a_page_written_wrong |= outcome == Outcome::Damaged { wrong: true };
                         ghost.seen.expired_read_past_the_end |= outcome == Outcome::PastTheEnd;
                         ghost.seen.expired_by_its_lease_found_damage |= lease;
+                        // A fault, an expiry and a recovery in one reader's read: it copied a page written wrong, its
+                        // lease ran out, and the process attached again before it checked.
+                        ghost.seen.all_three |= confirmed
+                            && reader.slot != Some(commit)
+                            && reader.attachment < before.generation
+                            && outcome == Outcome::Damaged { wrong: true };
                     }
                     _ => {}
                 }
@@ -815,6 +828,20 @@ mod tests {
             .run();
         report.assert_holds();
         eprintln!("shared store, a fault and an expiry: {} states, depth {}", report.states, report.depth);
+    }
+
+    /// All three of a fault, an expiry and a recovery, at bounds smaller than the pairs'.
+    #[test]
+    fn a_reader_with_a_fault_an_expiry_and_a_recovery_all_in_its_read_poisons_nothing() {
+        let model = Shared { commits: 3, reads: 2, faults: 1, expiries: 1, recoveries: 1, ..RUN };
+        let report = design(&model)
+            .sometimes(
+                "a reader that copied a page written wrong, expired by its lease, checks after a recovery",
+                seen(|seen| seen.all_three),
+            )
+            .run();
+        report.assert_holds();
+        eprintln!("shared store, all three: {} states, depth {}", report.states, report.depth);
     }
 
     #[test]
