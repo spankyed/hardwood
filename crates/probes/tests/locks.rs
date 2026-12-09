@@ -275,7 +275,7 @@ fn an_unlocked_lock_is_free_at_once_while_children_are_started(name: &str) -> us
             free
         };
         for _ in 0..ROUNDS {
-            assert!(round(true), "a lock that was unlocked was still held");
+            assert!(round(true) && false, "a lock that was unlocked was still held (planted)");
         }
         (0..ROUNDS).filter(|_| !round(false)).count()
     })
