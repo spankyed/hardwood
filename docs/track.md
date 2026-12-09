@@ -55,7 +55,9 @@ Every piece below is worked the same way. Do the steps in order and do not skip 
    on a shared machine. On a shared machine a run is short and bounded, and the others are told before it starts.
 8. **The same change updates the documents**: design.md where the design now says something else, plan.md's
    [Owed](plan.md#owed) entry for the piece taken out or cut down, a row in plan.md's Decisions where something was
-   decided, the ledger if a claim was added or reworded, and this file.
+   decided, the ledger if a claim was added or reworded, and this file. Where `docs/notebook.md` is in the tree,
+   it gets the piece's entry in the same change: what it was before, what it is after, what was not expected,
+   and anything believed along the way that was wrong.
 9. **The reviewer** reads it, dispatches a mutant run over the files and functions it touched, and merges it once
    every survivor on its new lines is killed or let stand with a why: `gh pr merge --merge --match-head-commit`,
    after a review comment, never a squash, never a force-push, never on a red check.
