@@ -833,7 +833,7 @@ fn reading_three() -> Store<Measured> {
 /// the system nothing more.
 #[test]
 fn a_reading_store_measures_the_file_only_when_a_read_passes_the_end_it_knows() {
-    let mut reading = reading_three();
+    let reading = reading_three();
     assert_eq!(reading.end(), 4);
     let asked = reading.file().asked.get();
     assert!(reading.page(&mut Kept::new(8), number(3), None).is_ok());
@@ -847,7 +847,7 @@ fn a_reading_store_measures_the_file_only_when_a_read_passes_the_end_it_knows() 
 /// not read, and is not damage.
 #[test]
 fn a_reading_store_asked_for_a_page_past_the_file_answers_there_is_none() {
-    let mut reading = reading_three();
+    let reading = reading_three();
     for page in [4, 5, 9, 4096] {
         let past = reading.page(&mut Kept::new(8), number(page), None).err();
         assert_eq!(past, Some(Error::NoSuchPage(number(page))), "page {page}");
