@@ -267,15 +267,26 @@ fn a_wait_ends_once_its_word_changes() {
     }
 }
 
-/// A check that fails inside a process is the run's finding, with the process named.
+/// A check that fails inside a process fails the check that ran the schedule, with the process, what it said and
+/// the seed named, once every other process has run to its end: nothing that reads the outcome, or does not, lets a
+/// failed check pass.
 #[test]
-fn a_check_that_fails_in_a_process_is_the_runs_finding() {
+fn a_check_that_fails_in_a_process_fails_the_run() {
     let machine = Machine::new();
     let failing: Part = Box::new(|process: &mut Process| {
         let words = process.shared(1).expect("made");
-        assert_eq!(words.load(0), 1, "the word is not one");
+        let _ = words.load(0);
+        panic!("the check in the process failed");
     });
-    let outcome = schedule::run(&machine, 1, Deaths::None, vec![failing]);
-    let finding = outcome.finding.expect("found");
-    assert!(finding.contains("panicked") && finding.contains("the word is not one"), "{finding}");
+    let mut parts = adders(5, true);
+    parts.push(failing);
+    let ran =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| schedule::run(&machine, 7, Deaths::None, parts)));
+    let said = ran.err().expect("the run panics");
+    let said = said.downcast_ref::<String>().expect("a message");
+    assert!(
+        said.contains("seed 0x7") && said.contains("panicked") && said.contains("the check in the process failed"),
+        "{said}"
+    );
+    assert_eq!(total(&machine), 10, "the other processes ran to their end first");
 }
