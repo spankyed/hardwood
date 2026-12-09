@@ -40,7 +40,10 @@ Every piece below is worked the same way. Do the steps in order and do not skip 
    checkpoint's release with the rest; and a run drawn from a seed beside it that asserts it reached what the
    piece names as hard (a commit refused, a mark rolled back, a tree dropped, the chain begun again). Where the
    kernel cannot say it of itself, it is a check in `crates/checks`. The old function is kept for that and called
-   nowhere else.
+   nowhere else. Such an assert reads memory only. Where the old computation would ask the system (read a page,
+   measure a file), the assert does not compare there, and the piece says how often that is: a debug build that
+   asks the system what the built one does not is another program, and it is the debug build that every
+   simulation and every check of a death runs.
 4. **Write the check that closes the piece before the code, and see it fail on master.** Each piece names its
    claim. The check carries `// holds: <claim>` above it, in the directory that is its kind of evidence
    ([repository.md](repository.md)), and `cargo xtask claims --write` then moves the claim to held in claims.md. A
@@ -238,7 +241,9 @@ a commit is the number it wrote, where today it is twice that. A write that spil
 spill: a page the spill wrote and the write then changed is written once more at the commit.
 `space.commit-in-runs` still holds.
 
-**How it is measured.** The step falls by about 0.6 ms.
+**How it is measured.** The step falls by about 0.35 ms: laying out, lifting, sealing and summing leave the
+counting pass. The search for the cut and the branches' share of it, about 0.25 ms, stay in both passes until
+W3 makes the search one pass.
 
 **Traps.** A value that spills (`Value::Here` longer than a cell holds, `Value::Grown`) takes pages in the pass
 that writes it: the count of those (`values`) is separate from the count of single pages (`singles`) and must stay
@@ -287,7 +292,8 @@ node's carried hash equals the sum over its rows; the bytes written are the byte
 `cost.commit-by-what-it-changed`, in part: rows hashed at a commit are no more than rows changed plus the rows of
 one part of each leaf cut.
 
-**How it is measured.** The step falls by about 0.65 ms. After W1 to W3 it is about 1.1 ms.
+**How it is measured.** The step falls by about 0.9 ms, the cut in the counting pass with it. After W1 to W3 it
+is about 1.1 ms.
 
 **Traps.** The content hash of the database is also in every record and is compared at replay: an error in the
 carried hash is found there, which is late. The equality check is what finds it early. The carried hash moves
