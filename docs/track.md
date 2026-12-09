@@ -413,7 +413,7 @@ each: calls that write pages a step. If LMDB pays what hardwood pays, the calls 
 the two and the ways below are weighed for hardwood's own sake. If it does not, one of them is owed to the
 claim.
 
-**The ways: one refused, one sized, none taken.**
+**The ways: one refused where there is a choice, one sized, none taken.**
 
 1. **Short-lived pages kept apart from long-lived ones**: the way to take if the reading says the calls are
    owed. A commit's root, its branches and its chain pages are written again within a few commits; its leaves
@@ -437,13 +437,18 @@ claim.
    The file grows by what steady work leaves in holes until the vacuum moves the tail into them, so the vacuum
    becomes part of every database's cost, and a page moved costs more than the call it saves: a write, a sum
    and its parent written again. It wants a bound on how far the file may grow before holes are taken.
-3. **Pages written through a map of the file: refused** (2026-12-09), by design.md's fifth principle, that
-   no option can corrupt, which has no writable map for the reasons LMDB's own has. A stray write through a
-   writable map changes the database, where today the map is read-only and such a write faults. A write the
-   system cannot make, a full disk or a file cut short, is then a fault delivered to the process and not an
-   answer a commit can refuse and give back, and a write refused part-way and given back is held by tests
-   now. And Windows will not cut a file short while any view of it is mapped. What it would save is the
-   calls, which the first way recovers most of with none of this given up.
+3. **Pages written through a map of the file: refused on Linux and macOS** (2026-12-09), by design.md's fifth
+   principle, that no option can corrupt, which has no writable map for the reasons LMDB's own has. A stray
+   write through a writable map changes the database, where there the map is read-only and such a write
+   faults. And a write the system cannot make, a full disk or a file cut short, is then a fault delivered to
+   the process and not an answer a commit can refuse and give back, and a write refused part-way and given
+   back is held by tests now. There a call's write and a read-only map of the same file agree, so nothing is
+   owed for which those two would be the price; what a writable map would save is the calls, which the first
+   way recovers most of with neither given up. Windows is the other case and is not this way: design.md ("On
+   Windows a file is read the way it is written") has the data file written and read through views alone,
+   because there a view and a file call need not agree, so both costs are paid for correctness and not for
+   speed, once that path is built. A step's calls are then counted on Windows as what that path makes them,
+   and nothing here changes it.
 4. **The holes, and the calls counted.** As W3 leaves it, with the budget corrected as above, and the same
    paid again at every checkpoint's sync.
 
