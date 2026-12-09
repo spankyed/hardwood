@@ -932,6 +932,19 @@ fn a_cursor_keeps_nothing_before_the_commit_after_it() {
     assert!(hold.changes(cursor).expect("read").is_some(), "and every commit after the cursor is there");
 }
 
+/// How many times a part that reads while another commits reads before it is refused: far more than it takes.
+const LOOKS: usize = 4096;
+
+/// Sets the flag the reading part waits on as the part that commits ends, finished or panicked: a panic in it fails
+/// the run, where the reading would otherwise go on for ever.
+struct Over(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// A process reads the commits after one it saw while another commits and checkpoints, which deletes segments,
 /// the two interleaved at every call in an order a seed draws: a segment deleted under the reading is a trim, and
 /// the reading is answered all the same, never refused.
@@ -944,7 +957,7 @@ fn a_reading_of_the_journal_is_answered_while_another_process_trims_it() {
     use hardwood_kernel::journal::LEAST;
     use hardwood_sim::machine::{Machine, Process};
     use hardwood_sim::schedule::{self, Deaths, Part};
-    let mut answers = (0, 0);
+    let (mut answers, mut most) = ((0, 0), 0);
     for seed in 0..16 {
         let machine = Machine::new();
         let mut maker = Hold::make(machine.process(), 4096, WHICH, LEAST, 1).expect("it is made");
@@ -954,25 +967,33 @@ fn a_reading_of_the_journal_is_answered_while_another_process_trims_it() {
         let into = Arc::clone(&read);
         let done = Arc::new(AtomicBool::new(false));
         let over = Arc::clone(&done);
+        let looked = Arc::new(Mutex::new(0));
+        let looked_by = Arc::clone(&looked);
         let parts: Vec<Part> = vec![
             Box::new(move |process: &mut Process| {
+                // The other reads until this part is over, however it ends: a panic too.
+                let _over = Over(done);
                 let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
                 for n in 0..5u8 {
                     hold.transact(|db| db.put(b"t", &[n], &[n; 600 << 10]).map(|_| ())).expect("it is committed");
                     hold.checkpoint().expect("it is taken");
                 }
-                done.store(true, Ordering::SeqCst);
             }),
             Box::new(move |process: &mut Process| {
                 let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+                let mut looks = 0;
                 while !over.load(Ordering::SeqCst) {
+                    looks += 1;
+                    assert!(looks <= LOOKS, "a reading looked {LOOKS} times and the commits were not over");
                     let answer = hold.changes(seen).map(|changes| changes.map(|changes| changes.len()));
                     into.lock().expect("held").push(answer);
                 }
+                *looked_by.lock().expect("held") = looks;
             }),
         ];
         let outcome = schedule::run(&machine, seed, Deaths::None, parts);
         assert_eq!(outcome.finding, None, "seed {seed}");
+        most = most.max(*looked.lock().expect("held"));
         for answer in read.lock().expect("held").iter() {
             match answer {
                 Ok(Some(_)) => answers.0 += 1,
@@ -981,6 +1002,8 @@ fn a_reading_of_the_journal_is_answered_while_another_process_trims_it() {
             }
         }
     }
-    eprintln!("trimmed under: {} held, {} not", answers.0, answers.1);
+    eprintln!("trimmed under: {} held, {} not; at most {most} looks", answers.0, answers.1);
     assert!(answers.0 > 0 && answers.1 > 0);
+    // The bound is far from what the looks come to, so a change that makes them climb is seen before it is reached.
+    assert!(most <= LOOKS / 4, "{most} looks, against a bound of {LOOKS}");
 }

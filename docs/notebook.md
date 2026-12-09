@@ -62,6 +62,14 @@ whoever writes this up.
   What is left of a point read is not the sum: the same key read again, with nothing summed, costs over 5 µs in
   the scratch program.
 
+- **2026-12-09, the kernel's writer. A model kinder than the system.** W4's model (`membership.rs`) first let a
+  process that went and came back keep its place in a writer's kept listing, under the index it had, so the
+  writer looked at the slots of a file it had never listed. design.md has a process make a new file under a name
+  never used twice each time it opens, and the model now keeps names. I wrote at first that the rule to add at
+  every attach could not break without names. Checked before it went in, it breaks either way, in 20 steps: a
+  writer that lists while the process is gone has no name for it at all. What names change is that no run of
+  the model passes by a look the kernel would not make.
+
 ## What a check caught
 
 For the kernel's writer and the reviewer to fill from their own work: a defect a model found before the code
@@ -241,6 +249,26 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   leaf it wrote is to its parent until it is done, so it grows with the tree, and copied all of it once more to write
   the branches. Counted where it is kept, it was 275 bytes a leaf. A figure that agrees with what was expected is read
   again for what it counts.
+- **2026-12-09, the reviewer and the kernel's writer. A page size the door could not be asked for.** To read what
+  a larger page buys (hardwood#275), the times needed the door to make a database at 8 and 16 KiB, which the format
+  had always taken and the door never offered. Two rules were weighed for an open that asks a size of a database
+  made at another: refuse it, or open the file at its own. Refusing would have the caller keep what each database
+  was made with, which the file's header says already, so the file's own size wins and the door says which it is.
+
+- **2026-12-09, the kernel's writer. A race one schedule in two hundred reached.** W3 changed no journal code, and
+  its push failed a test of the journal: a process joins while another trims. With fewer calls a commit, the
+  schedule's seed 13 put another process's making of a segment between two reads an open made of it, the header
+  and then a record past it, and the open called a whole journal damaged. The base passed all two hundred seeds and
+  W3's head failed one. A change that moves when calls fall finds what was there; the fix is in the order of the
+  reads, and the test that holds it makes the other process act between them by hand.
+- **2026-12-09, the kernel's writer. Five plants that hung where they should have failed.** Of #261's twelve
+  plants on CI, seven failed within minutes and five ran to the job's two hours. Each tripped a count asserted in a
+  commit. In `a_process_joins_while_another_trims_the_journal`, the commit panicked in the part that commits,
+  the schedule caught it and ran the others on, and they looked for ever for a flag only that part's finish set.
+  `tracked.rs` had the same shape. The flag is now set by a guard dropped when the part ends, finished or
+  panicked, and each looking part has a counted bound, held to four times what it comes to (61 and 72 looks at
+  most, of 4,096). Planted again, the same count fails in a hundredth of a second. A test that waits on another
+  part's success hides that part's failure as a timeout.
 
 ## What review changed
 
@@ -268,6 +296,17 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
 - **2026-12-07, the kernel's writer, from the pull request's text. #228: the code had drifted from its model.**
   Passing over the catalog root's interval was unsound, and the same hole was in every tree on master: all 225
   deleted keys asked of a tree of three levels answered unchanged.
+
+- **2026-12-09, the reviewer and the kernel's writer. Two more loops a mutant could keep from ending, and a stop
+  no case reached.** #253's mutant run timed out where a commit takes the pages its chain needs: the inner loop's
+  `<` made `==` or `>` took no page, and the outer `loop` found the change needing more for ever. The same class as
+  `Db::reopened` (#272): caught or timed out by timing. Both loops are now counted, the inner by a range from what
+  was taken to what is needed and the outer by 64 rounds, so a mutant of either ends in a refusal or a panic. The
+  review asked that the bound's argument be held by a number and not only by its comment: a change of 2,942
+  extents, said in 18 pages of the chain, found its pages in 2 rounds, and a check holds it to 3 at most. The same
+  run let a follower's stop at `&&` made `||` live: a follower would stop at any page with its commit's stamp. No
+  case had a page of that stamp that was not the one it had; one made again after a recovery went back past it,
+  and one written again elsewhere, now kill it.
 
 ## What was believed and was wrong
 
@@ -360,6 +399,16 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   hour, and the failing check ran 82 seconds in all, so the models crate's tests, which run late and take
   minutes, had not begun. Eighteen test binaries from the front of the run passed twelve rounds under a load of
   9 to 37. The cause is not known.
+
+- **2026-12-09, the kernel's writer. A rule a model kept that broke nothing.** D2's model of a read with no lease
+  had five rules, each taken away in a test of its own. Four broke the model. Trimming the journal to the newest
+  checkpoint, not to the one before, broke nothing, because the model's reader always opened on the newest: a trim
+  then took its checkpoint's record along with the records past it, and the reader, reading the journal's
+  checkpoints again, found itself expired, which is true by what it can read. The rule is for a reader or a
+  recovery that passes over the newest for the one before when the newest's tree does not verify. A recovery's
+  model, `journal.rs`, holds it already, broken by a sync that lies. So the rule left this model's protocol, and the
+  reader may now open on the one before at any read. A rule whose test passes with it taken away is either held
+  elsewhere or not a rule.
 
 ## How the work was done
 
