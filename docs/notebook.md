@@ -235,6 +235,12 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   ends. A mutant that only spins says nothing about the tests; a loop whose bound a mutant can take away is what
   made it spin.
 
+- **2026-12-09, the reviewer and the kernel's writer. A page size the door could not be asked for.** To read what
+  a larger page buys (hardwood#275), the times needed the door to make a database at 8 and 16 KiB, which the format
+  had always taken and the door never offered. Two rules were weighed for an open that asks a size of a database
+  made at another: refuse it, or open the file at its own. Refusing would have the caller keep what each database
+  was made with, which the file's header says already, so the file's own size wins and the door says which it is.
+
 ## What review changed
 
 - **2026-12-01, the kernel's writer, from the pull request's text. #14: a lock a dead asker can leave behind.**
@@ -261,6 +267,17 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
 - **2026-12-07, the kernel's writer, from the pull request's text. #228: the code had drifted from its model.**
   Passing over the catalog root's interval was unsound, and the same hole was in every tree on master: all 225
   deleted keys asked of a tree of three levels answered unchanged.
+
+- **2026-12-09, the reviewer and the kernel's writer. Two more loops a mutant could keep from ending, and a stop
+  no case reached.** #253's mutant run timed out where a commit takes the pages its chain needs: the inner loop's
+  `<` made `==` or `>` took no page, and the outer `loop` found the change needing more for ever. The same class as
+  `Db::reopened` (#272): caught or timed out by timing. Both loops are now counted, the inner by a range from what
+  was taken to what is needed and the outer by 64 rounds, so a mutant of either ends in a refusal or a panic. The
+  review asked that the bound's argument be held by a number and not only by its comment: a change of 2,942
+  extents, said in 18 pages of the chain, found its pages in 2 rounds, and a check holds it to 3 at most. The same
+  run let a follower's stop at `&&` made `||` live: a follower would stop at any page with its commit's stamp. No
+  case had a page of that stamp that was not the one it had; one made again after a recovery went back past it,
+  and one written again elsewhere, now kill it.
 
 ## What was believed and was wrong
 
