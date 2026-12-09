@@ -268,8 +268,7 @@ fn a_wait_ends_once_its_word_changes() {
 }
 
 /// A check that fails inside a process fails the check that ran the schedule, with the process, what it said and
-/// the seed named, once every other process has run to its end: nothing that reads the outcome, or does not, lets a
-/// failed check pass.
+/// the seed named: nothing that reads the outcome, or does not, lets a failed check pass.
 #[test]
 fn a_check_that_fails_in_a_process_fails_the_run() {
     let machine = Machine::new();
@@ -288,5 +287,39 @@ fn a_check_that_fails_in_a_process_fails_the_run() {
         said.contains("seed 0x7") && said.contains("panicked") && said.contains("the check in the process failed"),
         "{said}"
     );
-    assert_eq!(total(&machine), 10, "the other processes ran to their end first");
+}
+
+/// A check that fails inside a process ends the run there: a process waiting for what only the failed one would
+/// have done is unwound at its next call, and does not wait on until a runner's limit. The waiting is bounded here
+/// so that a schedule which let it go on ends too, at the bound, and is told by it.
+#[test]
+fn a_check_that_fails_in_a_process_ends_the_run_there() {
+    const BOUND: u64 = 10_000;
+    for seed in 0..20 {
+        let machine = Machine::new();
+        let failing: Part = Box::new(|process: &mut Process| {
+            let words = process.shared(1).expect("made");
+            let _ = words.load(0);
+            panic!("the check in the process failed");
+        });
+        let waited = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = std::sync::Arc::clone(&waited);
+        let waiting: Part = Box::new(move |process: &mut Process| {
+            let words = process.shared(1).expect("made");
+            for _ in 0..BOUND {
+                if words.load(0) != 0 {
+                    return;
+                }
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            schedule::run(&machine, seed, Deaths::None, vec![waiting, failing])
+        }));
+        let said = ran.expect_err("the run panics");
+        let said = said.downcast_ref::<String>().expect("a message");
+        assert!(said.contains("panicked: the check in the process failed"), "{said}");
+        let waited = waited.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(waited < BOUND, "seed {seed}: the waiting process went on to its bound after the check failed");
+    }
 }

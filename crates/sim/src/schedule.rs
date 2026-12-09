@@ -17,10 +17,11 @@
 //! - **It finds what never ends.** If every process that lives is asleep and nothing has changed, none will wake:
 //!   the run ends there with that as its finding.
 //! - **It fails the check when a process panics.** A check that fails inside a process (an assert of the kernel's
-//!   or of the part's) is the end of that process, and the others run on to their end; then the run panics on the
-//!   check's own thread, naming the process, what it said and the seed. A check that runs the schedule cannot miss
-//!   it by not reading what came of the run, and a loop over the calls a process may die at cannot go on past it
-//!   waiting for a process that will never finish.
+//!   or of the part's) is the end of the run: every other process is unwound at its next call, as at any run's
+//!   end, and the run panics on the check's own thread, naming the process, what it said and the seed. A check
+//!   that runs the schedule cannot miss it by not reading what came of the run; and a process waiting for what
+//!   only the failed one would have done does not wait on, which it would until a runner's limit, since nothing
+//!   else it waits for changes.
 //! - **It moves the clock**, by a lease's length at a turn now and then, so that a stall is one step.
 //!
 //! **What it does not do yet:**
@@ -406,6 +407,7 @@ pub fn run(machine: &Machine, seed: u64, deaths: Deaths, parts: Vec<Part>) -> Ou
                             inner.panicked.get_or_insert(format!("process {number} panicked: {said}"));
                             inner.is.insert(number, Is::Over(Ended::Panicked));
                             on.kill(number);
+                            inner.over = true;
                         }
                     }
                     if inner.running == Some(number) {
