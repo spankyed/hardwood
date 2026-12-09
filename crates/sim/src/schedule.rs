@@ -16,8 +16,6 @@
 //!   began to, and now and then is woken for nothing, as a wait may be.
 //! - **It finds what never ends.** If every process that lives is asleep and nothing has changed, none will wake:
 //!   the run ends there with that as its finding.
-<<<<<<< ours
-=======
 //! - **It fails the check when a process panics.** A check that fails inside a process (an assert of the kernel's
 //!   or of the part's) is the end of the run: every other process is unwound at its next call, as at any run's
 //!   end, and the run panics on the check's own thread, naming the process, what it said and the seed. A check
@@ -27,7 +25,6 @@
 //! - **It ends a run that goes on.** A run that passes [`TURNS`] turns fails, naming each process that lives,
 //!   whether it wants a turn or sleeps, and how many calls it has made: a process that waits for what never comes,
 //!   by looking again and again where nothing panicked, ends in seconds and not at a runner's limit.
->>>>>>> theirs
 //! - **It moves the clock**, by a lease's length at a turn now and then, so that a stall is one step.
 //!
 //! **What it does not do yet:**
