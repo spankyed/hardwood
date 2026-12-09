@@ -337,8 +337,8 @@ fn adopted_chain(changes: &[Change<'_>], len: u64, hash: Option<[u8; 16]>) -> Re
     for (at, change) in (3..).zip(changes) {
         let stamp = Seq::new(1, at - 1);
         let (bytes, checksum) = page(stamp, before, change);
-        before = Some(Before { page: PageNumber::new(at).expect("not zero"), checksum, stamp });
-        pages.push((at, bytes));
+        before = Some(Before { page: PageNumber::new(u64::from(at)).expect("not zero"), checksum, stamp });
+        pages.push((u64::from(at), bytes));
     }
     let newest = pages.last().expect("a page").0;
     let mut db = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
