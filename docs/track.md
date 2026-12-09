@@ -661,7 +661,16 @@ In this order.
 5. The format's specification and golden files, and a reader written from the specification alone. The claim
    `format.second-reader` is withdrawn; bringing it back is a decision, as [not-building.md](not-building.md)
    says.
-6. `owed.rs` tightened after #245 (pages a join alone writes, counts, plants), and the rest of plan.md's Owed by
+6. **A load that holds a page a level.** A tree built aside keeps what each leaf it wrote is to its parent until
+   it is sealed, and writes the branches then: 128 bytes a leaf in memory and as much again in the list's
+   slack, 275 a leaf counted on a tree of 1,039 leaves (E1's check, `Load::held`), so a tree of 300 MB holds 10
+   to 20 MB while it loads. Nothing needs the list whole: the plant names the load's extents and not its pages,
+   the seal syncs and reads back by extent, and a branch may lie anywhere in what the load took. Change: a
+   branch being filled for each level, written as it fills and taking its room as a leaf does; the last branch
+   of a level is cut by what is left and not by the whole level. Its count, asserted where `Load::held` is
+   read: what a load holds is at most the tree's height in pages and the leaf being filled, at 1 thousand
+   leaves and at 100 thousand the same. Writer: the kernel's.
+7. `owed.rs` tightened after #245 (pages a join alone writes, counts, plants), and the rest of plan.md's Owed by
    the stage each gates.
 
 ## Merged, and not right yet
