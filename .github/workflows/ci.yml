@@ -19,8 +19,9 @@ jobs:
           p='crates/hardwood/src/lib.rs'
           s=open(p).read()
           old="        let mut hold = self.db.inner.hold.borrow_mut();\n        write(&mut Tx { tree: hold.tree() })\n"
-          new="        let mut hold = self.db.inner.hold.borrow_mut();\n        let _leased = hold.lease(1).map_err(|_| E::from(Error::NoLease))?;\n        write(&mut Tx { tree: hold.tree() })\n"
+          new="        let mut hold = self.db.inner.hold.borrow_mut();\n        drop(hold.lease(1).map_err(|_| E::from(Error::NoLease))?);\n        write(&mut Tx { tree: hold.tree() })\n"
           assert s.count(old)==1
           open(p,'w').write(s.replace(old,new))
           PY
-          run "a write that takes a lease (expect FAILED)"
+          run "a write that takes a lease and gives it back (expect FAILED at the restore)"
+          grep -E "panicked|Err|NoLease" out.txt | head -4
