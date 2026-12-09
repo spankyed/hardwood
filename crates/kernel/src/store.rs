@@ -343,7 +343,12 @@ impl<F: File> Store<F> {
         let number = page.get();
         let end = number.checked_add(pages).ok_or(Error::NoSuchPage(page))?;
         if self.reading && end > self.next.get() {
-            // Another process has given out pages since the end was known, and grown the file to hold them.
+            // Another process has given out pages since the end was known, and grown the file to hold them. The end
+            // raised to is the file's and not a commit's: a reading store has no commit's end, since its trees have
+            // no space; a live reader reaches only pages its snapshot's parents name, which lie within the end of the
+            // commit it reads; an expired one is answered so by its check, whatever it read; and one measure serves
+            // every later commit up to the file's length. Each store a read opened before stores were shared opened at
+            // the file's length too.
             self.next.set(self.next.get().max(self.file.len() / self.page_size() as u64));
         }
         match number >= 1 && end <= self.next.get() {
