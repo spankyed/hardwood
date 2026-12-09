@@ -724,6 +724,24 @@ fn a_page_written_is_summed_again_however_it_was_believed() {
     assert_eq!(store.pages_read(), before + 1);
 }
 
+/// A write the system refuses forgets what was believed of its page too: what lies there after a refusal is what the
+/// file says, which is summed again when read.
+#[test]
+fn a_write_the_system_refuses_forgets_what_was_believed_of_its_page() {
+    let mut store = made();
+    store.take(1).expect("there is room");
+    let bytes = leaf(1, Seq::new(1, 2));
+    store.write(number(1), &bytes).expect("it was given out");
+    let read = |store: &Store<Sim>| store.page(&mut Kept::new(8), number(1), named(&bytes)).map(|page| page.to_vec());
+    assert_eq!(read(&store), Ok(bytes.clone()));
+    store.file_mut().refuse_next(Call::Write);
+    assert!(matches!(store.write(number(1), &bytes), Err(Error::System(_))), "the system refuses it");
+    let mut wrong = bytes.clone();
+    wrong[PAGE - 1] ^= 1;
+    store.file_mut().write(u64::from(PAGE as u32), &wrong).expect("it is written");
+    assert!(matches!(read(&store), Err(Error::Damaged { .. })), "a page a refused write was for is summed again");
+}
+
 /// Pages written whole in a run, as a big value's are, are forgotten as a tree's page written is: a page believed
 /// and then written over by a run is held to its checksum again.
 #[test]
