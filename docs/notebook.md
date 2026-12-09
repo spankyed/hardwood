@@ -53,6 +53,14 @@ whoever writes this up.
   program.** In elmdb's v3 build on the door, each get crossed to an owner thread and back (5 to 10 µs each), and
   each read of the engine was a snapshot of its own. Neither is this repository's, and both were larger than
   anything in the kernel's read path once the checksum was fixed. #204.
+- **2026-12-09, the measurer and the reviewer. The instruction's sum on the runner: a point read from 8.6 times
+  LMDB's to 6.31.** With a page summed by the processor's instruction on master (#256), the runner's reading (run
+  48259124922, a quiet macOS runner; refused on speed, as it must be until the claim holds) has a point read in
+  one snapshot at 9.6 µs against LMDB's 1.5, a read with a snapshot around it at 65.7 against 2.9, a scan of
+  100,000 rows at 16.34 ms against 4.88, and a count at 89.6 µs against 1.23 ms. The measurer's scratch reading on
+  a loaded machine had said 6 to 7 times before the run was dispatched, from one leaf's sum moving off the tables.
+  What is left of a point read is not the sum: the same key read again, with nothing summed, costs over 5 µs in
+  the scratch program.
 
 ## What a check caught
 
