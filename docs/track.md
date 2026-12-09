@@ -179,7 +179,8 @@ directory of few files and of many), and what was counted is compared. Two kinds
 2. The write path: W1, W2, W3.
 3. R1, whose design is reviewed and whose model is next. It touches no file W4 to W6 touch, so it may go beside
    them.
-4. W4 (its model first), W5 (its design note first), W6. W7 goes beside any of them once W1 is in.
+4. W4 (its model first), W5 (its design note first), W6. W7 goes beside any of them once W1 is in, and so does
+   W3b once W3 is. W3a is a reading at W3's head. W8 goes where the kernel's writer waits.
 5. The read path: R3 to R9, then R10 if a reading asks for it.
 6. C1 and C2, the checkpoint.
 7. [After the speed work](#after-the-speed-work).
@@ -364,6 +365,118 @@ written or not" is anywhere taken for granted of pages a commit writes. `Summary
 is recomputed beside the hash and is not additive for every built-in summary: leave it as it is unless a count
 shows it matters.
 
+### W3a. Where a commit's pages lie
+
+Writer: none yet. It is a reading first, the measurer's, at W3's head, and then a decision.
+
+**What was found** (2026-12-09, W3's `runs.rs`; each figure was written down first, and each was wrong).
+
+| A database of 100 thousand rows, then 1,000 steps of five scattered puts | Pages a commit | Runs | Expected |
+| --- | --- | --- | --- |
+| Every seventh row deleted first, and a thousand such steps before | 11.8 | 3.3: none in one, nine in ten in 4 or fewer | nine in ten in at most 2 |
+| Nothing deleted | 15.1 | 14.2: none in one, nine in ten in 16 or fewer | nine in ten in 1 |
+
+A commit's pages are taken from what is free, the largest extents first, and from the file's end only once
+nothing is free (`runs_apart`). What a step frees is the old copies of the pages it wrote again, each written
+at another time and so lying apart: it takes single pages and frees single pages, and a run never forms. The
+file does not grow. The database with rows deleted does better only because its deletes freed extents of
+several pages, and it is on its way to the other as steps use them up. So the steady state of small commits
+is close to a call a page, and W3's call a run saves little there: what W3 returns is the cut, the hash and
+the one sum, which are most of what it was written for.
+
+Those are the tree's pages. A commit's pages of the space chain, one or a few, are written by a call of their
+own (`write_space_after`): [W3b](#w3b-the-chains-pages-in-the-last-runs-call).
+
+**Why it is so, and what would not be.** A page's place is given back when the page is written again, and
+pages written together are not written again together: a root lives one commit, a branch above the leaves a
+few commits (five of some thirty-five are written again by each step here), a leaf some hundreds. So a run
+written by one commit comes free a page at a time over hundreds of commits, and any policy that only chooses
+among free pages finds single ones. This is the same for LMDB, which takes a commit's pages from its free
+list and writes each stretch of pages one after another in a call, without a map to write through as
+`crates/measure` opens it.
+
+**What it does to the budget.** [The step's budget](#the-steps-budget) has 39 pages written at 41 µs, a call a
+run, and took a run to be most of a commit. In the steady state it is near a call a page: about 37 calls and
+the chain's, about 95 µs and not 41. The floor the budget comes to is then about 0.275 ms and not 0.22, and
+what was written as 0.32 to 0.38 ms after W1 to W6 is 0.37 to 0.43, against LMDB's 0.25 to 0.34, which was
+read with LMDB paying its own calls. The budget's figures for hardwood after W3 were an estimate that assumed
+runs; LMDB's were readings. That is the correction, and the reading below is what replaces the estimate.
+
+**What it does to the checkpoint.** design.md ("A commit's pages are taken in runs") has a checkpoint sync
+every page written since the one before, and that sync's cost turns on where the pages lie far more than on
+how many they are. Steps scattered over the file are paid for there as well as in calls.
+
+**The reading, before anything is decided.** At W3's head, with timers placed: the time a step spends in calls
+that write pages, and the time of the checkpoint that follows a thousand steps, on a database brought to its
+steady state by the reading's own step; and the same for LMDB (its sync is its checkpoint). The count beside
+each: calls that write pages a step. If LMDB pays what hardwood pays, the calls are not what stands between
+the two and the ways below are weighed for hardwood's own sake. If it does not, one of them is owed to the
+claim.
+
+**The ways: one refused where there is a choice, one sized, none taken.**
+
+1. **Short-lived pages kept apart from long-lived ones**: the way to take if the reading says the calls are
+   owed. A commit's root, its branches and its chain pages are written again within a few commits; its leaves
+   are not. Placed in a region of their own, taken in order and come round to again, the short-lived pages of
+   a commit are a run, and no page is moved. The leaves still go one to a hole. For the step that is its 14
+   branches and the chain in a call or two and its 25 leaves in 25: about 27 calls for 39 pages. It also puts
+   the pages a checkpoint must sync most often side by side. Sized by the kernel's writer (2026-12-09):
+   - The place a page is given is asked for where leaves are written and where branches are, so the caller is
+     the level, and a commit takes two sets of runs.
+   - A page waits under the commit that stopped using it and comes free once nothing holds a commit before
+     that one: the checkpoint before the newest, every reader's slot, every kept root. So the region comes
+     free in the order it was written but in steps, as checkpoints pass, and holds every short-lived page
+     written across two checkpoint intervals, about fifteen a commit.
+   - A reader that stalls, or a backup's kept slot, holds all of it. So the region has a bound, and where the
+     next place round is still held a commit falls back to the holes or the file's end.
+   - A stretch of the region come free is an extent like any other, which the leaves' policy takes first as
+     it stands. Leaves are kept off it: the smallest extents first for leaves, or the region marked its own.
+   - A branch over leaves that do not change lives long and is stepped round: one run more.
+   It is a piece of its own, bookkeeping, the kernel's writer's, after W3b, and is not cut before the reading.
+2. **A commit's pages from the end of the file, and the holes left to the vacuum** (#194). One run a commit.
+   The file grows by what steady work leaves in holes until the vacuum moves the tail into them, so the vacuum
+   becomes part of every database's cost, and a page moved costs more than the call it saves: a write, a sum
+   and its parent written again. It wants a bound on how far the file may grow before holes are taken.
+3. **Pages written through a map of the file: refused on Linux and macOS** (2026-12-09), by design.md's fifth
+   principle, that no option can corrupt, which has no writable map for the reasons LMDB's own has. A stray
+   write through a writable map changes the database, where there the map is read-only and such a write
+   faults. And a write the system cannot make, a full disk or a file cut short, is then a fault delivered to
+   the process and not an answer a commit can refuse and give back, and a write refused part-way and given
+   back is held by tests now. There a call's write and a read-only map of the same file agree, so nothing is
+   owed for which those two would be the price; what a writable map would save is the calls, which the first
+   way recovers most of with neither given up. Windows is the other case and is not this way: design.md ("On
+   Windows a file is read the way it is written") has the data file written and read through views alone,
+   because there a view and a file call need not agree, so both costs are paid for correctness and not for
+   speed, once that path is built. A step's calls are then counted on Windows as what that path makes them,
+   and nothing here changes it.
+4. **The holes, and the calls counted.** As W3 leaves it, with the budget corrected as above, and the same
+   paid again at every checkpoint's sync.
+
+A read of a page already in memory costs the same wherever the page lies; a cold read's locality is a smaller
+thing, and is read with E2 if at all.
+
+### W3b. The chain's pages in the last run's call
+
+*Bookkeeping.* Writer: the kernel's. After W1 and W3 are on master: W1 changes `write_space_after` again.
+
+**What is wrong.** A commit's pages of the space chain go out by a call of their own, a call a commit that
+W3 leaves.
+
+**What to do.**
+
+1. The order: W3's build writes its pages (`put_out`) before `write_space_after` lays out the chain, and the
+   chain's bytes are known only once its pages are taken. `put_out` moves after the chain is laid out, and the
+   chain's pages go into the same map of pages, written with the tree's runs. Neither is synced or named before
+   the record, so the order between them changes nothing a crash can see; the crash simulation is what holds
+   that, and it is run with the order changed before anything else is.
+2. The place: the chain's page is taken by `space.take(1)`, the smallest free extent, so it lies apart. It is
+   taken instead where it is free past the end of the commit's last run, and by `take(1)` where it is not: a
+   new operation of the space, with its undo, which W2's count from cuts reads.
+
+**What closes it.** The count W3's `runs.rs` has: a steady step's calls fall from its runs and its chain pages
+to its runs alone, wherever the page past the last run's end was free, and the test says how often that was.
+The bytes of the file after the commit are the same as before the piece but for where the chain's pages lie.
+
 ### W4. A write that begins without listing the directory
 
 *Protocol.* Writer: the kernel's, the model first. After W3, or beside it.
@@ -509,6 +622,68 @@ follower comes to.
 **Traps.** What is leased and held out is this process's own and is held out again after following, as now. A
 recovery, and a follower that finds no page of its own commit, still read the whole.
 
+### W8. A join that would cut back where it was joins nothing
+
+Writer: the kernel's. A change of shape, measured: its first run (2026-12-09) showed it is not bookkeeping.
+
+**What is wrong** (found 2026-12-09 by E2's reading: a settled commit of one key at 4 KiB, 2 million rows and
+keys of 64 bytes wrote six tree pages for a path of five). A node that overflows is cut into two even halves,
+and each half then takes a longer prefix than the pair it was cut from, so it weighs less than it was cut as:
+20 rows of such keys weigh 2,059 at the pair's prefix and 2,040 at their own, under the half of 4,096 below
+which a node counts as small. So a later commit that loads either half takes it for small, joins it to its
+neighbour, finds the pair over a page, and cuts it back into the same two halves, or into two as even with a
+row moved across (38 and 39 made 39 and 38): a neighbour read and a page written, for nothing, and again at
+every touch. Over a thousand settled commits of one key at 2 million rows, 1.6%, 2.0% and 8.1% wrote a page
+past their path at keys of 8, 16 and 64 bytes (E2's extended reading), which counts this waste and the
+rebalances below together.
+
+**What is not wrong.** A small node beside a much fuller one is evened with it, once: 38 rows beside 60 made
+49 and 49, a page written past the path, after which neither is small. That is the half rule doing what it is
+for, and it stays.
+
+**What to do.** Settling a small node cuts it and its neighbour aside, as the write would. Where the boundary
+already there is as even as the one the cut would give, by the bytes the cut itself evens, nothing is joined
+and the neighbour is not written. The floor stays a half, so the narrowest tree and the golden pages do not
+change.
+
+**Why it changes shape.** The old rule leaves a joined pair as one node in memory, so a small node after it
+joins all of it and three are cut together; with the pair left alone the third joins its own neighbour. The
+same 76 rows are 18, 38 and 20 by the old rule and 17, 25 and 34 by this one. So the reference changes with
+the kernel in the same PR, the kernel first.
+
+**Why not a wider band** (a node left alone between a quarter and a half, which this piece first said). A
+half's own prefix makes it lighter than it was cut as by up to the prefix's limit a row, so no line set once
+clears every pair; and a tree that only shrinks could then sit a quarter full.
+
+**What it leaves.** The neighbour is still read at every touch of such a half: the write is saved and the read
+is not, since whether the cut gives back the boundary turns on the neighbour's bytes. Two ways to save it,
+neither taken unless the count below and the step's reading say the read costs. The node says it is a half
+already settled: a bit in the page's header, so a change to the format with golden pages, and stale as soon as
+the half's rows change, so every write of the page finds it again. Or smallness weighed at the prefix the
+separators beside the pair give, which are in memory on the path: cheap and no change to the format, but it
+narrows the reads without ending them, since an evened cut's second half may fall a cell short, and it moves
+which nodes are small and so the shapes: a piece of its own, measured, after this one.
+
+**What closes it.** Counted on the simulated system, at keys of 8, 16 and 64 bytes, before the reading:
+
+- *The line between waste and a rebalance, at every commit*: a commit that writes a page past its path leaves
+  no node it wrote small, the root aside. The old rule fails it, asserted.
+- *The waste does not come back*: the same thousand commits of one key made five times over. The pages
+  written past the path never rise from a pass to the next, and from the second pass each commit writes
+  exactly its path, the tree's height and the catalog's; where a pass after the first cannot be exact the PR
+  says which rebalance is still owed and why, and the last is exact. The old rule's last pass is still past
+  its path, asserted.
+- *The read that is left*: at most one page past the path at each level where a small node was touched, and
+  how many commits of each pass read one, said.
+- *The shape is no worse*: over seeded runs of puts and of deletes, the tree's pages and its height are no
+  more than the old rule's, and the two-fifths floor `account.rs` asserts holds as it does now. A run of 2
+  million rows with every second key deleted, before and after.
+- A skip at a boundary less even than the cut's is a mutant the cases catch.
+
+**How it is measured.** The step, which pays the page wherever a put lands on such a half. E2's reading again:
+its rate of commits past their path falls to the rebalances alone, and the figure expected is written beside
+it before it is read; its entries a branch and heights are read again, since the shape moves.
+
 ## The read path
 
 After #251 a point read in a snapshot is about 9.6 µs (LMDB 1.1), a snapshot around each read 87 µs (LMDB 2.1), a
@@ -611,6 +786,22 @@ bound waits for all of it.
   and says why ("A checkpoint record is of a durable commit"). One sync of the journal after the record would
   cover both. Read that paragraph and the model's rule for it before proposing it: if the rule can be turned off
   with nothing broken, it is a saving; if not, it stays three.
+
+- **C3. The chain begun again by the checkpoint.** *Protocol.* A commit begins the chain of space pages again,
+  saying the whole space from nothing, once the pages written since its last whole are as many as that whole was
+  (`write_space_after`): so a follower reads at most twice the whole. The whole is every free extent, every waiting
+  one and every dropped subtree, about 16 bytes each, and the file's end, and whichever write trips the ratio writes
+  all of it: 51 pages by a commit of one key in a tree of 2 million rows, which every other such commit says in one
+  (E2's table, 2026-12-09). Over a thousand settled commits of one key there, the whole was written 14 to 31 times,
+  45 to 72 pages each, and the chain came to a mean of 2 pages a commit; at the
+  worst nothing bounds it but how broken up the space is, and it is a step that takes several times as long as the
+  ones beside it. Change: the checkpoint writes the whole, which already syncs the data file and is off a step's
+  path, and a commit writes only its change; the bound on what a follower reads is kept, by the checkpoint taking a
+  whole where the chain has passed the ratio, and by a commit doing so still where no checkpoint has come in time,
+  with that said as a count. Its model first: which chain a follower, a recovery and a second writer read while the
+  checkpoint's whole is written and not yet named. What closes it: over a thousand settled one-key commits a
+  commit's chain pages are one at the most, counted, checkpoints among them; and the follower's bound, asserted as
+  it is now. After C1, since whose thread takes a checkpoint decides who writes the whole.
 
 ## Beside the speed work
 
@@ -735,10 +926,29 @@ before it is read: at 4 KiB a branch holds a child in 50 bytes and its key, so a
 of 64; at 16 KiB four times that, which takes a level off between about 200 thousand and 13 million keys of 16
 bytes, and every page a commit writes is four times the bytes to sum, hash and write.
 
-**What it decides.** One of three, written in design.md with the reading: pages stay 4 KiB; the door makes
-databases at another size by default; or a branch page of its own size, which is a change to the format and a
-piece of its own with golden pages. A value lies in its leaf up to a quarter of a page, so the size also moves
-where elmdb's rows spill: that is read too, on rows of 400 bytes, 2 KiB and 6 KiB.
+**What limits a branch** (counted 2026-12-09, the reading's first tables). About 48 entries at 4 KiB whatever
+the key's length, since separators are shortened: what is left of an entry is the child, 50 bytes (the page 6,
+its sum 4, its stamp 8, the interval's stamp 8, the count 8, the hash 16), with 5 of slot and separator
+header. So a larger page is one way to more children a branch, and a thinner child is another, which writes no
+more bytes where a page of four times the size writes four times. Nothing the child says is dropped. The hash
+and the sum have a reason to be as wide as they are. The rest have none that the kernel's writer finds: no
+field is aligned now, a search compares separators and decodes only the child it takes, pages are written whole
+and never in place, and the golden bytes are not yet fixed. The stamp and the interval's as differences from
+the branch's own stamp, never negative and 1 to 4 bytes within an epoch, and the count in the bytes it needs,
+take 15 to 18 bytes off: about a third more children a branch. The reading says, by arithmetic from the
+counted entries and marked as arithmetic, the height each tree would have at 4 KiB with a child of 34 bytes,
+which is those differences and that count, and of 30, the least a thinned child can be; 26 would be the page,
+its sum and the hash alone, and is not a way. A 34-byte child takes no level off at 4 KiB and 2 million rows
+(E2's extended reading), the tree the step is measured on. The same tables are of trees grown by puts at
+random, whose pages settle near two thirds full as any tree cut into even halves does; a load, and puts in
+order, fill a page to its end, so the reading also says, for each way of building, the bytes used of a leaf
+and of a branch, the height, and the height at a branch filled to its end (71 entries at 4 KiB).
+
+**What it decides.** Written in design.md with the reading, one of these or two together: pages stay 4 KiB; the door
+makes databases at another size by default; a branch page of its own size; a thinner child. The last two are changes
+to the format, each a piece of its own with golden pages, the kernel's writer's. A value lies in its leaf up to a
+quarter of a page, so the size also moves where elmdb's rows spill: that is read too, on rows of 400 bytes, 2 KiB
+and 6 KiB.
 
 ### E3. Reads by closure
 
@@ -764,24 +974,26 @@ than k gets. The reading: 150 and 450 keys of a tree of 500 thousand, beside as 
 ## The step's budget
 
 `speed.step-and-reply` holds only if a step with nothing synced is faster than LMDB's at the median, and LMDB's is
-0.25 to 0.34 ms. With every piece above landed the step is 0.32 to 0.38 ms: about level. So every part is at its
+0.25 to 0.34 ms. With every piece above landed the step was put at 0.32 to 0.38 ms, about level; with a commit's
+pages a call each, as the steady state has them, it is 0.37 to 0.43, behind. So every part is at its
 floor or the claim does not hold, and what is still loose after W1 to W6 is this:
 
 | Part | After W1 to W6 | At its floor | By |
 | --- | --- | --- | --- |
 | 55 gets | 60 | 30: a page the write holds is not copied again | R7, R8 |
 | 40 units | 90 | 20: a mark is a note of where the write stands | A piece to be written once W5 says what a mark holds |
-| 39 pages written | 97, a call each | 41, a call a run | W3 |
+| 39 pages written | 97, a call each | 41, a call a run, if a run is most of a commit; about 95 in the steady state, where a run is a page | W3, [W3a](#w3a-where-a-commits-pages-lie) |
 | 25 leaves and 14 branches | 45 | 45 | W5 |
 | The record, the space, begin, publishing | 30 | 30 | W1, W4, W6 |
 | 43 descents for puts | 30 | 30 | W5 |
 | Packing what is put (zstd) | 21 | 21 | The caller's, the same on both |
 
-That is about 0.22 ms. A reply as the app writes one is 240 commits of a few rows each, so it stands or falls on
-the commit of one row: 20 to 25 µs at its floor (a path of four pages changed in place, written, a record, the
-space) against LMDB's 24 to 35. If the runner's reading, with everything landed, has the step or the reply level
-with LMDB's and not faster, that is a finding for the user, with the reading beside it: whether the claim's
-words change is theirs to decide, and nobody working from this file changes them.
+That is about 0.22 ms if a commit's pages go out in runs, and about 0.275 in the steady state, where they do not
+([W3a](#w3a-where-a-commits-pages-lie)). A reply as the app writes one is 240 commits of a few
+rows each, so it stands or falls on the commit of one row: 20 to 25 µs at its floor (a path of four pages changed in
+place, written, a record, the space) against LMDB's 24 to 35. If the runner's reading, with everything landed, has
+the step or the reply level with LMDB's and not faster, that is a finding for the user, with the reading beside it:
+whether the claim's words change is theirs to decide, and nobody working from this file changes them.
 
 ## After the speed work
 
