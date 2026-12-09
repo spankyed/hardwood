@@ -475,7 +475,11 @@ Not claims yet: each needs a decision before it can be one.
   was given, such a reader is never given reused bytes: what each rule was for was a reader reading at the number
   its slot holds. A start of a load, a store and the root, with a lease from the store, may be all it needs, and
   would leave the writer nothing to give. It is decided at K7 with a model of that start, liveness included, and
-  until then the start is as designed.
+  until then the start is as designed. W4's writer, which skips the listing while the membership word stands, does
+  not wait on it (`membership.rs`, 2026-12-09): what W4 needs of a start is that a reader's slot is written only
+  after its process added to the word, and that what it reads is no older than a number loaded after that write.
+  The start as designed marks, then loads; the one weighed here stores, then loads the root. Either reads what a
+  writer that did not look at it reuses nothing of.
 - Tail-merge exactness: that BM25 statistics and vector recall are the same with a tail as without.
 - Whether Electron's Crashpad pre-empts the fault handler on macOS. It can only be answered inside Electron, so its
   check will live with elmdb's Node binding.

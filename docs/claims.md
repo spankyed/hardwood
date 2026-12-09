@@ -137,7 +137,7 @@ Stage 2 is in progress.
 
 ## Stage 5 · The kernel, whole
 
-6 of 14 held.
+7 of 14 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -152,7 +152,7 @@ Stage 2 is in progress.
 | `speed.step-and-reply` | The step and the streamed reply, as their exemplars, are faster than LMDB's baselines for them. | a record | nothing yet |
 | `cost.commit-by-what-it-changed` | What a commit does is bounded by what it changed and never by the file: the pages it writes, the sums it takes, the rows it hashes and the free extents it looks at are each bounded by the pages and the rows it changed, with the tree's height where a path is walked, whatever the file's size, the free extents it holds, the pages that wait and the rows it left alone. | a simulation | nothing yet |
 | `cost.page-written-once` | A write writes a page it changed no more than once at each spill and once at its commit, sums it once each time it writes it, and gives the system pages that lie one after another in one call. | a simulation | nothing yet |
-| `cost.write-begins-without-a-listing` | A write begins without asking the system which processes there are, unless one has attached or gone since a writer last asked: what beginning costs does not grow with the files in the directory or the journal's segments. | a model | nothing yet |
+| `cost.write-begins-without-a-listing` | A write begins without asking the system which processes there are, unless one has attached or gone since a writer last asked: what beginning costs does not grow with the files in the directory or the journal's segments. | a model | `crates/models/src/membership.rs` |
 | `cost.write-begins-without-a-listing` | A write begins without asking the system which processes there are, unless one has attached or gone since a writer last asked: what beginning costs does not grow with the files in the directory or the journal's segments. | a simulation | nothing yet |
 | `cost.snapshot-opens-nothing` | A snapshot begun in a process that has begun one before opens no file and maps none. | a simulation | nothing yet |
 

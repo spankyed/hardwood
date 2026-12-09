@@ -41,6 +41,7 @@ pub mod giving;
 pub mod held;
 pub mod journal;
 pub mod linking;
+pub mod membership;
 pub mod pages;
 pub mod poison;
 pub mod progress;
