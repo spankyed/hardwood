@@ -569,10 +569,6 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 - **A commit is packed twice.** Its pages are counted before they are placed, since the smallest free extent
   that holds them is found by their count, and counting packs every changed leaf and branch as writing does.
   Stage 5, where what a commit costs is read ([track.md](track.md), W2).
-- **A commit reads all of the free space, and more than once.** What it says of the space is written as a change
-  (`tree/chain.rs`), but the change is found by reading every free extent and every one that waits, twice, and
-  comparing; a third copy of the space is kept to put back if the commit is refused, and whether a checkpoint is due
-  sums every extent that waits. What a commit of one row costs grows with the file ([track.md](track.md), W1).
 - **A page a commit writes is cut by a search that is quadratic, hashed whole and summed twice, and written by a
   call of its own.** Where a leaf is cut is found by summing its rows' sizes again at each row; every row of a leaf
   written is hashed, changed or not, where design.md has the content hash kept incrementally; a page is sealed and
