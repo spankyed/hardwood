@@ -779,6 +779,9 @@ pub struct Db<F: File> {
     /// Whether what a write leaves small is joined as it was before a join that the cut gives back was left alone:
     /// the old rule, kept for a check to measure the new one against (`Db::join_as_before`).
     join_as_before: bool,
+    /// How many joins by the old rule left a page they wrote small, which by the new one none may: counted only in
+    /// a build with checks.
+    joins_left_small: u64,
     /// The oldest commit held from outside this process, if any is: the checkpoint before the newest, which a
     /// recovery may have to start from.
     floor: Option<Seq>,
@@ -1113,6 +1116,7 @@ impl<F: File> Db<F> {
             put_off: 0,
             rounds: 0,
             join_as_before: false,
+            joins_left_small: 0,
             floor: None,
             bound: BOUND,
             tracking: None,
@@ -1145,6 +1149,7 @@ impl<F: File> Db<F> {
             put_off: 0,
             rounds: 0,
             join_as_before: false,
+            joins_left_small: 0,
             floor: None,
             bound: BOUND,
             tracking: None,
@@ -1374,6 +1379,13 @@ impl<F: File> Db<F> {
     #[doc(hidden)]
     pub fn join_as_before(&mut self) {
         self.join_as_before = true;
+    }
+
+    /// How many joins by the old rule left a page they would write small, in a build with checks: what the new rule
+    /// asserts never happens, counted where it does.
+    #[doc(hidden)]
+    pub fn joins_left_small(&self) -> u64 {
+        self.joins_left_small
     }
 
     /// The pages the write that is open has spilled, which are its own: none outside one. For a check to account
@@ -3988,6 +4000,8 @@ impl<F: File> Db<F> {
                 self.settle(child, level - 1, wide, last && at + 1 == count)?;
             }
         }
+        // Where each join began, to look at once the joining is done.
+        let mut joined_at: Vec<Bytes> = Vec::new();
         let mut at = 0;
         while at < entries.len() {
             let ends = last && at + 1 == entries.len();
@@ -4017,6 +4031,9 @@ impl<F: File> Db<F> {
             (entries[into].1, entries[from].1) = (one, other);
             let (separator, joined) = entries.remove(from);
             let begins = entries[into].0.clone();
+            if cfg!(debug_assertions) {
+                joined_at.push(begins.clone());
+            }
             // The two together cover keys neither covered alone, and with them whatever the other's interval said of
             // keys its children came to cover unwritten: a page written over keys of both takes the newer of the two
             // intervals, and the commit's where either has none (`stamps.rs`, `a_join_moves_its_interval`,
@@ -4059,7 +4076,53 @@ impl<F: File> Db<F> {
             // the one before held nothing.
             at = into;
         }
+        // A join either makes one page of what it joined or evens it out: none of the pages it will be written as is
+        // small, except at the end of the tree, which is filled first. Two pages cut back where they were are.
+        for begins in &joined_at {
+            // One joined again to the one before is looked at there.
+            let Some(at) = entries.iter().position(|(key, _)| key == begins) else { continue };
+            if last && at + 1 == entries.len() {
+                continue;
+            }
+            let left_small = self.cut_small(&entries[at].1, begins, wide);
+            if self.join_as_before {
+                self.joins_left_small += u64::from(left_small);
+            } else {
+                assert!(!left_small, "a join left a page it writes small");
+            }
+        }
         Ok(())
+    }
+
+    /// Whether a node in memory, cut as the write cuts it, comes to more than one page and one of them is under half
+    /// a page. `fence` is the separator its parent has for it.
+    fn cut_small(&self, node: &Node, fence: &Bytes, wide: usize) -> bool {
+        let size = self.store.page_size();
+        let limits = Limits::of(size);
+        let small = |bytes: usize| bytes < size / 2;
+        match node {
+            Node::Leaf(rows, _) => {
+                let cuts = leaf_cuts(rows, size, false);
+                let cell = |at: usize, prefix: usize| 7 + sizes(&rows[at].0, Some(&rows[at].1), prefix, limits);
+                cuts.len() > 1
+                    && cuts.iter().any(|&(from, to, prefix)| {
+                        small(18 + prefix + (from..to).map(|at| cell(at, prefix)).sum::<usize>())
+                    })
+            }
+            Node::Branch(entries, _) => {
+                let keys: Vec<&[u8]> = written(entries)
+                    .enumerate()
+                    .map(|(at, (key, _))| if at == 0 { fence.as_slice() } else { key.as_slice() })
+                    .collect();
+                let cuts = branch_cuts(keys.len(), |at| keys[at], wide, size, false);
+                let entry = |at: usize, prefix: usize| 5 + Child::BYTES + wide + sizes(keys[at], None, prefix, limits);
+                cuts.len() > 1
+                    && cuts.iter().any(|&(from, to, prefix)| {
+                        small(20 + prefix + (from..to).map(|at| entry(at, prefix)).sum::<usize>())
+                    })
+            }
+            Node::Page(_) => false,
+        }
     }
 
     /// Whether two nodes side by side, joined and cut as the write cuts them, are cut where they meet: so a join of
@@ -4067,8 +4130,7 @@ impl<F: File> Db<F> {
     /// has for each, the first of which the two would have together, and `last` whether they would end the tree.
     ///
     /// Of two leaves that is so exactly: the rows each would hold are the rows each holds. Of two branches it is
-    /// weighed by their entries in memory, as `weight` weighs them, and a child small where the two meet, which a
-    /// join would join across them, makes it not so.
+    /// weighed by the entries in memory that are written, as `weight` weighs them.
     fn cuts_back(&self, both: &[Node; 2], fences: (&Bytes, &Bytes), wide: usize, last: bool) -> bool {
         let size = self.store.page_size();
         match both {

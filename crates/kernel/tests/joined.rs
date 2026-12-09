@@ -186,7 +186,7 @@ fn a_commit_of_one_key_writes_past_its_path_only_to_even_out_what_was_small() {
         let mut left_small = [0u64; 2];
         for (as_before, rule) in [false, true].into_iter().enumerate() {
             let mut db = made(rows, keys, rule);
-            for pass in 0..PASSES {
+            for (pass, past) in passes[as_before].iter_mut().enumerate() {
                 for round in 0..ONE_KEY {
                     let n = (rows / 3 + round * 7) % rows;
                     let wrote = tree_pages(&mut db, |db| {
@@ -200,7 +200,7 @@ fn a_commit_of_one_key_writes_past_its_path_only_to_even_out_what_was_small() {
                         wrote.len()
                     );
                     if wrote.len() > path {
-                        passes[as_before][pass] += 1;
+                        *past += 1;
                         left_small[as_before] += u64::from(wrote.iter().any(|one| one.small));
                         if as_before == 1 && pass == PASSES - 1 {
                             if wrote.iter().filter(|one| one.branch).count() > branches {
