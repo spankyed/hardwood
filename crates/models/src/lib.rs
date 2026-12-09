@@ -46,6 +46,7 @@ pub mod pages;
 pub mod poison;
 pub mod progress;
 pub mod publish;
+pub mod read_only;
 pub mod reclaim;
 pub mod session;
 pub mod shared_store;
