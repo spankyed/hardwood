@@ -416,6 +416,28 @@ Indexes split into two classes by what they cost a commit. Cheap ones are update
 
 Precedent: Lucene and Tantivy segments for text; FreshDiskANN and LanceDB for vectors.
 
+## What each operation costs
+
+The kernel is held to bounds as well as to readings. A reading says how fast one machine was on one day; a bound
+says what a cost may grow with, and it is counted, never timed: at the system (what the simulated system is asked
+for: an open, a listing, a read, a write, a sync) and by the kernel's own counts of what it did (pages copied out,
+pages summed, rows hashed, free extents looked at), as the page store counts the pages it reads.
+
+| Operation | What it may grow with | What it never grows with |
+| --- | --- | --- |
+| A snapshot begun and ended | Nothing: once its process has begun one, it opens no file and maps none | The file, the journal, the snapshots before it |
+| A read | The tree's height | The rows of the pages on its path beyond what a search probes; the reads before it |
+| A write begun | The reader slots a look looks at | The files in the directory and the journal's segments: no process is listed unless one attached or went since a writer last asked |
+| A put, a delete, a get in a write | The tree's height and the bytes of one page | How many rows the leaf holds: a leaf a write changes is kept as its page's bytes |
+| A commit | The pages and the rows it changed: each page written once, and once more at each spill of its write, and summed as often as written; each row it changed hashed, the free extents it takes and gives looked at | The file's size, how many extents are free, how many pages wait, the rows it left alone |
+| A commit's pages | One call to the system for each run of pages that lie one after another | How many pages a run holds |
+
+- **Counted where a consumer is.** The bounds are held on the simulated system by checks that run the same change
+  against a file with few free extents and one with many, a leaf of few rows and one of many, a directory of few
+  files and one of many, and compare the counts.
+- **What a bound does not say.** How long a page takes to sum or a call to return. That is a reading, and the three
+  speed claims are held by records ([plan.md](plan.md)).
+
 ## Verification
 
 Every guarantee has a check that fails if the guarantee breaks, and the protocol models are written before the code they model. The models of the journal (commit, checkpoint and recovery), of staged values, of leases and links in a session that goes on, of giving space back, of folding an index, of which checkpoint records count, of opening, of recovery after a failed sync and of what such a sync leaves unwritten, of reclamation, of stamps and of tracked reads are in `crates/models`, and each rule above that a model was run without is a test there.
@@ -437,6 +459,7 @@ Every guarantee has a check that fails if the guarantee breaks, and the protocol
 | Behaviour matches LMDB where both apply | The same operation sequences run against the LMDB wrapper and a `BTreeMap` model |
 | Nothing is left behind by a death | `kill -9` at every step of commit, checkpoint and recovery, with other processes waiting, on Linux, macOS and Windows |
 | Tests that mean something | Mutation testing over the kernel; a survivor is killed or listed with its reason |
+| A cost grows only with what it should | The same change made in a small file and a large one, a full leaf and a sparse one, a short journal and a long one, and what the system was asked and what the kernel counted compared |
 
 Real faults run in CI as well: sync failures injected with device-mapper targets, LazyFS for lost and torn writes, truncation under readers, and flipped bits.
 
