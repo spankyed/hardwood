@@ -127,7 +127,7 @@ directory of few files and of many), and what was counted is compared. Two kinds
 2. The write path: W1, W2, W3.
 3. R1, whose design is reviewed and whose model is next. It touches no file W4 to W6 touch, so it may go beside
    them.
-4. W4 (its model first), W5 (its design note first), W6.
+4. W4 (its model first), W5 (its design note first), W6. W7 goes beside any of them once W1 is in.
 5. The read path: R3 to R9, then R10 if a reading asks for it.
 6. C1 and C2, the checkpoint.
 7. [After the speed work](#after-the-speed-work).
@@ -426,6 +426,32 @@ read and left alone. What is noted is held equal to `left()` at every commit, as
 page noted since the mark; and a commit refused leaves the write standing with what it noted, so committing it
 again notes nothing twice. A page noted, then its node changed again, is noted once. A node spilled and read back is a
 page of this write's own and never one the commit before used.
+
+### W7. A follower applies what it read
+
+*Bookkeeping.* Writer: the kernel's. After W1 is in; beside anything else.
+
+**What is wrong.** A writer that follows another process's commit rebuilds the whole of the space. `adopt_space`
+(`tree/chain.rs`) makes a new `Space` and gives it every free extent and queues every extent that waits, and
+`read_chain` builds both lists whole from `Space::as_said` even where it read no page. With two processes writing
+in turn, each write's begin costs the whole of the free space: what W1 took out of a commit, paid at the begin.
+One process alone never sees it, and no reading here has two writers.
+
+**What to do.** A follower that stopped at a page of exactly its own commit has the space as that commit said it
+(what it has, with what changed since undone, which is nothing under the writer lock with no write open). It
+does what each page it read says to the space it has: `give` and take for what came to be free and stopped,
+`queue` and what releases for what waits. Reaching the chain's first page it builds from nothing, as now.
+
+**Before code.** Nothing is modelled: what is read and when is `space_log.rs`'s, unchanged. The rebuilt space
+stays as the definition, where debug assertions are: what applying comes to equals what rebuilding comes to,
+compared in memory.
+
+**What closes it.** `cost.commit-by-what-it-changed`, over two processes: a write that follows one commit looks
+at the same number of extents in a file with 100 free extents and in one with 10,000. `followed.rs` holds what a
+follower comes to.
+
+**Traps.** What is leased and held out is this process's own and is held out again after following, as now. A
+recovery, and a follower that finds no page of its own commit, still read the whole.
 
 ## The read path
 
