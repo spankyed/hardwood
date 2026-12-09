@@ -342,6 +342,20 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   before a push kept only its last three lines. A check of #264 failed once in its tests step and passed when run
   again, and those lines said only that the step failed, so which test it was is lost (#266). The script keeps the
   whole log of each check now.
+- **2026-12-09, the kernel's writer and the measurer. Greatest resident size read as memory in use.** The
+  models crate's tests were read with `/usr/bin/time -l` and its first figure kept: 5.3 GB one test at a time,
+  where the largest run alone was 3.4 GB, and 2 GB was put down to a run not measured alone or to memory not
+  given back. Each of the 244 tests in a process of its own is at most 3.4 GB, and all of them one at a time in
+  one process are 3.5 GB by the line after, peak memory footprint, and 6.3 GB resident: resident size counts
+  pages a finished run freed until the system takes them back. The measurer then took the 8.2 GB at three
+  threads for overstated the same way, and it was not: its footprint is 7.35 GB, over its resident 6.8 GB,
+  since footprint counts what the system compressed or swapped. The turns for large runs stay (4.05 GB with
+  them). Both figures are kept from a run now, and the one a limit is held to is footprint.
+- **2026-12-09, the kernel's writer. "A test killed for memory is the leading cause" of a check that failed
+  once (#266).** Written from the same table. The system's log has no memory kill and no report of one in the
+  hour, and the failing check ran 82 seconds in all, so the models crate's tests, which run late and take
+  minutes, had not begun. Eighteen test binaries from the front of the run passed twelve rounds under a load of
+  9 to 37. The cause is not known.
 
 ## How the work was done
 
