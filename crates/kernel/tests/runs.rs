@@ -71,3 +71,55 @@ fn a_commits_pages_are_written_in_a_call_for_each_run_and_the_file_is_as_if_writ
     eprintln!("runs: {pages} pages in {runs} runs; {writes} writes, {by_page} by pages");
     assert!(writes * 2 < by_page, "{writes} writes by runs, {by_page} by pages");
 }
+
+/// The figures expected before they were read, for a commit shaped as the door's step is: a handful of rows put into
+/// a tree of a hundred thousand, no spill, on space a long run of such commits has broken up. A commit's pages are
+/// taken from the smallest free extent that holds them all, and only where none does from the largest first; so such
+/// a commit's ten or so pages are one run, and two where no extent holds them.
+const STEP_RUNS_AT_MOST_IN_NINE_OF_TEN: u64 = 2;
+const STEP_RUNS_AT_MOST: u64 = 4;
+
+#[test]
+fn a_commit_of_a_handful_of_rows_on_space_broken_up_by_use_is_written_in_a_call_or_two() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    let row = |n: u64| format!("row/{n:08}").into_bytes();
+    let mut draw = Draw(11);
+    // A hundred thousand rows, then every seventh deleted and a thousand commits of the step's shape: what is free
+    // then lies in extents of every length, here and there in the file.
+    for chunk in 0..20u64 {
+        db.begin().expect("no write is open");
+        (chunk * 5_000..(chunk + 1) * 5_000).for_each(|n| _ = db.put(b"t", &row(n), &[n as u8; 100]).expect("open"));
+        db.commit().expect("it is committed");
+    }
+    db.begin().expect("no write is open");
+    (0..100_000).step_by(7).for_each(|n| _ = db.delete(b"t", &row(n)).expect("a write is open"));
+    db.commit().expect("it is committed");
+    let step = |db: &mut Db<Sim>, draw: &mut Draw| {
+        db.begin().expect("no write is open");
+        for _ in 0..5 {
+            let n = draw.below(100_000);
+            db.put(b"t", &row(n), &vec![n as u8; 60 + draw.below(120) as usize]).expect("a write is open");
+        }
+        db.commit().expect("it is committed");
+    };
+    (0..1_000).for_each(|_| step(&mut db, &mut draw));
+    // A thousand steps more, each read for its pages and runs.
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for _ in 0..1_000 {
+        let before = db.runs_written();
+        step(&mut db, &mut draw);
+        let after = db.runs_written();
+        runs.push((after.0 - before.0, after.1 - before.1));
+    }
+    let mut by_runs: Vec<u64> = runs.iter().map(|(_, runs)| *runs).collect();
+    by_runs.sort_unstable();
+    let (pages, all): (u64, u64) = runs.iter().fold((0, 0), |(p, r), (pages, runs)| (p + pages, r + runs));
+    let (one, ninth, most) = (by_runs.iter().filter(|runs| **runs == 1).count(), by_runs[899], by_runs[999]);
+    eprintln!(
+        "step: {pages} pages in {all} runs over 1,000 commits, {} a commit; {one} in one run, nine in ten in {ninth} \
+         or fewer, the most {most}",
+        pages / 1_000
+    );
+    assert!(ninth <= STEP_RUNS_AT_MOST_IN_NINE_OF_TEN, "nine in ten in {ninth} runs or fewer");
+    assert!(most <= STEP_RUNS_AT_MOST, "the most, {most} runs");
+}
