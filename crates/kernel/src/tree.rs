@@ -1146,6 +1146,10 @@ impl<F: File> Db<F> {
     /// # Errors
     ///
     /// [`Error::WriteOpen`] if one is open.
+    ///
+    /// # Panics
+    ///
+    /// If a write was abandoned and no commit has been followed since ([`Db::is_abandoned`]).
     pub fn begin(&mut self) -> Result<(), Error> {
         self.begin_as(Seq::new(EPOCH, self.commits.len() as u32))
     }
@@ -1156,10 +1160,16 @@ impl<F: File> Db<F> {
     /// # Errors
     ///
     /// [`Error::WriteOpen`] if one is open.
+    ///
+    /// # Panics
+    ///
+    /// If a write was abandoned and no commit has been followed since ([`Db::is_abandoned`]).
     pub fn begin_as(&mut self, seq: Seq) -> Result<(), Error> {
         if self.write.is_some() {
             return Err(Error::WriteOpen);
         }
+        // What an abandoned write left of the space may have given out pages the newest commit reaches.
+        assert!(!self.abandoned, "a commit is followed after a write is abandoned and before one is begun");
         self.write = Some(Write {
             seq,
             trees: BTreeMap::new(),
@@ -1287,7 +1297,8 @@ impl<F: File> Db<F> {
     /// followed is followed whatever its number, and the space is loaded from what it says
     /// ([`Db::is_abandoned`]).
     pub fn abandon(&mut self) {
-        // A commit stopped between its mark and its keep leaves the mark: nothing is put back by it.
+        // A commit stopped between its mark and its keep leaves the mark. It is let go and nothing is put back by it:
+        // the space is loaded again, whole, from what the commit followed next says, before anything is begun.
         self.space.keep();
         self.write = None;
         self.abandoned = true;

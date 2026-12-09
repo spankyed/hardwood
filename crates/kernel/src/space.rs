@@ -234,7 +234,8 @@ impl Space {
     /// Hold out what is free of these extents, or comes to be, and let back what was held out before: none of it is
     /// given out.
     pub fn hold_out(&mut self, leased: &[Extent]) {
-        self.leased = leased.to_vec();
+        // A lease of no pages holds nothing out.
+        self.leased = leased.iter().filter(|(_, pages)| *pages > 0).copied().collect();
         self.hold_out_again();
     }
 
@@ -290,6 +291,36 @@ impl Space {
     /// The free extents, with what is held out among them, in the order they lie in: what a commit says is free.
     pub fn told(&self) -> impl Iterator<Item = Extent> + '_ {
         self.told.iter().map(|(&first, &pages)| (first, pages))
+    }
+
+    /// Hold the space to what it is said to be, for a check to ask after each change: no extent of no pages, free,
+    /// held out, waiting or told; the free extents and the told ones each none touching another; the free extents the
+    /// same by where they are and by how long; and the pages waiting under each commit counted as they are.
+    ///
+    /// # Panics
+    ///
+    /// Where it is not.
+    #[doc(hidden)]
+    pub fn assert_whole(&self) {
+        let lists = [
+            ("free", self.free().collect::<Vec<_>>()),
+            ("held out", self.out.clone()),
+            ("told", self.told().collect()),
+        ];
+        for (what, extents) in &lists {
+            assert!(extents.iter().all(|(_, pages)| *pages > 0), "an extent of no pages {what}: {extents:?}");
+        }
+        for (what, extents) in [&lists[0], &lists[2]] {
+            assert!(extents.windows(2).all(|two| two[0].0 + two[0].1 < two[1].0), "{what} extents touch: {extents:?}");
+        }
+        let sizes: BTreeSet<(u64, u64)> = self.free.iter().map(|(&first, &pages)| (pages, first)).collect();
+        assert_eq!(self.sizes, sizes, "the free extents by how long are those by where");
+        for (commit, extents) in &self.queued {
+            assert!(extents.iter().all(|(_, pages)| *pages > 0), "an extent of no pages waits: {extents:?}");
+            let pages: u64 = extents.iter().map(|(_, pages)| pages).sum();
+            assert_eq!(self.queued_pages.get(commit), Some(&pages), "the pages waiting under {commit}");
+        }
+        assert_eq!(self.queued_pages.len(), self.queued.len(), "a count of pages waiting under no commit");
     }
 
     /// How many extents [`Space::free_and_out`] can come to, at most.

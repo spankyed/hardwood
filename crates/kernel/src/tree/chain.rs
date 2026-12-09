@@ -295,6 +295,9 @@ impl<F: File> Db<F> {
                 Some(said) => Diff::since(said, &self.space, &self.dropped),
                 None => Diff::whole(self.now(), &self.dropped),
             };
+            // The space is what it is said to be, beside what it kept of what changed: it is read, not changed.
+            #[cfg(debug_assertions)]
+            self.space.assert_whole();
             #[cfg(debug_assertions)]
             assert_eq!(
                 diff,
