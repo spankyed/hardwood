@@ -16,6 +16,11 @@
 //!   began to, and now and then is woken for nothing, as a wait may be.
 //! - **It finds what never ends.** If every process that lives is asleep and nothing has changed, none will wake:
 //!   the run ends there with that as its finding.
+//! - **It fails the check when a process panics.** A check that fails inside a process (an assert of the kernel's
+//!   or of the part's) is the end of that process, and the others run on to their end; then the run panics on the
+//!   check's own thread, naming the process, what it said and the seed. A check that runs the schedule cannot miss
+//!   it by not reading what came of the run, and a loop over the calls a process may die at cannot go on past it
+//!   waiting for a process that will never finish.
 //! - **It moves the clock**, by a lease's length at a turn now and then, so that a stall is one step.
 //!
 //! **What it does not do yet:**
@@ -69,7 +74,8 @@ pub enum Deaths {
 pub struct Outcome {
     /// Each process, by its number, and what became of it.
     pub ended: BTreeMap<u64, Ended>,
-    /// What the run found, if anything: a process that panicked, or every process asleep with nothing to wake one.
+    /// What the run found, if anything: every process asleep with nothing to wake one. A process that panicked is
+    /// not a finding: [`run`] panics with it.
     pub finding: Option<String>,
     /// How many turns were taken in all.
     pub turns: u64,
@@ -86,7 +92,8 @@ pub enum Ended {
     Died(u64),
     /// It was asleep when the run ended with nothing to wake it.
     Asleep,
-    /// It panicked: a check inside it failed.
+    /// It panicked: a check inside it failed. No [`Outcome`] says it, since [`run`] then panics; it is how the run
+    /// holds a process that panicked until every other has ended.
     Panicked,
 }
 
@@ -115,6 +122,8 @@ struct Inner {
     changes: u64,
     over: bool,
     outcome: Outcome,
+    /// The first process that panicked, and what it said: the run panics with it once it is over.
+    panicked: Option<String>,
 }
 
 impl Inner {
@@ -338,7 +347,8 @@ pub type Part = Box<dyn FnOnce(&mut Process) + Send>;
 ///
 /// # Panics
 ///
-/// If a thread cannot be started.
+/// If a thread cannot be started, and once the run is over if a process panicked: with the first that did, what it
+/// said, and the seed.
 pub fn run(machine: &Machine, seed: u64, deaths: Deaths, parts: Vec<Part>) -> Outcome {
     let schedule = Arc::new(Schedule {
         inner: Mutex::new(Inner {
@@ -352,6 +362,7 @@ pub fn run(machine: &Machine, seed: u64, deaths: Deaths, parts: Vec<Part>) -> Ou
             changes: 0,
             over: false,
             outcome: Outcome::default(),
+            panicked: None,
         }),
         turned: Condvar::new(),
     });
@@ -392,7 +403,7 @@ pub fn run(machine: &Machine, seed: u64, deaths: Deaths, parts: Vec<Part>) -> Ou
                                 .cloned()
                                 .or_else(|| payload.downcast_ref::<&str>().map(|said| (*said).to_string()))
                                 .unwrap_or_default();
-                            inner.outcome.finding.get_or_insert(format!("process {number} panicked: {said}"));
+                            inner.panicked.get_or_insert(format!("process {number} panicked: {said}"));
                             inner.is.insert(number, Is::Over(Ended::Panicked));
                             on.kill(number);
                         }
@@ -419,6 +430,10 @@ pub fn run(machine: &Machine, seed: u64, deaths: Deaths, parts: Vec<Part>) -> Ou
         let _ = thread.join();
     }
     let mut inner = schedule.lock();
+    if let Some(panicked) = inner.panicked.take() {
+        drop(inner);
+        panic!("seed {seed:#x}: {panicked}");
+    }
     let mut outcome = std::mem::take(&mut inner.outcome);
     for (process, is) in &inner.is {
         let ended = match is {
