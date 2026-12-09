@@ -4167,13 +4167,15 @@ impl<F: File> Db<F> {
         #[cfg(debug_assertions)]
         {
             self.plan = Plan { counting: true, whole: true, ..Plan::default() };
+            // What it is refused is the commit's: it calls what the count from the cuts did not, as the count before
+            // it did, and a refusal let go of here would be a commit answered under a refused call.
             let built = self.build(write);
             let Plan { count, values: mut whole, .. } = core::mem::take(&mut self.plan);
-            if built.is_ok() {
-                let mut cut = values.clone();
-                (cut.sort_unstable(), whole.sort_unstable());
-                assert_eq!((singles, cut), (count, whole), "pages counted from their cuts are those built");
-            }
+            built?;
+            let mut cut = values.clone();
+            cut.sort_unstable();
+            whole.sort_unstable();
+            assert_eq!((singles, cut), (count, whole), "pages counted from their cuts are those built");
         }
         let Left { freed, dropped, live } = self.left(write, &catalog)?;
         // What it linked and then took away, put over or dropped is free at once: nothing ever read it.
