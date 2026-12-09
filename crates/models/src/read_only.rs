@@ -24,6 +24,11 @@
 //!   page is damaged. A writer's progress is never answered as damage, and damage under a live checkpoint is never
 //!   answered as expiry.
 //!
+//! **A read lives two checkpoints.** The reader holds nothing, so a read that outlasts two checkpoints of the writer
+//! is answered that it expired with nothing wrong, and one begun again may expire again: beside a busy writer a long
+//! read may never finish. On media nobody writes it never expires. Its design test reaches an expiry with no page
+//! written wrong.
+//!
 //! **The model.** A tree of one page: each commit writes it anew at a place no checkpoint a reader may be on holds,
 //! as a write that may be seen part-way. A writer through another mount commits, notes its newest commit for a
 //! checkpoint, appends the checkpoint's record, moves its checkpoints on, trims the journal and reuses places. A page
@@ -563,6 +568,9 @@ mod tests {
         let report = safety(&RUN)
             .sometimes("a read is answered what it read", |state| holds::answered(state, Answer::Read))
             .sometimes("a read is answered that it expired", |state| holds::answered(state, Answer::Expired))
+            .sometimes("a read is answered that it expired with nothing written wrong", |state| {
+                state.spent.faults == 0 && holds::answered(state, Answer::Expired)
+            })
             .sometimes("a read is answered damage", |state| holds::answered(state, Answer::Damaged))
             .sometimes("a read is answered past a newer checkpoint", holds::a_read_is_answered_past_a_newer_checkpoint)
             .run();
