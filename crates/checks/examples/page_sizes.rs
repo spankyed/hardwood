@@ -171,6 +171,8 @@ struct Wrote {
     /// Any other kind, or a page whose header does not read.
     other: usize,
     summed: u64,
+    /// The bytes of pages the write held in memory just before it was committed.
+    held: usize,
     free_extents: usize,
     waiting_extents: usize,
 }
@@ -180,8 +182,8 @@ impl std::fmt::Display for Wrote {
         let other = if self.other == 0 { String::new() } else { format!(" +{} other", self.other) };
         write!(
             f,
-            "{}, {}+{}{other}, {}; {}/{}",
-            self.calls, self.tree, self.space, self.summed, self.free_extents, self.waiting_extents
+            "{}, {}+{}{other}, {}; {}/{}; held {}",
+            self.calls, self.tree, self.space, self.summed, self.free_extents, self.waiting_extents, self.held
         )
     }
 }
@@ -275,9 +277,10 @@ fn committed(
     forget_log(db);
     db.begin().expect("it begins");
     write(db, round).expect("it is put");
-    db.commit().expect("it is committed");
     let size = db.store().page_size();
-    let mut wrote = Wrote { free_extents, waiting_extents, summed: summed(db), ..Wrote::default() };
+    let held = db.held_pages() * size;
+    db.commit().expect("it is committed");
+    let mut wrote = Wrote { free_extents, waiting_extents, held, summed: summed(db), ..Wrote::default() };
     for (asked, _) in db.store().file().sim.log() {
         if let Asked::Write { bytes, .. } = asked {
             wrote.calls += 1;
@@ -371,7 +374,7 @@ fn main() {
     }
     println!();
     println!(
-        "Each commit: calls, pages written as tree (leaves and branches) + space chain, bytes summed on reads; then the free and the waiting extents as it began. The first is the first commit after the build; the settled is the last of {MORE} more of the same kind. A path is the tree's height and the catalog's: what a one-key commit's tree pages must be."
+        "Each commit: calls, pages written as tree (leaves and branches) + space chain, bytes summed on reads; then the free and the waiting extents as it began; then the bytes of pages the write held in memory before its commit, which a write spills past at BOUND pages, so at four times the bytes at 16 KiB as at 4. The first is the first commit after the build; the settled is the last of {MORE} more of the same kind. A path is the tree's height and the catalog's: what a one-key commit's tree pages must be."
     );
     println!();
     println!(
