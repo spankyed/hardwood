@@ -265,17 +265,29 @@ fn adopted(pages: &[(u64, &[u8])], newest: u64, len: u64) -> Result<(), Error> {
 
 /// As [`adopted`], the commit naming its newest page by `hash`.
 fn adopted_as(pages: &[(u64, &[u8])], newest: u64, len: u64, hash: [u8; 16]) -> Result<(), Error> {
+    adopted_reading(pages, newest, len, hash).0
+}
+
+/// As [`adopted_as`], and how many pages of the file were read.
+fn adopted_reading(pages: &[(u64, &[u8])], newest: u64, len: u64, hash: [u8; 16]) -> (Result<(), Error>, usize) {
     let mut db = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
     assert!(db.store().file().len() >= 16 * u64::from(PAGE), "a new file has room for the pages");
     for (at, bytes) in pages {
         db.store_mut().file_mut().write(at * u64::from(PAGE), bytes).expect("it is written");
     }
-    db.adopt_space(Spill { len, page: PageNumber::new(newest).expect("not zero"), hash, head: false })
+    let before = db.store().file().asked(Call::CopyOut).0;
+    let adopted = db.adopt_space(Spill { len, page: PageNumber::new(newest).expect("not zero"), hash, head: false });
+    (adopted, db.store().file().asked(Call::CopyOut).0 - before)
 }
 
 /// A chain of a page for each change, the oldest first, at pages from 3 on: each names the one before it, and the
 /// commit says it is `pages` pages long.
 fn chained(changes: &[Change<'_>], pages: u64) -> Result<(), Error> {
+    chained_reading(changes, pages).0
+}
+
+/// As [`chained`], and how many pages of the file were read.
+fn chained_reading(changes: &[Change<'_>], pages: u64) -> (Result<(), Error>, usize) {
     let mut written: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut before = None;
     for (n, change) in changes.iter().enumerate() {
@@ -285,7 +297,9 @@ fn chained(changes: &[Change<'_>], pages: u64) -> Result<(), Error> {
         written.push((at, bytes));
     }
     let pages_at: Vec<(u64, &[u8])> = written.iter().map(|(at, bytes)| (*at, bytes.as_slice())).collect();
-    adopted(&pages_at, 2 + changes.len() as u64, pages * u64::from(PAGE))
+    let newest = 2 + changes.len() as u64;
+    let hash = Blake3::of(&written.last().expect("a chain has a page").1);
+    adopted_reading(&pages_at, newest, pages * u64::from(PAGE), hash)
 }
 
 /// A subtree dropped, as a chain page says it: its root at `page`.
@@ -369,6 +383,9 @@ fn a_chain_not_as_long_as_its_commit_says_or_not_the_one_it_names_is_refused() {
     let nothing = Change { end: 10, ..Change::default() };
     assert_eq!(chained(&[nothing, nothing], 2), Ok(()));
     assert_eq!(chained(&[nothing, nothing], 1), REFUSED, "longer than its commit says");
+    // Refused as soon as it is read past what its commit says, not once it is read to its end.
+    assert_eq!(chained_reading(&[nothing; 4], 4), (Ok(()), 4));
+    assert_eq!(chained_reading(&[nothing; 4], 1), (REFUSED, 1), "read no further than its commit says");
     assert_eq!(chained(&[nothing], 2), REFUSED, "shorter than its commit says");
     let (bytes, _) = page(Seq::new(1, 2), None, &nothing);
     assert_eq!(adopted_as(&[(3, &bytes)], 3, u64::from(PAGE), Blake3::of(&bytes)), Ok(()));
