@@ -483,3 +483,74 @@ impl Space {
         (self.leased, self.out) = (leased, out);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A space made whole by its own calls, then broken by hand in one way: the check says it is not whole.
+    fn broken(by: impl FnOnce(&mut Space)) {
+        let mut space = Space::new();
+        space.give((0, 4));
+        space.give((10, 2));
+        space.queue(3, (20, 2));
+        space.assert_whole();
+        by(&mut space);
+        space.assert_whole();
+    }
+
+    #[test]
+    #[should_panic(expected = "an extent of no pages free")]
+    fn a_free_extent_of_no_pages_is_not_whole() {
+        broken(|space| space.insert(30, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "an extent of no pages held out")]
+    fn an_extent_of_no_pages_held_out_is_not_whole() {
+        broken(|space| space.out.push((30, 0)));
+    }
+
+    #[test]
+    #[should_panic(expected = "free extents touch")]
+    fn two_free_extents_that_touch_are_not_whole() {
+        broken(|space| space.insert(4, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "told extents touch")]
+    fn two_told_extents_that_touch_are_not_whole() {
+        broken(|space| {
+            space.told.insert(30, 2);
+            space.told.insert(32, 1);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "the free extents by how long are those by where")]
+    fn a_free_extent_not_found_by_how_long_is_not_whole() {
+        broken(|space| {
+            space.free.insert(30, 2);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "an extent of no pages waits")]
+    fn an_extent_of_no_pages_waiting_is_not_whole() {
+        broken(|space| space.queued.entry(3).or_default().push((40, 0)));
+    }
+
+    #[test]
+    #[should_panic(expected = "the pages waiting under 3")]
+    fn pages_waiting_miscounted_are_not_whole() {
+        broken(|space| space.queued.entry(3).or_default().push((40, 1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "a count of pages waiting under no commit")]
+    fn a_count_under_no_commit_is_not_whole() {
+        broken(|space| {
+            space.queued_pages.insert(5, 1);
+        });
+    }
+}
