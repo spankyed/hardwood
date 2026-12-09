@@ -249,6 +249,12 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   made at another: refuse it, or open the file at its own. Refusing would have the caller keep what each database
   was made with, which the file's header says already, so the file's own size wins and the door says which it is.
 
+- **2026-12-09, the kernel's writer. A race one schedule in two hundred reached.** W3 changed no journal code, and
+  its push failed a test of the journal: a process joins while another trims. With fewer calls a commit, the
+  schedule's seed 13 put another process's making of a segment between two reads an open made of it, the header
+  and then a record past it, and the open called a whole journal damaged. The base passed all two hundred seeds and
+  W3's head failed one. A change that moves when calls fall finds what was there; the fix is in the order of the
+  reads, and the test that holds it makes the other process act between them by hand.
 - **2026-12-09, the kernel's writer. Five plants that hung where they should have failed.** Of #261's twelve
   plants on CI, seven failed within minutes and five ran to the job's two hours. Each tripped a count asserted in a
   commit. In `a_process_joins_while_another_trims_the_journal`, the commit panicked in the part that commits,
