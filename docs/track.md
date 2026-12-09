@@ -652,14 +652,22 @@ landing. A new request gets a row here in the pull request that answers it.
 
 ### E1. What is left of #204
 
-plan.md ("What v3's write path asks besides") says both of the issue's last two asks are built: `Db::restored`
-and `Hold::restored` for what an open restored, with `crates/kernel/tests/restored.rs`, and a restore's loads
-run inside the write that plants them, so 80 to 100 trees take none of the 64 leases. What is left is to hold
-each of elmdb's four sentences about `restored` to a test by name (a clean close and reopen says nothing; a
-recovery, then a shorter write, a clean close and reopen says nothing; a recovery says the commit it came back
-to; an open syncs nothing), say on the issue which test holds which, and close it. A sentence no test holds is
-a tests-only pull request. The simulation `Db::restored` does not have is
-[After the speed work](#after-the-speed-work)'s third item and stays there.
+Writer: the kernel's and the door's. The issue's last comment asks two things, and plan.md ("What v3's write
+path asks besides") says both are built. Neither is closed until what elmdb said is held by name.
+
+1. **What an open restored.** `Db::restored` and `Hold::restored`, with `crates/kernel/tests/restored.rs`. Each
+   of elmdb's four sentences is held to a test by name: a clean close and reopen says nothing; a recovery, then
+   a write shorter than the one cut, a clean close and reopen says nothing; a recovery says the commit it came
+   back to; an open syncs nothing. A sentence no test holds is a tests-only pull request.
+2. **A restore of many trees against `LEASES = 64`.** A restore's loads run inside the write that plants them
+   and lease nothing, so the bound does not rise. `crates/hardwood/tests/loads.rs` restores 70 trees
+   (`LEASES + 6`) of a few rows each. elmdb's figures are 100 trees, the largest 300 MB, and the check is made
+   at them: 100 trees in one write, one of them many extents long, with a count that no lease was taken, and
+   what the write holds in memory while it loads said as a figure. The largest tree at its real size is a
+   reading on the runner and not a test.
+
+The issue is then answered with which test holds which, and closed. The simulation `Db::restored` does not
+have is [After the speed work](#after-the-speed-work)'s third item and stays there.
 
 ### E2. What a larger page buys
 
