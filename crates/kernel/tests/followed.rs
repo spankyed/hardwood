@@ -327,3 +327,106 @@ fn a_chain_said_in_no_pages_or_in_part_of_one_is_refused() {
     assert_eq!(adopted(&[(3, &bytes)], 3, size + 1), REFUSED, "a page and a byte");
     assert_eq!(adopted(&[(3, &bytes)], 3, 2 * size - 1), REFUSED, "a byte short of two pages");
 }
+
+/// A chain of these pages, oldest first, each naming the one before it, laid from page 3 on, and adopted by a
+/// database that has nothing of the space, its newest said to be `len` pages long and named by `hash`, or by its
+/// own hash if none.
+fn adopted_chain(changes: &[Change<'_>], len: u64, hash: Option<[u8; 16]>) -> Result<(), Error> {
+    let mut pages: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut before = None;
+    for (at, change) in (3..).zip(changes) {
+        let stamp = Seq::new(1, at - 1);
+        let (bytes, checksum) = page(stamp, before, change);
+        before = Some(Before { page: PageNumber::new(at).expect("not zero"), checksum, stamp });
+        pages.push((at, bytes));
+    }
+    let newest = pages.last().expect("a page").0;
+    let mut db = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
+    for (at, bytes) in &pages {
+        db.store_mut().file_mut().write(at * u64::from(PAGE), bytes).expect("it is written");
+    }
+    let hash = hash.unwrap_or_else(|| Blake3::of(&pages.last().expect("a page").1));
+    let page = PageNumber::new(newest).expect("not zero");
+    db.adopt_space(Spill { len: len * u64::from(PAGE), page, hash, head: false })
+}
+
+/// Two pages, the second saying `then` of what the first said.
+fn then(first: Change<'_>, then: Change<'_>) -> Result<(), Error> {
+    adopted_chain(&[first, then], 2, None)
+}
+
+/// A subtree dropped under commit 1, at `page`.
+fn dropped(page: u64) -> (u64, Child, u8) {
+    let child = Child {
+        page: PageNumber::new(page).expect("not zero"),
+        checksum: 0x0102_0304,
+        stamp: Seq::new(1, 1),
+        interval: Seq::new(1, 1),
+        count: 5,
+        hash: [7; 16],
+    };
+    (1, child, 1)
+}
+
+#[test]
+fn a_page_that_takes_out_what_is_not_in_a_list_or_puts_in_what_is_is_refused() {
+    let end = 20;
+    let at = |end: u64| Change { end, ..Change::default() };
+    // Free: out what is not free, in what is.
+    let five = [(5, 1)];
+    let seven = [(7, 1)];
+    let has_five = Change { free_in: &five, ..at(end) };
+    assert_eq!(then(has_five, Change { free_out: &five, ..at(end) }), Ok(()));
+    assert_eq!(then(has_five, Change { free_out: &seven, ..at(end) }), REFUSED, "free out, not free");
+    assert_eq!(then(has_five, Change { free_in: &seven, ..at(end) }), Ok(()));
+    assert_eq!(then(has_five, Change { free_in: &five, ..at(end) }), REFUSED, "free in, free already");
+    // Waiting: out what does not wait, in what does.
+    let waits = [(1, (5, 1))];
+    let other = [(1, (7, 1))];
+    let has_waiting = Change { waiting_in: &waits, ..at(end) };
+    assert_eq!(then(has_waiting, Change { waiting_out: &waits, ..at(end) }), Ok(()));
+    assert_eq!(then(has_waiting, Change { waiting_out: &other, ..at(end) }), REFUSED, "waiting out, not waiting");
+    assert_eq!(then(has_waiting, Change { waiting_in: &other, ..at(end) }), Ok(()));
+    assert_eq!(then(has_waiting, Change { waiting_in: &waits, ..at(end) }), REFUSED, "waiting in, waiting already");
+    // Dropped: out what was not dropped, in what was.
+    let twelve = [dropped(12)];
+    let thirteen = [dropped(13)];
+    let has_dropped = Change { dropped_in: &twelve, ..at(end) };
+    assert_eq!(then(has_dropped, Change { dropped_out: &twelve, ..at(end) }), Ok(()));
+    assert_eq!(then(has_dropped, Change { dropped_out: &thirteen, ..at(end) }), REFUSED, "dropped out, not dropped");
+    assert_eq!(then(has_dropped, Change { dropped_in: &thirteen, ..at(end) }), Ok(()));
+    assert_eq!(then(has_dropped, Change { dropped_in: &twelve, ..at(end) }), REFUSED, "dropped in, dropped already");
+}
+
+#[test]
+fn an_extent_that_waits_past_the_end_the_chain_comes_to_is_refused() {
+    // As with what is free: a page says none past its own end, so what reaches it is an older page's, within the end
+    // it said, and the end the newest says is short of it.
+    let waits = [(1, (12, 3))];
+    let older = Change { end: 20, waiting_in: &waits, ..Change::default() };
+    assert_eq!(then(older, Change { end: 20, ..Change::default() }), Ok(()));
+    assert_eq!(then(older, Change { end: 15, ..Change::default() }), Ok(()));
+    assert_eq!(then(older, Change { end: 14, ..Change::default() }), REFUSED, "across the end");
+    assert_eq!(then(older, Change { end: 10, ..Change::default() }), REFUSED, "past the end");
+}
+
+#[test]
+fn a_chain_longer_or_shorter_than_its_commit_says_is_refused() {
+    let nothing = Change { end: 10, ..Change::default() };
+    assert_eq!(adopted_chain(&[nothing, nothing, nothing], 3, None), Ok(()));
+    // Longer: refused where the count runs out, and again where the pages are counted; either alone refuses it.
+    assert_eq!(adopted_chain(&[nothing, nothing, nothing], 2, None), REFUSED, "a page more than said");
+    assert_eq!(adopted_chain(&[nothing, nothing, nothing], 1, None), REFUSED, "two pages more than said");
+    // Shorter: the first page names none before it, and fewer were read than the commit said.
+    assert_eq!(adopted_chain(&[nothing, nothing], 3, None), REFUSED, "a page fewer than said");
+    assert_eq!(adopted_chain(&[nothing], 4, None), REFUSED, "three pages fewer than said");
+}
+
+#[test]
+fn a_newest_page_its_commit_does_not_name_is_refused() {
+    let nothing = Change { end: 10, ..Change::default() };
+    assert_eq!(adopted_chain(&[nothing], 1, None), Ok(()));
+    let (other, _) = page(Seq::new(1, 9), None, &nothing);
+    assert_eq!(adopted_chain(&[nothing], 1, Some(Blake3::of(&other))), REFUSED, "named by another page's hash");
+    assert_eq!(adopted_chain(&[nothing, nothing], 2, Some([0; 16])), REFUSED, "named by no page's hash");
+}
