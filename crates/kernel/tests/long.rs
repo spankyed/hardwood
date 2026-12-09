@@ -4,6 +4,8 @@
 //! another's while it held its turn, ending the session before its record; a dead writer's link mended with what it
 //! names held out; and bytes appended a record's worth at a time.
 
+mod chain;
+
 use std::ops::Bound;
 
 use hardwood_format::PageNumber;
@@ -131,9 +133,9 @@ fn a_put_is_linked_exactly_when_no_record_holds_it() {
 }
 
 /// What a write took for a long value is free once it ends, if nothing it commits links it: put and then taken away,
-/// put over, rolled back past, or given up with the write. The commit's account of its own space may lie in it; and,
-/// put over, what is given back of a link the commit takes away is free to the commit's own pages, a leaf and the
-/// catalog's.
+/// put over, rolled back past, or given up with the write. The commit's pages of the chain the space is said in may
+/// lie in it; and what is given back of a link the commit takes away is free to the commit's own pages, the catalog's
+/// and, put over, a leaf.
 #[test]
 fn what_a_write_took_for_a_long_value_it_does_not_link_is_free_once_it_ends() {
     for how in 0..4 {
@@ -156,13 +158,16 @@ fn what_a_write_took_for_a_long_value_it_does_not_link_is_free_once_it_ends() {
         one.catch_up().expect("it follows");
         let free = one.tree().space().free_and_out();
         let space = one.tree().space_of(At::Newest).expect("it is there").expect("it has one");
-        let its = (space.page.get(), space.len.div_ceil(u64::from(PAGE)));
+        let file = machine.bytes(Name::Data).expect("it is there");
+        let its: Vec<u64> = chain::pages(&file, space, u64::from(PAGE)).into_iter().map(|(page, _)| page).collect();
         let pages = taken.iter().flat_map(|&(first, pages)| first..first + pages);
         let held: Vec<u64> = pages
-            .filter(|page| !(its.0..its.0 + its.1).contains(page))
+            .filter(|page| !its.contains(page))
             .filter(|page| !free.iter().any(|(at, n)| (*at..at + n).contains(page)))
             .collect();
-        let its_own = if how == 1 { 2 } else { 0 };
+        // What the commit wrote of its own takes the first free pages: the catalog's, when the value was taken away,
+        // and a leaf's with it, when it was put over.
+        let its_own = [1, 2, 0, 0][how];
         assert!(held.len() <= its_own && taken.len() == 1, "{how}: {held:?} of {taken:?} not free");
         assert_eq!(get(&mut one, b"t", b"long"), (how == 1).then(|| b"short".to_vec()), "{how}");
     }
