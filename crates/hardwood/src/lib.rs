@@ -513,6 +513,18 @@ impl Tx<'_> {
         Ok(self.tree.advance(name, after, seq)?)
     }
 
+    /// End the feed consumer `name`'s cursor, at `after` where the consumer read it, in this write: once it commits
+    /// the journal is no longer kept for the consumer. An end is a commit like any: one a recovery loses puts the
+    /// cursor back, and a consumer that needs the journal let go waits for its end to be durable
+    /// ([`Db::wait_durable`]). A consumer of that name that begins again begins with no cursor.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CursorMoved`] if the cursor is elsewhere or there is none, and what the tree refuses.
+    pub fn end_cursor(&mut self, name: &[u8], after: Seq) -> Result<(), Error> {
+        Ok(self.tree.end_cursor(name, after)?)
+    }
+
     /// Whether the history this write builds on holds commit `seq`: not if a recovery lost it, as one made under
     /// [`Db::write`] may have. A caller that derived what it writes from what it read of `seq` outside the write asks
     /// this inside it, and answers an error if not, which gives the write up; a feed consumer's cursor asks it of

@@ -812,6 +812,43 @@ fn a_write_says_whether_its_history_holds_a_commit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A consumer's cursor ended is gone from what a snapshot reads, and the journal after it is kept for it no longer;
+/// an end from where the cursor is not is refused, and nothing of its write is kept.
+#[test]
+fn a_cursor_ended_is_kept_for_no_longer() {
+    let dir = fresh("cursor-ended");
+    let db = Db::open(&dir).expect("it opens");
+    let (at, _) = db
+        .write(|tx| {
+            tx.put(b"t", b"first", b"1")?;
+            let at = tx.reads_from()?;
+            tx.advance(b"consumer", None, at)?;
+            Ok::<_, Error>(at)
+        })
+        .expect("it is committed");
+    let end = |after: Seq| {
+        db.write(|tx| {
+            tx.put(b"t", b"ended", b"1")?;
+            tx.end_cursor(b"consumer", after)
+        })
+        .map(|_| ())
+    };
+    let ended =
+        || db.read(|snap| Ok::<_, Error>((snap.cursor(b"consumer")?, snap.get(b"t", b"ended")?))).expect("read").0;
+    let other = Seq::new(at.epoch(), at.place() + 1);
+    assert_eq!(end(other), Err(Error::CursorMoved));
+    assert_eq!(ended(), (Some(at), None), "nothing of a refused end is kept");
+    assert_eq!(end(at), Ok(()));
+    assert_eq!(ended(), (None, Some(b"1".to_vec())));
+    assert_eq!(end(at), Err(Error::CursorMoved), "it is ended once");
+    for n in 0..120u32 {
+        db.write(|tx| tx.put(b"t", &n.to_be_bytes(), &[n as u8; 300 << 10])).expect("it is committed");
+    }
+    assert_eq!(db.changes(at).expect("read"), None);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A consumer is told a refused move from any other failure: its cursor is elsewhere than it read it, or would be at a
 /// commit that is not there. Either way nothing of the write is kept, and from the cursor there is it goes on.
 #[test]
