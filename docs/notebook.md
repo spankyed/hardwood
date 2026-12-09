@@ -269,7 +269,12 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   asking for 8 GiB: its checkpointing part looked for a flag only the writing part's finish set, and kept every
   answer, so a panicked writer left it filling memory until the machine gave out. Bounded as the other two (at
   most 949 checkpoints asked for in a run, of 8,192), a writer that panics now ends the run at once. Reading the
-  tests for the shape, `probes/tests/locks.rs` has it with real threads.
+  tests for the shape, `probes/tests/locks.rs` has it with real threads. Then every open loop in the kernel's and the checks'
+  tests was read for it: six wait on a flag another part sets, of which five had no end but the flag (now each
+  bounded, here, in #305 and in #310). Eleven more end only on the kernel's own progress or the system's answer:
+  committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
+  asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
+  most it reaches, and each was shown to fail, naming that count, when held just under it.
 
 ## What review changed
 
