@@ -271,7 +271,7 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   most 949 checkpoints asked for in a run, of 8,192), a writer that panics now ends the run at once. Reading the
   tests for the shape, `probes/tests/locks.rs` has it with real threads. Then every open loop in the kernel's and the checks'
   tests was read for it: six wait on a flag another part sets, of which five had no end but the flag (now each
-  bounded, here, in #305 and in #310). Eleven more end only on the kernel's own progress or the system's answer:
+  bounded, here, in #305 and in #310). Fifteen more end only on the kernel's own progress or the system's answer:
   committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
   asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
   most it reaches, and each was shown to fail, naming that count, when held just under it.
