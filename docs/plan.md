@@ -17,7 +17,7 @@ and 0.38 from four processes). Reads are not yet: read beside LMDB, a point read
 snapshot and some 80 times with a snapshot begun around it, and a scan of 100,000 rows 4 times; a count held. With
 CRC32C by tables (#251) a point read was 8.6 times LMDB's, read by hand. A step with its streamed reply is not yet
 either: read beside LMDB at a fifth of the file's scale with the record said once a key (#252) and the space said as a
-chain (#253), a step was 15 times LMDB's time with nothing synced and 1.10 made durable, and a reply 1.40 to 11.4
+chain (#253), a step was 15 times LMDB's time with nothing synced and 1.10 made durable, and a reply 1.40 to 14.6
 times. Its reading holds the data files too, since a door faster than LMDB that grows its file without bound is not the
 store claimed: the door's no longer than LMDB's and a quarter, after the load and after the steps, and the steps
 growing it no more than LMDB's, a quarter of LMDB's, and 16 MiB. In that run it was 336 MB against 345 MB, and the
