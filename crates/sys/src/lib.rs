@@ -29,6 +29,9 @@
 //! 14.4 a wait sleeps a moment and returns, which the contract allows (a wait may return for no reason): the mailbox
 //! for it is owed (`docs/plan.md`).
 //!
+//! **A checksum** is the format's CRC32C by the processor's own instruction where it has one ([`crc32c`]): the same
+//! sum on every input, which is all the kernel asks of it.
+//!
 //! **The clock** is the system's monotonic clock (`GetTickCount64` on Windows), which is one clock for every process
 //! on the machine.
 //!
@@ -758,6 +761,10 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 }
+
+mod crc32c;
+
+pub use crc32c::crc32c;
 
 #[cfg(unix)]
 #[path = "unix.rs"]
