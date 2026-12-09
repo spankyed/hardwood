@@ -65,11 +65,11 @@ under load, as processor time on the thread, at `kernel/space-log` with `kernel/
 
 ## Where it stands
 
-2026-12-09, master at 6dd94d0.
+2026-12-09.
 
 **Gates.** Stages 0 and 1 are passed. Stages 2, 3 and 4 hold every claim and are not passed: `working_on` is 2
 until a whole nightly run started by hand is named. Stage 5 still needs two claims of speed and
-`tree.matches-lmdb` on Windows, and from this change five more, of cost and of what a read believes
+`tree.matches-lmdb` on Windows, and from this change four more, of cost
 ([The bounds](#the-bounds)). `cargo xtask gate 5` lists them.
 
 **The three claims of speed.**
@@ -80,39 +80,23 @@ until a whole nightly run started by hand is named. Stage 5 still needs two clai
 | `speed.reads-no-slower` | Not held. A point read in a snapshot is about 9 times LMDB's after #251, a snapshot around each read about 40 times, a scan of 100,000 rows about 3 times; a count holds | [The read path](#the-read-path), R1 to R9 |
 | `speed.step-and-reply` | Not held. A step with nothing synced is 11 to 13 times LMDB's, and a commit of one row 47 to 63 times | [The write path](#the-write-path), W1 to W6. It is the tightest of the three: [The step's budget](#the-steps-budget) |
 
-**Open pull requests**, and what each waits on:
-
-| Pull request | What | Waits on |
-| --- | --- | --- |
-| #252 `kernel/record-and-spill` | A key said once in a run of puts and deletes; what a write spilled is read back | CI, then merged |
-| #253 `kernel/space-log` | What a commit says of the space is a chain of pages, each the change since the one before | Three mutant runs (`chain.rs`, `tree.rs` space and follow, `format/space.rs`), one commit to be pushed, CI |
-| #254 `checks/chain-golden` | The chain's page written by hand | #253; then retargeted to master |
-| #255 `measure/size-bound` | The step-and-reply reading holds the data files' sizes beside LMDB's | CI, a review |
-| #256 `kernel/crc32c-by-the-system` | A page is summed by `File::crc32c`: the instruction in the real system | Mutant runs, the check of `Handle`'s sum, CI |
-| `kernel/space-recorded` (no pull request yet) | W1 below, on #253 | Being written |
-| #194 `kernel/vacuum`, #195 `plan/snapshot-cost` | The vacuum; a snapshot's cost in the plan | Each conflicts with master: its writer merges master, then a review |
-| #210, #226 (throwaway) | Hand plants of #194 and #225 run in CI | Their bases; closed or retargeted when those land |
-
-**Runs owed.**
-
-- The whole nightly run started by hand on 6dd94d0. From it: the mutants that were missed written down, the
-  let-stand list reconciled with it, and `working_on` raised past stages 2 to 4 in a change that names the run.
-- The nightly workflow's concurrency group: a scheduled run cancels one started by hand. Fixed after that run ends.
-- `speed-step-and-reply` and `speed-reads` read again on the runner after each piece below lands.
-- `tree.matches-lmdb` on Windows, which links no LMDB: a reference that is not LMDB, or the claim's reach said.
+What is open and what is running are not kept here: `gh pr list` and the runs are the record of those. This file
+changes when a piece lands.
 
 ## The bounds
 
 What each operation may grow with is in design.md, [What each operation costs](design.md#what-each-operation-costs),
-and is five claims of stage 5. Each is counted on the simulated system and never timed.
+and is four claims of stage 5. Each is counted on the simulated system and never timed.
 
 | Claim | Says, in short | Closed by |
 | --- | --- | --- |
 | `cost.commit-by-what-it-changed` | A commit's work is bounded by the pages and rows it changed, never by the file, its free extents, what waits, or rows left alone | W1, W2, W3, W5, W6 |
-| `cost.page-written-once` | Each page written once, summed once; a run of pages in one call | W3 |
+| `cost.page-written-once` | Each page written no more than once at each spill and once at the commit, summed as often as written; a run of pages in one call | W2, W3 |
 | `cost.write-begins-without-a-listing` | No listing of processes unless one attached or went | W4 |
-| `cost.snapshot-opens-nothing` | A snapshot opens no file and maps none; a page's content is summed once in an attachment | R1, R4 |
-| `read.believed-by-content` | No read is answered from bytes not summed as those bytes in that attachment | R1 |
+| `cost.snapshot-opens-nothing` | A snapshot opens no file and maps none | R1, R4 |
+
+What a store that readers share may remember of a page is not among them. It is decided by R1's model, and its
+claim and design.md's words for it come in R1's own change.
 
 **How a bound is checked.** The same change is made twice on the simulated system, in two databases that differ
 only in what the bound says must not matter (few free extents and many; a leaf of few rows and of many; a
@@ -127,7 +111,8 @@ directory of few files and of many), and what was counted is compared. Two kinds
 
 ## The order
 
-1. Land what is open: #252, #253 with #254, #256, #255.
+1. Land what is open on what the pieces stand on: the chain of space pages (#253, with its golden page #254),
+   the sum by the system (#256), the sizes held in the step's reading (#255).
 2. The write path: W1, W2, W3.
 3. R1, whose design is reviewed and whose model is next. It touches no file W4 to W6 touch, so it may go beside
    them.
@@ -231,7 +216,9 @@ step, and plan.md owes it as "A commit is packed twice".
 every commit of a seeded run, in `crates/checks`, with the old pass kept behind the check.
 
 **What closes it.** `cost.page-written-once`, in part: the kernel's count of pages summed and of pages laid out at
-a commit is the number it wrote, where today it is twice that. `space.commit-in-runs` still holds.
+a commit is the number it wrote, where today it is twice that. A write that spilled is counted from its last
+spill: a page the spill wrote and the write then changed is written once more at the commit.
+`space.commit-in-runs` still holds.
 
 **How it is measured.** The step falls by about 0.6 ms.
 
@@ -408,7 +395,8 @@ of a point read on this format, with the pages above the leaf kept and the leaf 
 
 ### R1. A process's readers share one open store
 
-*Protocol.* Writer: the kernel's. The design is written and reviewed; the model is next.
+*Protocol.* Writer: the kernel's. The design is written and reviewed, and rule 3 is not settled: the model is
+next, and it decides.
 
 **What is wrong.** Each `Hold::read` opens the data file, a `Store` and a map of the lock file, and believes
 nothing: three opens, and every page summed again by every reader.
@@ -423,10 +411,12 @@ its own. Three rules, each with its reason:
 2. **Damage poisons only when the reader is live.** The store answers damage without poisoning; the reader's
    check after the read (`Reader::check`) decides: if its slot no longer holds, the answer is expired and nothing
    is poisoned; if it holds, the damage is real. The order is what makes it sound: read, then check.
-3. **Belief is of content.** The store keeps for each page the checksum it summed, and a read is spared the sum
-   only where that is the checksum the page's parent has. By number alone, bytes written at a number used again
-   would never be summed in a store that lives for days: that is `read.believed-by-content`, and it is not
-   optional. A read with no parent is given the root's checksum from the commit's words, or summed every time.
+3. **What the store remembers of a page.** Not settled. The design as written remembers a page by its number.
+   The measurer's review holds that by number alone, bytes written at a number used again are never summed in a
+   store that lives for days, and proposes that the store keep for each page the checksum it summed and spare a
+   read the sum only where that is the checksum the page's parent has; a read with no parent is given the root's
+   checksum from the commit's words, or summed every time. The model has both, and what it shows is what is
+   built.
 
 **Before code.** The model (`crates/models/src/shared_store.rs`): one shared store, two readers that start, read,
 expire and attach again after a recovery; another process that commits, gives pages out again, grows the file
@@ -439,11 +429,13 @@ and cuts it, and whose writes a copy can catch part-way. It must have:
 - a begin that reads the root before its hold is confirmed, and loses;
 - a reader of the attachment before still reading after the process has attached again: it poisons nothing of
   the new store and sets no belief in it;
-- a page written wrong at a number already believed, its header right and its body not: belief by number breaks
-  `read.believed-by-content` there and belief by content does not.
+- a page written wrong at a number already believed, its header right and its body not, with the property that
+  no read is answered from bytes that were not summed as those bytes: the model run with belief by number and
+  with belief by content, each as a rule that can be turned off.
 
-**What closes it.** `read.believed-by-content` (the model, and a simulation), and `cost.snapshot-opens-nothing`
-in part: a second snapshot in a process opens no file, and a page one snapshot summed is not summed for the next.
+**What closes it.** `cost.snapshot-opens-nothing`, in part: a second snapshot in a process opens no data file.
+And a claim of what a read believes, worded from what the model shows and added to the ledger in this piece's
+own change with design.md's paragraph on readers, once the model is reviewed: neither is written before it.
 
 **Traps.** The writer's store stays apart: it moves its end under the lock and forgets what it believed of a page
 it writes. The belief bits are grown under `&mut self` today; shared by a count of references they need a cell,
@@ -455,7 +447,8 @@ Each is a piece of its own, in this order, and none is a protocol. For each: the
 code.
 
 - **R3.** `Store::page` holds a page to its structure (`Leaf::whole`'s pass over every cell) where it sums it,
-  and never again while it is believed. With R1's belief by content, structure checked is of that content too.
+  and never again while it is believed. Whatever R1 settles a store remembers of a page, that its structure was
+  checked is remembered the same way.
 - **R4.** The process keeps its slots' map and the lock file's words open; a snapshot is a slot marked, the
   number loaded, the root loaded. Closed by `cost.snapshot-opens-nothing`.
 - **R5.** A snapshot's begin sums the catalog's root once and reads the tree it needs from the root's bytes.
@@ -502,13 +495,14 @@ floor or the claim does not hold, and what is still loose after W1 to W6 is this
 That is about 0.22 ms. A reply as the app writes one is 240 commits of a few rows each, so it stands or falls on
 the commit of one row: 20 to 25 µs at its floor (a path of four pages changed in place, written, a record, the
 space) against LMDB's 24 to 35. If the runner's reading, with everything landed, has the step or the reply level
-with LMDB's and not faster, the claim's words are what is decided next, in plan.md, with the reading beside it.
+with LMDB's and not faster, that is a finding for the user, with the reading beside it: whether the claim's
+words change is theirs to decide, and nobody working from this file changes them.
 
 ## After the speed work
 
 In this order.
 
-1. Stage 5's gate: `tree.matches-lmdb` on Windows, the five claims of [The bounds](#the-bounds), then a whole
+1. Stage 5's gate: `tree.matches-lmdb` on Windows, the claims of [The bounds](#the-bounds), then a whole
    run started by hand at the commit that holds the gate.
 2. The vacuum (#194) with its plants (#210), and the plan for a snapshot's cost (#195).
 3. Restore while open (`use.restore-while-open`): `Db::restored` has no simulation, and #214's checks of the
@@ -531,6 +525,8 @@ Each is small, and each is somebody's to close when they are next in that file.
 - The seven mutants of `sys/src/crc32c.rs` that a runner of the other kind of processor cannot compile are noted
   and not killed. A runner of each kind would kill them.
 - plan.md's figures for reads are from before #251; #255 corrects them.
+- The nightly workflow's concurrency group lets a scheduled run cancel one started by hand, and a gate is passed
+  by naming a run started by hand.
 - `crates/measure`'s `door::run` copies out the value a get finds, where LMDB points into its map. The door is
   measured doing more. It is right for the claim; say it beside any figure.
 

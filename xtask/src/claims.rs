@@ -490,8 +490,8 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "cost.page-written-once",
-        "A commit writes each page it changed once and sums it once, and pages that lie one after another go to the \
-         system in one call.",
+        "A write writes a page it changed no more than once at each spill and once at its commit, sums it once each \
+         time it writes it, and gives the system pages that lie one after another in one call.",
         &[by(5, Sim)],
     ),
     claim(
@@ -503,16 +503,8 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "cost.snapshot-opens-nothing",
-        "A snapshot begun in a process that has begun one before opens no file and maps none, and a page whose \
-         content any snapshot of the attachment has summed is not summed again for another.",
+        "A snapshot begun in a process that has begun one before opens no file and maps none.",
         &[by(5, Sim)],
-    ),
-    claim(
-        "read.believed-by-content",
-        "No read is answered from a page whose bytes were not held to their checksum, as those bytes, in the \
-         attachment that answers: what is remembered of a page is of its content and not of its number, so bytes \
-         written at a number used again are summed before they are believed.",
-        &[by(5, Model), by(5, Sim)],
     ),
     Claim {
         id: "format.second-reader",
