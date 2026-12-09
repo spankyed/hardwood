@@ -308,6 +308,47 @@ written or not" is anywhere taken for granted of pages a commit writes. `Summary
 is recomputed beside the hash and is not additive for every built-in summary: leave it as it is unless a count
 shows it matters.
 
+### W3a. Where a commit's pages lie
+
+Writer: none yet. It is a reading first, the measurer's, at W3's head, and then a decision.
+
+**What was found** (2026-12-09, W3's `runs.rs`, written down first as nine commits in ten in at most two runs,
+and wrong). On a database in its steady state, 100 thousand rows with every seventh deleted and then a thousand
+commits of five scattered puts, the next thousand such commits wrote 11.8 pages each in 3.3 runs: none in one,
+nine in ten in four or fewer, four the most. One commit's pages lay at 142 to 144, 590, 1227 to 1230 and 3788
+to 3791. The file does not grow, and that is why: a step frees the pages the steps before it wrote, a root, a
+few branches and a few leaves each written at another time and so lying apart, and what comes free is holes of
+a few pages. No free extent holds a whole commit, so the smallest that would is never found, and placement
+falls to the largest first, which is already the fewest extents the free space allows. W3 takes a commit from
+a call a page to a call a run, 12 to 3.3 here. It cannot take it to one.
+
+**What it does to the budget.** [The step's budget](#the-steps-budget) has 39 pages written at 41 µs, a call a
+run, and took a run to be most of a commit. At 3.5 pages a run that is about eleven calls and not one or two;
+at about 1.5 µs a call that W3 does not save, about 15 µs a step, and 1 to 2 µs on a commit of one row. The
+budget has no part with that much to spare.
+
+**The reading, before anything is decided.** At W3's head, with timers placed: the time a step spends in calls
+that write pages, on a database fresh from the end of its file and on one in the steady state above; and the
+same two for LMDB, which writes a commit's changed pages the same way, a call for each stretch of pages one
+after another, from a free list as broken up. If LMDB pays what hardwood pays, the claim is not moved by it and
+the reading of record says which state it measures, as it says the sizes. If it does not, one of the ways
+below is taken.
+
+**The ways, none taken.**
+
+1. **A commit's pages from the end of the file, and the holes left to the vacuum** (#194). One run a commit.
+   The file grows by what steady work leaves in holes until the vacuum moves the tail into them, so the vacuum
+   stops being a tool run by hand and becomes part of every database's cost: its writes are what is paid, later.
+2. **An extent kept for runs.** Placement holds back one free extent of a commit's size or more where it has
+   one, and takes a commit's run from it, filling holes only with what does not fit. It moves nothing, and it
+   only helps while such an extent exists, which steady work does not make; so it defers the first way's
+   growth and does not replace it.
+3. **The holes, and the calls counted.** As W3 leaves it: the bound of four runs for such a commit asserted, as
+   it is, and the budget's row for pages written says eleven calls and not two.
+
+A page's place has no cost to a read, since a read is by page number from memory the system keeps, so nothing
+but the calls and the file's size is weighed here.
+
 ### W4. A write that begins without listing the directory
 
 *Protocol.* Writer: the kernel's, the model first. After W3, or beside it.
@@ -636,13 +677,13 @@ floor or the claim does not hold, and what is still loose after W1 to W6 is this
 | --- | --- | --- | --- |
 | 55 gets | 60 | 30: a page the write holds is not copied again | R7, R8 |
 | 40 units | 90 | 20: a mark is a note of where the write stands | A piece to be written once W5 says what a mark holds |
-| 39 pages written | 97, a call each | 41, a call a run | W3 |
+| 39 pages written | 97, a call each | 41, a call a run, if a run is most of a commit; about 56 at the 3.5 pages a run a database in its steady state gives | W3, [W3a](#w3a-where-a-commits-pages-lie) |
 | 25 leaves and 14 branches | 45 | 45 | W5 |
 | The record, the space, begin, publishing | 30 | 30 | W1, W4, W6 |
 | 43 descents for puts | 30 | 30 | W5 |
 | Packing what is put (zstd) | 21 | 21 | The caller's, the same on both |
 
-That is about 0.22 ms. A reply as the app writes one is 240 commits of a few rows each, so it stands or falls on
+That is about 0.22 ms, or 0.235 with the steady state's runs. A reply as the app writes one is 240 commits of a few rows each, so it stands or falls on
 the commit of one row: 20 to 25 µs at its floor (a path of four pages changed in place, written, a record, the
 space) against LMDB's 24 to 35. If the runner's reading, with everything landed, has the step or the reply level
 with LMDB's and not faster, that is a finding for the user, with the reading beside it: whether the claim's
