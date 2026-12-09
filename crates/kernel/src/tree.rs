@@ -77,7 +77,7 @@ use crate::space::{Extent, Space};
 
 mod load;
 
-use crate::store::{self, Kept, Store};
+use crate::store::{self, Access, Kept, Store};
 use crate::system::File;
 use crate::tracked::Ranges;
 pub use load::{LOAD_EXTENT, Load};
@@ -752,7 +752,7 @@ pub struct Root {
 /// A database: its commits and the write that is open, over a page store.
 #[derive(Debug)]
 pub struct Db<F: File> {
-    store: Store<F>,
+    store: Access<F>,
     kept: Kept,
     commits: Vec<Commit>,
     /// What each handle holds: the commit's place among the commits.
@@ -1027,26 +1027,7 @@ impl<F: File> Db<F> {
     ///
     /// What [`Store::create`] refuses.
     pub fn create(file: F, page_size: u32, database: Database) -> Result<Db<F>, Error> {
-        let store = Store::create(file, page_size, database)?;
-        let none = Commit { seq: Seq::NONE, catalog: None, height: 0, space: None };
-        Ok(Db {
-            store,
-            kept: Kept::new(KEEPS),
-            commits: vec![none],
-            held: BTreeMap::new(),
-            handles: 0,
-            write: None,
-            space: Space::new(),
-            dropped: Vec::new(),
-            plan: Plan::default(),
-            put_off: 0,
-            floor: None,
-            bound: BOUND,
-            tracking: None,
-            abandoned: false,
-            brought: 0,
-            sync_failed: false,
-        })
+        Ok(Db::over(Access::Own(Store::create(file, page_size, database)?)))
     }
 
     /// The database a file another process made holds, with nothing yet known of what is committed in it: the
@@ -1056,9 +1037,20 @@ impl<F: File> Db<F> {
     ///
     /// What [`Store::open`] refuses.
     pub fn open(file: F) -> Result<Db<F>, Error> {
-        let store = Store::open(file)?;
+        Ok(Db::over(Access::Own(Store::open(file)?)))
+    }
+
+    /// A tree to read through a store its process's readers share ([`Store::reading`]), with nothing yet known of
+    /// what is committed: a read follows a commit's root ([`Db::follow_root`]) and reads it. It is never written:
+    /// a write begun on it panics at its first change of the store.
+    #[must_use]
+    pub fn shared(store: Rc<Store<F>>) -> Db<F> {
+        Db::over(Access::Shared(store))
+    }
+
+    fn over(store: Access<F>) -> Db<F> {
         let none = Commit { seq: Seq::NONE, catalog: None, height: 0, space: None };
-        Ok(Db {
+        Db {
             store,
             kept: Kept::new(KEEPS),
             commits: vec![none],
@@ -1075,7 +1067,7 @@ impl<F: File> Db<F> {
             abandoned: false,
             brought: 0,
             sync_failed: false,
-        })
+        }
     }
 
     /// The page store, for a check to look at.

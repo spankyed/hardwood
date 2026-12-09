@@ -252,6 +252,14 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   Passing over the catalog root's interval was unsound, and the same hole was in every tree on master: all 225
   deleted keys asked of a tree of three levels answered unchanged.
 
+- **2026-12-09, the kernel's writer, from the reviewer's answer to R1's plan. A reading store poisons nothing.**
+  The model has a live reader's damage poison the store its process's readers share, and the plan kept that. The
+  reviewer held that it takes away what a reader has today: each reader's store was its own, so a damaged page
+  refused only the reads that reached it, and a shared store poisoned would refuse every read in the process until
+  an attach nothing in the door starts. Once belief is by content nothing needs the poison: a page that fails its
+  sum is never believed, and what is believed is of bytes summed whole. So the reading store answers damage for that
+  read and poisons nothing, and the writer's store, whose next write rests on what it read, still poisons.
+
 ## What was believed and was wrong
 
 - **2026-12-08, the measurer. "Checkpoints are taken too often."** Five full syncs in 200 steps looked high.

@@ -296,8 +296,9 @@ fn every_read_is_of_its_snapshot_whatever_the_order() {
                         break;
                     }
                     let Ok(mut reader) = hold.read() else { continue };
-                    // A snapshot read more than once, so that commits and the clock pass while it is held.
-                    for _ in 0..3 {
+                    // A snapshot read more than once, so that commits and the clock pass while it is held and some
+                    // are expired: read three times, none were once a second snapshot opened no data file.
+                    for _ in 0..8 {
                         let read = reader.read(scan);
                         into.lock().expect("held").push((reader.held(), reader.seq(), read));
                     }

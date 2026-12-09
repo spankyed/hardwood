@@ -4,23 +4,34 @@
 //! the file. The store is where it is decided whether a page is to be believed, where new pages are given their
 //! places, and where they are written.
 //!
-//! **A read does not need the store to itself.** Reading takes `&self`: the file, the header, and a bit for each
-//! page that has been believed, which is an atomic. The pages a reader has read are its own, in a [`Kept`] it
-//! passes in, so no two readers share anything they write to. What changes the file takes `&mut self`.
+//! **A read does not need the store to itself.** Reading takes `&self`: the file, the header, and what has been
+//! believed of each page, in cells, since a store is one thread's. The pages a reader has read are its own, in a
+//! [`Kept`] it passes in, so no two readers share anything they write to. What changes the file takes `&mut self`.
 //!
-//! **A page is believed once.** The first time a session reads a page from the file it is held to its own
-//! checksum. What a parent says of a child, its checksum and its stamp, is held against the child's header on
-//! every read that gives them, which is two compares: that is what tells a page left at its earlier content,
-//! whose own checksum is right.
+//! **A page is believed by what it holds.** A page read from the file is held to its own checksum, and the store
+//! keeps what it summed whole there: the checksum the page carried and its stamp. A read is spared the sum only
+//! where its parent names that checksum and that stamp, which is two compares. A page number is used again once
+//! what was in it is freed, and a page written at it is another commit's, with another stamp: it is summed when it
+//! is first read, whatever was believed of the number before. A read with no parent, a commit's root, is summed every
+//! time. What a parent says of a child, its checksum and its stamp, is held against the child's header on every read
+//! that gives them: that is what tells a page left at its earlier content, whose own checksum is right.
 //!
-//! **A page kept is not the file.** A page number is used again once what was in it is freed, so the bytes a
-//! reader kept for a number may be an earlier page's. One that is not the child its parent has is therefore no
-//! damage: it is dropped, the page is no longer believed, and it is read from the file again. Only a page fresh
-//! from the file that is not whole, or is not the child, is damage.
+//! **A page kept is not the file.** The bytes a reader kept for a number may be an earlier page's. One that is not
+//! the child its parent has is therefore no damage: it is read from the file again. Only a page fresh from the file
+//! that is not whole, or is not the child, is damage.
 //!
-//! **Damage poisons the store.** The read answers [`Error::Damaged`] or [`Error::NotTheChild`], and every call
-//! after it answers [`Error::Poisoned`]. It is the answer a fault under a read gives, and it is never a panic.
-//! What is damaged is not written over, since the store writes nothing more.
+//! **Damage poisons a writer's store, and no reading store.** The read answers [`Error::Damaged`] or
+//! [`Error::NotTheChild`]. In a store a tree is written through, every call after it answers [`Error::Poisoned`]:
+//! what the write builds next rests on what it read, and what is damaged is not written over, since the store writes
+//! nothing more. A store a process's readers share ([`Store::reading`]) is poisoned by nothing: a reader builds
+//! nothing, a page that fails its sum is never believed, and what is believed is of bytes summed whole, which stays
+//! so whatever the page holds later. So a damaged page refuses the reads that reach it and no others, and whether a
+//! reader is answered the damage or that it expired is its check's to say, after the read. It is the answer a fault
+//! under a read gives, and it is never a panic.
+//!
+//! **A reading store's end follows the file.** It is opened once for a process's attachment, and other processes
+//! grow the file after. A read at or past the end it knew measures the file and raises the end, never lowering it. A
+//! read of a page the file no longer holds, cut short since, is answered as damage is.
 //!
 //! **Pages are given their places in runs.** [`Store::take`] gives so many pages one after another. At this
 //! stage it gives them from the end of the file, which grows a chunk at a time; the free extents it will take
@@ -34,8 +45,10 @@
 //! empty file or such a one and comes out the same however often it is made again, and [`Store::open`] says of
 //! one that it is not yet made, which is not the same as not being a database.
 
+use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::Rc;
 use alloc::vec;
@@ -103,6 +116,15 @@ impl From<Fault> for Error {
 /// What a parent says of a child: the checksum the child's page carries, and its stamp.
 pub type Expected = (u32, Seq);
 
+/// What a store believes of a page: the checksum it carried and its stamp, when it was summed whole.
+type Belief = (u32, Seq);
+
+/// Nothing believed of a page: no page carries a stamp of no commit.
+const NOTHING: Belief = (0, Seq::NONE);
+
+/// How many pages' beliefs are made at once, the first time one of them is summed.
+const RUN: usize = 64;
+
 /// How many pages the file grows by when it has no room.
 pub const GROWS_BY: u64 = 64;
 
@@ -142,13 +164,51 @@ pub struct Store<F: File> {
     /// How many pages the file has room for, as this process last knew: the file may be longer, and under the writer lock,
     /// once it is measured, it is no shorter.
     room: u64,
-    /// The first page that has never been given out.
-    next: u64,
-    /// The pages that have been believed, a bit each.
-    believed: Vec<AtomicU64>,
+    /// The first page that has never been given out. A reading store's follows the file.
+    next: Cell<u64>,
+    /// What was summed whole of each page, by runs of [`RUN`] pages, a run made when one of its pages is first
+    /// summed: a store that believes nothing has eight bytes for each run, and one that believes a page sixteen more.
+    believed: RefCell<Vec<Option<Box<[Belief; RUN]>>>>,
+    /// Whether the store is one a process's readers share: it poisons nothing, and its end follows the file.
+    reading: bool,
     poisoned: AtomicBool,
     /// How many pages have been copied out of the file: a read that found the page kept in memory is not one.
     read: AtomicU64,
+}
+
+/// The store a tree reads through: its own, which a write goes through too, or one its process's readers share,
+/// which is only read.
+#[derive(Debug)]
+pub enum Access<F: File> {
+    /// The tree's own.
+    Own(Store<F>),
+    /// A reading store ([`Store::reading`]) the process's readers share.
+    Shared(Rc<Store<F>>),
+}
+
+impl<F: File> core::ops::Deref for Access<F> {
+    type Target = Store<F>;
+
+    fn deref(&self) -> &Store<F> {
+        match self {
+            Access::Own(store) => store,
+            Access::Shared(store) => store,
+        }
+    }
+}
+
+/// Only a store of the tree's own is changed through it.
+///
+/// # Panics
+///
+/// Asked of a store readers share: a tree over one is read and never written.
+impl<F: File> core::ops::DerefMut for Access<F> {
+    fn deref_mut(&mut self) -> &mut Store<F> {
+        match self {
+            Access::Own(store) => store,
+            Access::Shared(_) => panic!("a store a process's readers share is never written"),
+        }
+    }
 }
 
 /// Whether every byte is zero.
@@ -208,6 +268,22 @@ impl<F: File> Store<F> {
         Ok(Store::over(file, header, room, room))
     }
 
+    /// Open the database a file holds as a store a process's readers share, for as long as the process is attached:
+    /// it is read and never written, damage poisons nothing of it, and its end follows the file.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::open`].
+    pub fn reading(file: F) -> Result<Store<F>, Error> {
+        Ok(Store { reading: true, ..Store::open(file)? })
+    }
+
+    /// Whether this is a store a process's readers share.
+    #[must_use]
+    pub fn is_reading(&self) -> bool {
+        self.reading
+    }
+
     /// Whether the database `file` holds was made by a system that syncs as `file`'s does ([`File::syncs`]), read
     /// from its header alone, before anything else of the database is read or written. Of a file that holds no
     /// database, or none this build reads, nothing is said: an open refuses it for what it is.
@@ -226,8 +302,16 @@ impl<F: File> Store<F> {
     }
 
     fn over(file: F, header: file::Header, room: u64, next: u64) -> Store<F> {
-        let believed = (0..room.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
-        Store { file, header, room, next, believed, poisoned: AtomicBool::new(false), read: AtomicU64::new(0) }
+        Store {
+            file,
+            header,
+            room,
+            next: Cell::new(next),
+            believed: RefCell::new(Vec::new()),
+            reading: false,
+            poisoned: AtomicBool::new(false),
+            read: AtomicU64::new(0),
+        }
     }
 
     /// How many bytes a page is.
@@ -245,7 +329,7 @@ impl<F: File> Store<F> {
     /// The first page that has never been given out: every page before it but the file's first may be read.
     #[must_use]
     pub fn end(&self) -> u64 {
-        self.next
+        self.next.get()
     }
 
     /// Whether a page was found that is not to be believed.
@@ -271,38 +355,47 @@ impl<F: File> Store<F> {
 
     fn within(&self, page: PageNumber, pages: u64) -> Result<u64, Error> {
         let number = page.get();
-        match number.checked_add(pages) {
-            Some(end) if number >= 1 && end <= self.next => Ok(number * self.page_size() as u64),
-            _ => Err(Error::NoSuchPage(page)),
+        let end = number.checked_add(pages).ok_or(Error::NoSuchPage(page))?;
+        if self.reading && end > self.next.get() {
+            // Another process has given out pages since the end was known, and grown the file to hold them.
+            self.next.set(self.next.get().max(self.file.len() / self.page_size() as u64));
+        }
+        match number >= 1 && end <= self.next.get() {
+            true => Ok(number * self.page_size() as u64),
+            false => Err(Error::NoSuchPage(page)),
         }
     }
 
-    fn bit(&self, number: u64) -> Option<(&AtomicU64, u64)> {
-        self.believed.get((number / 64) as usize).map(|bits| (bits, 1 << (number % 64)))
+    /// What was summed whole of a page, if anything was.
+    fn belief(&self, number: u64) -> Belief {
+        let believed = self.believed.borrow();
+        let run = believed.get(number as usize / RUN).and_then(Option::as_ref);
+        run.map_or(NOTHING, |run| run[number as usize % RUN])
     }
 
-    fn is_believed(&self, number: u64) -> bool {
-        self.bit(number).is_some_and(|(bits, bit)| bits.load(Ordering::Relaxed) & bit != 0)
-    }
-
-    fn believe(&self, number: u64, believed: bool) {
-        if let Some((bits, bit)) = self.bit(number) {
-            if believed {
-                bits.fetch_or(bit, Ordering::Relaxed)
-            } else {
-                bits.fetch_and(!bit, Ordering::Relaxed)
-            };
+    fn believe(&self, number: u64, belief: Belief) {
+        let mut believed = self.believed.borrow_mut();
+        let at = number as usize / RUN;
+        if belief == NOTHING && believed.get(at).is_none_or(Option::is_none) {
+            return;
         }
+        if believed.len() <= at {
+            believed.resize_with(at + 1, || None);
+        }
+        believed[at].get_or_insert_with(|| Box::new([NOTHING; RUN]))[number as usize % RUN] = belief;
     }
 
     /// Believe no page: each is held to its checksum again the next time it is read from the file. It is for a
     /// check, which has no other way to a store that has read nothing until a database can be opened again.
     pub fn forget(&self) {
-        self.believed.iter().for_each(|bits| bits.store(0, Ordering::Relaxed));
+        self.believed.borrow_mut().clear();
     }
 
-    fn poison<T>(&self, error: Error) -> Result<T, Error> {
-        self.poisoned.store(true, Ordering::Relaxed);
+    /// Damage found: a writer's store is poisoned by it, and a reading store by nothing.
+    fn damaged<T>(&self, error: Error) -> Result<T, Error> {
+        if !self.reading {
+            self.poisoned.store(true, Ordering::Relaxed);
+        }
         Err(error)
     }
 
@@ -314,40 +407,49 @@ impl<F: File> Store<F> {
     }
 
     /// The bytes of a page, held to what its parent says of it if `expected` is given. `kept` is the reader's
-    /// own: the page is taken from it if it is there and is the child, and put into it if it was read.
+    /// own: the page is taken from it if it is there and is the child, and put into it if it was read. A page read
+    /// from the file is summed unless `expected` is what was summed whole there before.
     ///
     /// # Errors
     ///
-    /// [`Error::NoSuchPage`]; [`Error::System`], with nothing changed; and, poisoning the store,
-    /// [`Error::Damaged`] for a page from the file that is not whole and [`Error::NotTheChild`] for one from the
-    /// file that is whole and is not what `expected` says.
+    /// [`Error::NoSuchPage`]; [`Error::System`], with nothing changed; and, poisoning a store that is not a reading
+    /// one, [`Error::Damaged`] for a page from the file that is not whole, or that a reading store finds the file
+    /// no longer holds, and [`Error::NotTheChild`] for one from the file that is whole and is not what `expected`
+    /// says.
     pub fn page(&self, kept: &mut Kept, page: PageNumber, expected: Option<Expected>) -> Result<Rc<[u8]>, Error> {
         self.live()?;
         let at = self.within(page, 1)?;
         let number = page.get();
-        if let Some(bytes) = kept.pages.get(&number) {
-            if expected.is_none_or(|expected| Store::<F>::is_the_child(bytes, expected) == Ok(true)) {
-                return Ok(Rc::clone(bytes));
-            }
-            // An earlier page of this number: the number has been used again since it was kept. What is kept of
-            // it is replaced by what is read now, and the page is held to its checksum again.
-            self.believe(number, false);
+        // A page kept that is not the child is an earlier page of this number, which has been used again since it
+        // was kept: what is kept of it is replaced by what is read now.
+        if let Some(bytes) = kept.pages.get(&number)
+            && expected.is_none_or(|expected| Store::<F>::is_the_child(bytes, expected) == Ok(true))
+        {
+            return Ok(Rc::clone(bytes));
         }
         let mut bytes = vec![0; self.page_size()];
-        self.file.copy_out(at, &mut bytes)?;
+        match self.file.copy_out(at, &mut bytes) {
+            // Cut short since the reading store's end was raised: a live reader never reaches a page cut off.
+            Err(Fault::PastTheEnd { .. }) if self.reading => {
+                return self.damaged(Error::Damaged { page, why: Malformed::OutOfPage });
+            }
+            copied => copied?,
+        }
         self.read.fetch_add(1, Ordering::Relaxed);
         let bytes: Rc<[u8]> = bytes.into();
-        if !self.is_believed(number) {
+        if expected.is_none_or(|expected| self.belief(number) != expected) {
             if let Err(why) = page::check_by(&bytes, |before, input| self.file.crc32c(before, input)) {
-                return self.poison(Error::Damaged { page, why });
+                return self.damaged(Error::Damaged { page, why });
             }
-            self.believe(number, true);
+            let carried = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            let stamp = page::Header::read(&bytes).expect("a page summed whole has a header").stamp;
+            self.believe(number, (carried, stamp));
         }
         if let Some(expected) = expected {
             match Store::<F>::is_the_child(&bytes, expected) {
                 Ok(true) => {}
-                Ok(false) => return self.poison(Error::NotTheChild { page }),
-                Err(why) => return self.poison(Error::Damaged { page, why }),
+                Ok(false) => return self.damaged(Error::NotTheChild { page }),
+                Err(why) => return self.damaged(Error::Damaged { page, why }),
             }
         }
         kept.keep(number, Rc::clone(&bytes));
@@ -368,10 +470,10 @@ impl<F: File> Store<F> {
     /// [`Error::System`] if the file had to grow and the system refused: nothing is then given out.
     pub fn take(&mut self, pages: u64) -> Result<PageNumber, Error> {
         self.live()?;
-        let end = self.next + pages;
-        let first = PageNumber::new(self.next).filter(|_| end <= 1 << 48).ok_or(Error::System(Fault::Full))?;
+        let end = self.next.get() + pages;
+        let first = PageNumber::new(self.next.get()).filter(|_| end <= 1 << 48).ok_or(Error::System(Fault::Full))?;
         self.room_for(end)?;
-        self.next = end;
+        self.next.set(end);
         Ok(first)
     }
 
@@ -394,9 +496,6 @@ impl<F: File> Store<F> {
             self.file.grow(room * self.page_size() as u64)?;
         }
         self.room = room;
-        if self.believed.len() < room.div_ceil(64) as usize {
-            self.believed.resize_with(room.div_ceil(64) as usize, || AtomicU64::new(0));
-        }
         Ok(())
     }
 
@@ -419,14 +518,7 @@ impl<F: File> Store<F> {
         if end > 1 << 48 {
             return Err(Error::System(Fault::Full));
         }
-        self.next = end;
-        // A bit for each page given out that the file holds: what is past it is read by nothing yet.
-        if self.believed.len() < end.div_ceil(64) as usize {
-            let held = end.min(self.file.len() / self.page_size() as u64);
-            if self.believed.len() < held.div_ceil(64) as usize {
-                self.believed.resize_with(held.div_ceil(64) as usize, || AtomicU64::new(0));
-            }
-        }
+        self.next.set(end);
         Ok(())
     }
 
@@ -481,7 +573,7 @@ impl<F: File> Store<F> {
         self.room_for(page.get() + 1)?;
         self.file.write(at, bytes)?;
         // What is read back is held to its checksum again: it is the file that is believed, not what was meant.
-        self.believe(page.get(), false);
+        self.believe(page.get(), NOTHING);
         Ok(())
     }
     /// Write bytes that lie in pages of their own, from `first` on: a big value, or the rest of a long key. What

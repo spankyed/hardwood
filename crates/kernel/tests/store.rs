@@ -665,9 +665,9 @@ impl File for Summing {
     }
 }
 
-/// A page read from the file is held to the sum the file takes, once, the first time it is read: a system that
-/// has a faster way of taking it is what checks every page it reads, and one whose sum is not the format's would
-/// find every page damaged.
+/// A page read from the file is held to the sum the file takes, the first time it is read and again only where no
+/// parent names what was summed: a system that has a faster way of taking it is what checks every page it reads, and
+/// one whose sum is not the format's would find every page damaged.
 #[test]
 fn a_page_read_from_the_file_is_held_to_the_sum_the_file_takes() {
     let mut store = made();
@@ -680,11 +680,15 @@ fn a_page_read_from_the_file_is_held_to_the_sum_the_file_takes() {
     assert_eq!(reader.page(&mut kept, number(1), None).ok().as_deref(), Some(&leaf(1, Seq::NONE)[..]));
     // A page's sum is taken in three: what is before the four bytes that carry it, them as zero, and the rest.
     assert_eq!(reader.file().sums.get(), 3);
+    // What its parent would say of it: the checksum it carries, and its stamp.
+    let named = |bytes: &[u8]| Some((u32::from_le_bytes(bytes[4..8].try_into().expect("four bytes")), Seq::NONE));
     assert!(reader.page(&mut kept, number(1), None).is_ok());
+    assert!(reader.page(&mut Kept::new(8), number(1), named(&leaf(1, Seq::NONE))).is_ok());
+    assert_eq!(reader.file().sums.get(), 3, "a page believed is not summed again where its parent names it");
     assert!(reader.page(&mut Kept::new(8), number(1), None).is_ok());
-    assert_eq!(reader.file().sums.get(), 3, "a page believed is not summed again");
+    assert_eq!(reader.file().sums.get(), 6, "a read no parent names is summed every time");
     assert!(reader.page(&mut kept, number(2), None).is_ok());
-    assert_eq!(reader.file().sums.get(), 6);
+    assert_eq!(reader.file().sums.get(), 9);
     // So it is of a file lent to the store.
     let mut lent = summing(1);
     let wrong = Store::open(&mut lent).expect("it is a database");

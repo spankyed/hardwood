@@ -765,6 +765,7 @@ mod tests {
             .sometimes("an expired reader reads past the end", seen(|seen| seen.expired_read_past_the_end))
     }
 
+    // holds: reader.believes-what-it-summed
     #[test]
     fn readers_sharing_a_store_are_answered_their_snapshots_and_poison_only_for_what_is_wrong() {
         let model = pair(1, 0, 1);
@@ -790,6 +791,7 @@ mod tests {
         eprintln!("shared store, a fault and a recovery: {} states, depth {}", report.states, report.depth);
     }
 
+    // holds: reader.believes-what-it-summed
     #[test]
     fn a_reader_whose_lease_runs_out_poisons_nothing_and_is_answered_expired() {
         let model = pair(0, 1, 1);
@@ -812,6 +814,7 @@ mod tests {
         eprintln!("shared store, an expiry and a recovery: {} states, depth {}", report.states, report.depth);
     }
 
+    // holds: reader.believes-what-it-summed
     #[test]
     fn a_reader_whose_lease_runs_out_over_a_page_written_wrong_poisons_nothing() {
         let model = pair(1, 1, 0);
@@ -831,6 +834,7 @@ mod tests {
     }
 
     /// All three of a fault, an expiry and a recovery, at bounds smaller than the pairs'.
+    // holds: reader.believes-what-it-summed
     #[test]
     fn a_reader_with_a_fault_an_expiry_and_a_recovery_all_in_its_read_poisons_nothing() {
         let model = Shared { commits: 3, reads: 2, faults: 1, expiries: 1, recoveries: 1, ..RUN };
@@ -869,6 +873,7 @@ mod tests {
     }
 
     /// Deeper into a place used again, the end raised and the file cut, with nothing written wrong and no recovery.
+    // holds: reader.believes-what-it-summed
     #[test]
     fn with_nothing_written_wrong_readers_of_four_commits_are_answered_their_snapshots() {
         let model = Shared { commits: 4, reads: 4, faults: 0, recoveries: 0, expiries: 0, ..RUN };
