@@ -17,39 +17,39 @@ was believed and turned out wrong, and how the work itself was done. It is kept 
 
 ## What was found
 
-- **2026-12-08, the measurer. A checksum a byte at a step came to half of a point read, timed by a scratch program.** A point read through the
-  door took about 22 µs where LMDB's took about 1; about 11 µs of it was CRC32C over a 4 KiB page, one table, a
-  byte at a step, and a point read meets four pages. Eight tables brought a page to about 2.3 µs and the
-  processor's instruction to about 0.5 µs (scratch program, an Apple M-series, under load). #251 and #256; the
-  decision is in plan.md. Found by timing the parts of one read, after a reading of the whole had said only
-  "slow".
-- **2026-12-08, the measurer. The floor of a point read on this format came to LMDB's in a scratch program.** With the pages above the
-  leaf kept and the leaf copied and its sum taken by the instruction, a point read came to 0.9 to 1.2 µs in a
-  scratch program against LMDB's 1.1. So summing every page costs nothing that shows against a map that sums
-  none, once the sum is the instruction's and a page is summed once. Everything between 9.6 µs and that floor
-  is work the design does not ask for: a store opened for each reader, a page copied twice, a page's structure
-  walked at each read.
-- **2026-12-08, the measurer. An unsynced step read 11 to 13 times LMDB's in a scratch program, and none of it was the design.** A
-  step of ten handlers with nothing synced: about 3.9 ms on the door, 0.25 to 0.34 ms on LMDB (processor time on
-  the thread, 200 steps, a fifth-scale copy of the app's store). 3.2 ms was the commit. Of that, 1.3 ms was
-  saying what changed in the free space, by reading all of it twice and comparing; 1.4 ms was building the
-  commit's pages twice, once to count them; and the directory was listed to begin every write. A commit of one
-  row cost 1.5 ms on that file and 0.11 ms on an empty one: the cost grew with the file and not with the
-  change. What each piece is and what is done about it is [track.md](track.md), W1 to W6.
+- **2026-12-08, the measurer. A checksum a byte at a step came to half of a point read, timed by a scratch
+  program.** A point read through the door took about 22 µs where LMDB's took about 1; about 11 µs of it was
+  CRC32C over a 4 KiB page, one table, a byte at a step, and a point read meets four pages. Eight tables brought a
+  page to about 2.3 µs and the processor's instruction to about 0.5 µs (scratch program, an Apple M-series, under
+  load). #251 and #256; the decision is in plan.md. Found by timing the parts of one read, after a reading of the
+  whole had said only "slow".
+- **2026-12-08, the measurer. The floor of a point read on this format came to LMDB's in a scratch program.** With
+  the pages above the leaf kept and the leaf copied and its sum taken by the instruction, a point read came to 0.9
+  to 1.2 µs in a scratch program against LMDB's 1.1. So summing every page costs nothing that shows against a map
+  that sums none, once the sum is the instruction's and a page is summed once. Everything between 9.6 µs and that
+  floor is work the design does not ask for: a store opened for each reader, a page copied twice, a page's
+  structure walked at each read.
+- **2026-12-08, the measurer. An unsynced step read 11 to 13 times LMDB's in a scratch program, and none of it was
+  the design.** A step of ten handlers with nothing synced: about 3.9 ms on the door, 0.25 to 0.34 ms on LMDB
+  (processor time on the thread, 200 steps, a fifth-scale copy of the app's store). 3.2 ms was the commit. Of
+  that, 1.3 ms was saying what changed in the free space, by reading all of it twice and comparing; 1.4 ms was
+  building the commit's pages twice, once to count them; and the directory was listed to begin every write. A
+  commit of one row cost 1.5 ms on that file and 0.11 ms on an empty one: the cost grew with the file and not with
+  the change. What each piece is and what is done about it is [track.md](track.md), W1 to W6.
 - **2026-12-08, the measurer. Every cost found grew with something the operation did not touch.** The free
   list, the directory, the rows of a leaf beside the one changed. A reading finds such a cost only once it is
   slow, and only on the file it was read on. That is why the bounds became claims counted on the simulated
   system (`cost.*`, #257) and not only records.
-- **2026-12-08, the measurer. A leaf changed in place was the writer's leaf, byte for byte, in a scratch run.** A row put into a
-  copy of a page where it lies, the cells below moved and the slots after it rewritten, gave exactly the bytes
-  `leaf::Writer` lays for the same rows in 18,833 of 18,833 cases over 6,474 leaves of the door's own file
-  (scratch program; the prefix standing). It costs about 1.4 µs a leaf against about 45 µs for turning the page
-  into rows and laying it out again. So the format's "one way to write a leaf" does not have to mean one piece
-  of code that writes it.
-- **2026-12-08, the measurer. What sat above the door cost more than the door, in one build read by a scratch program.** In elmdb's v3 build on
-  the door, each get crossed to an owner thread and back (5 to 10 µs each), and each read of the engine was a
-  snapshot of its own. Neither is this repository's, and both were larger than anything in the kernel's read
-  path once the checksum was fixed. #204.
+- **2026-12-08, the measurer. A leaf changed in place was the writer's leaf, byte for byte, in a scratch run.** A
+  row put into a copy of a page where it lies, the cells below moved and the slots after it rewritten, gave
+  exactly the bytes `leaf::Writer` lays for the same rows in 18,833 of 18,833 cases over 6,474 leaves of the
+  door's own file (scratch program; the prefix standing). It costs about 1.4 µs a leaf against about 45 µs for
+  turning the page into rows and laying it out again. So the format's "one way to write a leaf" does not have to
+  mean one piece of code that writes it.
+- **2026-12-08, the measurer. What sat above the door cost more than the door, in one build read by a scratch
+  program.** In elmdb's v3 build on the door, each get crossed to an owner thread and back (5 to 10 µs each), and
+  each read of the engine was a snapshot of its own. Neither is this repository's, and both were larger than
+  anything in the kernel's read path once the checksum was fixed. #204.
 
 ## What a check caught
 
@@ -148,8 +148,9 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   cut pages."** That is not the invariant: a live reader of an old snapshot reaches pages the newest commit
   does not. What holds is that a cut takes only free pages, and a page a live holder reaches waits and is
   never free. Corrected in the measurer's review of the shared store's design.
-- **2026-12-08, the kernel's writer. A failing run taken for a passing one.** During #253, test output piped through a search and cut to its first twenty lines hid the failures of the plants' test past the twentieth. Since then every run goes on
-  past its first failure and the whole of the search is read.
+- **2026-12-08, the kernel's writer. A failing run taken for a passing one.** During #253, test output piped
+  through a search and cut to its first twenty lines hid the failures of the plants' test past the twentieth.
+  Since then every run goes on past its first failure and the whole of the search is read.
 - **2026-12-08, the reviewer. "A whole run started by hand finishes."** The scheduled nightly cancelled one
   (48150512531) after seven hours: both share a concurrency group that cancels what is in progress. Started
   again by hand (48222839287); the group's fix is owed. Before that, a run for a pull request had been taken to
