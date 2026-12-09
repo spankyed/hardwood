@@ -193,6 +193,16 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
 - **2026-12-08, the kernel's writer, from the pull request's text. #248: mutants of a model.** A mutant run over
   the models found a survivor in the model of staging. None of its three sets of bounds reached a sync failing
   while a write holds the writer, so a fourth set was added.
+- **2026-12-09, the kernel's writer. The shared store's model, first run: each rule off breaks its property.** The
+  model of a store a process's readers share (R1), written after the measurer's review. At four commits and four
+  reads it ran past 20 million states at depth 21: unfinished, not broken. At three and three it holds, 17,023,207
+  states to depth 30, with every state it should reach reached (a live reader answered, a page read where another
+  commit's was believed, an expired reader finding damage, a begin that lost its race going round, a page written
+  wrong poisoning, a read after a recovery, a store's end raised). Each rule turned off breaks the property named
+  for it: the end fixed and not following the file refuses a live reader for room in 8 steps; any reader poisoning
+  poisons a store with nothing wrong, by an expired reader, in 7; belief by number and not by content answers a
+  live reader a page written wrong and unsummed in 14; one store kept across a recovery refuses readers after it
+  by the earlier poison in 11.
 
 ## What review changed
 
