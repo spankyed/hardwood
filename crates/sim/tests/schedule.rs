@@ -295,6 +295,7 @@ fn a_check_that_fails_in_a_process_fails_the_run() {
 #[test]
 fn a_check_that_fails_in_a_process_ends_the_run_there() {
     const BOUND: u64 = 10_000;
+    const { assert!(BOUND < schedule::TURNS / 4) };
     for seed in 0..20 {
         let machine = Machine::new();
         let failing: Part = Box::new(|process: &mut Process| {
@@ -322,4 +323,27 @@ fn a_check_that_fails_in_a_process_ends_the_run_there() {
         let waited = waited.load(std::sync::atomic::Ordering::Relaxed);
         assert!(waited < BOUND, "seed {seed}: the waiting process went on to its bound after the check failed");
     }
+}
+
+/// A run that goes on with nothing panicked ends at the schedule's bound, naming each process that lives and what
+/// it is doing, and not at a runner's limit.
+#[test]
+fn a_run_that_goes_on_ends_at_its_bound() {
+    let machine = Machine::new();
+    let spinning: Part = Box::new(|process: &mut Process| {
+        let words = process.shared(1).expect("made");
+        // Bounded past the schedule's own, so that a schedule with no bound ends here and is told by it.
+        for _ in 0..2 * schedule::TURNS {
+            if words.load(0) != 0 {
+                return;
+            }
+        }
+    });
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        schedule::run(&machine, 3, Deaths::None, vec![spinning])
+    }));
+    let said = ran.expect_err("the run panics");
+    let said = said.downcast_ref::<String>().expect("a message");
+    assert!(said.contains("seed 0x3") && said.contains(&format!("passed {} turns", schedule::TURNS)), "{said}");
+    assert!(said.contains("Ready at call"), "it says what the process was doing: {said}");
 }

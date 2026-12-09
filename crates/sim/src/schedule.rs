@@ -22,6 +22,9 @@
 //!   that runs the schedule cannot miss it by not reading what came of the run; and a process waiting for what
 //!   only the failed one would have done does not wait on, which it would until a runner's limit, since nothing
 //!   else it waits for changes.
+//! - **It ends a run that goes on.** A run that passes [`TURNS`] turns fails, naming each process that lives,
+//!   whether it wants a turn or sleeps, and how many calls it has made: a process that waits for what never comes,
+//!   by looking again and again where nothing panicked, ends in seconds and not at a runner's limit.
 //! - **It moves the clock**, by a lease's length at a turn now and then, so that a stall is one step.
 //!
 //! **What it does not do yet:**
@@ -295,6 +298,23 @@ impl Turns for Schedule {
         inner.changes += 1;
         inner.outcome.turns += 1;
         inner.outcome.trace.push(process);
+        if inner.outcome.turns > TURNS {
+            let living: Vec<String> = inner
+                .is
+                .iter()
+                .filter(|(_, is)| !matches!(is, Is::Over(_)))
+                .map(|(number, is)| {
+                    let calls = inner.calls.get(number).copied().unwrap_or(0);
+                    format!("process {number} {is:?} at call {calls}")
+                })
+                .collect();
+            let said = format!("the run passed {TURNS} turns: {}", living.join(", "));
+            inner.panicked.get_or_insert(said);
+            inner.over = true;
+            self.turned.notify_all();
+            drop(inner);
+            Schedule::unwind(machine, process);
+        }
         inner.is.insert(process, Is::Ready);
         let inner = self.hand_on(machine, inner, process);
         if inner.over {
@@ -339,6 +359,11 @@ impl Turns for Schedule {
         Some(taken)
     }
 }
+
+/// The most turns a run may take. The longest run of the checks took 41,155 (2026-12-09, measured across the
+/// workspace): this is about five times that, so a run that climbs toward it is seen long before a run that
+/// goes on for ever is mistaken for one that is slow.
+pub const TURNS: u64 = 200_000;
 
 /// A process's part in a run: what it does with the system it is given.
 pub type Part = Box<dyn FnOnce(&mut Process) + Send>;
