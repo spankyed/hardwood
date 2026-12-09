@@ -763,10 +763,11 @@ take 15 to 18 bytes off: about a third more children a branch. The reading says,
 counted entries and marked as arithmetic, the height each tree would have at 4 KiB with a child of 34 bytes
 and of 26.
 
-**What it decides.** Written in design.md with the reading, one of these or two together: pages stay 4 KiB;
-the door makes databases at another size by default; a branch page of its own size; a thinner child. The last
-two are changes to the format, each a piece of its own with golden pages, the kernel's writer's. A value lies in its leaf up to a quarter of a page, so the size also moves
-where elmdb's rows spill: that is read too, on rows of 400 bytes, 2 KiB and 6 KiB.
+**What it decides.** Written in design.md with the reading, one of these or two together: pages stay 4 KiB; the door
+makes databases at another size by default; a branch page of its own size; a thinner child. The last two are changes
+to the format, each a piece of its own with golden pages, the kernel's writer's. A value lies in its leaf up to a
+quarter of a page, so the size also moves where elmdb's rows spill: that is read too, on rows of 400 bytes, 2 KiB
+and 6 KiB.
 
 ### E3. Reads by closure
 
