@@ -27,8 +27,8 @@ concurrency:
 jobs:
   # What the pull request changes. Documents: every changed file under docs/, or Markdown; what reads them is
   # `cargo xtask`'s claims, rows and layers, and no build or test reads one. Models: any changed file under
-  # crates/models, xtask (the layer table and the check), .github/workflows, the toolchain or the workspace's
-  # manifest and lock. Where the changes cannot be listed, everything runs.
+  # crates/models, xtask (the layer table and the check), .github/workflows, .cargo, the toolchain or the
+  # workspace's manifest and lock. Renames are listed as both sides, the file deleted and the one added. Where the changes cannot be listed, everything runs.
   scope:
     runs-on: ubuntu-latest
     outputs:
@@ -47,12 +47,12 @@ jobs:
         run: |
           documents=false
           models=true
-          if [ "$EVENT" = pull_request ] && changed=$(git diff --name-only "$BASE"...HEAD) && [ -n "$changed" ]; then
+          if [ "$EVENT" = pull_request ] && changed=$(git diff --name-only --no-renames "$BASE"...HEAD) && [ -n "$changed" ]; then
             echo "$changed"
             if ! echo "$changed" | grep -qvE '^docs/|\.md$'; then
               documents=true
             fi
-            if ! echo "$changed" | grep -qE '^crates/models/|^xtask/|^\.github/workflows/|^rust-toolchain\.toml$|^Cargo\.(toml|lock)$'; then
+            if ! echo "$changed" | grep -qE '^crates/models/|^xtask/|^\.github/workflows/|^\.cargo/|^rust-toolchain\.toml$|^Cargo\.(toml|lock)$'; then
               models=false
             fi
           fi
@@ -99,6 +99,6 @@ jobs:
       - if: needs.scope.outputs.models == 'true'
         run: cargo test -p hardwood-models
       - if: needs.scope.outputs.models == 'false'
-        run: echo "Not run: this pull request changes nothing under crates/models, xtask, .github/workflows, the toolchain or the workspace's manifest, and the models depend on no other crate (cargo xtask check --except-models holds that)." >> "$GITHUB_STEP_SUMMARY"
+        run: echo "Not run: this pull request changes nothing under crates/models, xtask, .github/workflows, .cargo, the toolchain or the workspace's manifest, and the models depend on no other crate (cargo xtask check --except-models holds that)." >> "$GITHUB_STEP_SUMMARY"
       - if: needs.scope.outputs.models == 'whole'
         run: echo "Run in each leg of check, the whole check of a push to master." >> "$GITHUB_STEP_SUMMARY"
