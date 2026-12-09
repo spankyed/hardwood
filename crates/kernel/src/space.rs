@@ -89,6 +89,11 @@ struct Undo {
     out: Vec<Extent>,
 }
 
+/// Whether two extents share a page: one that only touches the other shares none.
+fn overlap((at, held): Extent, (first, pages): Extent) -> bool {
+    at < first + pages && first < at + held
+}
+
 impl Space {
     /// A file with nothing free and nothing waiting.
     #[must_use]
@@ -245,7 +250,7 @@ impl Space {
         }
         for (first, pages) in self.leased.clone() {
             let end = first + pages;
-            let over: Vec<Extent> = self.free().filter(|&(at, held)| at < end && first < at + held).collect();
+            let over: Vec<Extent> = self.free().filter(|&extent| overlap(extent, (first, pages))).collect();
             for (at, held) in over {
                 self.remove(at, held);
                 let (from, to) = (first.max(at), end.min(at + held));
@@ -266,15 +271,14 @@ impl Space {
         let end = first + pages;
         let out: Vec<Extent> = core::mem::take(&mut self.out);
         for (at, held) in out {
-            if at < end && first < at + held {
+            if overlap((at, held), (first, pages)) {
                 // What of it is this extent is no longer free as a commit says it.
                 let (from, to) = (first.max(at), end.min(at + held));
                 self.tell_taken((from, to - from));
                 // What of it is not this extent is free, held out again below if it is leased yet.
-                [(at, first.saturating_sub(at).min(held)), (end.max(at), (at + held).saturating_sub(end.max(at)))]
-                    .into_iter()
-                    .filter(|(_, pages)| *pages > 0)
-                    .for_each(|extent| self.join(extent));
+                // A piece of no pages is joined as nothing.
+                self.join((at, first.saturating_sub(at).min(held)));
+                self.join((end.max(at), (at + held).saturating_sub(end.max(at))));
             } else {
                 self.out.push((at, held));
             }
