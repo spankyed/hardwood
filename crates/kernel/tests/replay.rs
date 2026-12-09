@@ -21,6 +21,15 @@ type Rows = BTreeMap<Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>>;
 struct Drawn(u64);
 
 impl Drawn {
+    /// A key's number: half the time one of a few, so that a key is put and deleted again in a write, around its
+    /// marks.
+    fn key(&mut self) -> u64 {
+        match self.below(2) {
+            0 => self.below(4),
+            _ => self.below(400),
+        }
+    }
+
     fn below(&mut self, bound: u64) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut mixed = self.0;
@@ -34,19 +43,31 @@ fn key(n: u64) -> Vec<u8> {
     format!("key/{n:05}").into_bytes()
 }
 
-/// A write of every kind of thing a write does, drawn from `drawn`.
+/// A write of every kind of thing a write does, drawn from `drawn`, with marks set, gone back to and let go.
 fn write(db: &mut Db<Sim>, drawn: &mut Drawn, ops: usize) {
     let names: [&[u8]; 3] = [b"a", b"b", b"c"];
+    let mut marks = Vec::new();
     for _ in 0..ops {
         let tree = names[drawn.below(3) as usize];
-        match drawn.below(23) {
+        match drawn.below(26) {
+            23 => marks.push(db.savepoint().expect("a write is open")),
+            24 => {
+                if let Some(mark) = marks.pop() {
+                    db.rollback(mark).expect("it is set");
+                }
+            }
+            25 => {
+                if let Some(mark) = marks.pop() {
+                    db.release(mark).expect("it is set");
+                }
+            }
             0..=9 => {
                 let len = drawn.below(300) as usize;
                 let value: Vec<u8> = (0..len).map(|at| (at as u64 * 7 + drawn.below(3)) as u8).collect();
-                db.put(tree, &key(drawn.below(400)), &value).expect("a write is open");
+                db.put(tree, &key(drawn.key()), &value).expect("a write is open");
             }
             10..=13 => {
-                let _ = db.delete(tree, &key(drawn.below(400))).expect("a write is open");
+                let _ = db.delete(tree, &key(drawn.key())).expect("a write is open");
             }
             14 => {
                 let (low, high) = (drawn.below(400), drawn.below(400));
@@ -70,12 +91,13 @@ fn write(db: &mut Db<Sim>, drawn: &mut Drawn, ops: usize) {
             19 => {
                 let _ = db.insert_if_absent(tree, &key(drawn.below(400)), b"if absent").expect("a write is open");
             }
-            _ => {
+            20..=22 => {
                 // A few keys appended to, in pieces of a few bytes and of a few pages, over commits.
                 let len = if drawn.below(5) == 0 { 2000 + drawn.below(7000) } else { 1 + drawn.below(200) };
                 let bytes: Vec<u8> = (0..len).map(|at| (at * 13 + drawn.below(5)) as u8).collect();
                 let _ = db.append(tree, &key(drawn.below(6)), &bytes).expect("a write is open");
             }
+            _ => unreachable!("drawn below 26"),
         }
     }
 }
@@ -114,6 +136,37 @@ fn what_a_write_did_is_what_it_says_and_a_mark_gone_back_to_takes_it_back() {
     assert_eq!(db.done(), Ok(&[made, put][..]));
     db.commit().expect("it is committed");
     assert!(db.done().is_err(), "no write is open");
+}
+
+/// A key put or deleted again, with nothing between but puts and deletes of other keys, is said once, where it was
+/// first said and as it was last done: those come to the same in any order. Anything else between, or a mark, and
+/// both are said, a rollback keeping what was said before the mark.
+#[test]
+fn a_key_put_again_is_said_once_as_it_was_last_done() {
+    let mut db = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
+    let put = |key: &[u8], value: &[u8]| Done::Put { tree: b"t".to_vec(), key: key.to_vec(), value: value.to_vec() };
+    db.begin().expect("no write is open");
+    db.put(b"t", b"k", b"1").expect("a write is open");
+    db.put(b"t", b"j", b"1").expect("a write is open");
+    db.put(b"t", b"k", b"2").expect("a write is open");
+    assert_eq!(db.delete(b"t", b"j"), Ok(true));
+    let made = Done::Create { tree: b"t".to_vec(), layout: Default::default() };
+    let gone = Done::Delete { tree: b"t".to_vec(), key: b"j".to_vec() };
+    assert_eq!(db.done(), Ok(&[made.clone(), put(b"k", b"2"), gone.clone()][..]));
+    let _ = db.append(b"t", b"k", b"+").expect("a write is open");
+    db.put(b"t", b"k", b"3").expect("a write is open");
+    let mark = db.savepoint().expect("a write is open");
+    db.put(b"t", b"k", b"4").expect("a write is open");
+    db.put(b"t", b"k", b"5").expect("a write is open");
+    assert_eq!(db.done().map(<[Done]>::len), Ok(6), "{:?}", db.done());
+    assert_eq!(db.done().map(|done| done[5].clone()), Ok(put(b"k", b"5")));
+    db.rollback(mark).expect("it is set");
+    db.put(b"t", b"k", b"6").expect("a write is open");
+    let done = db.done().expect("a write is open").to_vec();
+    assert_eq!(done[..3], [made, put(b"k", b"2"), gone]);
+    assert_eq!(done[4..], [put(b"k", b"3"), put(b"k", b"6")]);
+    db.commit().expect("it is committed");
+    assert_eq!(db.get(At::Newest, b"t", b"k"), Ok(Some(b"6".to_vec())));
 }
 
 #[test]
