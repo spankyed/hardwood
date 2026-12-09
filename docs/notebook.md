@@ -317,6 +317,10 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
 - **2026-12-08, the kernel's writer, from the pull request's text. #232, #237: the durable number read after the
   lock was let go.** So a lost number could be answered durable. And after a reopen that recovered, a wait for
   durability answered "not yet" until something wrote.
+- **2026-12-09, the kernel's writer. "A check that fails says which test."** The script that ran the full check
+  before a push kept only its last three lines. A check of #264 failed once in its tests step and passed when run
+  again, and those lines said only that the step failed, so which test it was is lost (#266). The script keeps the
+  whole log of each check now.
 
 ## How the work was done
 
