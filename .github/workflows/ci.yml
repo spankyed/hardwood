@@ -28,7 +28,8 @@ jobs:
   # What the pull request changes. Documents: every changed file under docs/, or Markdown; what reads them is
   # `cargo xtask`'s claims, rows and layers, and no build or test reads one. Models: any changed file under
   # crates/models, xtask (the layer table and the check), .github/workflows, .cargo, the toolchain or the
-  # workspace's manifest and lock. Renames are listed as both sides, the file deleted and the one added. Where the changes cannot be listed, everything runs.
+  # workspace's manifest and lock. Renames are listed as both sides, the file deleted and the one added. Where
+  # the changes cannot be listed, everything runs.
   scope:
     runs-on: ubuntu-latest
     outputs:
