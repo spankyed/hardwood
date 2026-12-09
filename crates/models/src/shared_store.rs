@@ -1,29 +1,36 @@
-//! A process's readers sharing one open page store, opened once for an attachment, where each read opened one of
+//! A hold's readers sharing one open page store, opened once for an attachment, where each read opened one of
 //! its own (`docs/design.md`, Readers).
 //!
 //! A store opened once outlives the snapshots read through it: other processes write the file, grow it, give its
 //! pages out again and cut it short meanwhile, and a reader that has expired goes on reading pages that are no longer
-//! what its snapshot had. Four rules are asked of it:
+//! what its snapshot had. Five rules are asked of it:
 //!
 //! - **The store's end follows the file.** A read of a page at or past the end the store knew measures the file and
 //!   raises the end, never lowering it. Without the rule a reader of a commit newer than the store is refused a page
 //!   that commit reaches.
-//! - **Only a live reader poisons.** What a read finds wrong is decided by the reader's check after it, as a read's
-//!   answer is: a reader whose hold is confirmed and of the attachment there is poisons the store, and any other is
-//!   expired, or goes round again if its hold was never confirmed, and poisons nothing. Without the rule an expired
-//!   reader that copied a page part-way through being written, or one punched to zeros, poisons every reader's store.
+//! - **A reading store poisons nothing.** What a read finds wrong is answered for that read, and the reader's check
+//!   after it decides what the reader is answered: a reader whose hold is confirmed and of the attachment there is is
+//!   answered the damage, and any other is expired, or goes round again if its hold was never confirmed. Each read
+//!   opened a store of its own before, so damage refused only the reads that reached it, and a shared store keeps
+//!   that. Without the rule a live reader that meets a page written wrong refuses every reader of its attachment
+//!   after it, of pages not written wrong.
+//! - **Only a live reader poisons.** Of a store that poisons: what a read finds wrong poisons only if its reader is
+//!   live at its check. Without the rule an expired reader that copied a page part-way through being written, or
+//!   one punched to zeros, poisons every reader's store. A store that poisons nothing asks nothing of this rule.
 //! - **Belief is by content.** The store keeps, for a page, the checksum it summed whole, and spares the sum only of
 //!   a read whose parent names that checksum. Without the rule, belief by the page's number, a page written wrong at a
 //!   number used again is answered unsummed to a live reader, its header being right.
 //! - **A store for each attachment.** A recovery expires every reader; the process attaches again and opens a store,
-//!   and a reader of the old attachment keeps the old one. Without the rule a store poisoned before the recovery
-//!   refuses every reader after it.
+//!   and a reader of the old attachment keeps the old one. Without the rule, of a store that poisons, a store
+//!   poisoned before the recovery refuses every reader after it. A store that poisons nothing asks it only for what it
+//!   believes and how far it knows the file, which a recovery leaves right.
 //!
 //! A fifth is asked of a read's check:
 //!
 //! - **The check reads the slot.** A reader is live at its check if its hold was confirmed, its slot holds its commit
 //!   still, and it read under the attachment there is. Without the rule, a check that remembers that its hold was
-//!   confirmed poisons every reader's store the first time a lease runs out under a reader that copied damage.
+//!   confirmed answers a reader whose lease ran out the damage it copied from a page given out again, which is not
+//!   written wrong: it is expired.
 //!
 //! So a reader is expired in one of three ways: by a recovery, which has the process attach again (its attachment is
 //! not the one there is); by its lease, which a writer that finds the slot stale empties, giving out what it held;
@@ -31,6 +38,10 @@
 //!
 //! What is not a rule but is held: a live reader never reads past the end of the file, since a cut takes only free
 //! pages and a page a live holder reaches waits, and is never free.
+//!
+//! Two of the properties are of a store that poisons: that one is poisoned only by a page written wrong, and that no
+//! reader is refused by a poison of an attachment before its own. With the design they cannot fail, since nothing
+//! poisons; they are kept for the runs that have a store poison, which show what the rules of poison are for.
 //!
 //! A page's checksum here is its commit, so no two writes share one. In the code a parent's entry for a child
 //! (`Child`) names the child's checksum and its stamp, the commit that wrote it, and R1 keys belief on the two: that
@@ -63,6 +74,9 @@ use crate::explore::{Parted, Whole};
 pub struct Protocol {
     /// A read past the end the store knew measures the file. Without it, the end is the file's when it opened.
     pub the_end_follows_the_file: bool,
+    /// What a read finds wrong poisons the store, by the rule of who poisons. Off in the design: a reading store
+    /// poisons nothing.
+    pub a_reading_store_poisons: bool,
     /// What a read finds wrong poisons only if its reader is live. Without it, any reader's does.
     pub only_a_live_reader_poisons: bool,
     /// A read is spared its sum only where the checksum summed is the one its parent names. Without it, where the
@@ -77,9 +91,10 @@ pub struct Protocol {
 }
 
 impl Protocol {
-    /// All five.
+    /// All five, and a reading store that poisons nothing.
     pub const DESIGN: Protocol = Protocol {
         the_end_follows_the_file: true,
+        a_reading_store_poisons: false,
         only_a_live_reader_poisons: true,
         belief_is_by_content: true,
         a_store_for_each_attachment: true,
@@ -274,6 +289,11 @@ pub struct Ghost {
     poisoned_with_nothing_wrong: bool,
     /// A reader was refused by a poison of an attachment before its own.
     refused_by_an_earlier_poison: bool,
+    /// A live reader was answered damage, or a poison, where its page is not written wrong.
+    refused_a_page_not_written_wrong: bool,
+    /// Which readers have been answered damage live, a bit for each store and reader: what a later read in the same
+    /// store is answered after it is what a run must sometimes show.
+    answered_damage: u8,
     /// What the step that reached the state did, of what a run must sometimes do.
     seen: Seen,
 }
@@ -284,7 +304,6 @@ struct Seen {
     read_where_another_commit_was_believed: bool,
     expired_found_damage: bool,
     went_round: bool,
-    poisoned_by_a_fault: bool,
     read_after_a_recovery: bool,
     raised_the_end: bool,
     answered_live_with_its_sum_spared: bool,
@@ -299,6 +318,7 @@ struct Seen {
     lease_ran_out_between_a_copy_and_its_check: bool,
     expired_copied_a_page_written_wrong: bool,
     all_three: bool,
+    answered_its_page_after_another_was_answered_damage: bool,
 }
 
 /// How much of the run's bounds is spent.
@@ -493,7 +513,8 @@ impl Parted for Shared {
                     unreachable!("a reader checks what it copied")
                 };
                 let live = self.live(&system, &reader, commit, confirmed);
-                if matches!(outcome, Outcome::Damaged { .. } | Outcome::PastTheEnd)
+                if self.protocol.a_reading_store_poisons
+                    && matches!(outcome, Outcome::Damaged { .. } | Outcome::PastTheEnd)
                     && (live || !self.protocol.only_a_live_reader_poisons)
                 {
                     let store = self.store_of(&reader);
@@ -588,6 +609,24 @@ impl Parted for Shared {
                 let live = self.live(before, &reader, commit, confirmed);
                 // Expired by its lease: confirmed, of the attachment there is, its slot emptied.
                 let lease = confirmed && reader.attachment == before.generation && reader.slot != Some(commit);
+                // A live reader's page is where its commit is, held by its slot: it is refused only if that page was
+                // written wrong.
+                let store = self.store_of(&reader);
+                let mine: u8 = 1 << (store * READERS + at);
+                if live && matches!(outcome, Outcome::Damaged { .. } | Outcome::Poisoned) {
+                    let place = before.at[usize::from(commit)];
+                    let cell = (place != NOWHERE).then(|| before.file[usize::from(place)]);
+                    let wrong = cell.is_some_and(|cell| cell.version == commit && cell.wrong);
+                    ghost.refused_a_page_not_written_wrong |= !wrong;
+                }
+                if live && matches!(outcome, Outcome::Damaged { .. }) {
+                    ghost.answered_damage |= mine;
+                }
+                if live && matches!(outcome, Outcome::Page(_)) {
+                    let others = (((1 << READERS) - 1) << (store * READERS)) & !mine;
+                    ghost.seen.answered_its_page_after_another_was_answered_damage |=
+                        ghost.answered_damage & others != 0;
+                }
                 match outcome {
                     Outcome::Page(cell) if live => {
                         ghost.answered_wrong |= !cell.whole;
@@ -621,7 +660,6 @@ impl Parted for Shared {
                     let cell = (place != NOWHERE).then(|| before.file[usize::from(place)]);
                     let wrong = cell.is_some_and(|cell| cell.version == commit && cell.wrong);
                     ghost.poisoned_with_nothing_wrong |= !wrong;
-                    ghost.seen.poisoned_by_a_fault |= wrong;
                 }
             }
             Action::Confirms(at) => {
@@ -692,6 +730,12 @@ pub mod holds {
         !state.ghost.refused_by_an_earlier_poison
     }
 
+    /// A live reader whose page is not written wrong is answered its page, never damage or a poison, whatever was
+    /// answered before it in the same store.
+    pub fn a_live_reader_is_refused_only_a_page_written_wrong(state: &State) -> bool {
+        !state.ghost.refused_a_page_not_written_wrong
+    }
+
     /// Nothing is under way.
     pub fn at_rest(state: &State) -> bool {
         state.system.writer == Writing::Idle
@@ -716,10 +760,35 @@ mod tests {
                 holds::a_store_is_poisoned_only_by_a_page_written_wrong,
             )
             .always("no reader is refused by an earlier poison", holds::no_reader_is_refused_by_an_earlier_poison)
+            .always(
+                "a live reader is refused only a page written wrong",
+                holds::a_live_reader_is_refused_only_a_page_written_wrong,
+            )
+    }
+
+    /// The checks of a store that poisons, which refuses a live reader what follows damage in it: all but that a live
+    /// reader is refused only a page written wrong, which such a store breaks by design. It is for the runs that show
+    /// what the rules of poison are for.
+    fn check_of_a_store_that_poisons(model: &Shared) -> Check<'_, Shared> {
+        Check::new(model)
+            .may_end(holds::at_rest)
+            .limit(20_000_000)
+            .always("a live reader is answered only whole pages", holds::a_live_reader_is_answered_only_whole_pages)
+            .always("a live reader is never refused for room", holds::a_live_reader_is_never_refused_for_room)
+            .always("a live reader never reads past the end", holds::a_live_reader_never_reads_past_the_end)
+            .always(
+                "a store is poisoned only by a page written wrong",
+                holds::a_store_is_poisoned_only_by_a_page_written_wrong,
+            )
+            .always("no reader is refused by an earlier poison", holds::no_reader_is_refused_by_an_earlier_poison)
     }
 
     fn broken(model: &Shared) -> String {
-        let report = check(model).run();
+        broken_by(check(model))
+    }
+
+    fn broken_by(check: Check<'_, Shared>) -> String {
+        let report = check.run();
         match &report.finding {
             Finding::Broken { property, trace } => {
                 eprintln!("shared store: broken: {property}, in {} steps", trace.steps.len());
@@ -739,6 +808,14 @@ mod tests {
         let mut protocol = Protocol::DESIGN;
         rule(&mut protocol);
         Shared { protocol, ..RUN }
+    }
+
+    /// The design with a store that poisons, and a rule of poison taken away.
+    fn poisoning_without(rule: impl FnOnce(&mut Protocol)) -> Shared {
+        without(|protocol| {
+            protocol.a_reading_store_poisons = true;
+            rule(protocol);
+        })
     }
 
     fn seen(what: impl Fn(&super::Seen) -> bool) -> impl Fn(&State) -> bool {
@@ -766,8 +843,9 @@ mod tests {
     }
 
     // holds: reader.believes-what-it-summed
+    // holds: reader.damage-refuses-what-reaches-it
     #[test]
-    fn readers_sharing_a_store_are_answered_their_snapshots_and_poison_only_for_what_is_wrong() {
+    fn readers_sharing_a_store_are_answered_their_snapshots_and_damage_refuses_only_what_reaches_it() {
         let model = pair(1, 0, 1);
         let report = design(&model)
             .sometimes(
@@ -775,7 +853,10 @@ mod tests {
                 seen(|seen| seen.read_where_another_commit_was_believed),
             )
             .sometimes("a begin that lost the race goes round", seen(|seen| seen.went_round))
-            .sometimes("a page written wrong poisons", seen(|seen| seen.poisoned_by_a_fault))
+            .sometimes(
+                "a live reader is answered its page after another was answered damage in its store",
+                seen(|seen| seen.answered_its_page_after_another_was_answered_damage),
+            )
             .sometimes("a reader reads after a recovery", seen(|seen| seen.read_after_a_recovery))
             .sometimes(
                 "a reader expires by a recovery between its copy and its check",
@@ -793,11 +874,11 @@ mod tests {
 
     // holds: reader.believes-what-it-summed
     #[test]
-    fn a_reader_whose_lease_runs_out_poisons_nothing_and_is_answered_expired() {
+    fn a_reader_whose_lease_runs_out_is_answered_expired() {
         let model = pair(0, 1, 1);
         let report = design(&model)
             .sometimes(
-                "a reader expired by its lease finds damage and poisons nothing",
+                "a reader expired by its lease finds damage and is answered expired",
                 seen(|seen| seen.expired_by_its_lease_found_damage),
             )
             .sometimes(
@@ -815,19 +896,23 @@ mod tests {
     }
 
     // holds: reader.believes-what-it-summed
+    // holds: reader.damage-refuses-what-reaches-it
     #[test]
-    fn a_reader_whose_lease_runs_out_over_a_page_written_wrong_poisons_nothing() {
+    fn a_reader_whose_lease_runs_out_over_a_page_written_wrong_is_answered_expired() {
         let model = pair(1, 1, 0);
         let report = design(&model)
             .sometimes(
-                "an expired reader copies a page written wrong and poisons nothing",
+                "an expired reader copies a page written wrong and is answered expired",
                 seen(|seen| seen.expired_copied_a_page_written_wrong),
             )
             .sometimes(
-                "a reader expired by its lease finds damage and poisons nothing",
+                "a reader expired by its lease finds damage and is answered expired",
                 seen(|seen| seen.expired_by_its_lease_found_damage),
             )
-            .sometimes("a page written wrong poisons", seen(|seen| seen.poisoned_by_a_fault))
+            .sometimes(
+                "a live reader is answered its page after another was answered damage in its store",
+                seen(|seen| seen.answered_its_page_after_another_was_answered_damage),
+            )
             .run();
         report.assert_holds();
         eprintln!("shared store, a fault and an expiry: {} states, depth {}", report.states, report.depth);
@@ -835,8 +920,9 @@ mod tests {
 
     /// All three of a fault, an expiry and a recovery, at bounds smaller than the pairs'.
     // holds: reader.believes-what-it-summed
+    // holds: reader.damage-refuses-what-reaches-it
     #[test]
-    fn a_reader_with_a_fault_an_expiry_and_a_recovery_all_in_its_read_poisons_nothing() {
+    fn a_reader_with_a_fault_an_expiry_and_a_recovery_all_in_its_read_is_answered_expired() {
         let model = Shared { commits: 3, reads: 2, faults: 1, expiries: 1, recoveries: 1, ..RUN };
         let report = design(&model)
             .sometimes(
@@ -855,9 +941,18 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_store_that_poisons_refuses_a_live_reader_a_page_not_written_wrong() {
+        let model = without(|rules| rules.a_reading_store_poisons = true);
+        assert_eq!(broken(&model), "a live reader is refused only a page written wrong");
+    }
+
+    #[test]
     fn a_store_any_reader_poisons_is_poisoned_by_an_expired_one_with_nothing_wrong() {
-        let model = without(|rules| rules.only_a_live_reader_poisons = false);
-        assert_eq!(broken(&model), "a store is poisoned only by a page written wrong");
+        let model = poisoning_without(|rules| rules.only_a_live_reader_poisons = false);
+        assert_eq!(
+            broken_by(check_of_a_store_that_poisons(&model)),
+            "a store is poisoned only by a page written wrong"
+        );
     }
 
     #[test]
@@ -867,9 +962,9 @@ mod tests {
     }
 
     #[test]
-    fn a_check_that_remembers_its_hold_was_confirmed_poisons_a_store_when_a_lease_runs_out() {
+    fn a_check_that_remembers_its_hold_was_confirmed_answers_damage_where_a_lease_ran_out() {
         let model = without(|rules| rules.the_check_reads_the_slot = false);
-        assert_eq!(broken(&model), "a store is poisoned only by a page written wrong");
+        assert_eq!(broken(&model), "a live reader is refused only a page written wrong");
     }
 
     /// Deeper into a place used again, the end raised and the file cut, with nothing written wrong and no recovery.
@@ -891,7 +986,7 @@ mod tests {
 
     #[test]
     fn a_store_kept_across_a_recovery_refuses_the_readers_after_it() {
-        let model = without(|rules| rules.a_store_for_each_attachment = false);
-        assert_eq!(broken(&model), "no reader is refused by an earlier poison");
+        let model = poisoning_without(|rules| rules.a_store_for_each_attachment = false);
+        assert_eq!(broken_by(check_of_a_store_that_poisons(&model)), "no reader is refused by an earlier poison");
     }
 }

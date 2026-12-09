@@ -373,7 +373,7 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "reader.believes-what-it-summed",
-        "A live reader, through the store its process's readers share, is answered only whole pages of its snapshot, \
+        "A live reader, through the store its hold's readers share, is answered only whole pages of its snapshot, \
          and is never refused a page for want of room or read past the end of the file. A page is spared its sum only \
          where its parent names the checksum and the stamp summed whole there, so one written wrong at a number used \
          again is summed when it is read. A page that rots after it was summed is not held: it is not summed again \
@@ -383,8 +383,8 @@ const CLAIMS: &[Claim] = &[
     claim(
         "reader.damage-refuses-what-reaches-it",
         "A page that fails its sum refuses the reads that reach it and no others: a live reader is answered the \
-         damage, any other that it expired, and nothing is poisoned of the store its process's readers share.",
-        &[by(5, Sim)],
+         damage, any other that it expired, and nothing is poisoned of the store its hold's readers share.",
+        &[by(5, Model), by(5, Sim)],
     ),
     claim(
         "death.leaves-nothing",

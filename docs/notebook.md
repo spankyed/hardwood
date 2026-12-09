@@ -259,6 +259,14 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   an attach nothing in the door starts. Once belief is by content nothing needs the poison: a page that fails its
   sum is never believed, and what is believed is of bytes summed whole. So the reading store answers damage for that
   read and poisons nothing, and the writer's store, whose next write rests on what it read, still poisons.
+- **2026-12-09, the measurer, on #270; the reviewer took it. The model's marks were over runs that never reach the
+  code's normal path.** The code was changed so a reading store poisons nothing, and the model was not: its store
+  stopped answering at its first poison, so no run of it read on through a store after damage, and the five marks
+  of `reader.believes-what-it-summed` held a store the code no longer has. The reviewer had held in review that no
+  sixth rule was needed, since no property got weaker; what was missing was a property that a store that poisons
+  breaks. The model now has the rule, off in the design, and the property that a live reader is refused only a page
+  written wrong, whatever was answered before it in its store; with poisoning on, a run breaks it, and the design
+  runs show a live reader answered its page after another was answered damage in the same store.
 
 ## What was believed and was wrong
 
