@@ -18,15 +18,24 @@ const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: usize = 4096;
 const TREE: &[u8] = b"t";
 
-/// The key numbered `n`, of `len` bytes: a byte all share, seven that differ from key to key in no order, then a
-/// filler.
-fn key(n: u64, len: usize) -> Vec<u8> {
+/// Keys of `len` bytes, the first `shared` of them the same in every key.
+#[derive(Clone, Copy, Debug)]
+struct Keys {
+    len: usize,
+    shared: usize,
+}
+
+/// Keys whose first byte is shared: a tree of tens of thousands of rows of them has leaves whose halves gain a byte
+/// of prefix, as one of millions does.
+const SHARING_ONE: fn(usize) -> Keys = |len| Keys { len, shared: 1 };
+
+/// The key numbered `n`: the bytes all share, then ones that differ from key to key in no order to the eighth, then
+/// a filler.
+fn key(n: u64, keys: Keys) -> Vec<u8> {
     let mixed = n.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29) ^ 0x5851_F42D_4C95_7F2D;
-    // A first byte every key shares, so that a tree of tens of thousands of rows has leaves whose halves gain a
-    // byte of prefix as one of millions does.
-    let mut key = vec![b'k'];
-    key.extend(&mixed.to_be_bytes()[..7]);
-    key.extend((0..len - 8).map(|at| b'a' + (at % 26) as u8));
+    let mut key = vec![b'k'; keys.shared];
+    key.extend(&mixed.to_be_bytes()[..8 - keys.shared]);
+    key.extend((0..keys.len - 8).map(|at| b'a' + (at % 26) as u8));
     key
 }
 
@@ -82,9 +91,15 @@ fn path(db: &Db<Sim>) -> usize {
     shape(db).len() + usize::from(root.height)
 }
 
-/// What a commit wrote of the tree: each leaf and branch, and whether it is under half a page, the tree's root
+/// A leaf or branch a commit wrote: whether it is a branch, and whether it is under half a page, the tree's root
 /// and the catalog's pages aside, which may be.
-fn tree_pages(db: &mut Db<Sim>, write: impl FnOnce(&mut Db<Sim>)) -> Vec<bool> {
+struct Wrote {
+    branch: bool,
+    small: bool,
+}
+
+/// What a commit of `write` wrote of the tree.
+fn tree_pages(db: &mut Db<Sim>, write: impl FnOnce(&mut Db<Sim>)) -> Vec<Wrote> {
     db.store_mut().file_mut().forget_log();
     db.begin().expect("it begins");
     write(db);
@@ -103,7 +118,8 @@ fn tree_pages(db: &mut Db<Sim>, write: impl FnOnce(&mut Db<Sim>)) -> Vec<bool> {
         let Asked::Write { at, bytes } = asked else { continue };
         for (nth, one) in bytes.chunks(PAGE).enumerate() {
             let number = at / PAGE as u64 + nth as u64;
-            let used = match page::Header::read(one).map(|header| header.kind) {
+            let kind = page::Header::read(one).map(|header| header.kind);
+            let used = match kind {
                 Ok(Kind::Leaf) => {
                     let leaf = Leaf::open(one).expect("it is a leaf");
                     18 + leaf.prefix().len() + leaf.cells().map(|cell| cell.expect("a cell").bytes()).sum::<usize>()
@@ -115,14 +131,15 @@ fn tree_pages(db: &mut Db<Sim>, write: impl FnOnce(&mut Db<Sim>)) -> Vec<bool> {
                 }
                 _ => continue,
             };
-            wrote.push(number != root && number != catalog && used < PAGE / 2);
+            let small = number != root && number != catalog && used < PAGE / 2;
+            wrote.push(Wrote { branch: kind == Ok(Kind::Branch), small });
         }
     }
     wrote
 }
 
-/// A tree of `count` rows of keys of `key_len` bytes and values of 32, put in no order, a thousand to a commit.
-fn made(count: u64, key_len: usize, as_before: bool) -> Db<Sim> {
+/// A tree of `count` rows of `keys` and values of 32 bytes, put in no order, a thousand to a commit.
+fn made(count: u64, keys: Keys, as_before: bool) -> Db<Sim> {
     let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
     if as_before {
         db.join_as_before();
@@ -133,59 +150,82 @@ fn made(count: u64, key_len: usize, as_before: bool) -> Db<Sim> {
     for from in (0..count).step_by(1000) {
         db.begin().expect("it begins");
         for n in from..(from + 1000).min(count) {
-            db.put(TREE, &key(n, key_len), &value(n, 32)).expect("it is put");
+            db.put(TREE, &key(n, keys), &value(n, 32)).expect("it is put");
         }
         db.commit().expect("it is committed");
     }
     db
 }
 
-/// How many rows the trees of the counts below are made of: three levels at every key length, at 4 KiB.
-const ROWS: u64 = 30_000;
+/// Settled trees of three levels at 4 KiB in which the old rule's waste comes back at every touch: in the first
+/// three at branches, in the last three at leaves. Which trees have it was found by trying sizes and keys: a node
+/// left under half by the cut that made it is in some and not others.
+const SETTLED: [(u64, Keys); 6] = [
+    (20_000, Keys { len: 8, shared: 0 }),
+    (20_000, Keys { len: 32, shared: 0 }),
+    (20_000, Keys { len: 64, shared: 0 }),
+    (30_000, Keys { len: 8, shared: 1 }),
+    (30_000, Keys { len: 16, shared: 1 }),
+    (30_000, Keys { len: 64, shared: 1 }),
+];
 /// How many commits of one key a pass is, and how many passes of the same keys are counted.
 const ONE_KEY: u64 = 1000;
 const PASSES: usize = 5;
 
 /// A commit of one key over a settled tree writes past its path only to even out what was left small, once: the
 /// same thousand commits made five times write past their paths no more often each time, and the last time not
-/// at all, at keys of 8, 16 and 64 bytes. And a commit that writes past its path leaves nothing it wrote small,
-/// which is what tells evening out from writing the same two pages again. By the old rule the last time still
-/// writes past, and leaves what it wrote small: the waste came back at every touch.
+/// at all. And a commit that writes past its path leaves nothing it wrote small, which is what tells evening out
+/// from writing the same two pages again. By the old rule the last time still writes past, at leaves and at
+/// branches, and leaves what it wrote small: the waste came back at every touch.
 #[test]
 fn a_commit_of_one_key_writes_past_its_path_only_to_even_out_what_was_small() {
-    for key_len in [8, 16, 64] {
+    let mut at_branches = 0;
+    let mut at_leaves = 0;
+    for (rows, keys) in SETTLED {
         let mut passes = [[0u64; PASSES]; 2];
         let mut left_small = [0u64; 2];
         for (as_before, rule) in [false, true].into_iter().enumerate() {
-            let mut db = made(ROWS, key_len, rule);
+            let mut db = made(rows, keys, rule);
             for pass in 0..PASSES {
                 for round in 0..ONE_KEY {
-                    let n = (ROWS / 3 + round * 7) % ROWS;
+                    let n = (rows / 3 + round * 7) % rows;
                     let wrote = tree_pages(&mut db, |db| {
-                        db.put(TREE, &key(n, key_len), &value(round + pass as u64, 32)).expect("it is put");
+                        db.put(TREE, &key(n, keys), &value(round + pass as u64, 32)).expect("it is put");
                     });
                     let path = path(&db);
+                    let branches = shape(&db).len() - 1;
                     assert!(
                         wrote.len() >= path,
-                        "{key_len}: a commit of one key wrote {} for a path of {path}",
+                        "{keys:?}: a commit of one key wrote {} for a path of {path}",
                         wrote.len()
                     );
                     if wrote.len() > path {
                         passes[as_before][pass] += 1;
-                        left_small[as_before] += u64::from(wrote.iter().any(|small| *small));
+                        left_small[as_before] += u64::from(wrote.iter().any(|one| one.small));
+                        if as_before == 1 && pass == PASSES - 1 {
+                            if wrote.iter().filter(|one| one.branch).count() > branches {
+                                at_branches += 1;
+                            } else {
+                                at_leaves += 1;
+                            }
+                        }
                     }
                 }
             }
         }
         let [now, before] = passes;
         eprintln!(
-            "keys of {key_len}: commits past their path in each pass {now:?}, by the old rule {before:?}; left small {left_small:?}"
+            "{rows} rows of {keys:?}: commits past their path in each pass {now:?}, by the old rule {before:?}; left small {left_small:?}"
         );
-        assert!(now.windows(2).all(|two| two[1] <= two[0]), "keys of {key_len}: {now:?} rose");
-        assert_eq!(now[PASSES - 1], 0, "keys of {key_len}: the last pass wrote past its path");
-        assert_eq!(left_small[0], 0, "keys of {key_len}: a commit past its path left what it wrote small");
-        assert!(before[PASSES - 1] > 0 && left_small[1] > 0, "keys of {key_len}: the old rule's waste was not seen");
+        assert!(now.windows(2).all(|two| two[1] <= two[0]), "{keys:?}: {now:?} rose");
+        assert_eq!(now[PASSES - 1], 0, "{keys:?}: the last pass wrote past its path");
+        assert_eq!(left_small[0], 0, "{keys:?}: a commit past its path left what it wrote small");
+        assert!(before[PASSES - 1] > 0 && left_small[1] > 0, "{keys:?}: the old rule's waste was not seen");
     }
+    eprintln!(
+        "by the old rule the last passes wrote past their paths at branches {at_branches} times, at leaves only {at_leaves}"
+    );
+    assert!(at_branches > 0 && at_leaves > 0, "the old rule's waste was not seen at both");
 }
 
 /// What the change of rule does to a tree's shape, over seeded writes of values of many sizes with deletes among
@@ -198,7 +238,7 @@ fn a_tree_is_no_larger_than_by_the_old_rule() {
     let (mut differed, mut commits, mut pages) = (0, 0, [0usize; 2]);
     for seed in 1..=4u64 {
         let mut drawn = Drawn(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let mut dbs = [false, true].map(|as_before| made(4000, 16, as_before));
+        let mut dbs = [false, true].map(|as_before| made(4000, SHARING_ONE(16), as_before));
         for _ in 0..300 {
             let ops: Vec<(u64, Option<usize>)> = (0..1 + drawn.below(20))
                 .map(|_| {
@@ -212,10 +252,10 @@ fn a_tree_is_no_larger_than_by_the_old_rule() {
                 for (n, len) in &ops {
                     match len {
                         Some(len) => {
-                            db.put(TREE, &key(*n, 16), &value(*n, *len)).expect("it is put");
+                            db.put(TREE, &key(*n, SHARING_ONE(16)), &value(*n, *len)).expect("it is put");
                         }
                         None => {
-                            db.delete(TREE, &key(*n, 16)).expect("it is deleted");
+                            db.delete(TREE, &key(*n, SHARING_ONE(16))).expect("it is deleted");
                         }
                     }
                 }
@@ -243,12 +283,12 @@ fn a_tree_is_no_larger_than_by_the_old_rule() {
 #[test]
 fn a_tree_that_only_shrinks_is_no_larger_than_by_the_old_rule() {
     for key_len in [16, 64] {
-        let mut dbs = [false, true].map(|as_before| made(ROWS, key_len, as_before));
-        for from in (0..ROWS).step_by(200) {
+        let mut dbs = [false, true].map(|as_before| made(30_000, SHARING_ONE(key_len), as_before));
+        for from in (0..30_000).step_by(200) {
             for db in &mut dbs {
                 db.begin().expect("it begins");
-                for n in (from..(from + 200).min(ROWS)).step_by(2) {
-                    db.delete(TREE, &key(n, key_len)).expect("it is deleted");
+                for n in (from..(from + 200).min(30_000)).step_by(2) {
+                    db.delete(TREE, &key(n, SHARING_ONE(key_len))).expect("it is deleted");
                 }
                 db.commit().expect("it is committed");
             }

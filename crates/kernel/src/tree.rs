@@ -41,8 +41,7 @@
 //!
 //! **How full a page is.** What needs more than one page is cut so that its last two are as full as each other,
 //! and what a write leaves under half a page is joined, when the commit is made, to the node before it under
-//! the same branch, unless the two, cut as the write cuts them, would be cut back where they meet or no more evenly.
-//! The end of a tree is filled and left alone, so rows put in order fill their pages.
+//! the same branch, unless the two, cut as the write cuts them, would be cut back where they meet. The end of a tree is filled and left alone, so rows put in order fill their pages.
 //!
 //! **A mark is the write's trees as they were.** A node in memory is shared, and copied only where it is
 //! changed, so a mark shares every node with the write until the write changes it: setting one costs a count for
@@ -1015,14 +1014,6 @@ fn branch_cuts<'k>(count: usize, key: impl Fn(usize) -> &'k [u8], wide: usize, s
         evened(&mut cuts, entry, shared, fit);
     }
     cuts
-}
-
-/// Whether things of `sizes` split after the first `at` are as even, in bytes either side, as split after the first
-/// `cut`: a join that would only move the split to `cut` makes nothing more even.
-fn as_even(sizes: impl Iterator<Item = usize> + Clone, at: usize, cut: usize) -> bool {
-    let all: usize = sizes.clone().sum();
-    let apart = |split: usize| (2 * sizes.clone().take(split).sum::<usize>()).abs_diff(all);
-    apart(at) <= apart(cut)
 }
 
 /// Cut the things of the last two pages again so that the two are as full as each other, if they then fit.
@@ -4067,9 +4058,8 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
-    /// Whether two nodes side by side, joined and cut as the write cuts them, are cut where they meet, or where they
-    /// meet is as even as the cut, each fitting a page: so a join of them would read one and write both again for
-    /// the same two pages, or for two no more even than they are. `fences` are the separators their parent
+    /// Whether two nodes side by side, joined and cut as the write cuts them, are cut where they meet: so a join of
+    /// them would read one, and write both again, for the same two pages. `fences` are the separators their parent
     /// has for each, the first of which the two would have together, and `last` whether they would end the tree.
     ///
     /// Of two leaves that is so exactly: the rows each would hold are the rows each holds. Of two branches it is
@@ -4080,13 +4070,7 @@ impl<F: File> Db<F> {
         match both {
             [Node::Leaf(rows, _), Node::Leaf(more, _)] => {
                 let joined: Vec<Row> = rows.iter().chain(more.iter()).cloned().collect();
-                let [_, (cut, _, _)] = leaf_cuts(&joined, size, last)[..] else { return false };
-                let limits = Limits::of(size);
-                let prefix = common(&joined[0].0, &joined[joined.len() - 1].0).min(limits.prefix);
-                let cell = |row: &Row| 7 + sizes(&row.0, Some(&row.1), prefix, limits);
-                let fits = |rows: &[Row]| leaf_cuts(rows, size, false).len() == 1;
-                cut == rows.len()
-                    || (!last && fits(rows) && fits(more) && as_even(joined.iter().map(cell), rows.len(), cut))
+                matches!(leaf_cuts(&joined, size, last)[..], [_, (cut, _, _)] if cut == rows.len())
             }
             [Node::Branch(under, _), Node::Branch(more, _)] => {
                 let small = |child: &Node| (1..size / 2).contains(&weight(child, size, wide));
@@ -4111,16 +4095,7 @@ impl<F: File> Db<F> {
                             .map(|(at, (key, _))| if at == 0 { fences.1.as_slice() } else { key.as_slice() }),
                     )
                     .collect();
-                let [_, (cut, _, _)] = branch_cuts(keys.len(), |at| keys[at], wide, size, last)[..] else {
-                    return false;
-                };
-                let limits = Limits::of(size);
-                let prefix = common(keys[0], keys[keys.len() - 1]).min(limits.prefix);
-                let entry = |key: &&[u8]| 5 + Child::BYTES + wide + sizes(key, None, prefix, limits);
-                let fits = |keys: &[&[u8]]| branch_cuts(keys.len(), |at| keys[at], wide, size, false).len() == 1;
-                let (ones, others) = keys.split_at(one.len());
-                cut == one.len()
-                    || (!last && fits(ones) && fits(others) && as_even(keys.iter().map(entry), one.len(), cut))
+                matches!(branch_cuts(keys.len(), |at| keys[at], wide, size, last)[..], [_, (cut, _, _)] if cut == one.len())
             }
             _ => false,
         }
