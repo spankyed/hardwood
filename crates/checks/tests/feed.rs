@@ -339,7 +339,7 @@ impl Lossy {
 }
 
 /// The most times a consumer reads on before it is at the newest, and not for ever if reading never ends: each time
-/// it is refused (at most 8) or goes on past at least one commit, and the most any catch-up here takes is 5.
+/// it is refused (at most 8) or goes on past at least one commit, and the most any catch-up here takes is 4.
 const LOOKS: u32 = 64;
 
 /// Whether a commit's ranges name a key put into `t`, which only the writer does.
