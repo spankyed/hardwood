@@ -787,6 +787,23 @@ pub struct Db<F: File> {
     brought: usize,
     /// Whether a sync of what a load inside a write filled failed, and no one has been told ([`Db::sync_failed`]).
     sync_failed: bool,
+    /// What the count of a commit's pages from its cuts was held to: [`Wholes`].
+    #[cfg(debug_assertions)]
+    wholes: Wholes,
+}
+
+/// What a build with debug assertions held the count of each commit's pages from its cuts to: the count of every
+/// page built whole, which reads only what is in memory. It is for a check.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wholes {
+    /// Whether each commit is counted whole too.
+    pub on: bool,
+    /// The commits whose two counts were compared.
+    pub compared: u64,
+    /// The commits whose whole count needed what only the file had, and so was not made.
+    pub skipped: u64,
 }
 
 /// Where a commit's pages go. They are counted first, since the smallest free extent that holds them all is
@@ -1057,6 +1074,8 @@ impl<F: File> Db<F> {
             abandoned: false,
             brought: 0,
             sync_failed: false,
+            #[cfg(debug_assertions)]
+            wholes: Wholes { on: true, compared: 0, skipped: 0 },
         })
     }
 
@@ -1087,6 +1106,8 @@ impl<F: File> Db<F> {
             abandoned: false,
             brought: 0,
             sync_failed: false,
+            #[cfg(debug_assertions)]
+            wholes: Wholes { on: true, compared: 0, skipped: 0 },
         })
     }
 
@@ -1094,6 +1115,28 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn store(&self) -> &Store<F> {
         &self.store
+    }
+
+    /// What each commit's count from its cuts was held to, so far.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn wholes(&self) -> Wholes {
+        self.wholes
+    }
+
+    /// Whether each commit is counted whole too, for a check that the build that checks itself asks the system
+    /// for what the build that does not asks, and no more.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn count_whole(&mut self, on: bool) {
+        self.wholes.on = on;
+    }
+
+    /// Keep no more than `keeps` pages in memory from now on, for a check that wants what is kept to run short.
+    #[doc(hidden)]
+    pub fn keep_pages(&mut self, keeps: usize) {
+        self.kept = Kept::new(keeps);
     }
 
     /// The page store, for a check to say what the system refuses next.
@@ -3702,7 +3745,11 @@ impl<F: File> Db<F> {
                     cells.push(Cell { key: key_part, value: value_part });
                     count += 1;
                     hash = hash.wrapping_add(value.lift(key));
-                    summary = summary.with(self.summary_of(layout, value)?);
+                    // What a value is summed to does not change how many pages there are, and a count reads nothing
+                    // for it.
+                    if !self.plan.counting {
+                        summary = summary.with(self.summary_of(layout, value)?);
+                    }
                 }
                 let mut writer =
                     leaf::Writer::new(&mut page, seq, &rows[from].0[..prefix]).map_err(|_| Malformed::OverLimit)?;
@@ -4164,18 +4211,27 @@ impl<F: File> Db<F> {
         let counted = self.build(write);
         let Plan { count: singles, values, .. } = core::mem::take(&mut self.plan);
         let (_, _, catalog) = counted?;
+        // The count the one from the cuts is held to: every page built whole and counted. It is a check, and looks
+        // without acting: it runs with the store kept quiet, so it asks the system for nothing and moves nothing of
+        // what is kept, and a commit it would need the file for is not compared.
         #[cfg(debug_assertions)]
-        {
+        if self.wholes.on {
+            let quiet = self.store.quiet();
             self.plan = Plan { counting: true, whole: true, ..Plan::default() };
-            // What it is refused is the commit's: it calls what the count from the cuts did not, as the count before
-            // it did, and a refusal let go of here would be a commit answered under a refused call.
             let built = self.build(write);
             let Plan { count, values: mut whole, .. } = core::mem::take(&mut self.plan);
-            built?;
-            let mut cut = values.clone();
-            cut.sort_unstable();
-            whole.sort_unstable();
-            assert_eq!((singles, cut), (count, whole), "pages counted from their cuts are those built");
+            drop(quiet);
+            match built {
+                Ok(_) => {
+                    let mut cut = values.clone();
+                    cut.sort_unstable();
+                    whole.sort_unstable();
+                    assert_eq!((singles, cut), (count, whole), "pages counted from their cuts are those built");
+                    self.wholes.compared += 1;
+                }
+                Err(Error::Store(store::Error::Quiet)) => self.wholes.skipped += 1,
+                Err(other) => panic!("the whole count is refused only for what the file has: {other:?}"),
+            }
         }
         let Left { freed, dropped, live } = self.left(write, &catalog)?;
         // What it linked and then took away, put over or dropped is free at once: nothing ever read it.
