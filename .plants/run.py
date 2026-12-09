@@ -28,8 +28,29 @@ def swap(p,a,b):
 name, p, a, b = plants[int(sys.argv[1])]
 swap(p, a, b)
 print(f"plant {sys.argv[1]}: {name}", flush=True)
-r = subprocess.run(['cargo', 'test', '-p', 'hardwood-kernel', '--no-fail-fast'], capture_output=True, text=True)
-out = r.stdout + r.stderr
+import resource, time
+build = subprocess.run(['cargo', 'test', '-p', 'hardwood-kernel', '--no-run'], capture_output=True, text=True)
+print(build.stderr[-2000:], flush=True)
+def capped():
+    # 6 GiB of address space and 25 minutes of CPU for the whole run: a test that runs away fails here, named.
+    resource.setrlimit(resource.RLIMIT_AS, (6 << 30, 6 << 30))
+    resource.setrlimit(resource.RLIMIT_CPU, (1500, 1500))
+started = time.time()
+proc = subprocess.Popen(['cargo', 'test', '-p', 'hardwood-kernel', '--no-fail-fast', '--', '--test-threads', '1'],
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=capped)
+lines = []
+for line in proc.stdout:
+    lines.append(line)
+    if line.startswith('test ') or line.startswith('     Running') or 'panicked' in line:
+        print(f'{time.time() - started:7.1f}s {line.rstrip()[:200]}', flush=True)
+    if time.time() - started > 2400:
+        print('STOPPED after 40 minutes, at the line above', flush=True)
+        proc.kill()
+        break
+proc.wait()
+class R: pass
+r = R(); r.returncode = proc.returncode
+out = ''.join(lines)
 failed = sorted({l.split()[1] for l in out.splitlines() if l.startswith('test ') and l.rstrip().endswith('FAILED')})
 state = 'KILLED' if r.returncode != 0 else 'SURVIVED'
 if 'error[' in out or 'error: could not compile' in out:
