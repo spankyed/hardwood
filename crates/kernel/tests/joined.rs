@@ -278,8 +278,8 @@ fn a_tree_is_no_larger_than_by_the_old_rule() {
 }
 
 /// A tree that only shrinks: every second key of one of 30,000 rows deleted, a hundred to a commit. Its height and
-/// its pages, against the old rule's, are said, and held to no higher and at most two pages in a hundred more: a node
-/// left as even as a cut would make it is never less than about half full, so deletes leave no more behind.
+/// its pages, against the old rule's, are said, and held to no higher and at most two pages in a hundred more: what
+/// is left alone is two pages that are already as full as the cut makes them.
 #[test]
 fn a_tree_that_only_shrinks_is_no_larger_than_by_the_old_rule() {
     for key_len in [16, 64] {

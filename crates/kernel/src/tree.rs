@@ -915,6 +915,11 @@ fn holds_nothing(node: &Node) -> bool {
     }
 }
 
+/// The entries of a branch in memory that are written: an entry whose node holds nothing is not.
+fn written(entries: &[(Bytes, Node)]) -> impl DoubleEndedIterator<Item = &(Bytes, Node)> {
+    entries.iter().filter(|(_, child)| !holds_nothing(child))
+}
+
 /// How many bytes of a page a node in memory would take if it were one page, by what it holds itself.
 fn weight(node: &Node, size: usize, wide: usize) -> usize {
     let limits = Limits::of(size);
@@ -928,13 +933,12 @@ fn weight(node: &Node, size: usize, wide: usize) -> usize {
             18 + prefix + rows.iter().map(cell).sum::<usize>()
         }
         Node::Branch(entries, _) => {
-            // An entry whose node holds nothing is not written, so a branch of such entries is nothing: it
-            // is not small, and nothing beside it is read to be joined to it.
-            let written = || entries.iter().filter(|(_, child)| !holds_nothing(child));
-            let (Some(first), Some(last)) = (written().next(), written().next_back()) else { return 0 };
+            // A branch of entries none of which is written is nothing: it is not small, and nothing beside it
+            // is read to be joined to it.
+            let (Some(first), Some(last)) = (written(entries).next(), written(entries).next_back()) else { return 0 };
             let prefix = shared(&first.0, &last.0);
             let entry = |(key, _): &(Bytes, Node)| 5 + Child::BYTES + wide + sizes(key, None, prefix, limits);
-            20 + prefix + written().map(entry).sum::<usize>()
+            20 + prefix + written(entries).map(entry).sum::<usize>()
         }
     }
 }
@@ -4072,30 +4076,19 @@ impl<F: File> Db<F> {
                 let joined: Vec<Row> = rows.iter().chain(more.iter()).cloned().collect();
                 matches!(leaf_cuts(&joined, size, last)[..], [_, (cut, _, _)] if cut == rows.len())
             }
-            [Node::Branch(under, _), Node::Branch(more, _)] => {
-                let small = |child: &Node| (1..size / 2).contains(&weight(child, size, wide));
-                let written = |entries: &[(Bytes, Node)]| -> Vec<(Bytes, Node)> {
-                    entries.iter().filter(|(_, child)| !holds_nothing(child)).cloned().collect()
-                };
-                let (one, other) = (written(under), written(more));
-                if one.last().is_some_and(|(_, child)| small(child))
-                    || other.first().is_some_and(|(_, child)| small(child))
-                {
-                    return false;
-                }
-                // The first of each is a fence: the separator its parent has for it.
-                let keys: Vec<&[u8]> = one
-                    .iter()
+            [Node::Branch(one, _), Node::Branch(other, _)] => {
+                // The first of each is written under its fence: the separator its parent has for it.
+                let keys: Vec<&[u8]> = written(one)
                     .enumerate()
                     .map(|(at, (key, _))| if at == 0 { fences.0.as_slice() } else { key.as_slice() })
                     .chain(
-                        other
-                            .iter()
+                        written(other)
                             .enumerate()
                             .map(|(at, (key, _))| if at == 0 { fences.1.as_slice() } else { key.as_slice() }),
                     )
                     .collect();
-                matches!(branch_cuts(keys.len(), |at| keys[at], wide, size, last)[..], [_, (cut, _, _)] if cut == one.len())
+                let one = written(one).count();
+                matches!(branch_cuts(keys.len(), |at| keys[at], wide, size, last)[..], [_, (cut, _, _)] if cut == one)
             }
             _ => false,
         }
