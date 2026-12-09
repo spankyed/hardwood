@@ -4,6 +4,7 @@
 //! while it held its turn, ending the session before its record; and a dead writer's plant mended with what it names
 //! held out.
 
+mod chain;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
@@ -142,7 +143,8 @@ fn what_a_write_took_for_its_loads_and_planted_none_of_is_free_once_it_ends() {
         }
         let free = free(&mut one);
         let space = one.tree().space_of(At::Newest).expect("it is there").expect("it has one");
-        named.push((space.page.get(), space.len.div_ceil(u64::from(PAGE))));
+        let file = machine.bytes(Name::Data).expect("it is there");
+        named.extend(chain::pages(&file, space, u64::from(PAGE)).into_iter().map(|(page, _)| (page, 1)));
         assert!(named.iter().all(|extent| none_free(&free, *extent)), "{how}: what it planted is the tree's");
         let pages = taken.iter().flat_map(|&(first, pages)| first..first + pages);
         let rest: Vec<u64> = pages.filter(|page| !named.iter().any(|(at, n)| (*at..at + n).contains(page))).collect();

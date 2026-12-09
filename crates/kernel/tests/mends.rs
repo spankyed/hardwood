@@ -3,6 +3,7 @@
 //! checkpoints a recovery may start from are whole.
 
 mod between;
+mod chain;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -12,7 +13,7 @@ use hardwood_kernel::commit::{Hold, Reader};
 use hardwood_kernel::journal::LEAST;
 use hardwood_kernel::system::System;
 use hardwood_kernel::tree::At;
-use hardwood_sim::machine::{Machine, Process};
+use hardwood_sim::machine::{Machine, Name, Process};
 use hardwood_sim::schedule::{self, Deaths, Part};
 
 use crate::between::between;
@@ -48,13 +49,14 @@ fn whole(reader: &mut Reader<Process>, said: &str) -> (Seq, u8) {
     (reader.seq(), with)
 }
 
-/// The pages a commit is found by: its catalog's root, and where what it says of the space is. The copy in use's.
-fn found_by<S: System>(hold: &Hold<S>) -> Vec<u64> {
+/// The pages a commit is found by: its catalog's root, and the chain that says its space. The copy in use's.
+fn found_by(machine: &Machine, hold: &Hold<Process>) -> Vec<u64> {
     let lock = hold.lock_file();
     let words = lock.words(lock.state().in_use);
-    let space = words.space.map(|space| (space.page.get(), space.len.div_ceil(u64::from(PAGE))));
-    let root = words.catalog.map(|(child, _)| (child.page.get(), 1));
-    [space, root].into_iter().flatten().flat_map(|(first, pages)| first..first + pages).collect()
+    let file = machine.bytes(Name::Data).expect("it is there");
+    let space = words.space.map(|space| chain::pages(&file, space, u64::from(PAGE)));
+    let root = words.catalog.map(|(child, _)| child.page.get());
+    space.into_iter().flatten().map(|(page, _)| page).chain(root).collect()
 }
 
 /// That no page of `pages` is free to a writer.
@@ -139,11 +141,12 @@ fn readers_read_whole_what_they_read_while_a_dead_writer_s_commit_is_mended() {
                 let process = between::process(&machine);
                 let me = process.me();
                 let mut mends = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+                let seen = machine.clone();
                 let more = between(
                     me,
                     at,
                     move || {
-                        let found = found_by(&other);
+                        let found = found_by(&seen, &other);
                         let reader = other.read().expect("it reads");
                         // Of the commit the copy in use is of, unless it was published as it started.
                         let lock = other.lock_file();
@@ -230,11 +233,12 @@ fn readers_read_whole_what_they_read_while_an_epoch_is_begun() {
             let read_by: Rc<RefCell<Vec<u64>>> = Rc::default();
             let noted = Rc::clone(&read_by);
             let mut reads = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
+            let seen = machine.clone();
             let more = between(
                 me,
                 at,
                 move || {
-                    let found = found_by(&reads);
+                    let found = found_by(&seen, &reads);
                     let reader = reads.read().expect("it reads");
                     let lock = reads.lock_file();
                     if lock.words(lock.state().in_use).committed == reader.held() {

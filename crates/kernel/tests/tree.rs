@@ -1,6 +1,7 @@
 //! The tree over the simulated file, against an ordered map: what is read is what was put, at every commit and
 //! in the write that is open, through leaves and branches that split.
 
+mod chain;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
@@ -999,7 +1000,8 @@ fn what_is_written_again_is_what_is_not_vouched_for_and_nothing_else() {
         commits.push((db.seq(At::Newest).expect("it is read"), written(&db)));
     }
     let space = db.space_of(At::Newest).expect("it is read").expect("the newest commit says what is free");
-    let space: BTreeSet<u64> = (space.page.get()..space.page.get() + space.len.div_ceil(4096)).collect();
+    let space: BTreeSet<u64> =
+        chain::pages(db.store().file().bytes(), space, 4096).into_iter().map(|(page, _)| page).collect();
     let again = |db: &mut Db<Sim>, to: Seq| {
         db.store_mut().file_mut().forget_log();
         db.write_again(Seq::NONE, to).expect("it is written again");
