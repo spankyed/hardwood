@@ -40,10 +40,12 @@ Every piece below is worked the same way. Do the steps in order and do not skip 
    checkpoint's release with the rest; and a run drawn from a seed beside it that asserts it reached what the
    piece names as hard (a commit refused, a mark rolled back, a tree dropped, the chain begun again). Where the
    kernel cannot say it of itself, it is a check in `crates/checks`. The old function is kept for that and called
-   nowhere else. Such an assert reads memory only. Where the old computation would ask the system (read a page,
-   measure a file), the assert does not compare there, and the piece says how often that is: a debug build that
-   asks the system what the built one does not is another program, and it is the debug build that every
-   simulation and every check of a death runs.
+   nowhere else. Such an assert reads memory only, and changes none of it: no cache's order or contents move
+   for it. Where the old computation would ask the system (read a page, measure a file), the assert does not
+   compare there, and the piece says how often that is: a debug build that asks the system what the built one
+   does not, or keeps other pages than it keeps, is another program, and it is the debug build that every
+   simulation and every check of a death runs. The piece's check of this is one drive run with the assert on
+   and with it off, giving the same calls to the system in the same order.
 4. **Write the check that closes the piece before the code, and see it fail on master.** Each piece names its
    claim. The check carries `// holds: <claim>` above it, in the directory that is its kind of evidence
    ([repository.md](repository.md)), and `cargo xtask claims --write` then moves the claim to held in claims.md. A
