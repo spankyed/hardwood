@@ -32,8 +32,10 @@
 //! What is not a rule but is held: a live reader never reads past the end of the file, since a cut takes only free
 //! pages and a page a live holder reaches waits, and is never free.
 //!
-//! A page's checksum here is its commit, so no two writes share one. In the code a parent names both a child's checksum
-//! and its stamp, the commit that wrote it, and belief is keyed on the two: that is what makes it so there.
+//! A page's checksum here is its commit, so no two writes share one. In the code a parent's entry for a child
+//! (`Child`) names the child's checksum and its stamp, the commit that wrote it, and R1 keys belief on the two: that
+//! is what makes it so there. Keyed on the checksum alone, a page written wrong at a place used again would be spared
+//! its sum once in 2^32 times.
 //!
 //! The model: a tree of one page, each commit writing it anew at a free place or one past the end of the file, as a
 //! write that may be seen part-way, and that may be written wrong (its header right, its body not); a place freed once
