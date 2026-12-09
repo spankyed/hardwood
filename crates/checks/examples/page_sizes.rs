@@ -46,8 +46,8 @@ fn value(n: u64, len: usize) -> Vec<u8> {
     (0..len).map(|at| (n as usize + at) as u8).collect()
 }
 
-/// The simulated file, with the bytes the kernel has summed of it counted: every page it writes and every page it
-/// reads that it does not yet believe is held to its CRC32C, which the file takes.
+/// The simulated file, with the bytes the kernel asks it to sum counted: every page it reads that it does not yet
+/// believe is held to its CRC32C, which the file takes. A page written is sealed in the kernel, not here.
 struct Counting {
     sim: Sim,
     summed: Cell<u64>,
@@ -258,7 +258,7 @@ fn spill_pages(page: u32, len: usize) -> usize {
 
 fn main() {
     println!(
-        "| page | rows | key | height: counted, E2's | cold read: pages, bytes | kept: pages a read | commit of 1: writes, bytes, summed | commit of 100 spread: writes, bytes, summed | scan of 1000: pages | file bytes |"
+        "| page | rows | key | height: counted, E2's | cold read: pages, bytes | kept: pages a read | commit of 1: writes, bytes, summed on reads | commit of 100 spread: writes, bytes, summed on reads | scan of 1000: pages | file bytes |"
     );
     println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     for page in PAGES {
@@ -301,6 +301,6 @@ fn main() {
     }
     println!();
     println!(
-        "Bytes hashed are not counted: the tree's hashes are taken in the kernel, where no file sees them. Bytes summed are, as every CRC32C the store asks of the file."
+        "Bytes hashed are not counted: the tree's hashes are taken in the kernel, where no file sees them. Bytes summed are counted only as the file is asked for a CRC32C, which is when a page is read and checked (store.rs) or a root followed: a page written is sealed by `page::seal` and `page::checksum` in the kernel, so what a commit sums of what it writes is not in the column."
     );
 }
