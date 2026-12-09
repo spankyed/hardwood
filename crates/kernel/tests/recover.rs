@@ -3,6 +3,7 @@
 //! recovery starts from the newest checkpoint whose tree verifies, falls back to the one before, and refuses the
 //! database if neither does; and the next write begins the session's epoch where the history ended.
 
+mod chain;
 use std::collections::BTreeMap;
 
 use hardwood_format::file::Header;
@@ -173,13 +174,17 @@ fn a_newest_checkpoint_damaged_only_below_its_root_is_passed_over() {
     let last = *each.keys().last().expect("there are commits");
     let copy = hold.lock_file().words(hold.lock_file().state().in_use);
     let catalog = copy.catalog.expect("it has trees").0.page.get();
-    let space = copy.space.map(|spill| {
-        let first = spill.page.get();
-        first..first + spill.len.div_ceil(u64::from(PAGE))
-    });
-    let under: Vec<u64> = written_between(&at_first, &machine.bytes(Name::Data).expect("it is there"))
+    let file = machine.bytes(Name::Data).expect("it is there");
+    let space: Vec<u64> = copy
+        .space
+        .map(|spill| chain::pages(&file, spill, u64::from(PAGE)))
         .into_iter()
-        .filter(|page| *page != catalog && !space.as_ref().is_some_and(|space| space.contains(page)))
+        .flatten()
+        .map(|(page, _)| page)
+        .collect();
+    let under: Vec<u64> = written_between(&at_first, &file)
+        .into_iter()
+        .filter(|page| *page != catalog && !space.contains(page))
         .collect();
     assert!(!under.is_empty());
     let mut data = machine.process().data().expect("it is there");

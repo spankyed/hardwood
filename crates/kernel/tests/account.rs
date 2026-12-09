@@ -1,5 +1,7 @@
 //! Every page of the file accounted for, by a walk of the file that uses none of the kernel's own reading.
 
+mod chain;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
@@ -163,10 +165,10 @@ fn accounted(db: &Db<Sim>, holds: &BTreeMap<u64, u64>, said: &str) -> BTreeMap<u
         }
     };
     newest.keys().for_each(|&page| own(page, "reached from the newest commit"));
-    // What the newest commit says of the space is written in pages of its own, which it reaches.
+    // What the newest commit says of the space is written in a chain of pages, which it reaches.
     if let Some(space) = db.space_of(At::Newest).expect("the newest commit is there") {
-        let pages = space.len.div_ceil(db.store().page_size() as u64);
-        (space.page.get()..space.page.get() + pages).for_each(|page| own(page, "the newest commit's space"));
+        let chain = chain::pages(db.store().file().bytes(), space, db.store().page_size() as u64);
+        chain.into_iter().for_each(|(page, _)| own(page, "the newest commit's space"));
     }
     for (first, pages) in db.space().free() {
         (first..first + pages).for_each(|page| own(page, "free"));
@@ -432,7 +434,8 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
             same(&mut db, At::Held(handle), trees, &mut refusals, &format!("seed {seed}, at the end"));
         }
         // With every hold let go and nothing more dropped than a few commits read, nothing waits but what the
-        // newest commit stopped using, which the next frees: the space the commit before it wrote.
+        // newest commit stopped using, which the next frees: the chain of the space before it, where it began the
+        // chain again, and nothing where it did not.
         holds.keys().for_each(|&handle| db.let_go(handle).expect("it is held"));
         db.store_mut().file_mut().refuse_no_more();
         for _ in 0..200 {
@@ -448,7 +451,11 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
         let newest = u64::from_le_bytes(db.seq(At::Newest).expect("it is there").to_bytes());
         let waiting: Vec<_> = db.space().queued().collect();
         assert!(waiting.iter().all(|(commit, _)| *commit == newest), "seed {seed}: something still waits");
-        assert_eq!((waiting.len(), db.dropped().count()), (1, 0), "seed {seed}: something still waits");
+        assert_eq!(db.dropped().count(), 0, "seed {seed}: something still waits");
+        let space = db.space_of(At::Newest).expect("it is there").expect("it has one");
+        let chain = chain::pages(db.store().file().bytes(), space, PAGE as u64);
+        let began = chain.iter().all(|(_, stamp)| *stamp == db.seq(At::Newest).expect("it is there"));
+        assert!(began || waiting.is_empty(), "seed {seed}: what waits is not the chain before one begun again");
         assert!(!db.store().is_poisoned(), "seed {seed}");
         assert!(
             in_one > 20 && reused > 200 && let_go > 10,
@@ -602,10 +609,14 @@ fn a_page_that_gives_way_is_accounted_for_whoever_wrote_it() {
         let holds = BTreeMap::from([(handle, 2)]);
         accounted(&db, &holds, said);
         // Left as it was, the last branch is not read to be joined to a branch that holds nothing, and not
-        // written again to give way at once: the commit writes the catalog's page and what it says of the space,
-        // and no other.
+        // written again to give way at once: the commit writes the catalog's page and its pages of the chain, and
+        // no other.
         let wrote = db.store().file().asked(hardwood_sim::Call::Write).0 - written;
-        assert!(touched || wrote == 2, "{said}: the commit wrote {wrote} pages");
+        let space = db.space_of(At::Newest).expect("it is there").expect("it has one");
+        let newest = db.seq(At::Newest).expect("it is there");
+        let chain = chain::pages(db.store().file().bytes(), space, PAGE as u64);
+        let its_own = chain.iter().filter(|(_, stamp)| *stamp == newest).count();
+        assert!(touched || wrote == 1 + its_own, "{said}: the commit wrote {wrote} pages, {its_own} of the chain");
         let last = if touched { b"another".to_vec() } else { vec![29_999u32 as u8; 200] };
         assert_eq!(
             db.scan(At::Newest, b"t", &(Bound::Unbounded, Bound::Unbounded), false, 9),

@@ -75,6 +75,7 @@ use hardwood_format::{Malformed, PageNumber};
 
 use crate::space::{Extent, Space};
 
+mod chain;
 mod load;
 
 use crate::store::{self, Kept, Store};
@@ -764,7 +765,11 @@ pub struct Db<F: File> {
     space: Space,
     /// Subtrees a commit stopped using whole, which nothing has read since: the commit, the subtree's root as
     /// its parent said it, and its level. Their pages wait as the queue's do, and are put in it as they are read.
+    /// Its order is said in the chain: what stays keeps its place and what comes goes at the end, so it is only
+    /// pushed, popped from its end, kept in part or replaced whole, and a follower walks the subtrees as the writer did.
     dropped: Vec<(u64, Child, u8)>,
+    /// What the newest commit this process has the space of said of it, and the chain it said it in.
+    said: Option<chain::Said>,
     /// Where the commit being made is putting its pages.
     plan: Plan,
     /// How many times a read of what was dropped was put off.
@@ -1038,6 +1043,7 @@ impl<F: File> Db<F> {
             write: None,
             space: Space::new(),
             dropped: Vec::new(),
+            said: None,
             plan: Plan::default(),
             put_off: 0,
             floor: None,
@@ -1067,6 +1073,7 @@ impl<F: File> Db<F> {
             write: None,
             space: Space::new(),
             dropped: Vec::new(),
+            said: None,
             plan: Plan::default(),
             put_off: 0,
             floor: None,
@@ -1495,8 +1502,8 @@ impl<F: File> Db<F> {
                 self.brought += bytes.len();
                 Ok(Node::Branch(Rc::new(entries), Read::of(child)))
             }
-            (Kind::Leaf, _) | (Kind::Head, 2..) => Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
-            (Kind::Branch | Kind::Head, _) => Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
+            (Kind::Leaf, _) | (Kind::Head | Kind::Space, 2..) => Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
+            (Kind::Branch | Kind::Head | Kind::Space, _) => Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
         }
     }
 
@@ -1555,8 +1562,12 @@ impl<F: File> Db<F> {
                     child = branch.entry(past)?.child;
                     level -= 1;
                 }
-                (Kind::Leaf, _) | (Kind::Head, 2..) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
-                (Kind::Branch | Kind::Head, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
+                (Kind::Leaf, _) | (Kind::Head | Kind::Space, 2..) => {
+                    return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch)));
+                }
+                (Kind::Branch | Kind::Head | Kind::Space, _) => {
+                    return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf)));
+                }
             }
         }
     }
@@ -3074,11 +3085,8 @@ impl<F: File> Db<F> {
         self.verified(since, to)?;
         let commit = self.commits[self.commits.len() - 1];
         match commit.space {
-            Some(space) if commit.seq <= to => {
-                let bytes = self.spilled(&space)?;
-                Ok(self.store.write_spilled(space.page, &bytes)?)
-            }
-            _ => Ok(()),
+            Some(space) => self.write_space_again(space, since, to),
+            None => Ok(()),
         }
     }
 
@@ -3116,8 +3124,10 @@ impl<F: File> Db<F> {
                     children.push(entry.child);
                 }
             }
-            (Kind::Leaf, _) | (Kind::Head, 2..) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
-            (Kind::Branch | Kind::Head, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
+            (Kind::Leaf, _) | (Kind::Head | Kind::Space, 2..) => {
+                return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch)));
+            }
+            (Kind::Branch | Kind::Head | Kind::Space, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
         }
         let written = child.stamp <= again;
         if written {
@@ -3170,6 +3180,7 @@ impl<F: File> Db<F> {
             self.store.given_out(1)?;
             self.space = Space::new();
             self.dropped.clear();
+            self.said = None;
         }
         self.abandoned = false;
         let (catalog, height) = catalog.map_or((None, 0), |(child, height)| (Some(Under::new(child, &[])), height));
@@ -3411,8 +3422,10 @@ impl<F: File> Db<F> {
                     children.push(entry.child);
                 }
             }
-            (Kind::Leaf, _) | (Kind::Head, 2..) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
-            (Kind::Branch | Kind::Head, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
+            (Kind::Leaf, _) | (Kind::Head | Kind::Space, 2..) => {
+                return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch)));
+            }
+            (Kind::Branch | Kind::Head | Kind::Space, _) => return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
         }
         // Nothing is said to wait or to be free that is not a page of the file.
         let size = self.store.page_size() as u64;
@@ -4122,7 +4135,6 @@ impl<F: File> Db<F> {
             }
         };
         let number = key(write.seq);
-        let before = self.commits[self.commits.len() - 1];
         plan.runs.into_iter().chain(plan.kept).chain(plan.unused).for_each(|run| self.space.give(run));
         freed
             .into_iter()
@@ -4135,15 +4147,10 @@ impl<F: File> Db<F> {
         write.spilled.iter().filter(|page| !live.contains(page)).for_each(|page| self.space.give((*page, 1)));
         unnamed(write, size).into_iter().for_each(|extent| self.space.give(extent));
         self.dropped.extend(dropped.into_iter().map(|(child, level)| (number, child, level)));
-        // What the commit before said of the space is no longer what is so: its pages wait as any it stopped using.
-        if let Some(was) = before.space {
-            let size = self.store.page_size() as u64;
-            self.space.queue(number, (was.page.get(), was.len.div_ceil(size)));
-        }
         // What is read of what was dropped waits under the commit that dropped it, which may be one nothing holds.
         self.walk_dropped();
         self.reclaim_before(newest);
-        let written = match self.write_space() {
+        let written = match self.write_space(write.seq, number) {
             Ok(written) => written,
             Err(refused) => {
                 // Nothing the commit wrote is reached, and what it dropped is not dropped. `Db::commit_of` puts the
@@ -4171,30 +4178,6 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
-    /// Write what is now so of the file's space, after everything else the commit wrote. It is given its pages
-    /// first, as many as it needs as the space is before it takes them, from the smallest free extent that holds
-    /// them or else the end of the file: taking them only shortens an extent or uses one up, so it then needs no
-    /// more, and what it says is so with its own pages taken. The rest of its last page is zeros.
-    fn write_space(&mut self) -> Result<Spill, Error> {
-        let size = self.store.page_size() as u64;
-        let most =
-            hardwood_format::space::bytes(self.space.most_free(), self.space.queued().count(), self.dropped.len());
-        let pages = (most as u64).div_ceil(size);
-        let first = match self.space.take(pages) {
-            Some(first) => first,
-            None => self.store.take(pages)?.get(),
-        };
-        // What is leased is free by what a commit says: its lease is all that keeps it, and may end with no link.
-        let free = self.space.free_and_out();
-        let mut waiting: Vec<(u64, Extent)> = self.space.queued().collect();
-        waiting.sort_unstable();
-        let mut bytes = vec![0; (pages * size) as usize];
-        hardwood_format::space::write(&mut bytes, self.store.end(), &free, &waiting, &self.dropped);
-        let page = PageNumber::new(first).ok_or(FULL)?;
-        self.store.write_spilled(page, &bytes)?;
-        Ok(Spill { len: pages * size, page, hash: Blake3::of(&bytes), head: false })
-    }
-
     /// Where a commit's free space is written: none for the database before anything was committed.
     ///
     /// # Errors
@@ -4202,43 +4185,6 @@ impl<F: File> Db<F> {
     /// [`Error::NoWrite`] and [`Error::NoSuchHold`].
     pub fn space_of(&self, at: At) -> Result<Option<Spill>, Error> {
         Ok(self.commit_at(at)?.space)
-    }
-
-    /// Have the file's space be what a commit wrote of it: its free extents, what waits, what was dropped and
-    /// not yet read, and how far pages have been given out. What a writer that did not make that commit has
-    /// before it builds on it.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::NotTheTree`] for bytes that are not what their hash says or not a file's space, and what the
-    /// page store refuses. The space is then as it was.
-    pub fn adopt_space(&mut self, spill: Spill) -> Result<(), Error> {
-        // It is past the end this process knew of when another process wrote it there, and the end it says is in
-        // it: its own pages are given out first, to be read.
-        let end = self.store.end();
-        let pages = spill.len.div_ceil(self.store.page_size() as u64);
-        self.store.given_out(end.max(spill.page.get().saturating_add(pages)))?;
-        let bytes = match self.spilled(&spill) {
-            Ok(bytes) => bytes,
-            Err(refused) => {
-                self.store.given_out(end)?;
-                return Err(refused);
-            }
-        };
-        let read = match hardwood_format::space::read(&bytes) {
-            Ok(read) => read,
-            Err(why) => {
-                self.store.given_out(end)?;
-                return Err(why.into());
-            }
-        };
-        let mut space = Space::new();
-        read.free().for_each(|extent| space.give(extent));
-        read.waiting().for_each(|(commit, extent)| space.queue(commit, extent));
-        self.store.given_out(read.end)?;
-        self.space = space;
-        self.dropped = read.dropped().collect();
-        Ok(())
     }
 
     /// Write the trees of a write and the catalog that names them, and say the catalog's root, how many levels

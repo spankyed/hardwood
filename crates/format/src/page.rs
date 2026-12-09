@@ -25,6 +25,8 @@ pub enum Kind {
     Branch,
     /// Where a value appended to lies ([`crate::head`]).
     Head,
+    /// What a commit changed of the file's space ([`crate::space`]).
+    Space,
 }
 
 impl Kind {
@@ -33,6 +35,7 @@ impl Kind {
             Kind::Leaf => 1,
             Kind::Branch => 2,
             Kind::Head => 3,
+            Kind::Space => 4,
         }
     }
 }
@@ -80,6 +83,7 @@ impl Header {
             1 => Kind::Leaf,
             2 => Kind::Branch,
             3 => Kind::Head,
+            4 => Kind::Space,
             other => return Err(Malformed::PageKind(other)),
         };
         if head[1] != 0 {
