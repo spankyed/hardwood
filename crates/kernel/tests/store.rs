@@ -697,3 +697,48 @@ fn a_page_read_from_the_file_is_held_to_the_sum_the_file_takes() {
     drop(wrong);
     assert_eq!(lent.sums.get(), 3);
 }
+
+/// What its parent would say of a page: the checksum it carries, and its stamp.
+fn named(bytes: &[u8]) -> Option<Expected> {
+    let header = page::Header::read(bytes).expect("a page has a header");
+    Some((u32::from_le_bytes(bytes[4..8].try_into().expect("four bytes")), header.stamp))
+}
+
+/// A page written is summed again when it is next read, even written as it was: what is believed is the file, and a
+/// write of the same page that went wrong would otherwise be answered unsummed to the read its parent names.
+#[test]
+fn a_page_written_is_summed_again_however_it_was_believed() {
+    let mut store = made();
+    store.take(1).expect("there is room");
+    let bytes = leaf(1, Seq::new(1, 2));
+    store.write(number(1), &bytes).expect("it was given out");
+    let read = |store: &Store<Sim>| store.page(&mut Kept::new(8), number(1), named(&bytes)).map(|page| page.to_vec());
+    assert_eq!(read(&store), Ok(bytes.clone()));
+    let before = store.pages_read();
+    store.write(number(1), &bytes).expect("it was given out");
+    // Written wrong: its header as it was, its body not.
+    let mut wrong = bytes.clone();
+    wrong[PAGE - 1] ^= 1;
+    store.file_mut().write(u64::from(PAGE as u32), &wrong).expect("it is written");
+    assert!(matches!(read(&store), Err(Error::Damaged { .. })), "a page written is held to its checksum again");
+    assert_eq!(store.pages_read(), before + 1);
+}
+
+/// A reading store answers a page the file no longer holds, cut short since its end was raised, as damage, which a
+/// reader's check after it decides, and poisons nothing.
+#[test]
+fn a_reading_store_answers_a_page_cut_off_the_file_as_damage_and_poisons_nothing() {
+    let mut store = made();
+    store.take(3).expect("there is room");
+    for page in 1..=3 {
+        store.write(number(page), &leaf(page, Seq::new(1, 2))).expect("it was given out");
+    }
+    let mut reading = Store::reading(store.file().clone()).expect("it is a database");
+    assert!(reading.is_reading());
+    assert!(reading.page(&mut Kept::new(8), number(3), None).is_ok());
+    reading.file_mut().cut(3 * u64::from(PAGE as u32)).expect("it is cut");
+    let cut = reading.page(&mut Kept::new(8), number(3), None).err();
+    assert_eq!(cut, Some(Error::Damaged { page: number(3), why: Malformed::OutOfPage }));
+    assert!(!reading.is_poisoned());
+    assert!(reading.page(&mut Kept::new(8), number(2), None).is_ok());
+}
