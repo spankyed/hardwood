@@ -630,3 +630,25 @@ fn a_database_s_header_says_whether_the_file_it_was_made_in_syncs() {
     Store::create(&mut lent, PAGE as u32, WHICH).expect("an empty file takes a database");
     assert_eq!(syncs(&lent.0), Ok(false), "lent, of a system that does not sync");
 }
+
+/// A store kept quiet is written nothing: a check that is to look and not act would otherwise act, and a build that
+/// checks itself would ask the system for more than one that does not.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "nothing is written to a store kept quiet")]
+fn nothing_is_written_to_a_store_kept_quiet() {
+    let mut store = made();
+    store.take(1).expect("there is room");
+    let _quiet = store.quiet();
+    let _ = store.write(number(1), &leaf(1, Seq::new(1, 2)));
+}
+
+/// Nor is a page taken for it, which would grow the file.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "nothing is written to a store kept quiet")]
+fn no_page_is_taken_for_a_store_kept_quiet() {
+    let mut store = made();
+    let _quiet = store.quiet();
+    let _ = store.take(1);
+}
