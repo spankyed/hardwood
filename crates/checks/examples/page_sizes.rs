@@ -8,8 +8,9 @@
 //! 200 thousand and 13 million keys of 16 bytes; and every page a commit writes is four times the bytes to sum,
 //! hash and write. A value lies in its leaf up to about a quarter of a page.
 //!
-//! Run by hand: `cargo test --release -p hardwood-checks --test page_sizes -- --ignored --nocapture`. It makes 27
-//! trees, the largest of 2 million rows, one at a time in memory.
+//! Run by hand: `cargo run --release -p hardwood-checks --example page_sizes`. It makes 27 trees, the largest of 2
+//! million rows, one at a time in memory, which takes minutes in release. It is an example and not a test so that
+//! no check runs it: the night's `--ignored` tests run in debug, where it would take hours.
 
 use hardwood_kernel::system::File as _;
 use hardwood_kernel::tree::{At, Db, Layout};
@@ -142,9 +143,7 @@ fn spill_pages(page: u32, len: usize) -> usize {
     moved(&db, Call::Write).0
 }
 
-#[test]
-#[ignore = "a reading, not a check: 27 trees, the largest of 2 million rows, in memory; minutes in --release"]
-fn what_a_larger_page_costs_counted() {
+fn main() {
     println!(
         "| page | rows | key | cold read: pages, bytes | kept: pages a read | commit of 1: writes, bytes | commit of 100 spread: writes, bytes | scan of 1000: pages | file bytes |"
     );
