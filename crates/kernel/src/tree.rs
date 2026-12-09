@@ -3579,7 +3579,9 @@ impl<F: File> Db<F> {
         let mut run: Option<(u64, Vec<u8>)> = None;
         for (page, bytes) in pages {
             match &mut run {
-                Some((first, buffer)) if *first + buffer.len() as u64 / size == page => buffer.extend_from_slice(&bytes),
+                Some((first, buffer)) if *first + buffer.len() as u64 / size == page => {
+                    buffer.extend_from_slice(&bytes)
+                }
                 _ => {
                     if let Some((first, buffer)) = run.replace((page, bytes)) {
                         self.store.write_pages(PageNumber::new(first).ok_or(FULL)?, &buffer)?;

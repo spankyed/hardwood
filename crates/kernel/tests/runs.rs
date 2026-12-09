@@ -114,7 +114,6 @@ fn a_commit_of_a_handful_of_rows_on_space_broken_up_by_use_is_written_in_a_call_
         step(&mut db, &mut draw);
         let after = db.runs_written();
         runs.push((after.0 - before.0, after.1 - before.1));
-
     }
     let mut by_runs: Vec<u64> = runs.iter().map(|(_, runs)| *runs).collect();
     by_runs.sort_unstable();
