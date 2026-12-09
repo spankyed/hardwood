@@ -551,6 +551,29 @@ impl<F: File> Store<F> {
         self.believe(page.get(), false);
         Ok(())
     }
+    /// Write pages one after another from `first` on, in one call: `bytes` is a whole number of them. Each is held to
+    /// its checksum again when it is read back, as one written alone is.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotAPage`] if `bytes` is not a whole number of pages; [`Error::NoSuchPage`] if they were not all
+    /// given out; and [`Error::System`], which may leave some of them written.
+    pub fn write_pages(&mut self, first: PageNumber, bytes: &[u8]) -> Result<(), Error> {
+        self.acts();
+        self.live()?;
+        let size = self.page_size();
+        if bytes.is_empty() || bytes.len() % size != 0 {
+            return Err(Error::NotAPage(bytes.len()));
+        }
+        let pages = (bytes.len() / size) as u64;
+        let at = self.within(first, pages)?;
+        self.room_for(first.get() + pages)?;
+        // Forgotten before the write, as a page written alone is, so that one refused part-way leaves nothing believed.
+        (first.get()..first.get() + pages).for_each(|page| self.believe(page, false));
+        self.file.write(at, bytes)?;
+        Ok(())
+    }
+
     /// Write bytes that lie in pages of their own, from `first` on: a big value, or the rest of a long key. What
     /// is left of the last page is zero.
     ///

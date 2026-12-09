@@ -54,7 +54,7 @@
 //! pages that lie wholly in it, as a count is, and a key is found by how many come before it the same way.
 
 use alloc::collections::btree_map::Entry;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -790,6 +790,9 @@ pub struct Db<F: File> {
     /// What the count of a commit's pages from its cuts was held to: [`Wholes`].
     #[cfg(debug_assertions)]
     wholes: Wholes,
+    /// Whether a build's pages are written a page at a time: [`Db::write_by_page`].
+    #[cfg(debug_assertions)]
+    by_page: bool,
 }
 
 /// What a build with debug assertions held the count of each commit's pages from its cuts to: the count of every
@@ -835,6 +838,9 @@ struct Plan {
     /// Whether, counting, every page is built as it would be written: how pages were counted before they were counted
     /// from their cuts, kept as what that count is held to, in a build that checks itself.
     whole: bool,
+    /// The pages laid out, by where each was placed, to be written once the build is done: a run of them one after
+    /// another in one call ([`Db::put_out`]).
+    pages: BTreeMap<u64, Vec<u8>>,
 }
 
 /// What a write's trees have of the commit before it.
@@ -977,6 +983,91 @@ const EPOCH: u32 = 1;
 /// the prefix they share.
 type Cuts = Vec<(usize, usize, usize)>;
 
+/// Where `n` things are cut into pages, as many in each as fit under the prefix they then share, in one pass.
+///
+/// `key` is a thing's key, `size` how many bytes it takes under a prefix, and `header` what a page takes besides its
+/// prefix and its things. The prefix of a run is that of its first key and its last, so it only shortens as the run
+/// grows; when it shortens by `d`, a thing whose key lies wholly in the page grows by `d`, and one whose key now goes
+/// on in pages of its own grows by what it then takes, once. So the sum is kept as the run grows, and each thing is
+/// looked at again at most once. It is the search that sums every run anew ([`cuts_searched`]), held equal to it in
+/// a build that checks itself.
+fn cuts<'k>(
+    n: usize,
+    key: impl Fn(usize) -> &'k [u8],
+    size: impl Fn(usize, usize) -> usize,
+    header: usize,
+    page: usize,
+    limits: Limits,
+) -> Cuts {
+    let mut cuts = Vec::new();
+    let mut from = 0;
+    // Each page takes one thing at least, so there are no more pages than things.
+    for _ in 0..n {
+        if from == n {
+            break;
+        }
+        let first = key(from);
+        let mut prefix = first.len().min(limits.prefix);
+        let mut sum = size(from, prefix);
+        // The things whose keys lie wholly in the page, the longest on top: the first to go on elsewhere.
+        let mut whole = BinaryHeap::new();
+        if first.len() - prefix <= limits.key {
+            whole.push((first.len(), from));
+        }
+        let mut to = from + 1;
+        for next_at in from + 1..n {
+            let next = key(next_at);
+            let shared = common(first, next).min(limits.prefix);
+            let mut grown = sum;
+            if shared < prefix {
+                // Each thing goes on in pages of its own at most once: it leaves the heap when it does.
+                for _ in 0..whole.len() {
+                    match whole.peek() {
+                        Some(&(len, at)) if len - shared > limits.key => {
+                            whole.pop();
+                            grown += size(at, shared) - size(at, prefix);
+                        }
+                        _ => break,
+                    }
+                }
+                grown += whole.len() * (prefix - shared);
+            }
+            grown += size(next_at, shared);
+            if header + shared + grown > page {
+                break;
+            }
+            if next.len() - shared <= limits.key {
+                whole.push((next.len(), next_at));
+            }
+            (sum, prefix, to) = (grown, shared, next_at + 1);
+        }
+        cuts.push((from, to, prefix));
+        from = to;
+    }
+    cuts
+}
+
+/// Where things are cut into pages by summing every run anew as it grows, which is what [`cuts`] is held to. `fit`
+/// is the prefix a run shares if it fits in a page.
+#[cfg(debug_assertions)]
+fn cuts_searched(n: usize, first: impl Fn(usize) -> usize, fit: impl Fn(usize, usize) -> Option<usize>) -> Cuts {
+    let mut cuts = Vec::new();
+    let mut from = 0;
+    for _ in 0..n {
+        if from == n {
+            break;
+        }
+        let (mut to, mut prefix) = (from + 1, first(from));
+        for next in from + 1..n {
+            let Some(shared) = fit(from, next + 1) else { break };
+            (to, prefix) = (next + 1, shared);
+        }
+        cuts.push((from, to, prefix));
+        from = to;
+    }
+    cuts
+}
+
 /// Cut the things of the last two pages again so that the two are as full as each other, if they then fit.
 /// `size` is how many bytes one thing takes under a prefix, `shared` is the prefix a run of them shares, and
 /// `fit` is that prefix if the run fits in a page.
@@ -1076,6 +1167,8 @@ impl<F: File> Db<F> {
             sync_failed: false,
             #[cfg(debug_assertions)]
             wholes: Wholes { on: true, compared: 0, skipped: 0 },
+            #[cfg(debug_assertions)]
+            by_page: false,
         })
     }
 
@@ -1108,6 +1201,8 @@ impl<F: File> Db<F> {
             sync_failed: false,
             #[cfg(debug_assertions)]
             wholes: Wholes { on: true, compared: 0, skipped: 0 },
+            #[cfg(debug_assertions)]
+            by_page: false,
         })
     }
 
@@ -1131,6 +1226,14 @@ impl<F: File> Db<F> {
     #[doc(hidden)]
     pub fn count_whole(&mut self, on: bool) {
         self.wholes.on = on;
+    }
+
+    /// Whether a build's pages are written a page at a time, as they were before a run of them was one call: for a
+    /// check that the file comes to the same bytes either way.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn write_by_page(&mut self, by_page: bool) {
+        self.by_page = by_page;
     }
 
     /// Keep no more than `keeps` pages in memory from now on, for a check that wants what is kept to run short.
@@ -2717,7 +2820,11 @@ impl<F: File> Db<F> {
                 }
             }
         }
-        let plan = core::mem::take(&mut self.plan);
+        let mut plan = core::mem::take(&mut self.plan);
+        if let Err(refused) = self.put_out(core::mem::take(&mut plan.pages)) {
+            plan.taken.into_iter().for_each(|run| self.space.give(run));
+            return Err(refused);
+        }
         // What the spill took and did not fill is free again; what it filled is the write's.
         let mut unfilled: BTreeSet<u64> = BTreeSet::new();
         for (first, pages) in plan.runs.iter().chain(&plan.kept).chain(&plan.unused) {
@@ -3360,7 +3467,7 @@ impl<F: File> Db<F> {
         let mut page = vec![0; size];
         head::write(&mut page, seq, grown.len, grown.hash, &grown.runs(tail, size), &stack)
             .map_err(|_| Malformed::OverLimit)?;
-        self.out(at, &page)?;
+        self.out(at, page);
         Ok(spill)
     }
 
@@ -3398,10 +3505,39 @@ impl<F: File> Db<F> {
         PageNumber::new(first).ok_or(FULL)
     }
 
-    /// Write a page of the commit being made where it was placed. Counting, nothing is written.
-    fn out(&mut self, page: PageNumber, bytes: &[u8]) -> Result<(), Error> {
+    /// Keep a page of the commit being made, to be written where it was placed once the build is done. Counting,
+    /// nothing is.
+    fn out(&mut self, page: PageNumber, bytes: Vec<u8>) {
         if !self.plan.counting {
-            self.store.write(page, bytes)?;
+            self.plan.pages.insert(page.get(), bytes);
+        }
+    }
+
+    /// Write the pages a build laid out: each run of them, one after another in the file, in one call, so that the
+    /// system is asked once a run and not once a page. A build that checks itself may be asked to write a page at a
+    /// time instead ([`Db::write_by_page`]), for a check that the file comes to the same bytes.
+    fn put_out(&mut self, pages: BTreeMap<u64, Vec<u8>>) -> Result<(), Error> {
+        #[cfg(debug_assertions)]
+        if self.by_page {
+            for (page, bytes) in &pages {
+                self.store.write(PageNumber::new(*page).ok_or(FULL)?, bytes)?;
+            }
+            return Ok(());
+        }
+        let size = self.store.page_size() as u64;
+        let mut run: Option<(u64, Vec<u8>)> = None;
+        for (page, bytes) in pages {
+            match &mut run {
+                Some((first, buffer)) if *first + buffer.len() as u64 / size == page => buffer.extend_from_slice(&bytes),
+                _ => {
+                    if let Some((first, buffer)) = run.replace((page, bytes)) {
+                        self.store.write_pages(PageNumber::new(first).ok_or(FULL)?, &buffer)?;
+                    }
+                }
+            }
+        }
+        if let Some((first, buffer)) = run {
+            self.store.write_pages(PageNumber::new(first).ok_or(FULL)?, &buffer)?;
         }
         Ok(())
     }
@@ -3695,17 +3831,13 @@ impl<F: File> Db<F> {
             (18 + prefix + (from..to).map(|at| cell(at, prefix)).sum::<usize>() <= size).then_some(prefix)
         };
         // As many rows as fit in each leaf, under the prefix they then share.
-        let mut cuts = Vec::new();
-        let mut from = 0;
-        while from < rows.len() {
-            let (mut to, mut prefix) = (from + 1, rows[from].0.len().min(limits.prefix));
-            while to < rows.len() {
-                let Some(shared) = fit(from, to + 1) else { break };
-                (to, prefix) = (to + 1, shared);
-            }
-            cuts.push((from, to, prefix));
-            from = to;
-        }
+        let mut cuts = cuts(rows.len(), |at| &rows[at].0, cell, 18, size, limits);
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            cuts,
+            cuts_searched(rows.len(), |at| rows[at].0.len().min(limits.prefix), fit),
+            "a leaf's rows are cut where the search cuts them"
+        );
         if !last {
             evened(&mut cuts, cell, shared, fit);
         }
@@ -3731,7 +3863,7 @@ impl<F: File> Db<F> {
             }
             let mut page = vec![0; size];
             let (mut count, mut hash, mut summary) = (0, 0u128, Summary::NONE);
-            {
+            let checksum = {
                 let mut cells = Vec::with_capacity(to - from);
                 for (key, value) in &rows[from..to] {
                     let key_part = self.key_part(key, prefix, limits)?;
@@ -3756,11 +3888,12 @@ impl<F: File> Db<F> {
                 for cell in &cells {
                     writer.push(cell).map_err(|_| Malformed::OverLimit)?;
                 }
-                writer.finish();
-            }
+                // Sealing it is summing it, once: the sum its parent has is the one the page carries.
+                writer.finish()
+            };
+            debug_assert_eq!(page::checksum(&page), Ok(checksum), "a page is sealed with its sum");
             let number = self.place(1)?;
-            self.out(number, &page)?;
-            let checksum = page::checksum(&page)?;
+            self.out(number, page);
             let child = Child { page: number, checksum, stamp: seq, interval: seq, count, hash: hash.to_le_bytes() };
             let child = Under { child, summary: summary.bytes(layout) };
             written.push((separator, child));
@@ -3795,17 +3928,13 @@ impl<F: File> Db<F> {
             let prefix = shared(from, to);
             (20 + prefix + (from..to).map(|at| entry(at, prefix)).sum::<usize>() <= size).then_some(prefix)
         };
-        let mut cuts = Vec::new();
-        let mut from = 0;
-        while from < entries.len() {
-            let (mut to, mut prefix) = (from + 1, entries[from].0.len().min(limits.prefix));
-            while to < entries.len() {
-                let Some(shared) = fit(from, to + 1) else { break };
-                (to, prefix) = (to + 1, shared);
-            }
-            cuts.push((from, to, prefix));
-            from = to;
-        }
+        let mut cuts = cuts(entries.len(), |at| &entries[at].0, entry, 20, size, limits);
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            cuts,
+            cuts_searched(entries.len(), |at| entries[at].0.len().min(limits.prefix), fit),
+            "a branch's entries are cut where the search cuts them"
+        );
         if !last {
             evened(&mut cuts, entry, shared, fit);
         }
@@ -3819,7 +3948,7 @@ impl<F: File> Db<F> {
             }
             let mut page = vec![0; size];
             let (mut count, mut hash, mut summary) = (0u64, 0u128, Summary::NONE);
-            {
+            let checksum = {
                 let mut parts = Vec::with_capacity(to - from);
                 for (separator, child) in &entries[from..to] {
                     parts.push(self.key_part(separator, prefix, limits)?);
@@ -3833,11 +3962,12 @@ impl<F: File> Db<F> {
                     let entry = branch::Entry { key: *key, child: child.child, summary: &child.summary[..wide] };
                     writer.push(&entry).map_err(|_| Malformed::OverLimit)?;
                 }
-                writer.finish();
-            }
+                // Sealing it is summing it, once: the sum its parent has is the one the page carries.
+                writer.finish()
+            };
+            debug_assert_eq!(page::checksum(&page), Ok(checksum), "a page is sealed with its sum");
             let number = self.place(1)?;
-            self.out(number, &page)?;
-            let checksum = page::checksum(&page)?;
+            self.out(number, page);
             let child = Child { page: number, checksum, stamp: seq, interval: seq, count, hash: hash.to_le_bytes() };
             written.push((entries[from].0.clone(), Under { child, summary: summary.bytes(layout) }));
         }
@@ -4260,7 +4390,9 @@ impl<F: File> Db<F> {
         let counted = singles + values.iter().sum::<u64>();
         self.plan = Plan { taken, runs, kept, ..Plan::default() };
         let built = self.build(write);
-        let plan = core::mem::take(&mut self.plan);
+        let mut plan = core::mem::take(&mut self.plan);
+        let pages = core::mem::take(&mut plan.pages);
+        let built = built.and_then(|built| self.put_out(pages).map(|()| built));
         #[cfg(debug_assertions)]
         if let Some(whole) = whole_refused {
             assert_eq!(built.as_ref().err(), Some(&whole), "what the whole count is refused, the pass that writes is");
