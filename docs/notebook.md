@@ -225,6 +225,16 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   live reader a page written wrong and unsummed in 14; one store kept across a recovery refuses readers after it
   by the earlier poison in 11.
 
+- **2026-12-09, the reviewer's whole runs and the kernel's writer. A mutant caught or timed out by timing.** `*=`
+  for `+=` where a value with no head is hashed again in pieces (`Db::reopened`) left the place at 0, and the loop
+  spun. Whether cargo-mutants called it caught or timed out turned on whether another test failed first and stopped
+  the run before 600 s: caught, timed out, then caught again over three hand-started whole runs (47929175854,
+  48051067296, 48222839287), so its entry among those let stand went stale and the run failed the other way round.
+  No whole run can be relied on while one mutant's answer is timing. The loop is now bounded by how many pieces
+  there are, not by a place it moves on, so a mutant of it reads wrong bytes, which the hash refuses at once, or
+  ends. A mutant that only spins says nothing about the tests; a loop whose bound a mutant can take away is what
+  made it spin.
+
 ## What review changed
 
 - **2026-12-01, the kernel's writer, from the pull request's text. #14: a lock a dead asker can leave behind.**
