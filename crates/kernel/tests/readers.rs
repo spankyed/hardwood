@@ -321,8 +321,10 @@ fn every_read_is_of_its_snapshot_whatever_the_order() {
             }
         }
     }
-    // Some reads are of a root newer than the number their slot holds, and some readers are expired.
-    assert!(reads > 0 && given > 0 && expired > 0, "{reads} reads, {given} of a newer root, {expired} expired");
+    // Some reads are of a root newer than the number their slot holds, and some readers are expired: at least ten,
+    // so that a change that takes a call to the system out of a read shows here as fewer expired, before it shows as
+    // none (23 at 2c6603b).
+    assert!(reads > 0 && given > 0 && expired >= 10, "{reads} reads, {given} of a newer root, {expired} expired");
     eprintln!(
         "readers: {reads} reads of their snapshots, {given} of a root newer than the number held, {expired} expired"
     );
