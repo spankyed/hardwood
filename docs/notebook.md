@@ -235,6 +235,13 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   ends. A mutant that only spins says nothing about the tests; a loop whose bound a mutant can take away is what
   made it spin.
 
+- **2026-12-09, the kernel's writer. A figure written before it was read, and wrong.** For elmdb's restore of a
+  hundred trees, what a load holds in memory was expected to be a few pages, a leaf being filled and a branch a level,
+  and the first reading agreed: none. It read the write's trees, which hold nothing of a load. A load keeps what each
+  leaf it wrote is to its parent until it is done, so it grows with the tree, and copied all of it once more to write
+  the branches. Counted where it is kept, it was 275 bytes a leaf. A figure that agrees with what was expected is read
+  again for what it counts.
+
 ## What review changed
 
 - **2026-12-01, the kernel's writer, from the pull request's text. #14: a lock a dead asker can leave behind.**
