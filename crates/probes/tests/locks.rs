@@ -226,15 +226,32 @@ fn an_unlocked_lock_is_free_at_once_while_children_are_started(name: &str) -> us
     use std::sync::atomic::{AtomicBool, Ordering};
     const ROUNDS: usize = 400;
 
+    /// Sets the flag the starting thread waits on as the rounds end, finished or panicked: a round that fails would
+    /// otherwise leave the scope joining a thread that starts children for ever.
+    struct Over<'a>(&'a AtomicBool);
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    /// Far longer than the rounds take: a thread still starting children past it was never told they were over.
+    const LONGEST: Duration = Duration::from_secs(600);
+
     let path = file(name);
     let done = AtomicBool::new(false);
     std::thread::scope(|threads| {
         threads.spawn(|| {
+            let began = Instant::now();
             while !done.load(Ordering::Relaxed) {
+                assert!(
+                    began.elapsed() < LONGEST,
+                    "children were started for {LONGEST:?} and the rounds were not over"
+                );
                 let started = Command::new(env!("CARGO_BIN_EXE_hardwood-probe")).arg("nothing").status();
                 assert!(started.expect("a child is started").success());
             }
         });
+        let _over = Over(&done);
         let round = |unlocked: bool| {
             let (first, second, asker) = (open(&path), open(&path), open(&path));
             assert!(asked(try_lock_shared(&first)) && asked(try_lock_shared(&second)));
@@ -260,9 +277,7 @@ fn an_unlocked_lock_is_free_at_once_while_children_are_started(name: &str) -> us
         for _ in 0..ROUNDS {
             assert!(round(true), "a lock that was unlocked was still held");
         }
-        let held = (0..ROUNDS).filter(|_| !round(false)).count();
-        done.store(true, Ordering::Relaxed);
-        held
+        (0..ROUNDS).filter(|_| !round(false)).count()
     })
 }
 
