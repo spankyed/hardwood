@@ -806,6 +806,11 @@ struct Plan {
     passed: Vec<Extent>,
     /// Whether what is written is a tree built aside, into `runs` and nowhere else.
     staging: bool,
+    /// How many pages have been placed, writing.
+    placed: u64,
+    /// Whether, counting, every page is built as it would be written: how pages were counted before they were counted
+    /// from their cuts, kept as what that count is held to, in a build that checks itself.
+    whole: bool,
 }
 
 /// What a write's trees have of the commit before it.
@@ -3238,6 +3243,7 @@ impl<F: File> Db<F> {
             }
             return PageNumber::new(1).ok_or(FULL);
         }
+        self.plan.placed += pages;
         // No run is kept of one page: a page that goes alone goes with the rest.
         let kept = self.plan.kept.iter().position(|(_, held)| *held == pages);
         let first = if let Some(kept) = kept {
@@ -3571,6 +3577,25 @@ impl<F: File> Db<F> {
             evened(&mut cuts, cell, shared, fit);
         }
         for (from, to, prefix) in cuts {
+            // The shortest key that is past every key of the leaf before and not past any of this one.
+            let separator = match from {
+                0 => fence.to_vec(),
+                _ => rows[from].0[..common(&rows[from - 1].0, &rows[from].0) + 1].to_vec(),
+            };
+            if self.plan.counting && !self.plan.whole {
+                // How many pages there are is where the rows are cut and what of them lies in pages of its own: what
+                // the leaf says of them is for writing it.
+                for (key, value) in &rows[from..to] {
+                    self.key_part(key, prefix, limits)?;
+                    match value {
+                        Value::Here(bytes) if bytes.len() > limits.value => _ = self.spill(bytes)?,
+                        Value::Grown(grown) => _ = self.write_grown(grown, seq)?,
+                        Value::Here(_) | Value::There(_) => {}
+                    }
+                }
+                written.push((separator, Self::counted(self.place(1)?, seq)));
+                continue;
+            }
             let mut page = vec![0; size];
             let (mut count, mut hash, mut summary) = (0, 0u128, Summary::NONE);
             {
@@ -3601,14 +3626,17 @@ impl<F: File> Db<F> {
             let checksum = page::checksum(&page)?;
             let child = Child { page: number, checksum, stamp: seq, interval: seq, count, hash: hash.to_le_bytes() };
             let child = Under { child, summary: summary.bytes(layout) };
-            // The shortest key that is past every key of the leaf before and not past any of this one.
-            let separator = match from {
-                0 => fence.to_vec(),
-                _ => rows[from].0[..common(&rows[from - 1].0, &rows[from].0) + 1].to_vec(),
-            };
             written.push((separator, child));
         }
         Ok(written)
+    }
+
+    /// What a page counted is to its parent: where it was placed, and that it holds something, as a page written does;
+    /// and nothing else it would say of what it holds, which a count does not read. Its parent is counted by its
+    /// separator alone.
+    fn counted(page: PageNumber, seq: Seq) -> Under {
+        let child = Child { page, checksum: 0, stamp: seq, interval: seq, count: 1, hash: [0; 16] };
+        Under { child, summary: [0; catalog::SUMMARY] }
     }
 
     /// Write entries as branches, as many as they need, and say what each is to its parent.
@@ -3645,6 +3673,13 @@ impl<F: File> Db<F> {
             evened(&mut cuts, entry, shared, fit);
         }
         for (from, to, prefix) in cuts {
+            if self.plan.counting && !self.plan.whole {
+                for (separator, _) in &entries[from..to] {
+                    self.key_part(separator, prefix, limits)?;
+                }
+                written.push((entries[from].0.clone(), Self::counted(self.place(1)?, seq)));
+                continue;
+            }
             let mut page = vec![0; size];
             let (mut count, mut hash, mut summary) = (0u64, 0u128, Summary::NONE);
             {
@@ -4039,6 +4074,17 @@ impl<F: File> Db<F> {
         let counted = self.build(write);
         let Plan { count: singles, values, .. } = core::mem::take(&mut self.plan);
         let (_, _, catalog) = counted?;
+        #[cfg(debug_assertions)]
+        {
+            self.plan = Plan { counting: true, whole: true, ..Plan::default() };
+            let built = self.build(write);
+            let Plan { count, values: mut whole, .. } = core::mem::take(&mut self.plan);
+            if built.is_ok() {
+                let mut cut = values.clone();
+                (cut.sort_unstable(), whole.sort_unstable());
+                assert_eq!((singles, cut), (count, whole), "pages counted from their cuts are those built");
+            }
+        }
         let Left { freed, dropped, live } = self.left(write, &catalog)?;
         // What it linked and then took away, put over or dropped is free at once: nothing ever read it.
         let size = self.store.page_size() as u64;
@@ -4050,12 +4096,18 @@ impl<F: File> Db<F> {
             }
         }
         let (runs, kept) = self.runs(singles, &values)?;
-        let taken = runs.iter().chain(&kept).copied().collect();
+        let taken: Vec<Extent> = runs.iter().chain(&kept).copied().collect();
+        #[cfg(debug_assertions)]
+        let counted = singles + values.iter().sum::<u64>();
         self.plan = Plan { taken, runs, kept, ..Plan::default() };
         let built = self.build(write);
         let plan = core::mem::take(&mut self.plan);
         let (catalog, height, _) = match built {
-            Ok(built) => built,
+            Ok(built) => {
+                #[cfg(debug_assertions)]
+                assert!(plan.placed <= counted, "what is written is no more pages than were counted");
+                built
+            }
             Err(refused) => {
                 plan.taken.into_iter().for_each(|run| self.space.give(run));
                 return Err(refused);
