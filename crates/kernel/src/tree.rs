@@ -2750,6 +2750,8 @@ impl<F: File> Db<F> {
         let nodes = laid_out_by_the_cuts(&plan);
         let Plan { count: singles, values, .. } = plan;
         counted?;
+        #[cfg(debug_assertions)]
+        let counted = singles + values.iter().sum::<u64>();
         let (runs, kept_runs) = self.runs(singles, &values)?;
         let taken: Vec<Extent> = runs.iter().chain(&kept_runs).copied().collect();
         self.plan = Plan { taken, runs, kept: kept_runs, ..Plan::default() };
@@ -2767,8 +2769,13 @@ impl<F: File> Db<F> {
             }
         }
         let plan = core::mem::take(&mut self.plan);
+        // Every page counted is placed, as in a commit: one counted and not placed would be given back unused, and
+        // the count held to nothing exact.
         #[cfg(debug_assertions)]
-        laid_out_once(&plan, nodes);
+        {
+            assert_eq!(plan.placed, counted, "what a spill writes is the pages counted");
+            laid_out_once(&plan, nodes);
+        }
         // What the spill took and did not fill is free again; what it filled is the write's.
         let mut unfilled: BTreeSet<u64> = BTreeSet::new();
         for (first, pages) in plan.runs.iter().chain(&plan.kept).chain(&plan.unused) {
