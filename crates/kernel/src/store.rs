@@ -96,7 +96,8 @@ pub enum Error {
     },
     /// What only the file has was asked of a store kept quiet ([`Store::quiet`]): nothing was read, believed or
     /// kept. A build with debug assertions keeps a store quiet while a check of its own looks at what is in memory,
-    /// and the check answers this to itself; nothing else ever does.
+    /// and the check answers this to itself; nothing else ever does. It is in every build, made in none but one that
+    /// checks itself, so that what matches every error matches the same in each: it is not to be put under a `cfg`.
     #[doc(hidden)]
     Quiet,
 }

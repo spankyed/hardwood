@@ -4234,7 +4234,14 @@ impl<F: File> Db<F> {
                 Err(Error::Store(store::Error::Quiet)) => self.wholes.skipped += 1,
                 // What only building a page finds, a cell that is not to be laid out: the pass that writes is to be
                 // refused it as well, which is held once it has been.
-                Err(refused) => whole_refused = Some(refused),
+                Err(refused) => {
+                    // A store kept quiet answers nothing else the count from the cuts did not meet first.
+                    assert!(
+                        !matches!(refused, Error::Store(_)),
+                        "the whole count is refused by the store: {refused:?}"
+                    );
+                    whole_refused = Some(refused);
+                }
             }
         }
         let Left { freed, dropped, live } = self.left(write, &catalog)?;
