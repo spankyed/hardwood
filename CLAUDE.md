@@ -8,6 +8,9 @@ is what to know before changing it. Nothing of the kernel is built: stage 0 of `
 - `docs/design.md` is the design with no history; `docs/plan.md` the stages, their gates, what is open and what was
   decided against; `docs/elmdb.md` what elmdb needs and how it moves onto the kernel; `docs/repository.md` why the
   repository is shaped as it is and which crate arrives at which stage.
+- `docs/track.md` is what is left, in the order it is to be done: for each piece what is wrong, what to change, what
+  must be there before any code and what closes it, and how every piece is worked. Take the next piece from it, and
+  cut a piece down to a line there in the change that lands it.
 - `docs/notebook.md` is what happened along the way that nothing else keeps: what was found and how, what a check
   caught, what was believed and was wrong, how the work was done. Add to it in the change that lands a piece; never
   rewrite an entry.
