@@ -81,6 +81,13 @@ whoever writes this up.
   first asked for, that a join leaves no page it writes small, was false of rebalances: a large row where the
   cut falls, or a half's longer prefix, leaves one under half. What tells the waste is what the join writes: the
   pages it read, cut where they met, which is now asserted of every node joins made, as it finally stands.
+- **2026-12-09, the kernel's writer. A model kinder than the system.** W4's model (`membership.rs`) first let a
+  process that went and came back keep its place in a writer's kept listing, under the index it had, so the
+  writer looked at the slots of a file it had never listed. design.md has a process make a new file under a name
+  never used twice each time it opens, and the model now keeps names. I wrote at first that the rule to add at
+  every attach could not break without names. Checked before it went in, it breaks either way, in 20 steps: a
+  writer that lists while the process is gone has no name for it at all. What names change is that no run of
+  the model passes by a look the kernel would not make.
 
 ## What a check caught
 
@@ -260,6 +267,15 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   had always taken and the door never offered. Two rules were weighed for an open that asks a size of a database
   made at another: refuse it, or open the file at its own. Refusing would have the caller keep what each database
   was made with, which the file's header says already, so the file's own size wins and the door says which it is.
+
+- **2026-12-09, the kernel's writer. Five plants that hung where they should have failed.** Of #261's twelve
+  plants on CI, seven failed within minutes and five ran to the job's two hours. Each tripped a count asserted in a
+  commit. In `a_process_joins_while_another_trims_the_journal`, the commit panicked in the part that commits,
+  the schedule caught it and ran the others on, and they looked for ever for a flag only that part's finish set.
+  `tracked.rs` had the same shape. The flag is now set by a guard dropped when the part ends, finished or
+  panicked, and each looking part has a counted bound, held to four times what it comes to (61 and 72 looks at
+  most, of 4,096). Planted again, the same count fails in a hundredth of a second. A test that waits on another
+  part's success hides that part's failure as a timeout.
 
 ## What review changed
 

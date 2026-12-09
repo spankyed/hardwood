@@ -276,6 +276,19 @@ fn what_passed_the_bound_is_due_two_checkpoints_and_what_a_reader_holds_none() {
     }
 }
 
+/// How many times a part that looks while another commits looks before it is refused: far more than it takes.
+const LOOKS: usize = 4096;
+
+/// Sets the flag the parts that look wait on as the part that commits ends, finished or panicked: a panic in it
+/// fails the run, where the others would otherwise look for ever.
+struct Over(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// A process joins, again and again, while another commits and checkpoints, which deletes segments, the two
 /// interleaved at every call in an order a seed draws: a segment found and then deleted before it is opened was
 /// trimmed, and a join is not refused for it. The journal found so is read through to every commit published
@@ -289,7 +302,7 @@ fn a_process_joins_while_another_trims_the_journal() {
     use hardwood_kernel::system::Lock;
     use hardwood_sim::machine::Words;
     use hardwood_sim::schedule::{self, Deaths, Part};
-    let (mut joins, mut under) = (0, 0);
+    let (mut joins, mut under, mut most) = (0, 0, 0);
     for seed in 0..16u64 {
         let machine = Machine::new();
         drop(Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made"));
@@ -297,8 +310,12 @@ fn a_process_joins_while_another_trims_the_journal() {
         let (into, read_into) = (Arc::clone(&joined), Arc::clone(&joined));
         let done = Arc::new(AtomicBool::new(false));
         let (over, read_over) = (Arc::clone(&done), Arc::clone(&done));
+        let looked = Arc::new(Mutex::new(Vec::new()));
+        let (looked_join, looked_read) = (Arc::clone(&looked), Arc::clone(&looked));
         let parts: Vec<Part> = vec![
             Box::new(move |process: &mut Process| {
+                // The others look until this part is over, however it ends: a panic too.
+                let _over = Over(done);
                 let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
                 // Three commits of a segment each between checkpoints: a trim deletes several segments.
                 for round in 0..4u8 {
@@ -308,10 +325,12 @@ fn a_process_joins_while_another_trims_the_journal() {
                     }
                     hold.checkpoint().expect("it is taken");
                 }
-                done.store(true, Ordering::SeqCst);
             }),
             Box::new(move |process: &mut Process| {
+                let mut looks = 0;
                 while !over.load(Ordering::SeqCst) {
+                    looks += 1;
+                    assert!(looks <= LOOKS, "a join looked {LOOKS} times and the commits were not over");
                     let before = process.segments().expect("listed");
                     let refused = Hold::join(&mut *process, WHICH, LEAST, 1).err();
                     if refused.is_none() {
@@ -321,10 +340,14 @@ fn a_process_joins_while_another_trims_the_journal() {
                     let after = process.segments().expect("listed");
                     into.lock().expect("held").push((before.first() != after.first(), refused, true));
                 }
+                looked_join.lock().expect("held").push(looks);
             }),
             // Another finds the journal itself and reads it through.
             Box::new(move |process: &mut Process| {
+                let mut looks = 0;
                 while !read_over.load(Ordering::SeqCst) {
+                    looks += 1;
+                    assert!(looks <= LOOKS, "a reading looked {LOOKS} times and the commits were not over");
                     let before = process.segments().expect("listed");
                     // What is published as it looks for the journal is in it.
                     let words = process.shared(LockFile::<Words>::WORDS).expect("it is there");
@@ -340,10 +363,12 @@ fn a_process_joins_while_another_trims_the_journal() {
                     let after = process.segments().expect("listed");
                     read_into.lock().expect("held").push((before.first() != after.first(), None, last >= committed));
                 }
+                looked_read.lock().expect("held").push(looks);
             }),
         ];
         let outcome = schedule::run(&machine, seed, Deaths::None, parts);
         assert_eq!(outcome.finding, None, "seed {seed}");
+        most = most.max(looked.lock().expect("held").iter().copied().max().expect("both looked"));
         for (trimmed, refused, through) in joined.lock().expect("held").iter() {
             joins += 1;
             under += usize::from(*trimmed);
@@ -351,6 +376,8 @@ fn a_process_joins_while_another_trims_the_journal() {
             assert!(*through, "seed {seed}: the journal found is read through to what was published before");
         }
     }
-    eprintln!("{joins} joins and readings, {under} with a trim inside");
+    eprintln!("{joins} joins and readings, {under} with a trim inside; at most {most} looks of a part");
     assert!(under > 0);
+    // The bound is far from what the looks come to, so a change that makes them climb is seen before it is reached.
+    assert!(most <= LOOKS / 4, "{most} looks of a part, against a bound of {LOOKS}");
 }
