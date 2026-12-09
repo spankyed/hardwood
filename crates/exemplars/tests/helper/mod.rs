@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 /// The longest a helper may go without a line before the test fails, naming it and what it said last. A helper
 /// alive and silent past it is hung, a deadlock in the kernel say, which would otherwise hold the test to the
 /// runner's limit. The longest silence each helper had is written to the run's log as it ends, beside this.
-const SILENT: Duration = Duration::from_secs(300);
+const SILENT: Duration = Duration::from_millis(1);
 
 /// A helper process, killed if the test ends before it does.
 pub struct Helper {
