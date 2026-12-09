@@ -363,3 +363,40 @@ fn a_tree_that_only_shrinks_is_no_larger_than_by_the_old_rule() {
         assert!(pages(&now) * 100 <= pages(&before) * 102, "keys of {key_len}: more pages than by the old rule");
     }
 }
+
+/// A join of a page emptied and a small one after it, then of the two to the page before, which was not read: the
+/// page before is written as it was, but the two after it are one page now, so nothing was cut back where it was.
+/// By the old rule, which joins it, it is not counted as cut back, which it would be if where the two after it met
+/// were lost when they were joined to the one before; by the new rule the last join is left alone. Leaves of 64
+/// rows of 55-byte values, put in order; the second cut to 33 rows, then the third emptied and the fourth cut to 32.
+#[test]
+fn a_join_to_the_page_before_keeps_where_what_it_joined_met() {
+    let key = |n: u64| (0x1000 + n).to_be_bytes();
+    for as_before in [true, false] {
+        let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+        if as_before {
+            db.join_as_before();
+        }
+        db.begin().expect("it begins");
+        db.create_tree(TREE, hardwood_kernel::tree::Layout::default()).expect("the tree is made");
+        for n in 0..400 {
+            db.put(TREE, &key(n), &[7; 55]).expect("it is put");
+        }
+        db.commit().expect("it is committed");
+        assert_eq!(shape(&db)[0], [64, 64, 64, 64, 64, 64, 16], "rows put in order fill their leaves");
+        db.begin().expect("it begins");
+        for n in 64 + 33..128 {
+            db.delete(TREE, &key(n)).expect("it is deleted");
+        }
+        db.commit().expect("it is committed");
+        assert_eq!(shape(&db)[0], [64, 33, 64, 64, 64, 64, 16], "33 rows are not small");
+        db.begin().expect("it begins");
+        for n in (128..192).chain(192 + 32..256) {
+            db.delete(TREE, &key(n)).expect("it is deleted");
+        }
+        db.commit().expect("it is committed");
+        assert_eq!(shape(&db)[0], [64, 33, 32, 64, 64, 16], "{as_before}: the 32 rows are left beside the 33");
+        assert_eq!(db.joins_cut_back(), 0, "{as_before}: a join that made one page of two was counted as cut back");
+        assert_eq!(db.joins_of_more(), u64::from(as_before), "{as_before}: a join of three");
+    }
+}
