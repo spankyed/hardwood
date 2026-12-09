@@ -21,6 +21,38 @@ One writer for each area, so two changes never meet in one file. A piece names i
 
 Nobody merges a pull request of their own, and nobody pushes to a branch that is another's.
 
+**A test for a gap is written by whoever found it.** The reviewer and the measurer write pull requests that touch
+only `crates/*/tests` and `crates/checks`: a new file, or cases added to a file that is on master and in no open
+pull request. A test that needs something new of the kernel (an accessor, a hook) is sent to the kernel's writer
+with what it needs. The description names the plant or the crafted input each test fails on, and a `// holds:`
+mark goes only with a test a plant of its claim fails. The kernel's writer reviews and merges them.
+
+**The read path gets a writer of its own once the kernel is split** (decided 2026-12-09). When W1, W2, W3, R1 and
+the two loop bounds are on master, the kernel's writer moves `crates/kernel/src/tree.rs` into a module for each
+path in one pull request that changes no behaviour, and from then the measurer writes R3 to R9 in the read
+modules and the kernel's writer keeps the rest. The reviewer reviews both. A design of the measurer's is read
+before it is modelled by the kernel's writer, and one of the kernel's writer by the measurer, as now. Until
+that pull request merges there is one writer of the kernel.
+
+## What a piece has to be
+
+A piece is done well when its cost is known before it is run and cannot quietly come back.
+
+- **The cost is a count first.** Every operation the piece touches says what it costs as a count of what costs:
+  pages read, pages written, calls to the system, sums, hashes, allocations, each as a function of what it is
+  given (the keys, the tree's height, the pages changed) and of nothing else. Not of the database's size, the
+  file's length, the commits since a checkpoint or the readers open, unless the piece says why it must be.
+- **The count is asserted, and the time follows from it.** A check holds the count on a simulated system that
+  counts its calls, so a change that adds a page read fails a test and not a reading weeks later. The piece
+  says the figure it expects before it is measured, as the count times what each thing costs, and a reading
+  that does not agree is a finding about the count.
+- **Every bound has its reason beside it**, and a check that holds the margin by a number.
+- **Nothing is right by being run a great deal.** What two processes or a crash can see is a model's; what is
+  kept as it changes is held to its definition; a refusal is reached by a crafted input; a loop ends by a range.
+
+The steps below are arranged so that the easy way through a piece is this way: the order makes the model, the
+failing check and the plants come before the code can be called done, and nothing in it waits on one machine.
+
 ## How a piece is worked
 
 Every piece below is worked the same way. Do the steps in order and do not skip one because a piece looks small.
@@ -47,7 +79,7 @@ Every piece below is worked the same way. Do the steps in order and do not skip 
    simulation and every check of a death runs. The piece's check of this is one drive run with the assert on
    and with it off, giving the same calls to the system in the same order.
 4. **Write the check that closes the piece before the code, and see it fail on master.** Each piece names its
-   claim. The check carries `// holds: <claim>` above it, in the directory that is its kind of evidence
+   claim, and the count it comes to ([What a piece has to be](#what-a-piece-has-to-be)). The check carries `// holds: <claim>` above it, in the directory that is its kind of evidence
    ([repository.md](repository.md)), and `cargo xtask claims --write` then moves the claim to held in claims.md. A
    check that passes before the piece is built checks nothing.
 5. **Change only the files the piece lists.** If it cannot be done without another, the piece is wrong or the
@@ -55,19 +87,38 @@ Every piece below is worked the same way. Do the steps in order and do not skip 
 6. **Plant mutants by hand in the new lines** before asking for review: one plant for each line that decides
    something (a comparison, a bound, a branch taken or not). Commit first, plant, run the tests that should catch
    it, and reverse the edit by editing; never by `git checkout` or a stash. The pull request's description lists
-   each plant and whether it was caught, and says of each that was not why no test can tell.
+   each plant and whether it was caught, and says of each that was not why no test can tell. Two kinds no
+   mutant run finds are done here by hand. **Every refusal the piece adds is reached by a crafted input**, and
+   a plant that removes the refusal fails that test: cargo-mutants never deletes a `?`, and a test can reach
+   the same error by another read. **Every loop ends by a range or a counted bound** with its reason: a
+   comparison that ends a loop, changed, spins, and a mutant run then calls it caught or timed out by which
+   test fails first, so no whole run is reliable while one stands (#272, #278).
 7. **`cargo xtask check` passes in CI.** Mutant runs, Miri, the whole test run and every reading run there and not
    on a shared machine. On a shared machine a run is short and bounded, and the others are told before it starts.
+   Before a push, on the machine: the changed crates' tests, the formatter, clippy and `cargo xtask claims
+   --check`. Nobody reads a head, dispatches its mutants or merges it until its CI is green.
 8. **The same change updates the documents**: design.md where the design now says something else, plan.md's
    [Owed](plan.md#owed) entry for the piece taken out or cut down, a row in plan.md's Decisions where something was
    decided, the ledger if a claim was added or reworded, and this file. Where `docs/notebook.md` is in the tree,
    it gets the piece's entry in the same change: what it was before, what it is after, what was not expected,
    and anything believed along the way that was wrong.
-9. **The reviewer** reads it, dispatches a mutant run over the files and functions it touched, and merges it once
+9. **The reviewer** reads it, dispatches a mutant run over the files and functions it touched when the pull
+   request opens and again over the files a push moves, and merges it once
    every survivor on its new lines is killed or let stand with a why: `gh pr merge --merge --match-head-commit`,
    after a review comment, never a squash, never a force-push, never on a red check.
 10. **The measurer reads it** once it is on master: the figures the piece names, beside the ones before it. A
     figure that did not move as the piece said is a finding, and the next piece waits for it to be explained.
+
+**A piece is cut from master and targets master.** One that needs code in an open pull request may sit on it, one
+deep and never two; it is reviewed and its mutants run there, and it merges after its base, with master taken in
+and the files that moved run again. A piece that does not need another's code is never put on it.
+
+**A rule changed in review goes to the model first**, then the code.
+
+**A gap that changes no behaviour does not hold what is built on it.** Once a reviewer has written that the code
+is right (a mutant no input can tell, a refusal that is correct and untested), its test lands as a pull request
+of its own, before the next whole run started by hand. A defect holds, and so does a survivor nobody can yet
+call right or wrong.
 
 **A number is a record.** The figures in this file were read by a scratch program on one Apple M-series machine
 under load, as processor time on the thread, at `kernel/space-log` with `kernel/record-and-spill` merged
