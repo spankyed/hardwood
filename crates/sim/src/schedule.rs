@@ -407,7 +407,6 @@ pub fn run(machine: &Machine, seed: u64, deaths: Deaths, parts: Vec<Part>) -> Ou
                             inner.panicked.get_or_insert(format!("process {number} panicked: {said}"));
                             inner.is.insert(number, Is::Over(Ended::Panicked));
                             on.kill(number);
-                            inner.over = true;
                         }
                     }
                     if inner.running == Some(number) {
