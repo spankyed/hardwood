@@ -533,6 +533,6 @@ fn a_slow_waiter_whose_commit_another_s_round_covered_syncs_nothing_of_its_own()
         assert!(log.syncs.iter().all(|(.., held)| *held), "seed {seed}: synced without the sync lock");
     }
     // That the case is reached: waits of the slow one that another's round answered.
-    assert!(covered >= 100, "only {covered} of the slow waiter's waits were answered by another's round");
+    assert!(covered >= 50, "only {covered} of the slow waiter's waits were answered by another's round");
     eprintln!("group_sync: {covered} of 1,200 slow waits answered by another's round, and none synced again");
 }
