@@ -486,15 +486,17 @@ impl<F: File> Db<F> {
         layout: Layout,
         last: bool,
     ) -> Result<Vec<(Bytes, Under)>, Error> {
-        if laid.is_empty() {
+        // A run of buffers is cut over all its rows, as a leaf of rows is.
+        let Some(laid) = laid.single() else { return self.write_leaves(&laid.rows(), fence, seq, layout, last) };
+        if laid.len() == 0 {
             return Ok(Vec::new());
         }
-        let rows = laid.rows();
+        let rows = Laid::one(laid.clone()).rows();
         if cfg!(debug_assertions) {
             let size = self.store.page_size();
             let cuts = leaf_cuts(rows.len(), |at| &rows[at], size, last);
             assert_eq!(cuts, [(0, rows.len(), laid.leaf().prefix().len())], "a leaf held as bytes is a page of rows");
-            let again = Laid::lay(&rows, size).map(|again| again.written(seq, hardwood_format::hash::crc32c).0);
+            let again = Buffer::lay(&rows, size).map(|again| again.written(seq, hardwood_format::hash::crc32c).0);
             assert_eq!(
                 again.as_deref(),
                 Some(&laid.written(seq, hardwood_format::hash::crc32c).0[..]),

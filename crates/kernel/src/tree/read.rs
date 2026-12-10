@@ -102,8 +102,8 @@ impl<F: File> Db<F> {
     pub(super) fn load_as(&mut self, child: &Child, level: u8, changing: bool) -> Result<Node, Error> {
         let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
         match (page::Header::read(&bytes)?.kind, level) {
-            (Kind::Leaf, 1) if changing && Laid::of(Rc::clone(&bytes)).is_some() => {
-                let laid = Laid::of(bytes).expect("it was just looked at");
+            (Kind::Leaf, 1) if changing && Buffer::of(Rc::clone(&bytes)).is_some() => {
+                let laid = Buffer::of(bytes).expect("it was just looked at");
                 let leaf = laid.leaf();
                 let size = self.store.page_size() as u64;
                 for nth in 0..leaf.len() {
@@ -121,7 +121,7 @@ impl<F: File> Db<F> {
                 if let Some(write) = self.write.as_mut().filter(|write| write.seq == child.stamp) {
                     write.loaded.insert(child.page.get(), laid.spills().collect());
                 }
-                Ok(Node::Laid(laid, Read::of(child)))
+                Ok(Node::Laid(Laid::one(laid), Read::of(child)))
             }
             (Kind::Leaf, 1) => {
                 let leaf = Leaf::open(&bytes)?;
@@ -187,7 +187,7 @@ impl<F: File> Db<F> {
                 let found = rows.binary_search_by(|(held, _)| held.as_slice().cmp(key)).ok();
                 found.map(|at| self.value(&rows[at].1)).transpose()
             }
-            Node::Laid(laid, _) => laid.find(key).ok().map(|at| self.value(&laid.value(at))).transpose(),
+            Node::Laid(laid, _) => laid.get(laid.find(key)).map(|value| self.value(&value)).transpose(),
             Node::Branch(entries, _) if entries.is_empty() => Ok(None),
             Node::Branch(entries, _) => self.get_in(&entries[Self::under(entries, key)].1, level - 1, key),
         }
@@ -599,8 +599,8 @@ impl<F: File> Db<F> {
                 Some((key, value)) => Ok(Some((key.clone(), self.value(value)?))),
                 None => Ok(None),
             },
-            Node::Laid(laid, _) => match usize::try_from(n).ok().filter(|n| *n < laid.len()) {
-                Some(n) => Ok(Some((laid.key(n), self.value(&laid.value(n))?))),
+            Node::Laid(laid, _) => match usize::try_from(n).ok().and_then(|n| laid.nth(n)) {
+                Some((key, value)) => Ok(Some((key, self.value(&value)?))),
                 None => Ok(None),
             },
             Node::Branch(entries, _) => {

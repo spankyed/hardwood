@@ -4,19 +4,45 @@
 //! savepoint shares it as it shares any node and a change made after the mark copies it again. A change is made where
 //! the leaf lies ([`leaf::Changing`]) where the prefix stands and the cells fit; where the prefix changes, the leaf
 //! is laid again by the writer. Each leaves the bytes the writer lays for the cells the leaf then has, so the commit
-//! writes them as they are, under its stamp and sum. What is not held so yet goes back to rows: a key that goes on
-//! elsewhere, a value with no place yet, and a leaf whose cells no longer fit a page.
+//! writes them as they are, under its stamp and sum.
+//!
+//! A leaf whose cells no longer fit a page is held as a run of buffers, each no longer than a page and laid as the
+//! writer lays one, under a prefix of its own: a buffer that no longer fits is cut in memory as the commit cuts a
+//! leaf, its last two evened, and a change moves at most a buffer. The run is cut once, when the commit writes it,
+//! over all its rows. What is not held so yet goes back to rows: a key that goes on elsewhere, and a value with no
+//! place yet.
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
 use hardwood_format::leaf::{Changing, Refused, Writer};
 
-/// A leaf as the bytes the writer lays for its cells: none of its keys goes on elsewhere, and every value is in its
-/// cell or lies in pages of its own.
+/// One page of a leaf held as bytes: the bytes the writer lays for its cells, none of whose keys goes on elsewhere and
+/// every value of which is in its cell or lies in pages of its own.
+#[derive(Clone, Debug)]
+pub(super) struct Buffer {
+    page: Rc<[u8]>,
+}
+
+/// A leaf a write changes, held as a run of buffers in the order of their keys: one, unless its cells no longer fit
+/// a page. None is empty but the only one.
 #[derive(Clone, Debug)]
 pub(super) struct Laid {
-    page: Rc<[u8]>,
+    run: Vec<Buffer>,
+}
+
+/// Where a key is in a leaf held as bytes, or would go: its buffer, and where in it as `binary_search` gives it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Place {
+    buffer: usize,
+    at: Result<usize, usize>,
+}
+
+impl Place {
+    /// Whether the key is there.
+    pub(super) fn found(&self) -> bool {
+        self.at.is_ok()
+    }
 }
 
 /// What a change made of a leaf held as bytes: made, or to be made of its rows.
@@ -28,18 +54,37 @@ pub(super) enum Made {
     ByRows,
 }
 
-impl Laid {
+/// What a change tried where a buffer lies came to.
+enum Tried {
+    Made,
+    /// The cells it would have do not fit it, or take another prefix: it is to be laid again.
+    LayAgain,
+    /// It is not one a buffer holds.
+    ByRows,
+}
+
+/// A change made of rows held in order: `value` under `key`, at `at` as `binary_search` gives it, or the key out.
+fn changed(rows: &mut Vec<Row>, key: &[u8], at: Result<usize, usize>, value: Option<&Value>) {
+    match (at, value) {
+        (Ok(nth), Some(value)) => rows[nth].1 = value.clone(),
+        (Ok(nth), None) => drop(rows.remove(nth)),
+        (Err(nth), Some(value)) => rows.insert(nth, (key.to_vec(), value.clone())),
+        (Err(_), None) => {}
+    }
+}
+
+impl Buffer {
     /// A leaf's page as it was read, held as it is if it is laid as the writer lays it and no key of it goes on
     /// elsewhere; or none.
-    pub(super) fn of(page: Rc<[u8]>) -> Option<Laid> {
+    pub(super) fn of(page: Rc<[u8]>) -> Option<Buffer> {
         let leaf = Leaf::open(&page).ok()?;
         let short = leaf.cells().all(|cell| cell.is_ok_and(|cell| cell.key.rest.is_none()));
-        (leaf.laid() && short).then_some(Laid { page })
+        (leaf.laid() && short).then_some(Buffer { page })
     }
 
-    /// The leaf the writer lays for `rows` in a page of `size`, if it is one this holds: every key short enough to
-    /// lie in its cell, every value in its cell or where it lies, and all of them in one page.
-    pub(super) fn lay(rows: &[Row], size: usize) -> Option<Laid> {
+    /// The page the writer lays for `rows` in a page of `size`, if it is one a buffer holds: every key short enough
+    /// to lie in its cell, every value in its cell or where it lies, and all of them in one page.
+    pub(super) fn lay(rows: &[Row], size: usize) -> Option<Buffer> {
         let limits = Limits::of(size);
         let prefix = match (rows.first(), rows.last()) {
             (Some((first, _)), Some((last, _))) => common(first, last).min(limits.prefix),
@@ -54,7 +99,7 @@ impl Laid {
             writer.push(&cell).ok()?;
         }
         writer.finish();
-        Some(Laid { page: page.into() })
+        Some(Buffer { page: page.into() })
     }
 
     /// What of a key after the prefix a cell has, if all of it lies there.
@@ -83,21 +128,17 @@ impl Laid {
         self.leaf().len()
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     fn cell(&self, nth: usize) -> Cell<'_> {
         self.leaf().cell(nth).expect("its cells are cells")
     }
 
     /// The key of the `nth` cell, whole.
-    pub(super) fn key(&self, nth: usize) -> Bytes {
+    fn key(&self, nth: usize) -> Bytes {
         [self.leaf().prefix(), self.cell(nth).key.here].concat()
     }
 
     /// The value of the `nth` cell, as a row has it.
-    pub(super) fn value(&self, nth: usize) -> Value {
+    fn value(&self, nth: usize) -> Value {
         let cell = self.cell(nth);
         match cell.value.rest {
             Some(spill) => Value::There(spill),
@@ -112,15 +153,14 @@ impl Laid {
 
     /// How many bytes of a page it takes, as [`weight`] has a leaf of rows take: all of it but the room between its
     /// slots and its cells, and nothing if it holds nothing.
-    pub(super) fn weight(&self) -> usize {
+    fn weight(&self) -> usize {
         match self.len() {
             0 => 0,
             _ => self.page.len() - self.leaf().room().expect("it is laid"),
         }
     }
 
-    /// Its rows, as the path of rows holds them.
-    pub(super) fn rows(&self) -> Vec<Row> {
+    fn rows(&self) -> Vec<Row> {
         (0..self.len()).map(|nth| (self.key(nth), self.value(nth))).collect()
     }
 
@@ -130,7 +170,7 @@ impl Laid {
     }
 
     /// Where `key` is, or where it would go: as `binary_search` gives it.
-    pub(super) fn find(&self, key: &[u8]) -> Result<usize, usize> {
+    fn find(&self, key: &[u8]) -> Result<usize, usize> {
         let (mut low, mut high) = (0, self.len());
         // Each look halves what is left of a leaf of no more than 2^16 cells.
         for _ in 0..=u16::BITS {
@@ -147,64 +187,49 @@ impl Laid {
         Err(low)
     }
 
-    /// Put `value` under `key`, which is at `found` (as [`Laid::find`] gave it), or take the key out for none: in its
-    /// bytes if it is one this holds then, where it lies if the prefix stands and the cells fit, and laid again by
-    /// the writer if the prefix changes and they fit. Otherwise it is as it was, and the change is the rows'.
-    pub(super) fn change(&mut self, key: &[u8], found: Result<usize, usize>, value: Option<&Value>) -> Made {
+    /// The change made where the buffer lies, if the prefix stands and the cells fit: a copy of the page if a mark
+    /// or the store still holds it. Otherwise it is as it was.
+    fn try_change(&mut self, key: &[u8], at: Result<usize, usize>, value: Option<&Value>) -> Tried {
         let limits = Limits::of(self.page.len());
         let prefix = self.leaf().prefix().len();
         let value_part = match value {
             Some(value) => match Self::value_part(value, limits) {
                 Some(part) => Some(part),
-                None => return Made::ByRows,
+                None => return Tried::ByRows,
             },
             None => None,
         };
-        // A key that does not begin with the prefix changes it, and one whose rest a cell does not hold is not this.
-        let here = key.get(prefix..).filter(|rest| key.starts_with(self.leaf().prefix()) && rest.len() <= limits.key);
-        let tried = match (found, value_part, here) {
-            (Err(_), None, _) => return Made::InPlace,
-            (_, Some(value), Some(here)) => {
-                let cell = Cell { key: Part::whole(here), value };
+        let begins = key.starts_with(self.leaf().prefix());
+        let tried = match (at, value_part) {
+            (Err(_), None) => return Tried::Made,
+            // A key that does not begin with the prefix changes it.
+            (_, Some(_)) if !begins => return Tried::LayAgain,
+            // One whose rest a cell does not hold goes on elsewhere, which a buffer does not hold.
+            (_, Some(_)) if key.len() - prefix > limits.key => return Tried::ByRows,
+            (_, Some(value)) => {
+                let cell = Cell { key: Part::whole(&key[prefix..]), value };
                 let mut copy = Rc::clone(&self.page);
                 let mut changing =
                     Changing::new(Rc::make_mut(&mut copy)).expect("a leaf held laid is laid as the writer lays it");
-                let tried = match found {
+                let tried = match at {
                     Ok(nth) => changing.put_over(nth, &cell),
                     Err(nth) => changing.put(nth, &cell),
                 };
-                (tried.is_ok(), copy, tried)
+                tried.map(|()| copy)
             }
-            (Ok(nth), None, _) => {
+            (Ok(nth), None) => {
                 let mut copy = Rc::clone(&self.page);
                 let tried = Changing::new(Rc::make_mut(&mut copy)).expect("it is laid").delete(nth);
-                (tried.is_ok(), copy, tried)
+                tried.map(|()| copy)
             }
-            (_, Some(_), None) => (false, Rc::clone(&self.page), Err(Refused::PrefixChanges)),
         };
         match tried {
-            (true, copy, _) => {
+            Ok(copy) => {
                 self.page = copy;
-                Made::InPlace
+                Tried::Made
             }
-            // Laid again by the writer, from the cells it would have.
-            (false, _, Err(Refused::PrefixChanges)) => {
-                let mut rows = self.rows();
-                match (found, value) {
-                    (Ok(nth), Some(value)) => rows[nth].1 = value.clone(),
-                    (Ok(nth), None) => drop(rows.remove(nth)),
-                    (Err(nth), Some(value)) => rows.insert(nth, (key.to_vec(), value.clone())),
-                    (Err(_), None) => {}
-                }
-                match Self::lay(&rows, self.page.len()) {
-                    Some(laid) => {
-                        *self = laid;
-                        Made::InPlace
-                    }
-                    None => Made::ByRows,
-                }
-            }
-            (false, ..) => Made::ByRows,
+            Err(Refused::PrefixChanges | Refused::Full) => Tried::LayAgain,
+            Err(Refused::NotACell | Refused::PrefixTooLong) => Tried::ByRows,
         }
     }
 
@@ -216,57 +241,222 @@ impl Laid {
     }
 }
 
+impl Laid {
+    /// A leaf of one buffer.
+    pub(super) fn one(buffer: Buffer) -> Laid {
+        Laid { run: vec![buffer] }
+    }
+
+    /// The leaf the writer lays for `rows`, as one buffer, if a buffer holds them.
+    #[cfg(test)]
+    fn lay(rows: &[Row], size: usize) -> Option<Laid> {
+        Buffer::lay(rows, size).map(Laid::one)
+    }
+
+    /// Its buffer, if it is one.
+    pub(super) fn single(&self) -> Option<&Buffer> {
+        match &self.run[..] {
+            [buffer] => Some(buffer),
+            _ => None,
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.run[0].page.len()
+    }
+
+    /// How many bytes it holds in memory: a page for each buffer.
+    pub(super) fn bytes(&self) -> usize {
+        self.run.len() * self.size()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.run.iter().map(Buffer::len).sum()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// What of its values lies in pages of its own.
+    pub(super) fn spills(&self) -> impl Iterator<Item = Spill> + '_ {
+        self.run.iter().flat_map(Buffer::spills)
+    }
+
+    /// Its rows, as the path of rows holds them.
+    pub(super) fn rows(&self) -> Vec<Row> {
+        self.run.iter().flat_map(Buffer::rows).collect()
+    }
+
+    /// The row with `n` rows before it.
+    pub(super) fn nth(&self, mut n: usize) -> Option<(Bytes, Value)> {
+        for buffer in &self.run {
+            let len = buffer.len();
+            if n < len {
+                return Some((buffer.key(n), buffer.value(n)));
+            }
+            n -= len;
+        }
+        None
+    }
+
+    /// How many bytes of a page it would take as one, as [`weight`] has a leaf of rows take.
+    pub(super) fn weight(&self) -> usize {
+        match self.single() {
+            Some(buffer) => buffer.weight(),
+            None => weight(&Node::Leaf(Rc::new(self.rows()), Read::default()), self.size(), 0),
+        }
+    }
+
+    /// Where `key` is, or would go: in the last buffer whose first key is not past it, or the first.
+    pub(super) fn find(&self, key: &[u8]) -> Place {
+        let buffer = self.run[1..].partition_point(|buffer| buffer.compare(0, key) != Ordering::Greater);
+        Place { buffer, at: self.run[buffer].find(key) }
+    }
+
+    /// The value at a place the key is.
+    pub(super) fn get(&self, place: Place) -> Option<Value> {
+        place.at.ok().map(|at| self.run[place.buffer].value(at))
+    }
+
+    /// Where a place is among all its rows, as `binary_search` gives it.
+    pub(super) fn index(&self, place: Place) -> Result<usize, usize> {
+        let before: usize = self.run[..place.buffer].iter().map(Buffer::len).sum();
+        place.at.map(|at| before + at).map_err(|at| before + at)
+    }
+
+    /// Put `value` under `key`, which is at `place` (as [`Laid::find`] gave it), or take the key out for none: where
+    /// its buffer lies if the prefix stands and the cells fit, and otherwise its buffer laid again by the writer, cut
+    /// as the commit cuts a leaf, its last two evened, if it no longer fits a page. An emptied buffer goes from the
+    /// run unless it is the only one. If the change is not one a buffer holds, the leaf is as it was and the change is
+    /// the rows'.
+    pub(super) fn change(&mut self, key: &[u8], place: Place, value: Option<&Value>) -> Made {
+        let size = self.size();
+        let buffer = &mut self.run[place.buffer];
+        match buffer.try_change(key, place.at, value) {
+            Tried::Made => {}
+            Tried::ByRows => return Made::ByRows,
+            Tried::LayAgain => {
+                let mut rows = buffer.rows();
+                changed(&mut rows, key, place.at, value);
+                let mut laid = Vec::new();
+                for (from, to, _) in leaf_cuts(rows.len(), |at| &rows[at], size, false) {
+                    match Buffer::lay(&rows[from..to], size) {
+                        Some(buffer) => laid.push(buffer),
+                        None => return Made::ByRows,
+                    }
+                }
+                drop(self.run.splice(place.buffer..=place.buffer, laid));
+            }
+        }
+        if self.run.get(place.buffer).is_some_and(|buffer| buffer.len() == 0) && self.run.len() > 1 {
+            drop(self.run.remove(place.buffer));
+        }
+        if self.run.is_empty() {
+            self.run.push(Buffer::lay(&[], size).expect("nothing fits a page"));
+        }
+        Made::InPlace
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
-    /// Its page as a commit writes it: a page changed where it lies has the sum it was read with until then.
-    fn written(laid: &Laid) -> Vec<u8> {
-        laid.written(Seq::new(1, 1), hardwood_format::hash::crc32c).0
+    /// A page as a commit writes it: one changed where it lies has the sum it was read with until then.
+    fn written(buffer: &Buffer) -> Vec<u8> {
+        buffer.written(Seq::new(1, 1), hardwood_format::hash::crc32c).0
     }
 
-    fn rows(keys: &[&[u8]]) -> Vec<Row> {
-        keys.iter().map(|key| (key.to_vec(), Value::Here(b"v".to_vec()))).collect()
-    }
+    /// A small generator, so that a seed draws the same run everywhere.
+    struct Drawn(u64);
 
-    /// A change made of a leaf held as bytes leaves the bytes the writer lays for the rows it then has, where it lies
-    /// and where it is laid again; and what it cannot hold is left to the rows, the leaf as it was.
-    #[test]
-    fn a_change_is_the_bytes_the_writer_lays_for_the_rows_after_it() {
-        let size = 512;
-        let mut held = rows(&[b"key:b", b"key:d"]);
-        let mut laid = Laid::lay(&held, size).expect("they fit");
-        let value = Value::Here(b"w".to_vec());
-        // Where it lies: between, over, and the prefix kept.
-        for (key, value) in [(&b"key:c"[..], Some(&value)), (b"key:c", None), (b"key:b", Some(&value))] {
-            let found = laid.find(key);
-            assert_eq!(found, held.binary_search_by(|(have, _)| have.as_slice().cmp(key)));
-            assert_eq!(laid.change(key, found, value), Made::InPlace);
-            match (found, value) {
-                (Ok(nth), Some(value)) => held[nth].1 = value.clone(),
-                (Ok(nth), None) => drop(held.remove(nth)),
-                (Err(nth), Some(value)) => held.insert(nth, (key.to_vec(), value.clone())),
-                (Err(_), None) => {}
-            }
-            assert_eq!(written(&laid), written(&Laid::lay(&held, size).expect("they fit")), "{key:?}");
+    impl Drawn {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
         }
-        // The prefix changes: laid again.
-        assert_eq!(laid.change(b"a", laid.find(b"a"), Some(&value)), Made::InPlace);
-        held.insert(0, (b"a".to_vec(), value.clone()));
-        assert_eq!(written(&laid), written(&Laid::lay(&held, size).expect("they fit")));
-        assert_eq!(laid.leaf().prefix(), b"");
-        // A value with no place yet, and one too long for a cell, are the rows'.
-        let before = laid.page().to_vec();
-        let long = Value::Here(vec![1; Limits::of(size).value + 1]);
-        assert_eq!(laid.change(b"key:e", laid.find(b"key:e"), Some(&long)), Made::ByRows);
-        assert_eq!(laid.page(), &before[..]);
-        let key = vec![b'k'; Limits::of(size).key + 1];
-        assert_eq!(laid.change(&key, laid.find(&key), Some(&value)), Made::ByRows);
-        assert_eq!(laid.page(), &before[..]);
-        // A savepoint shares the page: a change copies it.
-        let mark = laid.clone();
-        assert_eq!(laid.change(b"key:b", laid.find(b"key:b"), None), Made::InPlace);
-        assert_ne!(mark.page(), laid.page());
-        assert_eq!(mark.page(), &before[..]);
+    }
+
+    /// Held to the rows changed the same way: its rows are theirs; each buffer is the bytes the writer lays for its
+    /// own rows, under the prefix they give it; and none is empty but the only one.
+    fn holds(laid: &Laid, rows: &[Row], size: usize, what: &str) {
+        let keys = |rows: &[Row]| rows.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(&laid.rows()), keys(rows), "{what}");
+        assert_eq!(format!("{:?}", laid.rows()), format!("{rows:?}"), "{what}");
+        for buffer in &laid.run {
+            let again = Buffer::lay(&buffer.rows(), size).expect("a buffer's rows are a buffer's");
+            assert_eq!(written(buffer), written(&again), "{what}");
+            assert!(buffer.len() > 0 || laid.run.len() == 1, "{what}: an empty buffer in a run");
+        }
+        assert_eq!(laid.len(), rows.len(), "{what}");
+    }
+
+    /// Drawn puts, puts over and deletes made of a leaf held as bytes, from nothing and past a page, each held to the
+    /// same made of rows: a change in place, a buffer laid again where its prefix changes, one cut in two where it no
+    /// longer fits, one emptied and gone; and what a buffer does not hold, a long key or a value with no place yet,
+    /// left to the rows with the leaf as it was. A mark taken before a change keeps what it had.
+    #[test]
+    fn a_change_is_the_rows_changed_and_each_buffer_the_writer_s_bytes() {
+        let mut seen = [0_usize; 6];
+        for seed in 1..=200_u64 {
+            let mut drawn = Drawn(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let size = [512, 1024][drawn.below(2)];
+            let limits = Limits::of(size);
+            let mut laid = Laid::lay(&[], size).expect("nothing fits");
+            let mut rows: Vec<Row> = Vec::new();
+            for step in 0..300 {
+                let stems: [&[u8]; 3] = [b"", b"user:", b"user:ab"];
+                let mut key = stems[drawn.below(3)].to_vec();
+                let len = if drawn.below(40) == 0 { limits.key + 8 } else { drawn.below(6) };
+                key.extend((0..len).map(|_| b'a' + drawn.below(4) as u8));
+                let value = match drawn.below(30) {
+                    0 => Value::Here(vec![7; limits.value + 1]),
+                    1 => Value::There(Spill {
+                        len: 9000,
+                        page: PageNumber::new(5).expect("a page"),
+                        hash: [1; 16],
+                        head: false,
+                    }),
+                    _ => Value::Here(vec![drawn.below(256) as u8; drawn.below(40)]),
+                };
+                // Puts first, so the leaf grows past a page; then deletes, so its buffers empty and go.
+                let keep = if step < 150 { drawn.below(4) != 0 } else { drawn.below(4) == 0 };
+                let value = keep.then_some(value);
+                // A delete is mostly of a key the leaf has.
+                if !keep && !rows.is_empty() && drawn.below(8) != 0 {
+                    key = rows[drawn.below(rows.len())].0.clone();
+                }
+                let place = laid.find(&key);
+                let at = rows.binary_search_by(|(have, _)| have.as_slice().cmp(&key));
+                assert_eq!(laid.index(place), at, "seed {seed}, step {step}");
+                let (mark, before) = (laid.clone(), laid.rows());
+                let what = format!("seed {seed}, step {step}, {key:?}, {}", value.is_some());
+                let buffers = laid.run.len();
+                match laid.change(&key, place, value.as_ref()) {
+                    Made::InPlace => {
+                        changed(&mut rows, &key, at, value.as_ref());
+                        seen[usize::from(laid.run.len() > buffers) + 2 * usize::from(laid.run.len() < buffers)] += 1;
+                        seen[3] += usize::from(laid.run.len() > 1);
+                    }
+                    Made::ByRows => {
+                        assert_eq!(format!("{:?}", laid.rows()), format!("{before:?}"), "{what}: as it was");
+                        seen[4] += 1;
+                        // Its rows are the rows': so a leaf of them begins again, as the write's path of rows would
+                        // hold it, here a buffer laid from what fits.
+                        continue;
+                    }
+                }
+                assert_eq!(format!("{:?}", mark.rows()), format!("{before:?}"), "{what}: the mark");
+                seen[5] +=
+                    usize::from(mark.run.iter().zip(&laid.run).any(|(one, other)| !Rc::ptr_eq(&one.page, &other.page)));
+                holds(&laid, &rows, size, &what);
+            }
+        }
+        // Changes in place, buffers cut in two and gone, runs past a page, changes left to rows, marks kept.
+        assert!(seen.iter().all(|count| *count > 0), "{seen:?}");
     }
 }

@@ -38,13 +38,18 @@ impl<F: File> Db<F> {
         match node {
             Node::Page(_) => unreachable!("it was read into memory"),
             Node::Laid(laid, read) => {
-                let found = laid.find(key);
-                let was = found.ok().map(|at| laid.value(at));
+                let place = laid.find(key);
+                let was = laid.get(place);
                 let value = with(self, was.as_ref())?;
-                // What is shared with a mark is copied where it is changed: the page, by its count of references.
-                if laid.change(key, found, value.as_ref()) == Made::ByRows {
+                // What is shared with a mark is copied where it is changed: a page, by its count of references. A
+                // buffer cut in two is a page more in memory, which is brought as what is read is, so that what the
+                // write holds is weighed as often as it grows.
+                let held = laid.bytes();
+                let made = laid.change(key, place, value.as_ref());
+                self.brought += laid.bytes().saturating_sub(held);
+                if made == Made::ByRows {
                     let mut rows = laid.rows();
-                    match (found, value) {
+                    match (laid.index(place), value) {
                         (Ok(at), Some(value)) => rows[at].1 = value,
                         (Ok(at), None) => drop(rows.remove(at)),
                         (Err(at), Some(value)) => rows.insert(at, (key.to_vec(), value)),
@@ -52,7 +57,7 @@ impl<F: File> Db<F> {
                     }
                     *node = Node::Leaf(Rc::new(rows), read.clone());
                 }
-                Ok(found.is_ok())
+                Ok(place.found())
             }
             Node::Leaf(rows, _) => {
                 let found = rows.binary_search_by(|(held, _)| held.as_slice().cmp(key));

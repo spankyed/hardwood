@@ -89,7 +89,7 @@ use crate::store::{self, Access, Kept, Store};
 use crate::system::File;
 use crate::tracked::Ranges;
 use cuts::{branch_cuts, leaf_cuts};
-use laid::{Laid, Made};
+use laid::{Buffer, Laid, Made};
 pub use load::{LOAD_EXTENT, Load};
 
 /// Bytes: a key, a value or a tree's name.
@@ -946,7 +946,7 @@ fn in_memory(node: &Node, page: usize) -> usize {
     match node {
         Node::Page(_) => 0,
         Node::Leaf(rows, _) => bytes_of(rows),
-        Node::Laid(laid, _) => laid.page().len(),
+        Node::Laid(laid, _) => laid.bytes(),
         Node::Branch(entries, _) => page + entries.iter().map(|(_, child)| in_memory(child, page)).sum::<usize>(),
     }
 }
