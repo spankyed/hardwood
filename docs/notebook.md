@@ -545,6 +545,16 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   true, and nothing held it. The figure was written before it was read, one sync of the one segment and nothing
   else that syncs or changes a file, and it was what was read at 1, 10 and 100 commits. Two plants, a sync at each
   commit and a sync for each commit a round covers, each fail it.
+- **2026-12-10, the kernel's writer. A fix that nothing reached.** W4 renamed a forgotten process's file out of the
+  listing where Windows refused to remove it while a writer kept a view of its slots. The throwaway that took the
+  rename out was green on Windows: NTFS there removes a file another process maps, its name at once, and the
+  forget test held a view the whole time. So the rename answered a refusal no run made. It stays, for a file system
+  that refuses, and is now reached by a refusal made on purpose: a read-only attribute. The first try at that was
+  wrong twice. `std::fs::remove_file` ignores the attribute on this toolchain, so the test's own setup, which asked
+  std's remove to be refused, failed before the forget was called; and the plant was read red by that same failure,
+  so it said nothing of the rename (the reviewer, reading af291c3). The forget and the tidy now remove through sys's
+  own remove, std's but keeping the attribute, and the test says the refusal by what follows the forget, not by
+  asking std. A plant is read red only at an assertion after the call it plants in.
 - **2026-12-10, the kernel's writer. A branch two days old, brought across.** D1 was written on 2026-12-08 and never
   built: its commit sat on a branch of a clone, not on the remote, where track.md's name for it found nothing. Two
   test systems written since on master had the wait without its time, which the compiler would have said; what it

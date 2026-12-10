@@ -122,6 +122,8 @@ struct State {
     blocks: BTreeMap<(u64, u32), Vec<u64>>,
     /// How many times each word has been woken.
     woken: BTreeMap<usize, u64>,
+    /// For each process asleep in a wait on a word, the clock by which its wait ends at most.
+    bounds: BTreeMap<u64, u64>,
     /// Who holds each lock, and how. A dead process holds what it held until the system lets it go.
     locks: BTreeMap<Held, Vec<(u64, How)>>,
     /// Each process there has been since the last restart, and whether it lives.
@@ -174,6 +176,7 @@ impl Machine {
             shared: None,
             blocks: BTreeMap::new(),
             woken: BTreeMap::new(),
+            bounds: BTreeMap::new(),
             locks: BTreeMap::new(),
             processes: BTreeMap::new(),
             buried: BTreeSet::new(),
@@ -337,6 +340,22 @@ impl Machine {
     /// Time passes.
     pub fn advance(&self, milliseconds: u64) {
         self.state().clock += milliseconds;
+    }
+
+    /// The clock, for a schedule.
+    pub(crate) fn clock(&self) -> u64 {
+        self.state().clock
+    }
+
+    /// Of `processes`, those asleep in a wait on a word with a bound the clock can reach, the soonest bound.
+    pub(crate) fn soonest_bound(&self, processes: &[u64]) -> Option<u64> {
+        let state = self.state();
+        processes
+            .iter()
+            .filter_map(|process| state.bounds.get(process))
+            .copied()
+            .filter(|until| *until < u64::MAX)
+            .min()
     }
 
     /// The machine loses power and starts again, as `seed` says: every process is gone and every lock with it,
@@ -756,7 +775,9 @@ impl System for Process {
             holds != while_it_holds || state.woken.get(&word).copied().unwrap_or(0) != woken || state.clock >= until
         };
         if !ready(&self.machine) {
+            self.machine.state().bounds.insert(self.number, until);
             self.machine.turns.sleep(&self.machine, self.number, &ready);
+            self.machine.state().bounds.remove(&self.number);
         }
         Ok(())
     }
