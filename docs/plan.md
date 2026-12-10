@@ -744,6 +744,8 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     writers, and never expire, opens with `Db` and reads. Its model is
     `crates/models/src/read_only.rs` (D2): such a read is safe on the newest checkpoint or the one before, and is
     answered what it read, that it expired or that a page is damaged by a check of the journal after the read.
+    That check reads the journal again from where the open began, to its end, at every read: owed is a check that
+    keeps what the open found and reads forward from where it ended (the reviewer, on #352).
     `open.writes-nothing` is due by the model and by `Sim`. `stat`'s numbers: the file's
     length, pages kept, free and waiting, the journal's length, and readers. `Db::vacuum`, a step taken when asked,
     once the vacuum is in. And a hot backup is a kept read (`Db::read_kept`) exported, which `export` says. An export
