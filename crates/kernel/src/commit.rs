@@ -43,6 +43,7 @@
 //!
 //! What is not here yet: a value too large for any record, which is staged (stage 4).
 
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::ops::Bound;
@@ -58,7 +59,7 @@ use crate::journal::{self, Journal, Place};
 use crate::lockfile::{LEASES, LockFile, WAKE, Words};
 use crate::readers::{self, Started};
 use crate::space::Extent;
-use crate::store;
+use crate::store::{self, Store};
 use crate::system::{Fault, File, How, Lock, Shared, System};
 use crate::tracked;
 use crate::tree::{self, At, Db};
@@ -295,6 +296,10 @@ pub struct Hold<S: System> {
     attached: u64,
     /// The commit this process's open came back to, if its recovery found a write cut short past the journal's tail.
     restored: Option<Seq>,
+    /// The store this hold's readers share, and the attachment it was opened under: opened by the first read of
+    /// an attachment, and again by the first after the process attaches again, so that a reader of the attachment
+    /// before reads its own and sets nothing in this one.
+    reading: Option<(u64, Rc<Store<S::File>>)>,
     /// The write that is open, if one is: its number, and where its transaction begins in the journal. One begun by
     /// [`Hold::begin`] is open across calls, with the writer lock held.
     open: Option<Open>,
@@ -358,6 +363,7 @@ impl<S: System> Hold<S> {
             opened_after,
             attached,
             restored: None,
+            reading: None,
             open: None,
         };
         hold.begin_epoch(epoch, None)?;
@@ -600,6 +606,7 @@ impl<S: System> Hold<S> {
             opened_after,
             attached,
             restored,
+            reading: None,
             open: None,
         };
         // Joined a session whose sync has failed: the processes are there, and this one recovers it with them. If
@@ -679,6 +686,7 @@ impl<S: System> Hold<S> {
             opened_after,
             attached,
             restored: None,
+            reading: None,
             open: None,
         })
     }
@@ -1819,7 +1827,14 @@ impl<S: System> Hold<S> {
         let lock = LockFile::new(self.system.shared(LockFile::<S::Shared>::WORDS)?);
         let root = self.lock.root();
         let mut reader = Reader { slots, at, lock, generation: self.attached, held, seq: held, db: None };
-        let db = Db::open(self.system.data()?).and_then(|mut db| db.follow_root(held, root).map(|seq| (db, seq)));
+        let store = match &self.reading {
+            Some((attached, store)) if *attached == self.attached => Ok(Rc::clone(store)),
+            _ => Store::reading(self.system.data()?).map(Rc::new).map_err(tree::Error::Store),
+        };
+        if let Ok(store) = &store {
+            self.reading = Some((self.attached, Rc::clone(store)));
+        }
+        let db = store.map(Db::shared).and_then(|mut db| db.follow_root(held, root).map(|seq| (db, seq)));
         match db {
             Ok((db, seq)) => {
                 reader.db = Some(db);

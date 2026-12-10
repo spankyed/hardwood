@@ -694,9 +694,9 @@ impl File for Summing {
     }
 }
 
-/// A page read from the file is held to the sum the file takes, once, the first time it is read: a system that
-/// has a faster way of taking it is what checks every page it reads, and one whose sum is not the format's would
-/// find every page damaged.
+/// A page read from the file is held to the sum the file takes, the first time it is read and again only where no
+/// parent names what was summed: a system that has a faster way of taking it is what checks every page it reads, and
+/// one whose sum is not the format's would find every page damaged.
 #[test]
 fn a_page_read_from_the_file_is_held_to_the_sum_the_file_takes() {
     let mut store = made();
@@ -709,11 +709,15 @@ fn a_page_read_from_the_file_is_held_to_the_sum_the_file_takes() {
     assert_eq!(reader.page(&mut kept, number(1), None).ok().as_deref(), Some(&leaf(1, Seq::NONE)[..]));
     // A page's sum is taken in three: what is before the four bytes that carry it, them as zero, and the rest.
     assert_eq!(reader.file().sums.get(), 3);
+    // What its parent would say of it: the checksum it carries, and its stamp.
+    let named = |bytes: &[u8]| Some((u32::from_le_bytes(bytes[4..8].try_into().expect("four bytes")), Seq::NONE));
     assert!(reader.page(&mut kept, number(1), None).is_ok());
+    assert!(reader.page(&mut Kept::new(8), number(1), named(&leaf(1, Seq::NONE))).is_ok());
+    assert_eq!(reader.file().sums.get(), 3, "a page believed is not summed again where its parent names it");
     assert!(reader.page(&mut Kept::new(8), number(1), None).is_ok());
-    assert_eq!(reader.file().sums.get(), 3, "a page believed is not summed again");
+    assert_eq!(reader.file().sums.get(), 6, "a read no parent names is summed every time");
     assert!(reader.page(&mut kept, number(2), None).is_ok());
-    assert_eq!(reader.file().sums.get(), 6);
+    assert_eq!(reader.file().sums.get(), 9);
     // So it is of a file lent to the store.
     let mut lent = summing(1);
     let wrong = Store::open(&mut lent).expect("it is a database");
@@ -721,4 +725,162 @@ fn a_page_read_from_the_file_is_held_to_the_sum_the_file_takes() {
     assert!(matches!(damaged, Some(Error::Damaged { why: Malformed::Checksum { .. }, .. })), "{damaged:?}");
     drop(wrong);
     assert_eq!(lent.sums.get(), 3);
+}
+
+/// What its parent would say of a page: the checksum it carries, and its stamp.
+fn named(bytes: &[u8]) -> Option<Expected> {
+    let header = page::Header::read(bytes).expect("a page has a header");
+    Some((u32::from_le_bytes(bytes[4..8].try_into().expect("four bytes")), header.stamp))
+}
+
+/// A page written is summed again when it is next read, even written as it was: what is believed is the file, and a
+/// write of the same page that went wrong would otherwise be answered unsummed to the read its parent names.
+#[test]
+fn a_page_written_is_summed_again_however_it_was_believed() {
+    let mut store = made();
+    store.take(1).expect("there is room");
+    let bytes = leaf(1, Seq::new(1, 2));
+    store.write(number(1), &bytes).expect("it was given out");
+    let read = |store: &Store<Sim>| store.page(&mut Kept::new(8), number(1), named(&bytes)).map(|page| page.to_vec());
+    assert_eq!(read(&store), Ok(bytes.clone()));
+    let before = store.pages_read();
+    store.write(number(1), &bytes).expect("it was given out");
+    // Written wrong: its header as it was, its body not.
+    let mut wrong = bytes.clone();
+    wrong[PAGE - 1] ^= 1;
+    store.file_mut().write(u64::from(PAGE as u32), &wrong).expect("it is written");
+    assert!(matches!(read(&store), Err(Error::Damaged { .. })), "a page written is held to its checksum again");
+    assert_eq!(store.pages_read(), before + 1);
+}
+
+/// A write the system refuses forgets what was believed of its page too: what lies there after a refusal is what the
+/// file says, which is summed again when read.
+#[test]
+fn a_write_the_system_refuses_forgets_what_was_believed_of_its_page() {
+    let mut store = made();
+    store.take(1).expect("there is room");
+    let bytes = leaf(1, Seq::new(1, 2));
+    store.write(number(1), &bytes).expect("it was given out");
+    let read = |store: &Store<Sim>| store.page(&mut Kept::new(8), number(1), named(&bytes)).map(|page| page.to_vec());
+    assert_eq!(read(&store), Ok(bytes.clone()));
+    store.file_mut().refuse_next(Call::Write);
+    assert!(matches!(store.write(number(1), &bytes), Err(Error::System(_))), "the system refuses it");
+    let mut wrong = bytes.clone();
+    wrong[PAGE - 1] ^= 1;
+    store.file_mut().write(u64::from(PAGE as u32), &wrong).expect("it is written");
+    assert!(matches!(read(&store), Err(Error::Damaged { .. })), "a page a refused write was for is summed again");
+}
+
+/// Pages written whole in a run, as a big value's are, are forgotten as a tree's page written is: a page believed
+/// and then written over by a run is held to its checksum again.
+#[test]
+fn a_page_written_over_by_a_run_is_summed_again_however_it_was_believed() {
+    let mut store = made();
+    store.take(2).expect("there is room");
+    let bytes = leaf(2, Seq::new(1, 2));
+    store.write(number(2), &bytes).expect("it was given out");
+    let read = |store: &Store<Sim>| store.page(&mut Kept::new(8), number(2), named(&bytes)).map(|page| page.to_vec());
+    assert_eq!(read(&store), Ok(bytes.clone()));
+    // A run over pages 1 and 2 whose second page is the leaf as it was, then written wrong under its header.
+    let mut run = vec![0; PAGE];
+    run.extend_from_slice(&bytes);
+    store.write_spilled(number(1), &run).expect("they were given out");
+    let mut wrong = bytes.clone();
+    wrong[PAGE - 1] ^= 1;
+    store.file_mut().write(u64::from(PAGE as u32) * 2, &wrong).expect("it is written");
+    assert!(matches!(read(&store), Err(Error::Damaged { .. })), "a page written in a run is held to its checksum");
+}
+
+/// A reading store answers a page the file no longer holds, cut short since its end was raised, as damage, which a
+/// reader's check after it decides, and poisons nothing.
+#[test]
+fn a_reading_store_answers_a_page_cut_off_the_file_as_damage_and_poisons_nothing() {
+    let mut store = made();
+    store.take(3).expect("there is room");
+    for page in 1..=3 {
+        store.write(number(page), &leaf(page, Seq::new(1, 2))).expect("it was given out");
+    }
+    let mut reading = Store::reading(store.file().clone()).expect("it is a database");
+    assert!(reading.page(&mut Kept::new(8), number(3), None).is_ok());
+    reading.file_mut().cut(3 * u64::from(PAGE as u32)).expect("it is cut");
+    let cut = reading.page(&mut Kept::new(8), number(3), None).err();
+    assert_eq!(cut, Some(Error::Damaged { page: number(3), why: Malformed::OutOfPage }));
+    assert!(!reading.is_poisoned());
+    assert!(reading.page(&mut Kept::new(8), number(2), None).is_ok());
+}
+
+/// A file in memory that counts how many times its length is asked.
+struct Measured {
+    sim: Sim,
+    asked: std::cell::Cell<u64>,
+}
+
+impl File for Measured {
+    fn len(&self) -> u64 {
+        self.asked.set(self.asked.get() + 1);
+        self.sim.len()
+    }
+
+    fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+        self.sim.copy_out(at, into)
+    }
+
+    fn crc32c(&self, before: u32, input: &[u8]) -> u32 {
+        self.sim.crc32c(before, input)
+    }
+
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+        self.sim.write(at, bytes)
+    }
+
+    fn grow(&mut self, len: u64) -> Result<(), Fault> {
+        self.sim.grow(len)
+    }
+
+    fn sync(&mut self) -> Result<(), Fault> {
+        self.sim.sync()
+    }
+
+    fn syncs(&self) -> bool {
+        self.sim.syncs()
+    }
+}
+
+/// A reading store over a file of a header and three leaves, its length counted.
+fn reading_three() -> Store<Measured> {
+    let mut store = made();
+    store.take(3).expect("there is room");
+    for page in 1..=3 {
+        store.write(number(page), &leaf(page, Seq::new(1, 2))).expect("it was given out");
+    }
+    let mut sim = store.file().clone();
+    sim.cut(4 * PAGE as u64).expect("it is cut to what was written");
+    Store::reading(Measured { sim, asked: std::cell::Cell::new(0) }).expect("it is a database")
+}
+
+/// A reading store measures the file only when a read passes the end it knows: one of the last page it knows of asks
+/// the system nothing more.
+#[test]
+fn a_reading_store_measures_the_file_only_when_a_read_passes_the_end_it_knows() {
+    let reading = reading_three();
+    assert_eq!(reading.end(), 4);
+    let asked = reading.file().asked.get();
+    assert!(reading.page(&mut Kept::new(8), number(3), None).is_ok());
+    assert!(reading.page(&mut Kept::new(8), number(1), None).is_ok());
+    assert_eq!(reading.file().asked.get(), asked, "a read within the end known measures nothing");
+    assert_eq!(reading.page(&mut Kept::new(8), number(4), None).err(), Some(Error::NoSuchPage(number(4))));
+    assert_eq!(reading.file().asked.get(), asked + 1, "one past it measures the file once");
+}
+
+/// A reading store asked for a page past the end of the file, measured, answers that there is no such page: it is
+/// not read, and is not damage.
+#[test]
+fn a_reading_store_asked_for_a_page_past_the_file_answers_there_is_none() {
+    let reading = reading_three();
+    for page in [4, 5, 9, 4096] {
+        let past = reading.page(&mut Kept::new(8), number(page), None).err();
+        assert_eq!(past, Some(Error::NoSuchPage(number(page))), "page {page}");
+    }
+    assert_eq!(reading.end(), 4, "the end is the file's");
+    assert!(!reading.is_poisoned());
 }
