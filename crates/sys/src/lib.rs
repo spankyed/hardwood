@@ -276,6 +276,11 @@ impl Drop for Directory {
     /// Each lock is unlocked, and then its file closed: a child being started has a copy of every descriptor until it
     /// replaces itself, and a lock only closed is held for that long (`docs/design.md`, Concurrency).
     fn drop(&mut self) {
+        // A file never given its name, its naming refused (a filesystem with no links on Windows, or the name
+        // another's), is removed while its lock is held, as a dead starter's is (`tidy`): nothing is left behind.
+        if !self.named {
+            let _ = tidied(&self.path(&unnamed(self.me)));
+        }
         for file in self.opens.values() {
             let _ = os::unlock(file);
         }
@@ -576,13 +581,15 @@ impl System for Directory {
         };
         let taken = made_locked || os::take(file, how == How::Shared, wait).map_err(|error| fault(&error))?;
         if taken {
-            self.held.insert(which);
             if which == Lock::Own && !self.named {
-                // Held, it is given its own name, where others look: it is found only ever locked.
-                fs::hard_link(self.path(&unnamed(self.me)), self.path(&own(self.me))).map_err(|error| fault(&error))?;
-                fs::remove_file(self.path(&unnamed(self.me))).map_err(|error| fault(&error))?;
+                // Held, it is given its own name, where others look: it is found only ever locked, since the name is
+                // moved to the file this process holds the lock of, and is never a file of its own (#318). Refused,
+                // the lock is not taken, and the file keeps the name nobody lists.
+                os::rename_new(&self.path(&unnamed(self.me)), &self.path(&own(self.me)))
+                    .map_err(|error| fault(&error))?;
                 self.named = true;
             }
+            self.held.insert(which);
         }
         Ok(taken)
     }
@@ -620,7 +627,96 @@ mod tests {
     use hardwood_kernel::hash;
     use hardwood_kernel::system::{File as _, How, Lock, System};
 
-    use super::{Directory, Handle};
+    use super::{Directory, Handle, os};
+
+    /// A file made and held open under `from` in a directory of its own, with another file under `taken`.
+    fn two_files(name: &str) -> (std::path::PathBuf, std::fs::File) {
+        let dir = std::env::temp_dir().join(format!("hardwood-renamed-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("made");
+        let file = os::options().read(true).write(true).create_new(true).open(dir.join("from")).expect("made");
+        std::fs::write(dir.join("taken"), b"another's").expect("made");
+        (dir, file)
+    }
+
+    /// A process's own file is given its name by moving the name to the file it holds open, and never onto a name
+    /// another file has: refused there, with the file still under its old name and the other untouched.
+    #[test]
+    fn a_name_is_given_to_the_file_held_open_and_never_taken_from_another() {
+        let (dir, file) = two_files("new");
+        let err = os::rename_new(&dir.join("from"), &dir.join("taken")).expect_err("the name is another's");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(os::same(&file, &dir.join("from")).map_err(|error| error.kind()), Ok(true));
+        assert_eq!(std::fs::read(dir.join("taken")).expect("there"), b"another's");
+        os::rename_new(&dir.join("from"), &dir.join("to")).expect("the name is nobody's");
+        assert_eq!(os::same(&file, &dir.join("to")).map_err(|error| error.kind()), Ok(true));
+        assert!(!dir.join("from").exists(), "the old name is gone");
+        drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where a filesystem has no rename that never replaces, the rename after a look refuses a name that is there, and
+    /// moves the name to the file held open where it is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_after_looking_refuses_a_name_that_is_there() {
+        let (dir, file) = two_files("looked");
+        let err = os::rename_after_looking(&dir.join("from"), &dir.join("taken")).expect_err("the name is another's");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(dir.join("taken")).expect("there"), b"another's");
+        os::rename_after_looking(&dir.join("from"), &dir.join("to")).expect("the name is nobody's");
+        assert_eq!(os::same(&file, &dir.join("to")).map_err(|error| error.kind()), Ok(true));
+        assert!(!dir.join("from").exists(), "the old name is gone");
+        drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two openers of one number, where the filesystem has no rename that never replaces: the look and the rename are
+    /// made while the opener holds the only unnamed file of its number, which is made only if it is not there. So the
+    /// second cannot make its own until the first's is renamed, and then its look finds the first's name. Walked
+    /// through by hand at each point the two could meet.
+    #[cfg(unix)]
+    #[test]
+    fn two_openers_of_one_number_never_both_rename_after_looking() {
+        let dir = std::env::temp_dir().join(format!("hardwood-one-number-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("made");
+        let (unnamed, named) = (dir.join(super::unnamed(7)), dir.join(super::own(7)));
+        let make = || os::options().read(true).write(true).create_new(true).open(&unnamed);
+        let first = make().expect("the first makes it");
+        // Both looked and found the name free; the second cannot make the file the look and the rename are made under.
+        assert_eq!(make().map(|_| ()).map_err(|error| error.kind()), Err(std::io::ErrorKind::AlreadyExists));
+        os::rename_after_looking(&unnamed, &named).expect("the first is named");
+        // The first's unnamed file is gone, so the second makes its own: and its look finds the first's name.
+        let second = make().expect("the second makes it now");
+        let err = os::rename_after_looking(&unnamed, &named).expect_err("the name is the first's");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(os::same(&first, &named).map_err(|error| error.kind()), Ok(true));
+        assert_eq!(os::same(&second, &unnamed).map_err(|error| error.kind()), Ok(true));
+        drop((first, second));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A process whose own name another file has when it takes its own lock is refused, and is not listed: its file
+    /// keeps the name nobody lists, and the other is untouched.
+    #[test]
+    fn an_own_lock_is_refused_where_the_own_name_is_another_file_s() {
+        let dir = std::env::temp_dir().join(format!("hardwood-own-taken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut taken = Directory::open(&dir).expect("it opens");
+        let name = dir.join(super::own(taken.me()));
+        std::fs::write(&name, b"another's").expect("made");
+        assert!(taken.lock(Lock::Own, How::Exclusive, false).is_err(), "the name is another's");
+        // Refused, the lock is not held: it is asked for again, and refused again while the name is another's.
+        assert!(taken.lock(Lock::Own, How::Exclusive, false).is_err(), "asked again, the name is still another's");
+        assert!(dir.join(super::unnamed(taken.me())).exists(), "its file keeps the name nobody lists");
+        assert_eq!(std::fs::read(&name).expect("there"), b"another's");
+        let unnamed = dir.join(super::unnamed(taken.me()));
+        drop(taken);
+        assert!(!unnamed.exists(), "closed, a file never named is not left behind");
+        assert_eq!(std::fs::read(&name).expect("there"), b"another's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A file of the real system takes CRC32C as the format does, on inputs drawn at random and their every length to
     /// past a page, begun from nothing and from a sum: the page store holds every page it reads to it.

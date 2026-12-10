@@ -316,6 +316,13 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
   asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
   most it reaches, and each was shown to fail, naming that count, when held just under it.
+- **2026-12-10, the kernel's writer. A link that was not the file, found by elmdb's lossy filesystem job.** A
+  process names its own file once it holds the file's lock, and did it by a link and then removing the old name.
+  On every local filesystem the link is the same file. elmdb's job over LazyFS, a filesystem in user space reached
+  through libfuse's high-level interface by names, failed on its first round once elmdb held two databases open in
+  one directory: there a link is a node of its own, whose lock nobody holds, so the second opener found the first
+  gone, forgot it and recovered under it. No test of hardwood's could have found it: on its systems a link and a
+  rename are alike, and the plant that puts the link back stands here. It is elmdb's job that holds it (#318).
 
 ## What review changed
 
