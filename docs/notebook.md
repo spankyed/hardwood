@@ -558,7 +558,10 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   be reached is not held by the clock that would reach it. The door now gives the kernel one millisecond more, which an
   argument shows enough and a test of the function that computes it pins, and makes the wait once. The other was a
   system wait given none answering before it slept: the kernel answers a wait whose time is up without one, so no call
-  asks it, and the line is gone with the contract saying so.
+  asks it, and the line is gone with the contract saying so. The argument for the one millisecond took the clock to be
+  exact to it, and Windows' tick count is not: it moves at the timer's interrupt, about every 15.6 ms, and the CI's
+  Windows answered a wait told 102.192 ms after 100.285. The twenty-four waits found it where no run on this machine
+  could. Windows now reads the same clock precisely.
 - **2026-12-10, the kernel's writer. A sentence of the design that nothing built.** design.md had said since the
   beginning that one sync runs at a time, guarded by a sync lock, and the kernel has no sync lock: the measurer's
   reading of four processes, a sync a commit in turn, is what showed it. D3's claim, a round syncs once, was true
