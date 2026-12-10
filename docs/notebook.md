@@ -572,6 +572,21 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   exact to it, and Windows' tick count is not: it moves at the timer's interrupt, about every 15.6 ms, and the CI's
   Windows answered a wait told 102.192 ms after 100.285. The twenty-four waits found it where no run on this machine
   could. Windows now reads the same clock precisely.
+- **2026-12-10, the kernel's writer. A sentence of the design that nothing built.** design.md had said since the
+  beginning that one sync runs at a time, guarded by a sync lock, and the kernel has no sync lock: the measurer's
+  reading of four processes, a sync a commit in turn, is what showed it. D3's claim, a round syncs once, was true
+  and said nothing across processes. D3b's model was written before any code. Its first run broke its own rule:
+  a holder that dies with its sync in the drive has its lock let go, and the next holder's sync goes in behind the
+  dead one's. Whether a process can die in the middle of a sync is the system's, and the model does not assume it
+  cannot: it allows one more sync in flight and one more short of a waiter for each such death, and reaches it.
+- **2026-12-10, the kernel's writer. What the model left out was what the kernel has.** D3b's first model had no
+  writer lock, no checkpoint and a waiter that could be answered while it waited for the lock in a call. The
+  measurer read it against the kernel and found each: a thread whose write is open syncs holding the writer lock, a
+  holder of the sync lock that must append again needs the writer lock, so the two could be waited for in both
+  orders; a checkpoint's syncs were nobody's in the model; and a process blocked in a lock call sees nothing. The
+  reviewer found the two counts looser than the design, a death early in a run allowing every later waiter a
+  second short sync. All of it went into the model before a line of the code: 4.5 million states, and a plant for
+  each rule, one of them stuck.
 - **2026-12-10, the kernel's writer. A call that compiled everywhere and linked nowhere it was not tried.** The rename
   that never replaces named the C library's `renameat2`, which glibc exports and musl does not, so every build for a
   `*-linux-musl` target failed to link, and elmdb, which ships two, could pin no hardwood after it (issue 337). A check

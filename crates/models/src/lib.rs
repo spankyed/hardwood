@@ -38,6 +38,7 @@ pub mod failed_sync;
 pub mod feed;
 pub mod folding;
 pub mod giving;
+pub mod group_sync;
 pub mod held;
 pub mod journal;
 pub mod linking;
