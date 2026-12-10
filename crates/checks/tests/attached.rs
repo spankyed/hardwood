@@ -15,6 +15,7 @@ use hardwood_format::journal::Kind;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Durability, Error, Hold, Reader};
 use hardwood_kernel::journal::{Journal, LEAST};
+use hardwood_kernel::lockfile::WAKE;
 use hardwood_kernel::store;
 use hardwood_kernel::system::{File as _, Lock, System};
 use hardwood_kernel::tree::{self, At};
@@ -83,9 +84,10 @@ impl Watcher for Times {
         let now = log.now;
         match call {
             Call::Read => self.pages.borrow_mut().push(now),
-            // An add bumps a count, the wake word's after a lock is let go: it sets no state of the session's, and a
-            // commit's wake may come after a recovery has taken the writer lock its commit let go of.
+            // The wake word is bumped after a lock is let go, and sets no state of the session's: a commit's wake may
+            // come after a recovery has taken the writer lock its commit let go of. Any other add is a store.
             Call::Store => self.stores.borrow_mut().push(now),
+            Call::Add(word) if word != WAKE => self.stores.borrow_mut().push(now),
             // What a recovery has its hands on it has from when it took this, not from one another got to first.
             Call::Lock(Lock::Recovery, _) => {
                 self.recovery_lock.set(now);
@@ -93,8 +95,10 @@ impl Watcher for Times {
             }
             _ => {}
         }
-        if matches!(call, Call::Lock(Lock::Writer, _) | Call::Store | Call::Add | Call::Write | Call::Punch | Call::Cut)
-            && self.hands_on.get() == 0
+        if matches!(
+            call,
+            Call::Lock(Lock::Writer, _) | Call::Store | Call::Add(_) | Call::Write | Call::Punch | Call::Cut
+        ) && self.hands_on.get() == 0
         {
             self.hands_on.set(now);
         }
