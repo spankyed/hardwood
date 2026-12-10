@@ -246,9 +246,13 @@ fn a_block_made_after_the_writer_s_listing_passed_it_is_found_by_the_next_write(
 }
 
 /// A process that makes a second block adds to the word before its reader marks a slot in it, whatever the writer
-/// does in between: here the first block's readers end, and eight writes run, between the start of the reader and
-/// its reading its snapshot's root; the first finds the word moved and lists the block, and none reuses what the
-/// reader holds.
+/// does in between. Here the first block's readers end, and eight writes run, once the reader's slot holds and it has
+/// loaded the root word, and before it opens the data file to read that root. The first write finds the word moved
+/// and lists the block, and none reuses what the reader holds.
+///
+/// That is the moment that counts in the kernel: a reader reads the root the root word names once its slot holds,
+/// never older than what it holds, so a writer that has not seen the slot by then reuses only what is older than
+/// that root.
 #[test]
 fn writes_while_a_reader_starts_in_a_new_block_reuse_nothing_it_holds() {
     let machine = Machine::new();
@@ -263,7 +267,7 @@ fn writes_while_a_reader_starts_in_a_new_block_reuse_nothing_it_holds() {
         let (writer, full) = (writer.clone(), full.clone());
         let mut ran = false;
         *before.borrow_mut() = Some(Box::new(move |call, _, _| {
-            // The reader's start is done, and its slot holds; it opens the data file next. Nothing older is held.
+            // The reader's slot holds and it has loaded the root word; it opens the data file next. Nothing older is held.
             if call == "data" && !ran {
                 ran = true;
                 full.borrow_mut().clear();
