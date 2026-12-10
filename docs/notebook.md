@@ -523,3 +523,12 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   was the modules' headers, `pub(super)`, and three signatures the formatter wrapped once the word made them
   longer. The split then turned up one function used only where debug assertions are, which no build had warned
   of because nothing lints a release build.
+- **2026-12-10, the kernel's writer. A test that had stopped reaching what it was for.** W3b writes a commit's chain
+  pages in the call that writes its runs, and its first run broke no check of what a stop leaves: it broke the
+  check that a stop had come after a chain page. A stop before a call can never come after the last call, and the
+  chain was now in it, so the test was made to stop after each call as well, which is where a panic once the file
+  has the pages, before anything names the commit, lies. The placement's first test asserted only that a chain
+  past the commit's last cost no call; three plants of where it is taken passed it, since it never said how often
+  that was or reached the end of the file with pages free elsewhere. A crafted history, two trees grown among each
+  other and one dropped, reaches both, and each plant fails it. And the piece costs one step in a thousand a run of
+  its own pages, written down with the calls it saved, rather than the bound left to say four.
