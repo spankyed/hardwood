@@ -1,11 +1,12 @@
 //! What one round of waiting for durability asks the system (`cost.one-sync-a-round`): a sync of each journal segment
-//! the commits it makes durable lie in, once, and of the data file none, however many commits that is; a commit asks
+//! the commits it makes durable, or the seal a roll writes before them, were written to, once, and of the data file
+//! none, however many commits that is; a commit asks
 //! for no sync of its own; and a checkpoint's syncs are the checkpoint's. Every call a process makes is counted by its
 //! kind and by the file it is of ([`counted::Counted`]), over drawn commits, in a journal of one segment and of several.
 
 mod counted;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hardwood_checks::Drawn;
 use hardwood_kernel::commit::Hold;
@@ -91,45 +92,57 @@ fn a_round_syncs_the_one_segment_once_however_many_commits_and_a_commit_syncs_no
 }
 
 /// A round whose commits lie in several segments, the journal rolled on by records past a segment's room: it syncs
-/// each segment its commits lie in once, and nothing else; a segment whose commits a round before made durable it
-/// does not sync again.
+/// once each segment written to since the round before, and nothing else. Those are the segments its commits lie in,
+/// and the one the round before ended in, which a roll leaves the seal in that says where it ends: when the round's
+/// first commit does not fit there, the seal is all of the round that segment holds, and it is synced for that. A
+/// segment a round before made durable, and wrote nothing to since, it does not sync again.
 // holds: cost.one-sync-a-round
 #[test]
-fn a_round_over_commits_in_several_segments_syncs_each_of_them_once() {
-    let mut several = 0;
+fn a_round_over_commits_in_several_segments_syncs_each_segment_written_to_once() {
+    let (mut several, mut sealed_only) = (0, 0);
     for seed in 0..20 {
         let (machine, mut hold, asked) = made();
         let mut drawn = Drawn::new(seed);
         for round in 0..3 {
-            let before = segments(&machine);
-            let last = *before.last().expect("a segment");
+            let last = *segments(&machine).last().expect("a segment");
+            asked.take();
+            let mut first_rolled = false;
             for n in 0..2 + drawn.below(5) {
                 commit(&mut hold, &mut drawn, n % 2 == 0);
+                if n == 0 {
+                    first_rolled = segments(&machine).last().is_some_and(|newest| *newest > last);
+                }
             }
+            let committing = asked.take();
             let after = segments(&machine);
-            asked.take();
             let committed = hold.lock_file().committed();
             assert_eq!(hold.sync(), Ok(committed), "the round makes every commit durable");
             let round_asked = asked.take();
-            // The commits lie in the segment the round before ended in, and every one made since.
-            let lie_in: Vec<u64> = after.iter().copied().filter(|segment| *segment >= last).collect();
-            several += usize::from(lie_in.len() > 1);
+            // Written to since the round before: the segment it ended in, and every one made since.
+            let written_to: BTreeSet<u64> = after.iter().copied().filter(|segment| *segment >= last).collect();
+            several += usize::from(written_to.len() > 1);
+            if first_rolled {
+                // The first commit did not fit, and went to the next segment: the one the round before ended in
+                // was written once, by the seal.
+                sealed_only += 1;
+                let sealed = committing.get(&format!("write segment {last}")).copied();
+                assert_eq!(sealed, Some(1), "seed {seed}, round {round}: segment {last} holds the seal alone");
+            }
             let syncs_of = syncs_and_changes(&round_asked);
-            let synced: Vec<u64> = syncs_of
-                .iter()
-                .filter_map(|(call, n)| {
-                    assert_eq!(*n, 1, "seed {seed}, round {round}: {call} asked {n} times");
-                    call.strip_prefix("sync segment ").map(|number| number.parse().expect("a number"))
-                })
-                .collect();
             assert!(
-                syncs_of.keys().all(|call| call.starts_with("sync segment ")),
-                "seed {seed}, round {round}: only segments are synced: {round_asked:?}"
+                syncs_of.iter().all(|(call, n)| call.starts_with("sync segment ") && *n == 1),
+                "seed {seed}, round {round}: segments only, each once: {round_asked:?}"
             );
-            assert_eq!(synced, lie_in, "seed {seed}, round {round}: segments {after:?}, the last before {last}");
+            let synced: BTreeSet<u64> = syncs_of
+                .keys()
+                .filter_map(|call| call.strip_prefix("sync segment ").map(|number| number.parse().expect("a number")))
+                .collect();
+            assert_eq!(synced, written_to, "seed {seed}, round {round}: segments {after:?}, the last before {last}");
         }
     }
     assert!(several >= 20, "a round's commits lay in more than one segment in only {several} rounds");
+    assert!(sealed_only >= 5, "a round's first commit rolled past the last segment in only {sealed_only} rounds");
+    eprintln!("rounds: of 60, {several} wrote more than one segment, {sealed_only} left the last only its seal");
 }
 
 /// A checkpoint between commits and the round after: the checkpoint's syncs are its own, the data file once among
