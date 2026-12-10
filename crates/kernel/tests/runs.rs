@@ -359,37 +359,49 @@ fn a_commit_s_chain_goes_out_with_its_last_run_wherever_the_page_past_it_is_free
     }
 }
 
+/// Crafted: two trees grown together, so that each one's pages lie among the other's, one of them dropped, and then
+/// commits of a few pages, of about ninety and of about a hundred and seventy by turns. One of the last takes more
+/// than is free and goes on at the end of the file, and what the drop let go is reclaimed after its pages are
+/// placed: its chain's page past its last is the end of the file while pages are free elsewhere. And a chain of two
+/// pages is laid where the page past the commit's last and the one past that are both free.
+///
+/// Read (2026-12-10): of twelve such commits, the file grew under five, two of them with pages left free, and both
+/// their chains went out with their last runs; one chain of two pages followed the commit's last page whole. With the
+/// end of the file not taken for the page past, the two grew and took a call each for their chains; with a chain's
+/// later pages not taken after its first, the one of two did.
 #[test]
-fn probe_chain_at_the_end() {
+fn a_chain_goes_out_with_the_last_run_at_the_end_of_the_file_and_when_it_is_more_than_a_page() {
     let row = |n: u64| format!("row/{n:08}").into_bytes();
     let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
     for c in 0..40u64 {
         db.begin().expect("no write is open");
         for n in 0..500 {
-            db.put(b"s", &row(c * 500 + n), &[1; 100]).expect("open");
-            db.put(b"u", &row(c * 500 + n), &[2; 100]).expect("open");
+            db.put(b"s", &row(c * 500 + n), &[1; 100]).expect("a write is open");
+            db.put(b"u", &row(c * 500 + n), &[2; 100]).expect("a write is open");
         }
         db.commit().expect("it is committed");
     }
     db.begin().expect("no write is open");
-    db.drop_tree(b"s").expect("open");
+    db.drop_tree(b"s").expect("a write is open");
     db.commit().expect("it is committed");
+    let (mut grown_with_free, mut whole_of_more_than_one) = (0, 0);
     for c in 0..12u64 {
-        let (chain, runs) = (db.chain_written(), db.runs_written());
-        let end = db.store().end();
+        let (chain, end) = (db.chain_written(), db.store().end());
         db.begin().expect("no write is open");
         (0..3_000 * (c % 3)).for_each(|n| _ = db.put(b"big", &row(c * 100_000 + n), &[3; 100]).expect("open"));
-        db.put(b"u", b"x", &[c as u8]).expect("open");
+        db.put(b"u", b"x", &[c as u8]).expect("a write is open");
         db.commit().expect("it is committed");
-        let (chain_now, runs_now) = (db.chain_written(), db.runs_written());
-        let free: u64 = db.space().free().map(|(_, n)| n).sum();
-        eprintln!(
-            "probe {c}: end {end}->{}, pages {}, chain pages {}, follows {}, added {}, free after {free}",
-            db.store().end(),
-            runs_now.0 - runs.0,
-            chain_now.2 - chain.2,
-            chain_now.1 - chain.1,
-            chain_now.3 - chain.3
-        );
+        let chain_now = db.chain_written();
+        let (follows, pages, added) = (chain_now.1 - chain.1 == 1, chain_now.2 - chain.2, chain_now.3 - chain.3);
+        if follows {
+            assert_eq!(added, 0, "commit {c}: a chain that follows the commit's last page costs no call");
+        }
+        if db.store().end() > end && db.space().free().next().is_some() {
+            assert!(follows, "commit {c}: the file grew, and the chain went elsewhere");
+            grown_with_free += 1;
+        }
+        whole_of_more_than_one += usize::from(follows && pages > 1);
     }
+    assert!(grown_with_free > 0, "a commit grew the file with pages left free");
+    assert!(whole_of_more_than_one > 0, "a chain of more than a page followed the commit's last whole");
 }

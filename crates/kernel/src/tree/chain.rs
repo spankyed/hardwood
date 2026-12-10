@@ -341,7 +341,7 @@ impl<F: File> Db<F> {
                 // smallest free extent, and else the end of the file.
                 let past = taken.last().or(pages.keys().next_back()).map(|page| page + 1);
                 let page = match past {
-                    Some(past) if self.space.take_page(past) => past,
+                    Some(past) if self.space.take_head(past) => past,
                     Some(past) if past == self.store.end() => own(&mut self.store)?.take(1)?.get(),
                     _ => match self.space.take(1) {
                         Some(page) => page,
