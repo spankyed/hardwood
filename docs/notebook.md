@@ -523,3 +523,11 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   was the modules' headers, `pub(super)`, and three signatures the formatter wrapped once the word made them
   longer. The split then turned up one function used only where debug assertions are, which no build had warned
   of because nothing lints a release build.
+- **2026-12-10, the kernel's writer. A second recovery that writes to memory.** D2's open replays the journal past
+  its checkpoint into a write held only in memory, so that a database on a mount that is read-only answers every
+  commit the journal holds, where a recovery replays into the file. The two read the journal by one function, so
+  they find the same checkpoint, and the open was held over the simulated machine through a mount that refuses
+  and counts every change: an open and its reads asked for none. Its first run found the write held in memory
+  overflowing the product that decides when to count what it holds, the bound being made the largest number so
+  that it never spills. Each of the model's three checks after a read, by the checkpoints, always damage and
+  always expiry, fails a test of its own when put in place of the one built.
