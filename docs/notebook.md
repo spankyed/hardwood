@@ -593,3 +593,14 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   of the code passes on such a target, since the declaration is there; only a link finds the symbol missing. It is now
   the system call itself on every Linux, one path whatever the C library, with its flags given as the kernel's
   unsigned int. That a musl build links is held by CI linking one, not by this once.
+- **2026-12-10, the kernel's writer. A file split, shown to change nothing.** `tree.rs` had grown to
+  6,198 lines, with every path of the kernel in one `impl`. It was split by a script that moved each method whole
+  into a module for its path, and changed no line in it but the word that lets the other modules call it. That it
+  changed nothing was shown by comparing every line before with every line after, as two multisets: what differed
+  was the modules' headers, `pub(super)`, and three signatures the formatter wrapped once the word made them
+  longer. The split then turned up one function used only where debug assertions are, which no build had warned
+  of because nothing lints a release build. A mutant
+  that #322's run left standing in the cut, letting a key whose rest is just what a cell holds go on at the first
+  narrowing of the prefix rather than the second, survived a test of four small rows, since they fit in a page
+  however the 30 bytes of the key's spill are counted. It is killed by the same rows with the page filled and the
+  last value taken a byte at a time across where it ends.
