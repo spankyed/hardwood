@@ -2410,7 +2410,8 @@ impl<S: System> Hold<S> {
     }
 
     /// Publish the tree's newest commit: its words into the copy not in use, the switch, the root word and the
-    /// committed number, the word cleared, and the wake.
+    /// committed number, and the word cleared. It wakes nobody: the writer lock is still held, and its let go, which
+    /// follows, wakes (`let_go_of_the_writer_lock`).
     fn publish(&mut self, seq: Seq, content: hardwood_format::hash::Hash128) {
         // Both are of the newest commit, which is there: asked of it they cannot be refused.
         let root = self.tree.root(At::Newest).expect("the newest commit is there");
