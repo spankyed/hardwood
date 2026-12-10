@@ -566,12 +566,12 @@ impl<S: System> Hold<S> {
     pub fn open(mut system: S, database: Database, segment: u64) -> Result<Hold<S>, Error> {
         system.lock(Lock::Recovery, How::Exclusive, true)?;
         let parts =
-            Self::syncs_as_made(&mut system).and_then(|()| Self::anybody(&mut system, database)).and_then(
-                |anybody| match anybody {
+            Self::syncs_as_made(&mut system).and_then(|()| Self::anybody(&mut system, database)).and_then(|anybody| {
+                match anybody {
                     true => Self::joined(&mut system, database, segment, 1).map(|parts| (parts, None)),
                     false => Self::recovered(&mut system, database, segment),
-                },
-            );
+                }
+            });
         let ((lock, journal, tree, epoch, opened_after), restored) = match parts {
             Ok(parts) => parts,
             Err(refused) => {
@@ -653,7 +653,6 @@ impl<S: System> Hold<S> {
         }
         Ok(anybody)
     }
-
 
     /// Join a database whose lock file is laid out and whose session is live.
     ///

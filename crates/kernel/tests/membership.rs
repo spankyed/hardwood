@@ -45,8 +45,13 @@ struct Counted {
 impl Counted {
     fn new(process: Process) -> (Counted, Calls, Before) {
         let (calls, before) = (Calls::default(), Before::default());
-        let counted =
-            Counted { process, calls: calls.clone(), before: before.clone(), refused_from: None, refusing: false.into() };
+        let counted = Counted {
+            process,
+            calls: calls.clone(),
+            before: before.clone(),
+            refused_from: None,
+            refusing: false.into(),
+        };
         (counted, calls, before)
     }
 
