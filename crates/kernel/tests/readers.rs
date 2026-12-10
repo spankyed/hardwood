@@ -204,6 +204,8 @@ fn a_writer_gives_a_starting_reader_the_newest_commit() {
     // A process's own file is there once it holds its own lock, as every process that attaches does.
     process.lock(Lock::Own, How::Exclusive, true).expect("it is taken");
     let slots = process.slots(me, 0, readers::WORDS).expect("asked").expect("made");
+    // Its block made and added for, before a slot in it is marked, as every process's reader does.
+    hold.lock_file().join_members();
     slots.store(1, 0);
     slots.store(0, Slot::Pending.word());
     let second = rewrite(&mut hold, 2);
