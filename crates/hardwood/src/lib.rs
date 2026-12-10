@@ -1122,6 +1122,10 @@ impl ReadOnly {
 
     /// Read, and answer with what `read` answered and the number of the commit it read.
     ///
+    /// Each `read` ends by checking the journal's checkpoints, once for the whole `read` and not once a get, and as
+    /// built that check reads the journal again from the oldest segment it keeps to its end. A caller with many gets
+    /// makes them in one `read`.
+    ///
     /// # Errors
     ///
     /// What `read` answered, and [`Error::Expired`] if the checkpoint it stands on is no longer the newest or the
