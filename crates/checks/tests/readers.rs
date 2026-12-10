@@ -153,7 +153,10 @@ fn run(seed: u64) -> Ran {
 #[test]
 fn every_read_is_of_its_snapshot_or_refused_and_never_of_a_page_reused() {
     let (mut reads, mut newer, mut expired, mut deaths) = (0, 0, 0, 0);
-    for seed in 0..40 {
+    // A read of a root newer than its slot holds needs a whole commit made between the slot's swap and the root's
+    // load, a turn or two apart: about one seed in twelve reaches one, and seeds 0 to 39 none once a snapshot maps
+    // nothing (R4). Two hundred reach it in sixteen.
+    for seed in 0..200 {
         let (answered, left, ended) = run(seed);
         deaths += ended.iter().filter(|ended| matches!(ended, Ended::Died(_))).count();
         for (held, seq, asked) in answered {
