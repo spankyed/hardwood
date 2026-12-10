@@ -243,6 +243,16 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   ends. A mutant that only spins says nothing about the tests; a loop whose bound a mutant can take away is what
   made it spin.
 
+- **2026-12-09, the kernel's writer. A figure written before it was read, and wrong.** For elmdb's restore of a
+  hundred trees, what a load holds in memory was expected to be a few pages, a leaf being filled and a branch a level,
+  and the first reading agreed: none. It read the write's trees, which hold nothing of a load. A load keeps what each
+  leaf it wrote is to its parent until it is done, so it grows with the tree, and copied all of it once more to write
+  the branches. Counted where it is kept, it was 275 bytes a leaf. A figure that agrees with what was expected is read
+  again for what it counts. Held only inside a band after that, seven mutants of the sum that makes the figure lived
+  through it: a part subtracted, multiplied or mis-sized moved the sum by less than the band was wide. It is held now
+  by what the allocator gives back when the load is dropped, counted by an allocator that counts for the thread
+  (`hardwood_measure::heap`), equal at nineteen stops from one row to four extents, and each of the seven fails at its
+  first stop. A figure a structure gives of itself is held to a measure that reads none of what it sums.
 - **2026-12-09, the reviewer and the kernel's writer. A page size the door could not be asked for.** To read what
   a larger page buys (hardwood#275), the times needed the door to make a database at 8 and 16 KiB, which the format
   had always taken and the door never offered. Two rules were weighed for an open that asks a size of a database
