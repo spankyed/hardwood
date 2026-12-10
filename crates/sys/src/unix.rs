@@ -8,6 +8,9 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 
+/// What a file system mounted read-only answers a change: `EROFS`.
+pub(crate) const READ_ONLY: i32 = libc::EROFS;
+
 /// Whether an error code is the system having no room.
 pub(crate) fn is_full(code: i32) -> bool {
     matches!(code, libc::ENOSPC | libc::EDQUOT)

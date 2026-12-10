@@ -166,6 +166,90 @@ struct Read {
     ops: Vec<tree::Done>,
 }
 
+/// What the journal holds, read as a recovery reads it before anything is replayed: every record to where the last
+/// whole transaction ends, the checkpoints whose commit's record was read, newest first and but for those a session
+/// passed over, and what is held before the newest. Nothing is written: a recovery and an open that writes nothing
+/// read it alike, so the two find the same checkpoint (`docs/design.md`, Recovery and Read-only media).
+struct Found<F: File> {
+    journal: Journal<F>,
+    begins: Place,
+    read: Vec<Read>,
+    tail: (Place, Option<Hash128>),
+    /// Each commit read, by its number, and where its record ends.
+    commits: Vec<(Seq, Place)>,
+    checkpoints: Vec<(Seq, Kind)>,
+    before: Seq,
+}
+
+fn found<S: System>(
+    system: &mut S,
+    database: Database,
+    segment: u64,
+    stands_on: Option<(Seq, Seq)>,
+) -> Result<Found<S::File>, Error> {
+    let mut journal = Journal::open(system, database, segment)?;
+    let begins = journal.tail();
+    let mut read: Vec<Read> = Vec::new();
+    // The tail is where the last transaction ended: the records of one its writer did not finish are written
+    // over, and never stepped past.
+    let (tail, chain) = {
+        let mut reading = journal.read();
+        let mut ended = reading.end();
+        while let Some((_, record)) = reading.next(system)? {
+            let ops: Option<Vec<tree::Done>> = record.ops().map(|op| tree::Done::of(&op)).collect();
+            let (kind, epoch, durable) = (record.kind, record.epoch, record.durable);
+            let end = reading.end();
+            if !matches!(kind, Kind::Part | Kind::Seal { .. }) {
+                ended = end;
+            }
+            read.push(Read { end: end.0, kind, epoch, durable, ops: ops.unwrap_or_default() });
+        }
+        ended
+    };
+    // Each commit read, by its number, and where its record ends.
+    let commits: Vec<(Seq, Place)> = read
+        .iter()
+        .filter_map(|record| match record.kind {
+            Kind::Commit { seq, .. } => Some((seq, record.end)),
+            _ => None,
+        })
+        .collect();
+    let ends = |seq: Seq| commits.iter().find(|(at, _)| *at == seq).map(|(_, end)| *end);
+    // The checkpoints whose commit's record was read, newest commit first, but for those a session passed over: one
+    // before an epoch record that stands on an older was published to nobody, or did not verify, and nothing holds it
+    // since.
+    let mut checkpoints: Vec<(Seq, Kind)> = Vec::new();
+    // What the last epoch's session stood on, and what was held before that.
+    let mut stood = None;
+    for record in &read {
+        match record.kind {
+            Kind::Epoch { stands_on, before } => {
+                checkpoints.retain(|(seq, _)| *seq <= stands_on);
+                stood = Some((stands_on, before));
+            }
+            Kind::Checkpoint { seq, .. } if ends(seq).is_some() && stands_on.is_none_or(|(on, _)| seq <= on) => {
+                // Taken again of the same commit, the last is the one whose pages are there: a recovery since the
+                // other fell back from it.
+                checkpoints.retain(|(other, _)| *other != seq);
+                checkpoints.push((seq, record.kind));
+                stood = stood.filter(|(on, _)| *on != seq);
+            }
+            _ => {}
+        }
+    }
+    checkpoints.sort_by_key(|(seq, _)| core::cmp::Reverse(*seq));
+    // What is held before the newest: what its record says, or what the lock file or the last epoch record does of
+    // what a session stands on. The next older may be one nothing holds.
+    let before = match checkpoints.first() {
+        Some((newest, Kind::Checkpoint { before, .. })) => match stands_on.or(stood) {
+            Some((on, held)) if on == *newest => held,
+            _ => *before,
+        },
+        _ => Seq::NONE,
+    };
+    Ok(Found { journal, begins, read, tail: (tail, chain), commits, checkpoints, before })
+}
+
 /// A transaction's operations cut into records, each as many whole operations as a commit record holds, in order:
 /// where each record's operations end. Every record but the last is a part and the last is the commit, and a part
 /// holds at least as much as a commit, so each fits. Nothing, if one operation alone is more than a record holds:
@@ -878,67 +962,10 @@ impl<S: System> Hold<S> {
         stands_on: Option<(Seq, Seq)>,
         leased: &[Extent],
     ) -> Result<Replayed<S>, Error> {
-        let mut journal = Journal::open(system, database, segment)?;
-        let begins = journal.tail();
-        let mut read: Vec<Read> = Vec::new();
-        // The tail is where the last transaction ended: the records of one its writer did not finish are written
-        // over, and never stepped past.
-        let (tail, chain) = {
-            let mut reading = journal.read();
-            let mut ended = reading.end();
-            while let Some((_, record)) = reading.next(system)? {
-                let ops: Option<Vec<tree::Done>> = record.ops().map(|op| tree::Done::of(&op)).collect();
-                let (kind, epoch, durable) = (record.kind, record.epoch, record.durable);
-                let end = reading.end();
-                if !matches!(kind, Kind::Part | Kind::Seal { .. }) {
-                    ended = end;
-                }
-                read.push(Read { end: end.0, kind, epoch, durable, ops: ops.unwrap_or_default() });
-            }
-            ended
-        };
-        journal.at(tail, chain);
-        // Each commit read, by its number, and where its record ends.
-        let commits: Vec<(Seq, Place)> = read
-            .iter()
-            .filter_map(|record| match record.kind {
-                Kind::Commit { seq, .. } => Some((seq, record.end)),
-                _ => None,
-            })
-            .collect();
+        let Found { mut journal, begins, read, tail: (tail, chain), commits, checkpoints, before } =
+            found(system, database, segment, stands_on)?;
         let ends = |seq: Seq| commits.iter().find(|(at, _)| *at == seq).map(|(_, end)| *end);
-        // The checkpoints whose commit's record was read, newest commit first, but for those a session passed over: one
-        // before an epoch record that stands on an older was published to nobody, or did not verify, and nothing holds it
-        // since.
-        let mut checkpoints: Vec<(Seq, Kind)> = Vec::new();
-        // What the last epoch's session stood on, and what was held before that.
-        let mut stood = None;
-        for record in &read {
-            match record.kind {
-                Kind::Epoch { stands_on, before } => {
-                    checkpoints.retain(|(seq, _)| *seq <= stands_on);
-                    stood = Some((stands_on, before));
-                }
-                Kind::Checkpoint { seq, .. } if ends(seq).is_some() && stands_on.is_none_or(|(on, _)| seq <= on) => {
-                    // Taken again of the same commit, the last is the one whose pages are there: a recovery since the
-                    // other fell back from it.
-                    checkpoints.retain(|(other, _)| *other != seq);
-                    checkpoints.push((seq, record.kind));
-                    stood = stood.filter(|(on, _)| *on != seq);
-                }
-                _ => {}
-            }
-        }
-        checkpoints.sort_by_key(|(seq, _)| core::cmp::Reverse(*seq));
-        // What is held before the newest: what its record says, or what the lock file or the last epoch record does of
-        // what a session stands on. The next older may be one nothing holds.
-        let before = match checkpoints.first() {
-            Some((newest, Kind::Checkpoint { before, .. })) => match stands_on.or(stood) {
-                Some((on, held)) if on == *newest => held,
-                _ => *before,
-            },
-            _ => Seq::NONE,
-        };
+        journal.at(tail, chain);
         // Each, newest first, and then the empty database if the journal is whole. One whose process died before it
         // published it counts, and may be held by nothing: so all but the newest are verified whole.
         let mut taken = None;
@@ -2655,6 +2682,141 @@ fn changed_by_stamps<F: File>(tree: &mut Db<F>, read: &tracked::Ranges, since: S
         }
     }
     Ok(false)
+}
+
+/// A database opened without its lock file, which writes nothing (`docs/design.md`, Read-only media; the model is
+/// `models::read_only`). It asks the system for the data file, the journal's segments and each segment that is
+/// there, and of those it only reads: it makes nothing, takes no lock and no slot, and syncs nothing, so it opens a
+/// database on a file system mounted read-only.
+///
+/// It reads the journal as a recovery does first (`found`), stands on the newest checkpoint whose tree verifies,
+/// or the one before it, and replays every whole transaction past it into a write held in memory
+/// ([`Db::begin_in_memory`]), each held to the content hash its record carries: so it sees every commit the
+/// journal holds, each one answered durable among them, whether the writer closed or was killed. What it reads of
+/// the data file is its checkpoint's tree, and every commit past that is in memory. It is read at
+/// [`At::Writing`].
+///
+/// It holds nothing a writer through another mount can see, so the pages it reads are kept from reuse only while
+/// its checkpoint is the newest or the one before, by the writer's own rules. Each read ends by reading the
+/// journal's checkpoints again: if its own is neither, the read expired, whatever it read or was refused; if it is
+/// one of them, what the read was refused is the database's, damage among it.
+pub struct Unlocked<S: System> {
+    system: S,
+    database: Database,
+    segment: u64,
+    /// The checkpoint it stands on: none for a database with none, whose journal it read from its first record.
+    on: Seq,
+    /// The newest commit it replayed, or its checkpoint's: the commit it reads.
+    seq: Seq,
+    db: Db<S::File>,
+}
+
+impl<S: System> fmt::Debug for Unlocked<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Unlocked").field("on", &self.on).finish_non_exhaustive()
+    }
+}
+
+impl<S: System> Unlocked<S> {
+    /// Open `database`, with segments of `segment` bytes, writing nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoCheckpoint`] if no checkpoint the journal records verifies and the journal does not begin at its
+    /// first record; [`Error::Replayed`] if a commit replayed does not come to its record's content hash; and what
+    /// the system or the file refuses.
+    pub fn open(mut system: S, database: Database, segment: u64) -> Result<Unlocked<S>, Error> {
+        let Found { begins, read, checkpoints, before, .. } = found(&mut system, database, segment, None)?;
+        let store = Rc::new(Store::reading(system.data()?).map_err(tree::Error::Store)?);
+        // Each, newest first, as a recovery takes them: all but the newest verified whole.
+        let mut taken = None;
+        for (at, (seq, kind)) in checkpoints.iter().enumerate() {
+            let Kind::Checkpoint { root, .. } = *kind else { unreachable!("it is a checkpoint's record") };
+            let since = if at == 0 { before } else { Seq::NONE };
+            let mut tree = Db::shared(Rc::clone(&store));
+            if tree.follow_root(*seq, root.map(|(child, levels)| (child.page, levels))).is_ok()
+                && tree.verify(since).is_ok()
+            {
+                taken = Some((tree, *seq));
+                break;
+            }
+        }
+        let (mut tree, on) = match taken {
+            Some(taken) => taken,
+            None if begins == Place::head(0) => {
+                let mut tree = Db::shared(store);
+                tree.follow_root(Seq::NONE, None)?;
+                (tree, Seq::NONE)
+            }
+            None => return Err(Error::NoCheckpoint),
+        };
+        tree.begin_in_memory(on)?;
+        let mut newest = on;
+        // A transaction's parts, read before its commit record: its operations are theirs and then the commit's.
+        let mut parts: Vec<tree::Done> = Vec::new();
+        for record in &read {
+            let (seq, content) = match record.kind {
+                Kind::Part => {
+                    parts.extend(record.ops.iter().cloned());
+                    continue;
+                }
+                Kind::Commit { seq, content } => (seq, content),
+                Kind::Seal { .. } => continue,
+                _ => {
+                    parts.clear();
+                    continue;
+                }
+            };
+            let before = core::mem::take(&mut parts);
+            if seq <= on {
+                continue;
+            }
+            tree.go_on_as(seq)?;
+            for done in before.iter().chain(&record.ops) {
+                tree.apply(&done.op())?;
+            }
+            if tree.content(At::Writing)? != content {
+                return Err(Error::Replayed { seq });
+            }
+            newest = seq;
+        }
+        Ok(Unlocked { system, database, segment, on, seq: newest, db: tree })
+    }
+
+    /// The checkpoint it stands on.
+    #[must_use]
+    pub fn on(&self) -> Seq {
+        self.on
+    }
+
+    /// The commit it reads: the newest the journal held whole when it opened.
+    #[must_use]
+    pub fn seq(&self) -> Seq {
+        self.seq
+    }
+
+    /// Read: `read` is given the tree, to read at [`At::Writing`], and what it answers is answered once the
+    /// journal's checkpoints, read again, still have the one it stands on as the newest or the one before.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Expired`] if they do not, whatever `read` answered; what `read` refuses; and what the system
+    /// refuses of reading the journal again.
+    pub fn read<T>(&mut self, read: impl FnOnce(&mut Db<S::File>) -> Result<T, tree::Error>) -> Result<T, Error> {
+        let answer = read(&mut self.db);
+        self.check()?;
+        Ok(answer?)
+    }
+
+    /// Whether the checkpoint it stands on is still the newest the journal records or the one before it.
+    fn check(&mut self) -> Result<(), Error> {
+        let Found { checkpoints, before, .. } = found(&mut self.system, self.database, self.segment, None)?;
+        let newest = checkpoints.first().map_or(Seq::NONE, |(seq, _)| *seq);
+        match self.on == newest || self.on == before {
+            true => Ok(()),
+            false => Err(Error::Expired),
+        }
+    }
 }
 
 /// A read of one snapshot, by a slot of its process's own: what it reads is held to that snapshot, and each read
