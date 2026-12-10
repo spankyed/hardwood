@@ -1,6 +1,8 @@
 //! The journal over the simulated machine: what is appended is read back in order across seals, what was
 //! synced is there after a crash and what is read is a prefix of what was appended, nothing past the tail is
 //! read, and reading starts at the newest run of segments.
+use std::cell::RefCell;
+
 use hardwood_format::file::Database;
 use hardwood_format::journal::{Kind, Op, Record, Segment, Writer};
 use hardwood_format::seq::Seq;
@@ -8,7 +10,7 @@ use hardwood_sim::machine::{Machine, Name, Process};
 
 use hardwood_format::Malformed;
 use hardwood_kernel::journal::{Error, Journal, LEAST, Place, SEAL};
-use hardwood_kernel::system::{Fault, File, System};
+use hardwood_kernel::system::{Fault, File, How, Lock, System};
 
 const WHICH: Database = [7; 16];
 const OTHER: Database = [8; 16];
@@ -478,8 +480,12 @@ fn what_is_given_up_across_a_seal_is_zeros_and_no_segment_grows() {
     let (from, chain) = (journal.tail(), journal.chain());
     let before = bytes_of(&mut process, 0);
     let value = vec![9; FIFTH];
+    // A segment holds no more than five records of a fifth of it: by the sixth, the journal went on.
+    let mut appended = 0;
     while journal.tail().segment == 0 {
+        assert!(appended < 6, "{appended} records of a fifth of a segment and the journal is still in its first");
         journal.append(&mut process, Kind::Part, 1, Seq::NONE, &put(&value)).expect("it is appended");
+        appended += 1;
     }
     journal.give_up(&mut process, from, chain).expect("it is given up");
     assert_eq!((journal.tail(), journal.chain()), (from, chain));
@@ -510,4 +516,136 @@ fn what_lies_past_where_reading_stopped_is_found_to_the_segment_s_end() {
         file.write(byte, &[0]).expect("it is written");
         assert_eq!(journal.cut_past(&mut process, from), Ok(false), "none at {byte}");
     }
+}
+
+/// A process whose segment files let another process act once, right after the first read of segment 1's header:
+/// what a process scheduled between two of this one's calls does.
+struct Racing<'a> {
+    process: Process,
+    after_header: &'a dyn Fn(),
+}
+
+struct RacingFile<'a> {
+    file: <Process as System>::File,
+    number: Option<u64>,
+    after_header: &'a dyn Fn(),
+}
+
+impl File for RacingFile<'_> {
+    fn len(&self) -> u64 {
+        self.file.len()
+    }
+
+    fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+        let read = self.file.copy_out(at, into);
+        if self.number == Some(1) && at == 0 && into.len() == Segment::BYTES {
+            (self.after_header)();
+        }
+        read
+    }
+
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+        self.file.write(at, bytes)
+    }
+
+    fn grow(&mut self, len: u64) -> Result<(), Fault> {
+        self.file.grow(len)
+    }
+
+    fn sync(&mut self) -> Result<(), Fault> {
+        self.file.sync()
+    }
+}
+
+impl<'a> System for Racing<'a> {
+    type File = RacingFile<'a>;
+    type Shared = <Process as System>::Shared;
+
+    fn data(&mut self) -> Result<Self::File, Fault> {
+        Ok(RacingFile { file: self.process.data()?, number: None, after_header: self.after_header })
+    }
+
+    fn segments(&self) -> Result<Vec<u64>, Fault> {
+        self.process.segments()
+    }
+
+    fn segment(&mut self, number: u64, make: bool) -> Result<Option<Self::File>, Fault> {
+        let after_header = self.after_header;
+        Ok(self.process.segment(number, make)?.map(|file| RacingFile { file, number: Some(number), after_header }))
+    }
+
+    fn delete_segment(&mut self, number: u64) -> Result<(), Fault> {
+        self.process.delete_segment(number)
+    }
+
+    fn sync_directory(&mut self) -> Result<(), Fault> {
+        self.process.sync_directory()
+    }
+
+    fn shared(&mut self, words: usize) -> Result<Self::Shared, Fault> {
+        self.process.shared(words)
+    }
+
+    fn slots(&mut self, of: u64, block: u32, words: usize) -> Result<Option<Self::Shared>, Fault> {
+        self.process.slots(of, block, words)
+    }
+
+    fn me(&self) -> u64 {
+        self.process.me()
+    }
+
+    fn others(&self) -> Result<Vec<u64>, Fault> {
+        self.process.others()
+    }
+
+    fn forget(&mut self, other: u64) -> Result<(), Fault> {
+        self.process.forget(other)
+    }
+
+    fn lock(&mut self, which: Lock, how: How, wait: bool) -> Result<bool, Fault> {
+        self.process.lock(which, how, wait)
+    }
+
+    fn unlock(&mut self, which: Lock) -> Result<(), Fault> {
+        self.process.unlock(which)
+    }
+
+    fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
+        self.process.wait(word, while_it_holds)
+    }
+
+    fn wake(&self, word: usize) -> Result<(), Fault> {
+        self.process.wake(word)
+    }
+
+    fn now(&self) -> u64 {
+        self.process.now()
+    }
+}
+
+/// Another process makes the next segment while this one opens the journal: its header and then its first record,
+/// between the open's read of the header, which finds none, and its look for a record past it. The open reads the
+/// segment as made, not as damaged: a making writes the header before any record, so a record seen means the header
+/// was there first. Found by a schedule of `checkpoint.rs` (a process that joins while another trims the journal).
+#[test]
+fn a_segment_made_between_an_opens_two_reads_of_it_is_read_as_made() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    journal.append(&mut process, commit(1), 1, Seq::NONE, &put(b"one")).expect("it is appended");
+    // The next segment begun by another process: made and grown, its header not yet written.
+    let mut maker = machine.process();
+    let mut made = maker.segment(1, true).expect("the system answers").expect("it is made");
+    made.grow(LEAST).expect("it grows");
+    let made = RefCell::new(Some(made));
+    let finish = || {
+        if let Some(mut made) = made.borrow_mut().take() {
+            made.write(0, &Segment { database: WHICH, number: 1 }.to_bytes()).expect("it is written");
+            made.write(Place::head(1).at, &[7; 4]).expect("it is written");
+        }
+    };
+    let mut racing = Racing { process: machine.process(), after_header: &finish };
+    let opened = Journal::open(&mut racing, WHICH, LEAST);
+    assert!(made.borrow().is_none(), "the other process made the segment between the open's reads");
+    assert!(opened.is_ok(), "{:?}", opened.err());
 }

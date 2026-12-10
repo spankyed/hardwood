@@ -193,11 +193,25 @@ fn a_checkpoint_that_does_not_wait_goes_no_further_than_where_another_writes() {
     }
 }
 
+/// How many checkpoints the part that checkpoints asks for, at most, while the other writes: its loop ends there
+/// if the writing never does, where it would otherwise ask, and keep each answer, for ever.
+const LOOKS: usize = 8192;
+
+/// Sets the flag the checkpointing part waits on as the writing part ends, finished or panicked: a panic in it
+/// fails the run, where the other would otherwise ask for ever.
+struct Over(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Given up at whichever of its steps another process is writing, such a checkpoint leaves the database as a
 /// checkpointer's death there does: every write is made, and what is there at the end is opened and whole.
 #[test]
 fn a_checkpoint_given_up_at_any_step_leaves_every_write_made() {
-    let (mut taken, mut given_up) = (0, 0);
+    let (mut taken, mut given_up, mut most) = (0, 0, 0);
     for seed in 0..48 {
         let machine = Machine::new();
         drop(Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made"));
@@ -207,6 +221,7 @@ fn a_checkpoint_given_up_at_any_step_leaves_every_write_made() {
         let over = std::sync::Arc::clone(&done);
         let parts: Vec<Part> = vec![
             Box::new(move |process: &mut Process| {
+                let _over = Over(done);
                 let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
                 for n in 0..12u32 {
                     // Away from the lock a while, for some checkpoints to be taken and others to meet a write.
@@ -216,11 +231,12 @@ fn a_checkpoint_given_up_at_any_step_leaves_every_write_made() {
                     hold.transact(|db| db.put(b"t", &n.to_be_bytes(), &[1; 3000]).map(|_| ())).expect("committed");
                 }
                 hold.sync().expect("it syncs");
-                done.store(true, std::sync::atomic::Ordering::SeqCst);
             }),
             Box::new(move |process: &mut Process| {
                 let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
                 while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                    let asked = into.lock().expect("held").len();
+                    assert!(asked < LOOKS, "a checkpoint was asked for {LOOKS} times and the writes were not over");
                     let answer: Result<_, Error> = hold.checkpoint_unless_writing();
                     into.lock().expect("held").push(answer);
                 }
@@ -228,6 +244,7 @@ fn a_checkpoint_given_up_at_any_step_leaves_every_write_made() {
         ];
         let outcome = schedule::run(&machine, seed, Deaths::None, parts);
         assert_eq!(outcome.finding, None, "seed {seed}");
+        most = most.max(answers.lock().expect("held").len());
         for answer in answers.lock().expect("held").iter() {
             match answer {
                 Ok(Some(_)) => taken += 1,
@@ -239,6 +256,7 @@ fn a_checkpoint_given_up_at_any_step_leaves_every_write_made() {
         let mut opened = Hold::open(machine.process(), WHICH, LEAST).expect("it recovers");
         assert_eq!(rows(&mut opened).len(), 12, "seed {seed}");
     }
-    eprintln!("not waiting: {taken} taken, {given_up} not");
+    eprintln!("not waiting: {taken} taken, {given_up} not; at most {most} asked for in a run");
     assert!(taken > 0 && given_up > 0);
+    assert!(most <= LOOKS / 4, "{most} checkpoints asked for in a run, against a bound of {LOOKS}");
 }

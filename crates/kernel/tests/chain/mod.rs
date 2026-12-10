@@ -26,6 +26,8 @@ pub fn pages(file: &[u8], spill: Spill, page_size: u64) -> Vec<(u64, Seq)> {
             ),
         }
         pages.push((at, read.stamp));
+        // Read no further than the commit says: a chain that names a page it has already passed goes on for ever.
+        assert!(pages.len() as u64 * page_size <= spill.len, "the chain is longer than its commit says");
         match read.before {
             Some(before) => (at, named) = (before.page.get(), Some(before)),
             None => break,

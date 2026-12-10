@@ -413,25 +413,42 @@ each: calls that write pages a step. If LMDB pays what hardwood pays, the calls 
 the two and the ways below are weighed for hardwood's own sake. If it does not, one of them is owed to the
 claim.
 
-**The ways, none taken.**
+**The ways: one refused where there is a choice, one sized, none taken.**
 
-1. **Short-lived pages kept apart from long-lived ones.** A commit's root, its branches and its chain pages
-   are written again within a few commits; its leaves are not. Placed in a region of their own, taken in
-   order and come round to again, the short-lived pages of a commit are a run, and the region they leave
-   behind comes free whole a few commits later: no page is moved and the region is bounded by the commits
-   between checkpoints times a path. The leaves still go one to a hole. For the step that is its 14 branches
-   and the chain in a call or two and its 25 leaves in 25: about 27 calls for 39 pages. It also puts the
-   pages a checkpoint must sync most often side by side.
+1. **Short-lived pages kept apart from long-lived ones**: the way to take if the reading says the calls are
+   owed. A commit's root, its branches and its chain pages are written again within a few commits; its leaves
+   are not. Placed in a region of their own, taken in order and come round to again, the short-lived pages of
+   a commit are a run, and no page is moved. The leaves still go one to a hole. For the step that is its 14
+   branches and the chain in a call or two and its 25 leaves in 25: about 27 calls for 39 pages. It also puts
+   the pages a checkpoint must sync most often side by side. Sized by the kernel's writer (2026-12-09):
+   - The place a page is given is asked for where leaves are written and where branches are, so the caller is
+     the level, and a commit takes two sets of runs.
+   - A page waits under the commit that stopped using it and comes free once nothing holds a commit before
+     that one: the checkpoint before the newest, every reader's slot, every kept root. So the region comes
+     free in the order it was written but in steps, as checkpoints pass, and holds every short-lived page
+     written across two checkpoint intervals, about fifteen a commit.
+   - A reader that stalls, or a backup's kept slot, holds all of it. So the region has a bound, and where the
+     next place round is still held a commit falls back to the holes or the file's end.
+   - A stretch of the region come free is an extent like any other, which the leaves' policy takes first as
+     it stands. Leaves are kept off it: the smallest extents first for leaves, or the region marked its own.
+   - A branch over leaves that do not change lives long and is stepped round: one run more.
+   It is a piece of its own, bookkeeping, the kernel's writer's, after W3b, and is not cut before the reading.
 2. **A commit's pages from the end of the file, and the holes left to the vacuum** (#194). One run a commit.
    The file grows by what steady work leaves in holes until the vacuum moves the tail into them, so the vacuum
    becomes part of every database's cost, and a page moved costs more than the call it saves: a write, a sum
    and its parent written again. It wants a bound on how far the file may grow before holes are taken.
-3. **Pages written through a map of the file**, as LMDB does when it is asked to. No call a page at all: a
-   page is copied into the map and the system writes it. Every page here is summed and every read holds a page
-   to its sum, which is the guard LMDB lacks against a stray write into the map. What it costs is in
-   design.md's terms: a write the medium refuses is then a fault delivered to the process and not an answer a
-   commit can act on, the simulated system has no such write, and Windows maps differently. It is a change to
-   the design, and is written here so that it is refused or taken with its reasons, once.
+3. **Pages written through a map of the file: refused on Linux and macOS** (2026-12-09), by design.md's fifth
+   principle, that no option can corrupt, which has no writable map for the reasons LMDB's own has. A stray
+   write through a writable map changes the database, where there the map is read-only and such a write
+   faults. And a write the system cannot make, a full disk or a file cut short, is then a fault delivered to
+   the process and not an answer a commit can refuse and give back, and a write refused part-way and given
+   back is held by tests now. There a call's write and a read-only map of the same file agree, so nothing is
+   owed for which those two would be the price; what a writable map would save is the calls, which the first
+   way recovers most of with neither given up. Windows is the other case and is not this way: design.md ("On
+   Windows a file is read the way it is written") has the data file written and read through views alone,
+   because there a view and a file call need not agree, so both costs are paid for correctness and not for
+   speed, once that path is built. A step's calls are then counted on Windows as what that path makes them,
+   and nothing here changes it.
 4. **The holes, and the calls counted.** As W3 leaves it, with the budget corrected as above, and the same
    paid again at every checkpoint's sync.
 

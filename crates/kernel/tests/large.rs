@@ -162,6 +162,8 @@ fn parts_a_dead_writer_left_are_not_replayed_with_the_commit_after_a_recovery() 
             let _ = large(&mut hold, 5, 400 << 10);
         });
         let outcome = schedule::run(&machine, 1, Deaths::At { nth: 0, call }, vec![part]);
+        // A writer that panicked did not die, and never finishes: the run would go on for ever.
+        assert_eq!(outcome.finding, None, "call {call}");
         if *outcome.ended.values().next().expect("it ran") == Ended::Finished {
             break;
         }

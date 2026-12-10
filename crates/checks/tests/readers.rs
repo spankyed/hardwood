@@ -141,6 +141,9 @@ fn run(seed: u64) -> Ran {
     }
     let outcome = schedule::run(&machine, seed, Deaths::OneIn { one_in: 400, most: 1 }, parts);
     assert_eq!(outcome.finding, None, "seed {seed}");
+    // The longest run of the checks: it stays far under the schedule's bound, so that the bound is not reached by
+    // a run that is only slow.
+    assert!(outcome.turns <= schedule::TURNS / 4, "seed {seed}: {} turns", outcome.turns);
     let answered = std::mem::take(&mut *answered.lock().expect("held"));
     let left = left.lock().expect("held").clone();
     (answered, left, outcome.ended.into_values().collect())
