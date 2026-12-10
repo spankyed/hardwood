@@ -84,10 +84,13 @@ struct Tries {
     sleeps: usize,
 }
 
-/// A process whose calls for locks and syncs are logged.
+/// A process whose calls for locks and syncs are logged, and that may be slow: before each try of the sync lock it
+/// takes `slow` turns of the machine's, as one the system set aside between its look at the durable number and its
+/// try would, while the others run.
 struct Watched<'p> {
     process: &'p mut Process,
     log: Shared,
+    slow: u64,
 }
 
 /// A file of that process: the data file, or a segment by its number.
@@ -147,7 +150,7 @@ impl File for Of {
 
 impl<'p> Watched<'p> {
     fn new(process: &'p mut Process, log: &Shared) -> Watched<'p> {
-        Watched { process, log: Arc::clone(log) }
+        Watched { process, log: Arc::clone(log), slow: 0 }
     }
 
     fn of(&self, file: <Process as System>::File, name: String) -> Of {
@@ -214,6 +217,11 @@ impl System for Watched<'_> {
             }
             if which == Lock::Writer && wait && log.waiting.contains(&me) {
                 log.writer_waited += 1;
+            }
+        }
+        if which == Lock::Sync && !wait {
+            for _ in 0..self.slow {
+                self.process.now();
             }
         }
         let taken = self.process.lock(which, how, wait)?;
@@ -315,7 +323,9 @@ fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable()
                 let (log, made_by) = (Arc::clone(&log), Arc::clone(&made_by));
                 Box::new(move |process: &mut Process| {
                     let mut drawn = Drawn::new(seed.wrapping_mul(7) ^ u64::from(nth));
-                    let mut hold = Hold::open(Watched::new(process, &log), WHICH, LEAST).expect("it joins");
+                    let mut watched = Watched::new(process, &log);
+                    watched.slow = if drawn.once_in(2) { drawn.below(40) } else { 0 };
+                    let mut hold = Hold::open(watched, WHICH, LEAST).expect("it joins");
                     let me = hold.system().me();
                     log.lock().expect("held").ever.insert(me);
                     for n in 0..2 + drawn.below(6) as u8 {
