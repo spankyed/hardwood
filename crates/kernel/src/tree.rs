@@ -3100,8 +3100,8 @@ impl<F: File> Db<F> {
     pub fn put(&mut self, tree: &[u8], key: &[u8], value: &[u8]) -> Result<bool, Error> {
         // One no record holds is linked from pages of the write's own, written, synced and read back now. Refused, the
         // pages are the write's until it ends. A value a cell holds lies nowhere else, so it is not linked, as one
-        // sealed is not (`Hold::sealed`).
-        let lies_elsewhere = value.len() > LIFTED && value.len() > self.store.page_size() / 4;
+        // sealed is not (`Hold::sealed`). A page is 4,096 bytes at least (`format::file`), so a cell holds `LIFTED`.
+        let lies_elsewhere = value.len() > Limits::of(self.store.page_size()).value;
         if lies_elsewhere && (Op::Put { tree, key, value }).bytes() > Record::OPS {
             let spill = self.staged(value)?;
             return self.link(tree, key, spill);
