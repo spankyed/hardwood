@@ -27,6 +27,11 @@ concurrency:
 
 jobs:
   fuse:
+    strategy:
+      fail-fast: false
+      matrix:
+        # base: the system crate as it was before #323, with the link; master: with the rename.
+        at: [base, master]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -36,6 +41,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - if: matrix.at == 'base'
+        run: git checkout aad4a6552a216af83f1ca094af76b7354c06e56d -- crates/sys && git log -1 --format=%h aad4a65 && grep -n "hard_link" crates/sys/src/lib.rs
       - name: LazyFS, built at its pinned commit
         timeout-minutes: 15
         run: |
