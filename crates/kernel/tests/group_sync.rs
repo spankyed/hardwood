@@ -1,18 +1,22 @@
 //! One sync at a time across processes (D3b, `durable.one-sync-at-a-time`, `docs/design.md`, Group sync). Every
 //! sync of the journal or the data file is made by the process that holds the sync lock; the lock is only tried,
-//! never waited for in a call; nobody holding it waits for the writer lock; and processes that wait at once for
-//! commits made before them are answered by one sync between them. Each process of the simulated machine runs in an
+//! never waited for in a call, nor is the writer lock by a process waiting for durability; nobody holding it waits
+//! for the writer lock; a recovery and the epoch it begins sync under it; one that takes it after another's sync
+//! covered its commit syncs nothing; and processes that wait at once for commits made before them are answered by
+//! one sync between them. Each process of the simulated machine runs in an
 //! order a seed draws, and its every call for a lock and every sync is logged by a wrapper of its system.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use hardwood_format::seq::Seq;
-use hardwood_kernel::commit::Hold;
+use hardwood_kernel::commit::{Error, Hold};
 use hardwood_kernel::journal::LEAST;
 use hardwood_kernel::system::{Fault, File, How, Lock, System};
-use hardwood_sim::machine::{Machine, Process};
+use hardwood_sim::Syncing;
+use hardwood_sim::machine::{Machine, Name, Process};
 use hardwood_sim::schedule::{self, Deaths, Part};
 
 const WHICH: [u8; 16] = *b"a database's own";
@@ -31,14 +35,18 @@ struct Log {
     blocked: usize,
     /// Calls for the writer lock, waiting, by a process holding the sync lock.
     writer_under_sync: usize,
+    /// Calls for the writer lock, waiting, by a process in the round being counted.
+    writer_waited: usize,
 }
 
 type Shared = Arc<Mutex<Log>>;
 
-/// A process whose calls for locks and syncs are logged.
+/// A process whose calls for locks and syncs are logged: and, once, something run as it calls for the sync lock,
+/// before the call is made.
 struct Watched<'p> {
     process: &'p mut Process,
     log: Shared,
+    hook: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 /// A file of that process: the data file, or a segment by its number.
@@ -92,7 +100,11 @@ impl File for Of {
     }
 }
 
-impl Watched<'_> {
+impl<'p> Watched<'p> {
+    fn new(process: &'p mut Process, log: &Shared) -> Watched<'p> {
+        Watched { process, log: Arc::clone(log), hook: RefCell::new(None) }
+    }
+
     fn of(&self, file: <Process as System>::File, name: String) -> Of {
         Of { file, name, me: self.process.me(), log: Arc::clone(&self.log) }
     }
@@ -154,6 +166,14 @@ impl System for Watched<'_> {
             if which == Lock::Writer && wait && log.holder == Some(me) {
                 log.writer_under_sync += 1;
             }
+            if which == Lock::Writer && wait && log.waiting.contains(&me) {
+                log.writer_waited += 1;
+            }
+        }
+        if which == Lock::Sync
+            && let Some(hook) = self.hook.borrow_mut().take()
+        {
+            hook();
         }
         let taken = self.process.lock(which, how, wait)?;
         if which == Lock::Sync && taken {
@@ -210,8 +230,7 @@ fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sy
             .map(|_| {
                 let log = Arc::clone(&log);
                 Box::new(move |process: &mut Process| {
-                    let watched = Watched { process, log: Arc::clone(&log) };
-                    let mut hold = Hold::join(watched, WHICH, LEAST, 1).expect("it is laid out");
+                    let mut hold = Hold::join(Watched::new(process, &log), WHICH, LEAST, 1).expect("it is laid out");
                     log.lock().expect("held").waiting.insert(hold.system().me());
                     let durable = hold.sync().expect("it syncs");
                     assert!(durable >= newest, "answered {durable:?}, short of {newest:?}");
@@ -227,7 +246,7 @@ fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sy
             [("segment 0", true)],
             "seed {seed}: the round asked {round:?}"
         );
-        assert_eq!((log.blocked, log.writer_under_sync), (0, 0), "seed {seed}");
+        assert_eq!((log.blocked, log.writer_under_sync, log.writer_waited), (0, 0, 0), "seed {seed}");
         drop(maker);
     }
 }
@@ -247,8 +266,7 @@ fn every_sync_is_made_under_the_sync_lock_whoever_makes_it() {
             .map(|nth| {
                 let log = Arc::clone(&log);
                 Box::new(move |process: &mut Process| {
-                    let watched = Watched { process, log };
-                    let mut hold = Hold::open(watched, WHICH, LEAST).expect("it joins");
+                    let mut hold = Hold::open(Watched::new(process, &log), WHICH, LEAST).expect("it joins");
                     for n in 0..3_u8 {
                         let key = [nth, n];
                         hold.transact(|db| db.put(b"t", &key, &[n; 64]).map(|_| ())).expect("it is committed");
@@ -272,4 +290,96 @@ fn every_sync_is_made_under_the_sync_lock_whoever_makes_it() {
     // That the checkpoints synced the data file, and the test is not empty.
     assert!(checkpoints > 0, "no checkpoint synced the data file");
     eprintln!("group_sync: 32 orders, {syncs} syncs, {checkpoints} of the data file, every one under the sync lock");
+}
+
+/// A process that takes the sync lock after another's sync covered the commit it waits for syncs nothing, though a
+/// commit was made since: it looks again under the lock. As it calls for the lock, another process syncs everything
+/// committed and commits once more. Written before it was read: no sync of its own.
+#[test]
+fn a_waiter_that_takes_the_lock_after_another_s_sync_covered_its_commit_syncs_nothing() {
+    let machine = Machine::new();
+    let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    maker.sync().expect("what making wrote is synced");
+    let log = Shared::default();
+    let mut process = machine.process();
+    let mut waiter = Hold::join(Watched::new(&mut process, &log), WHICH, LEAST, 1).expect("it is laid out");
+    let (first, ()) = maker.transact(|db| db.put(b"t", b"a", b"1").map(|_| ())).expect("it is committed");
+    *waiter.system().hook.borrow_mut() = Some(Box::new(move || {
+        assert_eq!(maker.sync(), Ok(first), "the other's sync covers the commit");
+        maker.transact(|db| db.put(b"t", b"b", b"2").map(|_| ())).expect("it is committed");
+    }));
+    let durable = waiter.sync().expect("it syncs");
+    assert_eq!(durable, first);
+    let log = log.lock().expect("held");
+    assert_eq!(log.syncs, Vec::new(), "it synced for a commit made after the one it waited for");
+}
+
+/// A process that recovers a session whose sync failed, with the others attached, syncs the journal under the sync
+/// lock, its own sync and the new epoch's both.
+#[test]
+fn a_recovery_and_the_epoch_it_begins_sync_under_the_sync_lock() {
+    let machine = Machine::new();
+    let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    maker.transact(|db| db.put(b"t", b"a", &[1; 300]).map(|_| ())).expect("it is committed");
+    maker.sync().expect("it syncs");
+    let log = Shared::default();
+    let mut process = machine.process();
+    let mut recovers = Hold::join(Watched::new(&mut process, &log), WHICH, LEAST, 1).expect("it is laid out");
+    for n in 0..3_u8 {
+        maker.transact(|db| db.put(b"t", &[b'b' + n], &[n; 300]).map(|_| ())).expect("it is committed");
+    }
+    machine.sync_as(Syncing::AsLinux);
+    machine.refuse_next_sync(Name::Segment(0));
+    assert_eq!(maker.sync(), Err(Error::Poisoned));
+    machine.sync_as(Syncing::Refused);
+    recovers.recover().expect("it recovers");
+    let log = log.lock().expect("held");
+    let journal: Vec<_> = log.syncs.iter().filter(|(_, file, _)| file.starts_with("segment")).collect();
+    assert!(journal.len() >= 2, "the recovery's sync and its epoch's: {:?}", log.syncs);
+    assert!(log.syncs.iter().all(|(.., held)| *held), "synced without the lock: {:?}", log.syncs);
+}
+
+/// A process that opens after one was killed, and finds nobody, recovers, and begins its epoch at its first write; a
+/// commit of several records whose append the system refuses after a part zeroes the part; and the zeros are synced
+/// as it closes. Each of those
+/// syncs of the journal is made under the sync lock.
+#[test]
+fn an_opener_after_a_death_begins_its_epoch_and_syncs_what_it_zeroed_under_the_sync_lock() {
+    let machine = Machine::new();
+    let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    maker.transact(|db| db.put(b"t", b"a", &[1; 300]).map(|_| ())).expect("it is committed");
+    // It dies between calls: nothing of it runs after, its closing included.
+    machine.kill(maker.system().me());
+    for (lock, of) in machine.held_by_the_dead() {
+        machine.let_go(lock, of);
+    }
+    std::mem::forget(maker);
+    let log = Shared::default();
+    let mut process = machine.process();
+    {
+        let mut opener = Hold::open(Watched::new(&mut process, &log), WHICH, LEAST).expect("it recovers");
+        opener.transact(|db| db.put(b"t", b"b", b"2").map(|_| ())).expect("it is committed");
+        opener.sync().expect("it syncs");
+        // A commit of several records, whose append the system refuses at a call of the journal's: from the first
+        // call on, until one is refused after a part was appended, which giving the commit up zeroes.
+        for after in 0..64 {
+            machine.refuse_after(|name| matches!(name, Name::Segment(_)), Some(after));
+            let refused = opener
+                .transact(|db| (0..2_500_u32).try_for_each(|n| db.put(b"t", &n.to_be_bytes(), &[1; 1000]).map(|_| ())));
+            machine.refuse_after(|_| false, None);
+            assert!(refused.is_err(), "refused after {after}: the commit was made");
+            if opener.journal().has_zeros_unsynced() {
+                break;
+            }
+        }
+        assert!(opener.journal().has_zeros_unsynced(), "no refusal left a part to zero");
+        // Every commit is durable, so the close makes no round, and syncs the zeros alone; it takes no checkpoint, as
+        // one that wrote nothing.
+        opener.close(false);
+    }
+    let log = log.lock().expect("held");
+    let journal = log.syncs.iter().filter(|(_, file, _)| file.starts_with("segment")).count();
+    // Written before it was read: the epoch's, the round's, and the zeros' as it closes.
+    assert_eq!(journal, 3, "{:?}", log.syncs);
+    assert!(log.syncs.iter().all(|(.., held)| *held), "synced without the lock: {:?}", log.syncs);
 }

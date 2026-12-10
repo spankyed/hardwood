@@ -2088,27 +2088,51 @@ impl<S: System> Hold<S> {
                 .map(Some);
         }
         let beginning = begin && self.epoch_not_begun();
+        let newest = self.lock.committed();
         if !beginning {
-            if !self.sync_lock(Some(self.lock.committed()))? {
+            if !self.sync_lock(Some(newest))? {
                 return Ok(Some(self.lock.durable()));
             }
             if let Some(noted) = self.noted_without_the_lock() {
                 return self.holding_the_sync_lock(|hold| hold.synced(noted)).map(Some);
             }
             // It must append again, or a commit was being published as it looked, and that is the writer's to do: the
-            // sync lock is let go before the writer lock is waited for, and tried again under it.
+            // sync lock is let go before the writer lock is taken, and tried again under it.
             self.let_go_of_the_sync_lock()?;
         }
-        self.locked_if(wait, |hold| {
-            let copy = hold.ready()?;
-            let copy = if beginning { hold.begun(copy)? } else { copy };
-            if !hold.sync_lock(Some(copy.committed))? {
-                return Ok(hold.lock.durable());
+        if !wait {
+            return self.locked_if(false, |hold| hold.round_under_the_writer_lock(beginning));
+        }
+        // The writer lock is tried too, never waited for in a call, with the durable number looked at between tries: a
+        // sync another makes meanwhile may cover the newest commit, and the round is answered. An epoch to begin is not
+        // answered so, since only its commit says where the epoch before ended. Each sleep is bounded, as the sync
+        // lock's is, and the loop ends by the lock or by the number.
+        loop {
+            let wake = self.lock.wake();
+            if !beginning {
+                self.in_session()?;
+                if self.lock.durable() >= newest {
+                    return Ok(Some(self.lock.durable()));
+                }
             }
-            hold.holding_the_sync_lock(|hold| {
-                let noted = hold.noting(copy.committed, copy.tail)?;
-                hold.synced(noted)
-            })
+            if let Some(durable) = self.locked_if(false, |hold| hold.round_under_the_writer_lock(beginning))? {
+                return Ok(Some(durable));
+            }
+            self.system.wait(WAKE, wake, LOOK)?;
+        }
+    }
+
+    /// Under the writer lock: the round of a sync that must append again or begin the session's epoch, with the sync
+    /// lock tried under it.
+    fn round_under_the_writer_lock(&mut self, beginning: bool) -> Result<Seq, Error> {
+        let copy = self.ready()?;
+        let copy = if beginning { self.begun(copy)? } else { copy };
+        if !self.sync_lock(Some(copy.committed))? {
+            return Ok(self.lock.durable());
+        }
+        self.holding_the_sync_lock(|hold| {
+            let noted = hold.noting(copy.committed, copy.tail)?;
+            hold.synced(noted)
         })
     }
 
