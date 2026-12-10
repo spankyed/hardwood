@@ -161,6 +161,7 @@ fn what_the_space_keeps_of_what_changed_is_what_comparing_finds() {
                     marked = None;
                 }
             }
+            space.assert_whole();
             let now = whole(&space);
             assert_eq!(now.0.iter().copied().collect::<Vec<_>>(), runs(&pages, |_, page| page == Page::Free));
             assert_eq!(space.free_and_out(), runs(&pages, |_, page| page == Page::Free), "round {round}");

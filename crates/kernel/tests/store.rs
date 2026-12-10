@@ -351,6 +351,11 @@ fn bytes_in_pages_of_their_own_are_read_as_written_and_end_in_zeros() {
     assert_eq!(store.write_spilled(number(3), &bytes).err(), Some(Error::NoSuchPage(number(3))));
 }
 
+/// The most times running the system is let refuse a call before the test fails, and not for ever if a change makes
+/// every call refused. The refusals are drawn by seed, one call in three: the most any seed here draws running is 8
+/// for a call and 13 for making the store.
+const TRIES: u32 = 64;
+
 /// Ask `call` of the store until the system does it, counting the times it would not, and holding the store to
 /// being as it was each time.
 fn until_done<T>(
@@ -358,7 +363,7 @@ fn until_done<T>(
     refusals: &mut u32,
     mut call: impl FnMut(&mut Store<Sim>) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    loop {
+    for _ in 0..TRIES {
         let before = (store.end(), store.file().len());
         match call(store) {
             Err(Error::System(Fault::Io(_) | Fault::Full)) => {
@@ -368,6 +373,7 @@ fn until_done<T>(
             answered => return answered,
         }
     }
+    panic!("the system refused a call {TRIES} times running")
 }
 
 /// Every kind of call refused one time in three, by a seed, over calls drawn from the same seed. A call the
@@ -380,6 +386,7 @@ fn a_call_the_system_refuses_has_changed_nothing_and_may_be_made_again() {
         // the refusals drawn from further along, until it is made.
         let mut tries = 0;
         let mut refused = loop {
+            assert!(tries < u64::from(TRIES), "seed {seed}: making the store was refused {TRIES} times running");
             let refusing = Refusing::every_call(seed + 1000 * tries, 3);
             match Store::create(Sim::refusing(refusing), PAGE as u32, WHICH) {
                 Ok(store) => break store,
@@ -676,4 +683,67 @@ fn no_page_is_taken_for_a_store_kept_quiet() {
     let mut store = made();
     let _quiet = store.quiet();
     let _ = store.take(1);
+}
+
+/// A file that takes its sums as the format does, with `off` put into each, and counts them.
+struct Summing {
+    file: Sim,
+    off: u32,
+    sums: std::cell::Cell<u64>,
+}
+
+impl File for Summing {
+    fn len(&self) -> u64 {
+        self.file.len()
+    }
+
+    fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+        self.file.copy_out(at, into)
+    }
+
+    fn crc32c(&self, before: u32, input: &[u8]) -> u32 {
+        self.sums.set(self.sums.get() + 1);
+        hardwood_kernel::hash::crc32c(before, input) ^ self.off
+    }
+
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+        self.file.write(at, bytes)
+    }
+
+    fn grow(&mut self, len: u64) -> Result<(), Fault> {
+        self.file.grow(len)
+    }
+
+    fn sync(&mut self) -> Result<(), Fault> {
+        self.file.sync()
+    }
+}
+
+/// A page read from the file is held to the sum the file takes, once, the first time it is read: a system that
+/// has a faster way of taking it is what checks every page it reads, and one whose sum is not the format's would
+/// find every page damaged.
+#[test]
+fn a_page_read_from_the_file_is_held_to_the_sum_the_file_takes() {
+    let mut store = made();
+    store.take(2).expect("there is room");
+    store.write(number(1), &leaf(1, Seq::NONE)).expect("it was given out");
+    store.write(number(2), &leaf(2, Seq::NONE)).expect("it was given out");
+    let summing = |off: u32| Summing { file: store.file().clone(), off, sums: std::cell::Cell::new(0) };
+    let reader = Store::open(summing(0)).expect("it is a database");
+    let mut kept = Kept::new(8);
+    assert_eq!(reader.page(&mut kept, number(1), None).ok().as_deref(), Some(&leaf(1, Seq::NONE)[..]));
+    // A page's sum is taken in three: what is before the four bytes that carry it, them as zero, and the rest.
+    assert_eq!(reader.file().sums.get(), 3);
+    assert!(reader.page(&mut kept, number(1), None).is_ok());
+    assert!(reader.page(&mut Kept::new(8), number(1), None).is_ok());
+    assert_eq!(reader.file().sums.get(), 3, "a page believed is not summed again");
+    assert!(reader.page(&mut kept, number(2), None).is_ok());
+    assert_eq!(reader.file().sums.get(), 6);
+    // So it is of a file lent to the store.
+    let mut lent = summing(1);
+    let wrong = Store::open(&mut lent).expect("it is a database");
+    let damaged = wrong.page(&mut Kept::new(8), number(1), None).err();
+    assert!(matches!(damaged, Some(Error::Damaged { why: Malformed::Checksum { .. }, .. })), "{damaged:?}");
+    drop(wrong);
+    assert_eq!(lent.sums.get(), 3);
 }

@@ -106,6 +106,11 @@ impl system::File for Handle {
         self.file.metadata().map_or(0, |metadata| metadata.len())
     }
 
+    /// By the processor's own instruction where it has one ([`crc32c`]).
+    fn crc32c(&self, before: u32, input: &[u8]) -> u32 {
+        crc32c::crc32c(before, input)
+    }
+
     fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
         if let Some(read) = self.mapped(at, into) {
             return read;
@@ -612,9 +617,35 @@ impl System for Directory {
 
 #[cfg(test)]
 mod tests {
-    use hardwood_kernel::system::{How, Lock, System};
+    use hardwood_kernel::hash;
+    use hardwood_kernel::system::{File as _, How, Lock, System};
 
-    use super::Directory;
+    use super::{Directory, Handle};
+
+    /// A file of the real system takes CRC32C as the format does, on inputs drawn at random and their every length to
+    /// past a page, begun from nothing and from a sum: the page store holds every page it reads to it.
+    #[test]
+    fn a_file_takes_the_format_s_crc32c() {
+        let path = std::env::temp_dir().join(format!("hardwood-sums-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).expect("made");
+        let handle = Handle::of(file, false, true);
+        let mut state = 0x6861_7264_776f_6f64_u64;
+        let input: Vec<u8> = (0..4200)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (state >> 56) as u8
+            })
+            .collect();
+        for len in 0..=input.len() {
+            for before in [0, 0x1234_5678] {
+                let took = handle.crc32c(before, &input[..len]);
+                assert_eq!(took, hash::crc32c(before, &input[..len]), "{len} bytes after {before:#x}");
+            }
+        }
+        drop(handle);
+        let _ = std::fs::remove_file(path);
+    }
 
     /// What a process held is free as it closes the database, while a child it is starting has copies of what it had
     /// open: here, copies of its descriptors.
