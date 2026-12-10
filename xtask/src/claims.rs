@@ -133,6 +133,14 @@ const CLAIMS: &[Claim] = &[
         &[by(0, Model), by(2, Sim)],
     ),
     claim(
+        "commit.what-no-record-holds-is-refused",
+        "A write with an operation no journal record holds, whose key alone no record holds or a put of a value a \
+         cell holds beside a key that with it no record holds, is refused as too large at its commit: nothing of it \
+         is committed, before or after a restart, the pages it took are free again, and the next write commits as \
+         ever. A put of a value longer than a cell holds whose link a record holds is linked and committed.",
+        &[by(4, Sim)],
+    ),
+    claim(
         "sequence.never-reissued",
         "A sequence number is never issued twice, across any recovery.",
         &[by(0, Model), by(2, Sim)],

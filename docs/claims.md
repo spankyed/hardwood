@@ -117,6 +117,7 @@ Stage 2 is in progress.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
+| `commit.what-no-record-holds-is-refused` | A write with an operation no journal record holds, whose key alone no record holds or a put of a value a cell holds beside a key that with it no record holds, is refused as too large at its commit: nothing of it is committed, before or after a restart, the pages it took are free again, and the next write commits as ever. A put of a value longer than a cell holds whose link a record holds is linked and committed. | a simulation | `crates/checks/tests/too_large.rs` |
 | `replay.spares-staged-extents` | Replay never gives a commit an extent a staged value was written into, or one a writer still there is filling, a commit it replays reads what was linked there, a fall back included, and no extent is left held by a writer that is gone. | a simulation | `crates/checks/tests/staged.rs` |
 | `os.punch-hole-under-map.macos` | On macOS, punching a hole in a file leaves a live shared mapping of it valid and every other page as it was. | a run on the system | `crates/probes/tests/punch.rs` |
 | `os.punch-hole-under-map.windows` | On Windows, zeroing a range of a sparse file leaves a live mapped view of it valid and every other page as it was. | a run on the system | `crates/probes/tests/punch.rs` |
