@@ -65,6 +65,13 @@ use crate::system::{Fault, File};
 
 /// Why the store did not do what was asked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(
+    not(debug_assertions),
+    allow(
+        clippy::manual_non_exhaustive,
+        reason = "`Quiet` is made only where debug assertions are, and is in every build"
+    )
+)]
 pub enum Error {
     /// The system refused. Nothing was changed, and the call may be made again.
     System(Fault),
