@@ -328,6 +328,8 @@ fn a_reader_pending_as_a_writer_mends_is_given_nothing_newer_than_the_root_it_lo
             let mut reads = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it is laid out");
             let me = reads.system().me();
             let slots = reads.system().slots(me, 0, WORDS).expect("asked").expect("made");
+            // Its block made and added for, before a slot in it is marked, as every process's reader does.
+            reads.lock_file().join_members();
             slots.store(1, reads.system().now());
             slots.store(0, Slot::Pending.word());
             let process = between::process(&machine);

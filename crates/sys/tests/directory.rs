@@ -105,6 +105,41 @@ fn a_process_s_own_lock_says_it_is_there_and_its_slots_are_read_by_another() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A writer keeps another process's slots for as long as nobody attaches or goes (W4). That process goes and another
+/// opener forgets it: its file is not named by `others` from then, for the writer or for anyone, though the writer
+/// still has a view of it. On Windows a file with a view cannot be removed, and a forgotten one is given a name
+/// `others` does not list, which the next tidy removes once no view is left.
+#[test]
+fn a_forgotten_process_is_not_listed_though_a_writer_keeps_a_view_of_its_slots() {
+    let dir = fresh("forgotten");
+    let mut writer = Directory::open(&dir).expect("it is there");
+    let mut gone = Directory::open(&dir).expect("it is there");
+    let mut opener = Directory::open(&dir).expect("it is there");
+    for process in [&mut writer, &mut gone] {
+        assert_eq!(process.lock(Lock::Own, How::Exclusive, false), Ok(true));
+    }
+    let theirs = gone.me();
+    gone.slots(theirs, 0, 64).expect("asked").expect("made");
+    let kept = writer.slots(theirs, 0, 64).expect("asked").expect("there");
+    drop(gone);
+    assert_eq!(opener.lock(Lock::Of(theirs), How::Shared, false), Ok(true), "its lock is free");
+    opener.forget(theirs).expect("it is forgotten");
+    opener.unlock(Lock::Of(theirs)).expect("it is let go");
+    assert_eq!(opener.others(), Ok(vec![writer.me()]));
+    assert_eq!(writer.others(), Ok(vec![]));
+    // The writer, listing again, lets its view go; the next opener's tidy leaves nothing of the forgotten process.
+    drop(kept);
+    drop(Directory::open(&dir).expect("it is there"));
+    let left: Vec<String> = std::fs::read_dir(&dir)
+        .expect("listed")
+        .map(|entry| entry.expect("an entry").file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(&format!("{theirs:016x}")))
+        .collect();
+    assert_eq!(left, Vec::<String>::new(), "nothing of the forgotten process is left");
+    drop((writer, opener));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_writer_lock_is_one_holder_s_at_a_time() {
     let dir = fresh("writer");

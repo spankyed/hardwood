@@ -122,31 +122,64 @@ impl Slot {
 /// run out by `now`, it marks expired; and it says the oldest snapshot the rest hold, or was given.
 ///
 /// A block made while it looks is all zero, and a slot marked in it after the look is a reader that loads a
-/// number no older than `newest` ([`System::slots`]).
+/// number no older than `newest` ([`System::slots`]). It is [`list`] and [`look_through`], asking the system for
+/// every block again; a writer that keeps what it listed, while the membership word stands, asks for none.
 ///
 /// # Errors
 ///
 /// What the system refused. Nothing is then known of the readers, and nothing is to be reused on the look.
 pub fn look<S: System>(system: &mut S, own: u32, newest: Seq, now: u64, lease: u64) -> Result<Option<Seq>, Fault> {
-    let mut oldest = None;
+    let mut blocks = list(system)?;
     let me = system.me();
-    let mut processes: Vec<u64> = system.others()?;
-    processes.push(me);
-    for process in processes {
+    for block in 0..own {
+        // A block of this process's own is made by asking for it: so its own are the `own` it has made.
+        blocks.extend(system.slots(me, block, WORDS)?);
+    }
+    Ok(look_through(&blocks, newest, now, lease))
+}
+
+/// Every other process's blocks of reader slots: the processes whose own lock files are there, and each one's
+/// blocks from the first until there is none.
+///
+/// **The membership word.** A process makes its blocks itself, in order from the first, and they go only with its
+/// own lock file, all of them: so a block not found here was made after the scan passed it. A process that makes a
+/// block adds one to the lock file's membership word after making it and before marking a slot in it, and a
+/// writer that keeps what this found, with the word as it loaded it before, needs to list again only once the word
+/// has moved: a block made since, and not found, either was added for before the writer loaded the word, which then
+/// moved, or after, and then every slot in it is marked after, by a reader that loads a number no older than the
+/// writer's newest. A forgotten process's file is added for too, so that its blocks, kept, do not hold back for
+/// ever what a kept slot in them held. That is `models::membership`, a block in it being a file of its own.
+///
+/// # Errors
+///
+/// What the system refused.
+pub fn list<S: System>(system: &mut S) -> Result<Vec<S::Shared>, Fault> {
+    let mut blocks = Vec::new();
+    for process in system.others()? {
         for block in 0.. {
-            // A block of this process's own is made by asking for it: so its own are the `own` it has made.
-            if process == me && block >= own {
-                break;
-            }
             let Some(slots) = system.slots(process, block, WORDS)? else { break };
-            for at in 0..SLOTS {
-                if let Some(held) = look_at(&slots, at, newest, now, lease) {
-                    oldest = Some(held.min(oldest.unwrap_or(held)));
-                }
+            blocks.push(slots);
+        }
+    }
+    Ok(blocks)
+}
+
+/// The look at the slots of `blocks`, as [`look`] has it, asking the system nothing.
+pub fn look_through<'a, W: Shared + 'a>(
+    blocks: impl IntoIterator<Item = &'a W>,
+    newest: Seq,
+    now: u64,
+    lease: u64,
+) -> Option<Seq> {
+    let mut oldest = None;
+    for slots in blocks {
+        for at in 0..SLOTS {
+            if let Some(held) = look_at(slots, at, newest, now, lease) {
+                oldest = Some(held.min(oldest.unwrap_or(held)));
             }
         }
     }
-    Ok(oldest)
+    oldest
 }
 
 /// One slot looked at: what it holds once looked at, if anything.

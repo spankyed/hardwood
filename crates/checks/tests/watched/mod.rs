@@ -17,7 +17,10 @@ pub enum Call {
     Sync,
     SyncDirectory,
     Load,
+    /// A store or a swap of a shared word.
     Store,
+    /// An add to a shared word: a count bumped (the wake word, the membership word), which sets no state of its own.
+    Add,
     Lock(Lock, How),
     Unlock(Lock),
     Other,
@@ -113,7 +116,7 @@ impl<W: Shared> Shared for WatchedShared<W> {
     }
 
     fn add(&self, word: usize, more: u64) -> u64 {
-        told(&self.by, Call::Store, || self.inner.add(word, more))
+        told(&self.by, Call::Add, || self.inner.add(word, more))
     }
 }
 
