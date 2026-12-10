@@ -766,6 +766,10 @@ pub struct Db<F: File> {
     store: Access<F>,
     kept: Kept,
     commits: Vec<Commit>,
+    /// The trees found in one catalog, by name, and that a name is not in it (R6): the catalog's root as its
+    /// parent says it, which is what it holds, and what was found under each name asked for. A read finds its tree
+    /// here before it searches the catalog again; another catalog's root empties it.
+    found: (Option<(PageNumber, u32, Seq)>, Vec<(Bytes, Option<Tree>)>),
     /// What each handle holds: the commit's place among the commits.
     held: BTreeMap<u64, usize>,
     /// How many handles have been given.
@@ -1019,6 +1023,9 @@ const WALKS: usize = 64;
 /// How many pages a database keeps in memory.
 const KEEPS: usize = 256;
 
+/// How many names a database keeps what it found under in one catalog.
+const FOUND: usize = 16;
+
 /// The first commit's epoch. Sessions and their epochs arrive with the journal.
 const EPOCH: u32 = 1;
 
@@ -1124,6 +1131,7 @@ impl<F: File> Db<F> {
             store,
             kept: Kept::new(KEEPS),
             commits: vec![none],
+            found: (None, Vec::new()),
             held: BTreeMap::new(),
             handles: 0,
             write: None,
@@ -1214,6 +1222,7 @@ impl<F: File> Db<F> {
     pub fn forget(&mut self) {
         self.kept = Kept::new(KEEPS);
         self.store.forget();
+        self.found = (None, Vec::new());
     }
 
     /// Where the commit a read at `at` is of begins, or nothing if the commit has no tree. The open write has no

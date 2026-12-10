@@ -1887,7 +1887,7 @@ impl<S: System> Hold<S> {
         if let Ok(store) = &store {
             self.reading = Some((self.attached, Rc::clone(store)));
         }
-        let db = store.map(Db::shared).and_then(|mut db| db.follow_root(held, root).map(|seq| (db, seq)));
+        let db = store.map(Db::shared).and_then(|mut db| db.follow_root_to_read(held, root).map(|seq| (db, seq)));
         match db {
             Ok((db, seq)) => {
                 reader.db = Some(db);

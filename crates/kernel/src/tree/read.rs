@@ -396,19 +396,33 @@ impl<F: File> Db<F> {
     /// The tree a commit has under a name, from the commit's catalog.
     pub(super) fn committed(&mut self, commit: Commit, tree: &[u8]) -> Result<Option<Tree>, Error> {
         let Some(catalog) = commit.catalog else { return Ok(None) };
-        let Some(bytes) = self.get_in(&Node::Page(catalog), commit.height, tree)? else { return Ok(None) };
-        let entry = catalog::Entry::read(&bytes)?;
-        let root = entry.root.map(|(page, checksum, stamp)| {
-            let child = Child { page, checksum, stamp, interval: entry.swapped, count: entry.count, hash: entry.hash };
-            Node::Page(Under::new(child, entry.summary))
-        });
-        Ok(Some(Tree {
-            root,
-            height: entry.height,
-            created: entry.created,
-            swapped: entry.swapped,
-            layout: entry.layout,
-        }))
+        // Found before in this catalog, it is not searched for again (R6). A catalog is what its root's parent says
+        // of it: its page, its checksum and its stamp.
+        let which = (catalog.child.page, catalog.child.checksum, catalog.child.stamp);
+        if self.found.0 != Some(which) {
+            self.found = (Some(which), Vec::new());
+        }
+        if let Some((_, found)) = self.found.1.iter().find(|(name, _)| name.as_slice() == tree) {
+            return Ok(found.clone());
+        }
+        let found = match self.get_in(&Node::Page(catalog), commit.height, tree)? {
+            None => None,
+            Some(bytes) => {
+                let entry = catalog::Entry::read(&bytes)?;
+                let root = entry.root.map(|(page, checksum, stamp)| {
+                    let (interval, count, hash) = (entry.swapped, entry.count, entry.hash);
+                    Node::Page(Under::new(Child { page, checksum, stamp, interval, count, hash }, entry.summary))
+                });
+                let (height, created, swapped, layout) = (entry.height, entry.created, entry.swapped, entry.layout);
+                Some(Tree { root, height, created, swapped, layout })
+            }
+        };
+        // No more names are kept than a read is likely to ask of: past that, the oldest found goes.
+        if self.found.1.len() == FOUND {
+            self.found.1.remove(0);
+        }
+        self.found.1.push((tree.to_vec(), found.clone()));
+        Ok(found)
     }
 
     /// The tree the open write has under a name, if it has one: its own if it has touched it, and the newest
@@ -822,6 +836,61 @@ impl<F: File> Db<F> {
         // What a parent would say of it, but for the count and the hash, which are of what is under it.
         let node = self.load(&child, height)?;
         let child = Child { count: Self::count_of(&node), hash: Self::hash_of(&node).to_le_bytes(), ..child };
+        self.commits.push(Commit { seq, catalog: Some(Under::new(child, &[])), height, space: None });
+        Ok(seq)
+    }
+
+    /// [`Db::follow_root`] for a tree that is only read (R5): the root page is summed once, by the store as it is
+    /// read with no parent, and the checksum it carries is then the checksum of its bytes; and it is held to its
+    /// structure where it lies and not turned into rows, once for as long as the store believes it. It refuses what
+    /// [`Db::follow_root`] refuses. What a parent would say of how many trees are under the root and of their
+    /// entries' hash is not had, since it is of every row under it: so [`Db::root`] says none and zeros for them,
+    /// and a tree followed so is not one to verify or to write from.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::follow_root`].
+    pub fn follow_root_to_read(&mut self, held: Seq, root: Option<(PageNumber, u8)>) -> Result<Seq, Error> {
+        if self.write.is_some() {
+            return Err(Error::WriteOpen);
+        }
+        let Some((page, height)) = root else {
+            self.commits.push(Commit { seq: held, catalog: None, height: 0, space: None });
+            return Ok(held);
+        };
+        let bytes = self.store.page(&mut self.kept, page, None)?;
+        let header = page::Header::read(&bytes)?;
+        let seq = header.stamp;
+        let carried = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        // A page this reader kept was not summed by this read: then it is, as it always was.
+        let checksum = match self.store.is_believed(page, (carried, seq)) {
+            true => carried,
+            false => page::checksum_by(&bytes, |before, input| self.store.file().crc32c(before, input))?,
+        };
+        let expected = (checksum, seq);
+        match (header.kind, height) {
+            (Kind::Leaf, 1) => {
+                let leaf = Leaf::open(&bytes)?;
+                if !self.store.structure_held(page, expected) {
+                    self.believe_leaf(&leaf)?;
+                    self.store.hold_structure(page, expected);
+                }
+            }
+            (Kind::Branch, 2..) => {
+                let branch = Branch::open(&bytes)?;
+                if !self.store.structure_held(page, expected) {
+                    self.believe_branch(&branch)?;
+                    self.store.hold_structure(page, expected);
+                }
+            }
+            (Kind::Leaf, _) | (Kind::Head | Kind::Space, 2..) => {
+                return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch)));
+            }
+            (Kind::Branch | Kind::Head | Kind::Space, _) => {
+                return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf)));
+            }
+        }
+        let child = Child { page, checksum, stamp: seq, interval: seq, count: 0, hash: [0; 16] };
         self.commits.push(Commit { seq, catalog: Some(Under::new(child, &[])), height, space: None });
         Ok(seq)
     }

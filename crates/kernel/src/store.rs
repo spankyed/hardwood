@@ -438,6 +438,13 @@ impl<F: File> Store<F> {
         run.1 &= !(1 << (number as usize % RUN));
     }
 
+    /// Whether the page is believed as `expected`: summed whole, by this store, when it carried that checksum and
+    /// that stamp. Then the checksum it carries is the checksum of its bytes, and summing it again says nothing new.
+    #[must_use]
+    pub fn is_believed(&self, page: PageNumber, expected: Expected) -> bool {
+        self.belief(page.get()) == expected
+    }
+
     /// Whether the page summed whole as `expected` has been held to its structure since
     /// ([`Store::hold_structure`]): then the pass over its every cell that holds it so is not made again, for as
     /// long as that is what is believed of the page. It is as a sum spared: said of the bytes that were summed.
