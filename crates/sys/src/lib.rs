@@ -370,6 +370,7 @@ impl Directory {
             let opened = match which {
                 Lock::Writer => Some(self.file("writer", true)?),
                 Lock::Recovery => Some(self.file("recovery", true)?),
+                Lock::Sync => Some(self.file("sync", true)?),
                 Lock::Own => Some(self.file(&self.own_name(), false)?),
                 Lock::Of(other) => match self.file(&own(other), false) {
                     Ok(file) => Some(file),
