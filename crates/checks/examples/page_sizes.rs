@@ -8,6 +8,13 @@
 //! 200 thousand and 13 million keys of 16 bytes; and every page a commit writes is four times the bytes to sum,
 //! hash and write. A value lies in its leaf up to about a quarter of a page.
 //!
+//! Three ways of building (the last table), written before it was run: put in no order, leaves end about two
+//! thirds full and branches as well, as the tables above have them; put in order, and loaded (`Db::load_inside`,
+//! rows given in order and the tree planted), every leaf and branch but the last of each level is filled to the end,
+//! so the tree has about two thirds of the pages and is no higher, and a cold read takes no more pages. A load holds
+//! about 275 bytes a leaf it has written (#293's figure), so about 7 MB for 2 million rows of 16-byte keys at 4 KiB,
+//! and a quarter of that at 16 KiB.
+//!
 //! Run by hand: `cargo run --release -p hardwood-checks --example page_sizes`. It makes 27 trees, the largest of 2
 //! million rows, one at a time in memory, which takes minutes in release. It is an example and not a test so that
 //! no check runs it: the night's `--ignored` tests run in debug, where it would take hours.
@@ -22,7 +29,7 @@ use hardwood_format::page::{self, Kind};
 use hardwood_kernel::commit::Hold;
 use hardwood_kernel::journal::LEAST;
 use hardwood_kernel::system::{Fault, File};
-use hardwood_kernel::tree::{At, Db, Layout};
+use hardwood_kernel::tree::{At, Db, Layout, Load};
 use hardwood_sim::machine::Machine;
 use hardwood_sim::{Asked, Call, Sim};
 
@@ -333,6 +340,96 @@ fn committed(
     wrote
 }
 
+/// How a tree is built: put in no order, put in order, or loaded in order and planted.
+#[derive(Clone, Copy)]
+enum Built {
+    Random,
+    InOrder,
+    Loaded,
+}
+
+impl std::fmt::Display for Built {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Built::Random => "no order",
+            Built::InOrder => "in order",
+            Built::Loaded => "loaded",
+        })
+    }
+}
+
+/// A tree built one of the three ways: its height and a cold read's pages, its leaves and branches, the rows a leaf
+/// and the entries a branch on average, and for a load the most it held in memory, read every thousand rows.
+fn built(page: u32, count: u64, key_len: usize, how: Built) -> String {
+    let mut db = match how {
+        Built::Random => made(page, count, key_len),
+        Built::InOrder | Built::Loaded => {
+            let mut keys: Vec<(Vec<u8>, u64)> = (0..count).map(|n| (key(n, key_len), n)).collect();
+            keys.sort_unstable();
+            let mut db = Db::create(counting(), page, WHICH).expect("an empty file takes a database");
+            let mut held = 0;
+            if let Built::InOrder = how {
+                db.begin().expect("it begins");
+                db.create_tree(TREE, Layout::default()).expect("the tree is made");
+                db.commit().expect("it is committed");
+                for batch in keys.chunks(BATCH as usize) {
+                    db.begin().expect("it begins");
+                    for (key, n) in batch {
+                        db.put(TREE, key, &value(*n, VALUE)).expect("it is put");
+                    }
+                    db.commit().expect("it is committed");
+                    forget_log(&mut db);
+                }
+            } else {
+                db.begin().expect("it begins");
+                let mut load: Load = db.load_inside(Layout::default()).expect("a write is open");
+                for (at, (key, n)) in keys.iter().enumerate() {
+                    db.load_row(&mut load, key, &value(*n, VALUE)).expect("it is loaded");
+                    if at % 1_000 == 999 {
+                        held = held.max(load.held());
+                    }
+                }
+                held = held.max(load.held());
+                let planted = db.loaded(&mut load).expect("it is loaded").expect("it has rows");
+                db.plant(TREE, &planted).expect("it is planted");
+                db.commit().expect("it is committed");
+                forget_log(&mut db);
+            }
+            LOAD_HELD.set(held);
+            db
+        }
+    };
+    db.forget();
+    forget_log(&mut db);
+    db.get(At::Newest, TREE, &key(count / 2, key_len)).expect("it is read").expect("it is there");
+    let cold = moved(&db, Call::CopyOut).0;
+    let root = db.root(At::Newest).expect("it is read").expect("there is a tree");
+    let height = cold - usize::from(root.height);
+    let walked = walk(db.store().file().sim.bytes(), Some((root.child, root.height))).expect("it walks");
+    let roots = walked.trees + 1;
+    let entries = (walked.leaves + walked.branches - roots) as f64 / walked.branches.max(1) as f64;
+    // The catalog of one tree is a leaf.
+    let leaves = walked.leaves - 1;
+    let held = match how {
+        Built::Loaded => {
+            let held = LOAD_HELD.get();
+            format!("{held} ({} a leaf)", held / leaves.max(1) as usize)
+        }
+        Built::Random | Built::InOrder => "-".to_string(),
+    };
+    format!(
+        "| {page} | {count} | {key_len} | {how} | {height} | {cold} | {leaves} | {} | {:.1} | {:.1} | {held} |",
+        walked.branches,
+        count as f64 / leaves as f64,
+        entries
+    )
+}
+
+thread_local! {
+    /// The most the last load held, in bytes.
+    static LOAD_HELD: Cell<usize> = const { Cell::new(0) };
+}
+
 /// The tree's height E2's arithmetic gives, of full pages: a leaf holds rows of the key, the value and seven bytes
 /// of cell in what a page has past its 18 of header, and a branch a child in 50 bytes and its key.
 fn expected_height(page: u32, count: u64, key_len: usize) -> u8 {
@@ -558,4 +655,19 @@ fn main() {
     println!(
         "Bytes hashed are not counted: the tree's hashes are taken in the kernel, where no file sees them. Bytes summed are counted only as the file is asked for a CRC32C, which is when a page is read and checked (store.rs) or a root followed: a page written is sealed by `page::seal` and `page::checksum` in the kernel, so what a commit sums of what it writes is not in the column."
     );
+    println!();
+    println!(
+        "Three ways of building at 2 million rows: put in no order {BATCH} to a commit, put in order {BATCH} to a commit, and loaded in order in one write and planted. A load's most held is read every thousand rows, with what it is a leaf of the tree."
+    );
+    println!();
+    println!(
+        "| page | rows | key | built | height | cold read: pages | leaves | branches | rows a leaf | entries a branch | load: most held, bytes |"
+    );
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+    let shapes = PAGES.iter().map(|&page| (page, 16)).chain([(4096, 8), (4096, 64)]);
+    for (page, key_len) in shapes {
+        for how in [Built::Random, Built::InOrder, Built::Loaded] {
+            println!("{}", built(page, 2_000_000, key_len, how));
+        }
+    }
 }
