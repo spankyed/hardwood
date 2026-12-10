@@ -1047,7 +1047,8 @@ In this order.
 
 1. Stage 5's gate: `tree.matches-lmdb` on Windows, the claims of [The bounds](#the-bounds), then a whole
    run started by hand at the commit that holds the gate.
-2. The vacuum (#194) with its plants (#210), and the plan for a snapshot's cost (#195).
+2. The vacuum (#194) with its plants (#210). The plan for a snapshot's cost (#195) is closed: R1, R4 and R2
+   (#251) are what it planned.
 3. Restore while open (`use.restore-while-open`): `Db::restored` has no simulation, and #214's checks of the
    restore's design are owed.
 4. The staged joiner's invariant, written down; `replay.spares-staged-extents`, which nothing holds yet.
