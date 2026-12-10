@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use hardwood_format::seq::Seq;
@@ -37,9 +37,21 @@ struct Log {
     writer_under_sync: usize,
     /// Calls for the writer lock, waiting, by a process in the round being counted.
     writer_waited: usize,
+    /// By each process in the round being counted: its tries of the sync lock or the writer lock, and its sleeps.
+    tries: BTreeMap<u64, Tries>,
+    /// Wakes of the word made by processes in the round being counted.
+    wakes: usize,
 }
 
 type Shared = Arc<Mutex<Log>>;
+
+/// A waiter's tries of a lock, taken and refused, and its sleeps.
+#[derive(Default, Clone, Copy, Debug)]
+struct Tries {
+    taken: usize,
+    refused: usize,
+    sleeps: usize,
+}
 
 /// A process whose calls for locks and syncs are logged: and, once, something run as it calls for the sync lock,
 /// before the call is made.
@@ -176,6 +188,17 @@ impl System for Watched<'_> {
             hook();
         }
         let taken = self.process.lock(which, how, wait)?;
+        if matches!(which, Lock::Sync | Lock::Writer) && !wait {
+            let mut log = self.log.lock().expect("held");
+            if log.waiting.contains(&me) {
+                let tries = log.tries.entry(me).or_default();
+                if taken {
+                    tries.taken += 1;
+                } else {
+                    tries.refused += 1;
+                }
+            }
+        }
         if which == Lock::Sync && taken {
             let mut log = self.log.lock().expect("held");
             assert_eq!(log.holder, None, "the system gave the sync lock to {me} while {:?} held it", log.holder);
@@ -192,10 +215,21 @@ impl System for Watched<'_> {
     }
 
     fn wait(&self, word: usize, while_it_holds: u64, at_most: u64) -> Result<(), Fault> {
+        let me = self.process.me();
+        let mut log = self.log.lock().expect("held");
+        if log.waiting.contains(&me) {
+            log.tries.entry(me).or_default().sleeps += 1;
+        }
+        drop(log);
         self.process.wait(word, while_it_holds, at_most)
     }
 
     fn wake(&self, word: usize) -> Result<(), Fault> {
+        let mut log = self.log.lock().expect("held");
+        if log.waiting.contains(&self.process.me()) {
+            log.wakes += 1;
+        }
+        drop(log);
         self.process.wake(word)
     }
 
@@ -221,8 +255,21 @@ fn made(commits: u8) -> (Machine, Hold<Process>, Seq) {
 /// answered by one sync of the journal between them, made under the sync lock: the one that takes it first syncs
 /// everything committed, and the others find the durable number come to the newest commit. Written before it was
 /// read: one sync, of segment 0, on each of 32 seeds; before D3b each that found the number short synced again.
+///
+/// A waiter's loop has no counted bound in the kernel: it ends when it takes a lock or finds its commit durable, by
+/// the model's leads-to. So that one that spins shows as a number, each waiter's tries of a lock and its sleeps are
+/// counted here, and the wakes made. A try the system refuses is followed by a sleep, so none is refused more often
+/// than it sleeps. One it grants is the sync lock, the writer lock to append again, or the sync lock under it: three
+/// in a round. A wake is made as the sync lock is let go, which a process does at most twice in a round, once taken
+/// and found not needed or let go for the writer lock, and once after its sync: `2 * PROCESSES` in all. How many
+/// sleeps a waiter makes is the system's: the simulator's ends at any change of the machine, as a real wait may end
+/// for nothing, and its clock passes every sleep's bound at one turn in sixteen. It is reported. (Written first: at
+/// most two tries and one sleep. Read: a waiter refused 11 times and sleeping as often as the holder's round ran on.)
 #[test]
 fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sync() {
+    const PROCESSES: usize = 4;
+    let mut most = Tries::default();
+    let mut most_wakes = 0;
     for seed in 0..32_u64 {
         let (machine, maker, newest) = made(4);
         let log = Shared::default();
@@ -247,8 +294,25 @@ fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sy
             "seed {seed}: the round asked {round:?}"
         );
         assert_eq!((log.blocked, log.writer_under_sync, log.writer_waited), (0, 0, 0), "seed {seed}");
+        assert!(log.wakes <= 2 * PROCESSES, "seed {seed}: {} wakes", log.wakes);
+        most_wakes = most_wakes.max(log.wakes);
+        for (who, &it) in &log.tries {
+            assert!(it.refused <= it.sleeps, "seed {seed}: process {who} spun: {it:?}");
+            assert!(it.taken <= 3, "seed {seed}: process {who} took a lock past its round's three: {it:?}");
+            most.taken = most.taken.max(it.taken);
+            most.refused = most.refused.max(it.refused);
+            most.sleeps = most.sleeps.max(it.sleeps);
+        }
         drop(maker);
     }
+    eprintln!(
+        "group_sync: a waiter took a lock at most {} times of 3, was refused at most {} and slept at most {}; at most \
+         {most_wakes} wakes in a round, of {}",
+        most.taken,
+        most.refused,
+        most.sleeps,
+        2 * PROCESSES
+    );
 }
 
 /// Every sync of the journal and of the data file, of commits, rounds, checkpoints and closes, in every order a
