@@ -218,6 +218,24 @@ fn a_wait_given_a_time_says_nothing_once_it_has_gone_by() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A wait given a little more than the tenth of a second each system's wait sleeps at most answers none no sooner than
+/// it was told, again and again: the kernel's clock is whole milliseconds, so after its first sleep it can find the time
+/// gone by up to one sooner than the door does, and the door waits again for what is left.
+#[test]
+fn a_wait_past_the_system_s_tenth_of_a_second_answers_none_no_sooner_than_it_was_told() {
+    let dir = fresh("wait-past-a-tenth");
+    let db = Db::open(&dir).expect("it opens");
+    let (_, first) = db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+    for extra in 1..=24 {
+        let within = Duration::from_millis(100) + Duration::from_micros(extra * 137);
+        let began = Instant::now();
+        assert_eq!(db.wait_for_commit(first.seq, within), Ok(None));
+        let took = began.elapsed();
+        assert!(took >= within, "given {within:?} it answered after {took:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A thread blocked in a wait given a time ends within that time of being told its database is closing, though no
 /// commit is ever made: it looks up each time the wait answers none, sees it is told, and closes (D1). With no time,
 /// the wait would sleep on with nothing to wake it.

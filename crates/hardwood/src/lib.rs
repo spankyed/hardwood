@@ -1451,12 +1451,8 @@ impl Db {
         let until = Instant::now().checked_add(within);
         let mut mended = 0;
         loop {
-            // The kernel's time is the system's clock, in whole milliseconds: what is left is rounded up, and the
-            // wait is made again if it comes back before the time has gone by here.
-            let left = until.map_or(Some(u64::MAX), |until| {
-                let left = until.saturating_duration_since(Instant::now());
-                (!left.is_zero()).then(|| u64::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX))
-            });
+            // The wait is made again if the kernel comes back before the time has gone by here.
+            let left = milliseconds_left(until, Instant::now());
             let waited = self.inner.hold.borrow_mut().wait_for(after, left.unwrap_or(0));
             match waited {
                 Ok(None) if left.is_some() => {}
@@ -1809,9 +1805,33 @@ impl Drop for Sealed {
     }
 }
 
+/// What is left of a wait that ends at `until`, as the kernel is given it: the system's clock, in whole milliseconds,
+/// rounded up, so that what is less than one is one and never a wait of none that would come straight back and spin.
+/// None once nothing is left, and the most there is for a wait with no end.
+fn milliseconds_left(until: Option<Instant>, now: Instant) -> Option<u64> {
+    until.map_or(Some(u64::MAX), |until| {
+        let left = until.saturating_duration_since(now);
+        (!left.is_zero()).then(|| u64::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is left of a wait is rounded up to the millisecond, never down to none, and none once the time has gone by.
+    #[test]
+    fn what_is_left_of_a_wait_is_rounded_up_and_none_once_it_has_gone_by() {
+        let now = Instant::now();
+        let after = |nanos: u64| Some(now + Duration::from_nanos(nanos));
+        assert_eq!(milliseconds_left(after(1), now), Some(1), "a nanosecond is a millisecond");
+        assert_eq!(milliseconds_left(after(999_999), now), Some(1));
+        assert_eq!(milliseconds_left(after(1_000_000), now), Some(1));
+        assert_eq!(milliseconds_left(after(1_000_001), now), Some(2));
+        assert_eq!(milliseconds_left(after(0), now), None, "nothing left");
+        assert_eq!(milliseconds_left(Some(now), now + Duration::from_millis(5)), None, "gone by");
+        assert_eq!(milliseconds_left(None, now), Some(u64::MAX), "no end");
+    }
 
     /// What the kernel refuses, as a caller of the door is told it: each refusal it acts on by a variant of its own, a
     /// file the system refused by the kind of error, and the rest as what it was.
