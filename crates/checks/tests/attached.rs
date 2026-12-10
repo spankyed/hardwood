@@ -83,7 +83,9 @@ impl Watcher for Times {
         let now = log.now;
         match call {
             Call::Read => self.pages.borrow_mut().push(now),
-            Call::Store | Call::Add => self.stores.borrow_mut().push(now),
+            // An add bumps a count, the wake word's after a lock is let go: it sets no state of the session's, and a
+            // commit's wake may come after a recovery has taken the writer lock its commit let go of.
+            Call::Store => self.stores.borrow_mut().push(now),
             // What a recovery has its hands on it has from when it took this, not from one another got to first.
             Call::Lock(Lock::Recovery, _) => {
                 self.recovery_lock.set(now);

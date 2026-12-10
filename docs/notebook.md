@@ -324,6 +324,15 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
   asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
   most it reaches, and each was shown to fail, naming that count, when held just under it.
+- **2026-12-10, the kernel's writer. A lock that a stopped holder kept.** D3b's sync lock made one sync at a time,
+  and with it a living process stopped while it held the lock kept every other from durability and from a
+  checkpoint. The kernel's tests ran another process between calls only where neither lock was held, so they could
+  not see it; the reviewer's attached.rs stops a checkpointer at each of its calls, and found it on Linux
+  (hardwood-performance's read of #350). Before D3b nothing a process held outside the writer lock kept anyone. A
+  waiter now gives up on the lock, not on durability, after a second of the clock with the durable number unmoved,
+  and syncs as every process did before. The model came first, with a holder stopped for ever and a raise and its
+  store as two steps, since a give-up makes two raisers. The claim that said one sync at a time was withdrawn, not
+  rewritten: with a give-up it is false, and what is claimed is what a give-up costs.
 - **2026-12-10, the kernel's writer. Two places a build reads back what it laid out.** W3 keeps each page a build
   lays out until the build is done and then writes each run in one call. The kernel's own tests found the two
   places where something is read from the file before then: a load, which wrote each leaf as it went, and a root
@@ -595,6 +604,27 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   reviewer found the two counts looser than the design, a death early in a run allowing every later waiter a
   second short sync. All of it went into the model before a line of the code: 4.5 million states, and a plant for
   each rule, one of them stuck.
+- **2026-12-10, the kernel's writer. Where the model's shape and the kernel's part.** Writing D3b's code showed the
+  model's checkpoint holding the writer lock throughout, which the kernel's does not, so the model took the kernel's
+  shape before the code went on. The first plants left four sites standing, each a sync made outside the lock where
+  no test reached it: a look under the lock, a recovery's sync, an epoch's begin, and a close's zeros. Each is now
+  reached on purpose: a hook in the waiter's call for the lock runs another's sync and a commit, a refused sync
+  poisons a session another recovers, and a refused commit of several records leaves a part to zero. The reviewer
+  asked that a waiter's loop, bounded by the model's leads-to and not by a count, show a spin as a number. The figure
+  written first, two tries and one sleep, was wrong: the simulator's sleep ends at any change of the machine, as a
+  real one may end for nothing, so what is bounded is a refused try by a sleep, and the sleeps are reported.
+- **2026-12-10, the kernel's writer. Four findings from the one reading the code was not written for.** Reading D3b's
+  code at 0e01aa3, hardwood-performance found what no test had been written to see. First, the writer lock was
+  tried with a sleep between tries, but the commit's publish woke the word while the writer lock was still held, and
+  its let go woke nobody: a waiter behind a writer slept out its bound (the reviewer's Sim mark found the same, at
+  seed 46). Second, a wait was for the newest commit as it began, so a sync that covered the waiter's own commit
+  did not answer it. Third, a checkpoint's sync of its record noted nothing, so commits made while the data file
+  synced waited behind the record's sync and then synced again. Fourth, the hidden-process tests did not say they
+  ever ran the other process. Each rule went into the model first, where the record's noting taken out is shown to
+  cover no waiter over 7.6 million states, and the design holds over 11.3 million. A plant of each was killed. One
+  test written last, that commits made during a sync are answered by the next one sync, is the only one that kills
+  a durable number raised to what was committed as the sync returned, a lie about durability that the seven tests
+  before it let stand.
 - **2026-12-10, the kernel's writer. A call that compiled everywhere and linked nowhere it was not tried.** The rename
   that never replaces named the C library's `renameat2`, which glibc exports and musl does not, so every build for a
   `*-linux-musl` target failed to link, and elmdb, which ships two, could pin no hardwood after it (issue 337). A check
