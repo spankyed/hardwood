@@ -22,8 +22,8 @@ use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SP
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject};
+use windows_sys::Win32::System::WindowsProgramming::QueryInterruptTimePrecise;
 
 /// Where every lock is taken: one byte, far past anything a file holds. A `LockFileEx` lock refuses reads and writes
 /// of the range it covers to every other handle, and a process's own file is also where its reader slots are.
@@ -231,11 +231,16 @@ pub(crate) fn unmap(at: *mut c_void, _: usize) {
     unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at }) };
 }
 
-/// Milliseconds since the system started, never set back, and counting while it is suspended: a wait for a commit
-/// given a time that spans a suspend answers none as soon as the machine wakes past its time.
+/// Milliseconds since the system started, rounded down, never set back, and counting while it is suspended: a wait
+/// for a commit given a time that spans a suspend answers none as soon as the machine wakes past its time. The
+/// interrupt time, read precisely, in hundreds of nanoseconds: the tick count is the same clock read at the timer's
+/// interrupt, up to a tick of about 15.6 ms behind, so that a wait read from it ran out up to a tick before its time
+/// (`a_wait_past_the_system_s_tenth_of_a_second_answers_none_no_sooner_than_it_was_told`, on the CI's Windows).
 pub(crate) fn now() -> u64 {
-    // SAFETY: the call takes nothing and only reads the system's count.
-    unsafe { GetTickCount64() }
+    let mut hundreds = 0;
+    // SAFETY: the call writes the count to the one `u64` it is given, which lives for the call.
+    unsafe { QueryInterruptTimePrecise(&mut hundreds) };
+    hundreds / 10_000
 }
 
 /// Where a range starts, as the lock calls are told it.
