@@ -603,6 +603,18 @@ the writer's to cut. That is a scratch program's word and no check in the tree: 
 - `cost.commit-by-what-it-changed`, the rest: a put into a leaf of 10 rows and into one of 200 copies out the
   same pages and hashes the same rows.
 - The reading. A count of allocations is not asked for.
+- The bytes a put moves (the note's count, #330): in a leaf held past a page's size, at most a page, with what
+  a halving copies counted in it; the most one put moved and the total, at 1,000 and 10,000 rows of 130 bytes
+  put in no order, beside the same on the path of rows, whose Vec's growth is counted the same way, and beside
+  it the bytes that path copies into each row as it is made.
+- What a big scattered write writes (asked by the kernel's writer, 2026-12-10). A run's buffers, halved in
+  memory, sit near seven tenths full where rows were packed, and the write's bound counts a run as its pages:
+  so a write of scattered keys comes to the bound sooner and spills more often. A count on the simulated
+  system, by bytes and by rows (`Db::write_by_rows`): a write of scattered rows several times the bound, and
+  for each the spills made, the pages written, and the pages written more than once in the commit. Written
+  before it is read: spills up by about four tenths, pages written in the file no more than a tenth up. If
+  pages written twice rise by more than the spills do, the bound weighs a run by its bytes and not its
+  buffers, or a run is packed before it is spilled, and which is decided by the count.
 
 **How it is measured.** The step falls by about 0.6 ms, to about 0.35 ms with W4 and W6.
 
