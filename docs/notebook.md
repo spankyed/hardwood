@@ -89,6 +89,13 @@ whoever writes this up.
   writer that lists while the process is gone has no name for it at all. What names change is that no run of
   the model passes by a look the kernel would not make.
 
+- **2026-12-10, the kernel's writer. A short value linked beside a key no record holds.** `Db::put` linked any value
+  whose put no record holds, whatever its length. With a key of nearly a record and a value of 100 bytes, a link
+  fits a record where the put does not, so the value was linked; but a cell names pages only for a value longer than
+  a cell holds, and the commit was refused by the leaf's writer as a tree no page may hold (`NotTheTree(OverLimit)`).
+  Found reading W5's change of a leaf, where such a row is one no buffer can lay. A put now links only a value
+  longer than a cell holds, as `Hold::sealed` already asked, and the rest is refused at the commit as too large
+  (`long.rs`, at 4,096- and 8,192-byte pages, each side of where a cell ends).
 - **2026-12-10, the kernel's writer. With long keys, the greedy cut is not monotone in the prefix.** W5 had a
   buffer that fits a page be one page at the commit. With keys that go on elsewhere it is not: a long key's cell is
   its prefix-free head and a spill, so a shorter prefix does not lengthen it, while the stored prefix costs bytes.
@@ -618,6 +625,15 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   changed nothing was shown by comparing every line before with every line after, as two multisets: what differed
   was the modules' headers, `pub(super)`, and three signatures the formatter wrapped once the word made them
   longer. The split then turned up one function used only where debug assertions are, which no build had warned
+  of because nothing lints a release build.
+- **2026-12-10, the kernel's writer. A second recovery that writes to memory.** D2's open replays the journal past
+  its checkpoint into a write held only in memory, so that a database on a mount that is read-only answers every
+  commit the journal holds, where a recovery replays into the file. The two read the journal by one function, so
+  they find the same checkpoint, and the open was held over the simulated machine through a mount that refuses
+  and counts every change: an open and its reads asked for none. Its first run found the write held in memory
+  overflowing the product that decides when to count what it holds, the bound being made the largest number so
+  that it never spills. Each of the model's three checks after a read, by the checkpoints, always damage and
+  always expiry, fails a test of its own when put in place of the one built.
   of because nothing lints a release build. A mutant
   that #322's run left standing in the cut, letting a key whose rest is just what a cell holds go on at the first
   narrowing of the prefix rather than the second, survived a test of four small rows, since they fit in a page

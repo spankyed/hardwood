@@ -61,7 +61,16 @@ pub trait Turns: Send + Sync {
 }
 
 /// No schedule: one process at a time, run by whoever called it.
-struct AtOnce;
+#[derive(Default)]
+struct AtOnce {
+    /// The process whose sleeps, one after another, have each ended only by its bound, with nothing but the clock
+    /// moved since the first: its number, the clock as the first began, and the world as it was then.
+    asleep: Mutex<Option<(u64, u64, u64)>>,
+}
+
+/// How long of the clock a process may sleep, wait after wait, each ended by its bound alone and nothing else moving,
+/// before it is taken for a loop that sleeps for ever: an hour.
+const SLEPT_FOR_EVER: u64 = 3_600_000;
 
 impl Turns for AtOnce {
     fn turn(&self, machine: &Machine, process: u64) {
@@ -74,7 +83,27 @@ impl Turns for AtOnce {
     }
 
     fn sleep(&self, machine: &Machine, process: u64, ready: &dyn Fn(&Machine) -> bool) {
-        assert!(ready(machine), "process {process} sleeps, and with nothing else running nothing would wake it");
+        if ready(machine) {
+            return;
+        }
+        // With nothing else running, only the clock ends it, as it would a wait on a real system: at its bound. One
+        // with no bound, or a lock waited for, is never ended.
+        let Some(until) = machine.bound(process) else {
+            panic!("process {process} sleeps, and with nothing else running nothing would wake it");
+        };
+        let (clock, world) = (machine.clock(), machine.world());
+        let mut asleep = self.asleep.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *asleep {
+            Some((sleeper, since, was)) if sleeper == process && was == world => assert!(
+                until - since <= SLEPT_FOR_EVER,
+                "process {process} has slept from {since} ms to {until} ms of the clock, each sleep ended by its bound \
+                 alone and nothing else moved: a wait that loops for ever"
+            ),
+            _ => *asleep = Some((process, clock, world)),
+        }
+        drop(asleep);
+        machine.advance(until - clock);
+        assert!(ready(machine), "process {process}'s sleep is not ended by its bound");
     }
 }
 
@@ -160,7 +189,7 @@ impl Machine {
     /// A machine with an empty directory, no process, and no schedule.
     #[must_use]
     pub fn new() -> Machine {
-        Machine::scheduled(Arc::new(AtOnce))
+        Machine::scheduled(Arc::new(AtOnce::default()))
     }
 
     /// A machine whose processes run as `turns` says.
@@ -343,6 +372,22 @@ impl Machine {
     /// The clock, for a schedule.
     pub(crate) fn clock(&self) -> u64 {
         self.state().clock
+    }
+
+    /// The bound of `process`'s wait on a word, if it is asleep in one that has a bound the clock can reach.
+    fn bound(&self, process: u64) -> Option<u64> {
+        self.state().bounds.get(&process).copied().filter(|until| *until < u64::MAX)
+    }
+
+    /// What a process asleep could find moved, as one number: the directory, the shared words and the reader slots,
+    /// the wakes, the locks and who lives. Not the clock, nor the files' bytes, which a protocol says it moved in these.
+    fn world(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let state = self.state();
+        let mut hasher = std::hash::DefaultHasher::new();
+        (&state.names, &state.changed, &state.shared, &state.blocks, &state.woken, &state.locks, &state.processes)
+            .hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Of `processes`, those asleep in a wait on a word with a bound the clock can reach, the soonest bound.
