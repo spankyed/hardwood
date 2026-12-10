@@ -277,6 +277,13 @@ impl<'p> System for Watched<'p> {
     }
 
     fn unlock(&mut self, which: Lock) -> Result<(), Fault> {
+        let me = self.process.me();
+        if which == Lock::Sync {
+            // One that gave up on the lock does without it, and lets go of nothing: the system would let go of nothing
+            // either, so only this sees it.
+            let holder = self.log.lock().expect("held").holder;
+            assert_eq!(holder, Some(me), "process {me} let go of the sync lock, held by {holder:?}");
+        }
         self.process.unlock(which)?;
         let mut log = self.log.lock().expect("held");
         if which == Lock::Sync {
