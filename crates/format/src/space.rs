@@ -164,6 +164,21 @@ impl<'c> Change<'c> {
 /// If the page does not hold it, or it is not as [`read`] takes it: a reader refuses what a writer does not write,
 /// so the writer is held to the same.
 pub fn write(page: &mut [u8], stamp: Seq, before: Option<Before>, change: &Change<'_>) -> u32 {
+    write_by(page, stamp, before, change, crate::hash::crc32c)
+}
+
+/// [`write`], with CRC32C taken by `sum`: a function that gives what [`crate::hash::crc32c`] gives, on every input.
+///
+/// # Panics
+///
+/// As [`write`].
+pub fn write_by(
+    page: &mut [u8],
+    stamp: Seq,
+    before: Option<Before>,
+    change: &Change<'_>,
+    sum: impl Fn(u32, &[u8]) -> u32,
+) -> u32 {
     assert!(page.len() >= LISTS + change.bytes(), "the page holds the change");
     page.fill(0);
     page::Header { kind: Kind::Space, entries: 0, stamp }.write(page).expect("a page holds a header");
@@ -203,7 +218,7 @@ pub fn write(page: &mut [u8], stamp: Seq, before: Option<Before>, change: &Chang
         page[at + 8 + Child::BYTES] = level;
         at += DROPPED;
     }
-    let checksum = page::seal(page).expect("a page holds a header");
+    let checksum = page::seal_by(page, sum).expect("a page holds a header");
     assert!(read(page).is_ok(), "a page of the chain is written only as it is read");
     checksum
 }

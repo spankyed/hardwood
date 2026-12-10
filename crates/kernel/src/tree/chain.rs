@@ -348,7 +348,10 @@ impl<F: File> Db<F> {
                 None => Change { end, ..Change::default() },
             };
             let mut bytes = vec![0; size];
-            let checksum = space::write(&mut bytes, seq, chain.last().copied(), &part);
+            let file = self.store.file();
+            let checksum = space::write_by(&mut bytes, seq, chain.last().copied(), &part, |before, input| {
+                file.crc32c(before, input)
+            });
             let page = PageNumber::new(page).ok_or(FULL)?;
             self.store.write_spilled(page, &bytes)?;
             chain.push(Before { page, checksum, stamp: seq });

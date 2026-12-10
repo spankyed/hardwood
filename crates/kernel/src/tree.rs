@@ -3645,8 +3645,11 @@ impl<F: File> Db<F> {
         self.store.write_spilled(tail, &grown.tail)?;
         let stack: Vec<[u8; 32]> = grown.hashing.before_the_last_chunk().1.collect();
         let mut page = vec![0; size];
-        head::write(&mut page, seq, grown.len, grown.hash, &grown.runs(tail, size), &stack)
-            .map_err(|_| Malformed::OverLimit)?;
+        let file = self.store.file();
+        head::write_by(&mut page, seq, grown.len, grown.hash, &grown.runs(tail, size), &stack, |before, input| {
+            file.crc32c(before, input)
+        })
+        .map_err(|_| Malformed::OverLimit)?;
         self.out(at, page);
         Ok(spill)
     }
@@ -4062,8 +4065,10 @@ impl<F: File> Db<F> {
                 for cell in &cells {
                     writer.push(cell).map_err(|_| Malformed::OverLimit)?;
                 }
-                // Sealing it is summing it, once: the sum its parent has is the one the page carries.
-                writer.finish()
+                // Sealing it is summing it, once, by the system's sum as a read is: the sum its parent has is the one
+                // the page carries.
+                let file = self.store.file();
+                writer.finish_by(|before, input| file.crc32c(before, input))
             };
             debug_assert_eq!(page::checksum(&page), Ok(checksum), "a page is sealed with its sum");
             let number = self.place(1)?;
@@ -4128,8 +4133,10 @@ impl<F: File> Db<F> {
                     let entry = branch::Entry { key: *key, child: child.child, summary: &child.summary[..wide] };
                     writer.push(&entry).map_err(|_| Malformed::OverLimit)?;
                 }
-                // Sealing it is summing it, once: the sum its parent has is the one the page carries.
-                writer.finish()
+                // Sealing it is summing it, once, by the system's sum as a read is: the sum its parent has is the one
+                // the page carries.
+                let file = self.store.file();
+                writer.finish_by(|before, input| file.crc32c(before, input))
             };
             debug_assert_eq!(page::checksum(&page), Ok(checksum), "a page is sealed with its sum");
             let number = self.place(1)?;
