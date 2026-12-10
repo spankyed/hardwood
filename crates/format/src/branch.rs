@@ -212,9 +212,15 @@ impl<'p> Writer<'p> {
 
     /// Give the page its header and its checksum. It is then a branch, whole.
     pub fn finish(self) -> u32 {
+        self.finish_by(crate::hash::crc32c)
+    }
+
+    /// [`Writer::finish`], with CRC32C taken by `sum`: a function that gives what [`crate::hash::crc32c`] gives,
+    /// on every input.
+    pub fn finish_by(self, sum: impl Fn(u32, &[u8]) -> u32) -> u32 {
         let header = page::Header { kind: Kind::Branch, entries: self.entries as u16, stamp: self.stamp };
         header.write(self.page).expect("a page that held a branch's prefix holds a header");
-        page::seal(self.page).expect("and so can be sealed")
+        page::seal_by(self.page, sum).expect("and so can be sealed")
     }
 }
 

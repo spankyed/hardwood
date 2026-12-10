@@ -316,6 +316,11 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
   asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
   most it reaches, and each was shown to fail, naming that count, when held just under it.
+- **2026-12-10, the kernel's writer. Two places a build reads back what it laid out.** W3 keeps each page a build
+  lays out until the build is done and then writes each run in one call. The kernel's own tests found the two
+  places where something is read from the file before then: a load, which wrote each leaf as it went, and a root
+  that gives way to its one child, which reads the child back. A load now writes under a plan of its own, and a
+  root giving way writes what was kept first, so a commit's run is cut in two only where its root gives way.
 - **2026-12-10, the kernel's writer. A link that was not the file, found by elmdb's lossy filesystem job.** A
   process names its own file once it holds the file's lock, and did it by a link and then removing the old name.
   On every local filesystem the link is the same file. elmdb's job over LazyFS, a filesystem in user space reached
@@ -376,6 +381,16 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   run let a follower's stop at `&&` made `||` live: a follower would stop at any page with its commit's stamp. No
   case had a page of that stamp that was not the one it had; one made again after a recovery went back past it,
   and one written again elsewhere, now kill it.
+- **2026-12-10, the kernel's writer. A file a writer keeps a view of, and the check that read an add as a
+  recovery.** W4 lets a writer keep another process's blocks of slots while the membership word stands, where
+  before it had them only for one look. The measurer, reading it, found what that does on Windows: a file with a
+  view cannot be removed, the removal that forgets a gone process is refused, quietly as a tidy's is, and the
+  writer, listing again for the add that came with it, finds the file there and keeps its view, so the file is
+  never removed while that writer lives. A forgotten file that cannot be removed is now renamed to a name the
+  listing does not read, and a test on the three systems holds the listing to it. The reviewer found the
+  second on CI: the check of who recovers took a process's first set word as its recovery beginning, and the
+  add an opener makes when it forgets a gone process was reported as one. An add is now a call of its own to the
+  check, and a mutant of the look that recovers with others there still fails the check by its own words.
 
 ## What was believed and was wrong
 
@@ -492,6 +507,12 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   misses its slot before that load reuses only what is older than the root it reads, and an add moved to just
   after the swap broke no assertion that is about a snapshot. An add moved past the load of the root does, and that
   is the plant the tests hold. The kernel keeps the add before the mark, as the model has it.
+- **2026-12-10, the kernel's writer. A run's length, written before it was read.** W3 writes a commit's pages one
+  call a run. Before the reading, the figure written was a run of at least 8 pages over the sim's drive of 80
+  commits. It was 7.9: 12,201 pages in 1,545 runs, 3,513 writes against 14,169 a page at a time. How long a run
+  is comes from where pages are placed (W1, W2), not from W3, so the figure is reported and not asserted. What
+  W3 pays for is the calls, and that count is exact: at every commit, writes by runs are fewer than writes by
+  pages by the pages less the runs.
 
 ## How the work was done
 

@@ -223,10 +223,12 @@ fn a_database_s_commits_keep_what_changed_as_comparing_finds_it() {
             2 => _ = db.delete_range(b"t", &(std::ops::Bound::Unbounded, std::ops::Bound::Excluded(row(base)))),
             _ => {}
         }
-        // Refused at one of its calls, the commit is made again.
+        // Refused at one of its calls, the commit is made again. A commit asks the file a call for each run of its
+        // pages and its sync: two or three in most of these, a dozen in the largest, so the call refused is drawn
+        // among a dozen. Drawn among forty, as when a commit wrote a page a call, two commits in 53 were refused.
         let mut committed = false;
         if draw.below(3) == 0 {
-            db.store_mut().file_mut().refuse_after(Some(draw.below(40)));
+            db.store_mut().file_mut().refuse_after(Some(draw.below(12)));
             committed = db.commit().is_ok();
             refused += usize::from(!committed);
             db.store_mut().file_mut().refuse_no_more();

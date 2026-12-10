@@ -120,7 +120,16 @@ pub fn checksum_by(page: &[u8], sum: impl Fn(u32, &[u8]) -> u32) -> Result<u32, 
 ///
 /// [`Malformed::TooShort`] if `page` is shorter than a header.
 pub fn seal(page: &mut [u8]) -> Result<u32, Malformed> {
-    let sum = checksum(page)?;
+    seal_by(page, crc32c)
+}
+
+/// [`seal`], with CRC32C taken by `sum`: a function that gives what [`crc32c`] gives, on every input.
+///
+/// # Errors
+///
+/// As [`seal`].
+pub fn seal_by(page: &mut [u8], sum: impl Fn(u32, &[u8]) -> u32) -> Result<u32, Malformed> {
+    let sum = checksum_by(page, sum)?;
     page[4..8].copy_from_slice(&sum.to_le_bytes());
     Ok(sum)
 }
