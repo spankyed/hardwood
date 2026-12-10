@@ -286,8 +286,6 @@ impl System for Watched<'_> {
     }
 }
 
-/// A database made, its making synced, and `commits` commits made by a process that keeps it open and syncs none of
-
 /// Whether a wait's own rounds were more than it needed: more than one, or one begun after a living process's round
 /// that began after the wait did. A round notes everything committed as it begins, so that one covered the wait's
 /// commit, and the waiter, taking the lock after it, looks again under it and syncs nothing. A round of a process that
