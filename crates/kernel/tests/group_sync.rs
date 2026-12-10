@@ -676,8 +676,10 @@ fn commits_made_during_a_sync_are_answered_by_the_next_one_sync() {
 /// second ten times, a second of the clock, then one sync of segment 0 without the lock that answers it, one
 /// give-up. Read: two give-ups, since the commits were made before it joined, and a process vouches for no record
 /// written before it opened: it gives up, appends again under the writer lock, and finds the lock held there too.
-/// So there are three cases, by what the waiter waits for. Commits made before it joined: two give-ups, twenty
-/// sleeps, two seconds (written so after that reading). Its own commit: one, ten, one second (written so before it
+/// It waited a second second there, holding the writer lock, so that nobody could commit (the reviewer, on #350):
+/// the count now goes on from the first try of the request, and under the writer lock it passes the same holder at
+/// its first try. So there are three cases, by what the waiter waits for. Commits made before it joined: two
+/// give-ups, ten sleeps, one second (written so after the reviewer's probe). Its own commit: one, ten, one second (written so before it
 /// was read). Another's commit made after it joined, which it vouches for: one, ten, one second (read so first,
 /// the case having been meant as the one before).
 #[test]
@@ -699,12 +701,12 @@ fn a_holder_of_the_sync_lock_that_makes_no_progress_is_passed_after_a_second_of_
         let log = log.lock().expect("held");
         let slept = log.tries[&me].sleeps - sleeps;
         eprintln!("group_sync: {what}: {took} ms of the clock, {slept} sleeps, syncs {:?}", log.syncs);
-        assert_eq!((waiter.passed() - passed, slept), (give_ups, 10 * give_ups as usize), "{what}");
+        assert_eq!((waiter.passed() - passed, slept), (give_ups, 10), "{what}");
         assert!((within.0..within.1).contains(&took), "{what}: {took} ms");
         let syncs: Vec<_> = log.syncs.iter().map(|(_, file, held)| (file.as_str(), *held)).collect();
         assert_eq!(syncs, [("segment 0", false)], "{what}");
     };
-    case(&mut waiter, "commits made before it joined", before, 2, (2_000, 2_200));
+    case(&mut waiter, "commits made before it joined", before, 2, (1_000, 1_100));
     let (own, ()) = waiter.transact(|db| db.put(b"t", b"own", b"1").map(|_| ())).expect("it is committed");
     case(&mut waiter, "its own commit", own, 1, (1_000, 1_100));
     let (after, ()) = maker.transact(|db| db.put(b"t", b"after", b"2").map(|_| ())).expect("it is committed");

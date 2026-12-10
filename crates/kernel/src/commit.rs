@@ -403,6 +403,11 @@ pub struct Hold<S: System> {
     open: Option<Open>,
     /// How many times this process gave up on the sync lock and did without it what it would have done under it.
     passed: u64,
+    /// When, in the request this process is making (a sync, a checkpoint, a write's beginning, a recovery or a
+    /// close), it first found the sync lock held, and the durable number then: carried from one try of the lock to the
+    /// next until it takes the lock or finds its commit durable, so that one that gave up and must append again does
+    /// not wait the bound a second time behind the same holder, holding the writer lock. None as a request begins.
+    refused: Option<(u64, Seq)>,
 }
 
 /// What a try of the sync lock came to.
@@ -478,6 +483,7 @@ impl<S: System> Hold<S> {
             reading: None,
             open: None,
             passed: 0,
+            refused: None,
         };
         hold.begin_epoch(epoch, None)?;
         Ok(hold)
@@ -554,6 +560,7 @@ impl<S: System> Hold<S> {
     /// Under the writer lock: the epoch record, made durable with every record before it, and the epoch commit,
     /// with nothing between them, so that the epoch commit is the epoch's first commit whoever else is writing.
     fn epoch_begun(&mut self, epoch: u32, ended: Option<(u32, u32)>) -> Result<Seq, Error> {
+        self.refused = None;
         let copy = self.ready()?;
         self.epoch_begun_from(copy, epoch, ended)
     }
@@ -725,6 +732,7 @@ impl<S: System> Hold<S> {
             reading: None,
             open: None,
             passed: 0,
+            refused: None,
         };
         // Joined a session whose sync has failed: the processes are there, and this one recovers it with them. If
         // another does as it waits, it joins the session as it is then, which may have failed again.
@@ -808,6 +816,7 @@ impl<S: System> Hold<S> {
             reading: None,
             open: None,
             passed: 0,
+            refused: None,
         })
     }
 
@@ -906,6 +915,7 @@ impl<S: System> Hold<S> {
     }
 
     fn recovered_attached(&mut self) -> Result<Seq, Error> {
+        self.refused = None;
         let generation = self.lock.generation();
         if !generation.poisoned {
             return match generation.number == self.attached {
@@ -1078,6 +1088,7 @@ impl<S: System> Hold<S> {
     /// checkpoints in its turn, and a close that waited would hang with it. What is not taken, or fails, leaves what a
     /// close that was not clean leaves.
     pub fn close(&mut self, wrote: bool) {
+        self.refused = None;
         if wrote && self.lock.committed() > self.lock.checkpoints().0 {
             let _ = self.checkpoint_unless_writing();
         }
@@ -1401,6 +1412,7 @@ impl<S: System> Hold<S> {
 
     /// Under the writer lock: make ready, begin the epoch if one is to be, and open the write at the next number.
     fn open_write(&mut self) -> Result<Seq, Error> {
+        self.refused = None;
         let copy = self.ready()?;
         let copy = self.begun(copy)?;
         let seq = self.next(copy.committed).expect("an epoch with no place left was followed by another");
@@ -1974,6 +1986,7 @@ impl<S: System> Hold<S> {
     }
 
     fn checkpoint_if(&mut self, wait: bool) -> Result<Option<Seq>, Error> {
+        self.refused = None;
         let noted = self.locked_if(wait, |hold| {
             let copy = hold.ready()?;
             hold.end_the_gone_s_leases()?;
@@ -2151,6 +2164,7 @@ impl<S: System> Hold<S> {
     ///
     /// [`Error::Poisoned`] if the session is or if the sync failed, and what the system and the journal refuse.
     pub fn sync(&mut self) -> Result<Seq, Error> {
+        self.refused = None;
         Ok(self.sync_if(true, true, None)?.expect("a lock waited for is given"))
     }
 
@@ -2162,6 +2176,7 @@ impl<S: System> Hold<S> {
     ///
     /// As [`Hold::sync`].
     pub fn sync_to(&mut self, seq: Seq) -> Result<Seq, Error> {
+        self.refused = None;
         Ok(self.sync_if(true, true, Some(seq))?.expect("a lock waited for is given"))
     }
 
@@ -2268,27 +2283,28 @@ impl<S: System> Hold<S> {
     /// until it is recovered.
     ///
     /// Passed, and not held, once it has been found held for [`GIVE_UP`] of the system's clock with the durable number
-    /// unmoved, counted from the first try refused and again from any refused after the number rose: a holder that
-    /// makes no progress keeps nobody from durability, and the caller does without the lock what it would have done
-    /// under it. The number is looked at before the clock, so a waiter the holder's sync answered is answered and does
-    /// not pass it.
+    /// unmoved, counted from the first try refused in the request and again from any refused after the number rose: a
+    /// holder that makes no progress keeps nobody from durability, and the caller does without the lock what it would
+    /// have done under it. The count goes on from one call to the next in a request (`Hold::refused`), so one passed
+    /// that must append again passes the same holder at its first try under the writer lock. The number is looked at
+    /// before the clock, so a waiter the holder's sync answered is answered and does not pass it.
     ///
     /// The loop ends by the lock, by the number or by the clock while the number stands, not by a count: the model
     /// holds that a waiter is answered while each process takes its steps (`crates/models/src/group_sync.rs`), and
     /// one starved of the lock for ever by others whose syncs raise the number is a run that no bounded model holds.
     /// Each sleep is bounded: a holder that dies is let go of by the system, and nobody bumps the word for it.
     fn sync_lock(&mut self, enough: Option<Seq>) -> Result<SyncLock, Error> {
-        // When the lock was first found held, and the durable number then.
-        let mut refused: Option<(u64, Seq)> = None;
         loop {
             let wake = self.lock.wake();
             if let Some(enough) = enough {
                 self.in_session()?;
                 if self.lock.durable() >= enough {
+                    self.refused = None;
                     return Ok(SyncLock::Enough);
                 }
             }
             if self.system.lock(Lock::Sync, How::Exclusive, false)? {
+                self.refused = None;
                 if enough.is_some_and(|enough| self.lock.durable() >= enough) {
                     self.let_go_of_the_sync_lock()?;
                     return Ok(SyncLock::Enough);
@@ -2296,14 +2312,14 @@ impl<S: System> Hold<S> {
                 return Ok(SyncLock::Held);
             }
             let (now, durable) = (self.system.now(), self.lock.durable());
-            match refused {
+            match self.refused {
                 Some((since, at)) if at == durable => {
                     if now.saturating_sub(since) >= GIVE_UP {
                         self.passed += 1;
                         return Ok(SyncLock::Passed);
                     }
                 }
-                _ => refused = Some((now, durable)),
+                _ => self.refused = Some((now, durable)),
             }
             self.system.wait(WAKE, wake, LOOK)?;
         }
