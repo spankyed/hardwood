@@ -1157,6 +1157,10 @@ impl<F: File> Db<F> {
     /// # Errors
     ///
     /// [`Error::WriteOpen`] if one is open.
+    ///
+    /// # Panics
+    ///
+    /// If a write was abandoned and no commit has been followed since ([`Db::is_abandoned`]).
     pub fn begin(&mut self) -> Result<(), Error> {
         self.begin_as(Seq::new(EPOCH, self.commits.len() as u32))
     }
@@ -1167,10 +1171,16 @@ impl<F: File> Db<F> {
     /// # Errors
     ///
     /// [`Error::WriteOpen`] if one is open.
+    ///
+    /// # Panics
+    ///
+    /// If a write was abandoned and no commit has been followed since ([`Db::is_abandoned`]).
     pub fn begin_as(&mut self, seq: Seq) -> Result<(), Error> {
         if self.write.is_some() {
             return Err(Error::WriteOpen);
         }
+        // What an abandoned write left of the space may have given out pages the newest commit reaches.
+        assert!(!self.abandoned, "a commit is followed after a write is abandoned and before one is begun");
         self.write = Some(Write {
             seq,
             trees: BTreeMap::new(),
@@ -1260,8 +1270,18 @@ impl<F: File> Db<F> {
     /// holds: what checkpoints alone are waited for.
     #[must_use]
     pub fn waiting(&self, oldest: Option<Seq>) -> u64 {
-        let freed = |commit: u64| oldest.is_none_or(|oldest| commit <= key(oldest));
-        self.space.queued().filter(|(commit, _)| freed(*commit)).map(|(_, (_, pages))| pages).sum()
+        let waiting = self.space.waiting(oldest.map(key));
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            waiting,
+            self.space
+                .queued()
+                .filter(|(commit, _)| oldest.is_none_or(|oldest| *commit <= key(oldest)))
+                .map(|(_, (_, pages))| pages)
+                .sum(),
+            "what is kept of what waits is what counting finds"
+        );
+        waiting
     }
 
     /// Hold back, from outside this process, every commit from `floor` on: what it reads is not freed. The
@@ -1288,6 +1308,9 @@ impl<F: File> Db<F> {
     /// followed is followed whatever its number, and the space is loaded from what it says
     /// ([`Db::is_abandoned`]).
     pub fn abandon(&mut self) {
+        // A commit stopped between its mark and its keep leaves the mark. It is let go and nothing is put back by it:
+        // the space is loaded again, whole, from what the commit followed next says, before anything is begun.
+        self.space.keep();
         self.write = None;
         self.abandoned = true;
     }
@@ -4100,11 +4123,18 @@ impl<F: File> Db<F> {
     /// them.
     fn commit_of(&mut self, write: &Write) -> Result<u64, Error> {
         // What is linked is the commit's from here, wherever it lies; refused, the commit leaves it as it found it.
-        let before = (self.space.clone(), self.store.end());
+        #[cfg(debug_assertions)]
+        let was = self.space.clone();
+        let end = self.store.end();
+        self.space.mark();
         let committed = self.claim_links(write).and_then(|()| self.commit_claimed(write));
         if committed.is_err() {
-            self.space = before.0;
-            self.store.given_out(before.1)?;
+            self.space.back();
+            #[cfg(debug_assertions)]
+            assert_eq!(self.space, was, "a refused commit leaves the space as it found it");
+            self.store.given_out(end)?;
+        } else {
+            self.space.keep();
         }
         committed
     }

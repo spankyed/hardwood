@@ -131,6 +131,7 @@ fn what_is_held_out_is_free_and_not_given() {
                 .iter()
                 .for_each(|(first, pages)| (*first..first + pages).for_each(|page| leased[page as usize] = true));
             space.hold_out(&leases);
+            space.assert_whole();
             let given = extents(&free, &leased, true);
             assert_eq!(space.free().collect::<Vec<_>>(), given);
             let all = extents(&free, &leased, false);
@@ -143,6 +144,7 @@ fn what_is_held_out_is_free_and_not_given() {
             if let Some(page) = (0..40).find(|page| !free[*page] && draw(4) == 0) {
                 space.queue(1, (page as u64, 1));
                 space.release(1);
+                space.assert_whole();
                 free[page] = true;
                 assert_eq!(space.free().collect::<Vec<_>>(), extents(&free, &leased, true));
                 assert_eq!(space.free_and_out(), extents(&free, &leased, false));
@@ -150,8 +152,55 @@ fn what_is_held_out_is_free_and_not_given() {
             // Something is given back meanwhile, beside what is held out or not.
             if let Some(page) = (0..40).find(|page| !free[*page] && draw(4) == 0) {
                 space.give((page as u64, 1));
+                space.assert_whole();
                 free[page] = true;
             }
         }
     }
+}
+
+/// Extents, each its first page and how many pages it is.
+type Extents = Vec<(u64, u64)>;
+
+/// Everything a space says of what is free: what is given out to nothing, and what a commit says is free.
+fn free(space: &Space) -> (Extents, Extents) {
+    (space.free().collect(), space.free_and_out())
+}
+
+/// A lease, and then a claim, that only touches what is free or held out, at its end or at its start, changes nothing
+/// of it, and leaves no extent of no pages anywhere.
+#[test]
+fn a_lease_or_a_claim_that_only_touches_an_extent_changes_nothing_of_it() {
+    // Free pages 2 to 4 and 8 to 9, and a lease of 5 to 7 between them, touching both.
+    let mut space = Space::new();
+    space.give((2, 3));
+    space.give((8, 2));
+    let before = free(&space);
+    space.hold_out(&[(5, 3)]);
+    space.assert_whole();
+    assert_eq!(free(&space), before, "a lease that touches free extents holds none of them out");
+    // A lease of no pages, inside a free extent, holds nothing out either.
+    space.hold_out(&[(3, 0)]);
+    space.assert_whole();
+    assert_eq!(free(&space), before, "a lease of no pages");
+
+    // Free pages 2 to 10, and 5 to 7 of them held out.
+    let mut space = Space::new();
+    space.give((2, 9));
+    space.hold_out(&[(5, 3)]);
+    space.assert_whole();
+    let held = free(&space);
+    assert_eq!(held, (vec![(2, 3), (8, 3)], vec![(2, 9)]));
+    // Claims that touch what is held out, before it and after it, take nothing of it.
+    for claim in [(2, 3), (8, 3), (3, 2), (8, 1)] {
+        let mut claimed = space.clone();
+        claimed.claim(claim);
+        claimed.assert_whole();
+        assert_eq!(free(&claimed), held, "a claim of {claim:?}, beside what is held out");
+        assert_eq!(claimed, space, "a claim of {claim:?} changes nothing of the space");
+    }
+    // A claim of what is held out takes it.
+    space.claim((5, 3));
+    space.assert_whole();
+    assert_eq!(free(&space), (vec![(2, 3), (8, 3)], vec![(2, 3), (8, 3)]));
 }
