@@ -955,9 +955,14 @@ Nothing holds how many syncs that is. The kernel's tests count a sync in one pla
    after its round, which is enough. A read of the word itself is built when elmdb files it, and is then a row
    of [What elmdb asks](#what-elmdb-asks).
 
-Not for this piece: `F_BARRIERFSYNC` as a named weaker level. design.md says it can be offered once measured,
-and it is measured (0.45 ms against 3.03). Offering it is the owner's decision, since what is then promised is
-a process's crash and not a power loss.
+**Decided with it (2026-12-10): no weaker sync level.** design.md had `F_BARRIERFSYNC` as one that could be
+offered once measured. It is measured, 0.45 ms against 3.03, and it is not offered: durable has one meaning, a
+power loss survived, and what apack lets out is promised on it. The 2.6 ms it would save is under a frame and
+only on an idle system; under load one sync answers all that waited. What this piece does for the wait is make
+the full sync as few and as small as it can be: one a round (1), inside space already there, and asked for only
+when an answer is held. [not-building.md](not-building.md) has what would bring a weaker level back. A reading
+to go with (2): how many syncs a second a real consumer asks for, since a drive flushed hundreds of times a
+second is the cost a wait of 3 ms does not show.
 
 ## What elmdb asks
 
