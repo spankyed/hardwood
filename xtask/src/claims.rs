@@ -541,9 +541,12 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "durable.one-sync-at-a-time",
-        "Across processes one sync of the journal is in flight at a time, but for one a holder that died began, and a \
-         commit waited for is answered in under two syncs however many processes wait; the durable number is never \
-         past what the medium holds, and no sync is begun that notes nothing past it.",
+        "Across processes, opens of one process among them, at most one sync in flight, of the journal or a \
+         checkpoint's of the data file, is a living process's, and a commit waited for is answered in under two syncs \
+         of the journal however many processes wait, but for one more for each sync of a dead process's in flight as \
+         the wait began and each that dies syncing during it; no waiter whose commit is durable is held in a call for \
+         a lock, nor are the writer and sync locks waited for in both orders; the durable number is never past what \
+         the medium holds, and no sync is begun that notes nothing past it.",
         &[by(5, Model), by(5, Sim)],
     ),
     claim(

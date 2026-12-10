@@ -552,3 +552,11 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   a holder that dies with its sync in the drive has its lock let go, and the next holder's sync goes in behind the
   dead one's. Whether a process can die in the middle of a sync is the system's, and the model does not assume it
   cannot: it allows one more sync in flight and one more short of a waiter for each such death, and reaches it.
+- **2026-12-10, the kernel's writer. What the model left out was what the kernel has.** D3b's first model had no
+  writer lock, no checkpoint and a waiter that could be answered while it waited for the lock in a call. The
+  measurer read it against the kernel and found each: a thread whose write is open syncs holding the writer lock, a
+  holder of the sync lock that must append again needs the writer lock, so the two could be waited for in both
+  orders; a checkpoint's syncs were nobody's in the model; and a process blocked in a lock call sees nothing. The
+  reviewer found the two counts looser than the design, a death early in a run allowing every later waiter a
+  second short sync. All of it went into the model before a line of the code: 4.5 million states, and a plant for
+  each rule, one of them stuck.
