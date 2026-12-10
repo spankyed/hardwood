@@ -279,3 +279,28 @@ fn a_leaf_laid_under_another_prefix_or_with_bytes_between_is_not_taken_to_be_cha
     let mut empty = laid(&[], size).expect("nothing fits");
     assert!(Changing::new(&mut empty).is_some_and(|leaf| leaf.is_empty()));
 }
+
+/// A value placed where a cell said it would lie, the cell's stand-in spill written over: the bytes the writer lays
+/// with the spill it was placed at, with a head and without; and a cell whose value is in it is refused, as it was.
+#[test]
+fn a_value_placed_is_the_writer_s_bytes_with_where_it_lies() {
+    let size = 512;
+    let limits = Limits::of(size);
+    let rows = |last: Value| {
+        vec![(b"key:a".to_vec(), Value::Here(1, 3)), (b"key:b".to_vec(), last), (b"key:c".to_vec(), Value::Here(2, 3))]
+    };
+    let stand_in = Value::There(9000, false);
+    let mut page = laid(&rows(stand_in), size).expect("they fit");
+    for head in [true, false] {
+        let placed = Value::There(7000, head);
+        let mut changing = Changing::new(&mut page).expect("it is laid");
+        changing.place_value(1, spill(7000, head)).expect("its value lies elsewhere");
+        changing.finish(STAMP);
+        assert_eq!(page, laid(&rows(placed), size).expect("they fit"), "head {head}");
+    }
+    let before = page.clone();
+    let mut changing = Changing::new(&mut page).expect("it is laid");
+    assert_eq!(changing.place_value(0, spill(7000, false)), Err(Refused::NotACell));
+    assert_eq!(changing.place_value(1, spill(limits.value as u64, false)), Err(Refused::NotACell), "a cell holds it");
+    assert_eq!(page, before);
+}
