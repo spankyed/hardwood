@@ -591,7 +591,8 @@ fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable()
             }
         }
     }
-    assert!(passed > 0, "no holder was passed in any run with the clock jumping");
+    // A pass is rare here, where a holder is slow by the clock only as a jump falls inside its hold: the case of holders
+    // slow on both sides of their sync holds that passes are made, and each is earned.
     assert!(died > 0 && data > 0 && answered > 0, "{died} deaths, {data} syncs of the data file, {answered} answered");
     eprintln!("group_sync: a wait saw at most {most_rounds} rounds sync the journal, {two} waits saw two or more");
     eprintln!(
@@ -775,10 +776,12 @@ fn a_waiter_whose_commit_is_synced_inside_another_s_write_is_answered_while_the_
     }
 }
 
-/// Three processes that each commit and sync, again and again, in every order a seed draws, the clock jumping thirty
-/// seconds now and then: each finds the sync lock held by another whose sync raises the durable number, and a jump
-/// falls among them. A holder whose syncs raise the number makes progress, and is not passed: the count toward a
-/// pass is begun again at each rise, and a sync without the lock comes only a second of the clock past the last.
+/// Three processes that each commit and sync, again and again, in every order a seed draws, each holding the sync
+/// lock a while of the clock both before its sync raises the durable number and after, and the clock still but for
+/// that ([`schedule::run_still`]), so that the holds alone say how long one waits. A holder whose syncs raise the
+/// number makes progress, and is not passed for the time before a rise: the count toward a pass is begun again at
+/// each, and a sync without the lock comes only a second of the clock past the last. One that holds a second past
+/// its rise is passed. A pass counted from before a rise, from a count a hold left, or from one try, is a finding.
 // holds: durable.one-sync-at-a-time-past-a-stopped-holder
 #[test]
 fn a_holder_whose_syncs_raise_the_durable_number_is_not_passed_for_the_time_before_a_rise() {
@@ -795,7 +798,7 @@ fn a_holder_whose_syncs_raise_the_durable_number_is_not_passed_for_the_time_befo
                     // so their tries meet another's hold, and one finds the lock held again after the number rose.
                     watched.slow = (seed * 7 + u64::from(nth) * 13) % 30;
                     watched.holding = 20 + (seed * 11 + u64::from(nth) * 5) % 40;
-                    watched.sleeping = if seed % 2 == 1 { 300 + (seed * 37 + u64::from(nth) * 151) % 600 } else { 0 };
+                    watched.sleeping = 300 + (seed * 37 + u64::from(nth) * 151) % 2_000;
                     let mut hold = Hold::open(watched, WHICH, LEAST).expect("it joins");
                     let me = hold.system().me();
                     for n in 0..8_u8 {
@@ -810,7 +813,7 @@ fn a_holder_whose_syncs_raise_the_durable_number_is_not_passed_for_the_time_befo
                 }) as Part
             })
             .collect();
-        let outcome = schedule::run(&machine, seed, Deaths::None, parts);
+        let outcome = schedule::run_still(&machine, seed, Deaths::None, parts);
         assert_eq!(outcome.finding, None, "seed {seed}");
         let log = log.lock().expect("held");
         let unearned: Vec<&String> = log.unlocked.iter().filter_map(|it| it.as_ref().err()).collect();
@@ -820,4 +823,5 @@ fn a_holder_whose_syncs_raise_the_durable_number_is_not_passed_for_the_time_befo
     }
     eprintln!("group_sync: counts begun again at a rise {restarts}, syncs past a holder {passed}");
     assert!(restarts > 0, "no count toward a pass was begun again by a rise of the durable number");
+    assert!(passed > 0, "no holder was passed");
 }
