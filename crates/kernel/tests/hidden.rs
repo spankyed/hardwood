@@ -20,6 +20,18 @@ use hardwood_sim::schedule::{self, Deaths, Ended, Part};
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
 
+/// Whether neither the writer lock nor the sync lock is held: another process run between a process's calls runs
+/// only then, since what it would wait for the paused one to let go of, nothing would.
+fn free(other: &mut Hold<Process>) -> bool {
+    [Lock::Writer, Lock::Sync].into_iter().all(|which| {
+        let taken = other.system().lock(which, How::Exclusive, false).expect("it is asked");
+        if taken {
+            other.system().unlock(which).expect("it is let go");
+        }
+        taken
+    })
+}
+
 fn put(hold: &mut Hold<Process>, n: u8, with: u8) -> Seq {
     hold.transact(|db| db.put(b"t", &[n], &[with; 900]).map(|_| ())).expect("it is committed").0
 }
@@ -194,10 +206,9 @@ fn a_process_a_recovery_expired_publishes_no_checkpoint() {
             call,
             move || {
                 let mut by = by.borrow_mut();
-                if !by.system().lock(Lock::Writer, How::Exclusive, false).expect("it is asked") {
+                if !free(&mut by) {
                     return;
                 }
-                by.system().unlock(Lock::Writer).expect("it is let go");
                 let segment = by.journal().tail().segment;
                 on.refuse_next_sync(Name::Segment(segment));
                 if by.transact(|db| db.put(b"t", &[50], b"more").map(|_| ())).is_err() || by.sync().is_ok() {
@@ -394,10 +405,9 @@ fn a_checkpoint_an_epoch_was_begun_across_is_not_published() {
             me,
             call,
             move || {
-                if !other.system().lock(Lock::Writer, How::Exclusive, false).expect("it is asked") {
+                if !free(&mut other) {
                     return;
                 }
-                other.system().unlock(Lock::Writer).expect("it is let go");
                 let ended = other.lock_file().committed();
                 other.begin_epoch(2, Some((ended.epoch(), ended.place()))).expect("it is begun");
             },
@@ -603,8 +613,7 @@ fn a_checkpoint_whose_commit_is_trimmed_is_none() {
             me,
             call,
             move || {
-                if other.system().lock(Lock::Writer, How::Exclusive, false).expect("it is asked") {
-                    other.system().unlock(Lock::Writer).expect("it is let go");
+                if free(&mut other) {
                     past_the_first_segment(&on, &mut other);
                 }
             },
@@ -705,10 +714,9 @@ fn a_checkpoint_a_newer_is_published_across_is_not_published() {
             me,
             call,
             move || {
-                if !other.system().lock(Lock::Writer, How::Exclusive, false).expect("it is asked") {
+                if !free(&mut other) {
                     return;
                 }
-                other.system().unlock(Lock::Writer).expect("it is let go");
                 put(&mut other, 20, 2);
                 other.checkpoint().expect("a checkpoint").expect("there is something newer");
                 *noted.borrow_mut() = Some(other.lock_file().checkpoints());
@@ -756,10 +764,9 @@ fn the_first_checkpoint_s_pages_are_held_as_it_is_taken() {
                 me,
                 call,
                 move || {
-                    if !other.system().lock(Lock::Writer, How::Exclusive, false).expect("it is asked") {
+                    if !free(&mut other) {
                         return;
                     }
-                    other.system().unlock(Lock::Writer).expect("it is let go");
                     if another {
                         put(&mut other, 0, 2);
                         other.sync().expect("it is synced");
