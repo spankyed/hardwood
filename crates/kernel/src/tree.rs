@@ -973,7 +973,8 @@ fn values_held(node: &Node, held: &mut BTreeSet<u64>) {
                 }
             }
         }
-        Node::Laid(laid, _) => held.extend(laid.spills().map(|spill| spill.page.get())),
+        // Its values held beside it, appended to, keep runs of pages as a row's do.
+        Node::Laid(..) => values_held(&node.clone().by_rows(), held),
         Node::Branch(entries, _) => entries.iter().for_each(|(_, child)| values_held(child, held)),
     }
 }

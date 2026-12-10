@@ -475,9 +475,11 @@ impl<F: File> Db<F> {
         Ok(written)
     }
 
-    /// Write a leaf held as bytes, which is one page: its bytes as they are, under the commit's stamp and sum, and
-    /// what its parent says of it. In a build with checks it is held to the path of rows: its rows are cut as one page
-    /// under its prefix, and laid by the writer as these bytes.
+    /// Write a leaf held as bytes, which is one page: its bytes as they are, with each value that had no place
+    /// placed as the path of rows places it and its spill written over its stand-in, under the commit's stamp and
+    /// sum; and what its parent says of it. In a build with checks it is held to the path of rows: its rows are cut
+    /// as one page under its prefix and laid by the writer, with the values where they were placed, as these bytes,
+    /// and every value it held was named by one cell and none written carries a stand-in.
     fn write_laid(
         &mut self,
         laid: &Laid,
@@ -487,21 +489,19 @@ impl<F: File> Db<F> {
         last: bool,
     ) -> Result<Vec<(Bytes, Under)>, Error> {
         // A run of buffers is cut over all its rows, as a leaf of rows is.
-        let Some(laid) = laid.single() else { return self.write_leaves(&laid.rows(), fence, seq, layout, last) };
-        if laid.len() == 0 {
+        let Some(buffer) = laid.single() else { return self.write_leaves(&laid.rows(), fence, seq, layout, last) };
+        if buffer.len() == 0 {
             return Ok(Vec::new());
         }
-        let rows = Laid::one(laid.clone()).rows();
-        if cfg!(debug_assertions) {
-            let size = self.store.page_size();
-            let cuts = leaf_cuts(rows.len(), |at| &rows[at], size, last);
-            assert_eq!(cuts, [(0, rows.len(), laid.leaf().prefix().len())], "a leaf held as bytes is a page of rows");
-            let again = Buffer::lay(&rows, size).map(|again| again.written(seq, hardwood_format::hash::crc32c).0);
-            assert_eq!(
-                again.as_deref(),
-                Some(&laid.written(seq, hardwood_format::hash::crc32c).0[..]),
-                "the writer's bytes"
-            );
+        debug_assert!(buffer.names_what_it_holds(), "a value held beside a leaf is named by one cell of it");
+        let mut placed = Vec::new();
+        for (nth, value) in buffer.waiting() {
+            let spill = match value {
+                Value::Here(bytes) => self.spill(bytes)?,
+                Value::Grown(grown) => self.write_grown(grown, seq)?,
+                Value::There(_) => unreachable!("a value that lies elsewhere has its place"),
+            };
+            placed.push((nth, spill));
         }
         if self.plan.counting && !self.plan.whole {
             #[cfg(debug_assertions)]
@@ -510,20 +510,33 @@ impl<F: File> Db<F> {
             }
             return Ok(vec![(fence.to_vec(), Self::counted(self.place(1)?, seq))]);
         }
+        let (page, checksum, rows) = if self.plan.counting {
+            buffer.with_placed(&placed, seq, hardwood_format::hash::crc32c)
+        } else {
+            let file = self.store.file();
+            buffer.with_placed(&placed, seq, |before, input| file.crc32c(before, input))
+        };
+        if cfg!(debug_assertions) {
+            let size = self.store.page_size();
+            let cuts = leaf_cuts(rows.len(), |at| &rows[at], size, last);
+            assert_eq!(cuts, [(0, rows.len(), buffer.leaf().prefix().len())], "a leaf held as bytes is a page of rows");
+            let again = Buffer::lay(&rows, size).map(|again| again.written(seq, hardwood_format::hash::crc32c).0);
+            assert_eq!(again.as_deref(), Some(&page[..]), "the writer's bytes, with the values where they were placed");
+            let leaf = Leaf::open(&page).expect("it was laid");
+            for (nth, spill) in &placed {
+                assert_eq!(leaf.cell(*nth).ok().and_then(|cell| cell.value.rest), Some(*spill), "a stand-in written");
+            }
+        }
+        debug_assert_eq!(page::checksum(&page), Ok(checksum), "a page is sealed with its sum");
+        // What a row adds is of its value as the write holds it, as on the path of rows: not read back from where it
+        // was just placed.
         let (mut hash, mut summary) = (0u128, Summary::NONE);
-        for (key, value) in &rows {
+        for (key, value) in &buffer.rows() {
             hash = hash.wrapping_add(value.lift(key));
             if !self.plan.counting {
                 summary = summary.with(self.summary_of(layout, value)?);
             }
         }
-        let (page, checksum) = if self.plan.counting {
-            laid.written(seq, hardwood_format::hash::crc32c)
-        } else {
-            let file = self.store.file();
-            laid.written(seq, |before, input| file.crc32c(before, input))
-        };
-        debug_assert_eq!(page::checksum(&page), Ok(checksum), "a page is sealed with its sum");
         let number = self.place(1)?;
         #[cfg(debug_assertions)]
         {

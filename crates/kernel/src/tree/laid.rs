@@ -9,8 +9,13 @@
 //! A leaf whose cells no longer fit a page is held as a run of buffers, each no longer than a page and laid as the
 //! writer lays one, under a prefix of its own: a buffer that no longer fits is cut in memory as the commit cuts a
 //! leaf, its last two evened, and a change moves at most a buffer. The run is cut once, when the commit writes it,
-//! over all its rows. What is not held so yet goes back to rows: a key that goes on elsewhere, and a value with no
-//! place yet.
+//! over all its rows. What is not held so yet goes back to rows: a key that goes on elsewhere.
+//!
+//! A value with no place yet, one put longer than a cell holds or one appended to, is held beside the buffer, under
+//! its count of references, and its cell is laid with a stand-in spill: a spill is of one size, so every other byte
+//! of the leaf is already what it will be, and the commit writes over the stand-in where it places the value. A cell
+//! is a stand-in where its value lies elsewhere and its key is one the buffer holds a value for; a page read holds
+//! none, so no bytes of the file are taken for one.
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -18,10 +23,28 @@ use super::*;
 use hardwood_format::leaf::{Changing, Refused, Writer};
 
 /// One page of a leaf held as bytes: the bytes the writer lays for its cells, none of whose keys goes on elsewhere and
-/// every value of which is in its cell or lies in pages of its own.
+/// every value of which is in its cell, lies in pages of its own, or is held beside it until the commit places it.
 #[derive(Clone, Debug)]
 pub(super) struct Buffer {
     page: Rc<[u8]>,
+    /// The values with no place yet, by their keys: each named by the one cell of that key, whose spill stands in.
+    held: Rc<BTreeMap<Bytes, Value>>,
+}
+
+/// The spill a cell is laid with for a value that has no place yet: of the value's length, as its spill will be, in
+/// no page, and with a head if it is one appended to, which is placed with one.
+fn stand_in(value: &Value) -> Spill {
+    let page = PageNumber::new(1).expect("one is a page number");
+    Spill { len: value.len(), page, hash: [0; 16], head: matches!(value, Value::Grown(_)) }
+}
+
+/// Whether a value has no place yet: put longer than a cell holds, or appended to.
+fn waits(value: &Value, limits: Limits) -> bool {
+    match value {
+        Value::Here(bytes) => bytes.len() > limits.value,
+        Value::There(_) => false,
+        Value::Grown(_) => true,
+    }
 }
 
 /// A leaf a write changes, held as a run of buffers in the order of their keys: one, unless its cells no longer fit
@@ -80,7 +103,7 @@ impl Buffer {
     pub(super) fn of(page: Rc<[u8]>) -> Option<Buffer> {
         let leaf = Leaf::open(&page).ok()?;
         let short = leaf.cells().all(|cell| cell.is_ok_and(|cell| cell.key.rest.is_none()));
-        (leaf.laid() && short).then_some(Buffer { page })
+        (leaf.laid() && short).then_some(Buffer { page, held: Rc::default() })
     }
 
     /// The page the writer lays for `rows` in a page of `size`, if it is one a buffer holds: every key short enough
@@ -95,12 +118,16 @@ impl Buffer {
         let mut writer =
             Writer::new(&mut page, Seq::new(0, 0), rows.first().map_or(&[][..], |(key, _)| &key[..prefix]))
                 .expect("a prefix no longer than one may be, in a page");
+        let mut held = BTreeMap::new();
         for (key, value) in rows {
-            let cell = Cell { key: Self::key_part(&key[prefix..], limits)?, value: Self::value_part(value, limits)? };
+            let cell = Cell { key: Self::key_part(&key[prefix..], limits)?, value: Self::value_part(value, limits) };
             writer.push(&cell).ok()?;
+            if waits(value, limits) {
+                held.insert(key.clone(), value.clone());
+            }
         }
         writer.finish();
-        Some(Buffer { page: page.into() })
+        Some(Buffer { page: page.into(), held: Rc::new(held) })
     }
 
     /// What of a key after the prefix a cell has, if all of it lies there.
@@ -108,13 +135,56 @@ impl Buffer {
         (rest.len() <= limits.key).then_some(Part::whole(rest))
     }
 
-    /// What of a value a cell has, if it has a place: its bytes, or where it lies.
-    fn value_part(value: &Value, limits: Limits) -> Option<Part<'_>> {
+    /// What of a value a cell has: its bytes, where it lies, or a stand-in for where it will.
+    fn value_part(value: &Value, limits: Limits) -> Part<'_> {
         match value {
-            Value::Here(bytes) if bytes.len() <= limits.value => Some(Part::whole(bytes)),
-            Value::There(spill) => Some(Part { here: &[], rest: Some(*spill) }),
-            Value::Here(_) | Value::Grown(_) => None,
+            Value::Here(bytes) if bytes.len() <= limits.value => Part::whole(bytes),
+            Value::There(spill) => Part { here: &[], rest: Some(*spill) },
+            Value::Here(_) | Value::Grown(_) => Part { here: &[], rest: Some(stand_in(value)) },
         }
+    }
+
+    /// The value held for the `nth` cell, if its spill stands in for one.
+    fn held(&self, nth: usize) -> Option<&Value> {
+        if self.held.is_empty() || self.cell(nth).value.rest.is_none() {
+            return None;
+        }
+        self.held.get(&self.key(nth))
+    }
+
+    /// What it holds in memory: its page, and its values with no place yet.
+    fn bytes(&self) -> usize {
+        self.page.len() + self.held.iter().map(|(key, value)| key.len() + value.in_memory()).sum::<usize>()
+    }
+
+    /// Whether every value it holds is named by exactly one cell of it, a cell of its key whose value lies elsewhere.
+    pub(super) fn names_what_it_holds(&self) -> bool {
+        let standing = (0..self.len()).filter(|nth| self.held(*nth).is_some()).count();
+        standing == self.held.len()
+    }
+
+    /// The cells whose spills stand in for values held beside it, and the values.
+    pub(super) fn waiting(&self) -> impl Iterator<Item = (usize, &Value)> + '_ {
+        (0..self.len()).filter_map(|nth| self.held(nth).map(|value| (nth, value)))
+    }
+
+    /// Its page as the commit writes it with its values placed at `placed`, by cell, each spill written over its
+    /// stand-in, under the commit's stamp and summed by `sum`: the page, its checksum, and the rows it then holds.
+    pub(super) fn with_placed(
+        &self,
+        placed: &[(usize, Spill)],
+        stamp: Seq,
+        sum: impl Fn(u32, &[u8]) -> u32,
+    ) -> (Vec<u8>, u32, Vec<Row>) {
+        let mut page = self.page.to_vec();
+        let mut rows: Vec<Row> = (0..self.len()).map(|nth| (self.key(nth), self.value(nth))).collect();
+        let mut changing = Changing::new(&mut page).expect("it is laid");
+        for &(nth, spill) in placed {
+            changing.place_value(nth, spill).expect("a stand-in is a cell's value elsewhere");
+            rows[nth].1 = Value::There(spill);
+        }
+        let checksum = changing.finish_by(stamp, sum);
+        (page, checksum, rows)
     }
 
     pub(super) fn leaf(&self) -> Leaf<'_> {
@@ -138,8 +208,11 @@ impl Buffer {
         [self.leaf().prefix(), self.cell(nth).key.here].concat()
     }
 
-    /// The value of the `nth` cell, as a row has it.
+    /// The value of the `nth` cell, as a row has it: one held beside it if its spill stands in for one.
     fn value(&self, nth: usize) -> Value {
+        if let Some(value) = self.held(nth) {
+            return value.clone();
+        }
         let cell = self.cell(nth);
         match cell.value.rest {
             Some(spill) => Value::There(spill),
@@ -147,9 +220,9 @@ impl Buffer {
         }
     }
 
-    /// What of its values lies in pages of its own.
+    /// What of its values lies in pages of its own: no stand-in.
     pub(super) fn spills(&self) -> impl Iterator<Item = Spill> + '_ {
-        (0..self.len()).filter_map(|nth| self.cell(nth).value.rest)
+        (0..self.len()).filter(|nth| self.held(*nth).is_none()).filter_map(|nth| self.cell(nth).value.rest)
     }
 
     /// How many bytes of a page it takes, as [`weight`] has a leaf of rows take: all of it but the room between its
@@ -161,7 +234,8 @@ impl Buffer {
         }
     }
 
-    fn rows(&self) -> Vec<Row> {
+    /// Its rows, each value as the write holds it.
+    pub(super) fn rows(&self) -> Vec<Row> {
         (0..self.len()).map(|nth| (self.key(nth), self.value(nth))).collect()
     }
 
@@ -193,13 +267,7 @@ impl Buffer {
     fn try_change(&mut self, key: &[u8], at: Result<usize, usize>, value: Option<&Value>) -> Tried {
         let limits = Limits::of(self.page.len());
         let prefix = self.leaf().prefix().len();
-        let value_part = match value {
-            Some(value) => match Self::value_part(value, limits) {
-                Some(part) => Some(part),
-                None => return Tried::ByRows,
-            },
-            None => None,
-        };
+        let value_part = value.map(|value| Self::value_part(value, limits));
         let begins = key.starts_with(self.leaf().prefix());
         let tried = match (at, value_part) {
             (Err(_), None) => return Tried::Made(0),
@@ -230,6 +298,14 @@ impl Buffer {
         match tried {
             Ok((copy, moved)) => {
                 self.page = copy;
+                // What is held is held under the buffer's count of references, and copied where a mark shares it.
+                match value {
+                    Some(value) if waits(value, limits) => {
+                        drop(Rc::make_mut(&mut self.held).insert(key.to_vec(), value.clone()))
+                    }
+                    _ if self.held.contains_key(key) => drop(Rc::make_mut(&mut self.held).remove(key)),
+                    _ => {}
+                }
                 Tried::Made(moved)
             }
             Err(Refused::PrefixChanges | Refused::Full) => Tried::LayAgain,
@@ -269,9 +345,9 @@ impl Laid {
         self.run[0].page.len()
     }
 
-    /// How many bytes it holds in memory: a page for each buffer.
+    /// How many bytes it holds in memory: a page for each buffer, and its values with no place yet.
     pub(super) fn bytes(&self) -> usize {
-        self.run.len() * self.size()
+        self.run.iter().map(Buffer::bytes).sum()
     }
 
     pub(super) fn len(&self) -> usize {
@@ -280,11 +356,6 @@ impl Laid {
 
     pub(super) fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// What of its values lies in pages of its own.
-    pub(super) fn spills(&self) -> impl Iterator<Item = Spill> + '_ {
-        self.run.iter().flat_map(Buffer::spills)
     }
 
     /// Its rows, as the path of rows holds them.
@@ -402,6 +473,7 @@ mod tests {
             let again = Buffer::lay(&buffer.rows(), size).expect("a buffer's rows are a buffer's");
             assert_eq!(written(buffer), written(&again), "{what}");
             assert!(buffer.len() > 0 || laid.run.len() == 1, "{what}: an empty buffer in a run");
+            assert!(buffer.names_what_it_holds(), "{what}: a value held and not named by one cell");
         }
         assert_eq!(laid.len(), rows.len(), "{what}");
     }
@@ -426,6 +498,7 @@ mod tests {
                 key.extend((0..len).map(|_| b'a' + drawn.below(4) as u8));
                 let value = match drawn.below(30) {
                     0 => Value::Here(vec![7; limits.value + 1]),
+                    2 => Value::Grown(Rc::new(Grown::of(&vec![9; limits.value + 1 + drawn.below(3000)]))),
                     1 => Value::There(Spill {
                         len: 9000,
                         page: PageNumber::new(5).expect("a page"),
