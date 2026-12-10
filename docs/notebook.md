@@ -545,3 +545,9 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   true, and nothing held it. The figure was written before it was read, one sync of the one segment and nothing
   else that syncs or changes a file, and it was what was read at 1, 10 and 100 commits. Two plants, a sync at each
   commit and a sync for each commit a round covers, each fail it.
+- **2026-12-10, the kernel's writer. A call that compiled everywhere and linked nowhere it was not tried.** The rename
+  that never replaces named the C library's `renameat2`, which glibc exports and musl does not, so every build for a
+  `*-linux-musl` target failed to link, and elmdb, which ships two, could pin no hardwood after it (issue 337). A check
+  of the code passes on such a target, since the declaration is there; only a link finds the symbol missing. It is now
+  the system call itself on every Linux, one path whatever the C library, with its flags given as the kernel's
+  unsigned int. That a musl build links is held by CI linking one, not by this once.
