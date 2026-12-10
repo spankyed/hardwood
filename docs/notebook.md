@@ -545,3 +545,10 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   true, and nothing held it. The figure was written before it was read, one sync of the one segment and nothing
   else that syncs or changes a file, and it was what was read at 1, 10 and 100 commits. Two plants, a sync at each
   commit and a sync for each commit a round covers, each fail it.
+- **2026-12-10, the kernel's writer. A sentence of the design that nothing built.** design.md had said since the
+  beginning that one sync runs at a time, guarded by a sync lock, and the kernel has no sync lock: the measurer's
+  reading of four processes, a sync a commit in turn, is what showed it. D3's claim, a round syncs once, was true
+  and said nothing across processes. D3b's model was written before any code. Its first run broke its own rule:
+  a holder that dies with its sync in the drive has its lock let go, and the next holder's sync goes in behind the
+  dead one's. Whether a process can die in the middle of a sync is the system's, and the model does not assume it
+  cannot: it allows one more sync in flight and one more short of a waiter for each such death, and reaches it.

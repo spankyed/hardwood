@@ -540,6 +540,13 @@ const CLAIMS: &[Claim] = &[
         &[by(5, Model), by(5, Sim)],
     ),
     claim(
+        "durable.one-sync-at-a-time",
+        "Across processes one sync of the journal is in flight at a time, but for one a holder that died began, and a \
+         commit waited for is answered in under two syncs however many processes wait; the durable number is never \
+         past what the medium holds, and no sync is begun that notes nothing past it.",
+        &[by(5, Model), by(5, Sim)],
+    ),
+    claim(
         "cost.one-sync-a-round",
         "A round of waiting for durability asks the system to sync each journal segment the commits it makes \
          durable lie in, once, and the data file not at all, however many commits that is; a commit asks for no sync \
