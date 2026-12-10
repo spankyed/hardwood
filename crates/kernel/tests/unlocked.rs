@@ -146,7 +146,7 @@ impl System for Mounted {
         Err(refused(&self.asked, "unlock"))
     }
 
-    fn wait(&self, _: usize, _: u64) -> Result<(), Fault> {
+    fn wait(&self, _: usize, _: u64, _: u64) -> Result<(), Fault> {
         Err(refused(&self.asked, "wait"))
     }
 
@@ -163,8 +163,11 @@ fn key(n: u32) -> Vec<u8> {
     format!("key {n:05}").into_bytes()
 }
 
+/// Rows, each a key and its value.
+type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// Every row of tree `t`, as the open reads it.
-fn read_all(unlocked: &mut Unlocked<Mounted>) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
+fn read_all(unlocked: &mut Unlocked<Mounted>) -> Result<Rows, Error> {
     unlocked.read(|db| match db.scan(At::Writing, b"t", &(Bound::Unbounded, Bound::Unbounded), false, usize::MAX) {
         // A database whose writer never made the tree has none.
         Err(tree::Error::NoSuchTree) => Ok(Vec::new()),
@@ -173,7 +176,7 @@ fn read_all(unlocked: &mut Unlocked<Mounted>) -> Result<Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// What the writer committed: `n` rows, each its own commit.
-fn expected(n: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn expected(n: u32) -> Rows {
     (0..n).map(|n| (key(n), n.to_le_bytes().to_vec())).collect()
 }
 

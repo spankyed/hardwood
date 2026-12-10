@@ -24,7 +24,10 @@ fn everything(dir: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-fn all(read_only: &ReadOnly) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
+/// Rows, each a key and its value.
+type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn all(read_only: &ReadOnly) -> Result<Rows, Error> {
     read_only
         .read(|snap| snap.scan(b"t", &(Bound::Unbounded, Bound::Unbounded), false, usize::MAX))
         .map(|(rows, _)| rows)
