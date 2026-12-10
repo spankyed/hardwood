@@ -41,9 +41,9 @@ struct Log {
     checkpointing: BTreeSet<u64>,
     /// The holds of the sync lock that synced a segment for a round, not a checkpoint, and whose each was.
     rounds: BTreeMap<u64, u64>,
-    /// Each wait for durability answered: whose, and whose were the rounds that synced the journal among the holds
-    /// begun after it began.
-    waits: Vec<(u64, Vec<u64>)>,
+    /// Each wait for durability answered: whose, and the rounds that synced the journal among the holds begun after
+    /// it began, each by its hold and whose it was.
+    waits: Vec<(u64, Vec<(u64, u64)>)>,
     /// Calls for the sync lock that would have waited in the call.
     blocked: usize,
     /// Calls for the writer lock, waiting, by a process holding the sync lock.
@@ -288,6 +288,24 @@ impl System for Watched<'_> {
 
 /// A database made, its making synced, and `commits` commits made by a process that keeps it open and syncs none of
 
+/// Whether a wait's own rounds were more than it needed: more than one, or one begun after a living process's round
+/// that began after the wait did. A round notes everything committed as it begins, so that one covered the wait's
+/// commit, and the waiter, taking the lock after it, looks again under it and syncs nothing. A round of a process that
+/// died may have published nothing, and covers nothing here.
+fn synced_again(who: u64, rounds: &[(u64, u64)], dead: &BTreeSet<u64>) -> Option<String> {
+    let own: Vec<u64> = rounds.iter().filter(|(_, holder)| *holder == who).map(|(hold, _)| *hold).collect();
+    let first_living = rounds.iter().find(|(_, holder)| *holder != who && !dead.contains(holder));
+    match (own.as_slice(), first_living) {
+        ([], _) => None,
+        ([one], Some((covering, holder))) if covering < one => Some(format!(
+            "process {who} synced in hold {one}, after process {holder}'s round in hold {covering} began after its wait \
+             did: {rounds:?}"
+        )),
+        ([_], _) => None,
+        _ => Some(format!("process {who} made {} rounds in one wait: {rounds:?}", own.len())),
+    }
+}
+
 /// A database made and its making synced, by a process that is gone: the machine.
 fn made() -> Machine {
     let machine = Machine::new();
@@ -344,7 +362,7 @@ fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable()
                             let durable = hold.sync().expect("it syncs");
                             let mut log = log.lock().expect("held");
                             log.waiting.remove(&me);
-                            let rounds = log.rounds.range(began + 1..).map(|(_, who)| *who).collect();
+                            let rounds = log.rounds.range(began + 1..).map(|(hold, who)| (*hold, *who)).collect();
                             log.waits.push((me, rounds));
                             drop(log);
                             assert!(durable >= seq, "process {nth} was answered {durable:?} for {seq:?}");
@@ -374,13 +392,10 @@ fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable()
             let past = usize::from(dead.contains(who));
             assert!(it.refused <= it.sleeps + past, "seed {seed}: process {who} spun: {it:?}");
         }
-        // A wait is answered by one living process's round, its own or another's, among those begun after it
-        // began: a round notes everything committed, and one that takes the lock after another's sync covered its
-        // commit looks again and syncs nothing. A round of a process that died may have published nothing, and is
-        // not counted: the claim allows a wait one sync more for each.
         for (who, rounds) in &log.waits {
-            let living = rounds.iter().filter(|holder| !dead.contains(holder)).count();
-            assert!(living <= 1, "seed {seed}: process {who}'s wait saw rounds of {rounds:?} sync the journal");
+            if let Some(again) = synced_again(*who, rounds, &dead) {
+                panic!("seed {seed}: {again}");
+            }
             most_rounds = most_rounds.max(rounds.len());
             two += usize::from(rounds.len() >= 2);
         }
@@ -447,4 +462,77 @@ fn two_to_four_waiting_at_once_for_commits_made_before_are_answered_by_one_sync(
         assert!(log.woke_after_every_let_go(), "seed {seed}: a let go of the sync lock woke nobody");
         drop(maker);
     }
+}
+
+/// A slow waiter beside a process that keeps syncing and one that keeps committing, in every order a seed draws: the
+/// waiter looks at the durable number, is set aside before its try of the sync lock while the other syncs everything
+/// committed and the third commits again, and then takes the lock. It looks again under the lock and syncs nothing:
+/// each of its waits is answered by one round, its own or the other's, among those begun after it began.
+// holds: durable.one-sync-at-a-time
+#[test]
+fn a_slow_waiter_whose_commit_another_s_round_covered_syncs_nothing_of_its_own() {
+    let mut covered = 0;
+    for seed in 0..200_u64 {
+        let machine = made();
+        let log = Shared::default();
+        let roles: [(u64, u8); 3] = [(60, 0), (0, 1), (0, 2)];
+        let parts: Vec<Part> = roles
+            .into_iter()
+            .map(|(slow, role)| {
+                let log = Arc::clone(&log);
+                Box::new(move |process: &mut Process| {
+                    let mut watched = Watched::new(process, &log);
+                    watched.slow = slow;
+                    let mut hold = Hold::open(watched, WHICH, LEAST).expect("it joins");
+                    let me = hold.system().me();
+                    for n in 0..6_u8 {
+                        match role {
+                            // The slow waiter: commits, and waits for it.
+                            0 => {
+                                let (seq, ()) = hold
+                                    .transact(|db| db.put(b"w", &[n], &[n; 64]).map(|_| ()))
+                                    .expect("it is committed");
+                                let began = {
+                                    let mut log = log.lock().expect("held");
+                                    log.waiting.insert(me);
+                                    log.holds
+                                };
+                                assert!(hold.sync().expect("it syncs") >= seq);
+                                let mut log = log.lock().expect("held");
+                                log.waiting.remove(&me);
+                                let rounds = log.rounds.range(began + 1..).map(|(hold, who)| (*hold, *who)).collect();
+                                log.waits.push((me, rounds));
+                            }
+                            // The one that keeps syncing.
+                            1 => {
+                                for _ in 0..3 {
+                                    hold.sync().expect("it syncs");
+                                }
+                            }
+                            // The one that keeps committing.
+                            _ => {
+                                for k in 0..3_u8 {
+                                    hold.transact(|db| db.put(b"c", &[n, k], &[k; 64]).map(|_| ()))
+                                        .expect("it is committed");
+                                }
+                            }
+                        }
+                    }
+                }) as Part
+            })
+            .collect();
+        let outcome = schedule::run(&machine, seed, Deaths::None, parts);
+        assert_eq!(outcome.finding, None, "seed {seed}");
+        let log = log.lock().expect("held");
+        for (who, rounds) in &log.waits {
+            if let Some(again) = synced_again(*who, rounds, &BTreeSet::new()) {
+                panic!("seed {seed}: {again}");
+            }
+            covered += usize::from(rounds.first().is_some_and(|(_, holder)| holder != who));
+        }
+        assert!(log.syncs.iter().all(|(.., held)| *held), "seed {seed}: synced without the sync lock");
+    }
+    // That the case is reached: waits of the slow one that another's round answered.
+    assert!(covered >= 100, "only {covered} of the slow waiter's waits were answered by another's round");
+    eprintln!("group_sync: {covered} of 1,200 slow waits answered by another's round, and none synced again");
 }
