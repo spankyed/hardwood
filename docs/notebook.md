@@ -540,6 +540,11 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   every five minutes.
 - **2026-12-08, the reviewer. The disk.** It went to 4 GiB free, from build directories and one run of the
   growth bug, and was freed to 49. Build directories now live in a scratch place and are deleted after.
+- **2026-12-10, the kernel's writer. A count that held already, written down so that it goes on holding.** That a
+  round of waiting for durability syncs the journal once however many commits it covers was the design's and
+  true, and nothing held it. The figure was written before it was read, one sync of the one segment and nothing
+  else that syncs or changes a file, and it was what was read at 1, 10 and 100 commits. Two plants, a sync at each
+  commit and a sync for each commit a round covers, each fail it.
 - **2026-12-10, the kernel's writer. A fix that nothing reached.** W4 renamed a forgotten process's file out of the
   listing where Windows refused to remove it while a writer kept a view of its slots. The throwaway that took the
   rename out was green on Windows: NTFS there removes a file another process maps, its name at once, and the
