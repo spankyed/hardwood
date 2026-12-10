@@ -707,7 +707,7 @@ pub mod holds {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, GroupSync, PROCESSES, Process, Protocol, holds};
+    use super::{Action, Checkpoint, GroupSync, PROCESSES, Process, Protocol, holds};
     use crate::explore::{Check, Finding};
 
     const RUN: GroupSync =
