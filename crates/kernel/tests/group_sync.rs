@@ -1,9 +1,10 @@
 //! One sync at a time across processes (D3b, `durable.one-sync-at-a-time`, `docs/design.md`, Group sync). Every
 //! sync of the journal or the data file is made by the process that holds the sync lock; the lock is only tried,
 //! never waited for in a call, nor is the writer lock by a process waiting for durability; nobody holding it waits
-//! for the writer lock; a recovery and the epoch it begins sync under it; one that takes it after another's sync
-//! covered its commit syncs nothing; and processes that wait at once for commits made before them are answered by
-//! one sync between them. Each process of the simulated machine runs in an
+//! for the writer lock; whoever lets it go wakes the word after, before its next call; a recovery and the epoch it
+//! begins sync under it; one that takes it after another's sync covered its commit syncs nothing; a waiter spins
+//! not, refused no more often than it sleeps; and processes that wait at once for commits made before them are
+//! answered by one sync between them. Each process of the simulated machine runs in an
 //! order a seed draws, and its every call for a lock and every sync is logged by a wrapper of its system.
 
 use std::cell::RefCell;
@@ -41,6 +42,24 @@ struct Log {
     tries: BTreeMap<u64, Tries>,
     /// Wakes of the word made by processes in the round being counted.
     wakes: usize,
+    /// Processes that let the sync lock go and have not woken the word since.
+    owed: BTreeSet<u64>,
+    /// Calls made by a process that owed a wake: a let go of the sync lock not followed by one.
+    unwoken: usize,
+}
+
+impl Log {
+    /// Every let go of the sync lock was followed by a wake, before its process made any other call for a lock or a
+    /// sleep, and before it ended.
+    fn woke_after_every_let_go(&self) -> bool {
+        self.unwoken == 0 && self.owed.is_empty()
+    }
+
+    fn owes(&mut self, me: u64) {
+        if self.owed.contains(&me) {
+            self.unwoken += 1;
+        }
+    }
 }
 
 type Shared = Arc<Mutex<Log>>;
@@ -172,6 +191,7 @@ impl System for Watched<'_> {
         let me = self.process.me();
         {
             let mut log = self.log.lock().expect("held");
+            log.owes(me);
             if which == Lock::Sync && wait {
                 log.blocked += 1;
             }
@@ -208,15 +228,19 @@ impl System for Watched<'_> {
     }
 
     fn unlock(&mut self, which: Lock) -> Result<(), Fault> {
+        self.process.unlock(which)?;
         if which == Lock::Sync {
-            self.log.lock().expect("held").holder = None;
+            let mut log = self.log.lock().expect("held");
+            log.holder = None;
+            log.owed.insert(self.process.me());
         }
-        self.process.unlock(which)
+        Ok(())
     }
 
     fn wait(&self, word: usize, while_it_holds: u64, at_most: u64) -> Result<(), Fault> {
         let me = self.process.me();
         let mut log = self.log.lock().expect("held");
+        log.owes(me);
         if log.waiting.contains(&me) {
             log.tries.entry(me).or_default().sleeps += 1;
         }
@@ -225,10 +249,12 @@ impl System for Watched<'_> {
     }
 
     fn wake(&self, word: usize) -> Result<(), Fault> {
+        let me = self.process.me();
         let mut log = self.log.lock().expect("held");
-        if log.waiting.contains(&self.process.me()) {
+        if log.waiting.contains(&me) {
             log.wakes += 1;
         }
+        log.owed.remove(&me);
         drop(log);
         self.process.wake(word)
     }
@@ -294,6 +320,7 @@ fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sy
             "seed {seed}: the round asked {round:?}"
         );
         assert_eq!((log.blocked, log.writer_under_sync, log.writer_waited), (0, 0, 0), "seed {seed}");
+        assert!(log.woke_after_every_let_go(), "seed {seed}: a let go of the sync lock woke nobody");
         assert!(log.wakes <= 2 * PROCESSES, "seed {seed}: {} wakes", log.wakes);
         most_wakes = most_wakes.max(log.wakes);
         for (who, &it) in &log.tries {
@@ -348,6 +375,7 @@ fn every_sync_is_made_under_the_sync_lock_whoever_makes_it() {
         let outside: Vec<_> = log.syncs.iter().filter(|(.., held)| !held).collect();
         assert_eq!(outside, Vec::<&(u64, String, bool)>::new(), "seed {seed}: synced without the lock");
         assert_eq!((log.blocked, log.writer_under_sync), (0, 0), "seed {seed}");
+        assert!(log.woke_after_every_let_go(), "seed {seed}: a let go of the sync lock woke nobody");
         checkpoints += log.syncs.iter().filter(|(_, file, _)| file == "data").count();
         syncs += log.syncs.len();
     }
@@ -376,6 +404,7 @@ fn a_waiter_that_takes_the_lock_after_another_s_sync_covered_its_commit_syncs_no
     assert_eq!(durable, first);
     let log = log.lock().expect("held");
     assert_eq!(log.syncs, Vec::new(), "it synced for a commit made after the one it waited for");
+    assert!(log.woke_after_every_let_go(), "a let go of the sync lock woke nobody");
 }
 
 /// A process that recovers a session whose sync failed, with the others attached, syncs the journal under the sync
@@ -401,6 +430,7 @@ fn a_recovery_and_the_epoch_it_begins_sync_under_the_sync_lock() {
     let journal: Vec<_> = log.syncs.iter().filter(|(_, file, _)| file.starts_with("segment")).collect();
     assert!(journal.len() >= 2, "the recovery's sync and its epoch's: {:?}", log.syncs);
     assert!(log.syncs.iter().all(|(.., held)| *held), "synced without the lock: {:?}", log.syncs);
+    assert!(log.woke_after_every_let_go(), "a let go of the sync lock woke nobody");
 }
 
 /// A process that opens after one was killed, and finds nobody, recovers, and begins its epoch at its first write; a
@@ -446,4 +476,5 @@ fn an_opener_after_a_death_begins_its_epoch_and_syncs_what_it_zeroed_under_the_s
     // Written before it was read: the epoch's, the round's, and the zeros' as it closes.
     assert_eq!(journal, 3, "{:?}", log.syncs);
     assert!(log.syncs.iter().all(|(.., held)| *held), "synced without the lock: {:?}", log.syncs);
+    assert!(log.woke_after_every_let_go(), "a let go of the sync lock woke nobody");
 }
