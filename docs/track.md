@@ -489,6 +489,29 @@ W3 leaves.
 to its runs alone, wherever the page past the last run's end was free, and the test says how often that was.
 The bytes of the file after the commit are the same as before the piece but for where the chain's pages lie.
 
+### W3c. A commit's long values in its runs
+
+*Bookkeeping.* Writer: the kernel's. After W3b.
+
+**What is wrong.** `Db::spill` (`tree/build.rs`) writes a value too long for a cell at once, by
+`write_spilled`, a call a value. `place` has put its pages among the commit's runs already, so values that lie
+side by side, and a value beside a run of tree pages, each go out by a call of their own. The reviewer's
+`written.rs` found it on master (checks/page-written-once): seed 0, commit 0 writes pages 1 to 2, then 3,
+then 4 to 5, in three calls. elmdb's rows past a quarter of a page are such values, so it is a call for each
+such row a commit writes.
+
+**What to do.** The value's pages go into the commit's map of pages, the last padded with zeros, and
+`put_out` writes them with the tree's. The store's write of a run sums and believes only the pages that
+carry a sum: a value's pages carry none, and are held by the hash in the cell that names them.
+
+**What closes it.** `cost.page-written-once`'s "pages that lie one after another in one call", over values
+too. Its count, written before it is read: the calls a commit makes are the runs it counted, values
+included, which is `runs.rs`'s figure with long values in the workload.
+
+**Asked of it, by the measurer.** A value put and put over in one write, and one put and deleted, write no
+page of the first; a spill writes a value's pages as a commit does, and a value read back after a spill is
+the store's; and the pad is zeros in the file, by a read of the last page's bytes past the value's end.
+
 ### W4. A write that begins without listing the directory
 
 *Protocol.* Writer: the kernel's, the model first. After W3, or beside it.
