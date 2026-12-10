@@ -540,3 +540,10 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   every five minutes.
 - **2026-12-08, the reviewer. The disk.** It went to 4 GiB free, from build directories and one run of the
   growth bug, and was freed to 49. Build directories now live in a scratch place and are deleted after.
+- **2026-12-10, the kernel's writer. A fix that nothing reached.** W4 renamed a forgotten process's file out of the
+  listing where Windows refused to remove it while a writer kept a view of its slots. The throwaway that took the
+  rename out was green on Windows: NTFS there removes a file another process maps, its name at once, and the
+  forget test held a view the whole time. So the rename answered a refusal no run made. It stays, for a file system
+  that refuses, and is now reached by a refusal made on purpose: a read-only attribute, which Windows refuses to
+  remove for permission. The plant that takes the rename out was read red on the Windows leg of this branch's first
+  head before the second put it back.

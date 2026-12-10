@@ -109,6 +109,47 @@ fn a_process_s_own_lock_says_it_is_there_and_its_slots_are_read_by_another() {
 /// opener forgets it: its file is not named by `others` from then, for the writer or for anyone, though the writer
 /// still has a view of it. On Windows a file with a view cannot be removed, and a forgotten one is given a name
 /// `others` does not list, which the next tidy removes once no view is left.
+/// Crafted: a forgotten process's own file that Windows refuses to remove for permission, which a read-only attribute
+/// makes it do. windows-latest removes a file another process maps, its name at once, so the refusal a view would
+/// make on a file system without that is reached here by the attribute instead (#328). The file is renamed out of the
+/// listing, a tidy leaves it while it still cannot be removed, and removes it once it can.
+#[cfg(windows)]
+#[test]
+fn a_forgotten_process_s_file_refused_removal_is_renamed_out_of_the_listing_and_tidied_once_it_can_go() {
+    let dir = fresh("refused");
+    let mut gone = Directory::open(&dir).expect("it is there");
+    assert_eq!(gone.lock(Lock::Own, How::Exclusive, false), Ok(true));
+    let theirs = gone.me();
+    drop(gone);
+    let mut opener = Directory::open(&dir).expect("it is there");
+    assert_eq!(opener.lock(Lock::Of(theirs), How::Shared, false), Ok(true), "its lock is free");
+    let named = dir.join(format!("own-{theirs:016x}"));
+    let read_only = |path: &std::path::Path, read_only: bool| {
+        let mut permissions = std::fs::metadata(path).expect("it is there").permissions();
+        permissions.set_readonly(read_only);
+        std::fs::set_permissions(path, permissions).expect("it is set");
+    };
+    read_only(&named, true);
+    assert_eq!(
+        std::fs::remove_file(&named).map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::PermissionDenied),
+        "the attribute makes the remove refused for permission"
+    );
+    opener.forget(theirs).expect("it is forgotten");
+    opener.unlock(Lock::Of(theirs)).expect("it is let go");
+    assert_eq!(opener.others(), Ok(vec![]), "it is not listed");
+    let renamed = dir.join(format!("own-{theirs:016x}.gone"));
+    assert!(renamed.exists() && !named.exists(), "it is renamed out of the listing");
+    // A tidy while it still cannot be removed leaves it, and the open goes on.
+    drop(Directory::open(&dir).expect("it is there"));
+    assert!(renamed.exists(), "it is left while it cannot be removed");
+    read_only(&renamed, false);
+    drop(Directory::open(&dir).expect("it is there"));
+    assert!(!renamed.exists(), "it is tidied once it can go");
+    drop(opener);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_forgotten_process_is_not_listed_though_a_writer_keeps_a_view_of_its_slots() {
     let dir = fresh("forgotten");
