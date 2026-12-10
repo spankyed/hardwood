@@ -1,170 +1,22 @@
 //! What one round of waiting for durability asks the system (`cost.one-sync-a-round`): a sync of each journal segment
 //! the commits it makes durable lie in, once, and of the data file none, however many commits that is; a commit asks
 //! for no sync of its own; and a checkpoint's syncs are the checkpoint's. Every call a process makes is counted by its
-//! kind and by the file it is of, over drawn commits, in a journal of one segment and of several.
+//! kind and by the file it is of ([`counted::Counted`]), over drawn commits, in a journal of one segment and of several.
 
-use std::cell::RefCell;
-use std::cmp::Ordering;
+mod counted;
+
 use std::collections::BTreeMap;
-use std::rc::Rc;
 
+use hardwood_checks::Drawn;
 use hardwood_kernel::commit::Hold;
 use hardwood_kernel::journal::LEAST;
-use hardwood_kernel::system::{Fault, File, How, Lock, System};
-use hardwood_sim::machine::{Machine, Process};
+use hardwood_kernel::system::System;
+use hardwood_sim::machine::Machine;
+
+use counted::{Counted, Of};
 
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
-
-/// Each call asked for, by what it is and what it is of, and how many times.
-type Asked = Rc<RefCell<BTreeMap<String, u64>>>;
-
-fn ask(asked: &Asked, call: String) {
-    *asked.borrow_mut().entry(call).or_default() += 1;
-}
-
-/// A process whose every call is counted.
-struct Counted {
-    process: Process,
-    asked: Asked,
-}
-
-/// A file of that process: the data file, or a segment by its number.
-struct Of {
-    file: <Process as System>::File,
-    name: String,
-    asked: Asked,
-}
-
-impl File for Of {
-    fn len(&self) -> u64 {
-        self.file.len()
-    }
-
-    fn crc32c(&self, before: u32, input: &[u8]) -> u32 {
-        self.file.crc32c(before, input)
-    }
-
-    fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
-        ask(&self.asked, format!("read {}", self.name));
-        self.file.copy_out(at, into)
-    }
-
-    fn compare(&self, at: u64, len: usize, with: &[u8]) -> Result<Ordering, Fault> {
-        ask(&self.asked, format!("read {}", self.name));
-        self.file.compare(at, len, with)
-    }
-
-    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
-        ask(&self.asked, format!("write {}", self.name));
-        self.file.write(at, bytes)
-    }
-
-    fn grow(&mut self, len: u64) -> Result<(), Fault> {
-        ask(&self.asked, format!("grow {}", self.name));
-        self.file.grow(len)
-    }
-
-    fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
-        ask(&self.asked, format!("punch {}", self.name));
-        self.file.punch(at, len)
-    }
-
-    fn cut(&mut self, len: u64) -> Result<(), Fault> {
-        ask(&self.asked, format!("cut {}", self.name));
-        self.file.cut(len)
-    }
-
-    fn sync(&mut self) -> Result<(), Fault> {
-        ask(&self.asked, format!("sync {}", self.name));
-        self.file.sync()
-    }
-
-    fn syncs(&self) -> bool {
-        self.file.syncs()
-    }
-}
-
-impl System for Counted {
-    type File = Of;
-    type Shared = <Process as System>::Shared;
-
-    fn data(&mut self) -> Result<Of, Fault> {
-        ask(&self.asked, "open data".into());
-        Ok(Of { file: self.process.data()?, name: "data".into(), asked: Rc::clone(&self.asked) })
-    }
-
-    fn segments(&self) -> Result<Vec<u64>, Fault> {
-        ask(&self.asked, "list segments".into());
-        self.process.segments()
-    }
-
-    fn segment(&mut self, number: u64, make: bool) -> Result<Option<Of>, Fault> {
-        ask(&self.asked, format!("open segment {number}"));
-        let name = format!("segment {number}");
-        Ok(self.process.segment(number, make)?.map(|file| Of { file, name, asked: Rc::clone(&self.asked) }))
-    }
-
-    fn delete_segment(&mut self, number: u64) -> Result<(), Fault> {
-        ask(&self.asked, format!("delete segment {number}"));
-        self.process.delete_segment(number)
-    }
-
-    fn sync_directory(&mut self) -> Result<(), Fault> {
-        ask(&self.asked, "sync directory".into());
-        self.process.sync_directory()
-    }
-
-    fn shared(&mut self, words: usize) -> Result<Self::Shared, Fault> {
-        ask(&self.asked, "shared".into());
-        self.process.shared(words)
-    }
-
-    fn slots(&mut self, of: u64, block: u32, words: usize) -> Result<Option<Self::Shared>, Fault> {
-        ask(&self.asked, "slots".into());
-        self.process.slots(of, block, words)
-    }
-
-    fn me(&self) -> u64 {
-        self.process.me()
-    }
-
-    fn others(&self) -> Result<Vec<u64>, Fault> {
-        ask(&self.asked, "others".into());
-        self.process.others()
-    }
-
-    fn forget(&mut self, other: u64) -> Result<(), Fault> {
-        ask(&self.asked, "forget".into());
-        self.process.forget(other)
-    }
-
-    fn lock(&mut self, which: Lock, how: How, wait: bool) -> Result<bool, Fault> {
-        ask(&self.asked, format!("lock {which:?}"));
-        self.process.lock(which, how, wait)
-    }
-
-    fn unlock(&mut self, which: Lock) -> Result<(), Fault> {
-        ask(&self.asked, format!("unlock {which:?}"));
-        self.process.unlock(which)
-    }
-
-    fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
-        ask(&self.asked, "wait".into());
-        self.process.wait(word, while_it_holds)
-    }
-
-    fn wake(&self, word: usize) -> Result<(), Fault> {
-        ask(&self.asked, "wake".into());
-        self.process.wake(word)
-    }
-
-    fn now(&self) -> u64 {
-        self.process.now()
-    }
-}
-
-use hardwood_checks::Drawn;
 
 /// Each call asked, by what it is and what it is of.
 type Calls = BTreeMap<String, u64>;
@@ -185,10 +37,9 @@ fn syncs(asked: &Calls) -> Calls {
 }
 
 /// A database whose every call is counted, its first round taken so that what making it wrote is durable.
-fn made() -> (Machine, Hold<Counted>, Asked) {
+fn made() -> (Machine, Hold<Counted>, Of) {
     let machine = Machine::new();
-    let asked = Asked::default();
-    let counted = Counted { process: machine.process(), asked: Rc::clone(&asked) };
+    let (counted, _, asked) = Counted::by_file(machine.process());
     let mut hold = Hold::make(counted, PAGE, WHICH, LEAST, 1).expect("it is made");
     hold.sync().expect("it syncs");
     asked.borrow_mut().clear();
