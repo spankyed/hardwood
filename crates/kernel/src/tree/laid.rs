@@ -48,15 +48,16 @@ impl Place {
 /// What a change made of a leaf held as bytes: made, or to be made of its rows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Made {
-    /// Made in its bytes, where it lies or laid again by the writer.
-    InPlace,
+    /// Made in its bytes, where it lies or laid again by the writer, moving so many of them.
+    InPlace { moved: usize },
     /// Not made: the leaf is as it was, and the change is the path of rows' to make.
     ByRows,
 }
 
 /// What a change tried where a buffer lies came to.
 enum Tried {
-    Made,
+    /// Made, moving so many bytes.
+    Made(usize),
     /// The cells it would have do not fit it, or take another prefix: it is to be laid again.
     LayAgain,
     /// It is not one a buffer holds.
@@ -201,7 +202,7 @@ impl Buffer {
         };
         let begins = key.starts_with(self.leaf().prefix());
         let tried = match (at, value_part) {
-            (Err(_), None) => return Tried::Made,
+            (Err(_), None) => return Tried::Made(0),
             // A key that does not begin with the prefix changes it.
             (_, Some(_)) if !begins => return Tried::LayAgain,
             // One whose rest a cell does not hold goes on elsewhere, which a buffer does not hold.
@@ -215,18 +216,21 @@ impl Buffer {
                     Ok(nth) => changing.put_over(nth, &cell),
                     Err(nth) => changing.put(nth, &cell),
                 };
-                tried.map(|()| copy)
+                let moved = changing.moved();
+                tried.map(|()| (copy, moved))
             }
             (Ok(nth), None) => {
                 let mut copy = Rc::clone(&self.page);
-                let tried = Changing::new(Rc::make_mut(&mut copy)).expect("it is laid").delete(nth);
-                tried.map(|()| copy)
+                let mut changing = Changing::new(Rc::make_mut(&mut copy)).expect("it is laid");
+                let tried = changing.delete(nth);
+                let moved = changing.moved();
+                tried.map(|()| (copy, moved))
             }
         };
         match tried {
-            Ok(copy) => {
+            Ok((copy, moved)) => {
                 self.page = copy;
-                Tried::Made
+                Tried::Made(moved)
             }
             Err(Refused::PrefixChanges | Refused::Full) => Tried::LayAgain,
             Err(Refused::NotACell | Refused::PrefixTooLong) => Tried::ByRows,
@@ -333,10 +337,12 @@ impl Laid {
     pub(super) fn change(&mut self, key: &[u8], place: Place, value: Option<&Value>) -> Made {
         let size = self.size();
         let buffer = &mut self.run[place.buffer];
-        match buffer.try_change(key, place.at, value) {
-            Tried::Made => {}
+        let moved = match buffer.try_change(key, place.at, value) {
+            Tried::Made(moved) => moved,
             Tried::ByRows => return Made::ByRows,
             Tried::LayAgain => {
+                // Every cell of the buffer is laid again.
+                let moved = buffer.weight();
                 let mut rows = buffer.rows();
                 changed(&mut rows, key, place.at, value);
                 let mut laid = Vec::new();
@@ -347,15 +353,16 @@ impl Laid {
                     }
                 }
                 drop(self.run.splice(place.buffer..=place.buffer, laid));
+                moved
             }
-        }
+        };
         if self.run.get(place.buffer).is_some_and(|buffer| buffer.len() == 0) && self.run.len() > 1 {
             drop(self.run.remove(place.buffer));
         }
         if self.run.is_empty() {
             self.run.push(Buffer::lay(&[], size).expect("nothing fits a page"));
         }
-        Made::InPlace
+        Made::InPlace { moved }
     }
 }
 
@@ -437,7 +444,8 @@ mod tests {
                 let what = format!("seed {seed}, step {step}, {key:?}, {}", value.is_some());
                 let buffers = laid.run.len();
                 match laid.change(&key, place, value.as_ref()) {
-                    Made::InPlace => {
+                    Made::InPlace { moved } => {
+                        assert!(moved <= size, "{what}: {moved} bytes moved in a buffer of {size}");
                         changed(&mut rows, &key, at, value.as_ref());
                         seen[usize::from(laid.run.len() > buffers) + 2 * usize::from(laid.run.len() < buffers)] += 1;
                         seen[3] += usize::from(laid.run.len() > 1);

@@ -478,6 +478,8 @@ pub struct Changing<'p> {
     cells: usize,
     /// Where the lowest cell begins.
     low: usize,
+    /// How many bytes of the cells and slots it had its changes have moved.
+    moved: usize,
 }
 
 impl<'p> Changing<'p> {
@@ -490,7 +492,7 @@ impl<'p> Changing<'p> {
         }
         let (prefix, cells) = (leaf.prefix, leaf.len());
         let low = leaf.lies().ok()?;
-        Some(Changing { page, prefix, cells, low })
+        Some(Changing { page, prefix, cells, low, moved: 0 })
     }
 
     /// The leaf it is now. Its header's count is kept as cells are put and taken out.
@@ -515,6 +517,14 @@ impl<'p> Changing<'p> {
     #[must_use]
     pub fn room(&self) -> usize {
         self.low - (PREFIX + self.prefix + 2 * self.cells)
+    }
+
+    /// How many bytes of the cells and slots it had its changes have moved: a put the cells after its place and the
+    /// slots from it, a put over the cells after it and the slots after it, a delete the same. What a cell is put is
+    /// written, not moved, and is not among them.
+    #[must_use]
+    pub fn moved(&self) -> usize {
+        self.moved
     }
 
     fn slot(&self, nth: usize) -> usize {
@@ -575,6 +585,7 @@ impl<'p> Changing<'p> {
             return Err(Refused::Full);
         }
         let (len, above) = (cell.bytes() - 2, self.above(nth));
+        self.moved += (above - self.low) + 2 * (self.cells - nth);
         self.page.copy_within(self.low..above, self.low - len);
         lay(self.page, above - len, cell);
         self.page.copy_within(self.slot(nth)..self.slot(self.cells), self.slot(nth) + 2);
@@ -610,6 +621,7 @@ impl<'p> Changing<'p> {
         }
         // The cells after it, from the lowest to where it begins, move by the difference.
         let (from, to) = (self.low, above - was);
+        self.moved += (to - from) + 2 * (self.cells - nth - 1);
         let low = self.low + was - len;
         self.page.copy_within(from..to, low);
         if low > from {
@@ -646,6 +658,7 @@ impl<'p> Changing<'p> {
         }
         let (len, above) = (self.leaf_cell(nth).bytes() - 2, self.above(nth));
         let begins = above - len;
+        self.moved += (begins - self.low) + 2 * (self.cells - nth - 1);
         self.page.copy_within(self.low..begins, self.low + len);
         self.page[self.low..self.low + len].fill(0);
         self.page.copy_within(self.slot(nth + 1)..self.slot(self.cells), self.slot(nth));

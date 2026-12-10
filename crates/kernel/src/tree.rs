@@ -833,6 +833,12 @@ pub struct Db<F: File> {
     /// How many pages its builds have written, and in how many runs: [`Db::runs_written`].
     #[cfg(debug_assertions)]
     runs_written: (u64, u64),
+    /// Whether a write holds a leaf it changes as rows: [`Db::write_by_rows`].
+    #[cfg(debug_assertions)]
+    by_rows: bool,
+    /// How many bytes changes to leaves in memory have moved, and the most one has: [`Db::bytes_moved`].
+    #[cfg(debug_assertions)]
+    moved: (u64, u64),
 }
 
 /// What a build with debug assertions held the count of each commit's pages from its cuts to: the count of every
@@ -1169,6 +1175,10 @@ impl<F: File> Db<F> {
             by_page: false,
             #[cfg(debug_assertions)]
             runs_written: (0, 0),
+            #[cfg(debug_assertions)]
+            by_rows: false,
+            #[cfg(debug_assertions)]
+            moved: (0, 0),
         }
     }
 
@@ -1210,6 +1220,55 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn runs_written(&self) -> (u64, u64) {
         self.runs_written
+    }
+
+    /// Whether a write holds a leaf it changes as rows, as it did before it held one as its page's bytes: for a check
+    /// that the two come to the same, and for a count of what each moves.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn write_by_rows(&mut self, by_rows: bool) {
+        self.by_rows = by_rows;
+    }
+
+    /// Whether a write holds leaves it changes as rows.
+    fn holds_rows(&self) -> bool {
+        #[cfg(debug_assertions)]
+        return self.by_rows;
+        #[cfg(not(debug_assertions))]
+        false
+    }
+
+    /// How many bytes changes to leaves in memory have moved since it was made or opened, and the most one change has:
+    /// of a leaf held as bytes, the cells and slots after a change's place, and a buffer's cells where it is laid
+    /// again; of one held as rows, the rows after a change's place, each the size of a row. The copy a page is when a
+    /// write first changes it is not among them.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bytes_moved(&self) -> (u64, u64) {
+        self.moved
+    }
+
+    /// That a change moved `bytes`.
+    #[allow(clippy::unused_self, reason = "a build with checks counts it")]
+    fn moved(&mut self, bytes: usize) {
+        #[cfg(debug_assertions)]
+        {
+            self.moved.0 += bytes as u64;
+            self.moved.1 = self.moved.1.max(bytes as u64);
+        }
+        let _ = bytes;
+    }
+
+    /// A leaf that holds nothing, as a write holds one: a buffer of no cells, or no rows.
+    fn empty_leaf(&self) -> Node {
+        match self.holds_rows() {
+            true => Node::Leaf(Rc::default(), Read::default()),
+            false => {
+                let buffer = Buffer::lay(&[], self.store.page_size()).expect("nothing fits a page");
+                Node::Laid(Laid::one(buffer), Read::default())
+            }
+        }
     }
 
     /// Keep no more than `keeps` pages in memory from now on, for a check that wants what is kept to run short. What

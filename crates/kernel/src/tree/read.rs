@@ -102,7 +102,7 @@ impl<F: File> Db<F> {
     pub(super) fn load_as(&mut self, child: &Child, level: u8, changing: bool) -> Result<Node, Error> {
         let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
         match (page::Header::read(&bytes)?.kind, level) {
-            (Kind::Leaf, 1) if changing && Buffer::of(Rc::clone(&bytes)).is_some() => {
+            (Kind::Leaf, 1) if changing && !self.holds_rows() && Buffer::of(Rc::clone(&bytes)).is_some() => {
                 let laid = Buffer::of(bytes).expect("it was just looked at");
                 let leaf = laid.leaf();
                 let size = self.store.page_size() as u64;
