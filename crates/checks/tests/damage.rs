@@ -95,7 +95,11 @@ impl Drawn3 {
                 .enumerate()
                 .filter(|(_, page)| page.windows(marked.len()).any(|w| w == marked));
             let stamp = |page: &[u8]| u64::from_le_bytes(page[8..16].try_into().expect("eight bytes"));
-            let (at, page) = holding.max_by_key(|(_, page)| stamp(page)).expect("the row is in the file");
+            let holding: Vec<(usize, &[u8])> = holding.collect();
+            let (at, page) = *holding.iter().max_by_key(|(_, page)| stamp(page)).expect("the row is in the file");
+            // Two copies with one stamp, a page written twice in a commit, would leave which the tree reaches unknown.
+            let alike = holding.iter().filter(|(_, other)| stamp(other) == stamp(page)).count();
+            assert_eq!(alike, 1, "({tree}, {key}) is in {alike} pages stamped alike");
             leaves.insert((tree, key), (at as u64, stamp(page)));
         }
         leaves
