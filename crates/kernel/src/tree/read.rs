@@ -175,7 +175,12 @@ impl<F: File> Db<F> {
             match (page::Header::read(&bytes)?.kind, level) {
                 (Kind::Leaf, 1) => {
                     let leaf = Leaf::open(&bytes)?;
-                    self.believe_leaf(&leaf)?;
+                    // Held to its structure once for as long as it is believed (R3): the pass is over every cell.
+                    let expected = (child.checksum, child.stamp);
+                    if !self.store.structure_held(child.page, expected) {
+                        self.believe_leaf(&leaf)?;
+                        self.store.hold_structure(child.page, expected);
+                    }
                     let (at, found) =
                         self.search(leaf.len(), |db, nth| db.order(leaf.prefix(), &leaf.cell(nth)?.key, key))?;
                     if !found {
@@ -190,7 +195,11 @@ impl<F: File> Db<F> {
                 }
                 (Kind::Branch, 2..) => {
                     let branch = Branch::open(&bytes)?;
-                    self.believe_branch(&branch)?;
+                    let expected = (child.checksum, child.stamp);
+                    if !self.store.structure_held(child.page, expected) {
+                        self.believe_branch(&branch)?;
+                        self.store.hold_structure(child.page, expected);
+                    }
                     if branch.is_empty() {
                         return Ok(None);
                     }

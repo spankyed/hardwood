@@ -909,3 +909,43 @@ fn a_reading_store_asked_for_a_page_past_the_file_answers_there_is_none() {
     assert_eq!(reading.end(), 4, "the end is the file's");
     assert!(!reading.is_poisoned());
 }
+
+/// What was held of a page's structure is held of the bytes that were summed, and of no others (R3). It is said only
+/// of a page believed as its parent has it; it is not said of a page nothing is believed of, or of one believed to
+/// be another; a page written again at the number is held to nothing until it is summed and held again; and a store
+/// told to forget believes no structure either.
+#[test]
+fn a_page_s_structure_is_held_only_of_the_bytes_that_were_summed() {
+    let mut store = made();
+    let mut kept = Kept::new(4);
+    assert_eq!(store.take(3), Ok(number(1)));
+    let (first, second) = (leaf(1, Seq::new(1, 1)), leaf(1, Seq::new(1, 2)));
+    let other = leaf(2, Seq::new(1, 1));
+    store.write(number(1), &first).expect("it was given out");
+    store.write(number(2), &other).expect("it was given out");
+    // Nothing is believed of it yet, so nothing is said of its structure.
+    store.hold_structure(number(1), said(&first));
+    assert!(!store.structure_held(number(1), said(&first)), "held of a page not summed");
+    assert_eq!(store.structures_held(), 0);
+    store.page(&mut kept, number(1), Some(said(&first))).expect("it is the child");
+    store.page(&mut kept, number(2), Some(said(&other))).expect("it is the child");
+    assert!(!store.structure_held(number(1), said(&first)), "held before it was said");
+    // Said of a page believed to be another, nothing is held: of that page or of this.
+    store.hold_structure(number(1), said(&second));
+    assert!(!store.structure_held(number(1), said(&second)) && !store.structure_held(number(1), said(&first)));
+    store.hold_structure(number(1), said(&first));
+    assert!(store.structure_held(number(1), said(&first)));
+    assert!(!store.structure_held(number(1), said(&second)), "held of a page it is not");
+    assert!(!store.structure_held(number(2), said(&other)), "held of the page beside it");
+    assert_eq!(store.structures_held(), 1);
+    // Written again at the number, it is another page: summed again, and its structure not yet held.
+    store.write(number(1), &second).expect("it was given out");
+    assert!(!store.structure_held(number(1), said(&first)) && !store.structure_held(number(1), said(&second)));
+    let mut fresh = Kept::new(4);
+    store.page(&mut fresh, number(1), Some(said(&second))).expect("it is the child");
+    assert!(!store.structure_held(number(1), said(&second)), "held of bytes summed since it was said");
+    store.hold_structure(number(1), said(&second));
+    assert!(store.structure_held(number(1), said(&second)));
+    store.forget();
+    assert!(!store.structure_held(number(1), said(&second)), "held by a store that believes nothing");
+}
