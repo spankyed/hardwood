@@ -574,3 +574,12 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   reviewer found the two counts looser than the design, a death early in a run allowing every later waiter a
   second short sync. All of it went into the model before a line of the code: 4.5 million states, and a plant for
   each rule, one of them stuck.
+- **2026-12-10, the kernel's writer. Where the model's shape and the kernel's part.** Writing D3b's code showed the
+  model's checkpoint holding the writer lock throughout, which the kernel's does not, so the model took the kernel's
+  shape before the code went on. The first plants left four sites standing, each a sync made outside the lock where
+  no test reached it: a look under the lock, a recovery's sync, an epoch's begin, and a close's zeros. Each is now
+  reached on purpose: a hook in the waiter's call for the lock runs another's sync and a commit, a refused sync
+  poisons a session another recovers, and a refused commit of several records leaves a part to zero. The reviewer
+  asked that a waiter's loop, bounded by the model's leads-to and not by a count, show a spin as a number. The figure
+  written first, two tries and one sleep, was wrong: the simulator's sleep ends at any change of the machine, as a
+  real one may end for nothing, so what is bounded is a refused try by a sleep, and the sleeps are reported.
