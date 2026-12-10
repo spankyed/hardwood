@@ -632,9 +632,9 @@ impl System for Directory {
         Ok(())
     }
 
-    fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
+    fn wait(&self, word: usize, while_it_holds: u64, at_most: u64) -> Result<(), Fault> {
         let Some(map) = &self.lock else { return Ok(()) };
-        self.waker.wait(word, map.word(word), while_it_holds).map_err(|error| fault(&error))
+        self.waker.wait(word, map.word(word), while_it_holds, at_most).map_err(|error| fault(&error))
     }
 
     fn wake(&self, word: usize) -> Result<(), Fault> {

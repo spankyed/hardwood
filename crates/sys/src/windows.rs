@@ -231,6 +231,8 @@ pub(crate) fn unmap(at: *mut c_void, _: usize) {
     unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at }) };
 }
 
+/// Milliseconds since the system started, never set back, and counting while it is suspended: a wait for a commit
+/// given a time that spans a suspend answers none as soon as the machine wakes past its time.
 pub(crate) fn now() -> u64 {
     // SAFETY: the call takes nothing and only reads the system's count.
     unsafe { GetTickCount64() }
@@ -317,7 +319,7 @@ impl Waker {
         Ok(handle)
     }
 
-    pub(crate) fn wait(&self, index: usize, word: &AtomicU64, while_it_holds: u64) -> io::Result<()> {
+    pub(crate) fn wait(&self, index: usize, word: &AtomicU64, while_it_holds: u64, at_most: u64) -> io::Result<()> {
         let event = self.event(index)?;
         // SAFETY: the handle is open until `self` drops.
         unsafe { ResetEvent(event) };
@@ -326,7 +328,7 @@ impl Waker {
         }
         // A wait comes back after a while whatever happens, since a wake can be lost: the numbers are the truth.
         // SAFETY: the handle is open until `self` drops.
-        unsafe { WaitForSingleObject(event, 100) };
+        unsafe { WaitForSingleObject(event, at_most.min(100) as u32) };
         Ok(())
     }
 

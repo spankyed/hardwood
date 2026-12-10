@@ -738,15 +738,19 @@ impl System for Process {
         Ok(())
     }
 
-    fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
+    fn wait(&self, word: usize, while_it_holds: u64, at_most: u64) -> Result<(), Fault> {
         if !self.turn() {
             return Err(Fault::Io(EIO));
         }
-        let woken = self.machine.state().woken.get(&word).copied().unwrap_or(0);
+        let (woken, until) = {
+            let state = self.machine.state();
+            (state.woken.get(&word).copied().unwrap_or(0), state.clock.saturating_add(at_most))
+        };
+        // Ready once the word changes, a wake comes, or the clock passes what it was given.
         let ready = move |machine: &Machine| {
             let state = machine.state();
             let holds = state.shared.as_ref().map_or(0, |words| words[word]);
-            holds != while_it_holds || state.woken.get(&word).copied().unwrap_or(0) != woken
+            holds != while_it_holds || state.woken.get(&word).copied().unwrap_or(0) != woken || state.clock >= until
         };
         if !ready(&self.machine) {
             self.machine.turns.sleep(&self.machine, self.number, &ready);

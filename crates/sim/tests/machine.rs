@@ -224,10 +224,20 @@ fn a_wait_returns_once_the_word_has_changed_or_been_woken() {
     let mut process = machine.process();
     let words = process.shared(2).expect("made");
     words.store(0, 3);
-    assert_eq!(process.wait(0, 5), Ok(()), "it holds something else: no sleep");
+    assert_eq!(process.wait(0, 5, u64::MAX), Ok(()), "it holds something else: no sleep");
     let before = process.now();
     machine.advance(30_000);
     assert_eq!(process.now(), before + 30_000);
+}
+
+/// A wait given a time is ready once the clock has passed it, the word as it was and nothing woken.
+#[test]
+fn a_wait_given_a_time_returns_once_the_clock_has_passed_it() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let words = process.shared(1).expect("made");
+    words.store(0, 1);
+    assert_eq!(process.wait(0, 1, 0), Ok(()), "given no time, no sleep");
 }
 
 #[test]
@@ -237,7 +247,7 @@ fn a_wait_that_nothing_could_end_is_a_finding() {
     let mut process = machine.process();
     let words = process.shared(1).expect("made");
     words.store(0, 1);
-    let _ = process.wait(0, 1);
+    let _ = process.wait(0, 1, u64::MAX);
 }
 
 /// Every descriptor is still held to the contract of a file.

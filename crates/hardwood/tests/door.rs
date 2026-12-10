@@ -5,6 +5,7 @@
 
 use std::ops::Bound;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use hardwood::{Db, Durability, Error, Seq};
 
@@ -184,7 +185,7 @@ fn an_opener_hears_another_s_commit() {
         let db = Db::open(&there).expect("it opens");
         let seen = db.committed();
         ready.send(()).expect("the writer is there");
-        let heard = db.wait_for_commit(seen).expect("it hears");
+        let heard = db.wait_for_commit(seen, Duration::MAX).expect("it hears");
         let value = db.read(|snap| snap.get(b"t", b"b")).map(|(found, _)| found);
         (seen, heard, value)
     });
@@ -193,8 +194,83 @@ fn an_opener_hears_another_s_commit() {
     let (_, second) = db.write(|tx| tx.put(b"t", b"b", b"2")).expect("it is committed");
     let (seen, heard, value) = listener.join().expect("it ran");
     assert_eq!(seen, first.seq);
-    assert_eq!(heard, second.seq);
+    assert_eq!(heard, Some(second.seq));
     assert_eq!(value, Ok(Some(b"2".to_vec())));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A wait given a time and no commit after what it waits past says nothing once the time has gone by, and not long
+/// after; one with a commit there says it, however little time it was given.
+#[test]
+fn a_wait_given_a_time_says_nothing_once_it_has_gone_by() {
+    let dir = fresh("wait-within");
+    let db = Db::open(&dir).expect("it opens");
+    let (_, first) = db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+    for within in [Duration::ZERO, Duration::from_millis(30), Duration::from_millis(250)] {
+        let began = Instant::now();
+        assert_eq!(db.wait_for_commit(first.seq, within), Ok(None), "{within:?}");
+        let took = began.elapsed();
+        // A wait of the system's comes back when it is told, and the time is the system's clock's.
+        assert!(took >= within && took < within + Duration::from_millis(100), "{within:?}: {took:?}");
+    }
+    let (_, second) = db.write(|tx| tx.put(b"t", b"b", b"2")).expect("it is committed");
+    assert_eq!(db.wait_for_commit(first.seq, Duration::ZERO), Ok(Some(second.seq)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A wait given a little more than the tenth of a second each system's wait sleeps at most answers none no sooner than
+/// it was told, again and again: the kernel's clock is whole milliseconds, read rounded down, and the door gives it one
+/// more than is left so that it never finds the time gone by sooner than the door would.
+#[test]
+fn a_wait_past_the_system_s_tenth_of_a_second_answers_none_no_sooner_than_it_was_told() {
+    let dir = fresh("wait-past-a-tenth");
+    let db = Db::open(&dir).expect("it opens");
+    let (_, first) = db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+    for extra in 1..=24 {
+        let within = Duration::from_millis(100) + Duration::from_micros(extra * 137);
+        let began = Instant::now();
+        assert_eq!(db.wait_for_commit(first.seq, within), Ok(None));
+        let took = began.elapsed();
+        assert!(took >= within, "given {within:?} it answered after {took:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A thread blocked in a wait given a time ends within that time of being told its database is closing, though no
+/// commit is ever made: it looks up each time the wait answers none, sees it is told, and closes (D1). With no time,
+/// the wait would sleep on with nothing to wake it.
+#[test]
+fn a_thread_blocked_in_a_wait_ends_within_its_time_of_its_database_closing() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = fresh("wait-close");
+    let db = Db::open(&dir).expect("it opens");
+    let (_, first) = db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+    let within = Duration::from_millis(50);
+    let closing = Arc::new(AtomicBool::new(false));
+    let told = Arc::clone(&closing);
+    let there = dir.clone();
+    let (ready, waiting) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let db = Db::open(&there).expect("it opens");
+        ready.send(()).expect("the closer is there");
+        let mut waits = 0_u32;
+        while !told.load(Ordering::SeqCst) {
+            assert_eq!(db.wait_for_commit(first.seq, within), Ok(None), "no commit is made");
+            waits += 1;
+        }
+        drop(db);
+        (waits, Instant::now())
+    });
+    waiting.recv().expect("the waiter is there");
+    std::thread::sleep(Duration::from_millis(200));
+    let told_at = Instant::now();
+    closing.store(true, Ordering::SeqCst);
+    let (waits, ended) = waiter.join().expect("it ran");
+    let took = ended.duration_since(told_at);
+    assert!(waits >= 2, "it waited {waits} times in 200 ms of 50 ms waits");
+    assert!(took < within + Duration::from_millis(100), "it ended {took:?} after it was told");
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
