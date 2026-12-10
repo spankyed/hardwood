@@ -89,6 +89,14 @@ whoever writes this up.
   writer that lists while the process is gone has no name for it at all. What names change is that no run of
   the model passes by a look the kernel would not make.
 
+- **2026-12-10, the kernel's writer. A short value linked beside a key no record holds.** `Db::put` linked any value
+  whose put no record holds, whatever its length. With a key of nearly a record and a value of 100 bytes, a link
+  fits a record where the put does not, so the value was linked; but a cell names pages only for a value longer than
+  a cell holds, and the commit was refused by the leaf's writer as a tree no page may hold (`NotTheTree(OverLimit)`).
+  Found reading W5's change of a leaf, where such a row is one no buffer can lay. A put now links only a value
+  longer than a cell holds, as `Hold::sealed` already asked, and the rest is refused at the commit as too large
+  (`long.rs`, at 4,096- and 8,192-byte pages, each side of where a cell ends).
+
 ## What a check caught
 
 For the kernel's writer and the reviewer to fill from their own work: a defect a model found before the code
