@@ -845,10 +845,16 @@ code.
 - **R3.** `Store::page` holds a page to its structure (`Leaf::whole`'s pass over every cell) where it sums it,
   and never again while it is believed. Whatever R1 settles a store remembers of a page, that its structure was
   checked is remembered the same way.
+  **Landed** with the count in `crates/kernel/tests/held.rs`: 2,000 keys looked for hold each page once, looked
+  for again none, and one row put over holds the pages written again. Read on a real machine, loaded, unrecorded:
+  a point read inside one snapshot 2.5 µs against LMDB's 1.4, 1.75 of it, where it was 7.1 against 1.4, 5.15;
+  with a snapshot around it 5.3 against 2.4, 2.20, where it was 9.9 against 2.4, 4.16. That is 4.6 µs off a
+  point read, where 3 to 4 was written. The scan (3.22) and the count (0.09) do not go this way and are as
+  they were.
 - **R4.** The process keeps its slots' map and the lock file's words open; a snapshot is a slot marked, the
   number loaded, the root loaded. Closed by `cost.snapshot-opens-nothing`.
   **Landed** (#336, 5be76a9), with the count in `crates/checks/tests/snapshots.rs`: a snapshot after the first
-  asks the system for nothing. Read on the runner at 5be76a9 (run 48558166106, load 9 on 3 cores): a point read
+  asks the system for nothing. Read on the runner at 5be76a9 (run 48558166106, the load 0.71 as it began): a point read
   with a snapshot begun and ended around it is 12.8 µs against LMDB's 3.1, 4.06 of it, where it was 37.8 against
   2.5, 15 of it, at da7e5f1. On a real machine, loaded, in one sitting: 120.1 µs against 2.8 before (42.6) and
   9.9 against 2.4 after (4.16). So a snapshot's begin and end is about 3 µs, where it was 30 on the runner and
