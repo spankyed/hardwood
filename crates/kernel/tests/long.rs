@@ -350,20 +350,36 @@ fn a_long_value_put_inside_a_write_is_on_the_medium_before_its_record() {
 /// is not linked and is what the commit's record cannot hold: refused as too large, as any operation no record holds
 /// is, with nothing committed and the next write committed as ever. Before, the value was linked though a link of it
 /// fits a record, and the commit was refused by the leaf's writer as a tree no page may hold
-/// (`NotTheTree(OverLimit)`).
+/// (`NotTheTree(OverLimit)`). Each side of where a cell ends, in pages of 4,096 bytes and of 8,192, where a cell holds
+/// more than [`tree::LIFTED`]: 100 bytes and all a cell holds are refused, and a byte more is linked and committed, its
+/// link in the record.
 #[test]
 fn a_short_value_beside_a_key_no_record_holds_is_refused_as_too_large() {
-    let machine = Machine::new();
-    let mut one = made(&machine);
-    let value = bytes(21, 100);
-    let key = bytes(22, Record::OPS - Op::Put { tree: b"t", key: &[], value: &value }.bytes() + 1);
-    let spill =
-        Spill { len: 100, page: PageNumber::new(1).expect("not page 0"), hash: Blake3::of(&value), head: false };
-    assert!(Op::Link { tree: b"t", key: &key, value: spill }.bytes() <= Record::OPS, "a record would hold a link");
-    let refused = one.transact(|db| db.put(b"t", &key, &value).map(|_| ()));
-    assert!(matches!(refused, Err(Error::TooLarge)), "{refused:?}");
-    assert_eq!(get(&mut one, b"t", &key), None);
-    one.transact(|db| db.put(b"t", b"k", &value).map(|_| ())).expect("it is committed");
-    assert!(get(&mut one, b"t", b"k") == Some(value));
-    one.tree().verify(Seq::NONE).expect("it is what it says");
+    for (page, len) in
+        [(PAGE, 100), (PAGE, 1_024), (PAGE, 1_025), (2 * PAGE, 1_500), (2 * PAGE, 2_048), (2 * PAGE, 2_049)]
+    {
+        let machine = Machine::new();
+        let mut one = Hold::make(machine.process(), page, WHICH, LEAST, 1).expect("it is made");
+        let value = bytes(21, len);
+        let key = bytes(22, Record::OPS - Op::Put { tree: b"t", key: &[], value: &value }.bytes() + 1);
+        let spill = Spill {
+            len: len as u64,
+            page: PageNumber::new(1).expect("not page 0"),
+            hash: Blake3::of(&value),
+            head: false,
+        };
+        assert!(Op::Link { tree: b"t", key: &key, value: spill }.bytes() <= Record::OPS, "a record would hold a link");
+        let done = one.transact(|db| db.put(b"t", &key, &value).map(|_| ()));
+        if len > page as usize / 4 {
+            assert!(done.is_ok(), "{page}, {len}: {done:?}");
+            assert_eq!(held_as(&machine, b"t", &key), Some(true), "{page}, {len}");
+            assert!(get(&mut one, b"t", &key) == Some(value.clone()), "{page}, {len}");
+        } else {
+            assert!(matches!(done, Err(Error::TooLarge)), "{page}, {len}: {done:?}");
+            assert_eq!(get(&mut one, b"t", &key), None, "{page}, {len}");
+        }
+        one.transact(|db| db.put(b"t", b"k", &value).map(|_| ())).expect("it is committed");
+        assert!(get(&mut one, b"t", b"k") == Some(value), "{page}, {len}");
+        one.tree().verify(Seq::NONE).expect("it is what it says");
+    }
 }

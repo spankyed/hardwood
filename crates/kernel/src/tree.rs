@@ -3087,7 +3087,9 @@ impl<F: File> Db<F> {
     /// Put a value under a key, over whatever is there. Whether the key was there. One whose put no journal record
     /// holds ([`Record::OPS`]) is written now into pages of the write's own, synced, read back and linked
     /// ([`Db::link`]), so that the record names where it lies; the sync is of the data file, and one that fails is the
-    /// session's to end ([`Db::sync_failed`]).
+    /// session's to end ([`Db::sync_failed`]). That is so only of a value longer than a cell holds, which alone may lie
+    /// elsewhere: one a cell holds is put as any is, beside a key so long that no record holds the put, and the commit
+    /// refuses what no record holds.
     ///
     /// # Errors
     ///
@@ -3097,8 +3099,10 @@ impl<F: File> Db<F> {
     /// it is written, synced and read back.
     pub fn put(&mut self, tree: &[u8], key: &[u8], value: &[u8]) -> Result<bool, Error> {
         // One no record holds is linked from pages of the write's own, written, synced and read back now. Refused, the
-        // pages are the write's until it ends.
-        if (Op::Put { tree, key, value }).bytes() > Record::OPS {
+        // pages are the write's until it ends. A value a cell holds lies nowhere else, so it is not linked, as one
+        // sealed is not (`Hold::sealed`).
+        let lies_elsewhere = value.len() > LIFTED && value.len() > self.store.page_size() / 4;
+        if lies_elsewhere && (Op::Put { tree, key, value }).bytes() > Record::OPS {
             let spill = self.staged(value)?;
             return self.link(tree, key, spill);
         }
