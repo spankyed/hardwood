@@ -940,7 +940,7 @@ landing. A new request gets a row here in the pull request that answers it.
 | #275 | Larger branch pages, before the format is fixed | [E2](#e2-what-a-larger-page-buys) | The measurer reads; the owner decides |
 | #274 | Reads that hand a closure the bytes | [E3](#e3-reads-by-closure), with R7 to R9 | The read path's writer |
 | #273 | Many sorted keys in one descent | [E4](#e4-many-sorted-keys-in-one-descent), after R8 | The read path's writer |
-| #318 | A live process found gone on a filesystem where a link is a node of its own | #323: the own file named by a rename that never replaces. Closed once a run over such a filesystem shows it, elmdb's job or one here | The kernel's writer |
+| #318 | A live process found gone on a filesystem where a link is a node of its own | #323: the own file named by a rename that never replaces. Shown by `.github/workflows/fuse.yml`, two openers over LazyFS each night: red with the link (#325), green with the rename. Closed by it | The kernel's writer |
 
 ### E1. What is left of #204
 
