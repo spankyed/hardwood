@@ -11,7 +11,7 @@ use std::ops::Bound;
 use hardwood_format::PageNumber;
 use hardwood_format::hash::Blake3;
 use hardwood_format::journal::{Kind, Op, Record};
-use hardwood_format::leaf::Spill;
+use hardwood_format::leaf::{Limits, Spill};
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold};
 use hardwood_kernel::journal::{Journal, LEAST};
@@ -370,7 +370,7 @@ fn a_short_value_beside_a_key_no_record_holds_is_refused_as_too_large() {
         };
         assert!(Op::Link { tree: b"t", key: &key, value: spill }.bytes() <= Record::OPS, "a record would hold a link");
         let done = one.transact(|db| db.put(b"t", &key, &value).map(|_| ()));
-        if len > page as usize / 4 {
+        if len > Limits::of(page as usize).value {
             assert!(done.is_ok(), "{page}, {len}: {done:?}");
             assert_eq!(held_as(&machine, b"t", &key), Some(true), "{page}, {len}");
             assert!(get(&mut one, b"t", &key) == Some(value.clone()), "{page}, {len}");
