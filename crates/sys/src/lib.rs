@@ -426,7 +426,7 @@ fn tidy(dir: &Path, me: u64) -> io::Result<()> {
 /// Remove a gone process's file, if it is there and can be removed: removing it is tidying, and one that cannot be yet,
 /// or that another is removing, is left for the next opener (`docs/design.md`, Concurrency).
 fn tidied(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
+    match os::remove(path) {
         Err(error) if !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => Err(error),
         _ => Ok(()),
     }
@@ -581,10 +581,15 @@ impl System for Directory {
 
     fn forget(&mut self, other: u64) -> Result<(), Fault> {
         let path = self.path(&own(other));
-        match fs::remove_file(&path) {
+        match os::remove(&path) {
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                // Not removable yet: on Windows, while a writer elsewhere keeps a view of its slots. Given a name
-                // `others` does not list, so that the writer, listing again, lets it go, and a later tidy removes it.
+                // Not removable yet: on Windows, while a writer elsewhere keeps a view of its slots on a file system
+                // that refuses to remove a file another process maps, or while the file is read-only (`os::remove`
+                // keeps the attribute, where std's remove ignores it). Given a name `others` does not list, so that the
+                // writer, listing again, lets it go, and a later tidy removes it. Where the remove is refused for
+                // permission, no refusal of the rename is known but for permission or a file gone: a directory
+                // read-only or sticky refuses both alike, and Windows renames a file read-only or mapped. Any other is
+                // passed up all the same, and no input reaches it (#334's mutant of this guard, read on three systems).
                 match fs::rename(&path, self.path(&gone(other))) {
                     Err(error)
                         if !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>

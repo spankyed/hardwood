@@ -259,8 +259,11 @@ fn a_thread_blocked_in_a_wait_ends_within_its_time_of_its_database_closing() {
             assert_eq!(db.wait_for_commit(first.seq, within), Ok(None), "no commit is made");
             waits += 1;
         }
+        // Taken as the waiting ends, before the close: what is held is the wait's time, and a close's syncs on a busy
+        // runner are not (a Windows run read 237 ms with the close in it).
+        let ended = Instant::now();
         drop(db);
-        (waits, Instant::now())
+        (waits, ended)
     });
     waiting.recv().expect("the waiter is there");
     std::thread::sleep(Duration::from_millis(200));
