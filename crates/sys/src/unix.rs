@@ -126,10 +126,11 @@ pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Where the filesystem has no rename that never replaces, a rename once `to` is found not there. Between the look and
-/// the rename another process could give a file that name only by having drawn the same number of 2^64 in that time,
-/// and made its own file while this one's was there under the number's other name: which is the chance every number
-/// drawn takes (`drawn`), and no more.
+/// Where the filesystem has no rename that never replaces, a rename once `to` is found not there. No other opener can
+/// give a file that name between the look and the rename: the two are made while this one holds the only unnamed file
+/// of its number, which an opener makes only if it is not there (`create_new`), and which nobody tidies while it is
+/// locked. A second opener of the number makes its own only once this one's is renamed, and its look then finds the
+/// name.
 pub(crate) fn rename_after_looking(from: &Path, to: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(to) {
         Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),

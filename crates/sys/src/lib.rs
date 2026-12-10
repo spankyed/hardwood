@@ -276,6 +276,11 @@ impl Drop for Directory {
     /// Each lock is unlocked, and then its file closed: a child being started has a copy of every descriptor until it
     /// replaces itself, and a lock only closed is held for that long (`docs/design.md`, Concurrency).
     fn drop(&mut self) {
+        // A file never given its name, its naming refused (a filesystem with no links on Windows, or the name
+        // another's), is removed while its lock is held, as a dead starter's is (`tidy`): nothing is left behind.
+        if !self.named {
+            let _ = tidied(&self.path(&unnamed(self.me)));
+        }
         for file in self.opens.values() {
             let _ = os::unlock(file);
         }
@@ -666,6 +671,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two openers of one number, where the filesystem has no rename that never replaces: the look and the rename are
+    /// made while the opener holds the only unnamed file of its number, which is made only if it is not there. So the
+    /// second cannot make its own until the first's is renamed, and then its look finds the first's name. Walked
+    /// through by hand at each point the two could meet.
+    #[cfg(unix)]
+    #[test]
+    fn two_openers_of_one_number_never_both_rename_after_looking() {
+        let dir = std::env::temp_dir().join(format!("hardwood-one-number-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("made");
+        let (unnamed, named) = (dir.join(super::unnamed(7)), dir.join(super::own(7)));
+        let make = || os::options().read(true).write(true).create_new(true).open(&unnamed);
+        let first = make().expect("the first makes it");
+        // Both looked and found the name free; the second cannot make the file the look and the rename are made under.
+        assert_eq!(make().map(|_| ()).map_err(|error| error.kind()), Err(std::io::ErrorKind::AlreadyExists));
+        os::rename_after_looking(&unnamed, &named).expect("the first is named");
+        // The first's unnamed file is gone, so the second makes its own: and its look finds the first's name.
+        let second = make().expect("the second makes it now");
+        let err = os::rename_after_looking(&unnamed, &named).expect_err("the name is the first's");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(os::same(&first, &named).map_err(|error| error.kind()), Ok(true));
+        assert_eq!(os::same(&second, &unnamed).map_err(|error| error.kind()), Ok(true));
+        drop((first, second));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A process whose own name another file has when it takes its own lock is refused, and is not listed: its file
     /// keeps the name nobody lists, and the other is untouched.
     #[test]
@@ -680,7 +711,10 @@ mod tests {
         assert!(taken.lock(Lock::Own, How::Exclusive, false).is_err(), "asked again, the name is still another's");
         assert!(dir.join(super::unnamed(taken.me())).exists(), "its file keeps the name nobody lists");
         assert_eq!(std::fs::read(&name).expect("there"), b"another's");
+        let unnamed = dir.join(super::unnamed(taken.me()));
         drop(taken);
+        assert!(!unnamed.exists(), "closed, a file never named is not left behind");
+        assert_eq!(std::fs::read(&name).expect("there"), b"another's");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
