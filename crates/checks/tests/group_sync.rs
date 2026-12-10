@@ -35,6 +35,15 @@ struct Log {
     waiting: BTreeSet<u64>,
     /// Every process of the run.
     ever: BTreeSet<u64>,
+    /// How many times the sync lock was taken, and so the number of the hold now, counted from one.
+    holds: u64,
+    /// Processes taking a checkpoint: what they sync under the lock is the checkpoint's, not a round's.
+    checkpointing: BTreeSet<u64>,
+    /// The holds of the sync lock that synced a segment for a round, not a checkpoint.
+    rounds: BTreeSet<u64>,
+    /// Each wait for durability answered: whose, and the rounds that synced the journal among the holds begun after
+    /// it began.
+    waits: Vec<(u64, usize)>,
     /// Calls for the sync lock that would have waited in the call.
     blocked: usize,
     /// Calls for the writer lock, waiting, by a process holding the sync lock.
@@ -123,6 +132,10 @@ impl File for Of {
             let mut log = self.log.lock().expect("held");
             let held = log.holder == Some(self.me);
             log.syncs.push((self.me, self.name.clone(), held));
+            if held && self.name.starts_with("segment") && !log.checkpointing.contains(&self.me) {
+                let hold = log.holds;
+                log.rounds.insert(hold);
+            }
         }
         self.file.sync()
     }
@@ -223,6 +236,7 @@ impl System for Watched<'_> {
             }
             assert_eq!(log.holder, None, "the system gave the sync lock to {me} while {:?} held it", log.holder);
             log.holder = Some(me);
+            log.holds += 1;
         }
         Ok(taken)
     }
@@ -291,7 +305,7 @@ struct Made {
 // holds: durable.one-sync-at-a-time
 #[test]
 fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable() {
-    let (mut syncs, mut data, mut died, mut answered) = (0, 0, 0, 0);
+    let (mut syncs, mut data, mut died, mut answered, mut most_rounds, mut two) = (0, 0, 0, 0, 0, 0);
     for seed in 0..48_u64 {
         let machine = made();
         let log = Shared::default();
@@ -312,15 +326,25 @@ fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable()
                         if drawn.once_in(2) {
                             // Counted as waiting for durability while it does: its tries and its calls for the
                             // writer lock, which a commit waits for and a wait must not.
-                            log.lock().expect("held").waiting.insert(me);
+                            let began = {
+                                let mut log = log.lock().expect("held");
+                                log.waiting.insert(me);
+                                log.holds
+                            };
                             let durable = hold.sync().expect("it syncs");
-                            log.lock().expect("held").waiting.remove(&me);
+                            let mut log = log.lock().expect("held");
+                            log.waiting.remove(&me);
+                            let rounds = log.rounds.range(began + 1..).count();
+                            log.waits.push((me, rounds));
+                            drop(log);
                             assert!(durable >= seq, "process {nth} was answered {durable:?} for {seq:?}");
                             let mut made_by = made_by.lock().expect("held");
                             made_by.promised = made_by.promised.max(durable);
                         }
                         if drawn.once_in(5) {
+                            log.lock().expect("held").checkpointing.insert(me);
                             let _ = hold.checkpoint().expect("it checkpoints");
+                            log.lock().expect("held").checkpointing.remove(&me);
                         }
                     }
                 }) as Part
@@ -339,6 +363,14 @@ fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable()
         for (who, &it) in &log.tries {
             let past = usize::from(dead.contains(who));
             assert!(it.refused <= it.sleeps + past, "seed {seed}: process {who} spun: {it:?}");
+        }
+        // A wait is answered by one round's sync of the journal, its own or another's, begun after it began: one
+        // that takes the lock after another's sync covered its commit looks again and syncs nothing. A death may
+        // cost one more, a round that died before it published.
+        for &(who, rounds) in &log.waits {
+            assert!(rounds <= 1 + dead.len(), "seed {seed}: process {who}'s wait saw {rounds} rounds sync the journal");
+            most_rounds = most_rounds.max(rounds);
+            two += usize::from(rounds == 2);
         }
         syncs += log.syncs.len();
         data += log.syncs.iter().filter(|(_, file, _)| file == "data").count();
@@ -360,6 +392,7 @@ fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable()
         }
     }
     assert!(died > 0 && data > 0 && answered > 0, "{died} deaths, {data} syncs of the data file, {answered} answered");
+    eprintln!("group_sync: a wait saw at most {most_rounds} rounds sync the journal, {two} waits saw two");
     eprintln!(
         "group_sync: 48 runs, {syncs} syncs ({data} of the data file) under the lock, {died} deaths, {answered} commits answered durable kept"
     );
