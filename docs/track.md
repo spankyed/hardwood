@@ -950,6 +950,17 @@ Nothing holds how many syncs that is. The kernel's tests count a sync in one pla
    Written before it is read: alone, one `F_FULLFSYNC` and the commit's write, 3 to 4 ms, by
    `os.barrier-fsync-cost.macos`; from 4, the same a round, since one sync answers all that waited. The run is
    short, bounded, and the others are told before it starts. It is read again after W5 and W6.
+
+   **Read, 2026-12-10, at f7a3670** (an M1 Pro, loaded: 10.7 on 10 cores, so the times are indicative and the
+   ratios are what stand). Alone: 4.07 ms on the door against LMDB's 8.97, 0.45 of it, as written. From 4 at
+   once: 16.03 ms against 30.96, and 236 commits a second between the four against 124. **What was written
+   for 4 is wrong, and it is a finding.** 236 a second is one commit every 4.2 ms: a sync a commit, one after
+   another, and each of the four waits for the other three. `Hold::sync` syncs outside the writer lock, so
+   commits are made while a sync runs, but a process whose commit a sync in flight does not cover starts a
+   sync of its own, and the drive takes them in turn. One sync at a time, and the next for everything
+   committed since, would answer each commit in under two syncs and the four at about four times the rate.
+   That is across processes, which (1)'s counts in one process do not show. It is put to (1) as a count of its
+   own: 4 processes each committing and waiting, syncs made against commits answered.
 3. **The durable number, read.** The lock file keeps it in one word, and the door answers only whether one
    commit is durable (`Db::durable(seq)`). elmdb's worker gets the number today by asking of the newest commit
    after its round, which is enough. A read of the word itself is built when elmdb files it, and is then a row
@@ -1149,3 +1160,6 @@ R1 and R4 are what make one cheap. What it has asked for here is [What elmdb ask
 ## Landed
 
 - R2, the checksum eight bytes at a step: #251.
+- R1, a read that takes no ownership of the store: #270.
+- W3, one cut, one checksum a page and one write a run: #322.
+- W4, a write that begins without listing the directory: #324.
