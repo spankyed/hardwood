@@ -51,6 +51,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::Rc;
+#[cfg(debug_assertions)]
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -105,6 +107,12 @@ pub enum Error {
         /// Whether the system the database was made by syncs.
         file_syncs: bool,
     },
+    /// What only the file has was asked of a store kept quiet ([`Store::quiet`]): nothing was read, believed or
+    /// kept. A build with debug assertions keeps a store quiet while a check of its own looks at what is in memory,
+    /// and the check answers this to itself; nothing else ever does. It is in every build, made in none but one that
+    /// checks itself, so that what matches every error matches the same in each: it is not to be put under a `cfg`.
+    #[doc(hidden)]
+    Quiet,
 }
 
 impl From<Fault> for Error {
@@ -174,6 +182,21 @@ pub struct Store<F: File> {
     poisoned: AtomicBool,
     /// How many pages have been copied out of the file: a read that found the page kept in memory is not one.
     read: AtomicU64,
+    /// Whether the store is kept quiet: [`Store::quiet`].
+    #[cfg(debug_assertions)]
+    quiet: Arc<AtomicBool>,
+}
+
+/// A store kept quiet for as long as this is held, and no longer, however what holds it ends.
+#[cfg(debug_assertions)]
+#[must_use]
+pub struct Quieted(Arc<AtomicBool>);
+
+#[cfg(debug_assertions)]
+impl Drop for Quieted {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 /// The store a tree reads through: its own, which a write goes through too, or one its hold's readers share,
@@ -291,6 +314,8 @@ impl<F: File> Store<F> {
             reading: false,
             poisoned: AtomicBool::new(false),
             read: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            quiet: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -331,6 +356,31 @@ impl<F: File> Store<F> {
 
     fn live(&self) -> Result<(), Error> {
         if self.is_poisoned() { Err(Error::Poisoned) } else { Ok(()) }
+    }
+
+    /// Keep the store quiet while what is answered is held: a page it holds in memory is answered as it is, and
+    /// anything only the file has is [`Error::Quiet`], with nothing read, believed or kept and nothing in memory
+    /// moved. Nothing may be written while it is. It is for a check that is to look and not to act: a build that
+    /// checks itself asks the system for no more than one that does not.
+    #[cfg(debug_assertions)]
+    pub fn quiet(&self) -> Quieted {
+        assert!(!self.quiet.swap(true, Ordering::Relaxed), "a store is kept quiet once at a time");
+        Quieted(Arc::clone(&self.quiet))
+    }
+
+    /// [`Error::Quiet`] if the store is kept quiet.
+    fn asks(&self) -> Result<(), Error> {
+        #[cfg(debug_assertions)]
+        if self.quiet.load(Ordering::Relaxed) {
+            return Err(Error::Quiet);
+        }
+        Ok(())
+    }
+
+    /// That the store is not kept quiet, where something is to be written or changed.
+    fn acts(&self) {
+        #[cfg(debug_assertions)]
+        assert!(!self.quiet.load(Ordering::Relaxed), "nothing is written to a store kept quiet");
     }
 
     fn within(&self, page: PageNumber, pages: u64) -> Result<u64, Error> {
@@ -412,6 +462,7 @@ impl<F: File> Store<F> {
         {
             return Ok(Rc::clone(bytes));
         }
+        self.asks()?;
         let mut bytes = vec![0; self.page_size()];
         match self.file.copy_out(at, &mut bytes) {
             // Cut short since the reading store's end was raised: a live reader never reaches a page cut off.
@@ -454,6 +505,7 @@ impl<F: File> Store<F> {
     ///
     /// [`Error::System`] if the file had to grow and the system refused: nothing is then given out.
     pub fn take(&mut self, pages: u64) -> Result<PageNumber, Error> {
+        self.acts();
         self.live()?;
         let end = self.next.get() + pages;
         let first = PageNumber::new(self.next.get()).filter(|_| end <= 1 << 48).ok_or(Error::System(Fault::Full))?;
@@ -472,6 +524,7 @@ impl<F: File> Store<F> {
     ///
     /// [`Error::System`] if the file had to grow and the system refused.
     pub fn room_for(&mut self, end: u64) -> Result<(), Error> {
+        self.acts();
         if end <= self.room {
             return Ok(());
         }
@@ -499,6 +552,7 @@ impl<F: File> Store<F> {
     ///
     /// [`Fault::Full`] past what a page number holds.
     pub fn given_out(&mut self, end: u64) -> Result<(), Error> {
+        self.acts();
         self.live()?;
         if end > 1 << 48 {
             return Err(Error::System(Fault::Full));
@@ -510,6 +564,7 @@ impl<F: File> Store<F> {
     /// Take how long the file is now for how much room it has: under the writer lock, where another process that had it
     /// may have cut the file short since this one last knew.
     pub fn measure(&mut self) {
+        self.acts();
         self.room = self.file.len() / self.page_size() as u64;
     }
 
@@ -521,6 +576,7 @@ impl<F: File> Store<F> {
     /// [`Error::NoSuchPage`] if they were not all given out and within the file, and [`Error::System`] if the system
     /// refused, some of them then perhaps zero.
     pub fn punch(&mut self, first: PageNumber, pages: u64) -> Result<(), Error> {
+        self.acts();
         self.live()?;
         let at = self.within(first, pages)?;
         let size = self.page_size() as u64;
@@ -536,6 +592,7 @@ impl<F: File> Store<F> {
     /// [`Error::System`] if the system refused, or cuts no file short; the file is then as long as it was, or as long
     /// as the system left it, which is no shorter than `end`.
     pub fn cut(&mut self, end: u64) -> Result<(), Error> {
+        self.acts();
         self.live()?;
         self.file.cut(end * self.page_size() as u64)?;
         self.room = end;
@@ -550,6 +607,7 @@ impl<F: File> Store<F> {
     ///
     /// [`Error::NotAPage`], [`Error::NoSuchPage`], and [`Error::System`] with nothing changed.
     pub fn write(&mut self, page: PageNumber, bytes: &[u8]) -> Result<(), Error> {
+        self.acts();
         self.live()?;
         if bytes.len() != self.page_size() {
             return Err(Error::NotAPage(bytes.len()));
@@ -570,6 +628,7 @@ impl<F: File> Store<F> {
     /// [`Error::NoSuchPage`] if the pages they need were not all given out, and [`Error::System`]. A refusal
     /// part-way leaves some of the bytes written, in pages nothing refers to yet: the whole is written again.
     pub fn write_spilled(&mut self, first: PageNumber, bytes: &[u8]) -> Result<(), Error> {
+        self.acts();
         self.live()?;
         let pages = (bytes.len() as u64).div_ceil(self.page_size() as u64);
         self.within(first, pages)?;
@@ -584,6 +643,7 @@ impl<F: File> Store<F> {
     ///
     /// As [`Store::write_spilled`]; and [`Error::System`] if they are not all within the file.
     pub fn fill(&mut self, first: PageNumber, bytes: &[u8]) -> Result<(), Error> {
+        self.acts();
         self.live()?;
         let page = self.page_size();
         let pages = (bytes.len() as u64).div_ceil(page as u64);
@@ -624,6 +684,7 @@ impl<F: File> Store<F> {
         let page = self.page_size() as u64;
         let end = skip.checked_add(into.len() as u64).ok_or(Error::NoSuchPage(first))?;
         let at = self.within(first, end.div_ceil(page))?;
+        self.asks()?;
         Ok(self.file.copy_out(at + skip, into)?)
     }
 
@@ -633,6 +694,7 @@ impl<F: File> Store<F> {
     ///
     /// [`Error::System`] if the system says it could not. What the kernel then does is the session's to say.
     pub fn sync(&mut self) -> Result<(), Error> {
+        self.acts();
         self.live()?;
         Ok(self.file.sync()?)
     }

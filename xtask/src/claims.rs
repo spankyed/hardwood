@@ -117,6 +117,16 @@ const CLAIMS: &[Claim] = &[
         &[by(0, Model), by(2, Sim)],
     ),
     claim(
+        "open.writes-nothing",
+        "An open of a directory whose system refuses every write, growth, lock file and sync answers reads of the \
+         newest commit made durable, a writer killed before its close among them, and asks the system for none of \
+         those; every write through it is refused. A read during which a writer through another mount moved its \
+         checkpoints past the read's is answered that it expired, and a read that met a page written wrong under a \
+         checkpoint still the newest or the one before is answered that the page is damaged: never the one for the \
+         other.",
+        &[by(5, Model), by(5, Sim)],
+    ),
+    claim(
         "commit.unfinished-never-replayed",
         "A transaction whose commit record is missing is never replayed, in whole or in part, and what it wrote to \
          the journal is written over.",

@@ -480,8 +480,12 @@ fn what_is_given_up_across_a_seal_is_zeros_and_no_segment_grows() {
     let (from, chain) = (journal.tail(), journal.chain());
     let before = bytes_of(&mut process, 0);
     let value = vec![9; FIFTH];
+    // A segment holds no more than five records of a fifth of it: by the sixth, the journal went on.
+    let mut appended = 0;
     while journal.tail().segment == 0 {
+        assert!(appended < 6, "{appended} records of a fifth of a segment and the journal is still in its first");
         journal.append(&mut process, Kind::Part, 1, Seq::NONE, &put(&value)).expect("it is appended");
+        appended += 1;
     }
     journal.give_up(&mut process, from, chain).expect("it is given up");
     assert_eq!((journal.tail(), journal.chain()), (from, chain));
