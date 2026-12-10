@@ -896,6 +896,9 @@ struct Plan {
     /// The pages laid out, by where each was placed, to be written once the build is done: a run of them one after
     /// another in one call ([`Db::put_out`]).
     pages: BTreeMap<u64, Vec<u8>>,
+    /// The rests of long keys it keeps where they lie, by their first page: what the commit carries on of a leaf
+    /// it read, as it carries on a value left where it lies.
+    rests: BTreeMap<u64, Spill>,
     /// How many leaves and branches it placed: each pass places the same ones.
     #[cfg(debug_assertions)]
     nodes: u64,

@@ -241,13 +241,8 @@ impl<F: File> Db<F> {
                 }
             }
             Node::Page(child) => drop(had.kept.insert(child.page.get())),
-            // Its rows, and the rests of its long keys left where they lie: carried on as a value left where it lies.
-            Node::Laid(laid, _) => {
-                for rest in laid.rests_lying() {
-                    self.carry(&rest, had, live)?;
-                }
-                self.reached(&node.clone().by_rows(), level, seq, had, live)?;
-            }
+            // The rests of its long keys left where they lie are carried on as the count of the commit said.
+            Node::Laid(..) => self.reached(&node.clone().by_rows(), level, seq, had, live)?,
             Node::Leaf(rows, from) => {
                 had.read.extend(from.pages.iter().map(|page| page.get()));
                 for (_, value) in rows.iter() {
@@ -330,7 +325,7 @@ impl<F: File> Db<F> {
 
     /// Everything a write stops using of the commit it began from, the catalog as the write leaves it being
     /// `catalog`: the pages, and the subtrees that went whole.
-    fn left(&mut self, write: &Write, catalog: &Node) -> Result<Left, Error> {
+    fn left(&mut self, write: &Write, catalog: &Node, rests: &BTreeMap<u64, Spill>) -> Result<Left, Error> {
         let before = self.commits[self.commits.len() - 1];
         let mut had = Had {
             read: write.read.iter().copied().collect(),
@@ -342,6 +337,10 @@ impl<F: File> Db<F> {
             if let Some(root) = &tree.root {
                 self.reached(root, tree.height, write.seq, &mut had, &mut left.live)?;
             }
+        }
+        // A long key's rest a leaf the write changed keeps where it lies, as its count found, is carried on.
+        for rest in rests.values() {
+            self.carry(rest, &mut had, &mut left.live)?;
         }
         Self::pages_of(catalog, &mut had);
         // A tree's pages are under one name in the commit before, whatever name the write has them under now.
@@ -392,8 +391,26 @@ impl<F: File> Db<F> {
         Ok(Part { here: &rest[..limits.key], rest: Some(self.spill(&rest[limits.key..])?) })
     }
 
+    /// [`Db::key_part`], of a key of a leaf, keeping its rest where it lies if `kept` has it and it begins where it
+    /// began: and said in the plan as kept.
+    fn key_part_keeping<'k>(
+        &mut self,
+        key: &'k [u8],
+        prefix: usize,
+        limits: Limits,
+        kept: &BTreeMap<Bytes, (usize, Spill)>,
+    ) -> Result<Part<'k>, Error> {
+        match kept.get(key) {
+            Some((began, spill)) if key.len() - prefix > limits.key && *began == prefix + limits.key => {
+                self.plan.rests.insert(spill.page.get(), *spill);
+                Ok(Part { here: &key[prefix..*began], rest: Some(*spill) })
+            }
+            _ => self.key_part(key, prefix, limits),
+        }
+    }
+
     /// Write rows as leaves, as many as they need, and say what each is to its parent. `fence` is the separator
-    /// the parent has for the first.
+    /// the parent has for the first. A long key's rest in `kept` stays where it lies where it begins where it began.
     pub(super) fn write_leaves(
         &mut self,
         rows: &[Row],
@@ -401,6 +418,7 @@ impl<F: File> Db<F> {
         seq: Seq,
         layout: Layout,
         last: bool,
+        kept: &BTreeMap<Bytes, (usize, Spill)>,
     ) -> Result<Vec<(Bytes, Under)>, Error> {
         let size = self.store.page_size();
         let limits = Limits::of(size);
@@ -415,7 +433,7 @@ impl<F: File> Db<F> {
                 // How many pages there are is where the rows are cut and what of them lies in pages of its own: what
                 // the leaf says of them is for writing it.
                 for (key, value) in &rows[from..to] {
-                    self.key_part(key, prefix, limits)?;
+                    self.key_part_keeping(key, prefix, limits, kept)?;
                     match value {
                         Value::Here(bytes) if bytes.len() > limits.value => _ = self.spill(bytes)?,
                         Value::Grown(grown) => _ = self.write_grown(grown, seq)?,
@@ -436,7 +454,7 @@ impl<F: File> Db<F> {
             let checksum = {
                 let mut cells = Vec::with_capacity(to - from);
                 for (key, value) in &rows[from..to] {
-                    let key_part = self.key_part(key, prefix, limits)?;
+                    let key_part = self.key_part_keeping(key, prefix, limits, kept)?;
                     let value_part = match value {
                         Value::Here(bytes) if bytes.len() <= limits.value => Part::whole(bytes),
                         Value::Here(bytes) => Part { here: &[], rest: Some(self.spill(bytes)?) },
@@ -496,10 +514,21 @@ impl<F: File> Db<F> {
         layout: Layout,
         last: bool,
     ) -> Result<Vec<(Bytes, Under)>, Error> {
-        // A run of buffers is cut over all its rows, as a leaf of rows is.
-        let Some(buffer) = laid.single() else { return self.write_leaves(&laid.rows(), fence, seq, layout, last) };
+        // A run of buffers is cut over all its rows, as a leaf of rows is; and so is a buffer whose rows the commit cuts
+        // into more than one page. Where keys go on elsewhere, a shorter prefix does not lengthen their cells, so rows
+        // that fit a page under the prefix of all of them may be cut where the first of them share a longer one.
+        let size = self.store.page_size();
+        let rows = laid.rows();
+        let cuts = leaf_cuts(rows.len(), |at| &rows[at], size, last);
+        let buffer = match laid.single() {
+            Some(buffer) if cuts.len() == 1 => buffer,
+            _ => return self.write_leaves(&rows, fence, seq, layout, last, &laid.kept()),
+        };
         if buffer.len() == 0 {
             return Ok(Vec::new());
+        }
+        for rest in buffer.rests_lying() {
+            self.plan.rests.insert(rest.page.get(), rest);
         }
         debug_assert!(buffer.names_what_it_holds(), "what is held beside a leaf is named by its cells");
         // Placed cell by cell, a key's rest before its value, as the path of rows places them.
@@ -523,15 +552,14 @@ impl<F: File> Db<F> {
             }
             return Ok(vec![(fence.to_vec(), Self::counted(self.place(1)?, seq))]);
         }
-        let (page, checksum, rows) = if self.plan.counting {
+        let (page, checksum, placed_rows) = if self.plan.counting {
             buffer.with_placed(&keys, &placed, seq, hardwood_format::hash::crc32c)
         } else {
             let file = self.store.file();
             buffer.with_placed(&keys, &placed, seq, |before, input| file.crc32c(before, input))
         };
         if cfg!(debug_assertions) {
-            let size = self.store.page_size();
-            let cuts = leaf_cuts(rows.len(), |at| &rows[at], size, last);
+            let rows = placed_rows;
             assert_eq!(cuts, [(0, rows.len(), buffer.leaf().prefix().len())], "a leaf held as bytes is a page of rows");
             // Each long key's rest is where it was placed or where it lay, of its length and hash: none stands in.
             let leaf = Leaf::open(&page).expect("it was laid");
@@ -543,7 +571,6 @@ impl<F: File> Db<F> {
                 if let Some(rest) = rest {
                     // A count places everything in page one, and sums nothing.
                     if !self.plan.counting {
-                        assert!(!laid::stands_in(&rest), "a stand-in written for a key's rest");
                         assert_eq!((rest.len, rest.hash), (key[ends..].len() as u64, Blake3::of(&key[ends..])));
                     }
                     kept.insert(key.clone(), (ends, rest));
@@ -561,7 +588,7 @@ impl<F: File> Db<F> {
         // What a row adds is of its value as the write holds it, as on the path of rows: not read back from where it
         // was just placed.
         let (mut hash, mut summary) = (0u128, Summary::NONE);
-        for (key, value) in &buffer.rows() {
+        for (key, value) in &rows {
             hash = hash.wrapping_add(value.lift(key));
             if !self.plan.counting {
                 summary = summary.with(self.summary_of(layout, value)?);
@@ -706,7 +733,7 @@ impl<F: File> Db<F> {
     ) -> Result<Vec<(Bytes, Under)>, Error> {
         let (written, read) = match node {
             Node::Page(child) => return Ok(vec![(fence.to_vec(), *child)]),
-            Node::Leaf(rows, read) => (self.write_leaves(rows, fence, seq, layout, last)?, read),
+            Node::Leaf(rows, read) => (self.write_leaves(rows, fence, seq, layout, last, &BTreeMap::new())?, read),
             Node::Laid(laid, read) => (self.write_laid(laid, fence, seq, layout, last)?, read),
             Node::Branch(entries, read) => {
                 let below = self.write_below(entries, fence, seq, layout, last)?;
@@ -1143,7 +1170,7 @@ impl<F: File> Db<F> {
         let plan = core::mem::take(&mut self.plan);
         #[cfg(debug_assertions)]
         let nodes = laid_out_by_the_cuts(&plan);
-        let Plan { count: singles, values, .. } = plan;
+        let Plan { count: singles, values, rests, .. } = plan;
         let (_, _, catalog) = counted?;
         // The count the one from the cuts is held to: every page built whole and counted. It is a check, and looks
         // without acting: it runs with the store kept quiet, so it asks the system for nothing and moves nothing of
@@ -1183,7 +1210,7 @@ impl<F: File> Db<F> {
                 }
             }
         }
-        let Left { freed, dropped, live } = self.left(write, &catalog)?;
+        let Left { freed, dropped, live } = self.left(write, &catalog, &rests)?;
         // What it linked and then took away, put over or dropped is free at once: nothing ever read it.
         let size = self.store.page_size() as u64;
         for done in &write.done {

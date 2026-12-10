@@ -37,6 +37,8 @@ pub(super) struct Buffer {
     /// The rests of its long keys, by the hash of each: what a cell's spill says of its key, where it lies or where
     /// it is to.
     rests: Rc<BTreeMap<[u8; 16], Bytes>>,
+    /// The long keys whose rests have no place yet: each cell of one has a stand-in, as a value held has.
+    placing: Rc<BTreeSet<Bytes>>,
 }
 
 /// The spill a cell is laid with for the rest of a key that has no place yet: of the rest's length and hash, as its
@@ -44,11 +46,6 @@ pub(super) struct Buffer {
 fn rest_stands_in(rest: &[u8]) -> Spill {
     let page = PageNumber::new(1).expect("one is a page number");
     Spill { len: rest.len() as u64, page, hash: Blake3::of(rest), head: false }
-}
-
-/// Whether a key's spill stands in for where its rest will lie.
-pub(super) fn stands_in(spill: &Spill) -> bool {
-    spill.page.get() == 1
 }
 
 /// The spill a cell is laid with for a value that has no place yet: of the value's length, as its spill will be, in
@@ -116,7 +113,7 @@ impl Buffer {
             Leaf::open(&page).is_ok_and(|leaf| leaf.laid()),
             "a leaf held laid is laid as the writer lays it"
         );
-        Buffer { page, held: Rc::default(), rests: Rc::new(rests) }
+        Buffer { page, held: Rc::default(), rests: Rc::new(rests), placing: Rc::default() }
     }
 
     /// The page the writer lays for `rows` in a page of `size`, if they fit one: every value in its cell or where it
@@ -136,7 +133,7 @@ impl Buffer {
         let mut writer =
             Writer::new(&mut page, Seq::new(0, 0), rows.first().map_or(&[][..], |(key, _)| &key[..prefix]))
                 .expect("a prefix no longer than one may be, in a page");
-        let (mut held, mut rests) = (BTreeMap::new(), BTreeMap::new());
+        let (mut held, mut rests, mut placing) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
         for (key, value) in rows {
             let ends = prefix + limits.key;
             let key_part = match key.len() > ends {
@@ -144,7 +141,10 @@ impl Buffer {
                 true => {
                     let rest = match kept.get(key) {
                         Some((began, spill)) if *began == ends => *spill,
-                        _ => rest_stands_in(&key[ends..]),
+                        _ => {
+                            placing.insert(key.clone());
+                            rest_stands_in(&key[ends..])
+                        }
                     };
                     rests.entry(rest.hash).or_insert_with(|| key[ends..].to_vec());
                     Part { here: &key[prefix..ends], rest: Some(rest) }
@@ -157,19 +157,24 @@ impl Buffer {
             }
         }
         writer.finish();
-        Some(Buffer { page: page.into(), held: Rc::new(held), rests: Rc::new(rests) })
+        Some(Buffer { page: page.into(), held: Rc::new(held), rests: Rc::new(rests), placing: Rc::new(placing) })
     }
 
     /// Its long keys whose rests lie where they lie, by key: where the rest begins in the key, and its spill.
-    fn kept(&self) -> BTreeMap<Bytes, (usize, Spill)> {
+    pub(super) fn kept(&self) -> BTreeMap<Bytes, (usize, Spill)> {
         let ends = self.leaf().prefix().len() + Limits::of(self.page.len()).key;
         let long = (0..self.len()).filter_map(|nth| self.cell(nth).key.rest.map(|spill| (nth, spill)));
-        long.filter(|(_, spill)| !stands_in(spill)).map(|(nth, spill)| (self.key(nth), (ends, spill))).collect()
+        long.filter(|(nth, _)| !self.rest_waits(*nth)).map(|(nth, spill)| (self.key(nth), (ends, spill))).collect()
     }
 
     /// The rests of its long keys that lie where they lie.
     pub(super) fn rests_lying(&self) -> impl Iterator<Item = Spill> + '_ {
-        (0..self.len()).filter_map(|nth| self.cell(nth).key.rest).filter(|spill| !stands_in(spill))
+        (0..self.len()).filter(|nth| !self.rest_waits(*nth)).filter_map(|nth| self.cell(nth).key.rest)
+    }
+
+    /// Whether the `nth` cell's key goes on elsewhere with a stand-in for where.
+    fn rest_waits(&self, nth: usize) -> bool {
+        !self.placing.is_empty() && self.cell(nth).key.rest.is_some() && self.placing.contains(&self.key(nth))
     }
 
     /// What of a value a cell has: its bytes, where it lies, or a stand-in for where it will.
@@ -192,11 +197,13 @@ impl Buffer {
     /// What it holds in memory: its page, its values with no place yet, and its long keys' rests.
     fn bytes(&self) -> usize {
         let held = self.held.iter().map(|(key, value)| key.len() + value.in_memory()).sum::<usize>();
-        self.page.len() + held + self.rests.values().map(Vec::len).sum::<usize>()
+        let placing = self.placing.iter().map(Vec::len).sum::<usize>();
+        self.page.len() + held + self.rests.values().map(Vec::len).sum::<usize>() + placing
     }
 
     /// Whether every value it holds is named by exactly one cell of it, a cell of its key whose value lies elsewhere;
-    /// and every rest it holds by one cell or more, of whose keys it is the rest, as every long key's rest is held.
+    /// every rest it holds by one cell or more, of whose keys it is the rest, as every long key's rest is held; and
+    /// every long key it says has no place yet for its rest is one of its cells'.
     pub(super) fn names_what_it_holds(&self) -> bool {
         let standing = (0..self.len()).filter(|nth| self.held(*nth).is_some()).count();
         let limits = Limits::of(self.page.len());
@@ -212,14 +219,16 @@ impl Buffer {
                 named.insert(spill.hash);
             }
         }
-        standing == self.held.len() && named.len() == self.rests.len()
+        let waiting = (0..self.len()).filter(|nth| self.rest_waits(*nth)).count();
+        standing == self.held.len() && named.len() == self.rests.len() && waiting == self.placing.len()
     }
 
     /// The cells whose spills stand in, for a key's rest or a value held beside it, in order: each with the rest, if
     /// its key's stands in, and the value, if its value's does.
     pub(super) fn waiting(&self) -> impl Iterator<Item = (usize, Option<&[u8]>, Option<&Value>)> + '_ {
         (0..self.len()).filter_map(|nth| {
-            let rest = self.cell(nth).key.rest.filter(stands_in).map(|spill| &self.rests[&spill.hash][..]);
+            let rest =
+                self.cell(nth).key.rest.filter(|_| self.rest_waits(nth)).map(|spill| &self.rests[&spill.hash][..]);
             let value = self.held(nth);
             (rest.is_some() || value.is_some()).then_some((nth, rest, value))
         })
@@ -377,6 +386,12 @@ impl Buffer {
                 if let Some(rest) = rest.filter(|rest| !self.rests.contains_key(&rest.hash)) {
                     Rc::make_mut(&mut self.rests).insert(rest.hash, key[ends..].to_vec());
                 }
+                // A long key put anew waits for a place for its rest; one taken out does not.
+                match (at, value) {
+                    (Err(_), Some(_)) if rest.is_some() => drop(Rc::make_mut(&mut self.placing).insert(key.to_vec())),
+                    (Ok(_), None) if self.placing.contains(key) => drop(Rc::make_mut(&mut self.placing).remove(key)),
+                    _ => {}
+                }
                 if let Some(out) = out {
                     let named =
                         (0..self.len()).any(|nth| self.cell(nth).key.rest.is_some_and(|spill| spill.hash == out.hash));
@@ -447,9 +462,9 @@ impl Laid {
         self.len() == 0
     }
 
-    /// The rests of its long keys that lie where they lie.
-    pub(super) fn rests_lying(&self) -> impl Iterator<Item = Spill> + '_ {
-        self.run.iter().flat_map(Buffer::rests_lying)
+    /// Its long keys whose rests lie where they lie, by key: where the rest begins in the key, and its spill.
+    pub(super) fn kept(&self) -> BTreeMap<Bytes, (usize, Spill)> {
+        self.run.iter().flat_map(Buffer::kept).collect()
     }
 
     /// Its rows, as the path of rows holds them.
