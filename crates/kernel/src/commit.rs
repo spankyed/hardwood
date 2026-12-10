@@ -273,7 +273,9 @@ impl Loading {
 /// One process's hold on a database for writing: its system, the lock file, its journal and its tree.
 pub struct Hold<S: System> {
     system: S,
-    lock: LockFile<S::Shared>,
+    /// The lock file's words, mapped once: this hold's readers share them, so a snapshot maps none
+    /// (`cost.snapshot-opens-nothing`).
+    lock: Rc<LockFile<S::Shared>>,
     journal: Journal<S::File>,
     tree: Db<S::File>,
     /// The session's epoch, whose numbers this process's commits take.
@@ -284,8 +286,10 @@ pub struct Hold<S: System> {
     /// How many blocks of reader slots this process has made.
     blocks: u32,
     /// What this process's writer has of its own blocks of reader slots, in order: as many as it has made, once it
-    /// has looked since it made them.
-    own: Vec<S::Shared>,
+    /// has looked or read since it made them. A reader shares the block its slot is in, so a snapshot after the
+    /// first that uses a block maps nothing (`cost.snapshot-opens-nothing`). They are the process's own file's,
+    /// which it holds its own lock on for as long as this hold is: a recovery it lives through leaves them.
+    own: Vec<Rc<S::Shared>>,
     /// What this process's writer last listed of the others' blocks of reader slots, and the membership word as it
     /// loaded it before the listing: while the word stands, the blocks there are (`readers::list`).
     listed: Option<(u64, Vec<S::Shared>)>,
@@ -355,7 +359,7 @@ impl<S: System> Hold<S> {
         let attached = lock.generation().number;
         let mut hold = Hold {
             system,
-            lock,
+            lock: Rc::new(lock),
             journal,
             tree,
             epoch,
@@ -601,7 +605,7 @@ impl<S: System> Hold<S> {
         let attached = lock.generation().number;
         let mut hold = Hold {
             system,
-            lock,
+            lock: Rc::new(lock),
             journal,
             tree,
             epoch,
@@ -624,8 +628,10 @@ impl<S: System> Hold<S> {
                 Ok(()) => return Ok(hold),
                 Err(Error::Expired) => {
                     let generation = hold.lock.generation().number;
-                    (hold.lock, hold.journal, hold.tree, hold.epoch, hold.opened_after) =
+                    let lock;
+                    (lock, hold.journal, hold.tree, hold.epoch, hold.opened_after) =
                         Self::joined(&mut hold.system, database, segment, 1)?;
+                    hold.lock = Rc::new(lock);
                     hold.attached = generation;
                     hold.listed = None;
                 }
@@ -681,7 +687,7 @@ impl<S: System> Hold<S> {
         let attached = lock.generation().number;
         Ok(Hold {
             system,
-            lock,
+            lock: Rc::new(lock),
             journal,
             tree,
             epoch,
@@ -1474,9 +1480,11 @@ impl<S: System> Hold<S> {
         let me = self.system.me();
         // Its own, made by its readers since it last looked.
         for block in self.own.len() as u32..self.blocks {
-            self.own.push(self.system.slots(me, block, readers::WORDS)?.expect("a process's own block is made"));
+            let slots = self.system.slots(me, block, readers::WORDS)?.expect("a process's own block is made");
+            self.own.push(Rc::new(slots));
         }
-        let readers = readers::look_through(others.iter().chain(&self.own), newest, now, self.lease);
+        let own = self.own.iter().map(Rc::as_ref);
+        let readers = readers::look_through(others.iter().chain(own), newest, now, self.lease);
         self.listed = Some((members, others));
         self.oldest_reader = readers;
         let checkpoint = held_checkpoint(self.lock.checkpoints())
@@ -1835,7 +1843,18 @@ impl<S: System> Hold<S> {
         let me = self.system.me();
         let (slots, at) = 'found: {
             for block in 0.. {
-                let slots = self.system.slots(me, block, readers::WORDS)?.expect("a process's own block is made");
+                // A block this hold has mapped is not asked for again. One it has not is the next in order: its
+                // writer's look maps every one made, and a read maps the one it makes.
+                let slots = match self.own.get(block as usize) {
+                    Some(slots) => Rc::clone(slots),
+                    None => {
+                        let made = self.system.slots(me, block, readers::WORDS)?;
+                        let slots = Rc::new(made.expect("a process's own block is made"));
+                        debug_assert_eq!(self.own.len(), block as usize, "blocks are mapped in order");
+                        self.own.push(Rc::clone(&slots));
+                        slots
+                    }
+                };
                 if block >= self.blocks {
                     // Made, and added for before a slot in it is marked: a writer that kept its listing lists again.
                     self.lock.join_members();
@@ -1849,11 +1868,11 @@ impl<S: System> Hold<S> {
         };
         let held = loop {
             let now = if kept { readers::KEPT } else { self.system.now() };
-            if let Started::Holding(held) = readers::start(&slots, at, now, || self.lock.committed()) {
+            if let Started::Holding(held) = readers::start(&*slots, at, now, || self.lock.committed()) {
                 break held;
             }
         };
-        let lock = LockFile::new(self.system.shared(LockFile::<S::Shared>::WORDS)?);
+        let lock = Rc::clone(&self.lock);
         let root = self.lock.root();
         let mut reader = Reader { slots, at, lock, generation: self.attached, held, seq: held, db: None };
         let store = match &self.reading {
@@ -2578,9 +2597,9 @@ fn changed_by_stamps<F: File>(tree: &mut Db<F>, read: &tracked::Ranges, since: S
 /// ends by checking that the slot still holds it and the session is the one it attached under. It ends when it is
 /// dropped, which empties the slot.
 pub struct Reader<S: System> {
-    slots: S::Shared,
+    slots: Rc<S::Shared>,
     at: usize,
-    lock: LockFile<S::Shared>,
+    lock: Rc<LockFile<S::Shared>>,
     generation: u64,
     /// What the slot holds.
     held: Seq,

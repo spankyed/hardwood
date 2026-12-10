@@ -598,3 +598,9 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   test written last, that commits made during a sync are answered by the next one sync, is the only one that kills
   a durable number raised to what was committed as the sync returned, a lie about durability that the seven tests
   before it let stand.
+- **2026-12-10, the kernel's writer. A call that compiled everywhere and linked nowhere it was not tried.** The rename
+  that never replaces named the C library's `renameat2`, which glibc exports and musl does not, so every build for a
+  `*-linux-musl` target failed to link, and elmdb, which ships two, could pin no hardwood after it (issue 337). A check
+  of the code passes on such a target, since the declaration is there; only a link finds the symbol missing. It is now
+  the system call itself on every Linux, one path whatever the C library, with its flags given as the kernel's
+  unsigned int. That a musl build links is held by CI linking one, not by this once.
