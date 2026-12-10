@@ -56,7 +56,7 @@ fn work<F: File>(db: &mut Db<F>, draw: &mut Draw, commit: u64) {
             90 => {
                 let (from, to) = (row(draw), row(draw));
                 let range = (Bound::Included(from.min(to.clone())), Bound::Excluded(to.max(row(draw))));
-                drop(db.delete_range(b"t", &range).expect("a write is open"));
+                db.delete_range(b"t", &range).expect("a write is open");
             }
             91..94 => marks.push(db.savepoint().expect("a write is open")),
             94..96 => {
