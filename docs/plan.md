@@ -542,8 +542,10 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 - **A key no record holds is refused.** A record is at most 1 MiB and an operation is never cut between records
   (`format::journal`). A value no record holds is written into pages of the write's own and linked, and bytes
   appended are added a record's worth at a time (Long values inside a write), but an operation whose key alone a
-  record cannot hold is refused with the write (`TooLarge`). Stage 5, with v3's design, if a caller needs keys that
-  long.
+  record cannot hold is refused with the write (`TooLarge`). So is a put of a value a cell holds beside a key that
+  with it no record holds, since only a value longer than a cell holds may lie in pages of its own (2026-12-10; it
+  was linked and its commit refused as a tree no page may hold). Stage 5, with v3's design, if a caller needs keys
+  that long.
 - **A write that puts or loads inside itself syncs the data file once for each.** Each long value and each load
   inside a write is synced and read back on its own, so the door's case of 68 long values in one write is 68 syncs.
   One sync of everything the write took, then each read-back, before the second look, would hold them all. Stage 5,
@@ -877,7 +879,7 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     an abort and by the commit for what no link or plant it makes names, so there is no lease for the door to end when
     a write is given up. Bytes appended that no record holds are appended a record's worth at a time in the same
     write. `Db::stage` stays outside a write: a value streamed a piece at a time inside one, too large to hold in
-    memory, waits for a call site. Built: the tree's `Db::put` links a value whose put exceeds `Record::OPS` from pages
+    memory, waits for a call site. Built: the tree's `Db::put` links a value longer than a cell holds whose put exceeds `Record::OPS` from pages
     it takes as the write's own (the lowest free extent that holds it, or the end of the file), synced and read back
     against its hash, with a failed sync kept for the kernel as a load's is; `Db::append`
     cuts what no record holds into a record's worth each, all or none; `linked` lets a link through on what the write
