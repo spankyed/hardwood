@@ -38,7 +38,7 @@ use hardwood_format::file::{Database, Header};
 use hardwood_format::leaf::{Limits, Spill};
 pub use hardwood_format::seq::Seq;
 pub use hardwood_kernel::commit::Durability;
-use hardwood_kernel::commit::{self, Hold, Lease, Reader};
+use hardwood_kernel::commit::{self, Hold, Lease, Reader, Unlocked};
 use hardwood_kernel::journal::LEAST;
 use hardwood_kernel::store;
 use hardwood_kernel::system::Fault;
@@ -1076,6 +1076,71 @@ fn attach(dir: &Path, options: Options) -> Result<Hold<Directory>, Error> {
         hold.set_feed_cap(segments);
     }
     Ok(hold)
+}
+
+/// A database opened to read, which writes nothing: what a directory mounted read-only can be opened as
+/// (`docs/design.md`, Read-only media). It makes no file, takes no lock, holds no slot and syncs nothing, and it
+/// has nothing that writes, so no write reaches the database through it.
+///
+/// It reads the commit the journal held whole when it opened, the newest of them, whether the last writer closed
+/// or was killed: every commit answered durable among them. A writer through another mount does not know it is
+/// there, so a read of it lasts while the checkpoint it stands on is the newest or the one before, and is
+/// [`Error::Expired`] after; it is then opened again to read what was written since. On media nobody writes, a read
+/// never expires.
+pub struct ReadOnly {
+    unlocked: RefCell<Unlocked<Directory>>,
+}
+
+impl fmt::Debug for ReadOnly {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadOnly").field("seq", &self.unlocked.borrow().seq()).finish_non_exhaustive()
+    }
+}
+
+impl ReadOnly {
+    /// Open the database in the directory `path` to read, writing nothing.
+    ///
+    /// # Errors
+    ///
+    /// What the system refuses, a directory with no database in it among it; and what replaying its journal
+    /// refuses.
+    pub fn open(path: impl AsRef<Path>) -> Result<ReadOnly, Error> {
+        let dir = path.as_ref();
+        let mut bytes = [0; Header::BYTES];
+        std::io::Read::read_exact(&mut std::fs::File::open(dir.join("data"))?, &mut bytes)?;
+        let header = Header::from_bytes(&bytes).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+        let unlocked = Unlocked::open(Directory::open_reading(dir)?, header.database(), LEAST)?;
+        Ok(ReadOnly { unlocked: RefCell::new(unlocked) })
+    }
+
+    /// The commit it reads.
+    #[must_use]
+    pub fn seq(&self) -> Seq {
+        self.unlocked.borrow().seq()
+    }
+
+    /// Read, and answer with what `read` answered and the number of the commit it read.
+    ///
+    /// # Errors
+    ///
+    /// What `read` answered, and [`Error::Expired`] if the checkpoint it stands on is no longer the newest or the
+    /// one before, whatever `read` answered.
+    pub fn read<T, E: From<Error>>(&self, read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>) -> Result<(T, Seq), E> {
+        let mut unlocked = self.unlocked.borrow_mut();
+        let mut failed = None;
+        let answer = unlocked.read(|tree| {
+            let from = tree.store().pages_read();
+            read(&mut Snap { tree, from, at: At::Writing }).map_err(|error| {
+                failed = Some(error);
+                tree::Error::NoWrite
+            })
+        });
+        match answer {
+            Ok(answer) => Ok((answer, unlocked.seq())),
+            Err(commit::Error::Expired) => Err(E::from(Error::Expired)),
+            Err(refused) => Err(failed.unwrap_or_else(|| E::from(refused.into()))),
+        }
+    }
 }
 
 /// What [`attach`] attaches, with the kernel's feed cap.

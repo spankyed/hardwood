@@ -2398,6 +2398,8 @@ pub struct Unlocked<S: System> {
     segment: u64,
     /// The checkpoint it stands on: none for a database with none, whose journal it read from its first record.
     on: Seq,
+    /// The newest commit it replayed, or its checkpoint's: the commit it reads.
+    seq: Seq,
     db: Db<S::File>,
 }
 
@@ -2441,6 +2443,7 @@ impl<S: System> Unlocked<S> {
             None => return Err(Error::NoCheckpoint),
         };
         tree.begin_in_memory(on)?;
+        let mut newest = on;
         // A transaction's parts, read before its commit record: its operations are theirs and then the commit's.
         let mut parts: Vec<tree::Done> = Vec::new();
         for record in &read {
@@ -2467,14 +2470,21 @@ impl<S: System> Unlocked<S> {
             if tree.content(At::Writing)? != content {
                 return Err(Error::Replayed { seq });
             }
+            newest = seq;
         }
-        Ok(Unlocked { system, database, segment, on, db: tree })
+        Ok(Unlocked { system, database, segment, on, seq: newest, db: tree })
     }
 
     /// The checkpoint it stands on.
     #[must_use]
     pub fn on(&self) -> Seq {
         self.on
+    }
+
+    /// The commit it reads: the newest the journal held whole when it opened.
+    #[must_use]
+    pub fn seq(&self) -> Seq {
+        self.seq
     }
 
     /// Read: `read` is given the tree, to read at [`At::Writing`], and what it answers is answered once the
