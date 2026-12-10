@@ -2447,7 +2447,7 @@ fn changed_by_stamps<F: File>(tree: &mut Db<F>, read: &tracked::Ranges, since: S
 /// there, and of those it only reads: it makes nothing, takes no lock and no slot, and syncs nothing, so it opens a
 /// database on a file system mounted read-only.
 ///
-/// It reads the journal as a recovery does first ([`found`]), stands on the newest checkpoint whose tree verifies,
+/// It reads the journal as a recovery does first (`found`), stands on the newest checkpoint whose tree verifies,
 /// or the one before it, and replays every whole transaction past it into a write held in memory
 /// ([`Db::begin_in_memory`]), each held to the content hash its record carries: so it sees every commit the
 /// journal holds, each one answered durable among them, whether the writer closed or was killed. What it reads of
