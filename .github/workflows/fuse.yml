@@ -41,6 +41,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y g++ cmake libfuse3-dev libfuse3-3 fuse3
+          # LazyFS mounts with allow_other, which fusermount3 refuses to a user unless this is set.
+          echo user_allow_other | sudo tee -a /etc/fuse.conf
           git clone https://github.com/dsrhaslab/lazyfs.git "$RUNNER_TEMP/lazyfs"
           git -C "$RUNNER_TEMP/lazyfs" checkout --detach "$LAZYFS_COMMIT"
           (cd "$RUNNER_TEMP/lazyfs/libs/libpcache" && ./build.sh)
