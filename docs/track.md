@@ -955,7 +955,17 @@ Nothing holds how many syncs that is. The kernel's tests count a sync in one pla
    after its round, which is enough. A read of the word itself is built when elmdb files it, and is then a row
    of [What elmdb asks](#what-elmdb-asks).
 
-**Decided with it (2026-12-10): no weaker sync level.** design.md had `F_BARRIERFSYNC` as one that could be
+   **Either way it is a number of one epoch.** A commit at or before it is durable only if it is of the same
+   epoch: one of an earlier epoch is answered by where its epoch ended (`durable.answered-by-its-epoch`), and
+   the recovery that began the later epoch may have lost it. A consumer that keeps one number and lets out
+   every step at or before it lets out a lost step when the number crosses a recovery in a process that
+   lived through it (a sync that failed, then `Db::write` recovering, which its doc says may lose commits).
+   So the worker answers a number of the asked commit's own epoch and never the newest commit's, and a
+   consumer asks of its last commit of an epoch before it lets anything of a later one out. Sent to elmdb
+   and to apack-state on 2026-12-10; a read built here returns the epoch with the number and says this.
+
+**Decided with it (2026-12-10): no weaker sync level.** The owner gave the decision to the measurer that
+day, who made it. design.md had `F_BARRIERFSYNC` as one that could be
 offered once measured. It is measured, 0.45 ms against 3.03, and it is not offered: durable has one meaning, a
 power loss survived, and what apack lets out is promised on it. The 2.6 ms it would save is under a frame and
 only on an idle system; under load one sync answers all that waited. What this piece does for the wait is make
