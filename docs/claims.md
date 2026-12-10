@@ -147,7 +147,7 @@ Stage 2 is in progress.
 | `cost.write-begins-without-a-listing` | A write begins without asking the system which processes there are, unless one has attached or gone since a writer last asked: what beginning costs does not grow with the files in the directory or the journal's segments. | a model | `crates/models/src/membership.rs` |
 | `cost.write-begins-without-a-listing` | A write begins without asking the system which processes there are, unless one has attached or gone since a writer last asked: what beginning costs does not grow with the files in the directory or the journal's segments. | a simulation | `crates/checks/tests/listing.rs` |
 | `cost.one-sync-a-round` | A round of waiting for durability asks the system to sync each journal segment the commits it makes durable lie in, once, and the data file not at all, however many commits that is; a commit asks for no sync of its own, and a checkpoint's syncs are the checkpoint's. | a simulation | nothing yet |
-| `cost.snapshot-opens-nothing` | A snapshot begun in a process that has begun one before opens no file and maps none. | a simulation | nothing yet |
+| `cost.snapshot-opens-nothing` | A snapshot begun in a process that has begun one before opens no file and maps none. | a simulation | `crates/checks/tests/snapshots.rs` |
 
 ## Withdrawn
 
