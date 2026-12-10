@@ -357,27 +357,25 @@ impl Buffer {
                     None => Part::whole(&key[prefix..]),
                 };
                 let cell = Cell { key: key_part, value };
-                let mut copy = Rc::clone(&self.page);
-                let mut changing =
-                    Changing::new(Rc::make_mut(&mut copy)).expect("a leaf held laid is laid as the writer lays it");
+                // Changed where it lies, copied only where a mark shares it: a change refused writes nothing first.
+                let mut changing = Changing::new(Rc::make_mut(&mut self.page))
+                    .expect("a leaf held laid is laid as the writer lays it");
                 let tried = match at {
                     Ok(nth) => changing.put_over(nth, &cell),
                     Err(nth) => changing.put(nth, &cell),
                 };
                 let moved = changing.moved();
-                tried.map(|()| (copy, moved))
+                tried.map(|()| moved)
             }
             (Ok(nth), None) => {
-                let mut copy = Rc::clone(&self.page);
-                let mut changing = Changing::new(Rc::make_mut(&mut copy)).expect("it is laid");
+                let mut changing = Changing::new(Rc::make_mut(&mut self.page)).expect("it is laid");
                 let tried = changing.delete(nth);
                 let moved = changing.moved();
-                tried.map(|()| (copy, moved))
+                tried.map(|()| moved)
             }
         };
         match tried {
-            Ok((copy, moved)) => {
-                self.page = copy;
+            Ok(moved) => {
                 if let Some(rest) = rest.filter(|rest| !self.rests.contains_key(&rest.hash)) {
                     Rc::make_mut(&mut self.rests).insert(rest.hash, key[ends..].to_vec());
                 }
@@ -661,5 +659,24 @@ mod tests {
         }
         // Changes in place, buffers cut in two and gone, runs past a page, marks kept, changes left to rows.
         assert!(seen.iter().all(|count| *count > 0), "{seen:?}");
+    }
+
+    /// A buffer held by nothing else is changed where it lies: a put over, a put and a delete copy none of its page.
+    /// Only a mark that shares it makes the first change copy it (the reviewer's probe on #354, which found every
+    /// change copying the page).
+    #[test]
+    fn an_unshared_buffer_is_changed_where_it_lies() {
+        let rows: Vec<Row> = (0..10_u8).map(|n| (vec![b'k', n * 2], Value::Here(vec![n; 8]))).collect();
+        let mut laid = Laid::lay(&rows, 1024).expect("it fits");
+        let mut copied = 0;
+        for (n, value) in [(1_u8, Some(Value::Here(vec![1; 8]))), (4, Some(Value::Here(vec![2; 8]))), (2, None)] {
+            assert_eq!(Rc::strong_count(&laid.run[0].page), 1, "held by nothing else");
+            let before = Rc::as_ptr(&laid.run[0].page);
+            let key = vec![b'k', n];
+            let place = laid.find(&key);
+            laid.change(&key, place, value.as_ref()).expect("made");
+            copied += usize::from(!core::ptr::eq(before, Rc::as_ptr(&laid.run[0].page)));
+        }
+        assert_eq!(copied, 0, "an unshared page was copied by {copied} of 3 changes");
     }
 }
