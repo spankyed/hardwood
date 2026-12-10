@@ -31,6 +31,8 @@ struct Log {
     holder: Option<u64>,
     /// Each sync of a segment or of the data file: by whom, of which file, and whether it held the sync lock.
     syncs: Vec<(u64, String, bool)>,
+    /// For each of those, how many sleeps its process in the round being counted had slept before it.
+    slept_before: Vec<usize>,
     /// Processes that have begun the round being counted.
     waiting: BTreeSet<u64>,
     /// Calls for the sync lock that would have waited in the call.
@@ -140,6 +142,8 @@ impl File for Of<'_> {
                 log.synced_the_data = true;
             }
             log.syncs.push((self.me, self.name.clone(), held));
+            let slept = log.tries.get(&self.me).map_or(0, |tries| tries.sleeps);
+            log.slept_before.push(slept);
         }
         if self.name.starts_with("segment") {
             let during = self.during.borrow_mut().take();
@@ -354,6 +358,7 @@ fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sy
                     log.lock().expect("held").waiting.insert(hold.system().me());
                     let durable = hold.sync().expect("it syncs");
                     assert!(durable >= newest, "answered {durable:?}, short of {newest:?}");
+                    assert_eq!(hold.passed(), 0, "a holder that went on was passed");
                 }) as Part
             })
             .collect();
@@ -415,6 +420,7 @@ fn every_sync_is_made_under_the_sync_lock_whoever_makes_it() {
                             let _ = hold.checkpoint().expect("it checkpoints");
                         }
                     }
+                    assert_eq!(hold.passed(), 0, "a holder that went on was passed");
                 }) as Part
             })
             .collect();
@@ -631,4 +637,79 @@ fn commits_made_during_a_sync_are_answered_by_the_next_one_sync() {
     assert_eq!(log.syncs.len(), 1, "one sync between them: {:?}", log.syncs);
     assert!(log.syncs.iter().all(|(.., held)| *held), "synced without the lock: {:?}", log.syncs);
     assert!(log.woke_after_every_let_go(), "a let go woke nobody");
+}
+
+/// A process that holds the sync lock and makes no progress, stopped while it holds it, keeps nobody from durability
+/// (`durable.one-sync-at-a-time-past-a-stopped-holder`): a waiter that has found it held for a second of the system's
+/// clock with the durable number unmoved gives up on the lock, and syncs without it what it would have synced under
+/// it. Another process holds the lock and never lets it go. Written before it was read: the waiter refused at its
+/// first try and sleeping its tenth of a second ten times, a second of the clock, then one sync of segment 0 without
+/// the lock that answers it, one give-up.
+#[test]
+fn a_holder_of_the_sync_lock_that_makes_no_progress_is_passed_after_a_second_of_the_clock() {
+    let (machine, maker, newest) = made(3);
+    let mut stopped = machine.process();
+    assert_eq!(stopped.lock(Lock::Sync, How::Exclusive, false), Ok(true), "it holds the sync lock and stops");
+    let log = Shared::default();
+    let mut process = machine.process();
+    let mut waiter = Hold::join(Watched::new(&mut process, &log), WHICH, LEAST, 1).expect("it is laid out");
+    log.lock().expect("held").waiting.insert(waiter.system().me());
+    let began = waiter.system().now();
+    assert_eq!(waiter.sync(), Ok(newest), "it is answered past the holder");
+    let took = waiter.system().now() - began;
+    assert_eq!(waiter.passed(), 1, "one give-up");
+    let log = log.lock().expect("held");
+    let it = log.tries[&waiter.system().me()];
+    eprintln!("group_sync: passed after {took} ms of the clock, {it:?}, syncs {:?}", log.syncs);
+    assert_eq!(it.sleeps, 10, "{it:?}");
+    assert!((1_000..1_100).contains(&took), "{took} ms");
+    assert_eq!(
+        log.syncs.iter().map(|(_, file, held)| (file.as_str(), *held)).collect::<Vec<_>>(),
+        [("segment 0", false)]
+    );
+    drop((maker, stopped));
+}
+
+/// The second is counted from the durable number as the lock was first refused, and again from any rise of it: a
+/// holder whose syncs raise it makes progress, and is not passed. A checkpoint, which takes the sync lock whatever
+/// the durable number is, finds it held by one that never lets it go; as it calls for it the fourth time, another
+/// process commits and syncs, passing the same holder, which takes a second of the clock, and raises the number.
+/// Written before it was read: the checkpoint's sync of the data file after its thirteenth sleep, three before the
+/// rise and ten after; counted from its first refusal alone it would be after its third.
+#[test]
+fn the_second_before_a_holder_is_passed_is_counted_again_when_the_durable_number_rises() {
+    let (machine, mut maker, _) = made(3);
+    maker.sync().expect("what was committed is synced");
+    let mut stopped = machine.process();
+    assert_eq!(stopped.lock(Lock::Sync, How::Exclusive, false), Ok(true), "it holds the sync lock and stops");
+    let log = Shared::default();
+    let mut process = machine.process();
+    let mut checkpoints = Hold::join(Watched::new(&mut process, &log), WHICH, LEAST, 1).expect("it is laid out");
+    for n in 0..3_u8 {
+        checkpoints.transact(|db| db.put(b"t", &[b'c', n], &[n; 300]).map(|_| ())).expect("it is committed");
+    }
+    log.lock().expect("held").waiting.insert(checkpoints.system().me());
+    let raised: Rc<Cell<Option<Seq>>> = Rc::default();
+    let noted = Rc::clone(&raised);
+    *checkpoints.system().hook.borrow_mut() = Some((
+        3,
+        Box::new(move || {
+            maker.transact(|db| db.put(b"t", b"z", b"9").map(|_| ())).expect("it is committed");
+            noted.set(Some(maker.sync().expect("it syncs past the holder")));
+            assert_eq!(maker.passed(), 1, "the other passed the holder");
+        }),
+    ));
+    let _ = checkpoints.checkpoint().expect("it checkpoints");
+    assert!(raised.get().is_some(), "the other raised the number as the checkpoint tried the lock");
+    let log = log.lock().expect("held");
+    let data = log.syncs.iter().position(|(_, file, _)| file == "data").expect("the checkpoint synced the data file");
+    eprintln!(
+        "group_sync: the checkpoint synced the data file after {} sleeps, passed {} times; syncs {:?}",
+        log.slept_before[data],
+        checkpoints.passed(),
+        log.syncs
+    );
+    assert!(!log.syncs[data].2, "past the holder, without the lock");
+    assert_eq!(log.slept_before[data], 13, "three sleeps before the rise and ten after");
+    drop(stopped);
 }

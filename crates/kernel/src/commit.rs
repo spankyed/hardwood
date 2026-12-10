@@ -225,6 +225,11 @@ const SEALED_PIECE: u64 = 1 << 20;
 /// of and nobody wakes for.
 const LOOK: u64 = 100;
 
+/// How long a process goes on finding the sync lock held, with the durable number unmoved, before it gives up on the
+/// lock and not on durability (design.md, Group sync: a holder that makes no progress is passed): ten of its sleeps'
+/// bounds, in milliseconds of the system's clock.
+const GIVE_UP: u64 = 10 * LOOK;
+
 /// An extent leased to this process: given to nothing else until the lease ends, whatever a commit says of it.
 #[derive(Debug)]
 pub struct Lease {
@@ -312,6 +317,20 @@ pub struct Hold<S: System> {
     /// The write that is open, if one is: its number, and where its transaction begins in the journal. One begun by
     /// [`Hold::begin`] is open across calls, with the writer lock held.
     open: Option<Open>,
+    /// How many times this process gave up on the sync lock and did without it what it would have done under it.
+    passed: u64,
+}
+
+/// What a try of the sync lock came to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SyncLock {
+    /// It is held.
+    Held,
+    /// It is not held, and the durable number has come to what was enough.
+    Enough,
+    /// It is not held, and was given up on: its holder was passed (design.md, Group sync), and what would have been
+    /// done under it is done without it.
+    Passed,
 }
 
 /// A write that is open: the number it commits as, and where its transaction begins in the journal, what it appends
@@ -374,6 +393,7 @@ impl<S: System> Hold<S> {
             restored: None,
             reading: None,
             open: None,
+            passed: 0,
         };
         hold.begin_epoch(epoch, None)?;
         Ok(hold)
@@ -620,6 +640,7 @@ impl<S: System> Hold<S> {
             restored,
             reading: None,
             open: None,
+            passed: 0,
         };
         // Joined a session whose sync has failed: the processes are there, and this one recovers it with them. If
         // another does as it waits, it joins the session as it is then, which may have failed again.
@@ -702,6 +723,7 @@ impl<S: System> Hold<S> {
             restored: None,
             reading: None,
             open: None,
+            passed: 0,
         })
     }
 
@@ -2125,11 +2147,12 @@ impl<S: System> Hold<S> {
         if self.open.is_some() {
             self.in_session()?;
             let before = self.lock.words(self.lock.state().in_use).committed;
-            if !self.sync_lock(Some(before))? {
+            let took = self.sync_lock(Some(before))?;
+            if took == SyncLock::Enough {
                 return Ok(Some(self.lock.durable()));
             }
             return self
-                .holding_the_sync_lock(|hold| {
+                .as_taken(took, |hold| {
                     let noted = hold.noted_under_its_write()?;
                     hold.synced(noted)
                 })
@@ -2139,15 +2162,19 @@ impl<S: System> Hold<S> {
         let newest = self.lock.committed();
         let newest = until.map_or(newest, |until| until.min(newest));
         if !beginning {
-            if !self.sync_lock(Some(newest))? {
+            let took = self.sync_lock(Some(newest))?;
+            if took == SyncLock::Enough {
                 return Ok(Some(self.lock.durable()));
             }
             if let Some(noted) = self.noted_without_the_lock() {
-                return self.holding_the_sync_lock(|hold| hold.synced(noted)).map(Some);
+                return self.as_taken(took, |hold| hold.synced(noted)).map(Some);
             }
             // It must append again, or a commit was being published as it looked, and that is the writer's to do: the
-            // sync lock is let go before the writer lock is taken, and tried again under it.
-            self.let_go_of_the_sync_lock()?;
+            // sync lock is let go before the writer lock is taken, if it was taken and not passed, and tried again
+            // under it.
+            if took == SyncLock::Held {
+                self.let_go_of_the_sync_lock()?;
+            }
         }
         if !wait {
             return self.locked_if(false, |hold| hold.round_under_the_writer_lock(beginning, newest));
@@ -2178,10 +2205,11 @@ impl<S: System> Hold<S> {
         let copy = self.ready()?;
         let copy = if beginning { self.begun(copy)? } else { copy };
         let enough = if beginning { copy.committed } else { waited.min(copy.committed) };
-        if !self.sync_lock(Some(enough))? {
+        let took = self.sync_lock(Some(enough))?;
+        if took == SyncLock::Enough {
             return Ok(self.lock.durable());
         }
-        self.holding_the_sync_lock(|hold| {
+        self.as_taken(took, |hold| {
             let noted = hold.noting(copy.committed, copy.tail)?;
             hold.synced(noted)
         })
@@ -2206,33 +2234,68 @@ impl<S: System> Hold<S> {
     }
 
     /// Take the sync lock (design.md, Group sync): tried and never waited for in a call, with the durable number
-    /// looked at between tries and a sleep on the wake word, which a holder bumps as it lets the lock go. True once it
-    /// is held; false, and not held, once the durable number has come to `enough`, looked at under the lock as well,
-    /// since the sync it waited behind may have covered it. With no `enough` it is taken whatever the durable number
-    /// is, and the session is not looked at: for a sync of what numbers no commit, and for a recovery's, in a session
-    /// poisoned until it is recovered.
+    /// looked at between tries and a sleep on the wake word, which a holder bumps as it lets the lock go. Held once it
+    /// is; not held, and enough, once the durable number has come to `enough`, looked at under the lock as well, since
+    /// the sync it waited behind may have covered it. With no `enough` it is taken whatever the durable number is, and
+    /// the session is not looked at: for a sync of what numbers no commit, and for a recovery's, in a session poisoned
+    /// until it is recovered.
     ///
-    /// The loop ends by the lock or by the number, not by a count: the model holds that a waiter is answered while
-    /// each process takes its steps (`crates/models/src/group_sync.rs`), and one starved of the lock for ever by
-    /// others is a run that no bounded model holds. Each sleep is bounded: a holder that dies is let go of by the
-    /// system, and nobody bumps the word for it.
-    fn sync_lock(&mut self, enough: Option<Seq>) -> Result<bool, Error> {
+    /// Passed, and not held, once it has been found held for [`GIVE_UP`] of the system's clock with the durable number
+    /// unmoved, counted from the first try refused and again from any refused after the number rose: a holder that
+    /// makes no progress keeps nobody from durability, and the caller does without the lock what it would have done
+    /// under it. The number is looked at before the clock, so a waiter the holder's sync answered is answered and does
+    /// not pass it.
+    ///
+    /// The loop ends by the lock, by the number or by the clock while the number stands, not by a count: the model
+    /// holds that a waiter is answered while each process takes its steps (`crates/models/src/group_sync.rs`), and
+    /// one starved of the lock for ever by others whose syncs raise the number is a run that no bounded model holds.
+    /// Each sleep is bounded: a holder that dies is let go of by the system, and nobody bumps the word for it.
+    fn sync_lock(&mut self, enough: Option<Seq>) -> Result<SyncLock, Error> {
+        // When the lock was first found held, and the durable number then.
+        let mut refused: Option<(u64, Seq)> = None;
         loop {
             let wake = self.lock.wake();
             if let Some(enough) = enough {
                 self.in_session()?;
                 if self.lock.durable() >= enough {
-                    return Ok(false);
+                    return Ok(SyncLock::Enough);
                 }
             }
             if self.system.lock(Lock::Sync, How::Exclusive, false)? {
                 if enough.is_some_and(|enough| self.lock.durable() >= enough) {
                     self.let_go_of_the_sync_lock()?;
-                    return Ok(false);
+                    return Ok(SyncLock::Enough);
                 }
-                return Ok(true);
+                return Ok(SyncLock::Held);
+            }
+            let (now, durable) = (self.system.now(), self.lock.durable());
+            match refused {
+                Some((since, at)) if at == durable => {
+                    if now.saturating_sub(since) >= GIVE_UP {
+                        self.passed += 1;
+                        return Ok(SyncLock::Passed);
+                    }
+                }
+                _ => refused = Some((now, durable)),
             }
             self.system.wait(WAKE, wake, LOOK)?;
+        }
+    }
+
+    /// How many times this process gave up on the sync lock, its holder making no progress, and did without it what
+    /// it would have done under it (design.md, Group sync).
+    #[must_use]
+    pub fn passed(&self) -> u64 {
+        self.passed
+    }
+
+    /// Run `then` as [`Hold::sync_lock`] came to: under the lock if it is held, letting it go after; without it if its
+    /// holder was passed.
+    fn as_taken<T>(&mut self, took: SyncLock, then: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        match took {
+            SyncLock::Held => self.holding_the_sync_lock(then),
+            SyncLock::Passed => then(self),
+            SyncLock::Enough => unreachable!("what was enough is answered before"),
         }
     }
 
@@ -2244,10 +2307,11 @@ impl<S: System> Hold<S> {
         Ok(unlocked?)
     }
 
-    /// Run `then` under the sync lock, taken whatever the durable number is, and let it go whatever `then` answers.
+    /// Run `then` under the sync lock, taken whatever the durable number is, and let it go whatever `then` answers; or
+    /// without it, if its holder was passed.
     fn under_the_sync_lock<T>(&mut self, then: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
-        self.sync_lock(None)?;
-        self.holding_the_sync_lock(then)
+        let took = self.sync_lock(None)?;
+        self.as_taken(took, then)
     }
 
     /// Run `then` with the sync lock held, and let it go after, as `then` unwinds too.
