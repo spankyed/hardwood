@@ -397,11 +397,11 @@ fn a_read_whose_reading_on_comes_to_a_trimmed_segment_expired() {
     assert_eq!(*asked.borrow(), BTreeMap::new());
 }
 
-/// Crafted: a read whose last record a writer wrote over. A writer commits past its last sync and the open reads to
-/// the last of those commits; the writer is killed, and the journal loses what it had not synced, as a loss of power
-/// leaves it; a writer that opens then recovers, begins its epoch where the lost commits were, and takes two
-/// checkpoints. Read on from where the open's reading ended, the journal there follows another chain and says nothing
-/// more; read again, it has the two checkpoints, and the read expired.
+/// Crafted: a read whose last record a writer wrote over. A writer commits once past its last sync and the open reads
+/// to that commit; the writer is killed, and the journal loses what it had not synced, as a loss of power leaves it; a
+/// writer that opens then recovers, begins its epoch where the lost commit's record began, and takes two checkpoints.
+/// Where the record that ended the open's reading began, there is a whole record that is another; read on past it, the
+/// journal follows another chain and says nothing more; read again, it has the two checkpoints, and the read expired.
 #[test]
 fn a_read_whose_last_record_was_written_over_reads_the_journal_again() {
     let machine = Machine::new();
@@ -410,11 +410,12 @@ fn a_read_whose_last_record_was_written_over_reads_the_journal_again() {
         hold.transact(|db| db.put(b"t", &key(n), &n.to_le_bytes())).expect("it is committed");
     }
     assert!(hold.checkpoint().expect("it is taken").is_some());
-    hold.sync().expect("it syncs");
-    let synced = machine.bytes(Name::Segment(0)).expect("there is a segment");
-    for n in 20..23u32 {
+    for n in 20..22u32 {
         hold.transact(|db| db.put(b"t", &key(n), &n.to_le_bytes())).expect("it is committed");
     }
+    hold.sync().expect("it syncs");
+    let synced = machine.bytes(Name::Segment(0)).expect("there is a segment");
+    hold.transact(|db| db.put(b"t", &key(22), &22u32.to_le_bytes())).expect("it is committed");
     let (mounted, asked) = Mounted::new(&machine);
     let mut unlocked = Unlocked::open(mounted, WHICH, SEGMENT).expect("it opens");
     assert_eq!(unlocked.read(|db| db.get(At::Writing, b"t", &key(22))), Ok(Some(22u32.to_le_bytes().to_vec())));
