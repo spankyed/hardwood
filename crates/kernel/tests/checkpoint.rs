@@ -180,7 +180,11 @@ fn a_checkpoint_is_due_by_the_journal_alone_to_the_byte() {
         put(&mut hold, 700 << 10);
         hold.checkpoint().expect("it is taken");
         assert!(!hold.wants_checkpoint());
+        // Each put adds at least its value to the journal, so it is due by the bound over a value.
+        let most = BACKPRESSURE.div_ceil(150 << 10);
+        let mut puts = 0;
         loop {
+            assert!(puts <= most, "{puts} puts of 150 KiB and a checkpoint is not due");
             let due = hold.wants_checkpoint();
             let waiting: u64 = hold.tree().space().queued().map(|(_, (_, pages))| pages).sum();
             assert!(waiting * u64::from(PAGE) < BACKPRESSURE / 4, "{waiting} pages wait");
@@ -189,6 +193,7 @@ fn a_checkpoint_is_due_by_the_journal_alone_to_the_byte() {
                 break;
             }
             put(&mut hold, 150 << 10);
+            puts += 1;
         }
     }
 }

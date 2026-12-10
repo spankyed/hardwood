@@ -789,6 +789,25 @@ pub struct Db<F: File> {
     brought: usize,
     /// Whether a sync of what a load inside a write filled failed, and no one has been told ([`Db::sync_failed`]).
     sync_failed: bool,
+    /// What the count of a commit's pages from its cuts was held to: [`Wholes`].
+    #[cfg(debug_assertions)]
+    wholes: Wholes,
+}
+
+/// What a build with debug assertions held the count of each commit's pages from its cuts to: the count of every
+/// page built whole, which reads only what is in memory. It is for a check. The whole count covers the commits whose
+/// pages are all in memory; for the rest, the pass that writes, which places exactly the pages counted, is what holds
+/// the count.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wholes {
+    /// Whether each commit is counted whole too.
+    pub on: bool,
+    /// The commits whose two counts were compared.
+    pub compared: u64,
+    /// The commits whose whole count needed what only the file had, and so was not made.
+    pub skipped: u64,
 }
 
 /// Where a commit's pages go. They are counted first, since the smallest free extent that holds them all is
@@ -815,6 +834,17 @@ struct Plan {
     passed: Vec<Extent>,
     /// Whether what is written is a tree built aside, into `runs` and nowhere else.
     staging: bool,
+    /// How many pages have been placed, writing.
+    placed: u64,
+    /// Whether, counting, every page is built as it would be written: how pages were counted before they were counted
+    /// from their cuts, kept as what that count is held to, in a build that checks itself.
+    whole: bool,
+    /// How many leaves and branches it placed: each pass places the same ones.
+    #[cfg(debug_assertions)]
+    nodes: u64,
+    /// How many of them it laid out: none, counting from the cuts, and each once otherwise.
+    #[cfg(debug_assertions)]
+    laid_out: u64,
 }
 
 /// What a write's trees have of the commit before it.
@@ -1027,6 +1057,20 @@ fn misses(range: &Range, low: &[u8], high: Option<&[u8]>) -> bool {
     below || above
 }
 
+/// What a count from the cuts placed, held to having laid out none of it: how many leaves and branches it placed,
+/// which every pass after it places too.
+#[cfg(debug_assertions)]
+fn laid_out_by_the_cuts(plan: &Plan) -> u64 {
+    assert_eq!(plan.laid_out, 0, "counting from the cuts lays out no page");
+    plan.nodes
+}
+
+/// Hold a pass that wrote to having laid out each leaf and branch once, as many as the count from the cuts placed.
+#[cfg(debug_assertions)]
+fn laid_out_once(plan: &Plan, nodes: u64) {
+    assert_eq!((plan.nodes, plan.laid_out), (nodes, nodes), "each leaf and branch counted is laid out once");
+}
+
 impl<F: File> Db<F> {
     /// Make a database in a file that holds none.
     ///
@@ -1055,6 +1099,8 @@ impl<F: File> Db<F> {
             abandoned: false,
             brought: 0,
             sync_failed: false,
+            #[cfg(debug_assertions)]
+            wholes: Wholes { on: true, compared: 0, skipped: 0 },
         })
     }
 
@@ -1086,6 +1132,8 @@ impl<F: File> Db<F> {
             abandoned: false,
             brought: 0,
             sync_failed: false,
+            #[cfg(debug_assertions)]
+            wholes: Wholes { on: true, compared: 0, skipped: 0 },
         })
     }
 
@@ -1093,6 +1141,29 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn store(&self) -> &Store<F> {
         &self.store
+    }
+
+    /// What each commit's count from its cuts was held to, so far.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn wholes(&self) -> Wholes {
+        self.wholes
+    }
+
+    /// Whether each commit is counted whole too, for a check that the build that checks itself asks the system
+    /// for what the build that does not asks, and no more.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn count_whole(&mut self, on: bool) {
+        self.wholes.on = on;
+    }
+
+    /// Keep no more than `keeps` pages in memory from now on, for a check that wants what is kept to run short. What
+    /// is kept now is forgotten.
+    #[doc(hidden)]
+    pub fn keep_pages(&mut self, keeps: usize) {
+        self.kept = Kept::new(keeps);
     }
 
     /// The page store, for a check to say what the system refuses next.
@@ -1157,6 +1228,10 @@ impl<F: File> Db<F> {
     /// # Errors
     ///
     /// [`Error::WriteOpen`] if one is open.
+    ///
+    /// # Panics
+    ///
+    /// If a write was abandoned and no commit has been followed since ([`Db::is_abandoned`]).
     pub fn begin(&mut self) -> Result<(), Error> {
         self.begin_as(Seq::new(EPOCH, self.commits.len() as u32))
     }
@@ -1167,10 +1242,16 @@ impl<F: File> Db<F> {
     /// # Errors
     ///
     /// [`Error::WriteOpen`] if one is open.
+    ///
+    /// # Panics
+    ///
+    /// If a write was abandoned and no commit has been followed since ([`Db::is_abandoned`]).
     pub fn begin_as(&mut self, seq: Seq) -> Result<(), Error> {
         if self.write.is_some() {
             return Err(Error::WriteOpen);
         }
+        // What an abandoned write left of the space may have given out pages the newest commit reaches.
+        assert!(!self.abandoned, "a commit is followed after a write is abandoned and before one is begun");
         self.write = Some(Write {
             seq,
             trees: BTreeMap::new(),
@@ -1260,8 +1341,18 @@ impl<F: File> Db<F> {
     /// holds: what checkpoints alone are waited for.
     #[must_use]
     pub fn waiting(&self, oldest: Option<Seq>) -> u64 {
-        let freed = |commit: u64| oldest.is_none_or(|oldest| commit <= key(oldest));
-        self.space.queued().filter(|(commit, _)| freed(*commit)).map(|(_, (_, pages))| pages).sum()
+        let waiting = self.space.waiting(oldest.map(key));
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            waiting,
+            self.space
+                .queued()
+                .filter(|(commit, _)| oldest.is_none_or(|oldest| *commit <= key(oldest)))
+                .map(|(_, (_, pages))| pages)
+                .sum(),
+            "what is kept of what waits is what counting finds"
+        );
+        waiting
     }
 
     /// Hold back, from outside this process, every commit from `floor` on: what it reads is not freed. The
@@ -1288,6 +1379,9 @@ impl<F: File> Db<F> {
     /// followed is followed whatever its number, and the space is loaded from what it says
     /// ([`Db::is_abandoned`]).
     pub fn abandon(&mut self) {
+        // A commit stopped between its mark and its keep leaves the mark. It is let go and nothing is put back by it:
+        // the space is loaded again, whole, from what the commit followed next says, before anything is begun.
+        self.space.keep();
         self.write = None;
         self.abandoned = true;
     }
@@ -2651,8 +2745,13 @@ impl<F: File> Db<F> {
                 break;
             }
         }
-        let Plan { count: singles, values, .. } = core::mem::take(&mut self.plan);
+        let plan = core::mem::take(&mut self.plan);
+        #[cfg(debug_assertions)]
+        let nodes = laid_out_by_the_cuts(&plan);
+        let Plan { count: singles, values, .. } = plan;
         counted?;
+        #[cfg(debug_assertions)]
+        let counted = singles + values.iter().sum::<u64>();
         let (runs, kept_runs) = self.runs(singles, &values)?;
         let taken: Vec<Extent> = runs.iter().chain(&kept_runs).copied().collect();
         self.plan = Plan { taken, runs, kept: kept_runs, ..Plan::default() };
@@ -2670,6 +2769,13 @@ impl<F: File> Db<F> {
             }
         }
         let plan = core::mem::take(&mut self.plan);
+        // Every page counted is placed, as in a commit: one counted and not placed would be given back unused, and
+        // the count held to nothing exact.
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(plan.placed, counted, "what a spill writes is the pages counted");
+            laid_out_once(&plan, nodes);
+        }
         // What the spill took and did not fill is free again; what it filled is the write's.
         let mut unfilled: BTreeSet<u64> = BTreeSet::new();
         for (first, pages) in plan.runs.iter().chain(&plan.kept).chain(&plan.unused) {
@@ -3328,6 +3434,7 @@ impl<F: File> Db<F> {
             }
             return PageNumber::new(1).ok_or(FULL);
         }
+        self.plan.placed += pages;
         // No run is kept of one page: a page that goes alone goes with the rest.
         let kept = self.plan.kept.iter().position(|(_, held)| *held == pages);
         let first = if let Some(kept) = kept {
@@ -3661,6 +3768,29 @@ impl<F: File> Db<F> {
             evened(&mut cuts, cell, shared, fit);
         }
         for (from, to, prefix) in cuts {
+            // The shortest key that is past every key of the leaf before and not past any of this one.
+            let separator = match from {
+                0 => fence.to_vec(),
+                _ => rows[from].0[..common(&rows[from - 1].0, &rows[from].0) + 1].to_vec(),
+            };
+            if self.plan.counting && !self.plan.whole {
+                // How many pages there are is where the rows are cut and what of them lies in pages of its own: what
+                // the leaf says of them is for writing it.
+                for (key, value) in &rows[from..to] {
+                    self.key_part(key, prefix, limits)?;
+                    match value {
+                        Value::Here(bytes) if bytes.len() > limits.value => _ = self.spill(bytes)?,
+                        Value::Grown(grown) => _ = self.write_grown(grown, seq)?,
+                        Value::Here(_) | Value::There(_) => {}
+                    }
+                }
+                written.push((separator, Self::counted(self.place(1)?, seq)));
+                #[cfg(debug_assertions)]
+                {
+                    self.plan.nodes += 1;
+                }
+                continue;
+            }
             let mut page = vec![0; size];
             let (mut count, mut hash, mut summary) = (0, 0u128, Summary::NONE);
             {
@@ -3677,7 +3807,11 @@ impl<F: File> Db<F> {
                     cells.push(Cell { key: key_part, value: value_part });
                     count += 1;
                     hash = hash.wrapping_add(value.lift(key));
-                    summary = summary.with(self.summary_of(layout, value)?);
+                    // What a value is summed to does not change how many pages there are, and a count reads nothing
+                    // for it.
+                    if !self.plan.counting {
+                        summary = summary.with(self.summary_of(layout, value)?);
+                    }
                 }
                 let mut writer =
                     leaf::Writer::new(&mut page, seq, &rows[from].0[..prefix]).map_err(|_| Malformed::OverLimit)?;
@@ -3687,18 +3821,26 @@ impl<F: File> Db<F> {
                 writer.finish();
             }
             let number = self.place(1)?;
+            #[cfg(debug_assertions)]
+            {
+                self.plan.nodes += 1;
+                self.plan.laid_out += 1;
+            }
             self.out(number, &page)?;
             let checksum = page::checksum(&page)?;
             let child = Child { page: number, checksum, stamp: seq, interval: seq, count, hash: hash.to_le_bytes() };
             let child = Under { child, summary: summary.bytes(layout) };
-            // The shortest key that is past every key of the leaf before and not past any of this one.
-            let separator = match from {
-                0 => fence.to_vec(),
-                _ => rows[from].0[..common(&rows[from - 1].0, &rows[from].0) + 1].to_vec(),
-            };
             written.push((separator, child));
         }
         Ok(written)
+    }
+
+    /// What a page counted is to its parent: where it was placed, and that it holds something, as a page written does;
+    /// and nothing else it would say of what it holds, which a count does not read. Its parent is counted by its
+    /// separator alone.
+    fn counted(page: PageNumber, seq: Seq) -> Under {
+        let child = Child { page, checksum: 0, stamp: seq, interval: seq, count: 1, hash: [0; 16] };
+        Under { child, summary: [0; catalog::SUMMARY] }
     }
 
     /// Write entries as branches, as many as they need, and say what each is to its parent.
@@ -3735,6 +3877,17 @@ impl<F: File> Db<F> {
             evened(&mut cuts, entry, shared, fit);
         }
         for (from, to, prefix) in cuts {
+            if self.plan.counting && !self.plan.whole {
+                for (separator, _) in &entries[from..to] {
+                    self.key_part(separator, prefix, limits)?;
+                }
+                written.push((entries[from].0.clone(), Self::counted(self.place(1)?, seq)));
+                #[cfg(debug_assertions)]
+                {
+                    self.plan.nodes += 1;
+                }
+                continue;
+            }
             let mut page = vec![0; size];
             let (mut count, mut hash, mut summary) = (0u64, 0u128, Summary::NONE);
             {
@@ -3754,6 +3907,11 @@ impl<F: File> Db<F> {
                 writer.finish();
             }
             let number = self.place(1)?;
+            #[cfg(debug_assertions)]
+            {
+                self.plan.nodes += 1;
+                self.plan.laid_out += 1;
+            }
             self.out(number, &page)?;
             let checksum = page::checksum(&page)?;
             let child = Child { page: number, checksum, stamp: seq, interval: seq, count, hash: hash.to_le_bytes() };
@@ -4100,11 +4258,18 @@ impl<F: File> Db<F> {
     /// them.
     fn commit_of(&mut self, write: &Write) -> Result<u64, Error> {
         // What is linked is the commit's from here, wherever it lies; refused, the commit leaves it as it found it.
-        let before = (self.space.clone(), self.store.end());
+        #[cfg(debug_assertions)]
+        let was = self.space.clone();
+        let end = self.store.end();
+        self.space.mark();
         let committed = self.claim_links(write).and_then(|()| self.commit_claimed(write));
         if committed.is_err() {
-            self.space = before.0;
-            self.store.given_out(before.1)?;
+            self.space.back();
+            #[cfg(debug_assertions)]
+            assert_eq!(self.space, was, "a refused commit leaves the space as it found it");
+            self.store.given_out(end)?;
+        } else {
+            self.space.keep();
         }
         committed
     }
@@ -4113,6 +4278,9 @@ impl<F: File> Db<F> {
         // Free what the commits up to the newest stopped using, before this one takes its pages. What this one
         // stops using is read by the newest, which is what every reader and every other writer knows of until
         // this one is published, and whose writer may die before it is: it waits for the next commit.
+        // What it takes is given back, if it is refused, by going back to the space as it was: a caller that has not
+        // marked it would leave those pages taken by nothing.
+        debug_assert!(self.space.is_marked(), "a commit is made with the space marked, to go back to if it is refused");
         let newest = self.commits[self.commits.len() - 1].seq;
         self.reclaim_before(newest);
         // What was dropped, for a commit refused at its last step to leave as it found it. The space and the end of
@@ -4120,8 +4288,49 @@ impl<F: File> Db<F> {
         let was = self.dropped.clone();
         self.plan = Plan { counting: true, ..Plan::default() };
         let counted = self.build(write);
-        let Plan { count: singles, values, .. } = core::mem::take(&mut self.plan);
+        let plan = core::mem::take(&mut self.plan);
+        #[cfg(debug_assertions)]
+        let nodes = laid_out_by_the_cuts(&plan);
+        let Plan { count: singles, values, .. } = plan;
         let (_, _, catalog) = counted?;
+        // The count the one from the cuts is held to: every page built whole and counted. It is a check, and looks
+        // without acting: it runs with the store kept quiet, so it asks the system for nothing and moves nothing of
+        // what is kept, and a commit it would need the file for is not compared.
+        #[cfg(debug_assertions)]
+        let mut whole_refused = None;
+        #[cfg(debug_assertions)]
+        if self.wholes.on {
+            let quiet = self.store.quiet();
+            self.plan = Plan { counting: true, whole: true, ..Plan::default() };
+            let built = self.build(write);
+            let Plan { count, values: mut whole, nodes: built_whole, laid_out, .. } = core::mem::take(&mut self.plan);
+            drop(quiet);
+            match built {
+                Ok(_) => {
+                    assert_eq!(
+                        (built_whole, laid_out),
+                        (nodes, nodes),
+                        "the whole count lays out every leaf and branch"
+                    );
+                    let mut cut = values.clone();
+                    cut.sort_unstable();
+                    whole.sort_unstable();
+                    assert_eq!((singles, cut), (count, whole), "pages counted from their cuts are those built");
+                    self.wholes.compared += 1;
+                }
+                Err(Error::Store(store::Error::Quiet)) => self.wholes.skipped += 1,
+                // What only building a page finds, a cell that is not to be laid out: the pass that writes is to be
+                // refused it as well, which is held once it has been.
+                Err(refused) => {
+                    // A store kept quiet answers nothing else the count from the cuts did not meet first.
+                    assert!(
+                        !matches!(refused, Error::Store(_)),
+                        "the whole count is refused by the store: {refused:?}"
+                    );
+                    whole_refused = Some(refused);
+                }
+            }
+        }
         let Left { freed, dropped, live } = self.left(write, &catalog)?;
         // What it linked and then took away, put over or dropped is free at once: nothing ever read it.
         let size = self.store.page_size() as u64;
@@ -4133,16 +4342,27 @@ impl<F: File> Db<F> {
             }
         }
         let (runs, kept) = self.runs(singles, &values)?;
-        let taken = runs.iter().chain(&kept).copied().collect();
-        self.plan = Plan { taken, runs, kept, ..Plan::default() };
+        #[cfg(debug_assertions)]
+        let counted = singles + values.iter().sum::<u64>();
+        self.plan = Plan { runs, kept, ..Plan::default() };
         let built = self.build(write);
         let plan = core::mem::take(&mut self.plan);
+        #[cfg(debug_assertions)]
+        if let Some(whole) = whole_refused {
+            assert_eq!(built.as_ref().err(), Some(&whole), "what the whole count is refused, the pass that writes is");
+        }
         let (catalog, height, _) = match built {
-            Ok(built) => built,
-            Err(refused) => {
-                plan.taken.into_iter().for_each(|run| self.space.give(run));
-                return Err(refused);
+            Ok(built) => {
+                #[cfg(debug_assertions)]
+                {
+                    // Every page counted is placed. A root that gives way is placed and then given back as unused.
+                    assert_eq!(plan.placed, counted, "what is written is the pages counted");
+                    laid_out_once(&plan, nodes);
+                }
+                built
             }
+            // What it took is given back by going back to the space as it was before the commit (`Db::commit_of`).
+            Err(refused) => return Err(refused),
         };
         let number = key(write.seq);
         plan.runs.into_iter().chain(plan.kept).chain(plan.unused).for_each(|run| self.space.give(run));

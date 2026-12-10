@@ -532,8 +532,13 @@ fn an_open_walks_of_the_newest_what_was_stamped_since_the_one_before() {
 /// good once a checkpoint is past it.
 fn past_the_first_segment(machine: &Machine, hold: &mut Hold<Process>) {
     let from = hold.journal().tail().segment;
+    // A segment holds no more of these than its bytes over theirs: past that, the journal did not go on.
+    let most = LEAST / (300 << 10) + 1;
+    let mut puts = 0;
     while hold.journal().tail().segment == from {
+        assert!(puts < most, "{puts} puts of 300 KiB and the journal is still in its segment");
         hold.transact(|db| db.put(b"big", b"k", &[7; 300 << 10]).map(|_| ())).expect("it is committed");
+        puts += 1;
     }
     machine.process().sync_directory().expect("it is synced");
 }

@@ -343,7 +343,23 @@ impl<F: File> Journal<F> {
                 journal.opened_after.clear();
                 continue;
             };
-            match header(&file) {
+            // A segment whose header is not whole is one being made, or one whose making was cut short, only where
+            // it is the highest and nothing is written into it. Whether something is, is asked before the header is
+            // read again: a making writes its header before any record, so another process's making seen between
+            // the two reads shows its header to the second, and a record past no header is damage.
+            let read = match header(&file) {
+                Err(Ok(why))
+                    if number == highest && !matches!(why, Malformed::UnknownVersion(_) | Malformed::Reserved) =>
+                {
+                    let recorded = has_a_record(&file)?;
+                    match header(&file) {
+                        Err(Ok(_)) if !recorded => continue,
+                        again => again,
+                    }
+                }
+                read => read,
+            };
+            match read {
                 Ok(segment) if segment.number != number => {
                     return Err(Error::Misnumbered { number, says: segment.number });
                 }
@@ -354,13 +370,7 @@ impl<F: File> Journal<F> {
                     journal.segments.insert(number, Some(file));
                     journal.opened_after.insert(number, NOTHING);
                 }
-                Err(Ok(why)) => {
-                    // A segment whose making was cut short is the highest, with no header and nothing written into it.
-                    let made = matches!(why, Malformed::UnknownVersion(_) | Malformed::Reserved);
-                    if number != highest || made || has_a_record(&file)? {
-                        return Err(Error::Segment { number, why });
-                    }
-                }
+                Err(Ok(why)) => return Err(Error::Segment { number, why }),
                 Err(Err(fault)) => return Err(Error::System(fault)),
             }
         }
