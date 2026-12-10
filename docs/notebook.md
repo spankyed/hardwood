@@ -555,3 +555,9 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   so it said nothing of the rename (the reviewer, reading af291c3). The forget and the tidy now remove through sys's
   own remove, std's but keeping the attribute, and the test says the refusal by what follows the forget, not by
   asking std. A plant is read red only at an assertion after the call it plants in.
+- **2026-12-10, the kernel's writer. A call that compiled everywhere and linked nowhere it was not tried.** The rename
+  that never replaces named the C library's `renameat2`, which glibc exports and musl does not, so every build for a
+  `*-linux-musl` target failed to link, and elmdb, which ships two, could pin no hardwood after it (issue 337). A check
+  of the code passes on such a target, since the declaration is there; only a link finds the symbol missing. It is now
+  the system call itself on every Linux, one path whatever the C library, with its flags given as the kernel's
+  unsigned int. That a musl build links is held by CI linking one, not by this once.

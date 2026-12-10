@@ -149,7 +149,23 @@ fn path_of(path: &Path) -> io::Result<std::ffi::CString> {
     std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// On Linux the system call itself, not the C library's wrapper: musl exports no `renameat2`, so a build for a
+/// `*-linux-musl` target that names it does not link (issue 337), and the call is one path whatever the C library. A
+/// kernel older than 3.15 answers `ENOSYS`, which the caller takes as no such rename.
+#[cfg(target_os = "linux")]
+fn rename_never_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (path_of(from)?, path_of(to)?);
+    // The kernel takes its flags as an unsigned int: given as one, so that the variadic call passes that width.
+    let flags: libc::c_uint = libc::RENAME_NOREPLACE;
+    // SAFETY: both are paths ended by a zero byte that live across the call, which only reads them; the arguments are
+    // those `renameat2(2)` takes, in its order and of its types.
+    let done = unsafe {
+        libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), flags)
+    };
+    if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(target_os = "android")]
 fn rename_never_replacing(from: &Path, to: &Path) -> io::Result<()> {
     let (from, to) = (path_of(from)?, path_of(to)?);
     // SAFETY: both are paths ended by a zero byte that live across the call, which only reads them.
