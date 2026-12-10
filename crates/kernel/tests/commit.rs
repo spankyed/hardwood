@@ -351,6 +351,59 @@ fn a_wait_given_a_time_says_nothing_once_the_clock_has_passed_it() {
     }
 }
 
+/// A wait whose time runs out as a commit is published loses no commit: what it slept through was the commit's wake,
+/// and the next wait for the same number answers the commit at once, since it is the number that is read and not the
+/// wake (D1). In every order a seed draws, a wait given a few milliseconds runs beside a process that commits; the
+/// waiter then looks at the clock until the commit is made, and waits again for the same number with no time at all.
+#[test]
+fn a_wait_whose_time_ran_out_as_a_commit_was_made_loses_no_commit() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let (mut ran_out, mut answered) = (0, 0);
+    for seed in 0..32 {
+        let machine = Machine::new();
+        let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        let (seen, ()) = maker.transact(|db| db.put(b"t", b"a", b"1").map(|_| ())).expect("it is committed");
+        drop(maker);
+        let (heard, made, done) =
+            (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)));
+        let (into, made_into, done_by, done_seen) =
+            (Arc::clone(&heard), Arc::clone(&made), Arc::clone(&done), Arc::clone(&done));
+        let parts: Vec<Part> = vec![
+            Box::new(move |process: &mut Process| {
+                let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+                let first = hold.wait_for(seen, 3);
+                while !done_seen.load(Ordering::SeqCst) {
+                    hold.system().now();
+                }
+                let then = hold.wait_for(seen, 0);
+                *into.lock().expect("held") = Some((first, then));
+            }),
+            Box::new(move |process: &mut Process| {
+                let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
+                let (seq, ()) = hold.transact(|db| db.put(b"t", b"b", b"2").map(|_| ())).expect("it is committed");
+                *made_into.lock().expect("held") = Some(seq);
+                done_by.store(true, Ordering::SeqCst);
+            }),
+        ];
+        let outcome = schedule::run(&machine, seed, Deaths::None, parts);
+        assert_eq!(outcome.finding, None, "seed {seed}");
+        let (first, then) = heard.lock().expect("held").take().expect("it waited");
+        let made = made.lock().expect("held").take().expect("it committed");
+        assert_eq!(then, Ok(Some(made)), "seed {seed}: the commit is answered at once after the time ran out");
+        match first {
+            Ok(None) => ran_out += 1,
+            Ok(Some(seq)) => {
+                assert_eq!(seq, made, "seed {seed}");
+                answered += 1;
+            }
+            Err(refused) => panic!("seed {seed}: {refused:?}"),
+        }
+    }
+    assert!(ran_out > 0 && answered > 0, "{ran_out} waits ran out and {answered} were answered the commit");
+    eprintln!("commit: of 32 orders, {ran_out} waits ran out before the commit and {answered} were answered it");
+}
+
 /// A writer killed at any call of a commit that grows the data file may have grown it past what any commit gives
 /// out: a process that last wrote when the file was short writes after it, each time, and the file is never asked
 /// to be shorter.

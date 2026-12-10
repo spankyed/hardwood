@@ -540,3 +540,9 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   every five minutes.
 - **2026-12-08, the reviewer. The disk.** It went to 4 GiB free, from build directories and one run of the
   growth bug, and was freed to 49. Build directories now live in a scratch place and are deleted after.
+- **2026-12-10, the kernel's writer. A branch two days old, brought across.** D1 was written on 2026-12-08 and never
+  built: its commit sat on a branch of a clone, not on the remote, where track.md's name for it found nothing. Two
+  test systems written since on master had the wait without its time, which the compiler would have said; what it
+  would not have said is that the old commit's tests left two of track.md's three things unasked, a wake lost to the
+  time and a thread that ends on a close. A wait's time is a bound, not a deadline: each system's wait is told at
+  most its tenth of a second, and the time is looked at again on the system's clock each time it comes back.

@@ -218,6 +218,44 @@ fn a_wait_given_a_time_says_nothing_once_it_has_gone_by() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A thread blocked in a wait given a time ends within that time of being told its database is closing, though no
+/// commit is ever made: it looks up each time the wait answers none, sees it is told, and closes (D1). With no time,
+/// the wait would sleep on with nothing to wake it.
+#[test]
+fn a_thread_blocked_in_a_wait_ends_within_its_time_of_its_database_closing() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = fresh("wait-close");
+    let db = Db::open(&dir).expect("it opens");
+    let (_, first) = db.write(|tx| tx.put(b"t", b"a", b"1")).expect("it is committed");
+    let within = Duration::from_millis(50);
+    let closing = Arc::new(AtomicBool::new(false));
+    let told = Arc::clone(&closing);
+    let there = dir.clone();
+    let (ready, waiting) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let db = Db::open(&there).expect("it opens");
+        ready.send(()).expect("the closer is there");
+        let mut waits = 0_u32;
+        while !told.load(Ordering::SeqCst) {
+            assert_eq!(db.wait_for_commit(first.seq, within), Ok(None), "no commit is made");
+            waits += 1;
+        }
+        drop(db);
+        (waits, Instant::now())
+    });
+    waiting.recv().expect("the waiter is there");
+    std::thread::sleep(Duration::from_millis(200));
+    let told_at = Instant::now();
+    closing.store(true, Ordering::SeqCst);
+    let (waits, ended) = waiter.join().expect("it ran");
+    let took = ended.duration_since(told_at);
+    assert!(waits >= 2, "it waited {waits} times in 200 ms of 50 ms waits");
+    assert!(took < within + Duration::from_millis(100), "it ended {took:?} after it was told");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A count, an offset and the row at an offset each read as many pages as the tree is high, or fewer, however many
 /// rows it has; a scan reads every page it passes.
 #[test]

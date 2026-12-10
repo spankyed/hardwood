@@ -183,6 +183,9 @@ pub(crate) fn unmap(at: *mut c_void, len: usize) {
     unsafe { libc::munmap(at, len) };
 }
 
+/// The monotonic clock, in milliseconds: never set back. On Linux it stands still while the machine is suspended, so
+/// a wait for a commit given a time that spans a suspend waits that much longer; on macOS it goes on, so the wait
+/// answers none as soon as the machine wakes past its time.
 pub(crate) fn now() -> u64 {
     // SAFETY: all zeroes is a `timespec`, and the call only writes it.
     let mut now: libc::timespec = unsafe { std::mem::zeroed() };

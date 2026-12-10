@@ -231,6 +231,8 @@ pub(crate) fn unmap(at: *mut c_void, _: usize) {
     unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at }) };
 }
 
+/// Milliseconds since the system started, never set back, and counting while it is suspended: a wait for a commit
+/// given a time that spans a suspend answers none as soon as the machine wakes past its time.
 pub(crate) fn now() -> u64 {
     // SAFETY: the call takes nothing and only reads the system's count.
     unsafe { GetTickCount64() }
