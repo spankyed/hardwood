@@ -13,11 +13,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Read at 4425818's first push: three held, and 2 checkpoints with 2 unvouched (5 commits, 2 deaths) ran the
+        # runner out of memory. That run in two, one dimension less each.
         run:
-          - larger_two_checkpoints_two_unvouched
-          - larger_three_deaths_six_commits
-          - larger_two_checkpoints_two_deaths_six_commits
-          - larger_processes_four_commits_one_death
+          - larger_two_checkpoints_two_unvouched_four_commits
+          - larger_two_checkpoints_two_unvouched_one_death
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:

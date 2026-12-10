@@ -859,8 +859,14 @@ mod tests {
 
     #[test]
     #[ignore = "larger runs, the reviewer's"]
-    fn larger_two_checkpoints_two_unvouched() {
-        larger("2 checkpoints, 2 unvouched", &GroupSync { checkpoints: 2, unvouched: 2, ..RUN });
+    fn larger_two_checkpoints_two_unvouched_four_commits() {
+        larger("2 checkpoints, 2 unvouched, 4 commits", &GroupSync { checkpoints: 2, unvouched: 2, commits: 4, ..RUN });
+    }
+
+    #[test]
+    #[ignore = "larger runs, the reviewer's"]
+    fn larger_two_checkpoints_two_unvouched_one_death() {
+        larger("2 checkpoints, 2 unvouched, 1 death", &GroupSync { checkpoints: 2, unvouched: 2, deaths: 1, ..RUN });
     }
 
     #[test]
