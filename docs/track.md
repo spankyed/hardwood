@@ -615,9 +615,9 @@ and each half then takes a longer prefix than the pair it was cut from, so it we
 20 rows of such keys weigh 2,059 at the pair's prefix and 2,040 at their own, under the half of 4,096 below
 which a node counts as small. So a later commit that loads either half takes it for small, joins it to its
 neighbour, finds the pair over a page, and cuts it back into the same two halves: a neighbour read and a page
-written, for nothing, and again at every touch. Over a thousand settled commits of one key at 2 million rows, 1.6%, 2.0% and 8.1% wrote a page
-past their path at keys of 8, 16 and 64 bytes (E2's extended reading), which counts this waste and the
-rebalances below together.
+written, for nothing, and again at every touch. Over a thousand settled commits of one key at 2 million rows,
+1.6%, 2.0% and 8.1% wrote a page past their path at keys of 8, 16 and 64 bytes (E2's extended reading), which
+counts this waste and the rebalances below together.
 
 **What is not wrong.** A small node beside a much fuller one is evened with it, once: 38 rows beside 60 made
 49 and 49, a page written past the path, after which neither is small. That is the half rule doing what it is
@@ -640,12 +640,12 @@ their children are left as cut back, and the two are cut where they were.
 **Why it changes shape.** The old rule leaves a joined pair as one node in memory, so a small node after it
 joins all of it and three are cut together; with the pair left alone the third joins its own neighbour. The
 same 76 rows are 18, 38 and 20 by the old rule and 17, 25 and 34 by this one. The reference holds no pages,
-an ordered map for each tree, so nothing of it changes. Measured (`crates/kernel/tests/joined.rs`): over four seeds of 300
-commits of puts of 8 to 400 bytes and deletes on 4,000 rows, the tree is never higher than by the old rule, and
-at the end at most a page in a hundred larger (662 pages against 660); with every second key of 30,000 deleted,
-a hundred to a commit, at most two in a hundred (300 against 297 at keys of 16 bytes, 593 against 591 at 64),
-at the same height. That is the price of the piece: a pair left as it is where the old rule cut three
-together.
+an ordered map for each tree, so nothing of it changes. Measured (`crates/kernel/tests/joined.rs`): over four
+seeds of 300 commits of puts of 8 to 400 bytes and deletes on 4,000 rows, the tree is never higher than by the
+old rule, and at the end at most a page in a hundred larger (662 pages against 660); with every second key of
+30,000 deleted, a hundred to a commit, at most two in a hundred (300 against 297 at keys of 16 bytes, 593
+against 591 at 64), at the same height. That is the price of the piece: a pair left as it is where the old rule
+cut three together.
 
 **Why not a wider band** (a node left alone between a quarter and a half, which this piece first said). A
 half's own prefix makes it lighter than it was cut as by up to the prefix's limit a row, so no line set once
@@ -690,6 +690,18 @@ which nodes are small and so the shapes: a piece of its own, measured, after thi
 **How it is measured.** The step, which pays the page wherever a put lands on such a half. E2's reading again:
 its rate of commits past their path falls to the rebalances alone, and the figure expected is written beside
 it before it is read; its entries a branch and heights are read again, since the shape moves.
+
+Read at 2 million rows of 4 KiB pages, on #306's 09bd025 (throwaway #316, runs 48439665669 and 48443329792), each
+figure expected written before its run. Of 1,000 settled commits of one key, the rule as built writes past the
+path in 0, 0 and 6 at keys of 8, 16 and 64 bytes, where the old rule does in 16, 20 and 81, #285's figures. On
+the tree halved by deletes, the same height under both, the same 1,000 commits made again write past the path in
+none, where the old rule does in 15, 12 and 12 at every pass. The tree is smaller than the old rule's, not larger:
+98.7%, 96.4% and 99.97% of its pages.
+
+What the reading shows and the rest of this entry does not say: a tree that has shrunk is settled as it is
+touched, not when it shrinks. The first commit to meet a leaf that deletes left small joins it, once, under
+either rule: 62 and 54 of the first 1,000 commits on a tree just halved at keys of 16 and 64 bytes, and 100 and 58
+of 1,000 on keys not met yet. That is not W8's doing, but a step timed after a large delete pays it.
 
 ## The read path
 

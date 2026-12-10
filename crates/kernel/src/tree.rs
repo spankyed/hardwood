@@ -977,22 +977,23 @@ const EPOCH: u32 = 1;
 /// the prefix they share.
 type Cuts = Vec<(usize, usize, usize)>;
 
-/// Where rows are cut into leaves: as many as fit in each, under the prefix they then share, and the last two as full
-/// as each other unless they end the tree. What `write_leaves` writes, and what a join is weighed by.
-fn leaf_cuts(rows: &[Row], size: usize, last: bool) -> Cuts {
+/// Where `count` rows, each of which `row` gives, are cut into leaves: as many as fit in each, under the prefix they
+/// then share, and the last two as full as each other unless they end the tree. What `write_leaves` writes, and what
+/// a join is weighed by, over the rows of two leaves where they lie: nothing of a row is copied.
+fn leaf_cuts<'r>(count: usize, row: impl Fn(usize) -> &'r Row, size: usize, last: bool) -> Cuts {
     let limits = Limits::of(size);
-    let cell = |at: usize, prefix: usize| 7 + sizes(&rows[at].0, Some(&rows[at].1), prefix, limits);
+    let cell = |at: usize, prefix: usize| 7 + sizes(&row(at).0, Some(&row(at).1), prefix, limits);
     // The prefix rows share if they fit in a leaf together, which is that of the first and the last.
-    let shared = |from: usize, to: usize| common(&rows[from].0, &rows[to - 1].0).min(limits.prefix);
+    let shared = |from: usize, to: usize| common(&row(from).0, &row(to - 1).0).min(limits.prefix);
     let fit = |from: usize, to: usize| {
         let prefix = shared(from, to);
         (18 + prefix + (from..to).map(|at| cell(at, prefix)).sum::<usize>() <= size).then_some(prefix)
     };
     let mut cuts = Vec::new();
     let mut from = 0;
-    while from < rows.len() {
-        let (mut to, mut prefix) = (from + 1, rows[from].0.len().min(limits.prefix));
-        while to < rows.len() {
+    while from < count {
+        let (mut to, mut prefix) = (from + 1, row(from).0.len().min(limits.prefix));
+        while to < count {
             let Some(shared) = fit(from, to + 1) else { break };
             (to, prefix) = (to + 1, shared);
         }
@@ -3750,7 +3751,7 @@ impl<F: File> Db<F> {
         let size = self.store.page_size();
         let limits = Limits::of(size);
         let mut written = Vec::new();
-        for (from, to, prefix) in leaf_cuts(rows, size, last) {
+        for (from, to, prefix) in leaf_cuts(rows.len(), |at| &rows[at], size, last) {
             let mut page = vec![0; size];
             let (mut count, mut hash, mut summary) = (0, 0u128, Summary::NONE);
             {
@@ -4164,7 +4165,7 @@ impl<F: File> Db<F> {
     fn cut_at(&self, node: &Node, fence: &Bytes, wide: usize, last: bool) -> Option<Vec<usize>> {
         let size = self.store.page_size();
         let cuts = match node {
-            Node::Leaf(rows, _) => leaf_cuts(rows, size, last),
+            Node::Leaf(rows, _) => leaf_cuts(rows.len(), |at| &rows[at], size, last),
             Node::Branch(entries, _) => {
                 let keys = fenced(entries, fence);
                 branch_cuts(keys.len(), |at| keys[at], wide, size, last)
@@ -4184,8 +4185,9 @@ impl<F: File> Db<F> {
         let size = self.store.page_size();
         match both {
             [Node::Leaf(rows, _), Node::Leaf(more, _)] => {
-                let joined: Vec<Row> = rows.iter().chain(more.iter()).cloned().collect();
-                matches!(leaf_cuts(&joined, size, last)[..], [_, (cut, _, _)] if cut == rows.len())
+                let row = |at: usize| if at < rows.len() { &rows[at] } else { &more[at - rows.len()] };
+                let cuts = leaf_cuts(rows.len() + more.len(), row, size, last);
+                matches!(cuts[..], [_, (cut, _, _)] if cut == rows.len())
             }
             [Node::Branch(one, _), Node::Branch(other, _)] => {
                 let keys: Vec<&[u8]> = fenced(one, fences.0).into_iter().chain(fenced(other, fences.1)).collect();
