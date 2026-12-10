@@ -534,3 +534,67 @@ fn a_slow_waiter_whose_commit_another_s_round_covered_syncs_nothing_of_its_own()
     assert!(covered >= 50, "only {covered} of the slow waiter's waits were answered by another's round");
     eprintln!("group_sync: {covered} of 1,200 slow waits answered by another's round, and none synced again");
 }
+
+/// A waiter that must look for its commit between tries of the writer lock, beside a writer that holds the lock in a
+/// write it keeps open and syncs from inside it. The writer commits, begins another write and holds it; the waiter,
+/// vouching for none of the writer's records, cannot sync without the writer lock and tries it between sleeps; the
+/// writer then syncs everything committed from inside its write, and keeps the write open until the waiter is
+/// answered. The waiter is answered by the durable number it looks at between tries, with no round of its own, while
+/// the lock is still held: one that looked only under the writer lock would wait for the write to end, and here the
+/// write ends only once it is answered.
+// holds: durable.one-sync-at-a-time
+#[test]
+fn a_waiter_whose_commit_is_synced_inside_another_s_write_is_answered_while_the_write_is_open() {
+    const TURNS: u32 = 20_000;
+    for seed in 0..32_u64 {
+        let machine = made();
+        let log = Shared::default();
+        let said: Arc<Mutex<(Option<Seq>, bool, bool)>> = Arc::default();
+        let writer: Part = {
+            let (log, said) = (Arc::clone(&log), Arc::clone(&said));
+            Box::new(move |process: &mut Process| {
+                let mut hold = Hold::open(Watched::new(process, &log), WHICH, LEAST).expect("it joins");
+                let (seq, ()) = hold.transact(|db| db.put(b"w", b"one", &[1; 64]).map(|_| ())).expect("committed");
+                hold.begin().expect("a write is begun");
+                said.lock().expect("held").0 = Some(seq);
+                // Until the waiter waits, and some turns after, so that it is between tries of the writer lock.
+                let mut turns = 0;
+                while !said.lock().expect("held").1 || turns < 200 {
+                    turns += u32::from(said.lock().expect("held").1);
+                    hold.system().now();
+                }
+                assert!(hold.sync().expect("it syncs") >= seq, "seed {seed}: its own commit is durable");
+                let mut turns = 0;
+                while !said.lock().expect("held").2 {
+                    turns += 1;
+                    assert!(
+                        turns < TURNS,
+                        "seed {seed}: the waiter's commit is durable, and it was not answered while the write was open"
+                    );
+                    hold.system().now();
+                }
+                hold.tree().put(b"w", b"two", &[2; 64]).expect("it is put");
+                hold.commit().expect("it is committed");
+            })
+        };
+        let waiter: Part = {
+            let (log, said) = (Arc::clone(&log), Arc::clone(&said));
+            Box::new(move |process: &mut Process| {
+                let mut hold = Hold::open(Watched::new(process, &log), WHICH, LEAST).expect("it joins");
+                let seq = loop {
+                    if let Some(seq) = said.lock().expect("held").0 {
+                        break seq;
+                    }
+                    hold.system().now();
+                };
+                said.lock().expect("held").1 = true;
+                assert!(hold.sync_to(seq).expect("it syncs") >= seq, "seed {seed}");
+                said.lock().expect("held").2 = true;
+            })
+        };
+        let outcome = schedule::run(&machine, seed, Deaths::None, vec![writer, waiter]);
+        assert_eq!(outcome.finding, None, "seed {seed}");
+        let log = log.lock().expect("held");
+        assert!(log.syncs.iter().all(|(.., held)| *held), "seed {seed}: synced without the sync lock");
+    }
+}
