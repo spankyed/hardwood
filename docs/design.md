@@ -280,7 +280,7 @@ What a reader reads is the root it loads once its slot holds a number ([Where th
 
 - **`transact` stays synchronous and pessimistic.** It takes the writer lock at its first write, as apack-state's plan requires, and a unit that wrote nothing commits nothing.
 
-**Group sync.** One sync runs at a time, guarded by a sync lock. Waiters wait on the durable sequence number.
+**Group sync.** One sync runs at a time, guarded by a sync lock. Waiters wait on the durable sequence number. A round syncs each journal segment the commits it makes durable lie in, once, and the data file not at all, however many commits that is: a commit asks for no sync of its own, and a checkpoint's syncs are its own (`cost.one-sync-a-round`, counted over 1, 10 and 100 commits in `crates/kernel/tests/one_sync.rs`).
 
 **Wake.** A shared futex on Linux, `os_sync_wait_on_address` with its shared flag on macOS 14.4 and later, a named event on Windows. Older macOS falls back to v1's mailbox design: a FIFO per listener, no sockets, safe in a sandbox. A wake carries no data. The sequence numbers are the truth, so a lost wake costs delay and nothing else. On Windows the event is named in the session's own namespace (`Local\`), which does not reach a process of another logon session, such as a service: such a process sleeps to its timeout and looks again, which costs it delay and nothing else.
 
