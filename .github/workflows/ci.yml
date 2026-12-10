@@ -100,6 +100,8 @@ jobs:
       - if: needs.scope.outputs.models == 'true'
         run: cargo test -p hardwood-models
       - if: needs.scope.outputs.models == 'false'
-        run: echo "Not run: this pull request changes nothing under crates/models, xtask, .github/workflows, .cargo, the toolchain or the workspace's manifest, and the models depend on no other crate (cargo xtask check --except-models holds that)." >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          echo "Not run: this pull request changes nothing under crates/models, xtask, .github/workflows, .cargo, the toolchain or the workspace's manifest, and the models depend on no other crate (cargo xtask check --except-models holds that)." >> "$GITHUB_STEP_SUMMARY"
       - if: needs.scope.outputs.models == 'whole'
-        run: echo "Run in each leg of check, the whole check of a push to master." >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          echo "Run in each leg of check, the whole check of a push to master." >> "$GITHUB_STEP_SUMMARY"
