@@ -81,6 +81,12 @@ struct Counting {
     refused: bool,
 }
 
+/// A request of `me`'s begins: its count toward a pass is its own (`Hold::refused`, cleared where a request begins),
+/// not carried from the last.
+fn begins(log: &Shared, me: u64) {
+    log.lock().expect("held").counting.remove(&me);
+}
+
 /// The word of the lock file's memory that holds the durable number (`lockfile.rs`, `DURABLE`).
 const DURABLE: usize = 43;
 
@@ -432,6 +438,7 @@ fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable()
                         for n in 0..2 + drawn.below(6) as u8 {
                             let (key, value) =
                                 (vec![nth, n], vec![seed as u8 ^ nth ^ n; 1 + drawn.below(300) as usize]);
+                            begins(&log, me);
                             let (seq, ()) =
                                 hold.transact(|db| db.put(b"t", &key, &value).map(|_| ())).expect("it is committed");
                             made_by.lock().expect("held").commits.push((seq, key, value));
@@ -443,6 +450,7 @@ fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable()
                                     log.waiting.insert(me);
                                     log.holds
                                 };
+                                begins(&log, me);
                                 let durable = hold.sync().expect("it syncs");
                                 let mut log = log.lock().expect("held");
                                 log.waiting.remove(&me);
@@ -455,6 +463,7 @@ fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable()
                             }
                             if drawn.once_in(5) {
                                 log.lock().expect("held").checkpointing.insert(me);
+                                begins(&log, me);
                                 let _ = hold.checkpoint().expect("it checkpoints");
                                 log.lock().expect("held").checkpointing.remove(&me);
                             }
@@ -728,9 +737,11 @@ fn a_holder_whose_syncs_raise_the_durable_number_is_not_passed_for_the_time_befo
                     let mut hold = Hold::open(watched, WHICH, LEAST).expect("it joins");
                     let me = hold.system().me();
                     for n in 0..8_u8 {
+                        begins(&log, me);
                         let (seq, ()) = hold
                             .transact(|db| db.put(b"t", &[nth, n], &[n; 100]).map(|_| ()))
                             .expect("it is committed");
+                        begins(&log, me);
                         assert!(hold.sync().expect("it syncs") >= seq);
                         log.lock().expect("held").passes.insert(me, hold.passed());
                     }
