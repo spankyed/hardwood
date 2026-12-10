@@ -331,7 +331,7 @@ impl Laid {
 
     /// Put `value` under `key`, which is at `place` (as [`Laid::find`] gave it), or take the key out for none: where
     /// its buffer lies if the prefix stands and the cells fit, and otherwise its buffer laid again by the writer, cut
-    /// as the commit cuts a leaf, its last two evened, if it no longer fits a page. An emptied buffer goes from the
+    /// as the commit cuts a leaf if it no longer fits a page: filled first if it is the run's last, and evened if not. An emptied buffer goes from the
     /// run unless it is the only one. If the change is not one a buffer holds, the leaf is as it was and the change is
     /// the rows'.
     pub(super) fn change(&mut self, key: &[u8], place: Place, value: Option<&Value>) -> Made {
@@ -345,8 +345,12 @@ impl Laid {
                 let moved = buffer.weight();
                 let mut rows = buffer.rows();
                 changed(&mut rows, key, place.at, value);
+                // Cut as the commit cuts a leaf: the last of the run filled before the next is begun, so rows put in
+                // order fill their buffers, and any other with its two evened, so rows put anywhere leave none nearly
+                // empty beside a full one.
+                let last = place.buffer + 1 == self.run.len();
                 let mut laid = Vec::new();
-                for (from, to, _) in leaf_cuts(rows.len(), |at| &rows[at], size, false) {
+                for (from, to, _) in leaf_cuts(rows.len(), |at| &rows[at], size, last) {
                     match Buffer::lay(&rows[from..to], size) {
                         Some(buffer) => laid.push(buffer),
                         None => return Made::ByRows,

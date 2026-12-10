@@ -1231,28 +1231,33 @@ fn followed_from_nothing_after_a_write_abandoned_nothing_dropped_waits() {
     assert_eq!((db.dropped().count(), db.space().queued().count(), db.space().free().count()), (0, 0, 0));
 }
 
-/// A write into one new tree holds it in memory as one leaf, however many rows it is: it is spilled as its rows pass
-/// the bound, in order or scattered, of puts or of rows read back to be changed, and no more than an eighth of the
-/// bound and one operation late.
+/// A write into one new tree holds it in memory as one leaf, however many rows it is: it is spilled as what it holds
+/// passes the bound, in order or scattered, of puts or of rows read back to be changed, and no more than an eighth of
+/// the bound and one operation late. What it holds is its rows' bytes where it holds the leaf as rows, and its
+/// buffers' pages where it holds it as bytes (W5), each weighed as it grows.
 #[test]
 fn a_write_into_one_tree_spills_as_its_rows_pass_the_bound() {
     const PAGES: usize = 64;
-    for scattered in [false, true] {
+    for (scattered, by_rows) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("scattered {scattered}, by rows {by_rows}");
         let mut db = made(Sim::new());
+        #[cfg(debug_assertions)]
+        db.write_by_rows(by_rows);
         db.set_bound(PAGES);
         db.begin().expect("no write is open");
         let key = |n: u32| (if scattered { n.wrapping_mul(2_654_435_761) } else { n }).to_be_bytes();
         let mut first = None;
         for n in 0..4000_u32 {
+            let held = db.held_pages();
             db.put(b"t", &key(n), &[n as u8; 100]).expect("it is put");
             if first.is_none() && !db.spilled_pages().is_empty() {
-                first = Some(n as usize * 104);
+                first = Some(held);
             }
         }
-        let (bound, late) = (PAGES * 4096, PAGES * 4096 / 8 + 104);
+        // What it held before the put that spilled it: the bound passed by that put, and no more than an eighth late.
         assert!(
-            first.is_some_and(|bytes| (bound..=bound + late).contains(&bytes)),
-            "{scattered}: {first:?} of {bound}"
+            first.is_some_and(|held| (PAGES..=PAGES + PAGES / 8 + 1).contains(&held)),
+            "{case}: {first:?} of {PAGES}"
         );
         db.commit().expect("it is committed");
         // Rows read back to be changed count as those put do: a few short puts, each bringing in a leaf of a page.
@@ -1261,7 +1266,7 @@ fn a_write_into_one_tree_spills_as_its_rows_pass_the_bound() {
         for n in (0..4000_u32).step_by(30) {
             db.put(b"t", &key(n), b"short").expect("it is put");
         }
-        assert!(!db.spilled_pages().is_empty(), "{scattered}: what it read back passed the bound");
+        assert!(!db.spilled_pages().is_empty(), "{case}: what it read back passed the bound");
         db.commit().expect("it is committed");
         db.forget();
         assert_eq!(db.verify(Seq::NONE), Ok(()));
