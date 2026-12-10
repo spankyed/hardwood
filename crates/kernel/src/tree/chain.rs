@@ -336,9 +336,17 @@ impl<F: File> Db<F> {
                 break;
             }
             for _ in taken.len()..needs {
-                let page = match self.space.take(1) {
-                    Some(page) => page,
-                    None => own(&mut self.store)?.take(1)?.get(),
+                // The page past the last the commit writes, or past the chain's last, where it is free or is the end
+                // of the file: so the chain goes out in the call that writes the commit's last run (W3b). Else the
+                // smallest free extent, and else the end of the file.
+                let past = taken.last().or(pages.keys().next_back()).map(|page| page + 1);
+                let page = match past {
+                    Some(past) if self.space.take_page(past) => past,
+                    Some(past) if past == self.store.end() => own(&mut self.store)?.take(1)?.get(),
+                    _ => match self.space.take(1) {
+                        Some(page) => page,
+                        None => own(&mut self.store)?.take(1)?.get(),
+                    },
                 };
                 taken.push(page);
             }

@@ -118,10 +118,12 @@ fn a_commit_of_a_handful_of_rows_on_space_broken_up_by_use_is_written_in_a_call_
     // A thousand steps more, each read for its pages and runs.
     let mut runs: Vec<(u64, u64)> = Vec::new();
     for _ in 0..1_000 {
-        let before = db.runs_written();
+        let (before, chain_before) = (db.runs_written(), db.chain_written());
         step(&mut db, &mut draw);
-        let after = db.runs_written();
-        runs.push((after.0 - before.0, after.1 - before.1));
+        let (after, chain_after) = (db.runs_written(), db.chain_written());
+        // The commit's own pages and runs, the chain's taken off: what the chain costs is W3b's count, below.
+        let chain = (chain_after.2 - chain_before.2, chain_after.3 - chain_before.3);
+        runs.push((after.0 - before.0 - chain.0, after.1 - before.1 - chain.1));
     }
     let mut by_runs: Vec<u64> = runs.iter().map(|(_, runs)| *runs).collect();
     by_runs.sort_unstable();
@@ -267,4 +269,62 @@ fn each_page_a_commit_writes_is_summed_once_by_the_file() {
         before = now;
     }
     eprintln!("sums: {} pages with a sum written, each summed once by the file", before.0);
+}
+
+/// One commit of the step on the database `db`, and what it cost: its own runs, the chain's pages, the calls the
+/// chain added to them, and whether the chain lay whole from the page past the commit's last on.
+fn chained(db: &mut Db<Sim>, draw: &mut Draw) -> (u64, u64, u64, bool) {
+    let row = |n: u64| format!("row/{n:08}").into_bytes();
+    let (runs, chain) = (db.runs_written(), db.chain_written());
+    db.begin().expect("no write is open");
+    for _ in 0..5 {
+        let n = draw.below(100_000);
+        db.put(b"t", &row(n), &vec![n as u8; 60 + draw.below(120) as usize]).expect("a write is open");
+    }
+    db.commit().expect("it is committed");
+    let (runs_now, chain_now) = (db.runs_written(), db.chain_written());
+    assert_eq!(chain_now.0 - chain.0, 1, "a commit writes a chain");
+    let added = chain_now.3 - chain.3;
+    (runs_now.1 - runs.1 - added, chain_now.2 - chain.2, added, chain_now.1 - chain.1 == 1)
+}
+
+/// The figures expected before they were read (W3b): a commit's chain lies from the page past its last on, and goes
+/// out in the call that writes its last run, wherever those pages are free or the end of the file. On space broken up by
+/// use, where a commit's last page lies in an extent it did not fill, one commit in three; on a database fresh from
+/// its making, whose steps take and free single pages, one in ten or fewer. Wherever it does, the chain adds no call
+/// to the commit's own; wherever it does not, a call for each of its pages at most.
+#[test]
+fn a_commit_s_chain_goes_out_with_its_last_run_wherever_the_page_past_it_is_free() {
+    let row = |n: u64| format!("row/{n:08}").into_bytes();
+    for broken_up in [true, false] {
+        let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+        let mut draw = Draw(11);
+        for chunk in 0..20u64 {
+            db.begin().expect("no write is open");
+            (chunk * 5_000..(chunk + 1) * 5_000)
+                .for_each(|n| _ = db.put(b"t", &row(n), &[n as u8; 100]).expect("open"));
+            db.commit().expect("it is committed");
+        }
+        if broken_up {
+            db.begin().expect("no write is open");
+            (0..100_000).step_by(7).for_each(|n| _ = db.delete(b"t", &row(n)).expect("a write is open"));
+            db.commit().expect("it is committed");
+            (0..1_000).for_each(|_| _ = chained(&mut db, &mut draw));
+        }
+        let (mut past, mut runs, mut pages, mut added) = (0, 0, 0, 0);
+        for _ in 0..1_000 {
+            let (own, chain, calls, at_the_page_past) = chained(&mut db, &mut draw);
+            if at_the_page_past {
+                assert_eq!(calls, 0, "a chain from the page past the commit's last on goes out in its last run's call");
+            }
+            assert!(calls <= chain, "{calls} calls for {chain} pages of the chain");
+            past += u64::from(at_the_page_past);
+            (runs, pages, added) = (runs + own, pages + chain, added + calls);
+        }
+        let space = if broken_up { "broken up" } else { "fresh" };
+        eprintln!(
+            "chain, {space}: {past} of 1,000 commits at the page past their last; {pages} chain pages added {added} \
+             calls to {runs}"
+        );
+    }
 }

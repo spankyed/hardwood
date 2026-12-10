@@ -1123,7 +1123,24 @@ impl<F: File> Db<F> {
         // What is read of what was dropped waits under the commit that dropped it, which may be one nothing holds.
         self.walk_dropped();
         self.reclaim_before(newest);
+        #[cfg(debug_assertions)]
+        let (its, after) = (runs_of(pages.keys()), pages.keys().next_back().map(|page| page + 1));
         let written = self.write_space(write.seq, number, &mut pages).and_then(|(spill, said)| {
+            #[cfg(debug_assertions)]
+            {
+                let chain: Vec<u64> = said
+                    .chain
+                    .iter()
+                    .filter(|before| before.stamp == write.seq)
+                    .map(|before| before.page.get())
+                    .collect();
+                let follows = after.is_some_and(|after| chain.iter().zip(after..).all(|(page, past)| *page == past));
+                self.chain_written.0 += 1;
+                self.chain_written.1 += u64::from(follows);
+                self.chain_written.2 += chain.len() as u64;
+                // A page of the chain may join two of the commit's runs, and take a call away.
+                self.chain_written.3 += runs_of(pages.keys()).saturating_sub(its);
+            }
             self.put_out(pages)?;
             self.space_written(said);
             Ok(spill)
@@ -1208,4 +1225,11 @@ impl<F: File> Db<F> {
         let root = root.map(|root| Under { child: Child { interval, ..root.child }, ..root });
         Ok((root, height, catalog))
     }
+}
+
+/// How many runs of pages one after another `pages` lie in, in order.
+#[cfg(debug_assertions)]
+fn runs_of<'a>(pages: impl Iterator<Item = &'a u64> + Clone) -> u64 {
+    let breaks = pages.clone().zip(pages.clone().skip(1)).filter(|(at, next)| **at + 1 != **next).count();
+    (breaks + usize::from(pages.clone().next().is_some())) as u64
 }
