@@ -344,3 +344,26 @@ fn a_long_value_put_inside_a_write_is_on_the_medium_before_its_record() {
         assert!(get(&mut opened, b"t", b"long") == Some(value.clone()), "seed {seed}");
     }
 }
+
+/// A put of a key so long that no record holds the put, beside a value short enough for a cell. A value is linked only
+/// where it is longer than a cell holds, as a cell may name pages only for such a value (`format::leaf`), so the put
+/// is not linked and is what the commit's record cannot hold: refused as too large, as any operation no record holds
+/// is, with nothing committed and the next write committed as ever. Before, the value was linked though a link of it
+/// fits a record, and the commit was refused by the leaf's writer as a tree no page may hold
+/// (`NotTheTree(OverLimit)`).
+#[test]
+fn a_short_value_beside_a_key_no_record_holds_is_refused_as_too_large() {
+    let machine = Machine::new();
+    let mut one = made(&machine);
+    let value = bytes(21, 100);
+    let key = bytes(22, Record::OPS - Op::Put { tree: b"t", key: &[], value: &value }.bytes() + 1);
+    let spill =
+        Spill { len: 100, page: PageNumber::new(1).expect("not page 0"), hash: Blake3::of(&value), head: false };
+    assert!(Op::Link { tree: b"t", key: &key, value: spill }.bytes() <= Record::OPS, "a record would hold a link");
+    let refused = one.transact(|db| db.put(b"t", &key, &value).map(|_| ()));
+    assert!(matches!(refused, Err(Error::TooLarge)), "{refused:?}");
+    assert_eq!(get(&mut one, b"t", &key), None);
+    one.transact(|db| db.put(b"t", b"k", &value).map(|_| ())).expect("it is committed");
+    assert!(get(&mut one, b"t", b"k") == Some(value));
+    one.tree().verify(Seq::NONE).expect("it is what it says");
+}
