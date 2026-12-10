@@ -155,6 +155,15 @@ pub(crate) fn same(file: &File, path: &Path) -> io::Result<bool> {
     Ok(identity(&named)? == identity(file)?)
 }
 
+/// Give the file `from` names the name `to`, which no file has, keeping it the same file: a link, then the old name
+/// removed. A link on NTFS is a name of the same file, which a lock taken on any open of it holds.
+/// [`io::ErrorKind::AlreadyExists`] if `to` is there, with nothing renamed. (On Unix a rename moves a node that a link
+/// would not keep (#318); here a file open without sharing deletion could not be renamed, and the link is what was.)
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)
+}
+
 /// Flush the directory's own entries, where the file system allows a directory to be flushed: on NTFS a file made or
 /// deleted is in its journal already, and one that refuses the flush is let be.
 pub(crate) fn sync_directory(dir: &Path) -> io::Result<()> {

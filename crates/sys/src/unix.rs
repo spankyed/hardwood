@@ -113,6 +113,59 @@ pub(crate) fn sync_directory(dir: &Path) -> io::Result<()> {
     File::open(dir).and_then(|dir| dir.sync_all())
 }
 
+/// Give the file `from` names the name `to`, which no file has, keeping it the same file: a lock held on an open of
+/// it is held under its new name on every filesystem. A link is not that everywhere: a filesystem in user space that
+/// is reached by names (libfuse's high-level interface) makes the link a node of its own, whose lock nobody holds
+/// (#318). A rename moves the node. [`io::ErrorKind::AlreadyExists`] if `to` is there, with nothing renamed.
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    match rename_never_replacing(from, to) {
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)) => {
+            rename_after_looking(from, to)
+        }
+        done => done,
+    }
+}
+
+/// Where the filesystem has no rename that never replaces, a rename once `to` is found not there. Between the look and
+/// the rename another process could give a file that name only by having drawn the same number of 2^64 in that time,
+/// and made its own file while this one's was there under the number's other name: which is the chance every number
+/// drawn takes (`drawn`), and no more.
+pub(crate) fn rename_after_looking(from: &Path, to: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(to) {
+        Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => std::fs::rename(from, to),
+        Err(error) => Err(error),
+    }
+}
+
+fn path_of(path: &Path) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn rename_never_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (path_of(from)?, path_of(to)?);
+    // SAFETY: both are paths ended by a zero byte that live across the call, which only reads them.
+    let done = unsafe {
+        libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE as _)
+    };
+    if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(target_vendor = "apple")]
+fn rename_never_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (path_of(from)?, path_of(to)?);
+    // SAFETY: both are paths ended by a zero byte that live across the call, which only reads them.
+    let done = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn rename_never_replacing(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
 /// Map the first `len` bytes of `file` shared, readable and writable.
 pub(crate) fn map(file: &File, len: usize) -> io::Result<*mut c_void> {
     // SAFETY: the system chooses the address; the descriptor is open for the call; a mapping that fails is reported
