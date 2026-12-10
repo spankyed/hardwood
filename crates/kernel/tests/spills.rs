@@ -110,7 +110,7 @@ fn a_value_put_over_or_deleted_in_its_write_writes_nothing_and_the_last_page_of_
 #[cfg(debug_assertions)]
 fn a_spill_writes_values_in_its_runs_and_each_reads_back_as_put() {
     let mut db = made();
-    let long = |n: usize| (n % 100 == 0).then(|| bytes(n, 2 * PAGE + n));
+    let long = |n: usize| n.is_multiple_of(100).then(|| bytes(n, 2 * PAGE + n));
     let (writes, runs) = (db.store().file().asked(hardwood_sim::Call::Write).0, db.runs_written().1);
     db.set_bound(16);
     db.begin().expect("no write is open");
