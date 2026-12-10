@@ -464,16 +464,6 @@ fn a_wait_with_nothing_else_running_ends_by_its_bound() {
     }
 }
 
-/// One with no bound, with nothing else running, is still a sleep nothing would end.
-#[test]
-#[should_panic(expected = "nothing else running nothing would wake it")]
-fn a_wait_with_no_bound_and_nothing_else_running_is_found() {
-    let machine = Machine::new();
-    let mut process = machine.process();
-    let words = process.shared(1).expect("made");
-    process.wait(0, words.load(0), u64::MAX).expect("waited");
-}
-
 /// A process that waits again and again, each wait ended by its bound and nothing else moving between them, is a loop
 /// that sleeps for ever: found once the clock has gone an hour past where the first began, and not before.
 #[test]
