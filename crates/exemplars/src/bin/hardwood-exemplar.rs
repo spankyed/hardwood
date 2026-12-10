@@ -38,6 +38,7 @@ mod roles {
     use std::io::{BufRead as _, Write as _};
     use std::ops::Bound;
     use std::process::ExitCode;
+    use std::time::Duration;
 
     use hardwood::{Db, Error, Seq};
 
@@ -119,7 +120,7 @@ mod roles {
                 if copied >= i {
                     break;
                 }
-                db.wait_for_commit(seq)?;
+                db.wait_for_commit(seq, Duration::MAX)?;
             }
             say(&format!("heard {i}"));
         }
@@ -216,14 +217,14 @@ mod roles {
                 taken = Some(*seq);
             }
             let Some(last) = taken else {
-                db.wait_for_commit(cursor)?;
+                db.wait_for_commit(cursor, Duration::MAX)?;
                 continue;
             };
             if keys.is_empty() {
                 // Only commits of no events, its own among them: past them, and nothing to write.
                 cursor = last;
                 if last == db.committed() {
-                    db.wait_for_commit(last)?;
+                    db.wait_for_commit(last, Duration::MAX)?;
                 }
                 continue;
             }
@@ -311,7 +312,7 @@ mod roles {
             if stop {
                 return Ok(());
             }
-            db.wait_for_commit(seq)?;
+            db.wait_for_commit(seq, Duration::MAX)?;
         }
     }
 
@@ -337,7 +338,7 @@ mod roles {
             if count >= n {
                 return Ok(());
             }
-            db.wait_for_commit(seq)?;
+            db.wait_for_commit(seq, Duration::MAX)?;
         }
     }
 
@@ -363,7 +364,7 @@ mod roles {
             if copied >= n {
                 return Ok(());
             }
-            let _: Seq = db.wait_for_commit(seq)?;
+            let _: Option<Seq> = db.wait_for_commit(seq, Duration::MAX)?;
         }
     }
 }

@@ -105,6 +105,79 @@ fn a_process_s_own_lock_says_it_is_there_and_its_slots_are_read_by_another() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Crafted: a forgotten process's own file that the forget's remove refuses for permission, which a read-only attribute
+/// makes it do: sys's remove keeps the attribute, where `std::fs::remove_file` ignores it. windows-latest removes a
+/// file another process maps, its name at once, so the refusal a view makes on a file system without that is reached
+/// here by the attribute instead (#328, #334). That the remove was refused is said by what follows the forget: the
+/// file is renamed out of the listing, which only a refused remove does; a tidy leaves it while it still cannot be
+/// removed, and removes it once it can.
+#[cfg(windows)]
+#[test]
+fn a_forgotten_process_s_file_refused_removal_is_renamed_out_of_the_listing_and_tidied_once_it_can_go() {
+    let dir = fresh("refused");
+    let mut gone = Directory::open(&dir).expect("it is there");
+    assert_eq!(gone.lock(Lock::Own, How::Exclusive, false), Ok(true));
+    let theirs = gone.me();
+    drop(gone);
+    let mut opener = Directory::open(&dir).expect("it is there");
+    assert_eq!(opener.lock(Lock::Of(theirs), How::Shared, false), Ok(true), "its lock is free");
+    let named = dir.join(format!("own-{theirs:016x}"));
+    let read_only = |path: &std::path::Path, read_only: bool| {
+        let mut permissions = std::fs::metadata(path).expect("it is there").permissions();
+        permissions.set_readonly(read_only);
+        std::fs::set_permissions(path, permissions).expect("it is set");
+    };
+    read_only(&named, true);
+    opener.forget(theirs).expect("it is forgotten");
+    opener.unlock(Lock::Of(theirs)).expect("it is let go");
+    assert_eq!(opener.others(), Ok(vec![]), "it is not listed");
+    let renamed = dir.join(format!("own-{theirs:016x}.gone"));
+    assert!(renamed.exists() && !named.exists(), "it is renamed out of the listing");
+    // A tidy while it still cannot be removed leaves it, and the open goes on.
+    drop(Directory::open(&dir).expect("it is there"));
+    assert!(renamed.exists(), "it is left while it cannot be removed");
+    read_only(&renamed, false);
+    drop(Directory::open(&dir).expect("it is there"));
+    assert!(!renamed.exists(), "it is tidied once it can go");
+    drop(opener);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A writer keeps another process's slots for as long as nobody attaches or goes (W4). That process goes and another
+/// opener forgets it: its file is not named by `others` from then, for the writer or for anyone, though the writer
+/// still has a view of it. On Windows a file with a view cannot be removed, and a forgotten one is given a name
+/// `others` does not list, which the next tidy removes once no view is left.
+#[test]
+fn a_forgotten_process_is_not_listed_though_a_writer_keeps_a_view_of_its_slots() {
+    let dir = fresh("forgotten");
+    let mut writer = Directory::open(&dir).expect("it is there");
+    let mut gone = Directory::open(&dir).expect("it is there");
+    let mut opener = Directory::open(&dir).expect("it is there");
+    for process in [&mut writer, &mut gone] {
+        assert_eq!(process.lock(Lock::Own, How::Exclusive, false), Ok(true));
+    }
+    let theirs = gone.me();
+    gone.slots(theirs, 0, 64).expect("asked").expect("made");
+    let kept = writer.slots(theirs, 0, 64).expect("asked").expect("there");
+    drop(gone);
+    assert_eq!(opener.lock(Lock::Of(theirs), How::Shared, false), Ok(true), "its lock is free");
+    opener.forget(theirs).expect("it is forgotten");
+    opener.unlock(Lock::Of(theirs)).expect("it is let go");
+    assert_eq!(opener.others(), Ok(vec![writer.me()]));
+    assert_eq!(writer.others(), Ok(vec![]));
+    // The writer, listing again, lets its view go; the next opener's tidy leaves nothing of the forgotten process.
+    drop(kept);
+    drop(Directory::open(&dir).expect("it is there"));
+    let left: Vec<String> = std::fs::read_dir(&dir)
+        .expect("listed")
+        .map(|entry| entry.expect("an entry").file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(&format!("{theirs:016x}")))
+        .collect();
+    assert_eq!(left, Vec::<String>::new(), "nothing of the forgotten process is left");
+    drop((writer, opener));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_writer_lock_is_one_holder_s_at_a_time() {
     let dir = fresh("writer");
@@ -121,7 +194,7 @@ fn the_writer_lock_is_one_holder_s_at_a_time() {
     assert_eq!(a.add(3, 1), 10);
     assert!(matches!(two.shared(9), Err(hardwood_kernel::system::Fault::Words { asked: 9, has: 8 })));
     one.wake(3).expect("it wakes");
-    two.wait(3, 0).expect("it returns at once: the word holds something else");
+    two.wait(3, 0, u64::MAX).expect("it returns at once: the word holds something else");
     let earlier = one.now();
     assert!(two.now() >= earlier, "one clock");
     let _ = std::fs::remove_dir_all(&dir);
@@ -195,7 +268,7 @@ fn a_wait_sleeps_until_another_process_wakes_it() {
     // Unwoken, it sleeps for as long as a wait is let sleep, a tenth of a second, and not much longer: a wait told
     // its timeout in another unit would sleep for ever or not at all.
     let began = Instant::now();
-    one.wait(2, 0).expect("it returns");
+    one.wait(2, 0, u64::MAX).expect("it returns");
     let slept = began.elapsed();
     assert!(slept >= Duration::from_millis(80), "it slept {slept:?}: it looked again, not slept");
     assert!(slept < Duration::from_secs(2), "it slept {slept:?}: past its timeout");
@@ -211,11 +284,19 @@ fn a_wait_sleeps_until_another_process_wakes_it() {
             waker.wake(word).expect("it wakes");
         });
         let began = Instant::now();
-        one.wait(word, 0).expect("it returns");
+        one.wait(word, 0, u64::MAX).expect("it returns");
         fastest = fastest.min(began.elapsed());
         woke.join().expect("it woke");
     }
     assert!(fastest < Duration::from_millis(40), "woken, the fastest of five slept {fastest:?}");
+    // Given less than its tenth of a second, unwoken, it sleeps that long and not the tenth; given none, not at all.
+    let began = Instant::now();
+    one.wait(2, 0, 20).expect("it returns");
+    let slept = began.elapsed();
+    assert!(slept >= Duration::from_millis(15) && slept < Duration::from_millis(70), "given 20 ms it slept {slept:?}");
+    let began = Instant::now();
+    one.wait(2, 0, 0).expect("it returns");
+    assert!(began.elapsed() < Duration::from_millis(5), "given none it slept {:?}", began.elapsed());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

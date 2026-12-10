@@ -51,8 +51,35 @@
 //! dies (its file stays, and its slots are looked at until their leases run out; the word does not move for a
 //! death and need not), a recovery (it raises the generation, and a process that attaches again is a process
 //! attaching), a second writer process (each keeps its own listing and value, and the argument above is about one
-//! writer's own loads), the writer's own readers (it always looks at its own blocks), and a block of slots made
-//! during a look (`readers.rs`).
+//! writer's own loads), and the writer's own readers (it always looks at its own blocks).
+//!
+//! **Blocks are files of the model.** A process's reader slots are in blocks of its own lock file, made as its
+//! readers need them, and a writer that kept its listing has to know of every block, not only every process. The
+//! kernel takes each block to be one of the model's processes, named by its process's attach. Making a block is the
+//! model's MakeFile and then Add. A process's own lock file with no block in it has no slot for a writer to look at,
+//! so the kernel adds nothing as a process attaches: its first block, made by its first reader, is its attach. A
+//! real listing (`System::others`, then each process's blocks asked for from the first until there is none) is the
+//! model's ListOne over each block in turn, so a block made after the scan passed it is not found, as a file made
+//! after ListOne passed it is not. A process going is its blocks going, one after another. So every run of the
+//! kernel's is a run of the model, and a block made and not added for is `added_at_every_attach: false`'s break.
+//! That holds on three things the model does not check, each held by the kernel and its tests:
+//!
+//! 1. A process's blocks are made only by that process, in order from the first, and none goes but all of them with
+//!    its own lock file: so "from the first until there is none" finds every block made before the scan passed
+//!    it, with no hole to stop it early. `System::slots` makes a block only for the process that asks for its own,
+//!    and `Hold::begin_read` asks for its own from the first; `System::forget` deletes the file, which holds them all.
+//! 2. Make, then add, then mark, where every block is made: `Hold::begin_read`, as it asks for one past the last it
+//!    has, the first included. A process that dies between the make and the add leaves a block no slot of which is
+//!    marked. What the kernel needs of the order is less than the model's rule: the add before the reader loads the
+//!    root word. A kernel reader reads the root the root word names once its slot holds, never older than what it
+//!    holds, so a reader that marked before the add but loads the root after it is safe: a writer that missed its
+//!    slot reuses only pages older than any root the reader can then load. The kernel keeps the model's order all the
+//!    same. Held by `kernel/tests/membership.rs`: a block made as the writer's listing passed it, and a reader that
+//!    starts in a new block while writes run between its load of the root word and its read of that root, which
+//!    fails where the add is moved past that load.
+//! 3. A name is never used again: a kept mapping of a gone process's block never reaches another process's slots.
+//!    It is `System::me`'s contract, a number no other process of the database has or ever had, which names the
+//!    process's own lock file; so it holds whatever order a forget and a new file come in.
 
 use crate::explore::{Parted, Whole};
 

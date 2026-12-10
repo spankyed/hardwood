@@ -139,7 +139,7 @@ fn hear(dir: &Path) -> Result<(), String> {
     let knew = hold.lock_file().committed();
     say("ready");
     told()?;
-    hold.wait_for(knew).map_err(kernel)?;
+    hold.wait_for(knew, u64::MAX).map_err(kernel)?;
     say("heard");
     Ok(())
 }

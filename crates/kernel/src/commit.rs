@@ -268,7 +268,9 @@ impl Loading {
 /// One process's hold on a database for writing: its system, the lock file, its journal and its tree.
 pub struct Hold<S: System> {
     system: S,
-    lock: LockFile<S::Shared>,
+    /// The lock file's words, mapped once: this hold's readers share them, so a snapshot maps none
+    /// (`cost.snapshot-opens-nothing`).
+    lock: Rc<LockFile<S::Shared>>,
     journal: Journal<S::File>,
     tree: Db<S::File>,
     /// The session's epoch, whose numbers this process's commits take.
@@ -278,6 +280,14 @@ pub struct Hold<S: System> {
     lease: u64,
     /// How many blocks of reader slots this process has made.
     blocks: u32,
+    /// What this process's writer has of its own blocks of reader slots, in order: as many as it has made, once it
+    /// has looked or read since it made them. A reader shares the block its slot is in, so a snapshot after the
+    /// first that uses a block maps nothing (`cost.snapshot-opens-nothing`). They are the process's own file's,
+    /// which it holds its own lock on for as long as this hold is: a recovery it lives through leaves them.
+    own: Vec<Rc<S::Shared>>,
+    /// What this process's writer last listed of the others' blocks of reader slots, and the membership word as it
+    /// loaded it before the listing: while the word stands, the blocks there are (`readers::list`).
+    listed: Option<(u64, Vec<S::Shared>)>,
     /// How many segments behind its tail the journal is kept for the feed's consumers, at most.
     feed_cap: u64,
     /// The newest commit a page of which may have been written before this process opened its descriptor of the data
@@ -344,12 +354,14 @@ impl<S: System> Hold<S> {
         let attached = lock.generation().number;
         let mut hold = Hold {
             system,
-            lock,
+            lock: Rc::new(lock),
             journal,
             tree,
             epoch,
             lease: LEASE,
             blocks: 0,
+            own: Vec::new(),
+            listed: None,
             feed_cap: FEED_CAP,
             oldest_reader: None,
             opened_after,
@@ -564,12 +576,12 @@ impl<S: System> Hold<S> {
     pub fn open(mut system: S, database: Database, segment: u64) -> Result<Hold<S>, Error> {
         system.lock(Lock::Recovery, How::Exclusive, true)?;
         let parts =
-            Self::syncs_as_made(&mut system).and_then(|()| Self::anybody(&mut system)).and_then(
-                |anybody| match anybody {
+            Self::syncs_as_made(&mut system).and_then(|()| Self::anybody(&mut system, database)).and_then(|anybody| {
+                match anybody {
                     true => Self::joined(&mut system, database, segment, 1).map(|parts| (parts, None)),
                     false => Self::recovered(&mut system, database, segment),
-                },
-            );
+                }
+            });
         let ((lock, journal, tree, epoch, opened_after), restored) = match parts {
             Ok(parts) => parts,
             Err(refused) => {
@@ -585,12 +597,14 @@ impl<S: System> Hold<S> {
         let attached = lock.generation().number;
         let mut hold = Hold {
             system,
-            lock,
+            lock: Rc::new(lock),
             journal,
             tree,
             epoch,
             lease: LEASE,
             blocks: 0,
+            own: Vec::new(),
+            listed: None,
             feed_cap: FEED_CAP,
             oldest_reader: None,
             opened_after,
@@ -606,9 +620,12 @@ impl<S: System> Hold<S> {
                 Ok(()) => return Ok(hold),
                 Err(Error::Expired) => {
                     let generation = hold.lock.generation().number;
-                    (hold.lock, hold.journal, hold.tree, hold.epoch, hold.opened_after) =
+                    let lock;
+                    (lock, hold.journal, hold.tree, hold.epoch, hold.opened_after) =
                         Self::joined(&mut hold.system, database, segment, 1)?;
+                    hold.lock = Rc::new(lock);
                     hold.attached = generation;
+                    hold.listed = None;
                 }
                 // Recovered by this process, or by another as it waited: which is asked again.
                 Err(_) => match hold.recover() {
@@ -628,12 +645,20 @@ impl<S: System> Hold<S> {
 
     /// Whether any other process has the database open: one whose own lock, tried shared and without waiting, is
     /// refused. One whose lock is given is gone, and its file is tidied away.
-    fn anybody(system: &mut S) -> Result<bool, Error> {
+    ///
+    /// A file tidied away is added for in the membership word, if the memory is laid out: a writer that kept the gone
+    /// process's blocks lists again, and keeps them no more, so a kept slot in them holds nothing back from then.
+    /// Added for at once, and not by this process's attach, which an open that fails after this does not reach.
+    fn anybody(system: &mut S, database: Database) -> Result<bool, Error> {
+        let lock = LockFile::new(system.shared(LockFile::<S::Shared>::WORDS)?);
         let mut anybody = false;
         for other in system.others()? {
             if system.lock(Lock::Of(other), How::Shared, false)? {
                 // Its file is deleted while its lock is held, as the system asks, and the lock let go after.
                 system.forget(other)?;
+                if lock.is_laid_out_for(database) {
+                    lock.join_members();
+                }
                 system.unlock(Lock::Of(other))?;
             } else {
                 anybody = true;
@@ -654,12 +679,14 @@ impl<S: System> Hold<S> {
         let attached = lock.generation().number;
         Ok(Hold {
             system,
-            lock,
+            lock: Rc::new(lock),
             journal,
             tree,
             epoch,
             lease: LEASE,
             blocks: 0,
+            own: Vec::new(),
+            listed: None,
             feed_cap: FEED_CAP,
             oldest_reader: None,
             opened_after,
@@ -805,6 +832,7 @@ impl<S: System> Hold<S> {
         }
         self.lock.recovered(generation);
         self.attached = generation.number + 1;
+        self.listed = None;
         Ok(seq)
     }
 
@@ -1086,14 +1114,17 @@ impl<S: System> Hold<S> {
         Ok(held.then_some(changes))
     }
 
-    /// Sleep until a commit after `after` is published, by any process, and say the committed number then. It
-    /// sleeps on the wake word, which every commit bumps after storing its number: the word is loaded before the
-    /// number, so a commit published after the load of the number changes the word, and the sleep ends.
+    /// Sleep until a commit after `after` is published, by any process, and say the committed number then; or
+    /// until `within` milliseconds have gone by on the system's clock, and say nothing. It sleeps on the wake word,
+    /// which every commit bumps after storing its number: the word is loaded before the number, so a commit
+    /// published after the load of the number changes the word, and the sleep ends. A commit there is is said
+    /// whatever the time: one published as the time runs out is not missed for it.
     ///
     /// # Errors
     ///
     /// [`Error::Poisoned`] and [`Error::Expired`], as a read is refused, and what the system refuses.
-    pub fn wait_for(&mut self, after: Seq) -> Result<Seq, Error> {
+    pub fn wait_for(&mut self, after: Seq, within: u64) -> Result<Option<Seq>, Error> {
+        let until = self.system.now().saturating_add(within);
         loop {
             let generation = self.lock.generation();
             if generation.poisoned {
@@ -1105,9 +1136,13 @@ impl<S: System> Hold<S> {
             let wake = self.lock.wake();
             let committed = self.lock.committed();
             if committed != after {
-                return Ok(committed);
+                return Ok(Some(committed));
             }
-            self.system.wait(WAKE, wake)?;
+            let left = until.saturating_sub(self.system.now());
+            if left == 0 {
+                return Ok(None);
+            }
+            self.system.wait(WAKE, wake, left)?;
         }
     }
 
@@ -1410,9 +1445,25 @@ impl<S: System> Hold<S> {
     /// One look is for one commit, `newest` being the newest published, its root and its number stored: a reader that
     /// starts after the look holds that or a newer one, so what `newest` does not use is free to the commit, and what
     /// the commit stops using is not free to another before another look.
+    ///
+    /// While the membership word is as it was when this process last listed the others, it looks at the blocks it
+    /// listed then and asks the system nothing (`readers::list`). A listing is kept with the word as loaded before it.
     fn look(&mut self, newest: Seq) -> Result<(), Error> {
         let now = self.system.now();
-        let readers = readers::look(&mut self.system, self.blocks, newest, now, self.lease)?;
+        let members = self.lock.members();
+        let others = match self.listed.take() {
+            Some((value, blocks)) if value == members => blocks,
+            _ => readers::list(&mut self.system)?,
+        };
+        let me = self.system.me();
+        // Its own, made by its readers since it last looked.
+        for block in self.own.len() as u32..self.blocks {
+            let slots = self.system.slots(me, block, readers::WORDS)?.expect("a process's own block is made");
+            self.own.push(Rc::new(slots));
+        }
+        let own = self.own.iter().map(Rc::as_ref);
+        let readers = readers::look_through(others.iter().chain(own), newest, now, self.lease);
+        self.listed = Some((members, others));
         self.oldest_reader = readers;
         let checkpoint = held_checkpoint(self.lock.checkpoints())
             .or_else(|| Some(self.lock.first_noted()).filter(|first| *first != Seq::NONE));
@@ -1770,8 +1821,23 @@ impl<S: System> Hold<S> {
         let me = self.system.me();
         let (slots, at) = 'found: {
             for block in 0.. {
-                let slots = self.system.slots(me, block, readers::WORDS)?.expect("a process's own block is made");
-                self.blocks = self.blocks.max(block + 1);
+                // A block this hold has mapped is not asked for again. One it has not is the next in order: its
+                // writer's look maps every one made, and a read maps the one it makes.
+                let slots = match self.own.get(block as usize) {
+                    Some(slots) => Rc::clone(slots),
+                    None => {
+                        let made = self.system.slots(me, block, readers::WORDS)?;
+                        let slots = Rc::new(made.expect("a process's own block is made"));
+                        debug_assert_eq!(self.own.len(), block as usize, "blocks are mapped in order");
+                        self.own.push(Rc::clone(&slots));
+                        slots
+                    }
+                };
+                if block >= self.blocks {
+                    // Made, and added for before a slot in it is marked: a writer that kept its listing lists again.
+                    self.lock.join_members();
+                    self.blocks = block + 1;
+                }
                 if let Some(at) = (0..readers::SLOTS).find(|at| slots.load(2 * at) == 0) {
                     break 'found (slots, at);
                 }
@@ -1780,11 +1846,11 @@ impl<S: System> Hold<S> {
         };
         let held = loop {
             let now = if kept { readers::KEPT } else { self.system.now() };
-            if let Started::Holding(held) = readers::start(&slots, at, now, || self.lock.committed()) {
+            if let Started::Holding(held) = readers::start(&*slots, at, now, || self.lock.committed()) {
                 break held;
             }
         };
-        let lock = LockFile::new(self.system.shared(LockFile::<S::Shared>::WORDS)?);
+        let lock = Rc::clone(&self.lock);
         let root = self.lock.root();
         let mut reader = Reader { slots, at, lock, generation: self.attached, held, seq: held, db: None };
         let store = match &self.reading {
@@ -2353,9 +2419,9 @@ fn changed_by_stamps<F: File>(tree: &mut Db<F>, read: &tracked::Ranges, since: S
 /// ends by checking that the slot still holds it and the session is the one it attached under. It ends when it is
 /// dropped, which empties the slot.
 pub struct Reader<S: System> {
-    slots: S::Shared,
+    slots: Rc<S::Shared>,
     at: usize,
-    lock: LockFile<S::Shared>,
+    lock: Rc<LockFile<S::Shared>>,
     generation: u64,
     /// What the slot holds.
     held: Seq,

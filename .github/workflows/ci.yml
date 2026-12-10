@@ -11,7 +11,8 @@ name: ci
 #   check until the paths below are widened with it. What they compute is then the same on every system, and
 #   changes only with the paths that run them.
 #
-# A push to master runs the whole check on three systems, the models with it.
+# A push to master runs the whole check on three systems, the models with it. The Ubuntu leg also builds sys's tests
+# for x86_64-unknown-linux-musl, so that a call musl does not link fails here.
 on:
   push:
     branches: [master]
@@ -86,6 +87,14 @@ jobs:
         run: cargo xtask check
       - if: needs.scope.outputs.documents != 'true' && needs.scope.outputs.models != 'whole'
         run: cargo xtask check --except-models
+      # That hardwood links for a musl target, on one system: a binary is built, since `cargo check` links nothing
+      # and a symbol musl's libc does not export (elmdb issue 337, renameat2) fails only at the link. sys's tests
+      # are binaries that reach every call of sys's into libc that the others do. The target carries its own C
+      # runtime and libc, and nothing here compiles C, so no musl package is installed.
+      - if: matrix.os == 'ubuntu-latest' && needs.scope.outputs.documents != 'true'
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo test --no-run -p hardwood-sys --target x86_64-unknown-linux-musl
 
   # Always reports, so the merge condition is one name more to read: green when the models' tests ran and passed,
   # or when they had nothing to run for, with why in its summary.
