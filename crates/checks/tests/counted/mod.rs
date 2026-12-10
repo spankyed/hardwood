@@ -1,30 +1,48 @@
-//! A process of the simulated machine whose every call is counted by its name, for the checks that hold a cost: what
-//! a step asks of the system, and that it does not grow with what it should not.
+//! A process of the simulated machine whose every call is counted, for the checks that hold a cost: what a step asks
+//! of the system, and that it does not grow with what it should not. Each call is counted by its name; and each call
+//! that is of a file, by what it does and the file it is of (`sync segment 3`, `write data`), apart, so that a check
+//! of the names alone does not see the reads and writes of the files.
+#![allow(dead_code, reason = "each check that includes it uses the part it counts by")]
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use hardwood_kernel::system::{Fault, How, Lock, System};
+use hardwood_kernel::system::{Fault, File, How, Lock, System};
 use hardwood_sim::machine::Process;
 
 /// How many times each call was asked, by its name.
 pub type Calls = Rc<RefCell<BTreeMap<&'static str, usize>>>;
 
-/// A process of the simulated machine whose every call is counted, by its name.
+/// How many times each call of a file, or of the directory's entries, was asked: by what it does and what it is of.
+pub type Of = Rc<RefCell<BTreeMap<String, u64>>>;
+
+/// A process of the simulated machine whose every call is counted.
 pub struct Counted {
     process: Process,
     calls: Calls,
+    of: Of,
 }
 
 impl Counted {
     pub fn new(process: Process) -> (Counted, Calls) {
-        let calls = Calls::default();
-        (Counted { process, calls: calls.clone() }, calls)
+        let (counted, calls, _) = Counted::by_file(process);
+        (counted, calls)
+    }
+
+    /// The same, with the counts of the calls of each file.
+    pub fn by_file(process: Process) -> (Counted, Calls, Of) {
+        let (calls, of) = (Calls::default(), Of::default());
+        (Counted { process, calls: calls.clone(), of: of.clone() }, calls, of)
     }
 
     fn ask(&self, call: &'static str) {
         *self.calls.borrow_mut().entry(call).or_default() += 1;
+    }
+
+    fn of(&self, file: <Process as System>::File, name: String) -> Counting {
+        Counting { file, name, of: Rc::clone(&self.of) }
     }
 }
 
@@ -35,13 +53,65 @@ pub fn taken(calls: &Calls) -> Vec<(&'static str, usize)> {
     taken
 }
 
+fn ask_of(of: &Of, call: String) {
+    *of.borrow_mut().entry(call).or_default() += 1;
+}
+
+/// A file of a counted process: the data file, or a segment by its number.
+pub struct Counting {
+    file: <Process as System>::File,
+    name: String,
+    of: Of,
+}
+
+impl File for Counting {
+    fn len(&self) -> u64 {
+        self.file.len()
+    }
+    fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+        ask_of(&self.of, format!("read {}", self.name));
+        self.file.copy_out(at, into)
+    }
+    fn compare(&self, at: u64, len: usize, with: &[u8]) -> Result<Ordering, Fault> {
+        ask_of(&self.of, format!("read {}", self.name));
+        self.file.compare(at, len, with)
+    }
+    fn crc32c(&self, before: u32, input: &[u8]) -> u32 {
+        self.file.crc32c(before, input)
+    }
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+        ask_of(&self.of, format!("write {}", self.name));
+        self.file.write(at, bytes)
+    }
+    fn grow(&mut self, len: u64) -> Result<(), Fault> {
+        ask_of(&self.of, format!("grow {}", self.name));
+        self.file.grow(len)
+    }
+    fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
+        ask_of(&self.of, format!("punch {}", self.name));
+        self.file.punch(at, len)
+    }
+    fn cut(&mut self, len: u64) -> Result<(), Fault> {
+        ask_of(&self.of, format!("cut {}", self.name));
+        self.file.cut(len)
+    }
+    fn sync(&mut self) -> Result<(), Fault> {
+        ask_of(&self.of, format!("sync {}", self.name));
+        self.file.sync()
+    }
+    fn syncs(&self) -> bool {
+        self.file.syncs()
+    }
+}
+
 impl System for Counted {
-    type File = <Process as System>::File;
+    type File = Counting;
     type Shared = <Process as System>::Shared;
 
     fn data(&mut self) -> Result<Self::File, Fault> {
         self.ask("data");
-        self.process.data()
+        let file = self.process.data()?;
+        Ok(self.of(file, "data".into()))
     }
     fn segments(&self) -> Result<Vec<u64>, Fault> {
         self.ask("segments");
@@ -49,14 +119,17 @@ impl System for Counted {
     }
     fn segment(&mut self, number: u64, make: bool) -> Result<Option<Self::File>, Fault> {
         self.ask("segment");
-        self.process.segment(number, make)
+        let file = self.process.segment(number, make)?;
+        Ok(file.map(|file| self.of(file, format!("segment {number}"))))
     }
     fn delete_segment(&mut self, number: u64) -> Result<(), Fault> {
         self.ask("delete_segment");
+        ask_of(&self.of, format!("delete segment {number}"));
         self.process.delete_segment(number)
     }
     fn sync_directory(&mut self) -> Result<(), Fault> {
         self.ask("sync_directory");
+        ask_of(&self.of, "sync directory".into());
         self.process.sync_directory()
     }
     fn shared(&mut self, words: usize) -> Result<Self::Shared, Fault> {
