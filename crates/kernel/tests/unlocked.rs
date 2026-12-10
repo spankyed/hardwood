@@ -12,9 +12,10 @@ use std::rc::Rc;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold, Unlocked};
 use hardwood_kernel::journal::LEAST;
+use hardwood_kernel::store;
 use hardwood_kernel::system::{Fault, File, How, Lock, System};
 use hardwood_kernel::tree::{self, At};
-use hardwood_sim::machine::{Machine, Process};
+use hardwood_sim::machine::{Machine, Name, Process};
 
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
@@ -232,5 +233,72 @@ fn a_read_is_answered_while_its_checkpoint_is_the_newest_or_the_one_before_and_e
     let mut all = expected(40);
     all.extend([(key(40), b"more".to_vec()), (key(41), b"more".to_vec())]);
     assert_eq!(read_all(&mut again), Ok(all));
+    assert_eq!(*asked.borrow(), BTreeMap::new());
+}
+
+/// Bytes over every page of the data file but its first from `pages` on, written by a process of the machine's.
+fn written_wrong(machine: &Machine, pages: impl Iterator<Item = u64>) {
+    let mut data = machine.process().data().expect("it is there");
+    for page in pages.filter(|page| *page > 0) {
+        data.write(page * u64::from(PAGE), &[0xA5; PAGE as usize]).expect("it is written");
+    }
+}
+
+fn pages_of(machine: &Machine) -> Vec<Vec<u8>> {
+    let bytes = machine.bytes(Name::Data).expect("there is a data file");
+    bytes.chunks(PAGE as usize).map(<[u8]>::to_vec).collect()
+}
+
+#[test]
+fn a_page_written_wrong_under_a_checkpoint_still_the_newest_is_damage_and_not_expiry() {
+    // More leaves than a store keeps, so that a read after the open reads pages from the file again.
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    for n in 0..2_000u32 {
+        hold.transact(|db| db.put(b"t", &key(n), &[7; 900])).expect("it is committed");
+    }
+    assert!(hold.checkpoint().expect("it is taken").is_some());
+    hold.sync().expect("it syncs");
+    let (mounted, asked) = Mounted::new(&machine);
+    let mut unlocked = Unlocked::open(mounted, WHICH, LEAST).expect("it opens");
+    let pages = pages_of(&machine).len() as u64;
+    written_wrong(&machine, 0..pages);
+    let read = read_all(&mut unlocked);
+    assert!(
+        matches!(
+            read,
+            Err(Error::Tree(tree::Error::Store(store::Error::Damaged { .. } | store::Error::NotTheChild { .. })))
+        ),
+        "its checkpoint is the newest, so a page not what its parent names is damage: {read:?}"
+    );
+    assert_eq!(*asked.borrow(), BTreeMap::new());
+    drop(hold);
+}
+
+#[test]
+fn an_open_whose_newest_checkpoint_does_not_verify_stands_on_the_one_before_and_replays_past_it() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    for n in 0..20 {
+        hold.transact(|db| db.put(b"t", &key(n), &n.to_le_bytes())).expect("it is committed");
+    }
+    let before = hold.checkpoint().expect("it is taken").expect("of a commit");
+    let then = pages_of(&machine);
+    for n in 20..40 {
+        hold.transact(|db| db.put(b"t", &key(n), &n.to_le_bytes())).expect("it is committed");
+    }
+    let newest = hold.checkpoint().expect("it is taken").expect("of a commit");
+    hold.sync().expect("it syncs");
+    machine.restart(7);
+    drop(hold);
+    // Every page written since the checkpoint before, which the newest's tree has and the one before's does not.
+    let now = pages_of(&machine);
+    let since = (0..now.len()).filter(|at| then.get(*at) != Some(&now[*at])).map(|at| at as u64);
+    written_wrong(&machine, since);
+    let (mounted, asked) = Mounted::new(&machine);
+    let mut unlocked = Unlocked::open(mounted, WHICH, LEAST).expect("it opens");
+    assert_ne!(newest, before);
+    assert_eq!(unlocked.on(), before, "the newest's tree does not verify");
+    assert_eq!(read_all(&mut unlocked), Ok(expected(40)), "and every commit past the one before is replayed");
     assert_eq!(*asked.borrow(), BTreeMap::new());
 }
