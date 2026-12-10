@@ -347,3 +347,59 @@ fn a_run_that_goes_on_ends_at_its_bound() {
     assert!(said.contains("seed 0x3") && said.contains(&format!("passed {} turns", schedule::TURNS)), "{said}");
     assert!(said.contains("Ready at call"), "it says what the process was doing: {said}");
 }
+
+/// A process that dies holding a lock, and another that tries it, sleeping between tries on a word nobody wakes for
+/// as long as its bound: in some order a seed draws, the system lets the lock go after a try is refused and before the
+/// sleep, so that nothing wakes the sleeper but its bound. After a death the clock comes to it, and the sleeper takes
+/// the lock. Before, such a run ended as a finding, every process asleep (#341's check, seed 397, and the kernel's
+/// sync lock's tries, which sleep so for a holder that died).
+#[test]
+fn a_sleep_after_a_death_ends_by_its_bound() {
+    let mut by_the_bound = 0;
+    for seed in 0..200 {
+        let machine = Machine::new();
+        let holder: Part = Box::new(|process: &mut Process| {
+            if process.lock(Lock::Writer, How::Exclusive, false) == Ok(true) {
+                // It dies at its next call, holding the lock.
+                let _ = process.data();
+            }
+        });
+        let trier: Part = Box::new(|process: &mut Process| {
+            let words = process.shared(1).expect("made");
+            for _ in 0..1_000 {
+                if process.lock(Lock::Writer, How::Exclusive, false) == Ok(true) {
+                    return;
+                }
+                process.wait(0, words.load(0), 100).expect("waited");
+            }
+            panic!("the lock was never given");
+        });
+        let outcome = schedule::run(&machine, seed, Deaths::At { nth: 0, call: 1 }, vec![holder, trier]);
+        assert!(outcome.finding.is_none(), "seed {seed}: {:?}", outcome.finding);
+        assert!(!outcome.ended.values().any(|ended| *ended == Ended::Asleep), "seed {seed}: {:?}", outcome.ended);
+        by_the_bound += outcome.bounds;
+    }
+    assert!(by_the_bound > 0, "no seed let the lock go between a refused try and the sleep");
+    eprintln!("schedule: {by_the_bound} sleeps after a death ended by their bound, of 200 seeds");
+}
+
+/// With no death, a process asleep with nothing to wake it but its wait's bound is a wake lost, and found, unless the
+/// clock happens to move past the bound first, as it does now and then: the bound is never sought.
+#[test]
+fn a_sleep_only_its_bound_would_end_is_found_where_nobody_died() {
+    let mut found = 0;
+    for seed in 0..64 {
+        let machine = Machine::new();
+        let sleeper: Part = Box::new(|process: &mut Process| {
+            let words = process.shared(1).expect("made");
+            process.wait(0, words.load(0), 100).expect("waited");
+        });
+        let outcome = schedule::run(&machine, seed, Deaths::None, vec![sleeper]);
+        assert_eq!(outcome.bounds, 0, "seed {seed}: the clock was brought to a bound with nobody dead");
+        if let Some(finding) = &outcome.finding {
+            assert!(finding.contains("nothing that runs could wake them"), "{finding}");
+            found += 1;
+        }
+    }
+    assert!(found > 32, "the sleep was found in only {found} of 64 seeds");
+}
