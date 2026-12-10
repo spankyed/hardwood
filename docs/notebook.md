@@ -546,3 +546,11 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   would not have said is that the old commit's tests left two of track.md's three things unasked, a wake lost to the
   time and a thread that ends on a close. A wait's time is a bound, not a deadline: each system's wait is told at
   most its tenth of a second, and the time is looked at again on the system's clock each time it comes back.
+- **2026-12-10, the kernel's writer. Two lines a real clock never tells apart.** Planting on each comparison of D1's
+  times left two standing. The door made a wait again when the kernel came back before the door's time was up, which
+  the kernel's whole milliseconds allow by up to one; the system's sleep always ran past that, so no run reached the
+  second wait, and twenty-four waits a part of a millisecond past the tenth all passed without it. A wait that cannot
+  be reached is not held by the clock that would reach it. The door now gives the kernel one millisecond more, which an
+  argument shows enough and a test of the function that computes it pins, and makes the wait once. The other was a
+  system wait given none answering before it slept: the kernel answers a wait whose time is up without one, so no call
+  asks it, and the line is gone with the contract saying so.

@@ -710,9 +710,12 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     and a commit there is however little time is given. The kernel's `Hold::wait_for` takes the time in milliseconds
     of the system's clock, and the system's `wait` the most it may sleep, which each system's wait takes as its
     timeout where it is less than the tenth of a second it sleeps at most anyway (the futex, the wait on an address,
-    the named event) and the simulator as a time on its clock past which the wait is ready. The door rounds what is
-    left up to the millisecond and waits again if the kernel comes back before the time has gone by on its own
-    clock, so a wait answers none no sooner than it was told. `crates/hardwood/tests/door.rs`,
+    the named event) and the simulator as a time on its clock past which the wait is ready. The kernel's clock is read
+    in whole milliseconds rounded down, so its time can run out up to one sooner than the caller's: the door rounds
+    what is left up and gives one more, so a wait answers none no sooner than it was told and is made once. Hand
+    plants on each comparison of a time were each failed by a test, but two whose lines no test can tell from their
+    absence on a real clock, and those lines are gone: a wait made again when the kernel came back first, which the
+    system's sleep always outlasted, and a system wait given none answering at once, which the kernel never asks. `crates/hardwood/tests/door.rs`,
     `crates/kernel/tests/commit.rs` (under the schedule, every order of sixteen seeds), `crates/sys/tests/directory.rs`
     and `crates/sim/tests/machine.rs` hold it; a wait whose time ran out as a commit was made loses no commit, the
     next answering it at once (`commit.rs`, thirty-two orders, both outcomes reached), and a thread blocked in a wait
