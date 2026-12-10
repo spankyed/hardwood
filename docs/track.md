@@ -97,7 +97,9 @@ Every piece below is worked the same way. Do the steps in order and do not skip 
 7. **`cargo xtask check` passes in CI.** Mutant runs, Miri, the whole test run and every reading run there and not
    on a shared machine. On a shared machine a run is short and bounded, and the others are told before it starts.
    Before a push, on the machine: the changed crates' tests, the formatter, clippy and `cargo xtask claims
-   --check`. Nobody reads a head, dispatches its mutants or merges it until its CI is green.
+   --check`, and `actionlint` where anything under `.github` changed: a workflow that does not parse runs no
+   check, and a head with no checks is not green (#291). Nobody reads a head, dispatches its mutants or merges
+   it until its CI is green.
 8. **The same change updates the documents**: design.md where the design now says something else, plan.md's
    [Owed](plan.md#owed) entry for the piece taken out or cut down, a row in plan.md's Decisions where something was
    decided, the ledger if a claim was added or reworded, and this file. Where `docs/notebook.md` is in the tree,
@@ -934,10 +936,11 @@ landing. A new request gets a row here in the pull request that answers it.
 | Issue | What is asked | Where it is | Whose |
 | --- | --- | --- | --- |
 | #263 | An open of a directory mounted read-only | [D2](#d2-an-open-that-writes-nothing), the second way | The kernel's writer |
-| #204 | What an open restored; a restore of many trees | [E1](#e1-what-is-left-of-204) | The kernel's writer |
+| #204 | What an open restored; a restore of many trees | [E1](#e1-what-is-left-of-204): closed, by the tests named on the issue and the reading of #319 | The kernel's writer |
 | #275 | Larger branch pages, before the format is fixed | [E2](#e2-what-a-larger-page-buys) | The measurer reads; the owner decides |
 | #274 | Reads that hand a closure the bytes | [E3](#e3-reads-by-closure), with R7 to R9 | The read path's writer |
 | #273 | Many sorted keys in one descent | [E4](#e4-many-sorted-keys-in-one-descent), after R8 | The read path's writer |
+| #318 | A live process found gone on a filesystem where a link is a node of its own | #323: the own file named by a rename that never replaces. Closed once a run over such a filesystem shows it, elmdb's job or one here | The kernel's writer |
 
 ### E1. What is left of #204
 
@@ -957,6 +960,13 @@ path asks besides") says both are built. Neither is closed until what elmdb said
 
 The issue is then answered with which test holds which, and closed. The simulation `Db::restored` does not
 have is [After the speed work](#after-the-speed-work)'s third item and stays there.
+
+**Read, #319.** On Linux and on macOS, to the byte the same: 100 trees in one write, the largest of 2.3 million
+rows, a data file of 388 MB. The heap held 18.85 MB at the most past what it held before the write, at the
+largest tree's last rows, 4.9% of the file, and all of it is let go when the load is sealed. It rises by
+doublings of the list of leaves (2.2, 5.6, 10.0, 18.9 MB), so a tree of this size reads at 10 or at 19 by where
+the doubling falls. 1.1 MB stays through the write, the pages it keeps, the same after fifty trees as after a
+hundred.
 
 ### E2. What a larger page buys
 
@@ -1047,7 +1057,8 @@ In this order.
 
 1. Stage 5's gate: `tree.matches-lmdb` on Windows, the claims of [The bounds](#the-bounds), then a whole
    run started by hand at the commit that holds the gate.
-2. The vacuum (#194) with its plants (#210), and the plan for a snapshot's cost (#195).
+2. The vacuum (#194) with its plants (#210). The plan for a snapshot's cost (#195) is closed: R1, R4 and R2
+   (#251) are what it planned.
 3. Restore while open (`use.restore-while-open`): `Db::restored` has no simulation, and #214's checks of the
    restore's design are owed.
 4. The staged joiner's invariant, written down; `replay.spares-staged-extents`, which nothing holds yet.

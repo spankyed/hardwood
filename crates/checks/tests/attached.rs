@@ -83,7 +83,7 @@ impl Watcher for Times {
         let now = log.now;
         match call {
             Call::Read => self.pages.borrow_mut().push(now),
-            Call::Store => self.stores.borrow_mut().push(now),
+            Call::Store | Call::Add => self.stores.borrow_mut().push(now),
             // What a recovery has its hands on it has from when it took this, not from one another got to first.
             Call::Lock(Lock::Recovery, _) => {
                 self.recovery_lock.set(now);
@@ -91,7 +91,7 @@ impl Watcher for Times {
             }
             _ => {}
         }
-        if matches!(call, Call::Lock(Lock::Writer, _) | Call::Store | Call::Write | Call::Punch | Call::Cut)
+        if matches!(call, Call::Lock(Lock::Writer, _) | Call::Store | Call::Add | Call::Write | Call::Punch | Call::Cut)
             && self.hands_on.get() == 0
         {
             self.hands_on.set(now);
@@ -566,14 +566,14 @@ fn a_checkpointer_that_stalls_or_dies_at_any_call_keeps_no_other_from_checkpoint
 
 // ---- Holders of what a writer would reuse.
 
-/// How many writes a process has made.
+/// How many pages of the data file a process has written: by bytes, since a run of pages is one call.
 #[derive(Default)]
 struct Pages(Cell<u64>);
 
 impl Watcher for Pages {
-    fn before(&self, call: Call) {
-        if call == Call::Write {
-            self.0.set(self.0.get() + 1);
+    fn writes(&self, data: bool, len: usize) {
+        if data {
+            self.0.set(self.0.get() + (len as u64).div_ceil(u64::from(PAGE)));
         }
     }
 }
