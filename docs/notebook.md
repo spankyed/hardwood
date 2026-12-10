@@ -97,6 +97,17 @@ whoever writes this up.
   longer than a cell holds, as `Hold::sealed` already asked, and the rest is refused at the commit as too large
   (`long.rs`, at 4,096- and 8,192-byte pages, each side of where a cell ends).
 
+- **2026-12-10, the kernel's writer. A check that read the whole journal to say two numbers.** D2's read-only open
+  checked, after each read, that its checkpoint was still the newest or the one before, by reading the journal again
+  from the oldest segment kept and decoding every operation in it. D2b keeps what the open read and reads on from
+  where it ended. Two things can make that reading wrong where the old one was not. A writer whose machine lost
+  power writes over what it had not synced, which the reader read: so the record that ended the reading is read
+  again first, and its chain hash, over every byte before it, says the journal up to there is as it was. And a trim
+  can delete segments the reading on comes to: only a trim deletes one, and one past where the open read is trimmed
+  only once a checkpoint committed since is held before the newest, so the read expired. A mutant that checked only
+  that a record was where the last began survived the first crafted rewrite, whose new record began elsewhere; the
+  rewrite was made to put a whole record there.
+
 ## What a check caught
 
 For the kernel's writer and the reviewer to fill from their own work: a defect a model found before the code
