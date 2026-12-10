@@ -506,6 +506,24 @@ fn a_file_that_cannot_be_forgotten_yet_is_left_and_a_directory_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What an opener tidies by the name of a forgotten process's file that could not be removed, and that is a directory,
+/// which no process's file is: on Linux, where removing a directory as a file says so, the open is refused; elsewhere
+/// the system refuses it for permission, as it does a file still kept, and it is left and the open goes on.
+#[test]
+fn a_directory_tidied_by_a_forgotten_file_s_name_is_refused_on_linux_and_left_elsewhere() {
+    let dir = fresh("tidies");
+    std::fs::create_dir_all(dir.join("own-000000000000f00d.gone")).expect("made");
+    let opened = Directory::open(&dir);
+    if cfg!(target_os = "linux") {
+        assert!(opened.is_err(), "a directory is no process's file");
+    } else {
+        assert!(opened.is_ok(), "{:?}", opened.err());
+        assert!(dir.join("own-000000000000f00d.gone").exists(), "left");
+    }
+    drop(opened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A directory opened without sync puts nothing on the medium when it is asked to sync itself: asked once the
 /// directory is gone, it answers as though it had, where one that syncs opens the directory to sync it and is refused.
 #[cfg(unix)]
