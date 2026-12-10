@@ -1016,6 +1016,42 @@ when an answer is held. [not-building.md](not-building.md) has what would bring 
 to go with (2): how many syncs a second a real consumer asks for, since a drive flushed hundreds of times a
 second is the cost a wait of 3 ms does not show.
 
+### D3b. One sync at a time across processes
+
+*Protocol.* Writer: the kernel's, the model first. After D1 and the model are on master; its code is on
+`kernel/group-sync`.
+
+**What is wrong.** design.md said a sync lock guards group sync, and none was built. A process that waits for
+its commit to be durable syncs for itself, and one a sync in flight does not cover starts its own: from four
+processes that is a sync a commit, each waiting for the other three (D3 (2): 13 to 16 ms a commit and 228 to
+293 commits a second between the four, where one alone is 4 ms).
+
+**What to do.** The rules of `crates/models/src/group_sync.rs` (`durable.one-sync-at-a-time`), each a plant
+that breaks the model when it is taken out:
+
+1. A sync is begun only under a sync lock, the system's and the open's, let go as its holder dies.
+2. The lock is tried and never waited for in a call, with a look at the durable number between tries.
+3. Under the lock the durable number is looked at again, and nothing is synced if it has come to the commit.
+4. A sync notes every commit made as it begins, whoever made it.
+5. The durable number is raised once the sync has returned.
+6. The writer lock comes before the sync lock and never after.
+7. A checkpoint's syncs are under the sync lock, and its sync of the data file is nobody's waiter.
+
+**Read by the measurer, and what is still asked** (#332, on the model at debc023):
+
+- A. The process that lets the sync lock go to append again takes the writer lock: tried, as the model has it,
+  and not waited for in a call, or a waiter whose commit another's sync made durable sits behind every writer.
+- B. What a waiter does between tries is the wake word, bumped after the lock is let go, and a waiter woken
+  looks before it tries. A sleep between tries is lost at every handoff.
+- The checkpoint as the kernel has it, the data file synced with the writer lock let go, is read when the
+  model that has it is pushed.
+
+**What closes it.** The model on master with A in it. A count on the simulated system: four opens each
+committing and waiting, syncs made against commits answered, with two opens in one process among them and a
+checkpoint in the run. And the reading of D3 (2) again, with the time a commit waits and the longest wait
+beside the rate. Written before it is read: under two syncs a commit, 8 ms, and about four times the rate
+from four, 1,000 commits a second.
+
 ## What elmdb asks
 
 elmdb is what hardwood is for, and what it asks is an issue here. Each is closed one of two ways: landed, by the
