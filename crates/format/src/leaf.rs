@@ -373,6 +373,16 @@ impl<'p> Leaf<'p> {
         self.lies().is_ok() && prefix_of(self.prefix, ends, Limits::of(self.page.len())) == self.prefix
     }
 
+    /// How many bytes lie between its slots and its lowest cell, of a leaf whose cells lie as [`Leaf::whole`] holds
+    /// them to: what a cell and its slot may take. One look at each cell's lengths.
+    ///
+    /// # Errors
+    ///
+    /// What [`Leaf::whole`] refuses of where its cells lie.
+    pub fn room(&self) -> Result<usize, Malformed> {
+        Ok(self.lies()? - self.slots_end())
+    }
+
     fn slots_end(&self) -> usize {
         PREFIX + self.prefix + 2 * usize::from(self.header.entries)
     }

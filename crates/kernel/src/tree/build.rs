@@ -209,7 +209,7 @@ impl<F: File> Db<F> {
     pub(super) fn pages_of(node: &Node, had: &mut Had) {
         match node {
             Node::Page(child) => drop(had.kept.insert(child.page.get())),
-            Node::Leaf(_, from) => had.read.extend(from.pages.iter().map(|page| page.get())),
+            Node::Leaf(_, from) | Node::Laid(_, from) => had.read.extend(from.pages.iter().map(|page| page.get())),
             Node::Branch(entries, from) => {
                 had.read.extend(from.pages.iter().map(|page| page.get()));
                 entries.iter().for_each(|(_, child)| Self::pages_of(child, had));
@@ -241,6 +241,7 @@ impl<F: File> Db<F> {
                 }
             }
             Node::Page(child) => drop(had.kept.insert(child.page.get())),
+            Node::Laid(..) => self.reached(&node.clone().by_rows(), level, seq, had, live)?,
             Node::Leaf(rows, from) => {
                 had.read.extend(from.pages.iter().map(|page| page.get()));
                 for (_, value) in rows.iter() {
@@ -474,6 +475,65 @@ impl<F: File> Db<F> {
         Ok(written)
     }
 
+    /// Write a leaf held as bytes, which is one page: its bytes as they are, under the commit's stamp and sum, and
+    /// what its parent says of it. In a build with checks it is held to the path of rows: its rows are cut as one page
+    /// under its prefix, and laid by the writer as these bytes.
+    fn write_laid(
+        &mut self,
+        laid: &Laid,
+        fence: &[u8],
+        seq: Seq,
+        layout: Layout,
+        last: bool,
+    ) -> Result<Vec<(Bytes, Under)>, Error> {
+        if laid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = laid.rows();
+        if cfg!(debug_assertions) {
+            let size = self.store.page_size();
+            let cuts = leaf_cuts(rows.len(), |at| &rows[at], size, last);
+            assert_eq!(cuts, [(0, rows.len(), laid.leaf().prefix().len())], "a leaf held as bytes is a page of rows");
+            let again = Laid::lay(&rows, size).map(|again| again.written(seq, hardwood_format::hash::crc32c).0);
+            assert_eq!(
+                again.as_deref(),
+                Some(&laid.written(seq, hardwood_format::hash::crc32c).0[..]),
+                "the writer's bytes"
+            );
+        }
+        if self.plan.counting && !self.plan.whole {
+            #[cfg(debug_assertions)]
+            {
+                self.plan.nodes += 1;
+            }
+            return Ok(vec![(fence.to_vec(), Self::counted(self.place(1)?, seq))]);
+        }
+        let (mut hash, mut summary) = (0u128, Summary::NONE);
+        for (key, value) in &rows {
+            hash = hash.wrapping_add(value.lift(key));
+            if !self.plan.counting {
+                summary = summary.with(self.summary_of(layout, value)?);
+            }
+        }
+        let (page, checksum) = if self.plan.counting {
+            laid.written(seq, hardwood_format::hash::crc32c)
+        } else {
+            let file = self.store.file();
+            laid.written(seq, |before, input| file.crc32c(before, input))
+        };
+        debug_assert_eq!(page::checksum(&page), Ok(checksum), "a page is sealed with its sum");
+        let number = self.place(1)?;
+        #[cfg(debug_assertions)]
+        {
+            self.plan.nodes += 1;
+            self.plan.laid_out += 1;
+        }
+        self.out(number, page);
+        let count = rows.len() as u64;
+        let child = Child { page: number, checksum, stamp: seq, interval: seq, count, hash: hash.to_le_bytes() };
+        Ok(vec![(fence.to_vec(), Under { child, summary: summary.bytes(layout) })])
+    }
+
     /// What a page counted is to its parent: where it was placed, and that it holds something, as a page written does;
     /// and nothing else it would say of what it holds, which a count does not read. Its parent is counted by its
     /// separator alone.
@@ -602,6 +662,7 @@ impl<F: File> Db<F> {
         let (written, read) = match node {
             Node::Page(child) => return Ok(vec![(fence.to_vec(), *child)]),
             Node::Leaf(rows, read) => (self.write_leaves(rows, fence, seq, layout, last)?, read),
+            Node::Laid(laid, read) => (self.write_laid(laid, fence, seq, layout, last)?, read),
             Node::Branch(entries, read) => {
                 let below = self.write_below(entries, fence, seq, layout, last)?;
                 (if below.is_empty() { below } else { self.write_branches(&below, seq, layout, last)? }, read)
@@ -764,7 +825,7 @@ impl<F: File> Db<F> {
                         self.neighbours_read += 1;
                         self.load(child, level - 1)?
                     }
-                    node => node.clone(),
+                    node => node.clone().by_rows(),
                 };
             }
             let joined_last = last && from + 1 == entries.len();
@@ -790,6 +851,7 @@ impl<F: File> Db<F> {
             if cfg!(debug_assertions) {
                 let met = match &entries[into].1 {
                     Node::Leaf(rows, _) => rows.len(),
+                    Node::Laid(laid, _) => laid.len(),
                     Node::Branch(under, _) => written(under).count(),
                     Node::Page(_) => 0,
                 };
@@ -880,6 +942,10 @@ impl<F: File> Db<F> {
         let size = self.store.page_size();
         let cuts = match node {
             Node::Leaf(rows, _) => leaf_cuts(rows.len(), |at| &rows[at], size, last),
+            Node::Laid(laid, _) => {
+                let rows = laid.rows();
+                leaf_cuts(rows.len(), |at| &rows[at], size, last)
+            }
             Node::Branch(entries, _) => {
                 let keys = fenced(entries, fence);
                 branch_cuts(keys.len(), |at| keys[at], wide, size, last)

@@ -79,6 +79,7 @@ mod build;
 mod chain;
 mod changed;
 mod cuts;
+mod laid;
 mod load;
 mod read;
 mod verify;
@@ -88,6 +89,7 @@ use crate::store::{self, Access, Kept, Store};
 use crate::system::File;
 use crate::tracked::Ranges;
 use cuts::{branch_cuts, leaf_cuts};
+use laid::{Laid, Made};
 pub use load::{LOAD_EXTENT, Load};
 
 /// Bytes: a key, a value or a tree's name.
@@ -412,9 +414,22 @@ enum Node {
     Page(Under),
     /// Keys in order and what is under each, and what they were read from.
     Leaf(Rc<Vec<Row>>, Read),
+    /// A leaf a write changes, as the bytes the writer lays for its cells, and what it was read from (W5).
+    Laid(Laid, Read),
     /// Separators in order and the node each leads to, and what they were read from. The first is the branch's
     /// fence.
     Branch(Rc<Vec<(Bytes, Node)>>, Read),
+}
+
+impl Node {
+    /// A leaf held as bytes as the rows the path of rows holds; any other node as it is. Where a leaf's rows are
+    /// changed as a whole, by a cut of a range, a join or a weighing of two side by side, it is held so from then on.
+    fn by_rows(self) -> Node {
+        match self {
+            Node::Laid(laid, read) => Node::Leaf(Rc::new(laid.rows()), read),
+            node => node,
+        }
+    }
 }
 
 /// What a node in memory was read from: its pages, none if it was made in memory and more than one if nodes were
@@ -931,6 +946,7 @@ fn in_memory(node: &Node, page: usize) -> usize {
     match node {
         Node::Page(_) => 0,
         Node::Leaf(rows, _) => bytes_of(rows),
+        Node::Laid(laid, _) => laid.page().len(),
         Node::Branch(entries, _) => page + entries.iter().map(|(_, child)| in_memory(child, page)).sum::<usize>(),
     }
 }
@@ -951,6 +967,7 @@ fn values_held(node: &Node, held: &mut BTreeSet<u64>) {
                 }
             }
         }
+        Node::Laid(laid, _) => held.extend(laid.spills().map(|spill| spill.page.get())),
         Node::Branch(entries, _) => entries.iter().for_each(|(_, child)| values_held(child, held)),
     }
 }
@@ -967,6 +984,7 @@ fn holds_nothing(node: &Node) -> bool {
     match node {
         Node::Page(_) => false,
         Node::Leaf(rows, _) => rows.is_empty(),
+        Node::Laid(laid, _) => laid.is_empty(),
         Node::Branch(entries, _) => entries.iter().all(|(_, child)| holds_nothing(child)),
     }
 }
@@ -994,6 +1012,8 @@ fn weight(node: &Node, size: usize, wide: usize) -> usize {
             let cell = |(key, value): &Row| 7 + sizes(key, Some(value), prefix, limits);
             18 + prefix + rows.iter().map(cell).sum::<usize>()
         }
+        // The bytes the writer lays for its cells, as many as the page's but for the room left between.
+        Node::Laid(laid, _) => laid.weight(),
         Node::Branch(entries, _) => {
             // A branch of entries none of which is written is nothing: it is not small, and nothing beside it
             // is read to be joined to it.

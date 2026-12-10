@@ -33,10 +33,27 @@ impl<F: File> Db<F> {
         with: impl FnOnce(&mut Self, Option<&Value>) -> Result<Option<Value>, Error>,
     ) -> Result<bool, Error> {
         if let Node::Page(child) = node {
-            *node = self.load(child, level)?;
+            *node = self.load_as(child, level, true)?;
         }
         match node {
             Node::Page(_) => unreachable!("it was read into memory"),
+            Node::Laid(laid, read) => {
+                let found = laid.find(key);
+                let was = found.ok().map(|at| laid.value(at));
+                let value = with(self, was.as_ref())?;
+                // What is shared with a mark is copied where it is changed: the page, by its count of references.
+                if laid.change(key, found, value.as_ref()) == Made::ByRows {
+                    let mut rows = laid.rows();
+                    match (found, value) {
+                        (Ok(at), Some(value)) => rows[at].1 = value,
+                        (Ok(at), None) => drop(rows.remove(at)),
+                        (Err(at), Some(value)) => rows.insert(at, (key.to_vec(), value)),
+                        (Err(_), None) => {}
+                    }
+                    *node = Node::Leaf(Rc::new(rows), read.clone());
+                }
+                Ok(found.is_ok())
+            }
             Node::Leaf(rows, _) => {
                 let found = rows.binary_search_by(|(held, _)| held.as_slice().cmp(key));
                 let value = with(self, found.ok().map(|at| &rows[at].1))?;
@@ -162,8 +179,12 @@ impl<F: File> Db<F> {
         if let Node::Page(child) = node {
             *node = self.load(child, level)?;
         }
+        // A cut changes a leaf's rows as a whole.
+        if let Node::Laid(..) = node {
+            *node = node.clone().by_rows();
+        }
         match node {
-            Node::Page(_) => unreachable!("it was read into memory"),
+            Node::Page(_) | Node::Laid(..) => unreachable!("it was read into memory, as rows"),
             Node::Leaf(rows, _) => {
                 let before = rows.len();
                 let rows = Rc::make_mut(rows);
@@ -190,7 +211,7 @@ impl<F: File> Db<F> {
                             let seq = self.making();
                             match entries.get_mut(neighbour) {
                                 Some((_, Node::Page(under))) => under.child.interval = seq,
-                                Some((_, Node::Leaf(_, read) | Node::Branch(_, read))) => {
+                                Some((_, Node::Leaf(_, read) | Node::Laid(_, read) | Node::Branch(_, read))) => {
                                     read.interval = None;
                                     // A join's keys came to its last part if it is the one before, or to its first
                                     // if it is the one after: the others cover what they covered.

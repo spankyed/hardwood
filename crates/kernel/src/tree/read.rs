@@ -94,8 +94,35 @@ impl<F: File> Db<F> {
     /// The node a page is, read into memory. A page `level` levels above nothing is a leaf at one and a branch
     /// above that, or it is not the tree's.
     pub(super) fn load(&mut self, child: &Child, level: u8) -> Result<Node, Error> {
+        self.load_as(child, level, false)
+    }
+
+    /// [`Db::load`], of a node a write is to change: a leaf laid as the writer lays it, with no key that goes on
+    /// elsewhere, is held as its page's bytes (W5), after just what its rows are held to.
+    pub(super) fn load_as(&mut self, child: &Child, level: u8, changing: bool) -> Result<Node, Error> {
         let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
         match (page::Header::read(&bytes)?.kind, level) {
+            (Kind::Leaf, 1) if changing && Laid::of(Rc::clone(&bytes)).is_some() => {
+                let laid = Laid::of(bytes).expect("it was just looked at");
+                let leaf = laid.leaf();
+                let size = self.store.page_size() as u64;
+                for nth in 0..leaf.len() {
+                    let cell = leaf.cell(nth)?;
+                    if let Some(rest) = cell.value.rest {
+                        self.store.holds(rest.page, if rest.head { size } else { rest.len })?;
+                    }
+                    // Keys out of order are a page no writer writes: every key begins with the prefix, so the parts
+                    // here are in the order the keys are.
+                    if nth > 0 && leaf.cell(nth - 1)?.key.here >= cell.key.here {
+                        return Err(Error::NotTheTree(Malformed::Reserved));
+                    }
+                }
+                self.brought += laid.page().len();
+                if let Some(write) = self.write.as_mut().filter(|write| write.seq == child.stamp) {
+                    write.loaded.insert(child.page.get(), laid.spills().collect());
+                }
+                Ok(Node::Laid(laid, Read::of(child)))
+            }
             (Kind::Leaf, 1) => {
                 let leaf = Leaf::open(&bytes)?;
                 let mut rows = Vec::with_capacity(leaf.len());
@@ -160,6 +187,7 @@ impl<F: File> Db<F> {
                 let found = rows.binary_search_by(|(held, _)| held.as_slice().cmp(key)).ok();
                 found.map(|at| self.value(&rows[at].1)).transpose()
             }
+            Node::Laid(laid, _) => laid.find(key).ok().map(|at| self.value(&laid.value(at))).transpose(),
             Node::Branch(entries, _) if entries.is_empty() => Ok(None),
             Node::Branch(entries, _) => self.get_in(&entries[Self::under(entries, key)].1, level - 1, key),
         }
@@ -312,6 +340,7 @@ impl<F: File> Db<F> {
                 let node = self.load(child, level)?;
                 self.walk(&node, level, range, backward, each)
             }
+            Node::Laid(..) => self.walk(&node.clone().by_rows(), level, range, backward, each),
             Node::Leaf(rows, _) => {
                 for nth in 0..rows.len() {
                     let (key, value) = &rows[if backward { rows.len() - 1 - nth } else { nth }];
@@ -369,6 +398,7 @@ impl<F: File> Db<F> {
             Node::Leaf(rows, _) => {
                 Ok(rows.iter().filter(|(key, _)| after_start(range, key) && before_end(range, key)).count() as u64)
             }
+            Node::Laid(..) => self.count_in(&node.clone().by_rows(), level, range, low, high),
             Node::Branch(entries, _) => {
                 let mut count = 0;
                 for (at, (separator, child)) in entries.iter().enumerate() {
@@ -540,6 +570,7 @@ impl<F: File> Db<F> {
         match node {
             Node::Page(under) => under.count,
             Node::Leaf(rows, _) => rows.len() as u64,
+            Node::Laid(laid, _) => laid.len() as u64,
             Node::Branch(entries, _) => entries.iter().map(|(_, child)| Self::count_of(child)).sum(),
         }
     }
@@ -549,6 +580,7 @@ impl<F: File> Db<F> {
         match node {
             Node::Page(under) => u128::from_le_bytes(under.hash),
             Node::Leaf(rows, _) => rows.iter().fold(0, |hash, (key, value)| hash.wrapping_add(value.lift(key))),
+            Node::Laid(..) => Self::hash_of(&node.clone().by_rows()),
             Node::Branch(entries, _) => {
                 entries.iter().fold(0, |hash, (_, child)| hash.wrapping_add(Self::hash_of(child)))
             }
@@ -565,6 +597,10 @@ impl<F: File> Db<F> {
             }
             Node::Leaf(rows, _) => match usize::try_from(n).ok().and_then(|n| rows.get(n)) {
                 Some((key, value)) => Ok(Some((key.clone(), self.value(value)?))),
+                None => Ok(None),
+            },
+            Node::Laid(laid, _) => match usize::try_from(n).ok().filter(|n| *n < laid.len()) {
+                Some(n) => Ok(Some((laid.key(n), self.value(&laid.value(n))?))),
                 None => Ok(None),
             },
             Node::Branch(entries, _) => {
@@ -599,6 +635,7 @@ impl<F: File> Db<F> {
                 let node = self.load(under, level)?;
                 self.summary_in(&node, level, layout, range, low, high)
             }
+            Node::Laid(..) => self.summary_in(&node.clone().by_rows(), level, layout, range, low, high),
             Node::Leaf(rows, _) => {
                 let within = rows.iter().filter(|(key, _)| after_start(range, key) && before_end(range, key));
                 let mut summary = Summary::NONE;
