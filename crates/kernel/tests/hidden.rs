@@ -261,8 +261,12 @@ fn root(hold: &Hold<Process>) -> u64 {
 fn dies_checkpointing(machine: &Machine, hold: &Hold<Process>) {
     let tail = |hold: &Hold<Process>| hold.lock_file().words(hold.lock_file().state().in_use).tail;
     let before = tail(hold);
-    // Each that dies is one more whose slots the next looks at, so its calls are gone through faster than that.
-    for call in (0..).step_by(7) {
+    // Each that dies is one more whose slots the next looks at, so its calls are gone through faster than that: if
+    // a death cost the next more than the step, it would never reach its record, and that is a failure, not a wait.
+    // The most rounds any of this file's tests takes is 41.
+    const ROUNDS: u64 = 256;
+    for round in 0..ROUNDS {
+        let call = 7 * round;
         let part: Part = Box::new(|process: &mut Process| {
             let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
             hold.checkpoint().expect("a checkpoint");
@@ -279,6 +283,7 @@ fn dies_checkpointing(machine: &Machine, hold: &Hold<Process>) {
             return;
         }
     }
+    panic!("no checkpointer reached its record in {ROUNDS} rounds: each death costs the next more than the step");
 }
 
 /// Checkpointers die between their records and publishing them, and what they hold is written over; the first that is
