@@ -316,6 +316,15 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
   asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
   most it reaches, and each was shown to fail, naming that count, when held just under it.
+- **2026-12-10, the kernel's writer. A lock that a stopped holder kept.** D3b's sync lock made one sync at a time,
+  and with it a living process stopped while it held the lock kept every other from durability and from a
+  checkpoint. The kernel's tests ran another process between calls only where neither lock was held, so they could
+  not see it; the reviewer's attached.rs stops a checkpointer at each of its calls, and found it on Linux
+  (hardwood-performance's read of #350). Before D3b nothing a process held outside the writer lock kept anyone. A
+  waiter now gives up on the lock, not on durability, after a second of the clock with the durable number unmoved,
+  and syncs as every process did before. The model came first, with a holder stopped for ever and a raise and its
+  store as two steps, since a give-up makes two raisers. The claim that said one sync at a time was withdrawn, not
+  rewritten: with a give-up it is false, and what is claimed is what a give-up costs.
 - **2026-12-10, the kernel's writer. Two places a build reads back what it laid out.** W3 keeps each page a build
   lays out until the build is done and then writes each run in one call. The kernel's own tests found the two
   places where something is read from the file before then: a load, which wrote each leaf as it went, and a root

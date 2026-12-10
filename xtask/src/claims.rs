@@ -539,15 +539,38 @@ const CLAIMS: &[Claim] = &[
          segments.",
         &[by(5, Model), by(5, Sim)],
     ),
+    Claim {
+        id: "durable.one-sync-at-a-time",
+        says: "Across processes, opens of one process among them, at most one sync in flight, of the journal or a \
+               checkpoint's of the data file, is a living process's, and a commit waited for is answered in under two \
+               syncs of the journal that note commits however many processes wait, but for one more for each sync of a \
+               dead process's in flight as the wait began and each that dies syncing during it, a checkpoint's own \
+               syncs of the data file and of its record beside them; no waiter whose commit is durable is held in a \
+               call for a lock, nor are the writer and sync locks waited for in both orders; the durable number is \
+               never past what the medium holds, and no sync is begun that notes nothing past it.",
+        needs: &[by(5, Model), by(5, Sim)],
+        standing: Standing::Withdrawn(
+            "A living process stopped while it holds the sync lock, suspended, under a debugger, or in a sync that \
+             hangs, then kept every other from durability and from a checkpoint, against \
+             `checkpoint.stalled-blocks-none` (hardwood-performance, #350, attached.rs at 95dd27b). A process that \
+             finds the lock held for a bound of the clock, the durable number unmoved, now syncs without it, so a \
+             second living sync may be in flight. What is claimed instead is \
+             `durable.one-sync-at-a-time-past-a-stopped-holder`.",
+        ),
+        only: None,
+    },
     claim(
-        "durable.one-sync-at-a-time",
+        "durable.one-sync-at-a-time-past-a-stopped-holder",
         "Across processes, opens of one process among them, at most one sync in flight, of the journal or a \
-         checkpoint's of the data file, is a living process's, and a commit waited for is answered in under two syncs \
-         of the journal that note commits however many processes wait, but for one more for each sync of a dead \
-         process's in flight as the wait began and each that dies syncing during it, a checkpoint's own syncs of the \
-         data file and of its record beside them; no waiter whose commit is durable is held in a call for \
-         a lock, nor are the writer and sync locks waited for in both orders; the durable number is never past what \
-         the medium holds, and no sync is begun that notes nothing past it.",
+         checkpoint's of the data file, is a living process's that holds the sync lock; a sync is begun without it \
+         only by a process that found it held by another for a bound of the clock with the durable number unmoved, \
+         so that a holder stopped keeps nobody from durability or a checkpoint. A commit waited for is answered in \
+         under two syncs of the journal that note commits however many processes wait, but for one more for each \
+         sync in flight as the wait began of a dead process's or of one that gave up on the lock, and each that dies \
+         syncing during it, a checkpoint's own syncs of the data file and of its record beside them; no waiter whose \
+         commit is durable is held in a call for a lock, nor are the writer and sync locks waited for in both orders; \
+         the durable number is never past what the medium holds, where a process vouches from is never past the \
+         durable number, and no sync is begun that notes nothing past it.",
         &[by(5, Model), by(5, Sim)],
     ),
     claim(

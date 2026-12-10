@@ -1,11 +1,11 @@
-//! One sync at a time across processes (D3b, `durable.one-sync-at-a-time`, `docs/design.md`, Group sync). Every
-//! sync of the journal or the data file is made by the process that holds the sync lock; the lock is only tried,
-//! never waited for in a call, nor is the writer lock by a process waiting for durability; nobody holding it waits
-//! for the writer lock; whoever lets it go wakes the word after, before its next call; a recovery and the epoch it
-//! begins sync under it; one that takes it after another's sync covered its commit syncs nothing; a waiter spins
-//! not, refused no more often than it sleeps; and processes that wait at once for commits made before them are
-//! answered by one sync between them. Each process of the simulated machine runs in an
-//! order a seed draws, and its every call for a lock and every sync is logged by a wrapper of its system.
+//! One sync at a time across processes (D3b, `durable.one-sync-at-a-time-past-a-stopped-holder`, `docs/design.md`,
+//! Group sync). Every sync of the journal or the data file is made by the process that holds the sync lock; the lock is
+//! only tried, never waited for in a call, nor is the writer lock by a process waiting for durability; nobody holding
+//! it waits for the writer lock; whoever lets it go wakes the word after, before its next call; a recovery and the
+//! epoch it begins sync under it; one that takes it after another's sync covered its commit syncs nothing; a waiter
+//! spins not, refused no more often than it sleeps; and processes that wait at once for commits made before them are
+//! answered by one sync between them. Each process of the simulated machine runs in an order a seed draws, and its
+//! every call for a lock and every sync is logged by a wrapper of its system.
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
