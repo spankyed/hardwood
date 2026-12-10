@@ -70,8 +70,13 @@
 //!    and `Hold::begin_read` asks for its own from the first; `System::forget` deletes the file, which holds them all.
 //! 2. Make, then add, then mark, where every block is made: `Hold::begin_read`, as it asks for one past the last it
 //!    has, the first included. A process that dies between the make and the add leaves a block no slot of which is
-//!    marked. Held by `kernel/tests/membership.rs`: a block made as the writer's listing passed it, and a reader that
-//!    starts in a new block while writes run.
+//!    marked. What the kernel needs of the order is less than the model's rule: the add before the reader loads the
+//!    root word. A kernel reader reads the root the root word names once its slot holds, never older than what it
+//!    holds, so a reader that marked before the add but loads the root after it is safe: a writer that missed its
+//!    slot reuses only pages older than any root the reader can then load. The kernel keeps the model's order all the
+//!    same. Held by `kernel/tests/membership.rs`: a block made as the writer's listing passed it, and a reader that
+//!    starts in a new block while writes run between its load of the root word and its read of that root, which
+//!    fails where the add is moved past that load.
 //! 3. A name is never used again: a kept mapping of a gone process's block never reaches another process's slots.
 //!    It is `System::me`'s contract, a number no other process of the database has or ever had, which names the
 //!    process's own lock file; so it holds whatever order a forget and a new file come in.
