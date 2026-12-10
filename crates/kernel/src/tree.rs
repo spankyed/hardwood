@@ -4066,9 +4066,14 @@ impl<F: File> Db<F> {
                     writer.push(cell).map_err(|_| Malformed::OverLimit)?;
                 }
                 // Sealing it is summing it, once, by the system's sum as a read is: the sum its parent has is the one
-                // the page carries.
-                let file = self.store.file();
-                writer.finish_by(|before, input| file.crc32c(before, input))
+                // the page carries. A count that builds the page whole is a check that asks the system for nothing,
+                // and seals by the format's sum.
+                if self.plan.counting {
+                    writer.finish()
+                } else {
+                    let file = self.store.file();
+                    writer.finish_by(|before, input| file.crc32c(before, input))
+                }
             };
             debug_assert_eq!(page::checksum(&page), Ok(checksum), "a page is sealed with its sum");
             let number = self.place(1)?;
@@ -4134,9 +4139,14 @@ impl<F: File> Db<F> {
                     writer.push(&entry).map_err(|_| Malformed::OverLimit)?;
                 }
                 // Sealing it is summing it, once, by the system's sum as a read is: the sum its parent has is the one
-                // the page carries.
-                let file = self.store.file();
-                writer.finish_by(|before, input| file.crc32c(before, input))
+                // the page carries. A count that builds the page whole is a check that asks the system for nothing,
+                // and seals by the format's sum.
+                if self.plan.counting {
+                    writer.finish()
+                } else {
+                    let file = self.store.file();
+                    writer.finish_by(|before, input| file.crc32c(before, input))
+                }
             };
             debug_assert_eq!(page::checksum(&page), Ok(checksum), "a page is sealed with its sum");
             let number = self.place(1)?;
