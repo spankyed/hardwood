@@ -403,6 +403,20 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   model, `journal.rs`, holds it already, broken by a sync that lies. So the rule left this model's protocol, and the
   reader may now open on the one before at any read. A rule whose test passes with it taken away is either held
   elsewhere or not a rule.
+- **2026-12-09. A block made at attach looked free, and cost each later look 32 turns a process.** W4 first made
+  a process's first block of reader slots as it attached, so that one add served both the file and the block. In
+  the simulation every load of shared memory is a turn, and a look reads every slot of a block. So each process
+  that attached and died without reading added 32 turns to every later look, where it had added none. Six tests
+  that kill a checkpointer at a call seven further on each round never reached their record, and looped with no
+  bound. The first block is made by the first read again, added for as every block is; a process that never reads
+  has nothing to look at, and adds nothing as it attaches. The loop has a bound of 256 rounds, where 41 is the most
+  seen, and under the old placement it fails with what it means instead of running on.
+- **2026-12-09. The rule the model breaks alone is stronger than the kernel needs.** The model has a reader add
+  to the word before it marks its slot, and a reader that marks first loses its snapshot there. In the kernel a
+  reader reads the root the root word names once its slot holds, never older than what it holds. So a writer that
+  misses its slot before that load reuses only what is older than the root it reads, and an add moved to just
+  after the swap broke no assertion that is about a snapshot. An add moved past the load of the root does, and that
+  is the plant the tests hold. The kernel keeps the add before the mark, as the model has it.
 
 ## How the work was done
 

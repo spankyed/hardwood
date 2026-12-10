@@ -1045,3 +1045,4 @@ R1 and R4 are what make one cheap. What it has asked for here is [What elmdb ask
 ## Landed
 
 - R2, the checksum eight bytes at a step: #251.
+- W4, a write that begins without listing the directory: the membership word, every block added for as it is made.

@@ -241,8 +241,8 @@ fn a_block_made_after_the_writer_s_listing_passed_it_is_found_by_the_next_write(
     for n in 3..40 {
         rewrite(&mut writer, n);
     }
-    assert_eq!(asked(&calls, "others"), listed + 2, "listed for the attach, and again for the block");
     assert_eq!(late.read(scan), Ok(rows_of(1)));
+    assert_eq!(asked(&calls, "others"), listed + 2, "listed for the attach, and again for the block");
 }
 
 /// A process that makes a second block adds to the word before its reader marks a slot in it, whatever the writer
@@ -321,8 +321,8 @@ fn a_forgotten_process_s_kept_slot_holds_nothing_back_once_it_is_forgotten() {
     for n in 60..100 {
         rewrite(&mut writer, n);
     }
-    assert_eq!(asked(&calls, "others"), listed + 1, "listed again once");
     assert_eq!(machine.process().data().expect("it is there").len(), grown, "what the gone slot held is used again");
+    assert_eq!(asked(&calls, "others"), listed + 1, "listed again once");
     // A dead process's calls are not made, its ends included.
     std::mem::forget((kept, gone));
 }

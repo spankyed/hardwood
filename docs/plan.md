@@ -577,9 +577,6 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   call of its own.** Where a leaf is cut is found by summing its rows' sizes again at each row; every row of a leaf
   written is hashed, changed or not, where design.md has the content hash kept incrementally; a page is sealed and
   then summed again; and pages taken one after another are written one call each ([track.md](track.md), W3).
-- **A write lists the directory when it begins.** A writer's look asks the system which processes there are
-  (`System::others`), which the real system answers by listing the database's directory, the journal's segments
-  with it: what beginning a write costs grows with the journal ([track.md](track.md), W4).
 - **What a commit stops using is found by walking the commit before again**, along every page the write read
   (`left`), where the write could note each page as it replaces it ([track.md](track.md), W6).
 - **The catalog's pages are not joined.** Its entries are of one size and a tree made or dropped is rare, so
