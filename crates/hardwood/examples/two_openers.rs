@@ -1,6 +1,6 @@
 //! Two openers of one database in the directory it is given, the second joining the first, three times over, a
 //! second closed before the next joins: what the nightly's `fuse` job runs over LazyFS, a filesystem in user space that libfuse
-//! reaches by names (`.github/workflows/nightly.yml`, #318). On it a second name made by a link is a node of its own,
+//! reaches by names (`.github/workflows/fuse.yml`, #318). On it a second name made by a link is a node of its own,
 //! whose lock nobody holds: a process named by a link was found gone by the next opener, its file was forgotten, and
 //! its next read was refused (`hardwood_sys`, `Directory::lock`). Each opener here must find the others there, keep
 //! its own file under its own name, and read and write after the next has joined.
@@ -16,15 +16,24 @@ use std::thread;
 
 use hardwood::Db;
 
-/// The names of the processes' own files in `dir`: those a process is listed by, and those not yet named.
+/// The names of the processes' own files in `dir`: those a process is listed by, `own-` and its number, and those not
+/// yet named, the same with `.new`. Any other name is neither: a forgotten file kept under a name nobody lists is not
+/// a process there.
 fn own_files(dir: &Path) -> (Vec<String>, Vec<String>) {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .expect("the directory is listed")
-        .map(|entry| entry.expect("an entry").file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("own-"))
-        .collect();
-    names.sort();
-    names.into_iter().partition(|name| !name.ends_with(".new"))
+    let number = |hex: &str| !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let (mut listed, mut unnamed) = (Vec::new(), Vec::new());
+    for entry in std::fs::read_dir(dir).expect("the directory is listed") {
+        let name = entry.expect("an entry").file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("own-") else { continue };
+        match rest.strip_suffix(".new") {
+            Some(hex) if number(hex) => unnamed.push(name),
+            None if number(rest) => listed.push(name),
+            _ => {}
+        }
+    }
+    listed.sort();
+    unnamed.sort();
+    (listed, unnamed)
 }
 
 fn get(db: &Db, key: &[u8]) -> Option<Vec<u8>> {
