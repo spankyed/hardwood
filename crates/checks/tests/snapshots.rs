@@ -55,7 +55,11 @@ fn a_snapshot_after_the_first_opens_and_maps_nothing_in_the_process_that_writes(
     rewrite(&mut hold, 1, 6);
     taken(&calls);
     let mut readers = vec![hold.read().expect("it starts")];
-    assert_eq!(opened_or_mapped(&taken(&calls)), [("data", 1)], "the first snapshot opens the store its readers share");
+    assert_eq!(
+        opened_or_mapped(&taken(&calls)),
+        [("data", 1), ("slots", 1)],
+        "the first snapshot opens the store its readers share and makes the block its slot is in"
+    );
     let len = machine.process().data().expect("it is there").len();
     for n in 2..12u8 {
         rewrite(&mut hold, n, if n % 3 == 0 { 2_000 } else { 6 });

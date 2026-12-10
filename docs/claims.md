@@ -146,7 +146,7 @@ Stage 2 is in progress.
 | `cost.page-written-once` | A write writes a page it changed no more than once at each spill and once at its commit, sums it once each time it writes it, and gives the system pages that lie one after another in one call. | a simulation | nothing yet |
 | `cost.write-begins-without-a-listing` | A write begins without asking the system which processes there are, unless one has attached or gone since a writer last asked: what beginning costs does not grow with the files in the directory or the journal's segments. | a model | `crates/models/src/membership.rs` |
 | `cost.write-begins-without-a-listing` | A write begins without asking the system which processes there are, unless one has attached or gone since a writer last asked: what beginning costs does not grow with the files in the directory or the journal's segments. | a simulation | nothing yet |
-| `cost.snapshot-opens-nothing` | A snapshot begun in a process that has begun one before opens no file and maps none. | a simulation | nothing yet |
+| `cost.snapshot-opens-nothing` | A snapshot begun in a process that has begun one before opens no file and maps none. | a simulation | `crates/checks/tests/snapshots.rs` |
 
 ## Withdrawn
 
