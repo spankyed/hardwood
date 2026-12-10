@@ -167,11 +167,11 @@ pub fn write(page: &mut [u8], stamp: Seq, before: Option<Before>, change: &Chang
     write_by(page, stamp, before, change, crate::hash::crc32c)
 }
 
-/// [`write`], with CRC32C taken by `sum`: a function that gives what [`crate::hash::crc32c`] gives, on every input.
+/// [`write()`], with CRC32C taken by `sum`: a function that gives what [`crate::hash::crc32c`] gives, on every input.
 ///
 /// # Panics
 ///
-/// As [`write`].
+/// As [`write()`].
 pub fn write_by(
     page: &mut [u8],
     stamp: Seq,
