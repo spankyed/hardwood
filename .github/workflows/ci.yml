@@ -89,10 +89,10 @@ jobs:
         run: cargo xtask check --except-models
       # That hardwood links for a musl target, on one system: a binary is built, since `cargo check` links nothing
       # and a symbol musl's libc does not export (elmdb issue 337, renameat2) fails only at the link. sys's tests
-      # are binaries that reach every call of sys's into libc that the others do.
+      # are binaries that reach every call of sys's into libc that the others do. The target carries its own C
+      # runtime and libc, and nothing here compiles C, so no musl package is installed.
       - if: matrix.os == 'ubuntu-latest' && needs.scope.outputs.documents != 'true'
         run: |
-          sudo apt-get update -q && sudo apt-get install -y -q musl-tools
           rustup target add x86_64-unknown-linux-musl
           cargo test --no-run -p hardwood-sys --target x86_64-unknown-linux-musl
 
