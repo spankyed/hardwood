@@ -740,12 +740,14 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     `door.rs` hold it in the kernel and the door: the journal kept from the oldest cursor left, the commits after an
     ended one no longer all there, an end refused from anywhere else and once ended, and a consumer of the name
     beginning again with none.
-  - **A read-only open, numbers, the vacuum when asked, and a backup.** An open that makes no file and writes no
-    data: on a directory it can write, an attach, refused where there is no database, whose door refuses every write,
-    and which writes only its reader slots, as every reader does; on one it cannot write, nothing at all, a recovery
-    replayed into memory and no slot, since no process can write there to be held back. Its model is
+  - **A read-only open, numbers, the vacuum when asked, and a backup.** An open that makes no file and writes
+    nothing at all, wherever the directory is: a recovery replayed into memory and no slot (D2, the door's
+    `ReadOnly`, which has nothing that writes, and the kernel's `Unlocked`). A reader that is to be held back by
+    writers, and never expire, opens with `Db` and reads. Its model is
     `crates/models/src/read_only.rs` (D2): such a read is safe on the newest checkpoint or the one before, and is
     answered what it read, that it expired or that a page is damaged by a check of the journal after the read.
+    That check reads the journal again from the oldest segment it keeps to its end, at every read: owed is a check that
+    keeps what the open found and reads forward from where it ended (the reviewer, on #352).
     `open.writes-nothing` is due by the model and by `Sim`. `stat`'s numbers: the file's
     length, pages kept, free and waiting, the journal's length, and readers. `Db::vacuum`, a step taken when asked,
     once the vacuum is in. And a hot backup is a kept read (`Db::read_kept`) exported, which `export` says. An export
@@ -1194,6 +1196,7 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 | A forgotten process's file refused removal for permission is renamed out of the listing, kept and held by a crafted refusal (2026-12-10) | W4 added the rename for a view Windows was thought to refuse a remove for; #328 showed windows-latest removes it, name and all, so nothing reached the rename. A file system without that deletion would refuse it, and a refused forget would leave the forgotten process listed. A read-only attribute makes sys's own remove refuse the same way (std's ignores it, so the forget and the tidy remove through sys's), and a test reaches it | A run on every file system the kernel supports removing a mapped file whose name goes at once: then the rename is taken out, with its tidy |
 | One sync of the journal at a time across processes, by a sync lock taken where the durable number is short, looked under again, a sync noting everything committed (2026-12-10, D3b, its model first; found by hardwood-performance's reading of four processes) | design.md said a sync lock guarded group sync, and none was built: each process waiting synced for itself, and four were answered a sync each, in turn. A lock the system lets go of on death needs nothing a dead process leaves behind (Principle 8), where a wait on the durable number needs a process to be the one that syncs | A reading in which the lock's handoff costs more than a sync, or a system whose file lock does not wake its waiters promptly: then a wait on the durable word with the wake word, as readers have |
 | `crates/kernel/src/tree.rs` is split into a module for each path: `tree/read.rs` (a page found, believed and read, by key, range, count and rank), `write.rs` (a write's changes in memory), `build.rs` (a commit's pages built and written), `cuts.rs`, `changed.rs` and `verify.rs`, beside `chain.rs` and `load.rs`. From here `tree/read.rs`, R3 to R9, is hardwood-performance's to write, and the rest the kernel's writer's (2026-12-10) | One file of 6,198 lines with every path in one `impl` meant two writers in one file, and a change to the read path read against the whole commit. Each module is a block of the same `impl` over `use super::*`; a method another module calls is `pub(super)` and nothing outside `tree` changed | A change that has to cross modules oftener than it stays in one: then the cut is in the wrong place, and is moved, not undone |
+| A database opened to read writes nothing wherever it is: the door's `ReadOnly` reads the journal past its checkpoint into memory and holds no slot, on a directory it could write as on one it cannot (2026-12-10; plan.md had had an attach where the directory can be written) | The door cannot know a mount is read-only but by a write refused, and an open that tried one first would write where it can. One way is one protocol, and the model holds it: its reads are safe on the newest checkpoint or the one before. A reader that is to be held back and never expire has `Db` | A reader on a writable directory that needs a read-only handle and cannot bear expiry beside a busy writer: then a `ReadOnly` that attaches where it can, and says which it did |
 
 ## Decisions reversed from the earlier design
 

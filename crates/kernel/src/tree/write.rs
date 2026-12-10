@@ -316,7 +316,7 @@ impl<F: File> Db<F> {
         // a page: it is then a few steps for each row brought, and what the write has passes the bound by that and
         // by what one operation brings, and no more.
         let page = self.store.page_size();
-        if self.brought >= (self.bound * page / 8).max(page) {
+        if self.brought >= (self.bound.saturating_mul(page) / 8).max(page) {
             self.brought = 0;
             if self.held_pages() > self.bound {
                 // A spill is for memory: one the system refuses leaves the write as it was, to try again.

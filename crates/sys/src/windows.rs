@@ -75,6 +75,9 @@ pub(crate) fn punch(file: &File, at: u64, len: u64) -> io::Result<()> {
     if zeroed == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// What a volume that is read-only answers a change: `ERROR_WRITE_PROTECT`.
+pub(crate) const READ_ONLY: i32 = 19;
+
 /// Whether an error code is the system having no room.
 pub(crate) fn is_full(code: i32) -> bool {
     matches!(code as u32, ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL)
