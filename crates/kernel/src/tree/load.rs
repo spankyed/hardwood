@@ -219,7 +219,7 @@ impl<F: File> Db<F> {
             }
         };
         let Some(planted) = planted else { return Ok(None) };
-        if let Err(refused) = self.store.sync() {
+        if let Err(refused) = super::own(&mut self.store)?.sync() {
             self.sync_failed = true;
             return Err(refused.into());
         }
@@ -478,7 +478,7 @@ mod tests {
     /// given out to page 2000, with a write open: the lowest that holds a few hundred pages is not the smallest.
     fn with_holes() -> Db<Memory> {
         let mut db = Db::create(Memory::default(), SIZE as u32, *b"a database's own").expect("it is made");
-        db.store.given_out(2000).expect("it is given out");
+        db.store_mut().given_out(2000).expect("it is given out");
         [(10, 100), (200, 256), (600, 1000), (1700, 300)].into_iter().for_each(|extent| db.space.give(extent));
         db.begin().expect("no write is open");
         db

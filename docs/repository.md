@@ -41,7 +41,9 @@ for its system, as the `os.*` claims are.
 
 So a claim cannot be called held when nothing holds it, and deleting the test takes the claim back to open. A mark
 that names no claim, names a withdrawn one, or sits where its kind of evidence is not needed fails the check.
-[claims.md](claims.md) is the ledger and the tree rendered, and the check fails when it is stale.
+[claims.md](claims.md) is the ledger and the tree rendered, and the check fails when it is stale. It says what holds
+each claim and not how many of a stage's are held, which `cargo xtask gate` tells by listing what is not, so two
+changes to different claims do not meet in it.
 
 A gate is computed from this: `cargo xtask gate 2` is every need of stages 0 to 2 that nothing holds. Once a stage is
 passed its claims must stay held ([plan.md](plan.md), How a gate is passed).

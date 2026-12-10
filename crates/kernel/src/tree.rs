@@ -78,7 +78,7 @@ use crate::space::{Extent, Space};
 mod chain;
 mod load;
 
-use crate::store::{self, Kept, Store};
+use crate::store::{self, Access, Kept, Store};
 use crate::system::File;
 use crate::tracked::Ranges;
 pub use load::{LOAD_EXTENT, Load};
@@ -119,6 +119,9 @@ pub enum At {
 pub enum Error {
     /// It needs a write to be open, and none is.
     NoWrite,
+    /// The tree reads through a store readers share, which is never written: a reader's tree takes no write, and is
+    /// moved to no other commit.
+    Reading,
     /// A write is open, and one is open at a time.
     WriteOpen,
     /// The handle it names holds nothing: it was never given, or was let go.
@@ -753,7 +756,7 @@ pub struct Root {
 /// A database: its commits and the write that is open, over a page store.
 #[derive(Debug)]
 pub struct Db<F: File> {
-    store: Store<F>,
+    store: Access<F>,
     kept: Kept,
     commits: Vec<Commit>,
     /// What each handle holds: the commit's place among the commits.
@@ -1220,6 +1223,15 @@ fn misses(range: &Range, low: &[u8], high: Option<&[u8]>) -> bool {
     below || above
 }
 
+/// The store, to be changed through: only a tree's own is. One readers share is read and never written, so whatever
+/// would write it, or move the tree to another commit, is refused.
+fn own<F: File>(store: &mut Access<F>) -> Result<&mut Store<F>, Error> {
+    match store {
+        Access::Own(store) => Ok(store),
+        Access::Shared(_) => Err(Error::Reading),
+    }
+}
+
 /// What a count from the cuts placed, held to having laid out none of it: how many leaves and branches it placed,
 /// which every pass after it places too.
 #[cfg(debug_assertions)]
@@ -1241,38 +1253,7 @@ impl<F: File> Db<F> {
     ///
     /// What [`Store::create`] refuses.
     pub fn create(file: F, page_size: u32, database: Database) -> Result<Db<F>, Error> {
-        let store = Store::create(file, page_size, database)?;
-        let none = Commit { seq: Seq::NONE, catalog: None, height: 0, space: None };
-        Ok(Db {
-            store,
-            kept: Kept::new(KEEPS),
-            commits: vec![none],
-            held: BTreeMap::new(),
-            handles: 0,
-            write: None,
-            space: Space::new(),
-            dropped: Vec::new(),
-            said: None,
-            plan: Plan::default(),
-            put_off: 0,
-            rounds: 0,
-            join_as_before: false,
-            joins_cut_back: 0,
-            joins_of_more: 0,
-            neighbours_read: 0,
-            floor: None,
-            bound: BOUND,
-            tracking: None,
-            abandoned: false,
-            brought: 0,
-            sync_failed: false,
-            #[cfg(debug_assertions)]
-            wholes: Wholes { on: true, compared: 0, skipped: 0 },
-            #[cfg(debug_assertions)]
-            by_page: false,
-            #[cfg(debug_assertions)]
-            runs_written: (0, 0),
-        })
+        Ok(Db::over(Access::Own(Store::create(file, page_size, database)?)))
     }
 
     /// The database a file another process made holds, with nothing yet known of what is committed in it: the
@@ -1282,9 +1263,20 @@ impl<F: File> Db<F> {
     ///
     /// What [`Store::open`] refuses.
     pub fn open(file: F) -> Result<Db<F>, Error> {
-        let store = Store::open(file)?;
+        Ok(Db::over(Access::Own(Store::open(file)?)))
+    }
+
+    /// A tree to read through a store its hold's readers share ([`Store::reading`]), with nothing yet known of
+    /// what is committed: a read follows a commit's root ([`Db::follow_root`]) and reads it. It is never written:
+    /// a write begun on it panics at its first change of the store.
+    #[must_use]
+    pub fn shared(store: Rc<Store<F>>) -> Db<F> {
+        Db::over(Access::Shared(store))
+    }
+
+    fn over(store: Access<F>) -> Db<F> {
         let none = Commit { seq: Seq::NONE, catalog: None, height: 0, space: None };
-        Ok(Db {
+        Db {
             store,
             kept: Kept::new(KEEPS),
             commits: vec![none],
@@ -1313,7 +1305,7 @@ impl<F: File> Db<F> {
             by_page: false,
             #[cfg(debug_assertions)]
             runs_written: (0, 0),
-        })
+        }
     }
 
     /// The page store, for a check to look at.
@@ -1364,8 +1356,12 @@ impl<F: File> Db<F> {
     }
 
     /// The page store, for a check to say what the system refuses next.
+    ///
+    /// # Panics
+    ///
+    /// For a reader's tree, whose store readers share and is never written.
     pub fn store_mut(&mut self) -> &mut Store<F> {
-        &mut self.store
+        own(&mut self.store).expect("a check changes the store of a tree of its own")
     }
 
     /// Forget every page kept in memory and believe none, so that the next thing asked reads its pages from the
@@ -1424,7 +1420,7 @@ impl<F: File> Db<F> {
     ///
     /// # Errors
     ///
-    /// [`Error::WriteOpen`] if one is open.
+    /// [`Error::WriteOpen`] if one is open, and [`Error::Reading`] for a reader's tree.
     ///
     /// # Panics
     ///
@@ -1438,12 +1434,13 @@ impl<F: File> Db<F> {
     ///
     /// # Errors
     ///
-    /// [`Error::WriteOpen`] if one is open.
+    /// [`Error::WriteOpen`] if one is open, and [`Error::Reading`] for a reader's tree.
     ///
     /// # Panics
     ///
     /// If a write was abandoned and no commit has been followed since ([`Db::is_abandoned`]).
     pub fn begin_as(&mut self, seq: Seq) -> Result<(), Error> {
+        own(&mut self.store)?;
         if self.write.is_some() {
             return Err(Error::WriteOpen);
         }
@@ -1507,7 +1504,7 @@ impl<F: File> Db<F> {
         }
         let (end, to) = (self.store.end(), leased.iter().map(|(first, pages)| first + pages).max().unwrap_or(0));
         if to > end {
-            self.store.given_out(to)?;
+            own(&mut self.store)?.given_out(to)?;
             self.space.give((end, to - end));
         }
         self.space.hold_out(leased);
@@ -1645,7 +1642,7 @@ impl<F: File> Db<F> {
         }
         let first = match self.space.take_lowest(pages) {
             Some(first) => first,
-            None => self.store.take(pages)?.get(),
+            None => own(&mut self.store)?.take(pages)?.get(),
         };
         self.write.as_mut().expect("it is open").taken.push((first, pages));
         Ok(first)
@@ -1656,8 +1653,8 @@ impl<F: File> Db<F> {
     fn staged(&mut self, value: &[u8]) -> Result<Spill, Error> {
         let (size, len) = (self.store.page_size() as u64, value.len() as u64);
         let page = PageNumber::new(self.take_own(len.div_ceil(size))?).ok_or(FULL)?;
-        self.store.write_spilled(page, value)?;
-        if let Err(refused) = self.store.sync() {
+        own(&mut self.store)?.write_spilled(page, value)?;
+        if let Err(refused) = own(&mut self.store)?.sync() {
             self.sync_failed = true;
             return Err(refused.into());
         }
@@ -3476,7 +3473,7 @@ impl<F: File> Db<F> {
         }
         let written = child.stamp <= again;
         if written {
-            self.store.write(child.page, &bytes)?;
+            own(&mut self.store)?.write(child.page, &bytes)?;
         }
         for spill in &spills {
             let bytes = self.spilled(spill)?;
@@ -3494,7 +3491,7 @@ impl<F: File> Db<F> {
     /// Write again a value that lies in pages of its own, as it was read: its bytes where they lie, and its head.
     fn write_spilled_again(&mut self, spill: &Spill, bytes: &[u8]) -> Result<(), Error> {
         if !spill.head {
-            return Ok(self.store.write_spilled(spill.page, bytes)?);
+            return Ok(own(&mut self.store)?.write_spilled(spill.page, bytes)?);
         }
         let page = self.head_of(spill)?;
         let (runs, _) = self.lying(spill)?;
@@ -3502,10 +3499,10 @@ impl<F: File> Db<F> {
         let mut at = 0;
         for run in &runs {
             let take = (usize::try_from(run.pages).unwrap_or(usize::MAX).saturating_mul(size)).min(bytes.len() - at);
-            self.store.write_spilled(run.page, &bytes[at..at + take])?;
+            own(&mut self.store)?.write_spilled(run.page, &bytes[at..at + take])?;
             at += take;
         }
-        Ok(self.store.write(spill.page, &page)?)
+        Ok(own(&mut self.store)?.write(spill.page, &page)?)
     }
 
     /// Have the newest commit be one another process made and published: its sequence number, its catalog's
@@ -3513,8 +3510,11 @@ impl<F: File> Db<F> {
     ///
     /// # Errors
     ///
-    /// [`Error::WriteOpen`] if a write is open, and what [`Db::adopt_space`] answers. Nothing is then changed.
+    /// [`Error::WriteOpen`] if a write is open, [`Error::Reading`] for a reader's tree, and what [`Db::adopt_space`]
+    /// answers. Nothing is then changed.
     pub fn follow(&mut self, seq: Seq, catalog: Option<(Child, u8)>, space: Option<Spill>) -> Result<(), Error> {
+        // A reader's tree is moved to no other commit than the one its slot holds.
+        own(&mut self.store)?;
         if self.write.is_some() {
             return Err(Error::WriteOpen);
         }
@@ -3522,7 +3522,7 @@ impl<F: File> Db<F> {
             self.adopt_space(space)?;
         } else if self.abandoned {
             // No commit has said anything of the space: nothing is given out but the header's page.
-            self.store.given_out(1)?;
+            own(&mut self.store)?.given_out(1)?;
             self.space = Space::new();
             self.dropped.clear();
             self.said = None;
@@ -3628,7 +3628,7 @@ impl<F: File> Db<F> {
         if self.plan.counting {
             return Ok(Spill { len: bytes.len() as u64, page, hash: [0; 16], head: false });
         }
-        self.store.write_spilled(page, bytes)?;
+        own(&mut self.store)?.write_spilled(page, bytes)?;
         Ok(Spill { len: bytes.len() as u64, page, hash: Blake3::of(bytes), head: false })
     }
 
@@ -3642,7 +3642,7 @@ impl<F: File> Db<F> {
         if self.plan.counting {
             return Ok(spill);
         }
-        self.store.write_spilled(tail, &grown.tail)?;
+        own(&mut self.store)?.write_spilled(tail, &grown.tail)?;
         let stack: Vec<[u8; 32]> = grown.hashing.before_the_last_chunk().1.collect();
         let mut page = vec![0; size];
         let file = self.store.file();
@@ -3680,7 +3680,7 @@ impl<F: File> Db<F> {
         } else {
             let first = match self.space.take(pages) {
                 Some(first) => first,
-                None => self.store.take(pages)?.get(),
+                None => own(&mut self.store)?.take(pages)?.get(),
             };
             self.plan.taken.push((first, pages));
             first
@@ -3709,7 +3709,7 @@ impl<F: File> Db<F> {
         #[cfg(debug_assertions)]
         if self.by_page {
             for (page, bytes) in &pages {
-                self.store.write(PageNumber::new(*page).ok_or(FULL)?, bytes)?;
+                own(&mut self.store)?.write(PageNumber::new(*page).ok_or(FULL)?, bytes)?;
             }
             return Ok(());
         }
@@ -3722,13 +3722,13 @@ impl<F: File> Db<F> {
                 }
                 _ => {
                     if let Some((first, buffer)) = run.replace((page, bytes)) {
-                        self.store.write_pages(PageNumber::new(first).ok_or(FULL)?, &buffer)?;
+                        own(&mut self.store)?.write_pages(PageNumber::new(first).ok_or(FULL)?, &buffer)?;
                     }
                 }
             }
         }
         if let Some((first, buffer)) = run {
-            self.store.write_pages(PageNumber::new(first).ok_or(FULL)?, &buffer)?;
+            own(&mut self.store)?.write_pages(PageNumber::new(first).ok_or(FULL)?, &buffer)?;
         }
         Ok(())
     }
@@ -3772,7 +3772,7 @@ impl<F: File> Db<F> {
         for pages in values {
             let first = match self.space.take(pages) {
                 Some(first) => first,
-                None => self.store.take(pages)?.get(),
+                None => own(&mut self.store)?.take(pages)?.get(),
             };
             kept.push((first, pages));
         }
@@ -4624,7 +4624,7 @@ impl<F: File> Db<F> {
             self.space.back();
             #[cfg(debug_assertions)]
             assert_eq!(self.space, was, "a refused commit leaves the space as it found it");
-            self.store.given_out(end)?;
+            own(&mut self.store)?.given_out(end)?;
         } else {
             self.space.keep();
         }

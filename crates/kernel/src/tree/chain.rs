@@ -24,7 +24,10 @@ use hardwood_format::seq::Seq;
 use hardwood_format::space::{self, Before, Change};
 use hardwood_format::{Malformed, PageNumber};
 
-use super::{Db, Error, FULL};
+use super::{Db, Error, FULL, own};
+
+use crate::space::{Extent, Space};
+use crate::system::File;
 
 /// How many rounds of taking pages a commit's chain is given to find as many as its change needs. A round takes what
 /// the change then needs. A page taken from what is free changes one free extent at most, said as one gone and one
@@ -32,8 +35,6 @@ use super::{Db, Error, FULL};
 /// such, so each round needs at most a hundredth as many more pages as the one before took, and any change is found in
 /// a handful of rounds.
 pub(super) const ROUNDS: usize = 64;
-use crate::space::{Extent, Space};
-use crate::system::File;
 
 /// What a commit said of the file's space, and the chain it said it in. What it said is free and waits is what the
 /// space is with what changed since undone (`Space::as_said`).
@@ -325,7 +326,7 @@ impl<F: File> Db<F> {
             for _ in taken.len()..needs {
                 let page = match self.space.take(1) {
                     Some(page) => page,
-                    None => self.store.take(1)?.get(),
+                    None => own(&mut self.store)?.take(1)?.get(),
                 };
                 taken.push(page);
             }
@@ -353,7 +354,7 @@ impl<F: File> Db<F> {
                 file.crc32c(before, input)
             });
             let page = PageNumber::new(page).ok_or(FULL)?;
-            self.store.write_spilled(page, &bytes)?;
+            own(&mut self.store)?.write_spilled(page, &bytes)?;
             chain.push(Before { page, checksum, stamp: seq });
             last = bytes;
         }
@@ -405,7 +406,7 @@ impl<F: File> Db<F> {
     /// # Errors
     ///
     /// [`Error::NotTheTree`] for a chain that is not one, and what the page store refuses. The space is then as it
-    /// was.
+    /// was. [`Error::Reading`] for a reader's tree, which has no space: refused by its first change to the store.
     pub fn adopt_space(&mut self, spill: Spill) -> Result<(), Error> {
         let end = self.store.end();
         match self.read_chain(spill) {
@@ -414,14 +415,14 @@ impl<F: File> Db<F> {
                 free.iter().for_each(|extent| space.give(*extent));
                 waiting.iter().for_each(|(commit, extent)| space.queue(*commit, *extent));
                 space.said();
-                self.store.given_out(said.end)?;
+                own(&mut self.store)?.given_out(said.end)?;
                 self.space = space;
                 self.dropped = said.dropped.clone();
                 self.said = Some(said);
                 Ok(())
             }
             Err(refused) => {
-                self.store.given_out(end)?;
+                own(&mut self.store)?.given_out(end)?;
                 Err(refused)
             }
         }
@@ -446,7 +447,7 @@ impl<F: File> Db<F> {
             }
             // Pages past the end this process knew of are given out to be read: the commit's end is past them.
             if self.store.end() <= page.get() {
-                self.store.given_out(page.get() + 1)?;
+                own(&mut self.store)?.given_out(page.get() + 1)?;
             }
             let bytes = self.chain_page(page, held)?;
             let page_read = space::read(&bytes)?;
@@ -499,7 +500,7 @@ impl<F: File> Db<F> {
                 return Ok(());
             }
             if read.stamp <= to {
-                self.store.write_spilled(page, &bytes)?;
+                own(&mut self.store)?.write_spilled(page, &bytes)?;
             }
             match read.before {
                 Some(before) => (page, held) = (before.page, Ok(before)),

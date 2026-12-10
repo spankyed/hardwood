@@ -349,6 +349,21 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   Passing over the catalog root's interval was unsound, and the same hole was in every tree on master: all 225
   deleted keys asked of a tree of three levels answered unchanged.
 
+- **2026-12-09, the kernel's writer, from the reviewer's answer to R1's plan. A reading store poisons nothing.**
+  The model has a live reader's damage poison the store its process's readers share, and the plan kept that. The
+  reviewer held that it takes away what a reader has today: each reader's store was its own, so a damaged page
+  refused only the reads that reached it, and a shared store poisoned would refuse every read in the process until
+  an attach nothing in the door starts. Once belief is by content nothing needs the poison: a page that fails its
+  sum is never believed, and what is believed is of bytes summed whole. So the reading store answers damage for that
+  read and poisons nothing, and the writer's store, whose next write rests on what it read, still poisons.
+- **2026-12-09, the measurer, on #270; the reviewer took it. The model's marks were over runs that never reach the
+  code's normal path.** The code was changed so a reading store poisons nothing, and the model was not: its store
+  stopped answering at its first poison, so no run of it read on through a store after damage, and the five marks
+  of `reader.believes-what-it-summed` held a store the code no longer has. The reviewer had held in review that no
+  sixth rule was needed, since no property got weaker; what was missing was a property that a store that poisons
+  breaks. The model now has the rule, off in the design, and the property that a live reader is refused only a page
+  written wrong, whatever was answered before it in its store; with poisoning on, a run breaks it, and the design
+  runs show a live reader answered its page after another was answered damage in the same store.
 - **2026-12-09, the reviewer and the kernel's writer. Two more loops a mutant could keep from ending, and a stop
   no case reached.** #253's mutant run timed out where a commit takes the pages its chain needs: the inner loop's
   `<` made `==` or `>` took no page, and the outer `loop` found the change needing more for ever. The same class as
