@@ -215,6 +215,18 @@ impl Space {
         Some(first)
     }
 
+    /// Take the one page `page` if a free extent begins there, and say whether one did: the page past the last a
+    /// commit writes, which is in use, so the page past it is free only as the first of an extent (W3b).
+    pub fn take_head(&mut self, page: u64) -> bool {
+        let Some(&held) = self.free.get(&page) else { return false };
+        self.remove(page, held);
+        if held > 1 {
+            self.insert(page + 1, held - 1);
+        }
+        self.tell_taken((page, 1));
+        true
+    }
+
     /// Take `pages` pages one after another from the lowest free extent that holds them, and say which is the first: or
     /// nothing, if no extent holds them.
     pub fn take_lowest(&mut self, pages: u64) -> Option<u64> {
