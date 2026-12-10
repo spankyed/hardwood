@@ -587,6 +587,13 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   40,000 rows with nine in ten deleted was 170 pages when they were deleted in one write and 242 when a
   hundred at a time, for rows that need 157; which of the two limits the 72 pages are, nothing has read.
   Stage 5.
+- **A small node whose neighbour the cut would give back is still read.** A join the write would cut back
+  where the two meet is left alone, so a commit of one key over a settled tree writes its path
+  ([track.md](track.md), W8); but which of the two cuts the pair would make is known only by reading the
+  neighbour, so a commit that touches such a half reads a page beside its path, which the store most often
+  holds already. Saving it would take the page saying it is a settled half (a change to the format), or
+  smallness weighed at a prefix the parent gives (which changes shapes). Neither is taken until the step's
+  reading says what the read costs.
 - **No bytes of a file reach the tree yet.** `file.any-bytes-safe` is held for the format's readers and the
   store (`hardwood_checks::bytes`, and the target in `fuzz/`). A `Db` reads a page only if its checksum is what
   its parent says, up to a root the kernel holds in memory, so nothing a fuzzer writes reaches a load, a

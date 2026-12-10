@@ -62,6 +62,25 @@ whoever writes this up.
   What is left of a point read is not the sum: the same key read again, with nothing summed, costs over 5 µs in
   the scratch program.
 
+- **2026-12-09, the reviewer and the kernel's writer. Six pages for a path of five, from a cut and a join
+  that disagreed.** E2's reading had one settled commit of one key, at 4 KiB and 2 million rows of 64-byte keys,
+  write a tree page more than its path. Read page by page, three of 41 such commits did: two leaves of 20 rows
+  where one leaf is written, and twice two branches of about 36 entries. A page that overflows is cut in halves by
+  bytes under the prefix the two share, and each half then takes a longer prefix of its own: 20 rows that weigh
+  2,059 bytes at the pair's prefix weigh 2,040 at their own, under the half of 4,096 that makes a node small. So
+  the next commit to touch either half joined it to its neighbour and cut the two back where they had been. The
+  first remedy, a node left alone down to a quarter, was dropped before it was written: no line set once clears
+  a prefix's gain, which can be the prefix's limit a row. The join is now weighed by the write's own cut, and
+  left alone where that cut is the one already there. Its first run showed two more things believed and wrong: that the trees would be the old rule's, page for page (the old rule's join of two
+  left one node that a third small one joined, and three were cut together, so W8 is a change of shape, measured:
+  no higher, and within two pages in a hundred), and that a settled commit of one key would never write past its
+  path (a node beside a fuller one is evened out once, which is the half rule working). Two lines written on the
+  way were taken out again because no tree reached them: a join left alone also where the cut would only move the
+  split to one no more even, which nothing in thirty-six shapes of tree ever met, and two branches joined anyway
+  where a page at their edge was small, which would read and write the two again to cut them back. The property
+  first asked for, that a join leaves no page it writes small, was false of rebalances: a large row where the
+  cut falls, or a half's longer prefix, leaves one under half. What tells the waste is what the join writes: the
+  pages it read, cut where they met, which is now asserted of every node joins made, as it finally stands.
 - **2026-12-09, the kernel's writer. A model kinder than the system.** W4's model (`membership.rs`) first let a
   process that went and came back keep its place in a writer's kept listing, under the index it had, so the
   writer looked at the slots of a file it had never listed. design.md has a process make a new file under a name

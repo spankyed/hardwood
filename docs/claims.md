@@ -8,8 +8,6 @@ Stage 2 is in progress.
 
 ## Stage 0 · Measure and model
 
-32 of 32 held.
-
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `baseline.durable-commit` | LMDB as elmdb v2 uses it is read for a small durable commit, alone and from four processes at once. | a record | `records/baseline.durable-commit.md` |
@@ -47,8 +45,6 @@ Stage 2 is in progress.
 
 ## Stage 1 · Tree and page store
 
-25 of 25 held.
-
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `commit.a-waiting-writer-commits` | A writer that waits for the writer lock commits at some time unless it dies, and a checkpointer that waits for it appends its record, once deaths stop, if the lock is given to each that waits. | a model | `crates/models/src/progress.rs` |
@@ -79,8 +75,6 @@ Stage 2 is in progress.
 
 ## Stage 2 · Commit protocol
 
-24 of 24 held.
-
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `commit.durable-prefix` | Any crash opens to a committed prefix no older than the last durable acknowledgement, with a writer dying at any step of commit, checkpoint or recovery. | a simulation | `crates/checks/tests/crash.rs` |
@@ -110,8 +104,6 @@ Stage 2 is in progress.
 
 ## Stage 3 · Reads that know what they read
 
-6 of 6 held.
-
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
 | `stamp.covers-change` | Where `changed_since(range, S)` says no, the range holds what it held at snapshot S, across leaf removal, range delete and root swap. | a simulation | `crates/checks/tests/owed.rs`, `crates/checks/tests/tracked.rs` |
@@ -122,8 +114,6 @@ Stage 2 is in progress.
 | `use.feed-cursor` | A consumer reads the feed 500 changes at a time and keeps its cursor in the commit that holds what it derived: each change is processed once. | an exemplar | `crates/exemplars/tests/feed_cursor.rs` |
 
 ## Stage 4 · Staged values and space
-
-7 of 7 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
@@ -136,8 +126,6 @@ Stage 2 is in progress.
 | `use.restore-while-open` | Backup, restore, reset and bulk load each run while other processes have the database open. | an exemplar | `crates/exemplars/tests/restore_while_open.rs` |
 
 ## Stage 5 · The kernel, whole
-
-9 of 18 held.
 
 | Claim | Says | Needs | Held by |
 | --- | --- | --- | --- |
