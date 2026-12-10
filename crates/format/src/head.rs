@@ -111,6 +111,23 @@ pub fn write(
     runs: &[Run],
     stack: &[[u8; CHAINING]],
 ) -> Result<u32, Refused> {
+    write_by(page, stamp, len, hash, runs, stack, crate::hash::crc32c)
+}
+
+/// [`write()`], with CRC32C taken by `sum`: a function that gives what [`crate::hash::crc32c`] gives, on every input.
+///
+/// # Errors
+///
+/// As [`write()`].
+pub fn write_by(
+    page: &mut [u8],
+    stamp: Seq,
+    len: u64,
+    hash: Hash128,
+    runs: &[Run],
+    stack: &[[u8; CHAINING]],
+    sum: impl Fn(u32, &[u8]) -> u32,
+) -> Result<u32, Refused> {
     let size = page.len();
     if !holds(size, len, runs.iter().copied()) || stack.len() != chunks_before_the_last(len).count_ones() as usize {
         return Err(Refused::NotAHead);
@@ -134,7 +151,7 @@ pub fn write(
     }
     let entries = u16::try_from(runs.len()).map_err(|_| Refused::Full)?;
     page::Header { kind: Kind::Head, entries, stamp }.write(page).expect("a page that holds a head holds a header");
-    Ok(page::seal(page).expect("and so can be sealed"))
+    Ok(page::seal_by(page, sum).expect("and so can be sealed"))
 }
 
 /// A head, read from a page.

@@ -361,7 +361,9 @@ impl<F: File> Db<F> {
         let plan = Plan { runs: vec![(first + used, has - used)], staging: true, ..Plan::default() };
         let was = core::mem::replace(&mut self.plan, plan);
         let written = write(self);
-        let plan = core::mem::replace(&mut self.plan, was);
+        let mut plan = core::mem::replace(&mut self.plan, was);
+        // What it laid out is written once it is all laid out, a call a run, as a commit's is.
+        let written = written.and_then(|written| self.put_out(core::mem::take(&mut plan.pages)).map(|()| written));
         // What was refused is written again where it was begun.
         if written.is_ok() {
             let left = plan.runs.first().map_or(0, |(_, left)| *left);

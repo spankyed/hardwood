@@ -32,6 +32,11 @@ pub trait Watcher {
     fn after(&self, call: Call) {
         let _ = call;
     }
+
+    /// A write about to be made, of `len` bytes, to the data file or to another.
+    fn writes(&self, data: bool, len: usize) {
+        let _ = (data, len);
+    }
 }
 
 /// A system that is watched.
@@ -43,6 +48,8 @@ pub struct Watched<S> {
 pub struct WatchedFile<F> {
     inner: F,
     by: Rc<dyn Watcher>,
+    /// Whether it is the data file.
+    data: bool,
 }
 
 pub struct WatchedShared<W> {
@@ -67,6 +74,7 @@ impl<F: File> File for WatchedFile<F> {
     }
 
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+        self.by.writes(self.data, bytes.len());
         told(&self.by, Call::Write, || self.inner.write(at, bytes))
     }
 
@@ -110,8 +118,8 @@ impl<W: Shared> Shared for WatchedShared<W> {
 }
 
 impl<S: System> Watched<S> {
-    fn file(&self, inner: S::File) -> WatchedFile<S::File> {
-        WatchedFile { inner, by: Rc::clone(&self.by) }
+    fn file(&self, inner: S::File, data: bool) -> WatchedFile<S::File> {
+        WatchedFile { inner, by: Rc::clone(&self.by), data }
     }
 
     fn memory(&self, inner: S::Shared) -> WatchedShared<S::Shared> {
@@ -125,7 +133,7 @@ impl<S: System> System for Watched<S> {
 
     fn data(&mut self) -> Result<Self::File, Fault> {
         let inner = told(&self.by, Call::Other, || self.inner.data())?;
-        Ok(self.file(inner))
+        Ok(self.file(inner, true))
     }
 
     fn segments(&self) -> Result<Vec<u64>, Fault> {
@@ -134,7 +142,7 @@ impl<S: System> System for Watched<S> {
 
     fn segment(&mut self, number: u64, make: bool) -> Result<Option<Self::File>, Fault> {
         let inner = told(&self.by, Call::Other, || self.inner.segment(number, make))?;
-        Ok(inner.map(|inner| self.file(inner)))
+        Ok(inner.map(|inner| self.file(inner, false)))
     }
 
     fn delete_segment(&mut self, number: u64) -> Result<(), Fault> {
