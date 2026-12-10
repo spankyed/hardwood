@@ -103,10 +103,20 @@ Every piece below is worked the same way. Do the steps in order and do not skip 
    decided, the ledger if a claim was added or reworded, and this file. Where `docs/notebook.md` is in the tree,
    it gets the piece's entry in the same change: what it was before, what it is after, what was not expected,
    and anything believed along the way that was wrong.
-9. **The reviewer** reads it, dispatches a mutant run over the files and functions it touched when the pull
-   request opens and again over the files a push moves, and merges it once
-   every survivor on its new lines is killed or let stand with a why: `gh pr merge --merge --match-head-commit`,
-   after a review comment, never a squash, never a force-push, never on a red check.
+9. **It is merged when it is green on three and read as right** by someone who did not write it, by whoever
+   reads it last, the reviewer or the measurer: `gh pr merge --merge --match-head-commit`, after a review
+   comment, never a squash, never a force-push, never on a red check. The reviewer dispatches a mutant run over
+   the files and functions it touched when the pull request opens, and again over the files a push moves, and
+   the run does not hold the merge: runs of an hour and more behind a queue held fifteen pull requests open on
+   2026-12-09, each going stale under the others' merges. A survivor is answered in a follow-up, killed or let
+   stand with a why, and **the writer's next piece in those files is not merged until the last one's survivors
+   are answered**: so the gate is kept and nothing waits in line for it. A survivor that shows the code does
+   something wrong is a defect, fixed first or the merge reverted.
+   - **Four open at the most.** Nobody opens a pull request while four of their own are open: finish, merge or
+     close one first. A pull request that waits on another piece is not opened until that piece is in.
+   - **A throwaway is closed the day its run is read**, with the run's number in what it was for.
+   - **A pull request that conflicts is the writer's next thing**, before new work: a conflict left a day is
+     three merges later.
 10. **The measurer reads it** once it is on master: the figures the piece names, beside the ones before it. A
     figure that did not move as the piece said is a finding, and the next piece waits for it to be explained.
 
@@ -631,25 +641,38 @@ keys of 64 bytes wrote six tree pages for a path of five). A node that overflows
 and each half then takes a longer prefix than the pair it was cut from, so it weighs less than it was cut as:
 20 rows of such keys weigh 2,059 at the pair's prefix and 2,040 at their own, under the half of 4,096 below
 which a node counts as small. So a later commit that loads either half takes it for small, joins it to its
-neighbour, finds the pair over a page, and cuts it back into the same two halves, or into two as even with a
-row moved across (38 and 39 made 39 and 38): a neighbour read and a page written, for nothing, and again at
-every touch. Over a thousand settled commits of one key at 2 million rows, 1.6%, 2.0% and 8.1% wrote a page
-past their path at keys of 8, 16 and 64 bytes (E2's extended reading), which counts this waste and the
-rebalances below together.
+neighbour, finds the pair over a page, and cuts it back into the same two halves: a neighbour read and a page
+written, for nothing, and again at every touch. Over a thousand settled commits of one key at 2 million rows,
+1.6%, 2.0% and 8.1% wrote a page past their path at keys of 8, 16 and 64 bytes (E2's extended reading), which
+counts this waste and the rebalances below together.
 
 **What is not wrong.** A small node beside a much fuller one is evened with it, once: 38 rows beside 60 made
 49 and 49, a page written past the path, after which neither is small. That is the half rule doing what it is
-for, and it stays.
+for, and it stays. So is a pair of 38 and 39 rows cut 39 and 38: the cut takes the first row at which the
+first page reaches half the bytes, so the new split is the more even, and it is made once.
 
-**What to do.** Settling a small node cuts it and its neighbour aside, as the write would. Where the boundary
-already there is as even as the one the cut would give, by the bytes the cut itself evens, nothing is joined
-and the neighbour is not written. The floor stays a half, so the narrowest tree and the golden pages do not
-change.
+**What to do.** Settling a small node cuts it and its neighbour aside, as the write would: leaves by their rows,
+branches by the entries the write gives them, each first under the separator its parent has for it, and an
+entry that holds nothing left out, as `weight` leaves it out. Where the cut gives back the boundary already
+there, nothing is joined and the neighbour is not written. The floor stays a half, so the narrowest tree and the
+golden pages do not change.
+
+Two rules written on the way came out on evidence (#306). A skip also where the boundary there is as even as
+the cut's: over 36 shapes of tree (20,000, 30,000 and 50,000 rows; keys sharing 0, 1 or 2 leading bytes; keys of
+8, 16, 32 and 64 bytes) no count moved with it, its `<=` made `<`, or it taken out, since a split the cut would
+only move is moved once, to the more even. And two branches joined anyway where a page at their edge was small:
+its mutants survived, and where it acts it brings the waste back, since the branches joined are settled again,
+their children are left as cut back, and the two are cut where they were.
 
 **Why it changes shape.** The old rule leaves a joined pair as one node in memory, so a small node after it
 joins all of it and three are cut together; with the pair left alone the third joins its own neighbour. The
-same 76 rows are 18, 38 and 20 by the old rule and 17, 25 and 34 by this one. So the reference changes with
-the kernel in the same PR, the kernel first.
+same 76 rows are 18, 38 and 20 by the old rule and 17, 25 and 34 by this one. The reference holds no pages,
+an ordered map for each tree, so nothing of it changes. Measured (`crates/kernel/tests/joined.rs`): over four
+seeds of 300 commits of puts of 8 to 400 bytes and deletes on 4,000 rows, the tree is never higher than by the
+old rule, and at the end at most a page in a hundred larger (662 pages against 660); with every second key of
+30,000 deleted, a hundred to a commit, at most two in a hundred (300 against 297 at keys of 16 bytes, 593
+against 591 at 64), at the same height. That is the price of the piece: a pair left as it is where the old rule
+cut three together.
 
 **Why not a wider band** (a node left alone between a quarter and a half, which this piece first said). A
 half's own prefix makes it lighter than it was cut as by up to the prefix's limit a row, so no line set once
@@ -664,25 +687,48 @@ separators beside the pair give, which are in memory on the path: cheap and no c
 narrows the reads without ending them, since an evened cut's second half may fall a cell short, and it moves
 which nodes are small and so the shapes: a piece of its own, measured, after this one.
 
-**What closes it.** Counted on the simulated system, at keys of 8, 16 and 64 bytes, before the reading:
+**What closes it.** Counted on the simulated system, before the reading (`crates/kernel/tests/joined.rs`):
 
-- *The line between waste and a rebalance, at every commit*: a commit that writes a page past its path leaves
-  no node it wrote small, the root aside. The old rule fails it, asserted.
-- *The waste does not come back*: the same thousand commits of one key made five times over. The pages
-  written past the path never rise from a pass to the next, and from the second pass each commit writes
-  exactly its path, the tree's height and the catalog's; where a pass after the first cannot be exact the PR
-  says which rebalance is still owed and why, and the last is exact. The old rule's last pass is still past
-  its path, asserted.
-- *The read that is left*: at most one page past the path at each level where a small node was touched, and
-  how many commits of each pass read one, said.
-- *The shape is no worse*: over seeded runs of puts and of deletes, the tree's pages and its height are no
-  more than the old rule's, and the two-fifths floor `account.rs` asserts holds as it does now. A run of 2
-  million rows with every second key deleted, before and after.
-- A skip at a boundary less even than the cut's is a mutant the cases catch.
+- *The line between waste and a rebalance, at every join*: no node joins made is cut, as the write cuts it, at
+  just the places where what was joined met, which writes again the pages that were read. It is asserted in
+  `settle` in a build with checks, on each node as it finally stands, so every test that builds a tree holds it;
+  the old rule counts it instead (`joins_cut_back`): 189 over the seeded runs, and above none on every settled
+  tree, asserted. "A commit past its path leaves no node it wrote small", first written here, is false of a
+  rebalance: a large row where the cut falls, or a half's longer prefix, leaves one under half.
+- *The waste does not come back*: the same thousand commits of one key made five times over six settled trees
+  of three levels, three at 20,000 rows where the old rule's waste is at branches and three at 30,000 where it is
+  at leaves, both asserted reached. From the second pass each commit writes exactly its path, asserted; the
+  first passes write past it 0, 0, 0, 1, 2 and 3 times, each the evening of a small node beside a fuller one,
+  which leaves nothing it wrote small, asserted. The old rule's last pass writes past its path 101, 62, 89, 31,
+  23 and 23 times.
+- *The read that is left*: how many neighbours each pass reads beside a small node (`neighbours_read`), and how
+  many small pages each settled tree keeps, said for both rules. They are the same under both: 101, 62 and 89
+  reads a pass beside 3 small pages at 20,000 rows; 31, 23 and 23 after the first pass beside 18, 19 and 49 at
+  30,000. The write is saved and the read is not.
+- *The shape is no worse than said*: no higher than the old rule's after every seeded commit, at most a page in
+  a hundred larger at the end of each seeded run and two in a hundred with every second key deleted, all
+  asserted, and the two-fifths floor `account.rs` asserts holds as it does now. A run of 2 million rows with
+  every second key deleted, before and after, is the reading's.
+- Hand mutants: the skip off at leaves or at branches, the end of the tree taken everywhere, and the assert's
+  condition made false are each caught. Where a node made by joins is joined again to the one before, a further
+  assert holds that its first part was passed over unweighed, a page not read or a node that held nothing, which
+  is the only way the loop reaches it (account.rs reaches it).
 
 **How it is measured.** The step, which pays the page wherever a put lands on such a half. E2's reading again:
 its rate of commits past their path falls to the rebalances alone, and the figure expected is written beside
 it before it is read; its entries a branch and heights are read again, since the shape moves.
+
+Read at 2 million rows of 4 KiB pages, on #306's 09bd025 (throwaway #316, runs 48439665669 and 48443329792), each
+figure expected written before its run. Of 1,000 settled commits of one key, the rule as built writes past the
+path in 0, 0 and 6 at keys of 8, 16 and 64 bytes, where the old rule does in 16, 20 and 81, #285's figures. On
+the tree halved by deletes, the same height under both, the same 1,000 commits made again write past the path in
+none, where the old rule does in 15, 12 and 12 at every pass. The tree is smaller than the old rule's, not larger:
+98.7%, 96.4% and 99.97% of its pages.
+
+What the reading shows and the rest of this entry does not say: a tree that has shrunk is settled as it is
+touched, not when it shrinks. The first commit to meet a leaf that deletes left small joins it, once, under
+either rule: 62 and 54 of the first 1,000 commits on a tree just halved at keys of 16 and 64 bytes, and 100 and 58
+of 1,000 on keys not met yet. That is not W8's doing, but a step timed after a large delete pays it.
 
 ## The read path
 

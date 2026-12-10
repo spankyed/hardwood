@@ -9,6 +9,14 @@
 //! free once nothing holds a commit before that one. That is the whole rule: [`Space::release`] is told the oldest
 //! commit anything holds.
 //!
+//! **What changed.** A commit says what it changed of the space since the commit before, and what changed is kept as
+//! it changes: each extent that came to be free or stopped being, and each that came to wait or stopped. An extent
+//! that comes and then goes, or goes and then comes, is no change. Reading what changed is as long as what changed,
+//! whatever the space is.
+//!
+//! **Going back.** A commit refused leaves the space as it found it: from a mark, each change is kept with what undoes
+//! it, and going back undoes them, the newest first.
+//!
 //! Nothing here reads the file or knows what a page is. What is free is kept in memory: the file has no place
 //! that says it until there is a checkpoint to say it in, which is a later stage's.
 
@@ -19,7 +27,7 @@ use alloc::vec::Vec;
 pub type Extent = (u64, u64);
 
 /// The free pages of a file and the pages waiting to be.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct Space {
     /// Each free extent, by its first page. No two touch.
     free: BTreeMap<u64, u64>,
@@ -27,9 +35,63 @@ pub struct Space {
     sizes: BTreeSet<(u64, u64)>,
     /// What each commit stopped using.
     queued: BTreeMap<u64, Vec<Extent>>,
+    /// How many pages wait under each commit.
+    queued_pages: BTreeMap<u64, u64>,
     /// What is leased, and the parts of it that are free: held out, and given to nothing meanwhile.
     leased: Vec<Extent>,
     out: Vec<Extent>,
+    /// The free extents as a commit says them: what is free and what is held out, joined. No two touch.
+    told: BTreeMap<u64, u64>,
+    /// What changed since the space was last said.
+    changed: Changed,
+    /// Since a mark, each change and what undoes it.
+    undo: Option<Undo>,
+}
+
+/// What changed of the space since it was last said: what stopped being free and what came to be, and what stopped
+/// waiting and what came to.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Changed {
+    /// Free extents that were said and are not now.
+    pub free_out: BTreeSet<Extent>,
+    /// Free extents that are now and were not said.
+    pub free_in: BTreeSet<Extent>,
+    /// What was said to wait and does not now.
+    pub waiting_out: BTreeSet<(u64, Extent)>,
+    /// What waits now and was not said to.
+    pub waiting_in: BTreeSet<(u64, Extent)>,
+}
+
+/// A change since a mark, as what undoes it is found from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Step {
+    /// A free extent came to be.
+    Freed(Extent),
+    /// A free extent stopped being.
+    Unfreed(Extent),
+    /// An extent came to be free as a commit says it.
+    Told(Extent),
+    /// An extent stopped being free as a commit says it.
+    Untold(Extent),
+    /// An extent came to wait under a commit, at the end of what waits under it.
+    Queued(u64),
+    /// Everything that waited under a commit stopped waiting.
+    Released(u64, Vec<Extent>),
+    /// The space was said: what changed before.
+    Said(Changed),
+}
+
+/// What undoes the changes since a mark: each change, and what was leased and held out at the mark.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Undo {
+    steps: Vec<Step>,
+    leased: Vec<Extent>,
+    out: Vec<Extent>,
+}
+
+/// Whether two extents share a page: one that only touches the other shares none.
+fn overlap((at, held): Extent, (first, pages): Extent) -> bool {
+    at < first + pages && first < at + held
 }
 
 impl Space {
@@ -39,18 +101,87 @@ impl Space {
         Space::default()
     }
 
+    fn step(&mut self, step: Step) {
+        if let Some(undo) = &mut self.undo {
+            undo.steps.push(step);
+        }
+    }
+
     fn insert(&mut self, first: u64, pages: u64) {
         self.free.insert(first, pages);
         self.sizes.insert((pages, first));
+        self.step(Step::Freed((first, pages)));
     }
 
     fn remove(&mut self, first: u64, pages: u64) {
         self.free.remove(&first);
         self.sizes.remove(&(pages, first));
+        self.step(Step::Unfreed((first, pages)));
     }
 
-    /// Make pages free, joined to the free pages on either side of them. They are pages that were not free.
-    pub fn give(&mut self, (mut first, mut pages): Extent) {
+    /// An extent is free as a commit says it, or stops being: what was said of it is what changed, undone.
+    fn tell(&mut self, extent: Extent, free: bool) {
+        let (to, from) = if free {
+            self.told.insert(extent.0, extent.1);
+            (&mut self.changed.free_in, &mut self.changed.free_out)
+        } else {
+            self.told.remove(&extent.0);
+            (&mut self.changed.free_out, &mut self.changed.free_in)
+        };
+        if !from.remove(&extent) {
+            to.insert(extent);
+        }
+        self.step(if free { Step::Told(extent) } else { Step::Untold(extent) });
+    }
+
+    /// Pages are free as a commit says it, joined to those on either side. They were not.
+    fn tell_given(&mut self, (mut first, mut pages): Extent) {
+        debug_assert!(
+            self.told.range(..first + pages).next_back().is_none_or(|(&at, &held)| at + held <= first),
+            "pages {first}..{} are told free, and some of them are",
+            first + pages
+        );
+        if let Some((&before, &held)) = self.told.range(..first).next_back()
+            && before + held == first
+        {
+            self.tell((before, held), false);
+            (first, pages) = (before, held + pages);
+        }
+        if let Some(&held) = self.told.get(&(first + pages)) {
+            self.tell((first + pages, held), false);
+            pages += held;
+        }
+        self.tell((first, pages), true);
+    }
+
+    /// Pages are no longer free as a commit says it. They were.
+    fn tell_taken(&mut self, (first, pages): Extent) {
+        if pages == 0 {
+            return;
+        }
+        let (at, held) = self.told.range(..=first).next_back().map(|(&at, &held)| (at, held)).expect("it was told");
+        debug_assert!(first + pages <= at + held, "pages {first}..{} are taken, and not all were free", first + pages);
+        self.tell((at, held), false);
+        if at < first {
+            self.tell((at, first - at), true);
+        }
+        if first + pages < at + held {
+            self.tell((first + pages, at + held - first - pages), true);
+        }
+    }
+
+    /// Make pages free, joined to the free pages on either side of them. They are pages that were not free, nor held
+    /// out.
+    pub fn give(&mut self, extent: Extent) {
+        if extent.1 == 0 {
+            return;
+        }
+        self.join(extent);
+        self.tell_given(extent);
+    }
+
+    /// Make pages free as [`Space::give`] does, and nothing more: what they are as a commit says it is as it was.
+    fn join(&mut self, (mut first, mut pages): Extent) {
         if pages == 0 {
             return;
         }
@@ -80,6 +211,7 @@ impl Space {
         if held > pages {
             self.insert(first + pages, held - pages);
         }
+        self.tell_taken((first, pages));
         Some(first)
     }
 
@@ -91,6 +223,7 @@ impl Space {
         if held > pages {
             self.insert(first + pages, held - pages);
         }
+        self.tell_taken((first, pages));
         Some(first)
     }
 
@@ -99,23 +232,25 @@ impl Space {
         let &(pages, _) = self.sizes.iter().next_back()?;
         let &(_, first) = self.sizes.range((pages, 0)..).next()?;
         self.remove(first, pages);
+        self.tell_taken((first, pages));
         Some((first, pages))
     }
 
     /// Hold out what is free of these extents, or comes to be, and let back what was held out before: none of it is
     /// given out.
     pub fn hold_out(&mut self, leased: &[Extent]) {
-        self.leased = leased.to_vec();
+        // A lease of no pages holds nothing out.
+        self.leased = leased.iter().filter(|(_, pages)| *pages > 0).copied().collect();
         self.hold_out_again();
     }
 
     fn hold_out_again(&mut self) {
         for extent in core::mem::take(&mut self.out) {
-            self.give(extent);
+            self.join(extent);
         }
         for (first, pages) in self.leased.clone() {
             let end = first + pages;
-            let over: Vec<Extent> = self.free().filter(|&(at, held)| at < end && first < at + held).collect();
+            let over: Vec<Extent> = self.free().filter(|&extent| overlap(extent, (first, pages))).collect();
             for (at, held) in over {
                 self.remove(at, held);
                 let (from, to) = (first.max(at), end.min(at + held));
@@ -136,12 +271,14 @@ impl Space {
         let end = first + pages;
         let out: Vec<Extent> = core::mem::take(&mut self.out);
         for (at, held) in out {
-            if at < end && first < at + held {
+            if overlap((at, held), (first, pages)) {
+                // What of it is this extent is no longer free as a commit says it.
+                let (from, to) = (first.max(at), end.min(at + held));
+                self.tell_taken((from, to - from));
                 // What of it is not this extent is free, held out again below if it is leased yet.
-                [(at, first.saturating_sub(at).min(held)), (end.max(at), (at + held).saturating_sub(end.max(at)))]
-                    .into_iter()
-                    .filter(|(_, pages)| *pages > 0)
-                    .for_each(|extent| self.give(extent));
+                // A piece of no pages is joined as nothing.
+                self.join((at, first.saturating_sub(at).min(held)));
+                self.join((end.max(at), (at + held).saturating_sub(end.max(at))));
             } else {
                 self.out.push((at, held));
             }
@@ -152,9 +289,42 @@ impl Space {
     /// The free extents, with what is held out among them: what a commit says is free.
     #[must_use]
     pub fn free_and_out(&self) -> Vec<Extent> {
-        let mut all = self.clone();
-        all.hold_out(&[]);
-        all.free().collect()
+        self.told().collect()
+    }
+
+    /// The free extents, with what is held out among them, in the order they lie in: what a commit says is free.
+    pub fn told(&self) -> impl Iterator<Item = Extent> + '_ {
+        self.told.iter().map(|(&first, &pages)| (first, pages))
+    }
+
+    /// Hold the space to what it is said to be, for a check to ask after each change: no extent of no pages, free,
+    /// held out, waiting or told; the free extents and the told ones each none touching another; the free extents the
+    /// same by where they are and by how long; and the pages waiting under each commit counted as they are.
+    ///
+    /// # Panics
+    ///
+    /// Where it is not.
+    #[doc(hidden)]
+    pub fn assert_whole(&self) {
+        let lists = [
+            ("free", self.free().collect::<Vec<_>>()),
+            ("held out", self.out.clone()),
+            ("told", self.told().collect()),
+        ];
+        for (what, extents) in &lists {
+            assert!(extents.iter().all(|(_, pages)| *pages > 0), "an extent of no pages {what}: {extents:?}");
+        }
+        for (what, extents) in [&lists[0], &lists[2]] {
+            assert!(extents.windows(2).all(|two| two[0].0 + two[0].1 < two[1].0), "{what} extents touch: {extents:?}");
+        }
+        let sizes: BTreeSet<(u64, u64)> = self.free.iter().map(|(&first, &pages)| (pages, first)).collect();
+        assert_eq!(self.sizes, sizes, "the free extents by how long are those by where");
+        for (commit, extents) in &self.queued {
+            assert!(extents.iter().all(|(_, pages)| *pages > 0), "an extent of no pages waits: {extents:?}");
+            let pages: u64 = extents.iter().map(|(_, pages)| pages).sum();
+            assert_eq!(self.queued_pages.get(commit), Some(&pages), "the pages waiting under {commit}");
+        }
+        assert_eq!(self.queued_pages.len(), self.queued.len(), "a count of pages waiting under no commit");
     }
 
     /// How many extents [`Space::free_and_out`] can come to, at most.
@@ -170,17 +340,38 @@ impl Space {
         self.sizes.range((pages, 0)..).next().map(|&(_, first)| first)
     }
 
+    /// What waits under a commit comes to, or stops: what was said of it is what changed, undone.
+    fn wait(&mut self, entry: (u64, Extent), waits: bool) {
+        let (to, from) = if waits {
+            *self.queued_pages.entry(entry.0).or_default() += entry.1.1;
+            (&mut self.changed.waiting_in, &mut self.changed.waiting_out)
+        } else {
+            (&mut self.changed.waiting_out, &mut self.changed.waiting_in)
+        };
+        if !from.remove(&entry) {
+            to.insert(entry);
+        }
+    }
+
     /// Have pages wait that `commit` stopped using.
     pub fn queue(&mut self, commit: u64, extent: Extent) {
         if extent.1 > 0 {
             self.queued.entry(commit).or_default().push(extent);
+            self.wait((commit, extent), true);
+            self.step(Step::Queued(commit));
         }
     }
 
     /// Make free what every commit up to `oldest` stopped using, `oldest` being the oldest commit anything holds.
     pub fn release(&mut self, oldest: u64) {
         while let Some(entry) = self.queued.first_entry().filter(|entry| *entry.key() <= oldest) {
-            for extent in entry.remove() {
+            let (commit, extents) = entry.remove_entry();
+            self.queued_pages.remove(&commit);
+            for &extent in &extents {
+                self.wait((commit, extent), false);
+            }
+            self.step(Step::Released(commit, extents.clone()));
+            for extent in extents {
                 self.give(extent);
             }
             // A replay releases what waited in its checkpoint, and some of that is free by the newest commit and leased.
@@ -200,9 +391,172 @@ impl Space {
         self.queued.iter().flat_map(|(&commit, extents)| extents.iter().map(move |&extent| (commit, extent)))
     }
 
+    /// How many pages wait under the commits up to `oldest`, or under any if none is named. It sums one count for
+    /// each commit that has pages waiting: its cost is in those commits, which the commits between checkpoints
+    /// bound, and not in the extents or the pages.
+    #[must_use]
+    pub fn waiting(&self, oldest: Option<u64>) -> u64 {
+        match oldest {
+            Some(oldest) => self.queued_pages.range(..=oldest).map(|(_, pages)| pages).sum(),
+            None => self.queued_pages.values().sum(),
+        }
+    }
+
     /// How many pages are free.
     #[must_use]
     pub fn free_pages(&self) -> u64 {
         self.free.values().sum()
+    }
+
+    /// What changed since the space was last said.
+    #[must_use]
+    pub fn changed(&self) -> &Changed {
+        &self.changed
+    }
+
+    /// What the space was when it was last said: what is so now, with what changed since undone.
+    #[must_use]
+    pub fn as_said(&self) -> (BTreeSet<Extent>, BTreeSet<(u64, Extent)>) {
+        let mut free: BTreeSet<Extent> = self.told().collect();
+        let mut waiting: BTreeSet<(u64, Extent)> = self.queued().collect();
+        for extent in &self.changed.free_in {
+            free.remove(extent);
+        }
+        free.extend(self.changed.free_out.iter().copied());
+        for entry in &self.changed.waiting_in {
+            waiting.remove(entry);
+        }
+        waiting.extend(self.changed.waiting_out.iter().copied());
+        (free, waiting)
+    }
+
+    /// What is so now is said: nothing has changed since.
+    pub fn said(&mut self) {
+        let changed = core::mem::take(&mut self.changed);
+        self.step(Step::Said(changed));
+    }
+
+    /// Keep what undoes each change from here, for [`Space::back`]. Marks do not nest: one is taken with none kept.
+    pub fn mark(&mut self) {
+        assert!(self.undo.is_none(), "a mark is taken with none kept");
+        self.undo = Some(Undo { steps: Vec::new(), leased: self.leased.clone(), out: self.out.clone() });
+    }
+
+    /// Whether a mark is kept: whether [`Space::back`] goes back to anything.
+    #[must_use]
+    pub fn is_marked(&self) -> bool {
+        self.undo.is_some()
+    }
+
+    /// Keep what changed since the mark, and no longer what undoes it.
+    pub fn keep(&mut self) {
+        self.undo = None;
+    }
+
+    /// Have the space be as it was at the mark, and keep nothing more. With no mark, nothing changes.
+    pub fn back(&mut self) {
+        let Some(Undo { steps, leased, out }) = self.undo.take() else {
+            return;
+        };
+        for step in steps.into_iter().rev() {
+            match step {
+                Step::Freed((first, pages)) => self.remove(first, pages),
+                Step::Unfreed((first, pages)) => self.insert(first, pages),
+                Step::Told(extent) => self.tell(extent, false),
+                Step::Untold(extent) => self.tell(extent, true),
+                Step::Queued(commit) => {
+                    let under = self.queued.get_mut(&commit).expect("what was queued waits");
+                    let extent = under.pop().expect("what was queued waits");
+                    if under.is_empty() {
+                        self.queued.remove(&commit);
+                    }
+                    self.wait((commit, extent), false);
+                    let pages = self.queued_pages.get_mut(&commit).expect("what was queued is counted");
+                    *pages -= extent.1;
+                    if *pages == 0 {
+                        self.queued_pages.remove(&commit);
+                    }
+                }
+                Step::Released(commit, extents) => {
+                    for &extent in &extents {
+                        self.wait((commit, extent), true);
+                    }
+                    self.queued.insert(commit, extents);
+                }
+                Step::Said(changed) => self.changed = changed,
+            }
+        }
+        (self.leased, self.out) = (leased, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A space made whole by its own calls, then broken by hand in one way: the check says it is not whole.
+    fn broken(by: impl FnOnce(&mut Space)) {
+        let mut space = Space::new();
+        space.give((0, 4));
+        space.give((10, 2));
+        space.queue(3, (20, 2));
+        space.assert_whole();
+        by(&mut space);
+        space.assert_whole();
+    }
+
+    #[test]
+    #[should_panic(expected = "an extent of no pages free")]
+    fn a_free_extent_of_no_pages_is_not_whole() {
+        broken(|space| space.insert(30, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "an extent of no pages held out")]
+    fn an_extent_of_no_pages_held_out_is_not_whole() {
+        broken(|space| space.out.push((30, 0)));
+    }
+
+    #[test]
+    #[should_panic(expected = "free extents touch")]
+    fn two_free_extents_that_touch_are_not_whole() {
+        broken(|space| space.insert(4, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "told extents touch")]
+    fn two_told_extents_that_touch_are_not_whole() {
+        broken(|space| {
+            space.told.insert(30, 2);
+            space.told.insert(32, 1);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "the free extents by how long are those by where")]
+    fn a_free_extent_not_found_by_how_long_is_not_whole() {
+        broken(|space| {
+            space.free.insert(30, 2);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "an extent of no pages waits")]
+    fn an_extent_of_no_pages_waiting_is_not_whole() {
+        broken(|space| space.queued.entry(3).or_default().push((40, 0)));
+    }
+
+    #[test]
+    #[should_panic(expected = "the pages waiting under 3")]
+    fn pages_waiting_miscounted_are_not_whole() {
+        broken(|space| space.queued.entry(3).or_default().push((40, 1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "a count of pages waiting under no commit")]
+    fn a_count_under_no_commit_is_not_whole() {
+        broken(|space| {
+            space.queued_pages.insert(5, 1);
+        });
     }
 }

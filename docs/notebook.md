@@ -62,6 +62,25 @@ whoever writes this up.
   What is left of a point read is not the sum: the same key read again, with nothing summed, costs over 5 µs in
   the scratch program.
 
+- **2026-12-09, the reviewer and the kernel's writer. Six pages for a path of five, from a cut and a join
+  that disagreed.** E2's reading had one settled commit of one key, at 4 KiB and 2 million rows of 64-byte keys,
+  write a tree page more than its path. Read page by page, three of 41 such commits did: two leaves of 20 rows
+  where one leaf is written, and twice two branches of about 36 entries. A page that overflows is cut in halves by
+  bytes under the prefix the two share, and each half then takes a longer prefix of its own: 20 rows that weigh
+  2,059 bytes at the pair's prefix weigh 2,040 at their own, under the half of 4,096 that makes a node small. So
+  the next commit to touch either half joined it to its neighbour and cut the two back where they had been. The
+  first remedy, a node left alone down to a quarter, was dropped before it was written: no line set once clears
+  a prefix's gain, which can be the prefix's limit a row. The join is now weighed by the write's own cut, and
+  left alone where that cut is the one already there. Its first run showed two more things believed and wrong: that the trees would be the old rule's, page for page (the old rule's join of two
+  left one node that a third small one joined, and three were cut together, so W8 is a change of shape, measured:
+  no higher, and within two pages in a hundred), and that a settled commit of one key would never write past its
+  path (a node beside a fuller one is evened out once, which is the half rule working). Two lines written on the
+  way were taken out again because no tree reached them: a join left alone also where the cut would only move the
+  split to one no more even, which nothing in thirty-six shapes of tree ever met, and two branches joined anyway
+  where a page at their edge was small, which would read and write the two again to cut them back. The property
+  first asked for, that a join leaves no page it writes small, was false of rebalances: a large row where the
+  cut falls, or a half's longer prefix, leaves one under half. What tells the waste is what the join writes: the
+  pages it read, cut where they met, which is now asserted of every node joins made, as it finally stands.
 - **2026-12-09, the kernel's writer. A model kinder than the system.** W4's model (`membership.rs`) first let a
   process that went and came back keep its place in a writer's kept listing, under the index it had, so the
   writer looked at the slots of a file it had never listed. design.md has a process make a new file under a name
@@ -243,12 +262,34 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   ends. A mutant that only spins says nothing about the tests; a loop whose bound a mutant can take away is what
   made it spin.
 
+- **2026-12-09, the kernel's writer. A figure written before it was read, and wrong.** For elmdb's restore of a
+  hundred trees, what a load holds in memory was expected to be a few pages, a leaf being filled and a branch a level,
+  and the first reading agreed: none. It read the write's trees, which hold nothing of a load. A load keeps what each
+  leaf it wrote is to its parent until it is done, so it grows with the tree, and copied all of it once more to write
+  the branches. Counted where it is kept, it was 275 bytes a leaf. A figure that agrees with what was expected is read
+  again for what it counts. Held only inside a band after that, seven mutants of the sum that makes the figure lived
+  through it: a part subtracted, multiplied or mis-sized moved the sum by less than the band was wide. It is held now
+  by what the allocator gives back when the load is dropped, counted by an allocator that counts for the thread
+  (`hardwood_measure::heap`), equal at nineteen stops from one row to four extents, and each of the seven fails at its
+  first stop. A figure a structure gives of itself is held to a measure that reads none of what it sums.
 - **2026-12-09, the reviewer and the kernel's writer. A page size the door could not be asked for.** To read what
   a larger page buys (hardwood#275), the times needed the door to make a database at 8 and 16 KiB, which the format
   had always taken and the door never offered. Two rules were weighed for an open that asks a size of a database
   made at another: refuse it, or open the file at its own. Refusing would have the caller keep what each database
   was made with, which the file's header says already, so the file's own size wins and the door says which it is.
 
+- **2026-12-09, the reviewer's mutant run and the kernel's writer. Five survivors in what W1 keeps of the space,
+  and a test that never reached what it was for.** The reviewer's run of `space.rs` left five: in holding out and in
+  claiming, `at < end` and `first < at + held` each made `<=`, and a filter of pieces of no pages made `>=`. A test
+  that a lease or a claim only touching an extent changes nothing of it killed the four comparisons. Writing it found
+  a defect: a lease of no pages inside a free extent split it in two that touch, which a commit would then say. The
+  filter was equivalent, since joining takes a piece of no pages as nothing, and is gone. The two sites now share one
+  test of whether extents overlap. The space now holds itself whole after each change in a build that checks itself.
+  `abandoned.rs`, which stops a commit at each of its calls, had reached no stop after a page of the stopped commit's
+  chain was written (59 stops, none after a chain page), though the test said that was what it was for: the stopped
+  commit's chain was one page. It now frees a row from every other leaf of a table scattered over hundreds, so its
+  chain takes more pages; 3 of 665 stops come after one, and the test asserts at least one does. An ordinary test
+  would have found the split lease only by asking for it; the mutant run is what asked.
 - **2026-12-09, the kernel's writer. A race one schedule in two hundred reached.** W3 changed no journal code, and
   its push failed a test of the journal: a process joins while another trims. With fewer calls a commit, the
   schedule's seed 13 put another process's making of a segment between two reads an open made of it, the header
@@ -263,6 +304,18 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   panicked, and each looking part has a counted bound, held to four times what it comes to (61 and 72 looks at
   most, of 4,096). Planted again, the same count fails in a hundredth of a second. A test that waits on another
   part's success hides that part's failure as a timeout.
+- **2026-12-09, the kernel's writer. The same shape a third time, found by capping the runner.** With those two
+  bounded, five of the twelve plants still never ended: their runners were shut down, not timed out. Run one test
+  at a time under a cap on memory, all five stopped in one test, `unwinds.rs`'s checkpoint given up at any step,
+  asking for 8 GiB: its checkpointing part looked for a flag only the writing part's finish set, and kept every
+  answer, so a panicked writer left it filling memory until the machine gave out. Bounded as the other two (at
+  most 949 checkpoints asked for in a run, of 8,192), a writer that panics now ends the run at once. Reading the
+  tests for the shape, `probes/tests/locks.rs` has it with real threads. Then every open loop in the kernel's and the checks'
+  tests was read for it: six wait on a flag another part sets, of which five had no end but the flag (now each
+  bounded, here, in #305 and in #310). Fifteen more end only on the kernel's own progress or the system's answer:
+  committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
+  asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
+  most it reaches, and each was shown to fail, naming that count, when held just under it.
 
 ## What review changed
 
