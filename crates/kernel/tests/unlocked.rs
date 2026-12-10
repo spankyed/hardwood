@@ -438,3 +438,75 @@ fn a_read_whose_last_record_was_written_over_reads_the_journal_again() {
     assert!(matches!(read, Err(Error::Expired)), "{read:?}");
     assert_eq!(*asked.borrow(), BTreeMap::new());
 }
+
+/// Crafted (the reviewer, on #357): a read whose last record outlives the records before it. A writer syncs, then
+/// commits a transaction long enough to cross into the next segment, and after it one small commit there; the open
+/// reads to the small one. The system writes the next segment back of its own accord, and its write-back of the first
+/// fails, giving up the sectors the long transaction was written to there: they read as the medium has them, zeros.
+/// The writer is killed. A writer that opens recovers where the long transaction began and zeroes what lies past, the
+/// next segment past its header among it, which it syncs only once it appends there; the system's write-back of those
+/// zeros fails as well, after it took two checkpoints in the first segment, and they read as the medium has them: the
+/// small commit as written. The record that ended the open's reading is whole and its chain as read, but the
+/// journal before it is not what the open read, and the read expired.
+#[test]
+fn a_read_whose_last_record_outlived_the_records_before_it_expired() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, SEGMENT, 1).expect("it is made");
+    for n in 0..20u32 {
+        hold.transact(|db| db.put(b"t", &key(n), &n.to_le_bytes())).expect("it is committed");
+    }
+    assert!(hold.checkpoint().expect("it is taken").is_some());
+    hold.sync().expect("it syncs");
+    let long = hold.journal().tail();
+    let mut n = 1_000u32;
+    while hold.journal().tail().segment == 0 {
+        hold.transact(|db| {
+            for _ in 0..300u32 {
+                db.put(b"t", &key(n), &[7; 100])?;
+                n += 1;
+            }
+            Ok(())
+        })
+        .expect("it is committed");
+    }
+    let small = hold.journal().tail();
+    hold.transact(|db| db.put(b"t", &key(22), &22u32.to_le_bytes())).expect("it is committed");
+    assert_eq!((long.segment, small.segment), (0, 1), "the long transactions cross into the next segment");
+    let (mounted, asked) = Mounted::new(&machine);
+    let mut unlocked = Unlocked::open(mounted, WHICH, SEGMENT).expect("it opens");
+    assert_eq!(unlocked.read(|db| db.get(At::Writing, b"t", &key(22))), Ok(Some(22u32.to_le_bytes().to_vec())));
+    // The next segment is written back; the first's write-back fails, and what it gave up reads as the medium has it.
+    let mut process = machine.process();
+    process.segment(1, false).expect("it is there").expect("it is there").sync().expect("it is written back");
+    let sector = 512u64;
+    let mut first = process.segment(0, false).expect("it is there").expect("it is there");
+    let from = long.at.div_ceil(sector) * sector;
+    let len = first.len() - from;
+    first.write(from, &vec![0; usize::try_from(len).expect("small")]).expect("given up");
+    machine.kill(hold.system().me());
+    for (lock, of) in machine.held_by_the_dead() {
+        machine.let_go(lock, of);
+    }
+    std::mem::forget(hold);
+    let medium = machine.bytes(Name::Segment(1)).expect("there is a segment");
+    let mut opener = Hold::open(machine.process(), WHICH, SEGMENT).expect("it recovers");
+    let zeroed = machine.bytes(Name::Segment(1)).expect("there is a segment");
+    let at = usize::try_from(small.at).expect("small");
+    assert!(zeroed[at..at + 64].iter().all(|byte| *byte == 0), "the recovery zeroed the next segment");
+    for round in 0..2u32 {
+        for n in 0..5u32 {
+            opener.transact(|db| db.put(b"u", &key(n), &[round as u8; 8])).expect("it is committed");
+        }
+        assert!(opener.checkpoint().expect("it is taken").is_some());
+    }
+    opener.sync().expect("it syncs");
+    let tail = opener.journal().tail();
+    assert_eq!(tail.segment, 0, "the writer's records all lie in the first segment: {tail:?}");
+    // Its zeros of the next segment, made again as it went, are not synced: it syncs a segment once it appends there.
+    // The system's write-back of them fails, and they read as the medium has them.
+    let mut next = process.segment(1, false).expect("it is there").expect("it is there");
+    next.write(0, &medium).expect("given up");
+    let read = unlocked.read(|db| db.get(At::Writing, b"t", &key(7)));
+    assert!(matches!(read, Err(Error::Expired)), "{read:?}");
+    assert_eq!(*asked.borrow(), BTreeMap::new());
+}
