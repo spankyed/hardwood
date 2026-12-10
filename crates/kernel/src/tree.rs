@@ -76,6 +76,7 @@ use hardwood_format::{Malformed, PageNumber};
 use crate::space::{Extent, Space};
 
 mod build;
+mod cells;
 mod chain;
 mod changed;
 mod cuts;

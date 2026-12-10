@@ -317,27 +317,15 @@ impl Buffer {
 
     /// How the `nth` cell's key compares with `key`.
     fn compare(&self, nth: usize, key: &[u8]) -> Ordering {
-        let cell = self.cell(nth);
-        let rest = cell.key.rest.map_or(&[][..], |spill| &self.rests[&spill.hash][..]);
-        self.leaf().prefix().iter().chain(cell.key.here).chain(rest).cmp(key.iter())
+        let rests = |spill: &Spill| Ok::<_, Malformed>(&self.rests[&spill.hash][..]);
+        cells::order(self.leaf().prefix(), &self.cell(nth).key, key, rests).expect("a rest is held")
     }
 
     /// Where `key` is, or where it would go: as `binary_search` gives it.
     fn find(&self, key: &[u8]) -> Result<usize, usize> {
-        let (mut low, mut high) = (0, self.len());
-        // Each look halves what is left of a leaf of no more than 2^16 cells.
-        for _ in 0..=u16::BITS {
-            if low == high {
-                break;
-            }
-            let middle = low + (high - low) / 2;
-            match self.compare(middle, key) {
-                Ordering::Less => low = middle + 1,
-                Ordering::Greater => high = middle,
-                Ordering::Equal => return Ok(middle),
-            }
-        }
-        Err(low)
+        // As a read searches a page of the store: its rests are held beside it, by the hash each spill says.
+        let rests = |spill: &Spill| Ok::<_, Malformed>(&self.rests[&spill.hash][..]);
+        cells::find(&self.leaf(), key, rests).expect("its cells are cells")
     }
 
     /// The change made where the buffer lies, if the prefix stands and the cells fit: a copy of the page if a mark

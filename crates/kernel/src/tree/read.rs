@@ -223,11 +223,9 @@ impl<F: File> Db<F> {
                 (Kind::Leaf, 1) => {
                     let leaf = Leaf::open(&bytes)?;
                     self.believe_leaf(&leaf)?;
-                    let (at, found) =
-                        self.search(leaf.len(), |db, nth| db.order(leaf.prefix(), &leaf.cell(nth)?.key, key))?;
-                    if !found {
+                    let Ok(at) = cells::find(&leaf, key, |rest| self.spilled(rest))? else {
                         return Ok(None);
-                    }
+                    };
                     // Where a value that lies elsewhere lies was held with the leaf.
                     let value = leaf.cell(at)?.value;
                     return match value.rest {
@@ -243,10 +241,12 @@ impl<F: File> Db<F> {
                     }
                     // The last entry whose separator is not past the key, and the first if none is: the first's
                     // separator is the branch's fence, and not looked at.
-                    let (past, _) = self.search(branch.len() - 1, |db, nth| {
-                        let order = db.order(branch.prefix(), &branch.entry(nth + 1)?.key, key)?;
-                        Ok(if order == Ordering::Equal { Ordering::Less } else { order })
-                    })?;
+                    let past = cells::search(branch.len() - 1, |nth| {
+                        let order =
+                            cells::order(branch.prefix(), &branch.entry(nth + 1)?.key, key, |rest| self.spilled(rest))?;
+                        Ok::<_, Error>(if order == Ordering::Equal { Ordering::Less } else { order })
+                    })?
+                    .unwrap_or_else(|past| past);
                     child = branch.entry(past)?.child;
                     level -= 1;
                 }
@@ -304,44 +304,6 @@ impl<F: File> Db<F> {
             None => None,
         };
         Ok(Held { here: key.here, whole })
-    }
-
-    /// Where among `len` things in order a key goes, by `order` of the one with `nth` before it against the key: the
-    /// number of those before it, and whether one is it.
-    fn search(
-        &mut self,
-        len: usize,
-        mut order: impl FnMut(&mut Self, usize) -> Result<Ordering, Error>,
-    ) -> Result<(usize, bool), Error> {
-        let (mut low, mut high) = (0, len);
-        while low < high {
-            let middle = low + (high - low) / 2;
-            match order(self, middle)? {
-                Ordering::Less => low = middle + 1,
-                Ordering::Greater => high = middle,
-                Ordering::Equal => return Ok((middle, true)),
-            }
-        }
-        Ok((low, false))
-    }
-
-    /// How a key as a page has it, after the page's `prefix`, is ordered against `key`: the bytes past what the cell
-    /// holds are read only if all before them are the key's.
-    fn order(&mut self, prefix: &[u8], part: &Part<'_>, key: &[u8]) -> Result<Ordering, Error> {
-        let mut left = key;
-        for held in [prefix, part.here] {
-            let common = held.len().min(left.len());
-            match held[..common].cmp(&left[..common]) {
-                Ordering::Equal if left.len() < held.len() => return Ok(Ordering::Greater),
-                Ordering::Equal => left = &left[held.len()..],
-                order => return Ok(order),
-            }
-        }
-        match &part.rest {
-            None if left.is_empty() => Ok(Ordering::Equal),
-            None => Ok(Ordering::Less),
-            Some(rest) => Ok(self.spilled(rest)?.as_slice().cmp(left)),
-        }
     }
 
     /// Every row of `node` that is in `range`, in order or backward, until `each` says to stop. Whether it went
