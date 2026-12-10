@@ -49,6 +49,8 @@ struct Log {
     owed: BTreeSet<u64>,
     /// Calls made by a process that owed a wake: a let go of a lock not followed by one.
     unwoken: usize,
+    /// How many times each process in the round being counted gave up on the sync lock.
+    passed: BTreeMap<u64, u64>,
     /// Rounds of the round being counted that took the writer lock, to append again or to wait for a commit being
     /// published as they looked.
     writer_rounds: usize,
@@ -342,11 +344,20 @@ fn made(commits: u8) -> (Machine, Hold<Process>, Seq) {
 /// sleeps a waiter makes is the system's: the simulator's ends at any change of the machine, as a real wait may end
 /// for nothing, and its clock passes every sleep's bound at one turn in sixteen. It is reported. (Written first: at
 /// most two tries and one sleep. Read: a waiter refused 11 times and sleeping as often as the holder's round ran on.)
+///
+/// So the simulator's clock passes a second in about 160 turns, whatever the holder does in them, and the holder's
+/// round, which appends again under the writer lock, takes more: waiters give up on the sync lock in nearly every
+/// order (read with the give-up first built, expecting none: one to three waiters of four in each of the first
+/// seventeen seeds). That is the clock's pace and not a holder making no progress, so they are counted and reported,
+/// not refused; a round tries the lock twice at most, so none gives up more often. What they cost is held all the
+/// same: a waiter that gives up and cannot vouch for what lies before its commit appends again, by which time the
+/// holder's sync has answered it, and the round is still one sync, the holder's, under the lock. On a system whose
+/// clock is time, none is expected (`docs/track.md`'s reading from four processes).
 #[test]
 fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sync() {
     const PROCESSES: usize = 4;
     let mut most = Tries::default();
-    let (mut most_wakes, mut writer_rounds) = (0, 0);
+    let (mut most_wakes, mut writer_rounds, mut passed, mut most_passed) = (0, 0, 0, 0);
     for seed in 0..32_u64 {
         let (machine, maker, newest) = made(4);
         let log = Shared::default();
@@ -358,7 +369,8 @@ fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sy
                     log.lock().expect("held").waiting.insert(hold.system().me());
                     let durable = hold.sync().expect("it syncs");
                     assert!(durable >= newest, "answered {durable:?}, short of {newest:?}");
-                    assert_eq!(hold.passed(), 0, "a holder that went on was passed");
+                    let me = hold.system().me();
+                    log.lock().expect("held").passed.insert(me, hold.passed());
                 }) as Part
             })
             .collect();
@@ -375,9 +387,17 @@ fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sy
         assert!(log.woke_after_every_let_go(), "seed {seed}: a let go of the sync lock woke nobody");
         assert!(log.wakes <= 2 * PROCESSES, "seed {seed}: {} wakes", log.wakes);
         writer_rounds += log.writer_rounds;
+        for (who, &times) in &log.passed {
+            // A round tries the sync lock twice at most: as it begins, and under the writer lock to append again.
+            assert!(times <= 2, "seed {seed}: process {who} gave up {times} times");
+            passed += times;
+            most_passed = most_passed.max(times);
+        }
         most_wakes = most_wakes.max(log.wakes);
         for (who, &it) in &log.tries {
-            assert!(it.refused <= it.sleeps, "seed {seed}: process {who} spun: {it:?}");
+            // A try refused is followed by a sleep, but for the one after which it gave up on the lock.
+            let passed = log.passed.get(who).copied().unwrap_or(0) as usize;
+            assert!(it.refused <= it.sleeps + passed, "seed {seed}: process {who} spun: {it:?}");
             assert!(it.taken <= 3, "seed {seed}: process {who} took a lock past its round's three: {it:?}");
             most.taken = most.taken.max(it.taken);
             most.refused = most.refused.max(it.refused);
@@ -394,6 +414,7 @@ fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sy
         2 * PROCESSES
     );
     eprintln!("group_sync: {writer_rounds} of {} waiters took the writer lock in their round", 32 * PROCESSES);
+    eprintln!("group_sync: {passed} give-ups of the sync lock in all, at most {most_passed} by a waiter");
 }
 
 /// Every sync of the journal and of the data file, of commits, rounds, checkpoints and closes, in every order a
@@ -642,31 +663,45 @@ fn commits_made_during_a_sync_are_answered_by_the_next_one_sync() {
 /// A process that holds the sync lock and makes no progress, stopped while it holds it, keeps nobody from durability
 /// (`durable.one-sync-at-a-time-past-a-stopped-holder`): a waiter that has found it held for a second of the system's
 /// clock with the durable number unmoved gives up on the lock, and syncs without it what it would have synced under
-/// it. Another process holds the lock and never lets it go. Written before it was read: the waiter refused at its
-/// first try and sleeping its tenth of a second ten times, a second of the clock, then one sync of segment 0 without
-/// the lock that answers it, one give-up.
+/// it. Another process holds the lock and never lets it go.
+///
+/// Written before it was read: a waiter for another's commits, refused at its first try and sleeping its tenth of a
+/// second ten times, a second of the clock, then one sync of segment 0 without the lock that answers it, one
+/// give-up. Read: two give-ups, since the commits were made before it joined, and a process vouches for no record
+/// written before it opened: it gives up, appends again under the writer lock, and finds the lock held there too.
+/// So there are three cases, by what the waiter waits for. Commits made before it joined: two give-ups, twenty
+/// sleeps, two seconds (written so after that reading). Its own commit: one, ten, one second (written so before it
+/// was read). Another's commit made after it joined, which it vouches for: one, ten, one second (read so first,
+/// the case having been meant as the one before).
 #[test]
 fn a_holder_of_the_sync_lock_that_makes_no_progress_is_passed_after_a_second_of_the_clock() {
-    let (machine, maker, newest) = made(3);
+    let (machine, mut maker, before) = made(3);
     let mut stopped = machine.process();
     assert_eq!(stopped.lock(Lock::Sync, How::Exclusive, false), Ok(true), "it holds the sync lock and stops");
     let log = Shared::default();
     let mut process = machine.process();
     let mut waiter = Hold::join(Watched::new(&mut process, &log), WHICH, LEAST, 1).expect("it is laid out");
     log.lock().expect("held").waiting.insert(waiter.system().me());
-    let began = waiter.system().now();
-    assert_eq!(waiter.sync(), Ok(newest), "it is answered past the holder");
-    let took = waiter.system().now() - began;
-    assert_eq!(waiter.passed(), 1, "one give-up");
-    let log = log.lock().expect("held");
-    let it = log.tries[&waiter.system().me()];
-    eprintln!("group_sync: passed after {took} ms of the clock, {it:?}, syncs {:?}", log.syncs);
-    assert_eq!(it.sleeps, 10, "{it:?}");
-    assert!((1_000..1_100).contains(&took), "{took} ms");
-    assert_eq!(
-        log.syncs.iter().map(|(_, file, held)| (file.as_str(), *held)).collect::<Vec<_>>(),
-        [("segment 0", false)]
-    );
+    let me = waiter.system().me();
+    let mut case = |waiter: &mut Hold<Watched<'_>>, what: &str, seq: Seq, give_ups: u64, within: (u64, u64)| {
+        log.lock().expect("held").syncs.clear();
+        let (passed, sleeps) = (waiter.passed(), log.lock().expect("held").tries.get(&me).map_or(0, |it| it.sleeps));
+        let began = waiter.system().now();
+        assert_eq!(waiter.sync_to(seq), Ok(seq), "{what}: it is answered past the holder");
+        let took = waiter.system().now() - began;
+        let log = log.lock().expect("held");
+        let slept = log.tries[&me].sleeps - sleeps;
+        eprintln!("group_sync: {what}: {took} ms of the clock, {slept} sleeps, syncs {:?}", log.syncs);
+        assert_eq!((waiter.passed() - passed, slept), (give_ups, 10 * give_ups as usize), "{what}");
+        assert!((within.0..within.1).contains(&took), "{what}: {took} ms");
+        let syncs: Vec<_> = log.syncs.iter().map(|(_, file, held)| (file.as_str(), *held)).collect();
+        assert_eq!(syncs, [("segment 0", false)], "{what}");
+    };
+    case(&mut waiter, "commits made before it joined", before, 2, (2_000, 2_200));
+    let (own, ()) = waiter.transact(|db| db.put(b"t", b"own", b"1").map(|_| ())).expect("it is committed");
+    case(&mut waiter, "its own commit", own, 1, (1_000, 1_100));
+    let (after, ()) = maker.transact(|db| db.put(b"t", b"after", b"2").map(|_| ())).expect("it is committed");
+    case(&mut waiter, "another's commit made after it joined", after, 1, (1_000, 1_100));
     drop((maker, stopped));
 }
 
@@ -675,7 +710,9 @@ fn a_holder_of_the_sync_lock_that_makes_no_progress_is_passed_after_a_second_of_
 /// the durable number is, finds it held by one that never lets it go; as it calls for it the fourth time, another
 /// process commits and syncs, passing the same holder, which takes a second of the clock, and raises the number.
 /// Written before it was read: the checkpoint's sync of the data file after its thirteenth sleep, three before the
-/// rise and ten after; counted from its first refusal alone it would be after its third.
+/// rise and ten after; counted from its first refusal alone it would be after its third. Read: after its fourteenth.
+/// The other's sync bumps the wake word inside the checkpoint's try, after it read the word, so the sleep that
+/// follows ends at once and the clock does not move: three, one the wake ended, and ten.
 #[test]
 fn the_second_before_a_holder_is_passed_is_counted_again_when_the_durable_number_rises() {
     let (machine, mut maker, _) = made(3);
@@ -710,6 +747,6 @@ fn the_second_before_a_holder_is_passed_is_counted_again_when_the_durable_number
         log.syncs
     );
     assert!(!log.syncs[data].2, "past the holder, without the lock");
-    assert_eq!(log.slept_before[data], 13, "three sleeps before the rise and ten after");
+    assert_eq!(log.slept_before[data], 14, "three sleeps before the rise, one a wake ended, and ten after");
     drop(stopped);
 }
