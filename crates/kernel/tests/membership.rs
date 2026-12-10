@@ -28,47 +28,8 @@ type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 /// How many times each call was asked, by its name.
 type Calls = Rc<RefCell<BTreeMap<&'static str, usize>>>;
 
-/// What runs as a call is asked, before it is handed on: given the call's name, and for `slots` whose and which. A
-/// swap of a word of a block of slots runs it too, as `swap` and the block, though it is not a call of the system.
+/// What runs as a call is asked, before it is handed on: given the call's name, and for `slots` whose and which.
 type Before = Rc<RefCell<Option<Box<dyn FnMut(&'static str, u64, u32)>>>>;
-
-/// Run what runs before, taken out while it runs, so that what it runs may ask this system nothing of it.
-fn run_before(before: &Before, call: &'static str, of: u64, block: u32) {
-    let run = before.borrow_mut().take();
-    if let Some(mut run) = run {
-        run(call, of, block);
-        before.borrow_mut().get_or_insert(run);
-    }
-}
-
-/// Memory of the simulated machine's, a swap of which runs what runs before.
-struct Hooked {
-    words: <Process as System>::Shared,
-    before: Before,
-    /// Which block of slots it is, or none for the lock file's memory.
-    block: Option<u32>,
-}
-
-impl Shared for Hooked {
-    fn words(&self) -> usize {
-        self.words.words()
-    }
-    fn load(&self, word: usize) -> u64 {
-        self.words.load(word)
-    }
-    fn store(&self, word: usize, value: u64) {
-        self.words.store(word, value);
-    }
-    fn swap(&self, word: usize, current: u64, new: u64) -> Result<u64, u64> {
-        if let Some(block) = self.block {
-            run_before(&self.before, "swap", 0, block);
-        }
-        self.words.swap(word, current, new)
-    }
-    fn add(&self, word: usize, more: u64) -> u64 {
-        self.words.add(word, more)
-    }
-}
 
 /// A process of the simulated machine whose every call is counted, may be refused from some call on, and may run
 /// something first.
@@ -91,7 +52,12 @@ impl Counted {
 
     fn ask(&self, call: &'static str, of: u64, block: u32) -> Result<(), Fault> {
         *self.calls.borrow_mut().entry(call).or_default() += 1;
-        run_before(&self.before, call, of, block);
+        // Taken out while it runs, so that what it runs may ask this system nothing of it.
+        let run = self.before.borrow_mut().take();
+        if let Some(mut run) = run {
+            run(call, of, block);
+            self.before.borrow_mut().get_or_insert(run);
+        }
         if self.refused_from == Some(call) {
             *self.refusing.borrow_mut() = true;
         }
@@ -104,7 +70,7 @@ impl Counted {
 
 impl System for Counted {
     type File = <Process as System>::File;
-    type Shared = Hooked;
+    type Shared = <Process as System>::Shared;
 
     fn data(&mut self) -> Result<Self::File, Fault> {
         self.ask("data", 0, 0)?;
@@ -128,13 +94,11 @@ impl System for Counted {
     }
     fn shared(&mut self, words: usize) -> Result<Self::Shared, Fault> {
         self.ask("shared", 0, 0)?;
-        let words = self.process.shared(words)?;
-        Ok(Hooked { words, before: self.before.clone(), block: None })
+        self.process.shared(words)
     }
     fn slots(&mut self, of: u64, block: u32, words: usize) -> Result<Option<Self::Shared>, Fault> {
         self.ask("slots", of, block)?;
-        let words = self.process.slots(of, block, words)?;
-        Ok(words.map(|words| Hooked { words, before: self.before.clone(), block: Some(block) }))
+        self.process.slots(of, block, words)
     }
     fn me(&self) -> u64 {
         self.process.me()
@@ -282,9 +246,9 @@ fn a_block_made_after_the_writer_s_listing_passed_it_is_found_by_the_next_write(
 }
 
 /// A process that makes a second block adds to the word before its reader marks a slot in it, whatever the writer
-/// does in between: here the first block's readers end, and eight writes run, after the reader has marked its slot
-/// and loaded the committed number and before its swap. The first finds the word moved, lists the block and gives
-/// the slot its newest; none reuses what the reader comes to hold.
+/// does in between: here the first block's readers end, and eight writes run, between the start of the reader and
+/// its reading its snapshot's root; the first finds the word moved and lists the block, and none reuses what the
+/// reader holds.
 #[test]
 fn writes_while_a_reader_starts_in_a_new_block_reuse_nothing_it_holds() {
     let machine = Machine::new();
@@ -298,9 +262,9 @@ fn writes_while_a_reader_starts_in_a_new_block_reuse_nothing_it_holds() {
     {
         let (writer, full) = (writer.clone(), full.clone());
         let mut ran = false;
-        *before.borrow_mut() = Some(Box::new(move |call, _, block| {
-            // The reader has marked its slot in the new block and loaded the committed number. Nothing older is held.
-            if call == "swap" && block == 1 && !ran {
+        *before.borrow_mut() = Some(Box::new(move |call, _, _| {
+            // The reader's start is done, and its slot holds; it opens the data file next. Nothing older is held.
+            if call == "data" && !ran {
                 ran = true;
                 full.borrow_mut().clear();
                 for n in 3..11 {
