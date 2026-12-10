@@ -584,8 +584,8 @@ impl System for Directory {
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 // Not removable yet: on Windows, while a writer elsewhere keeps a view of its slots on a file system
                 // that refuses to remove a file another process maps, or while the file is read-only (`os::remove`
-                // keeps the attribute, where std's remove ignores it). Given a name
-                // `others` does not list, so that the writer, listing again, lets it go, and a later tidy removes it.
+                // keeps the attribute, where std's remove ignores it). Given a name `others` does not list, so that the
+                // writer, listing again, lets it go, and a later tidy removes it.
                 match fs::rename(&path, self.path(&gone(other))) {
                     Err(error)
                         if !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>

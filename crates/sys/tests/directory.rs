@@ -105,10 +105,6 @@ fn a_process_s_own_lock_says_it_is_there_and_its_slots_are_read_by_another() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A writer keeps another process's slots for as long as nobody attaches or goes (W4). That process goes and another
-/// opener forgets it: its file is not named by `others` from then, for the writer or for anyone, though the writer
-/// still has a view of it. On Windows a file with a view cannot be removed, and a forgotten one is given a name
-/// `others` does not list, which the next tidy removes once no view is left.
 /// Crafted: a forgotten process's own file that the forget's remove refuses for permission, which a read-only attribute
 /// makes it do: sys's remove keeps the attribute, where `std::fs::remove_file` ignores it. windows-latest removes a
 /// file another process maps, its name at once, so the refusal a view makes on a file system without that is reached
@@ -147,6 +143,10 @@ fn a_forgotten_process_s_file_refused_removal_is_renamed_out_of_the_listing_and_
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A writer keeps another process's slots for as long as nobody attaches or goes (W4). That process goes and another
+/// opener forgets it: its file is not named by `others` from then, for the writer or for anyone, though the writer
+/// still has a view of it. On Windows a file with a view cannot be removed, and a forgotten one is given a name
+/// `others` does not list, which the next tidy removes once no view is left.
 #[test]
 fn a_forgotten_process_is_not_listed_though_a_writer_keeps_a_view_of_its_slots() {
     let dir = fresh("forgotten");
