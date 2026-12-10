@@ -39,11 +39,11 @@ struct Log {
     holds: u64,
     /// Processes taking a checkpoint: what they sync under the lock is the checkpoint's, not a round's.
     checkpointing: BTreeSet<u64>,
-    /// The holds of the sync lock that synced a segment for a round, not a checkpoint.
-    rounds: BTreeSet<u64>,
-    /// Each wait for durability answered: whose, and the rounds that synced the journal among the holds begun after
-    /// it began.
-    waits: Vec<(u64, usize)>,
+    /// The holds of the sync lock that synced a segment for a round, not a checkpoint, and whose each was.
+    rounds: BTreeMap<u64, u64>,
+    /// Each wait for durability answered: whose, and whose were the rounds that synced the journal among the holds
+    /// begun after it began.
+    waits: Vec<(u64, Vec<u64>)>,
     /// Calls for the sync lock that would have waited in the call.
     blocked: usize,
     /// Calls for the writer lock, waiting, by a process holding the sync lock.
@@ -134,7 +134,7 @@ impl File for Of {
             log.syncs.push((self.me, self.name.clone(), held));
             if held && self.name.starts_with("segment") && !log.checkpointing.contains(&self.me) {
                 let hold = log.holds;
-                log.rounds.insert(hold);
+                log.rounds.insert(hold, self.me);
             }
         }
         self.file.sync()
@@ -334,7 +334,7 @@ fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable()
                             let durable = hold.sync().expect("it syncs");
                             let mut log = log.lock().expect("held");
                             log.waiting.remove(&me);
-                            let rounds = log.rounds.range(began + 1..).count();
+                            let rounds = log.rounds.range(began + 1..).map(|(_, who)| *who).collect();
                             log.waits.push((me, rounds));
                             drop(log);
                             assert!(durable >= seq, "process {nth} was answered {durable:?} for {seq:?}");
@@ -364,13 +364,15 @@ fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable()
             let past = usize::from(dead.contains(who));
             assert!(it.refused <= it.sleeps + past, "seed {seed}: process {who} spun: {it:?}");
         }
-        // A wait is answered by one round's sync of the journal, its own or another's, begun after it began: one
-        // that takes the lock after another's sync covered its commit looks again and syncs nothing. A death may
-        // cost one more, a round that died before it published.
-        for &(who, rounds) in &log.waits {
-            assert!(rounds <= 1 + dead.len(), "seed {seed}: process {who}'s wait saw {rounds} rounds sync the journal");
-            most_rounds = most_rounds.max(rounds);
-            two += usize::from(rounds == 2);
+        // A wait is answered by one living process's round, its own or another's, among those begun after it
+        // began: a round notes everything committed, and one that takes the lock after another's sync covered its
+        // commit looks again and syncs nothing. A round of a process that died may have published nothing, and is
+        // not counted: the claim allows a wait one sync more for each.
+        for (who, rounds) in &log.waits {
+            let living = rounds.iter().filter(|holder| !dead.contains(holder)).count();
+            assert!(living <= 1, "seed {seed}: process {who}'s wait saw rounds of {rounds:?} sync the journal");
+            most_rounds = most_rounds.max(rounds.len());
+            two += usize::from(rounds.len() >= 2);
         }
         syncs += log.syncs.len();
         data += log.syncs.iter().filter(|(_, file, _)| file == "data").count();
@@ -392,7 +394,7 @@ fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable()
         }
     }
     assert!(died > 0 && data > 0 && answered > 0, "{died} deaths, {data} syncs of the data file, {answered} answered");
-    eprintln!("group_sync: a wait saw at most {most_rounds} rounds sync the journal, {two} waits saw two");
+    eprintln!("group_sync: a wait saw at most {most_rounds} rounds sync the journal, {two} waits saw two or more");
     eprintln!(
         "group_sync: 48 runs, {syncs} syncs ({data} of the data file) under the lock, {died} deaths, {answered} commits answered durable kept"
     );
