@@ -134,12 +134,30 @@ fn what_was_refused_was_asked_again_by_the_hundred() {
         "{} asked again, {commits_asked_again} of them commits",
         kernel.asked_again()
     );
-    assert!(
-        refused(Call::Write) > 10 && refused(Call::CopyOut) > 20,
-        "writes {:?}, reads {:?}",
-        file.asked(Call::Write),
-        file.asked(Call::CopyOut)
-    );
+    // Reads are counted here. Writes are not: a commit reads before it writes, and one stopped at a read makes its
+    // writes when it is asked again, with refusing held off, where none is refused. So how many writes this run
+    // refuses turns on how many calls a commit makes before its first, not on one in thirty, and is counted below.
+    assert!(refused(Call::CopyOut) > 20, "reads {:?}", file.asked(Call::CopyOut));
+    // Writes refused alone, as the run above that refuses only writes: every write a first try makes may be refused,
+    // and every operation asked again was stopped at one.
+    // A commit is stopped at its first refused write and makes the rest when asked again, so a run refuses at most a
+    // write for each commit it draws: those are counted over the shallow runs, of many commits, and the deep one.
+    let refusing = Refusing { seed: 1, write: 10, ..Refusing::default() };
+    let runs = (1..=20).map(|seed| (seed, 400, Drawing::of(&KINDS))).chain([(1, 8_000, Drawing::deep(&KINDS))]);
+    let (mut writes, mut commits, mut stopped) = ((0, 0), 0, 0);
+    for (seed, ops, drawing) in runs {
+        let mut kernel = Kernel::refusing(4096, refusing);
+        for op in draw(seed, ops, &drawing, lift) {
+            let before = kernel.asked_again();
+            kernel.ask(&op).expect("the kernel answers");
+            commits += u64::from(op == Op::Commit);
+            stopped += u64::from(op == Op::Commit && kernel.asked_again() > before);
+        }
+        let asked = kernel.db().store().file().asked(Call::Write);
+        writes = (writes.0 + asked.0, writes.1 + asked.1);
+    }
+    eprintln!("writes refused alone: {writes:?}, commits {commits}, stopped at a write {stopped}");
+    assert!(writes.1 > 40 && stopped > 40, "writes {writes:?}, of {commits} commits {stopped} stopped at a write");
     // A file grows seldom, so a grow is refused seldom by one call in thirty: refused one time in two, it is.
     let mut kernel = Kernel::refusing(4096, Refusing { seed: 2, grow: 2, ..Refusing::default() });
     for op in draw(1, 8_000, &Drawing::deep(&KINDS), lift) {
