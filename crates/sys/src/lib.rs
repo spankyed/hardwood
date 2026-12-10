@@ -586,9 +586,7 @@ impl System for Directory {
                 // that refuses to remove a file another process maps, or while the file is read-only (`os::remove`
                 // keeps the attribute, where std's remove ignores it). Given a name `others` does not list, so that the
                 // writer, listing again, lets it go, and a later tidy removes it.
-                // PLANT, taken back in the next commit: the rename made onto the file's own name.
-                let _ = gone;
-                match fs::rename(&path, self.path(&own(other))) {
+                match fs::rename(&path, self.path(&gone(other))) {
                     Err(error)
                         if !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
                     {
