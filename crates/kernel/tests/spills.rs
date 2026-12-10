@@ -70,8 +70,9 @@ fn page_of(file: &[u8], byte: u8, len: usize) -> Option<usize> {
 }
 
 /// Crafted (W3c): a value put and put over in one write, and one put and deleted, write no page; and the last page of
-/// the value that is written is zeros past the value's end, read from the file. It is laid where a value lay that was
-/// freed, whose pages read as zeros once freed: bytes are planted in them first, so that zeros are what was written.
+/// the value that is written is zeros past the value's end, read from the file. It is laid in pages a deleted value
+/// had, which the commits after it took and freed again: bytes are planted in them first, so that what was there before
+/// is known, and the zeros are what the commit wrote.
 #[test]
 fn a_value_put_over_or_deleted_in_its_write_writes_nothing_and_the_last_page_of_one_written_is_zeros_past_its_end() {
     let mut db = made();
@@ -80,7 +81,7 @@ fn a_value_put_over_or_deleted_in_its_write_writes_nothing_and_the_last_page_of_
     for n in 0..4u8 {
         commit(&mut db, |db| _ = db.put(b"t", &[n], &[n; 10]).expect("a write is open"));
     }
-    // Two of the old value's pages, free now and the first the file has, which the commit's value takes.
+    // Two of the old value's pages, free again now and the first the file has, which the commit's value takes.
     db.store_mut().write_spilled(PageNumber::new(1).expect("a page"), &[0xEE; 2 * PAGE]).expect("it is written");
     let before = db.store().file().bytes().to_vec();
     let value = vec![0xCC; PAGE + 300];
