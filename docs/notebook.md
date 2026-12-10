@@ -321,6 +321,13 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   places where something is read from the file before then: a load, which wrote each leaf as it went, and a root
   that gives way to its one child, which reads the child back. A load now writes under a plan of its own, and a
   root giving way writes what was kept first, so a commit's run is cut in two only where its root gives way.
+- **2026-12-10, the kernel's writer. A link that was not the file, found by elmdb's lossy filesystem job.** A
+  process names its own file once it holds the file's lock, and did it by a link and then removing the old name.
+  On every local filesystem the link is the same file. elmdb's job over LazyFS, a filesystem in user space reached
+  through libfuse's high-level interface by names, failed on its first round once elmdb held two databases open in
+  one directory: there a link is a node of its own, whose lock nobody holds, so the second opener found the first
+  gone, forgot it and recovered under it. No test of hardwood's could have found it: on its systems a link and a
+  rename are alike, and the plant that puts the link back stands here. It is elmdb's job that holds it (#318).
 
 ## What review changed
 
