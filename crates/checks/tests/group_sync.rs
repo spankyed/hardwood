@@ -64,6 +64,8 @@ struct Log {
     unlocked: Vec<Result<(), String>>,
     /// How many times each process has passed a holder, as it says ([`Hold::passed`]), as of its last call that may.
     passes: BTreeMap<u64, u64>,
+    /// Counts begun again by a rise of the durable number, after a refused try.
+    restarts: usize,
 }
 
 /// A process's count toward passing a holder (`durable.one-sync-at-a-time-past-a-stopped-holder`): the clock as it
@@ -120,6 +122,8 @@ struct Watched<'p> {
     process: &'p mut Process,
     log: Shared,
     slow: u64,
+    /// Turns taken holding the sync lock before letting it go, as a holder whose syncs take a while would.
+    holding: u64,
 }
 
 /// A file of that process: the data file, or a segment by its number.
@@ -198,7 +202,7 @@ impl File for Of {
 
 impl<'p> Watched<'p> {
     fn new(process: &'p mut Process, log: &Shared) -> Watched<'p> {
-        Watched { process, log: Arc::clone(log), slow: 0 }
+        Watched { process, log: Arc::clone(log), slow: 0, holding: 0 }
     }
 
     fn of(&self, file: <Process as System>::File, name: String) -> Of {
@@ -306,6 +310,11 @@ impl System for Watched<'_> {
     }
 
     fn unlock(&mut self, which: Lock) -> Result<(), Fault> {
+        if which == Lock::Sync {
+            for _ in 0..self.holding {
+                self.process.now();
+            }
+        }
         self.process.unlock(which)?;
         if which == Lock::Sync {
             let mut log = self.log.lock().expect("held");
@@ -346,10 +355,12 @@ impl System for Watched<'_> {
         if let Some(counting) = log.counting.get_mut(&me).filter(|counting| counting.refused) {
             let (_, durable) = self.process.machine().seen(DURABLE);
             let durable = durable.expect("the lock file's memory is made before its lock is tried");
-            if counting.since.is_none() || durable != counting.durable {
+            let rose = counting.since.is_some() && durable != counting.durable;
+            if counting.since.is_none() || rose {
                 (counting.since, counting.durable) = (Some(now), durable);
             }
             counting.refused = false;
+            log.restarts += usize::from(rose);
         }
         now
     }
@@ -692,4 +703,48 @@ fn a_waiter_whose_commit_is_synced_inside_another_s_write_is_answered_while_the_
         let log = log.lock().expect("held");
         assert!(log.syncs.iter().all(|(.., held)| *held), "seed {seed}: synced without the sync lock");
     }
+}
+
+/// Three processes that each commit and sync, again and again, in every order a seed draws, the clock jumping thirty
+/// seconds now and then: each finds the sync lock held by another whose sync raises the durable number, and a jump
+/// falls among them. A holder whose syncs raise the number makes progress, and is not passed: the count toward a
+/// pass is begun again at each rise, and a sync without the lock comes only a second of the clock past the last.
+// holds: durable.one-sync-at-a-time-past-a-stopped-holder
+#[test]
+fn a_holder_whose_syncs_raise_the_durable_number_is_not_passed_for_the_time_before_a_rise() {
+    let (mut restarts, mut passed) = (0, 0);
+    for seed in 0..48_u64 {
+        let machine = made();
+        let log = Shared::default();
+        let parts: Vec<Part> = (0..3_u8)
+            .map(|nth| {
+                let log = Arc::clone(&log);
+                Box::new(move |process: &mut Process| {
+                    let mut watched = Watched::new(process, &log);
+                    // Set aside before each try of the sync lock, and slow to let it go, a different while for each:
+                    // so their tries meet another's hold, and one finds the lock held again after the number rose.
+                    watched.slow = (seed * 7 + u64::from(nth) * 13) % 30;
+                    watched.holding = 20 + (seed * 11 + u64::from(nth) * 5) % 40;
+                    let mut hold = Hold::open(watched, WHICH, LEAST).expect("it joins");
+                    let me = hold.system().me();
+                    for n in 0..8_u8 {
+                        let (seq, ()) = hold
+                            .transact(|db| db.put(b"t", &[nth, n], &[n; 100]).map(|_| ()))
+                            .expect("it is committed");
+                        assert!(hold.sync().expect("it syncs") >= seq);
+                        log.lock().expect("held").passes.insert(me, hold.passed());
+                    }
+                }) as Part
+            })
+            .collect();
+        let outcome = schedule::run(&machine, seed, Deaths::None, parts);
+        assert_eq!(outcome.finding, None, "seed {seed}");
+        let log = log.lock().expect("held");
+        let unearned: Vec<&String> = log.unlocked.iter().filter_map(|it| it.as_ref().err()).collect();
+        assert_eq!(unearned, Vec::<&String>::new(), "seed {seed}");
+        restarts += log.restarts;
+        passed += log.unlocked.len();
+    }
+    eprintln!("group_sync: counts begun again at a rise {restarts}, syncs past a holder {passed}");
+    assert!(restarts > 0, "no count toward a pass was begun again by a rise of the durable number");
 }
