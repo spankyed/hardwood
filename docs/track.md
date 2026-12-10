@@ -116,6 +116,8 @@ Every piece below is worked the same way. Do the steps in order and do not skip 
    something wrong is a defect, fixed first or the merge reverted.
    - **Four open at the most.** Nobody opens a pull request while four of their own are open: finish, merge or
      close one first. A pull request that waits on another piece is not opened until that piece is in.
+     The one exception: a fix for a defect that stops another repository from taking hardwood (issue 337, the
+     link on musl, was the first) opens whatever the count, and is read ahead of what waits.
    - **A throwaway is closed the day its run is read**, with the run's number in what it was for.
    - **A pull request that conflicts is the writer's next thing**, before new work: a conflict left a day is
      three merges later.
