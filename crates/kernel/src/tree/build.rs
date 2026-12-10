@@ -1088,8 +1088,8 @@ impl<F: File> Db<F> {
         self.plan = Plan { runs, kept, ..Plan::default() };
         let built = self.build(write);
         let mut plan = core::mem::take(&mut self.plan);
-        let pages = core::mem::take(&mut plan.pages);
-        let built = built.and_then(|built| self.put_out(pages).map(|()| built));
+        // Written once the chain's pages are laid out with them (`Db::write_space`).
+        let mut pages = core::mem::take(&mut plan.pages);
         #[cfg(debug_assertions)]
         if let Some(whole) = whole_refused {
             assert_eq!(built.as_ref().err(), Some(&whole), "what the whole count is refused, the pass that writes is");
@@ -1123,7 +1123,12 @@ impl<F: File> Db<F> {
         // What is read of what was dropped waits under the commit that dropped it, which may be one nothing holds.
         self.walk_dropped();
         self.reclaim_before(newest);
-        let written = match self.write_space(write.seq, number) {
+        let written = self.write_space(write.seq, number, &mut pages).and_then(|(spill, said)| {
+            self.put_out(pages)?;
+            self.space_written(said);
+            Ok(spill)
+        });
+        let written = match written {
             Ok(written) => written,
             Err(refused) => {
                 // Nothing the commit wrote is reached, and what it dropped is not dropped. `Db::commit_of` puts the

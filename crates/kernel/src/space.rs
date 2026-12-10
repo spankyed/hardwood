@@ -215,6 +215,24 @@ impl Space {
         Some(first)
     }
 
+    /// Take the one page `page`, if it is free, and say whether it was: the page past the last a commit writes, for
+    /// the chain's page to go out in the same call as that run (W3b).
+    pub fn take_page(&mut self, page: u64) -> bool {
+        let Some((&first, &held)) = self.free.range(..=page).next_back() else { return false };
+        if page >= first + held {
+            return false;
+        }
+        self.remove(first, held);
+        if page > first {
+            self.insert(first, page - first);
+        }
+        if page + 1 < first + held {
+            self.insert(page + 1, first + held - page - 1);
+        }
+        self.tell_taken((page, 1));
+        true
+    }
+
     /// Take `pages` pages one after another from the lowest free extent that holds them, and say which is the first: or
     /// nothing, if no extent holds them.
     pub fn take_lowest(&mut self, pages: u64) -> Option<u64> {

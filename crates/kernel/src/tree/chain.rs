@@ -13,7 +13,7 @@
 //! found by comparing the space with what the commit before said, which reads all of both. In a build that checks
 //! itself, the two are held to be the same at every commit.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -265,23 +265,34 @@ impl<F: File> Db<F> {
     /// end of the file: a page that is an extent of its own takes one entry out of what is free. Taking them changes
     /// what is free, so the change is found again with them taken, and more taken while it needs more; what it says
     /// is so with its own pages taken.
-    pub(super) fn write_space(&mut self, seq: Seq, number: u64) -> Result<Spill, Error> {
+    /// Lay out the chain's pages for the commit numbered `number`, into `pages` with the commit's own, to be written
+    /// with them in its runs (W3b). Neither is synced or named before the commit's record, so which goes first changes
+    /// nothing a crash can see. What the chain says is kept once the pages are written ([`Db::space_written`]).
+    pub(super) fn write_space(
+        &mut self,
+        seq: Seq,
+        number: u64,
+        pages: &mut BTreeMap<u64, Vec<u8>>,
+    ) -> Result<(Spill, Said), Error> {
         let said = self.said.take();
-        let written = self.write_space_after(seq, number, said.as_ref());
-        match written {
-            Ok((spill, now)) => {
-                self.said = Some(now);
-                self.space.said();
-                Ok(spill)
-            }
-            Err(refused) => {
-                self.said = said;
-                Err(refused)
-            }
-        }
+        let written = self.write_space_after(seq, number, said.as_ref(), pages);
+        self.said = said;
+        written
     }
 
-    fn write_space_after(&mut self, seq: Seq, number: u64, said: Option<&Said>) -> Result<(Spill, Said), Error> {
+    /// What the chain says, kept once its pages are written: the next commit's change is from it.
+    pub(super) fn space_written(&mut self, now: Said) {
+        self.said = Some(now);
+        self.space.said();
+    }
+
+    fn write_space_after(
+        &mut self,
+        seq: Seq,
+        number: u64,
+        said: Option<&Said>,
+        pages: &mut BTreeMap<u64, Vec<u8>>,
+    ) -> Result<(Spill, Said), Error> {
         let size = self.store.page_size();
         // The chain is begun again once its pages after its whole are as many as the whole was when it began.
         let again = said.is_none_or(|said| said.chain.len() - said.whole >= said.whole);
@@ -354,8 +365,8 @@ impl<F: File> Db<F> {
             let checksum = space::write_by(&mut bytes, seq, chain.last().copied(), &part, |before, input| {
                 file.crc32c(before, input)
             });
+            pages.insert(page, bytes.clone());
             let page = PageNumber::new(page).ok_or(FULL)?;
-            own(&mut self.store)?.write_spilled(page, &bytes)?;
             chain.push(Before { page, checksum, stamp: seq });
             last = bytes;
         }
