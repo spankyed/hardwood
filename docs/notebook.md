@@ -108,6 +108,14 @@ whoever writes this up.
   that a record was where the last began survived the first crafted rewrite, whose new record began elsewhere; the
   rewrite was made to put a whole record there.
 
+  The reviewer then broke the first: a record's chain hash is read from the record, and says what lay before it when
+  it was appended, not that it still does. A failed write-back loses unsynced sectors one by one, so the open's last
+  record, in the next segment, was kept while the long transaction before it was lost, and a recovering writer took
+  two checkpoints where it had been: the record was whole, its hash as read, and the read was answered two checkpoints
+  behind. What is held now is what lies from the end of the newest commit a record names durable, read again to the
+  last reading's end by the chain. A mutant that let that reading come to the end by other records survived until a
+  crafted recovering writer's records were sized to end exactly there.
+
 ## What a check caught
 
 For the kernel's writer and the reviewer to fill from their own work: a defect a model found before the code
