@@ -83,7 +83,7 @@ impl Watcher for Times {
         let now = log.now;
         match call {
             Call::Read => self.pages.borrow_mut().push(now),
-            Call::Store => self.stores.borrow_mut().push(now),
+            Call::Store | Call::Add => self.stores.borrow_mut().push(now),
             // What a recovery has its hands on it has from when it took this, not from one another got to first.
             Call::Lock(Lock::Recovery, _) => {
                 self.recovery_lock.set(now);
@@ -91,7 +91,7 @@ impl Watcher for Times {
             }
             _ => {}
         }
-        if matches!(call, Call::Lock(Lock::Writer, _) | Call::Store | Call::Write | Call::Punch | Call::Cut)
+        if matches!(call, Call::Lock(Lock::Writer, _) | Call::Store | Call::Add | Call::Write | Call::Punch | Call::Cut)
             && self.hands_on.get() == 0
         {
             self.hands_on.set(now);
