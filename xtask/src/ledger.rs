@@ -338,12 +338,13 @@ pub fn render(ledger: &Ledger, found: &Found) -> String {
     let _ = writeln!(out, "\nStage {} is in progress.", ledger.working_on);
     for (stage, name) in ledger.stages.iter().enumerate() {
         let mut rows = String::new();
-        let (mut held, mut needed) = (0, 0);
+        // How many of a stage's needs are held is not written here but said by `cargo xtask gate`: a count in the
+        // file would change with every claim and every mark, and two changes to different claims would meet on it.
+        let mut needed = 0;
         for claim in ledger.claims.iter().filter(|claim| matches!(claim.standing, Standing::Open)) {
             for need in claim.needs.iter().filter(|need| usize::from(need.by) == stage) {
                 let by = found.held(claim, need.evidence, need.by);
                 needed += 1;
-                held += usize::from(!by.is_empty());
                 let mut by = match by.as_slice() {
                     [] => "nothing yet".to_string(),
                     paths => paths.iter().map(|path| format!("`{path}`")).collect::<Vec<_>>().join(", "),
@@ -360,7 +361,7 @@ pub fn render(ledger: &Ledger, found: &Found) -> String {
         if needed == 0 {
             continue;
         }
-        let _ = write!(out, "\n## Stage {stage} · {name}\n\n{held} of {needed} held.\n\n");
+        let _ = write!(out, "\n## Stage {stage} · {name}\n\n");
         out.push_str("| Claim | Says | Needs | Held by |\n| --- | --- | --- | --- |\n");
         out.push_str(&rows);
     }
@@ -662,10 +663,10 @@ mod tests {
         let body = rendered.split_once("\nStage 1 is in progress.\n").expect("the stage in progress is named").1;
         assert_eq!(
             body,
-            "\n## Stage 0 · first\n\n1 of 1 held.\n\n\
+            "\n## Stage 0 · first\n\n\
              | Claim | Says | Needs | Held by |\n| --- | --- | --- | --- |\n\
              | `commit.prefix` | It holds. | a model | `crates/models/src/commit.rs`, `crates/models/src/recovery.rs` |\n\
-             \n## Stage 1 · second\n\n0 of 2 held.\n\n\
+             \n## Stage 1 · second\n\n\
              | Claim | Says | Needs | Held by |\n| --- | --- | --- | --- |\n\
              | `commit.prefix` | It holds. | a simulation | nothing yet |\n\
              | `speed.commit` | It holds. | a record | nothing yet |\n\
