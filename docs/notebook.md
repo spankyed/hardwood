@@ -516,3 +516,10 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   every five minutes.
 - **2026-12-08, the reviewer. The disk.** It went to 4 GiB free, from build directories and one run of the
   growth bug, and was freed to 49. Build directories now live in a scratch place and are deleted after.
+- **2026-12-10, the kernel's writer. A file split, shown to change nothing.** `tree.rs` had grown to
+  6,198 lines, with every path of the kernel in one `impl`. It was split by a script that moved each method whole
+  into a module for its path, and changed no line in it but the word that lets the other modules call it. That it
+  changed nothing was shown by comparing every line before with every line after, as two multisets: what differed
+  was the modules' headers, `pub(super)`, and three signatures the formatter wrapped once the word made them
+  longer. The split then turned up one function used only where debug assertions are, which no build had warned
+  of because nothing lints a release build.

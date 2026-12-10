@@ -74,6 +74,7 @@ struct Diff {
 }
 
 /// What is in `before` and not in `after`, and what is in `after` and not in `before`, of two lists in order.
+#[cfg(debug_assertions)]
 fn sorted_diff<T: Ord + Copy>(before: &[T], after: &[T]) -> (Vec<T>, Vec<T>) {
     let (mut out, mut into) = (Vec::new(), Vec::new());
     let (mut at, mut to) = (0, 0);
