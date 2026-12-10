@@ -560,3 +560,9 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   reviewer found the two counts looser than the design, a death early in a run allowing every later waiter a
   second short sync. All of it went into the model before a line of the code: 4.5 million states, and a plant for
   each rule, one of them stuck.
+- **2026-12-10, the kernel's writer. A call that compiled everywhere and linked nowhere it was not tried.** The rename
+  that never replaces named the C library's `renameat2`, which glibc exports and musl does not, so every build for a
+  `*-linux-musl` target failed to link, and elmdb, which ships two, could pin no hardwood after it (issue 337). A check
+  of the code passes on such a target, since the declaration is there; only a link finds the symbol missing. It is now
+  the system call itself on every Linux, one path whatever the C library, with its flags given as the kernel's
+  unsigned int. That a musl build links is held by CI linking one, not by this once.
