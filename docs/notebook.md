@@ -316,6 +316,11 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
   asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
   most it reaches, and each was shown to fail, naming that count, when held just under it.
+- **2026-12-10, the kernel's writer. Two places a build reads back what it laid out.** W3 keeps each page a build
+  lays out until the build is done and then writes each run in one call. The kernel's own tests found the two
+  places where something is read from the file before then: a load, which wrote each leaf as it went, and a root
+  that gives way to its one child, which reads the child back. A load now writes under a plan of its own, and a
+  root giving way writes what was kept first, so a commit's run is cut in two only where its root gives way.
 
 ## What review changed
 
@@ -456,6 +461,12 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   model, `journal.rs`, holds it already, broken by a sync that lies. So the rule left this model's protocol, and the
   reader may now open on the one before at any read. A rule whose test passes with it taken away is either held
   elsewhere or not a rule.
+- **2026-12-10, the kernel's writer. A run's length, written before it was read.** W3 writes a commit's pages one
+  call a run. Before the reading, the figure written was a run of at least 8 pages over the sim's drive of 80
+  commits. It was 7.9: 12,201 pages in 1,545 runs, 3,513 writes against 14,169 a page at a time. How long a run
+  is comes from where pages are placed (W1, W2), not from W3, so the figure is reported and not asserted. What
+  W3 pays for is the calls, and that count is exact: at every commit, writes by runs are fewer than writes by
+  pages by the pages less the runs.
 
 ## How the work was done
 
