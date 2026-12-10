@@ -128,8 +128,13 @@ struct Watched<'p> {
     process: &'p mut Process,
     log: Shared,
     slow: u64,
-    /// Turns taken holding the sync lock before letting it go, as a holder whose syncs take a while would.
+    /// Turns taken holding the sync lock once it is taken, and again before it is let go, as a holder whose syncs
+    /// take a while would.
     holding: u64,
+    /// Milliseconds of the clock that pass across each of those runs of turns, in even steps: a holder slow by the
+    /// clock both before its sync raises the durable number and after, so that one refused before the rise and again
+    /// after has its count begun again, and one that passes on its first count passes early.
+    sleeping: u64,
 }
 
 /// A file of that process: the data file, or a segment by its number.
@@ -208,7 +213,15 @@ impl File for Of {
 
 impl<'p> Watched<'p> {
     fn new(process: &'p mut Process, log: &Shared) -> Watched<'p> {
-        Watched { process, log: Arc::clone(log), slow: 0, holding: 0 }
+        Watched { process, log: Arc::clone(log), slow: 0, holding: 0, sleeping: 0 }
+    }
+
+    /// Hold the sync lock a while, by turns and by the clock.
+    fn slow_to_hold(&mut self) {
+        for _ in 0..self.holding {
+            self.process.machine().advance(self.sleeping / self.holding);
+            self.process.now();
+        }
     }
 
     fn of(&self, file: <Process as System>::File, name: String) -> Of {
@@ -311,15 +324,15 @@ impl System for Watched<'_> {
             assert_eq!(log.holder, None, "the system gave the sync lock to {me} while {:?} held it", log.holder);
             log.holder = Some(me);
             log.holds += 1;
+            drop(log);
+            self.slow_to_hold();
         }
         Ok(taken)
     }
 
     fn unlock(&mut self, which: Lock) -> Result<(), Fault> {
         if which == Lock::Sync {
-            for _ in 0..self.holding {
-                self.process.now();
-            }
+            self.slow_to_hold();
         }
         self.process.unlock(which)?;
         if which == Lock::Sync {
@@ -734,6 +747,7 @@ fn a_holder_whose_syncs_raise_the_durable_number_is_not_passed_for_the_time_befo
                     // so their tries meet another's hold, and one finds the lock held again after the number rose.
                     watched.slow = (seed * 7 + u64::from(nth) * 13) % 30;
                     watched.holding = 20 + (seed * 11 + u64::from(nth) * 5) % 40;
+                    watched.sleeping = if seed % 2 == 1 { 300 + (seed * 37 + u64::from(nth) * 151) % 600 } else { 0 };
                     let mut hold = Hold::open(watched, WHICH, LEAST).expect("it joins");
                     let me = hold.system().me();
                     for n in 0..8_u8 {

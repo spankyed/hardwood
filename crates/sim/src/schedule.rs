@@ -397,9 +397,9 @@ pub fn run(machine: &Machine, seed: u64, deaths: Deaths, parts: Vec<Part>) -> Ou
     started(machine, seed, deaths, parts, true)
 }
 
-/// [`run`], with the clock moved only where every process that lives sleeps and a bound ends a sleep: never thirty
-/// seconds while a process runs. So nothing is ever slow by the clock while it takes its turns, which a check of what
-/// is done only once a holder has made no progress for a while holds against.
+/// [`run`], with no jump of thirty seconds: the clock moves only where every process that lives sleeps after a death,
+/// to the soonest bound, as in [`run`]. So nothing is ever slow by the clock while it takes its turns, which a check
+/// of what is done only once a holder has made no progress for a while holds against.
 pub fn run_still(machine: &Machine, seed: u64, deaths: Deaths, parts: Vec<Part>) -> Outcome {
     started(machine, seed, deaths, parts, false)
 }
