@@ -116,6 +116,8 @@ enum Is {
 }
 
 struct Inner {
+    /// Whether the clock jumps thirty seconds now and then, whatever runs, so that leases expire: [`run_still`].
+    jumps: bool,
     drawn: u64,
     deaths: Deaths,
     died: usize,
@@ -161,7 +163,8 @@ impl Inner {
             machine.let_go(lock, process);
             self.changes += 1;
         }
-        if self.below(16) == 0 {
+        // Drawn whether or not the clock jumps, so a seed runs in the same order in a run that holds it still.
+        if self.below(16) == 0 && self.jumps {
             machine.advance(30_000);
             self.changes += 1;
         }
@@ -391,8 +394,20 @@ pub type Part = Box<dyn FnOnce(&mut Process) + Send>;
 /// If a thread cannot be started, and once the run is over if a process panicked: with the first that did, what it
 /// said, and the seed.
 pub fn run(machine: &Machine, seed: u64, deaths: Deaths, parts: Vec<Part>) -> Outcome {
+    started(machine, seed, deaths, parts, true)
+}
+
+/// [`run`], with the clock moved only where every process that lives sleeps and a bound ends a sleep: never thirty
+/// seconds while a process runs. So nothing is ever slow by the clock while it takes its turns, which a check of what
+/// is done only once a holder has made no progress for a while holds against.
+pub fn run_still(machine: &Machine, seed: u64, deaths: Deaths, parts: Vec<Part>) -> Outcome {
+    started(machine, seed, deaths, parts, false)
+}
+
+fn started(machine: &Machine, seed: u64, deaths: Deaths, parts: Vec<Part>, jumps: bool) -> Outcome {
     let schedule = Arc::new(Schedule {
         inner: Mutex::new(Inner {
+            jumps,
             drawn: seed,
             deaths,
             died: 0,

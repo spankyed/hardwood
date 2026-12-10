@@ -58,7 +58,36 @@ struct Log {
     owed: BTreeSet<u64>,
     /// Calls made by a process that owed a wake: a let go of the sync lock not followed by one.
     unwoken: usize,
+    /// For each process, its count toward passing a holder of the sync lock, as the claim counts it.
+    counting: BTreeMap<u64, Counting>,
+    /// Each sync made without the sync lock: whether the claim allowed it, and if not, why.
+    unlocked: Vec<Result<(), String>>,
+    /// How many times each process has passed a holder, as it says ([`Hold::passed`]), as of its last call that may.
+    passes: BTreeMap<u64, u64>,
 }
+
+/// A process's count toward passing a holder (`durable.one-sync-at-a-time-past-a-stopped-holder`): the clock as it
+/// first found the lock held with the durable number as it is, and that number. The kernel looks at the clock and
+/// then the number after each refused try, so they are read as it reads the clock then. Taking the lock ends the
+/// count, and a rise of the number begins it again.
+#[derive(Clone, Copy, Debug)]
+struct Counting {
+    since: Option<u64>,
+    durable: u64,
+    /// The process's last call for a lock was a try of the sync lock that was refused, and it has not looked at the
+    /// clock since.
+    refused: bool,
+}
+
+/// The word of the lock file's memory that holds the durable number (`lockfile.rs`, `DURABLE`).
+const DURABLE: usize = 43;
+
+/// How long a process finds the sync lock held, the durable number unmoved, before it may pass its holder
+/// (`commit.rs`, `GIVE_UP`); and how long its sleeps between tries are bounded by (`LOOK`). The check reads the number
+/// a turn before the kernel does, so it may begin a count one try after the kernel's: a sync without the lock is held
+/// to `GIVE_UP` less one `LOOK`.
+const GIVE_UP: u64 = 1_000;
+const LOOK: u64 = 100;
 
 impl Log {
     /// Every let go of the sync lock was followed by a wake, before its process made any other call for a lock or a
@@ -99,6 +128,7 @@ struct Of {
     name: String,
     me: u64,
     log: Shared,
+    machine: Machine,
 }
 
 impl File for Of {
@@ -135,6 +165,24 @@ impl File for Of {
             let mut log = self.log.lock().expect("held");
             let held = log.holder == Some(self.me);
             log.syncs.push((self.me, self.name.clone(), held));
+            if !held {
+                let (now, _) = self.machine.seen(DURABLE);
+                let since = log.counting.get(&self.me).and_then(|counting| counting.since);
+                let earned = match since {
+                    None => Err(format!(
+                        "process {} synced {} without the sync lock, not having been refused it",
+                        self.me, self.name
+                    )),
+                    Some(since) if now.saturating_sub(since) + LOOK < GIVE_UP => Err(format!(
+                        "process {} synced {} without the sync lock {} ms after it was first refused it with the durable number as it was",
+                        self.me,
+                        self.name,
+                        now.saturating_sub(since)
+                    )),
+                    Some(_) => Ok(()),
+                };
+                log.unlocked.push(earned);
+            }
             if held && self.name.starts_with("segment") && !log.checkpointing.contains(&self.me) {
                 let hold = log.holds;
                 log.rounds.insert(hold, self.me);
@@ -154,7 +202,7 @@ impl<'p> Watched<'p> {
     }
 
     fn of(&self, file: <Process as System>::File, name: String) -> Of {
-        Of { file, name, me: self.process.me(), log: Arc::clone(&self.log) }
+        Of { file, name, me: self.process.me(), log: Arc::clone(&self.log), machine: self.process.machine().clone() }
     }
 }
 
@@ -236,6 +284,14 @@ impl System for Watched<'_> {
                 }
             }
         }
+        if which == Lock::Sync && !wait {
+            let mut log = self.log.lock().expect("held");
+            if taken {
+                log.counting.remove(&me);
+            } else {
+                log.counting.entry(me).or_insert(Counting { since: None, durable: 0, refused: true }).refused = true;
+            }
+        }
         if which == Lock::Sync && taken {
             let mut log = self.log.lock().expect("held");
             // A holder that died let the lock go with it, as the system does: it no longer holds it.
@@ -282,7 +338,20 @@ impl System for Watched<'_> {
     }
 
     fn now(&self) -> u64 {
-        self.process.now()
+        let now = self.process.now();
+        // The kernel looks at the clock and then the durable number after each refused try: a rise of the number
+        // since the count began begins it again, from now.
+        let me = self.process.me();
+        let mut log = self.log.lock().expect("held");
+        if let Some(counting) = log.counting.get_mut(&me).filter(|counting| counting.refused) {
+            let (_, durable) = self.process.machine().seen(DURABLE);
+            let durable = durable.expect("the lock file's memory is made before its lock is tried");
+            if counting.since.is_none() || durable != counting.durable {
+                (counting.since, counting.durable) = (Some(now), durable);
+            }
+            counting.refused = false;
+        }
+        now
     }
 }
 
@@ -326,107 +395,133 @@ struct Made {
 /// died first; a waiter is refused a lock no more often than it sleeps, and once more if it died. Then the machine
 /// loses power, and a process that opens after finds every commit at or before the newest any process was answered
 /// was durable.
-// holds: durable.one-sync-at-a-time
+// holds: durable.one-sync-at-a-time-past-a-stopped-holder
 #[test]
 fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable() {
     let (mut syncs, mut data, mut died, mut answered, mut most_rounds, mut two) = (0, 0, 0, 0, 0, 0);
+    let mut passed = 0;
     for seed in 0..48_u64 {
-        let machine = made();
-        let log = Shared::default();
-        let made_by = Arc::new(Mutex::new(Made::default()));
-        let parts: Vec<Part> = (0..3_u8)
-            .map(|nth| {
-                let (log, made_by) = (Arc::clone(&log), Arc::clone(&made_by));
-                Box::new(move |process: &mut Process| {
-                    let mut drawn = Drawn::new(seed.wrapping_mul(7) ^ u64::from(nth));
-                    let mut watched = Watched::new(process, &log);
-                    watched.slow = if drawn.once_in(2) { drawn.below(40) } else { 0 };
-                    let mut hold = Hold::open(watched, WHICH, LEAST).expect("it joins");
-                    let me = hold.system().me();
-                    log.lock().expect("held").ever.insert(me);
-                    for n in 0..2 + drawn.below(6) as u8 {
-                        let (key, value) = (vec![nth, n], vec![seed as u8 ^ nth ^ n; 1 + drawn.below(300) as usize]);
-                        let (seq, ()) =
-                            hold.transact(|db| db.put(b"t", &key, &value).map(|_| ())).expect("it is committed");
-                        made_by.lock().expect("held").commits.push((seq, key, value));
-                        if drawn.once_in(2) {
-                            // Counted as waiting for durability while it does: its tries and its calls for the
-                            // writer lock, which a commit waits for and a wait must not.
-                            let began = {
+        // Each seed twice: with the clock jumping thirty seconds now and then, whatever runs, which is a holder stopped
+        // as often as it falls inside the sync lock; and with the clock still while anything runs, so that no holder is
+        // ever slow by it, and none may be passed.
+        for still in [false, true] {
+            let machine = made();
+            let log = Shared::default();
+            let made_by = Arc::new(Mutex::new(Made::default()));
+            let parts: Vec<Part> = (0..3_u8)
+                .map(|nth| {
+                    let (log, made_by) = (Arc::clone(&log), Arc::clone(&made_by));
+                    Box::new(move |process: &mut Process| {
+                        let mut drawn = Drawn::new(seed.wrapping_mul(7) ^ u64::from(nth));
+                        let mut watched = Watched::new(process, &log);
+                        watched.slow = if drawn.once_in(2) { drawn.below(40) } else { 0 };
+                        let mut hold = Hold::open(watched, WHICH, LEAST).expect("it joins");
+                        let me = hold.system().me();
+                        log.lock().expect("held").ever.insert(me);
+                        for n in 0..2 + drawn.below(6) as u8 {
+                            let (key, value) =
+                                (vec![nth, n], vec![seed as u8 ^ nth ^ n; 1 + drawn.below(300) as usize]);
+                            let (seq, ()) =
+                                hold.transact(|db| db.put(b"t", &key, &value).map(|_| ())).expect("it is committed");
+                            made_by.lock().expect("held").commits.push((seq, key, value));
+                            if drawn.once_in(2) {
+                                // Counted as waiting for durability while it does: its tries and its calls for the
+                                // writer lock, which a commit waits for and a wait must not.
+                                let began = {
+                                    let mut log = log.lock().expect("held");
+                                    log.waiting.insert(me);
+                                    log.holds
+                                };
+                                let durable = hold.sync().expect("it syncs");
                                 let mut log = log.lock().expect("held");
-                                log.waiting.insert(me);
-                                log.holds
-                            };
-                            let durable = hold.sync().expect("it syncs");
-                            let mut log = log.lock().expect("held");
-                            log.waiting.remove(&me);
-                            let rounds = log.rounds.range(began + 1..).map(|(hold, who)| (*hold, *who)).collect();
-                            log.waits.push((me, rounds));
-                            drop(log);
-                            assert!(durable >= seq, "process {nth} was answered {durable:?} for {seq:?}");
-                            let mut made_by = made_by.lock().expect("held");
-                            made_by.promised = made_by.promised.max(durable);
+                                log.waiting.remove(&me);
+                                let rounds = log.rounds.range(began + 1..).map(|(hold, who)| (*hold, *who)).collect();
+                                log.waits.push((me, rounds));
+                                drop(log);
+                                assert!(durable >= seq, "process {nth} was answered {durable:?} for {seq:?}");
+                                let mut made_by = made_by.lock().expect("held");
+                                made_by.promised = made_by.promised.max(durable);
+                            }
+                            if drawn.once_in(5) {
+                                log.lock().expect("held").checkpointing.insert(me);
+                                let _ = hold.checkpoint().expect("it checkpoints");
+                                log.lock().expect("held").checkpointing.remove(&me);
+                            }
+                            log.lock().expect("held").passes.insert(me, hold.passed());
                         }
-                        if drawn.once_in(5) {
-                            log.lock().expect("held").checkpointing.insert(me);
-                            let _ = hold.checkpoint().expect("it checkpoints");
-                            log.lock().expect("held").checkpointing.remove(&me);
-                        }
-                    }
-                }) as Part
-            })
-            .collect();
-        let outcome = schedule::run(&machine, seed, Deaths::OneIn { one_in: 300, most: 1 }, parts);
-        assert_eq!(outcome.finding, None, "seed {seed}");
-        let log = log.lock().expect("held");
-        let dead: BTreeSet<u64> = log.ever.iter().copied().filter(|who| !machine.is_alive(*who)).collect();
-        died += dead.len();
-        let outside: Vec<_> = log.syncs.iter().filter(|(.., held)| !held).collect();
-        assert_eq!(outside, Vec::<&(u64, String, bool)>::new(), "seed {seed}: synced without the sync lock");
-        assert_eq!((log.blocked, log.writer_under_sync, log.writer_waited), (0, 0, 0), "seed {seed}");
-        assert_eq!(log.unwoken, 0, "seed {seed}: a call came between a let go of the sync lock and its wake");
-        assert!(log.owed.is_subset(&dead), "seed {seed}: {:?} let the sync lock go and woke nobody", log.owed);
-        for (who, &it) in &log.tries {
-            let past = usize::from(dead.contains(who));
-            assert!(it.refused <= it.sleeps + past, "seed {seed}: process {who} spun: {it:?}");
-        }
-        for (who, rounds) in &log.waits {
-            if let Some(again) = synced_again(*who, rounds, &dead) {
-                panic!("seed {seed}: {again}");
+                    }) as Part
+                })
+                .collect();
+            let deaths = Deaths::OneIn { one_in: 300, most: 1 };
+            let outcome = if still {
+                schedule::run_still(&machine, seed, deaths, parts)
+            } else {
+                schedule::run(&machine, seed, deaths, parts)
+            };
+            assert_eq!(outcome.finding, None, "seed {seed}, still {still}");
+            let log = log.lock().expect("held");
+            let dead: BTreeSet<u64> = log.ever.iter().copied().filter(|who| !machine.is_alive(*who)).collect();
+            died += dead.len();
+            // A sync without the sync lock only past a holder found holding it for a second of the clock, the durable
+            // number unmoved; and none while the clock stands still for whatever runs.
+            let unearned: Vec<&String> = log.unlocked.iter().filter_map(|it| it.as_ref().err()).collect();
+            assert_eq!(unearned, Vec::<&String>::new(), "seed {seed}, still {still}");
+            if still {
+                assert_eq!(log.unlocked.len(), 0, "seed {seed}: a holder was passed with the clock still while it ran");
             }
-            most_rounds = most_rounds.max(rounds.len());
-            two += usize::from(rounds.len() >= 2);
-        }
-        syncs += log.syncs.len();
-        data += log.syncs.iter().filter(|(_, file, _)| file == "data").count();
-        drop(log);
-        // The power goes, and what a crash may leave is left: every commit answered durable is there.
-        machine.restart(seed);
-        let mut hold = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
-        let made_by = made_by.lock().expect("held");
-        let mut reader = hold.read().expect("it starts");
-        for (seq, key, value) in made_by.commits.iter().filter(|(seq, ..)| *seq <= made_by.promised) {
-            let read = reader.read(|db| db.get(At::Newest, b"t", key).map(|found| found.map(|bytes| bytes.to_vec())));
-            assert_eq!(
-                read,
-                Ok(Some(value.clone())),
-                "seed {seed}: {seq:?} was answered durable by {:?}",
-                made_by.promised
-            );
-            answered += 1;
+            passed += log.unlocked.len();
+            assert_eq!((log.blocked, log.writer_under_sync, log.writer_waited), (0, 0, 0), "seed {seed}");
+            assert_eq!(log.unwoken, 0, "seed {seed}: a call came between a let go of the sync lock and its wake");
+            assert!(log.owed.is_subset(&dead), "seed {seed}: {:?} let the sync lock go and woke nobody", log.owed);
+            // A refused try is followed by a sleep, but the one that finds a holder to pass: that one passes.
+            for (who, &it) in &log.tries {
+                let past = usize::from(dead.contains(who));
+                let passes = usize::try_from(log.passes.get(who).copied().unwrap_or(0)).expect("a few");
+                assert!(
+                    it.refused <= it.sleeps + passes + past,
+                    "seed {seed}, still {still}: process {who} spun: {it:?}, {passes} passes"
+                );
+            }
+            for (who, rounds) in &log.waits {
+                if let Some(again) = synced_again(*who, rounds, &dead) {
+                    panic!("seed {seed}: {again}");
+                }
+                most_rounds = most_rounds.max(rounds.len());
+                two += usize::from(rounds.len() >= 2);
+            }
+            syncs += log.syncs.len();
+            data += log.syncs.iter().filter(|(_, file, _)| file == "data").count();
+            drop(log);
+            // The power goes, and what a crash may leave is left: every commit answered durable is there.
+            machine.restart(seed);
+            let mut hold = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+            let made_by = made_by.lock().expect("held");
+            let mut reader = hold.read().expect("it starts");
+            for (seq, key, value) in made_by.commits.iter().filter(|(seq, ..)| *seq <= made_by.promised) {
+                let read =
+                    reader.read(|db| db.get(At::Newest, b"t", key).map(|found| found.map(|bytes| bytes.to_vec())));
+                assert_eq!(
+                    read,
+                    Ok(Some(value.clone())),
+                    "seed {seed}: {seq:?} was answered durable by {:?}",
+                    made_by.promised
+                );
+                answered += 1;
+            }
         }
     }
+    assert!(passed > 0, "no holder was passed in any run with the clock jumping");
     assert!(died > 0 && data > 0 && answered > 0, "{died} deaths, {data} syncs of the data file, {answered} answered");
     eprintln!("group_sync: a wait saw at most {most_rounds} rounds sync the journal, {two} waits saw two or more");
     eprintln!(
-        "group_sync: 48 runs, {syncs} syncs ({data} of the data file) under the lock, {died} deaths, {answered} commits answered durable kept"
+        "group_sync: 96 runs, {syncs} syncs ({data} of the data file), {passed} of them past a holder, {died} deaths, {answered} commits answered durable kept"
     );
 }
 
 /// Two to four processes open and wait at once for commits another made, in every order a seed draws: one sync of
 /// the journal answers them all, made under the sync lock, and no call for a lock waits. The kernel's four-waiter
 /// round, with the number of waiters drawn.
-// holds: durable.one-sync-at-a-time
+// holds: durable.one-sync-at-a-time-past-a-stopped-holder
 #[test]
 fn two_to_four_waiting_at_once_for_commits_made_before_are_answered_by_one_sync() {
     for seed in 0..48_u64 {
@@ -466,7 +561,7 @@ fn two_to_four_waiting_at_once_for_commits_made_before_are_answered_by_one_sync(
 /// waiter looks at the durable number, is set aside before its try of the sync lock while the other syncs everything
 /// committed and the third commits again, and then takes the lock. It looks again under the lock and syncs nothing:
 /// each of its waits is answered by one round, its own or the other's, among those begun after it began.
-// holds: durable.one-sync-at-a-time
+// holds: durable.one-sync-at-a-time-past-a-stopped-holder
 #[test]
 fn a_slow_waiter_whose_commit_another_s_round_covered_syncs_nothing_of_its_own() {
     let mut covered = 0;
@@ -542,7 +637,7 @@ fn a_slow_waiter_whose_commit_another_s_round_covered_syncs_nothing_of_its_own()
 /// answered. The waiter is answered by the durable number it looks at between tries, with no round of its own, while
 /// the lock is still held: one that looked only under the writer lock would wait for the write to end, and here the
 /// write ends only once it is answered.
-// holds: durable.one-sync-at-a-time
+// holds: durable.one-sync-at-a-time-past-a-stopped-holder
 #[test]
 fn a_waiter_whose_commit_is_synced_inside_another_s_write_is_answered_while_the_write_is_open() {
     const TURNS: u32 = 20_000;
