@@ -1,3 +1,4 @@
+// throwaway: a change outside the models' paths.
 //! Readers over the simulated machine: a reader reads its snapshot whole whatever is committed after it, by a slot
 //! that holds it; a writer gives a starting reader the newest commit; a reader behind the newest is marked expired
 //! once its lease has run out, and then reads nothing; and what a snapshot reads is let out at its own commit's
