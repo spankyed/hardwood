@@ -103,10 +103,20 @@ Every piece below is worked the same way. Do the steps in order and do not skip 
    decided, the ledger if a claim was added or reworded, and this file. Where `docs/notebook.md` is in the tree,
    it gets the piece's entry in the same change: what it was before, what it is after, what was not expected,
    and anything believed along the way that was wrong.
-9. **The reviewer** reads it, dispatches a mutant run over the files and functions it touched when the pull
-   request opens and again over the files a push moves, and merges it once
-   every survivor on its new lines is killed or let stand with a why: `gh pr merge --merge --match-head-commit`,
-   after a review comment, never a squash, never a force-push, never on a red check.
+9. **It is merged when it is green on three and read as right** by someone who did not write it, by whoever
+   reads it last, the reviewer or the measurer: `gh pr merge --merge --match-head-commit`, after a review
+   comment, never a squash, never a force-push, never on a red check. The reviewer dispatches a mutant run over
+   the files and functions it touched when the pull request opens, and again over the files a push moves, and
+   the run does not hold the merge: runs of an hour and more behind a queue held fifteen pull requests open on
+   2026-12-09, each going stale under the others' merges. A survivor is answered in a follow-up, killed or let
+   stand with a why, and **the writer's next piece in those files is not merged until the last one's survivors
+   are answered**: so the gate is kept and nothing waits in line for it. A survivor that shows the code does
+   something wrong is a defect, fixed first or the merge reverted.
+   - **Four open at the most.** Nobody opens a pull request while four of their own are open: finish, merge or
+     close one first. A pull request that waits on another piece is not opened until that piece is in.
+   - **A throwaway is closed the day its run is read**, with the run's number in what it was for.
+   - **A pull request that conflicts is the writer's next thing**, before new work: a conflict left a day is
+     three merges later.
 10. **The measurer reads it** once it is on master: the figures the piece names, beside the ones before it. A
     figure that did not move as the piece said is a finding, and the next piece waits for it to be explained.
 
