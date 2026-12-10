@@ -353,14 +353,17 @@ fn a_wait_given_a_time_says_nothing_once_the_clock_has_passed_it() {
 
 /// A wait whose time runs out as a commit is published loses no commit: what it slept through was the commit's wake,
 /// and the next wait for the same number answers the commit at once, since it is the number that is read and not the
-/// wake (D1). In every order a seed draws, a wait given a few milliseconds runs beside a process that commits; the
-/// waiter then looks at the clock until the commit is made, and waits again for the same number with no time at all.
+/// wake (D1). In every order a seed draws, a wait runs beside a process that commits; the waiter then looks at the
+/// clock until the commit is made, and waits again for the same number with no time at all. The schedule moves the
+/// clock thirty seconds at a time, now and then, so the times given are one to eight of those: some run out before
+/// the commit and some do not.
 #[test]
 fn a_wait_whose_time_ran_out_as_a_commit_was_made_loses_no_commit() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     let (mut ran_out, mut answered) = (0, 0);
-    for seed in 0..32 {
+    for seed in 0..32_u64 {
+        let within = 30_000 << (seed % 4);
         let machine = Machine::new();
         let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
         let (seen, ()) = maker.transact(|db| db.put(b"t", b"a", b"1").map(|_| ())).expect("it is committed");
@@ -372,7 +375,7 @@ fn a_wait_whose_time_ran_out_as_a_commit_was_made_loses_no_commit() {
         let parts: Vec<Part> = vec![
             Box::new(move |process: &mut Process| {
                 let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it is laid out");
-                let first = hold.wait_for(seen, 3);
+                let first = hold.wait_for(seen, within);
                 while !done_seen.load(Ordering::SeqCst) {
                     hold.system().now();
                 }
