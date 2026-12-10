@@ -214,7 +214,7 @@ impl File for Summed {
     }
 
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
-        if at % self.size as u64 == 0 && bytes.len() % self.size == 0 {
+        if at.is_multiple_of(self.size as u64) && bytes.len().is_multiple_of(self.size) {
             for written in bytes.chunks(self.size) {
                 // A page with a sum is one whose sum is its bytes': a value's pages carry none.
                 if page::check(written).is_ok() {
