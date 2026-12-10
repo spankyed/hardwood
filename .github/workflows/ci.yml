@@ -1,116 +1,44 @@
 name: ci
 
-# What `cargo xtask check` runs on a desk, this runs in sum: on three systems, with two parts set apart on a pull
-# request, each because nothing else it changes can change their outcome.
-#
-# - A pull request that changes only documents runs what reads them, on one system: nothing a document changes is
-#   compiled or tested.
-# - The models' tests (`hardwood-models`, half of a leg) run once, on one system, and only where they can change.
-#   That rests on their crate depending on no other in the workspace, which `cargo xtask check --except-models`
-#   holds on every run that leaves them out: a row of `xtask/src/layers.rs` that gives it a dependency fails the
-#   check until the paths below are widened with it. What they compute is then the same on every system, and
-#   changes only with the paths that run them.
-#
-# A push to master runs the whole check on three systems, the models with it. The Ubuntu leg also builds sys's tests
-# for x86_64-unknown-linux-musl, so that a call musl does not link fails here.
+# THROWAWAY: #334's three survivors and the one caught on Ubuntu that nothing seen reaches, each run on three
+# systems with every test but the models', so that the log names what fails.
 on:
-  push:
-    branches: [master]
   pull_request:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  # What the pull request changes. Documents: every changed file under docs/, or Markdown; what reads them is
-  # `cargo xtask`'s claims, rows and layers, and no build or test reads one. Models: any changed file under
-  # crates/models, xtask (the layer table and the check), .github/workflows, .cargo, the toolchain or the
-  # workspace's manifest and lock. Renames are listed as both sides, the file deleted and the one added. Where
-  # the changes cannot be listed, everything runs.
-  scope:
-    runs-on: ubuntu-latest
-    outputs:
-      documents: ${{ steps.scope.outputs.documents }}
-      models: ${{ steps.scope.outputs.models }}
-      systems: ${{ steps.scope.outputs.systems }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - id: scope
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          EVENT: ${{ github.event_name }}
-        run: |
-          documents=false
-          models=true
-          if [ "$EVENT" = pull_request ] && changed=$(git diff --name-only --no-renames "$BASE"...HEAD) && [ -n "$changed" ]; then
-            echo "$changed"
-            if ! echo "$changed" | grep -qvE '^docs/|\.md$'; then
-              documents=true
-            fi
-            if ! echo "$changed" | grep -qE '^crates/models/|^xtask/|^\.github/workflows/|^\.cargo/|^rust-toolchain\.toml$|^Cargo\.(toml|lock)$'; then
-              models=false
-            fi
-          fi
-          [ "$EVENT" = pull_request ] || models=whole
-          echo "documents=$documents" >> "$GITHUB_OUTPUT"
-          echo "models=$models" >> "$GITHUB_OUTPUT"
-          if [ "$documents" = true ]; then
-            echo 'systems=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
-          else
-            echo 'systems=["ubuntu-latest","macos-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
-          fi
-
-  check:
-    needs: scope
+  mutant:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.scope.outputs.systems) }}
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        mutant: [forget-rename-true, forget-rename-false, tidied-true, tidied-false]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-          # All of history: the check holds that the commit the mutants were last run on is before this one.
-          fetch-depth: 0
-      # rustup reads rust-toolchain.toml and installs the pinned toolchain on first use.
-      - if: needs.scope.outputs.documents == 'true'
-        run: cargo xtask layers && cargo xtask claims && cargo xtask rows
-      - if: needs.scope.outputs.documents != 'true' && needs.scope.outputs.models == 'whole'
-        run: cargo xtask check
-      - if: needs.scope.outputs.documents != 'true' && needs.scope.outputs.models != 'whole'
-        run: cargo xtask check --except-models
-      # That hardwood links for a musl target, on one system: a binary is built, since `cargo check` links nothing
-      # and a symbol musl's libc does not export (elmdb issue 337, renameat2) fails only at the link. sys's tests
-      # are binaries that reach every call of sys's into libc that the others do. The target carries its own C
-      # runtime and libc, and nothing here compiles C, so no musl package is installed.
-      - if: matrix.os == 'ubuntu-latest' && needs.scope.outputs.documents != 'true'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Apply the mutant
+        env:
+          MUTANT: ${{ matrix.mutant }}
         run: |
-          rustup target add x86_64-unknown-linux-musl
-          cargo test --no-run -p hardwood-sys --target x86_64-unknown-linux-musl
-
-  # Always reports, so the merge condition is one name more to read: green when the models' tests ran and passed,
-  # or when they had nothing to run for, with why in its summary.
-  models:
-    needs: scope
-    runs-on: ubuntu-latest
-    steps:
-      - if: needs.scope.outputs.models == 'true'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - if: needs.scope.outputs.models == 'true'
-        run: cargo test -p hardwood-models
-      - if: needs.scope.outputs.models == 'false'
+          guard='!matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied)'
+          case "$MUTANT" in
+            forget-rename-true) at='                        if '; by=true ;;
+            forget-rename-false) at='                        if '; by=false ;;
+            tidied-true) at='        Err(error) if '; by=true ;;
+            tidied-false) at='        Err(error) if '; by=false ;;
+          esac
+          AT="$at$guard" BY="$at$by" perl -0pi -e '$n = () = /\Q$ENV{AT}\E/g; die "matched $n times\n" unless $n == 1; s/\Q$ENV{AT}\E/$ENV{BY}/' crates/sys/src/lib.rs
+          git diff --unified=0 crates/sys/src/lib.rs
+      - name: Every test but the models'
         run: |
-          echo "Not run: this pull request changes nothing under crates/models, xtask, .github/workflows, .cargo, the toolchain or the workspace's manifest, and the models depend on no other crate (cargo xtask check --except-models holds that)." >> "$GITHUB_STEP_SUMMARY"
-      - if: needs.scope.outputs.models == 'whole'
-        run: |
-          echo "Run in each leg of check, the whole check of a push to master." >> "$GITHUB_STEP_SUMMARY"
+          set -o pipefail
+          cargo test --workspace --exclude hardwood-models --exclude xtask --no-fail-fast 2>&1 | tee out.txt
+      - name: What failed
+        if: always()
+        run: grep -E "^test .* FAILED$|panicked at|^---- " out.txt | head -40 || true
