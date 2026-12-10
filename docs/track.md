@@ -835,6 +835,14 @@ code.
   checked is remembered the same way.
 - **R4.** The process keeps its slots' map and the lock file's words open; a snapshot is a slot marked, the
   number loaded, the root loaded. Closed by `cost.snapshot-opens-nothing`.
+  **Landed** (#336, 5be76a9), with the count in `crates/checks/tests/snapshots.rs`: a snapshot after the first
+  asks the system for nothing. Read on the runner at 5be76a9 (run 48558166106, load 9 on 3 cores): a point read
+  with a snapshot begun and ended around it is 12.8 µs against LMDB's 3.1, 4.06 of it, where it was 37.8 against
+  2.5, 15 of it, at da7e5f1. On a real machine, loaded, in one sitting: 120.1 µs against 2.8 before (42.6) and
+  9.9 against 2.4 after (4.16). So a snapshot's begin and end is about 3 µs, where it was 30 on the runner and
+  110 on the machine. Inside one snapshot the read is unchanged, 9.1 µs against 1.7 (5.32), and so are the scan
+  (3.18) and the count (0.07): the read itself is now nearly all of what is left, which is R3 and R7, and of the
+  snapshot R5 and R6.
 - **R5.** A snapshot's begin sums the catalog's root once and reads the tree it needs from the root's bytes.
 - **R6.** A snapshot keeps each tree's root once it has found it.
 - **R7.** `Store::page` copies a page out into a vector and then into a counted slice: one allocation and one
