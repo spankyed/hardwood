@@ -25,6 +25,7 @@
 //! | 51 | the first commit a checkpoint was noted to be taken of, or zero for none |
 //! | 52 | which of the 64 entries are leased, a bit each |
 //! | 53 ..= 244 | the entries, three words each: whose, its extent's first page, and how many pages |
+//! | 245 | the membership word: added to by one by a process that makes a block of reader slots, before any slot in it is marked, and by one that forgets another's own lock file; set nowhere else, so it only grows |
 //!
 //! A copy of the writer's words, from its first:
 //!
@@ -58,7 +59,7 @@ use crate::space::Extent;
 use crate::system::Shared;
 
 /// What word 0 holds once the memory is laid out: `hwlock`, then the layout's version in the last two bytes.
-pub const LAYOUT: u64 = u64::from_le_bytes(*b"hwlock\x03\x00");
+pub const LAYOUT: u64 = u64::from_le_bytes(*b"hwlock\x04\x00");
 
 const DATABASE: usize = 1;
 const GENERATION: usize = 3;
@@ -81,6 +82,8 @@ const LEASED: usize = 52;
 const ENTRIES: usize = 53;
 /// How many extents may be leased at once.
 pub const LEASES: usize = 64;
+/// The membership word.
+const MEMBERS: usize = ENTRIES + 3 * LEASES;
 /// How many of a place's word's bits are how far into its segment it is.
 const AT_BITS: u32 = 40;
 
@@ -144,7 +147,7 @@ pub struct LockFile<S: Shared> {
 
 impl<S: Shared> LockFile<S> {
     /// How many words it is.
-    pub const WORDS: usize = ENTRIES + 3 * LEASES;
+    pub const WORDS: usize = MEMBERS + 1;
 
     /// The memory a system handed out for [`LockFile::WORDS`] words.
     ///
@@ -519,6 +522,18 @@ impl<S: Shared> LockFile<S> {
     /// Bump the wake word, and say what it held.
     pub fn bump_wake(&self) -> u64 {
         self.shared.add(WAKE, 1)
+    }
+
+    /// The membership word: a writer that loads it as it was when it last listed the processes knows of every block
+    /// of reader slots there is (`readers`, the membership word).
+    pub fn members(&self) -> u64 {
+        self.shared.load(MEMBERS)
+    }
+
+    /// Add one to the membership word: a block of reader slots is made, or a process's own lock file forgotten. In
+    /// 64 bits it comes round to a value a writer kept only after 2^64 more, which is ruled out by its width.
+    pub fn join_members(&self) {
+        self.shared.add(MEMBERS, 1);
     }
 }
 

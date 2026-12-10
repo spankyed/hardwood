@@ -540,6 +540,24 @@ const CLAIMS: &[Claim] = &[
         &[by(5, Model), by(5, Sim)],
     ),
     claim(
+        "durable.one-sync-at-a-time",
+        "Across processes, opens of one process among them, at most one sync in flight, of the journal or a \
+         checkpoint's of the data file, is a living process's, and a commit waited for is answered in under two syncs \
+         of the journal that note commits however many processes wait, but for one more for each sync of a dead \
+         process's in flight as the wait began and each that dies syncing during it, a checkpoint's own syncs of the \
+         data file and of its record beside them; no waiter whose commit is durable is held in a call for \
+         a lock, nor are the writer and sync locks waited for in both orders; the durable number is never past what \
+         the medium holds, and no sync is begun that notes nothing past it.",
+        &[by(5, Model), by(5, Sim)],
+    ),
+    claim(
+        "cost.one-sync-a-round",
+        "A round of waiting for durability asks the system to sync each journal segment that the commits it makes \
+         durable, or the seal a roll writes before them, were written to, once, and the data file not at all, however \
+         many commits that is; a commit asks for no sync of its own, and a checkpoint's syncs are the checkpoint's.",
+        &[by(5, Sim)],
+    ),
+    claim(
         "cost.snapshot-opens-nothing",
         "A snapshot begun in a process that has begun one before opens no file and maps none.",
         &[by(5, Sim)],

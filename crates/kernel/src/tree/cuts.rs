@@ -172,3 +172,43 @@ fn evened(
         cuts[pages - 1] = (cut, to, other);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key whose rest is just what a cell holds once the prefix first narrows stays wholly in the page then, and
+    /// goes on elsewhere at a second narrowing in the same page, where the cut counts what it then takes: the part of
+    /// it a cell holds and where the rest lies, 30 bytes more. Four rows of a 4096-byte page: `abcd` sets the prefix
+    /// at four; the next, `abcd` and 511 bytes more, lies wholly in the cell; `abce` narrows it to three, where that
+    /// key's rest is 512 bytes, all a cell may hold; `abf` narrows it to two, where it is 513 and goes on. The values
+    /// fill the page, and the last one's length is taken a byte at a time across where the page ends, so that some
+    /// run of them is cut where those 30 bytes decide it. The cut is held to the search in a build that checks
+    /// itself, which a cut that let the key go at the first narrowing, and so did not count them, would not be
+    /// (#322's mutant at `len - shared > limits.key`).
+    #[test]
+    fn a_key_whose_rest_is_just_what_a_cell_holds_at_one_narrowing_goes_on_at_the_next() {
+        let size = 4096;
+        let limits = Limits::of(size);
+        assert_eq!(limits.key, 512);
+        let long = [&b"abcd"[..], &[b'q'; 511]].concat();
+        assert_eq!(long.len() - 3, limits.key, "its rest at the first narrowing is all a cell holds");
+        let keys = [b"abcd".to_vec(), long, b"abce".to_vec(), b"abf".to_vec()];
+        assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "in order");
+        let mut pages = [0_usize; 3];
+        for last in 0..=limits.value {
+            let rows: Vec<Row> = keys
+                .iter()
+                .enumerate()
+                .map(|(at, key)| (key.clone(), Value::Here(vec![1; if at == 3 { last } else { limits.value }])))
+                .collect();
+            let cuts = leaf_cuts(rows.len(), |at| &rows[at], size, true);
+            pages[cuts.len()] += 1;
+            if cuts.len() == 1 {
+                assert_eq!(cuts, vec![(0, 4, 2)], "one leaf under a prefix of two, at {last}");
+            }
+        }
+        // The page's end is crossed, with more than the 30 bytes on each side.
+        assert!(pages[1] > 30 && pages[2] > 30, "{pages:?}");
+    }
+}

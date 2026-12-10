@@ -228,7 +228,7 @@ fn a_dead_processs_lock_is_let_go_while_others_run() {
         let asker: Part = Box::new(|process: &mut Process| {
             let words = process.shared(1).expect("made");
             while words.load(0) == 0 {
-                process.wait(0, 0).expect("waited");
+                process.wait(0, 0, u64::MAX).expect("waited");
             }
             let other = process.others().expect("listed")[0];
             for _ in 0..60 {
@@ -253,7 +253,7 @@ fn a_wait_ends_once_its_word_changes() {
         let waiter: Part = Box::new(|process: &mut Process| {
             let words = process.shared(1).expect("made");
             while words.load(0) == 0 {
-                process.wait(0, 0).expect("waited");
+                process.wait(0, 0, u64::MAX).expect("waited");
             }
         });
         let setter: Part = Box::new(|process: &mut Process| {
