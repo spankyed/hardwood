@@ -81,23 +81,29 @@ struct Tries {
     sleeps: usize,
 }
 
+/// What a test runs once, from inside a process's call.
+type Once<'p> = Box<dyn FnOnce() + 'p>;
+
 /// A process whose calls for locks and syncs are logged: and, once, something run as it calls for the sync lock, at
-/// the call of that number counted from 0, before the call is made.
+/// the call of that number counted from 0, before the call is made; and, once, something run as it syncs a segment,
+/// after it has noted what the sync covers and before the sync is made.
 struct Watched<'p> {
     process: &'p mut Process,
     log: Shared,
-    hook: RefCell<Option<(usize, Box<dyn FnOnce()>)>>,
+    hook: RefCell<Option<(usize, Once<'p>)>>,
+    during: Rc<RefCell<Option<Once<'p>>>>,
 }
 
 /// A file of that process: the data file, or a segment by its number.
-struct Of {
+struct Of<'p> {
     file: <Process as System>::File,
     name: String,
     me: u64,
     log: Shared,
+    during: Rc<RefCell<Option<Once<'p>>>>,
 }
 
-impl File for Of {
+impl File for Of<'_> {
     fn len(&self) -> u64 {
         self.file.len()
     }
@@ -135,6 +141,12 @@ impl File for Of {
             }
             log.syncs.push((self.me, self.name.clone(), held));
         }
+        if self.name.starts_with("segment") {
+            let during = self.during.borrow_mut().take();
+            if let Some(run) = during {
+                run();
+            }
+        }
         self.file.sync()
     }
 
@@ -145,19 +157,19 @@ impl File for Of {
 
 impl<'p> Watched<'p> {
     fn new(process: &'p mut Process, log: &Shared) -> Watched<'p> {
-        Watched { process, log: Arc::clone(log), hook: RefCell::new(None) }
+        Watched { process, log: Arc::clone(log), hook: RefCell::new(None), during: Rc::default() }
     }
 
-    fn of(&self, file: <Process as System>::File, name: String) -> Of {
-        Of { file, name, me: self.process.me(), log: Arc::clone(&self.log) }
+    fn of(&self, file: <Process as System>::File, name: String) -> Of<'p> {
+        Of { file, name, me: self.process.me(), log: Arc::clone(&self.log), during: Rc::clone(&self.during) }
     }
 }
 
-impl System for Watched<'_> {
-    type File = Of;
+impl<'p> System for Watched<'p> {
+    type File = Of<'p>;
     type Shared = <Process as System>::Shared;
 
-    fn data(&mut self) -> Result<Of, Fault> {
+    fn data(&mut self) -> Result<Of<'p>, Fault> {
         let file = self.process.data()?;
         Ok(self.of(file, "data".into()))
     }
@@ -166,7 +178,7 @@ impl System for Watched<'_> {
         self.process.segments()
     }
 
-    fn segment(&mut self, number: u64, make: bool) -> Result<Option<Of>, Fault> {
+    fn segment(&mut self, number: u64, make: bool) -> Result<Option<Of<'p>>, Fault> {
         let file = self.process.segment(number, make)?;
         Ok(file.map(|file| self.of(file, format!("segment {number}"))))
     }
@@ -576,4 +588,47 @@ fn a_checkpoint_s_record_sync_answers_what_was_committed_while_it_waited() {
     let made = committed.get().expect("another committed as the record called for the lock");
     assert_eq!(checkpoints.lock_file().durable(), made, "the record's sync left the commit made while it waited");
     assert!(log.lock().expect("held").woke_after_every_let_go(), "a let go woke nobody");
+}
+
+/// Commits made while another process's sync of the journal is in the drive are answered by the next one sync: the
+/// holder's sync noted what was committed as it began and covers none of them, and the first of their waiters to take
+/// the lock syncs everything committed, so the other finds its commit durable and syncs nothing. Two processes commit
+/// as the holder syncs, and each waits for its own commit after the holder's sync returns. Written before it was read:
+/// the holder's one sync, of segment 0; then one sync between the two waiters, the first's, and none of the second's.
+#[test]
+fn commits_made_during_a_sync_are_answered_by_the_next_one_sync() {
+    let machine = Machine::new();
+    let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    maker.sync().expect("what making wrote is synced");
+    drop(maker);
+    let log = Shared::default();
+    let (mut zero, mut one, mut two) = (machine.process(), machine.process(), machine.process());
+    let mut holder = Hold::join(Watched::new(&mut zero, &log), WHICH, LEAST, 1).expect("it is laid out");
+    let first = Rc::new(RefCell::new(Hold::join(Watched::new(&mut one, &log), WHICH, LEAST, 1).expect("laid out")));
+    let second = Rc::new(RefCell::new(Hold::join(Watched::new(&mut two, &log), WHICH, LEAST, 1).expect("laid out")));
+    let (held, ()) = holder.transact(|db| db.put(b"t", b"a", b"1").map(|_| ())).expect("it is committed");
+    let made: Rc<Cell<Option<(Seq, Seq)>>> = Rc::default();
+    let (one_of, two_of, noted) = (Rc::clone(&first), Rc::clone(&second), Rc::clone(&made));
+    *holder.system().during.borrow_mut() = Some(Box::new(move || {
+        let (x, ()) = one_of.borrow_mut().transact(|db| db.put(b"t", b"x", b"2").map(|_| ())).expect("committed");
+        let (y, ()) = two_of.borrow_mut().transact(|db| db.put(b"t", b"y", b"3").map(|_| ())).expect("committed");
+        noted.set(Some((x, y)));
+    }));
+    log.lock().expect("held").syncs.clear();
+    assert_eq!(holder.sync(), Ok(held), "the holder's sync covers what it noted, and no commit made during it");
+    let (x, y) = made.get().expect("they committed as the holder synced");
+    assert!(held < x && x < y);
+    let me = |hold: &Rc<RefCell<Hold<Watched<'_>>>>| hold.borrow_mut().system().me();
+    let segment =
+        |log: &Log, of: u64| log.syncs.iter().filter(|(by, file, _)| *by == of && file.starts_with("segment")).count();
+    assert_eq!(segment(&log.lock().expect("held"), holder.system().me()), 1, "the holder's own sync");
+    log.lock().expect("held").syncs.clear();
+    assert_eq!(first.borrow_mut().sync_to(x), Ok(y), "its sync noted everything committed, the other's commit too");
+    assert_eq!(second.borrow_mut().sync_to(y), Ok(y), "the first's sync covered its commit");
+    let log = log.lock().expect("held");
+    assert_eq!(segment(&log, me(&first)), 1, "{:?}", log.syncs);
+    assert_eq!(segment(&log, me(&second)), 0, "it synced for a commit another's sync covered: {:?}", log.syncs);
+    assert_eq!(log.syncs.len(), 1, "one sync between them: {:?}", log.syncs);
+    assert!(log.syncs.iter().all(|(.., held)| *held), "synced without the lock: {:?}", log.syncs);
+    assert!(log.woke_after_every_let_go(), "a let go woke nobody");
 }
