@@ -603,6 +603,18 @@ the writer's to cut. That is a scratch program's word and no check in the tree: 
 - `cost.commit-by-what-it-changed`, the rest: a put into a leaf of 10 rows and into one of 200 copies out the
   same pages and hashes the same rows.
 - The reading. A count of allocations is not asked for.
+- The bytes a put moves (the note's count, #330): in a leaf held past a page's size, at most a page, with what
+  a halving copies counted in it; the most one put moved and the total, at 1,000 and 10,000 rows of 130 bytes
+  put in no order, beside the same on the path of rows, whose Vec's growth is counted the same way, and beside
+  it the bytes that path copies into each row as it is made.
+- What a big scattered write writes (asked by the kernel's writer, 2026-12-10). A run's buffers, halved in
+  memory, sit near seven tenths full where rows were packed, and the write's bound counts a run as its pages:
+  so a write of scattered keys comes to the bound sooner and spills more often. A count on the simulated
+  system, by bytes and by rows (`Db::write_by_rows`): a write of scattered rows several times the bound, and
+  for each the spills made, the pages written, and the pages written more than once in the commit. Written
+  before it is read: spills up by about four tenths, pages written in the file no more than a tenth up. If
+  pages written twice rise by more than the spills do, the bound weighs a run by its bytes and not its
+  buffers, or a run is packed before it is spilled, and which is decided by the count.
 
 **How it is measured.** The step falls by about 0.6 ms, to about 0.35 ms with W4 and W6.
 
@@ -833,8 +845,22 @@ code.
 - **R3.** `Store::page` holds a page to its structure (`Leaf::whole`'s pass over every cell) where it sums it,
   and never again while it is believed. Whatever R1 settles a store remembers of a page, that its structure was
   checked is remembered the same way.
+  **Landed** with the count in `crates/kernel/tests/held.rs`: 2,000 keys looked for hold each page once, looked
+  for again none, and one row put over holds the pages written again. Read on a real machine, loaded, unrecorded:
+  a point read inside one snapshot 2.5 µs against LMDB's 1.4, 1.75 of it, where it was 7.1 against 1.4, 5.15;
+  with a snapshot around it 5.3 against 2.4, 2.20, where it was 9.9 against 2.4, 4.16. That is 4.6 µs off a
+  point read, where 3 to 4 was written. The scan (3.22) and the count (0.09) do not go this way and are as
+  they were.
 - **R4.** The process keeps its slots' map and the lock file's words open; a snapshot is a slot marked, the
   number loaded, the root loaded. Closed by `cost.snapshot-opens-nothing`.
+  **Landed** (#336, 5be76a9), with the count in `crates/checks/tests/snapshots.rs`: a snapshot after the first
+  asks the system for nothing. Read on the runner at 5be76a9 (run 48558166106, the load 0.71 as it began): a point read
+  with a snapshot begun and ended around it is 12.8 µs against LMDB's 3.1, 4.06 of it, where it was 37.8 against
+  2.5, 15 of it, at da7e5f1. On a real machine, loaded, in one sitting: 120.1 µs against 2.8 before (42.6) and
+  9.9 against 2.4 after (4.16). So a snapshot's begin and end is about 3 µs, where it was 30 on the runner and
+  110 on the machine. Inside one snapshot the read is unchanged, 9.1 µs against 1.7 (5.32), and so are the scan
+  (3.18) and the count (0.07): the read itself is now nearly all of what is left, which is R3 and R7, and of the
+  snapshot R5 and R6.
 - **R5.** A snapshot's begin sums the catalog's root once and reads the tree it needs from the root's bytes.
 - **R6.** A snapshot keeps each tree's root once it has found it.
 - **R7.** `Store::page` copies a page out into a vector and then into a counted slice: one allocation and one

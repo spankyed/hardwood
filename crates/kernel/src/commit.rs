@@ -166,6 +166,90 @@ struct Read {
     ops: Vec<tree::Done>,
 }
 
+/// What the journal holds, read as a recovery reads it before anything is replayed: every record to where the last
+/// whole transaction ends, the checkpoints whose commit's record was read, newest first and but for those a session
+/// passed over, and what is held before the newest. Nothing is written: a recovery and an open that writes nothing
+/// read it alike, so the two find the same checkpoint (`docs/design.md`, Recovery and Read-only media).
+struct Found<F: File> {
+    journal: Journal<F>,
+    begins: Place,
+    read: Vec<Read>,
+    tail: (Place, Option<Hash128>),
+    /// Each commit read, by its number, and where its record ends.
+    commits: Vec<(Seq, Place)>,
+    checkpoints: Vec<(Seq, Kind)>,
+    before: Seq,
+}
+
+fn found<S: System>(
+    system: &mut S,
+    database: Database,
+    segment: u64,
+    stands_on: Option<(Seq, Seq)>,
+) -> Result<Found<S::File>, Error> {
+    let mut journal = Journal::open(system, database, segment)?;
+    let begins = journal.tail();
+    let mut read: Vec<Read> = Vec::new();
+    // The tail is where the last transaction ended: the records of one its writer did not finish are written
+    // over, and never stepped past.
+    let (tail, chain) = {
+        let mut reading = journal.read();
+        let mut ended = reading.end();
+        while let Some((_, record)) = reading.next(system)? {
+            let ops: Option<Vec<tree::Done>> = record.ops().map(|op| tree::Done::of(&op)).collect();
+            let (kind, epoch, durable) = (record.kind, record.epoch, record.durable);
+            let end = reading.end();
+            if !matches!(kind, Kind::Part | Kind::Seal { .. }) {
+                ended = end;
+            }
+            read.push(Read { end: end.0, kind, epoch, durable, ops: ops.unwrap_or_default() });
+        }
+        ended
+    };
+    // Each commit read, by its number, and where its record ends.
+    let commits: Vec<(Seq, Place)> = read
+        .iter()
+        .filter_map(|record| match record.kind {
+            Kind::Commit { seq, .. } => Some((seq, record.end)),
+            _ => None,
+        })
+        .collect();
+    let ends = |seq: Seq| commits.iter().find(|(at, _)| *at == seq).map(|(_, end)| *end);
+    // The checkpoints whose commit's record was read, newest commit first, but for those a session passed over: one
+    // before an epoch record that stands on an older was published to nobody, or did not verify, and nothing holds it
+    // since.
+    let mut checkpoints: Vec<(Seq, Kind)> = Vec::new();
+    // What the last epoch's session stood on, and what was held before that.
+    let mut stood = None;
+    for record in &read {
+        match record.kind {
+            Kind::Epoch { stands_on, before } => {
+                checkpoints.retain(|(seq, _)| *seq <= stands_on);
+                stood = Some((stands_on, before));
+            }
+            Kind::Checkpoint { seq, .. } if ends(seq).is_some() && stands_on.is_none_or(|(on, _)| seq <= on) => {
+                // Taken again of the same commit, the last is the one whose pages are there: a recovery since the
+                // other fell back from it.
+                checkpoints.retain(|(other, _)| *other != seq);
+                checkpoints.push((seq, record.kind));
+                stood = stood.filter(|(on, _)| *on != seq);
+            }
+            _ => {}
+        }
+    }
+    checkpoints.sort_by_key(|(seq, _)| core::cmp::Reverse(*seq));
+    // What is held before the newest: what its record says, or what the lock file or the last epoch record does of
+    // what a session stands on. The next older may be one nothing holds.
+    let before = match checkpoints.first() {
+        Some((newest, Kind::Checkpoint { before, .. })) => match stands_on.or(stood) {
+            Some((on, held)) if on == *newest => held,
+            _ => *before,
+        },
+        _ => Seq::NONE,
+    };
+    Ok(Found { journal, begins, read, tail: (tail, chain), commits, checkpoints, before })
+}
+
 /// A transaction's operations cut into records, each as many whole operations as a commit record holds, in order:
 /// where each record's operations end. Every record but the last is a part and the last is the commit, and a part
 /// holds at least as much as a commit, so each fits. Nothing, if one operation alone is more than a record holds:
@@ -224,6 +308,11 @@ const SEALED_PIECE: u64 = 1 << 20;
 /// of the system's clock. A holder wakes it as it lets the lock go; this is for one that died, which the system lets go
 /// of and nobody wakes for.
 const LOOK: u64 = 100;
+
+/// How long a process goes on finding the sync lock held, with the durable number unmoved, before it gives up on the
+/// lock and not on durability (design.md, Group sync: a holder that makes no progress is passed): ten of its sleeps'
+/// bounds, in milliseconds of the system's clock.
+const GIVE_UP: u64 = 10 * LOOK;
 
 /// An extent leased to this process: given to nothing else until the lease ends, whatever a commit says of it.
 #[derive(Debug)]
@@ -312,6 +401,20 @@ pub struct Hold<S: System> {
     /// The write that is open, if one is: its number, and where its transaction begins in the journal. One begun by
     /// [`Hold::begin`] is open across calls, with the writer lock held.
     open: Option<Open>,
+    /// How many times this process gave up on the sync lock and did without it what it would have done under it.
+    passed: u64,
+}
+
+/// What a try of the sync lock came to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SyncLock {
+    /// It is held.
+    Held,
+    /// It is not held, and the durable number has come to what was enough.
+    Enough,
+    /// It is not held, and was given up on: its holder was passed (design.md, Group sync), and what would have been
+    /// done under it is done without it.
+    Passed,
 }
 
 /// A write that is open: the number it commits as, and where its transaction begins in the journal, what it appends
@@ -374,6 +477,7 @@ impl<S: System> Hold<S> {
             restored: None,
             reading: None,
             open: None,
+            passed: 0,
         };
         hold.begin_epoch(epoch, None)?;
         Ok(hold)
@@ -620,6 +724,7 @@ impl<S: System> Hold<S> {
             restored,
             reading: None,
             open: None,
+            passed: 0,
         };
         // Joined a session whose sync has failed: the processes are there, and this one recovers it with them. If
         // another does as it waits, it joins the session as it is then, which may have failed again.
@@ -702,6 +807,7 @@ impl<S: System> Hold<S> {
             restored: None,
             reading: None,
             open: None,
+            passed: 0,
         })
     }
 
@@ -856,67 +962,10 @@ impl<S: System> Hold<S> {
         stands_on: Option<(Seq, Seq)>,
         leased: &[Extent],
     ) -> Result<Replayed<S>, Error> {
-        let mut journal = Journal::open(system, database, segment)?;
-        let begins = journal.tail();
-        let mut read: Vec<Read> = Vec::new();
-        // The tail is where the last transaction ended: the records of one its writer did not finish are written
-        // over, and never stepped past.
-        let (tail, chain) = {
-            let mut reading = journal.read();
-            let mut ended = reading.end();
-            while let Some((_, record)) = reading.next(system)? {
-                let ops: Option<Vec<tree::Done>> = record.ops().map(|op| tree::Done::of(&op)).collect();
-                let (kind, epoch, durable) = (record.kind, record.epoch, record.durable);
-                let end = reading.end();
-                if !matches!(kind, Kind::Part | Kind::Seal { .. }) {
-                    ended = end;
-                }
-                read.push(Read { end: end.0, kind, epoch, durable, ops: ops.unwrap_or_default() });
-            }
-            ended
-        };
-        journal.at(tail, chain);
-        // Each commit read, by its number, and where its record ends.
-        let commits: Vec<(Seq, Place)> = read
-            .iter()
-            .filter_map(|record| match record.kind {
-                Kind::Commit { seq, .. } => Some((seq, record.end)),
-                _ => None,
-            })
-            .collect();
+        let Found { mut journal, begins, read, tail: (tail, chain), commits, checkpoints, before } =
+            found(system, database, segment, stands_on)?;
         let ends = |seq: Seq| commits.iter().find(|(at, _)| *at == seq).map(|(_, end)| *end);
-        // The checkpoints whose commit's record was read, newest commit first, but for those a session passed over: one
-        // before an epoch record that stands on an older was published to nobody, or did not verify, and nothing holds it
-        // since.
-        let mut checkpoints: Vec<(Seq, Kind)> = Vec::new();
-        // What the last epoch's session stood on, and what was held before that.
-        let mut stood = None;
-        for record in &read {
-            match record.kind {
-                Kind::Epoch { stands_on, before } => {
-                    checkpoints.retain(|(seq, _)| *seq <= stands_on);
-                    stood = Some((stands_on, before));
-                }
-                Kind::Checkpoint { seq, .. } if ends(seq).is_some() && stands_on.is_none_or(|(on, _)| seq <= on) => {
-                    // Taken again of the same commit, the last is the one whose pages are there: a recovery since the
-                    // other fell back from it.
-                    checkpoints.retain(|(other, _)| *other != seq);
-                    checkpoints.push((seq, record.kind));
-                    stood = stood.filter(|(on, _)| *on != seq);
-                }
-                _ => {}
-            }
-        }
-        checkpoints.sort_by_key(|(seq, _)| core::cmp::Reverse(*seq));
-        // What is held before the newest: what its record says, or what the lock file or the last epoch record does of
-        // what a session stands on. The next older may be one nothing holds.
-        let before = match checkpoints.first() {
-            Some((newest, Kind::Checkpoint { before, .. })) => match stands_on.or(stood) {
-                Some((on, held)) if on == *newest => held,
-                _ => *before,
-            },
-            _ => Seq::NONE,
-        };
+        journal.at(tail, chain);
         // Each, newest first, and then the empty database if the journal is whole. One whose process died before it
         // published it counts, and may be held by nothing: so all but the newest are verified whole.
         let mut taken = None;
@@ -2125,11 +2174,12 @@ impl<S: System> Hold<S> {
         if self.open.is_some() {
             self.in_session()?;
             let before = self.lock.words(self.lock.state().in_use).committed;
-            if !self.sync_lock(Some(before))? {
+            let took = self.sync_lock(Some(before))?;
+            if took == SyncLock::Enough {
                 return Ok(Some(self.lock.durable()));
             }
             return self
-                .holding_the_sync_lock(|hold| {
+                .as_taken(took, |hold| {
                     let noted = hold.noted_under_its_write()?;
                     hold.synced(noted)
                 })
@@ -2139,15 +2189,19 @@ impl<S: System> Hold<S> {
         let newest = self.lock.committed();
         let newest = until.map_or(newest, |until| until.min(newest));
         if !beginning {
-            if !self.sync_lock(Some(newest))? {
+            let took = self.sync_lock(Some(newest))?;
+            if took == SyncLock::Enough {
                 return Ok(Some(self.lock.durable()));
             }
             if let Some(noted) = self.noted_without_the_lock() {
-                return self.holding_the_sync_lock(|hold| hold.synced(noted)).map(Some);
+                return self.as_taken(took, |hold| hold.synced(noted)).map(Some);
             }
             // It must append again, or a commit was being published as it looked, and that is the writer's to do: the
-            // sync lock is let go before the writer lock is taken, and tried again under it.
-            self.let_go_of_the_sync_lock()?;
+            // sync lock is let go before the writer lock is taken, if it was taken and not passed, and tried again
+            // under it.
+            if took == SyncLock::Held {
+                self.let_go_of_the_sync_lock()?;
+            }
         }
         if !wait {
             return self.locked_if(false, |hold| hold.round_under_the_writer_lock(beginning, newest));
@@ -2178,10 +2232,11 @@ impl<S: System> Hold<S> {
         let copy = self.ready()?;
         let copy = if beginning { self.begun(copy)? } else { copy };
         let enough = if beginning { copy.committed } else { waited.min(copy.committed) };
-        if !self.sync_lock(Some(enough))? {
+        let took = self.sync_lock(Some(enough))?;
+        if took == SyncLock::Enough {
             return Ok(self.lock.durable());
         }
-        self.holding_the_sync_lock(|hold| {
+        self.as_taken(took, |hold| {
             let noted = hold.noting(copy.committed, copy.tail)?;
             hold.synced(noted)
         })
@@ -2206,33 +2261,68 @@ impl<S: System> Hold<S> {
     }
 
     /// Take the sync lock (design.md, Group sync): tried and never waited for in a call, with the durable number
-    /// looked at between tries and a sleep on the wake word, which a holder bumps as it lets the lock go. True once it
-    /// is held; false, and not held, once the durable number has come to `enough`, looked at under the lock as well,
-    /// since the sync it waited behind may have covered it. With no `enough` it is taken whatever the durable number
-    /// is, and the session is not looked at: for a sync of what numbers no commit, and for a recovery's, in a session
-    /// poisoned until it is recovered.
+    /// looked at between tries and a sleep on the wake word, which a holder bumps as it lets the lock go. Held once it
+    /// is; not held, and enough, once the durable number has come to `enough`, looked at under the lock as well, since
+    /// the sync it waited behind may have covered it. With no `enough` it is taken whatever the durable number is, and
+    /// the session is not looked at: for a sync of what numbers no commit, and for a recovery's, in a session poisoned
+    /// until it is recovered.
     ///
-    /// The loop ends by the lock or by the number, not by a count: the model holds that a waiter is answered while
-    /// each process takes its steps (`crates/models/src/group_sync.rs`), and one starved of the lock for ever by
-    /// others is a run that no bounded model holds. Each sleep is bounded: a holder that dies is let go of by the
-    /// system, and nobody bumps the word for it.
-    fn sync_lock(&mut self, enough: Option<Seq>) -> Result<bool, Error> {
+    /// Passed, and not held, once it has been found held for [`GIVE_UP`] of the system's clock with the durable number
+    /// unmoved, counted from the first try refused and again from any refused after the number rose: a holder that
+    /// makes no progress keeps nobody from durability, and the caller does without the lock what it would have done
+    /// under it. The number is looked at before the clock, so a waiter the holder's sync answered is answered and does
+    /// not pass it.
+    ///
+    /// The loop ends by the lock, by the number or by the clock while the number stands, not by a count: the model
+    /// holds that a waiter is answered while each process takes its steps (`crates/models/src/group_sync.rs`), and
+    /// one starved of the lock for ever by others whose syncs raise the number is a run that no bounded model holds.
+    /// Each sleep is bounded: a holder that dies is let go of by the system, and nobody bumps the word for it.
+    fn sync_lock(&mut self, enough: Option<Seq>) -> Result<SyncLock, Error> {
+        // When the lock was first found held, and the durable number then.
+        let mut refused: Option<(u64, Seq)> = None;
         loop {
             let wake = self.lock.wake();
             if let Some(enough) = enough {
                 self.in_session()?;
                 if self.lock.durable() >= enough {
-                    return Ok(false);
+                    return Ok(SyncLock::Enough);
                 }
             }
             if self.system.lock(Lock::Sync, How::Exclusive, false)? {
                 if enough.is_some_and(|enough| self.lock.durable() >= enough) {
                     self.let_go_of_the_sync_lock()?;
-                    return Ok(false);
+                    return Ok(SyncLock::Enough);
                 }
-                return Ok(true);
+                return Ok(SyncLock::Held);
+            }
+            let (now, durable) = (self.system.now(), self.lock.durable());
+            match refused {
+                Some((since, at)) if at == durable => {
+                    if now.saturating_sub(since) >= GIVE_UP {
+                        self.passed += 1;
+                        return Ok(SyncLock::Passed);
+                    }
+                }
+                _ => refused = Some((now, durable)),
             }
             self.system.wait(WAKE, wake, LOOK)?;
+        }
+    }
+
+    /// How many times this process gave up on the sync lock, its holder making no progress, and did without it what
+    /// it would have done under it (design.md, Group sync).
+    #[must_use]
+    pub fn passed(&self) -> u64 {
+        self.passed
+    }
+
+    /// Run `then` as [`Hold::sync_lock`] came to: under the lock if it is held, letting it go after; without it if its
+    /// holder was passed.
+    fn as_taken<T>(&mut self, took: SyncLock, then: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        match took {
+            SyncLock::Held => self.holding_the_sync_lock(then),
+            SyncLock::Passed => then(self),
+            SyncLock::Enough => unreachable!("what was enough is answered before"),
         }
     }
 
@@ -2244,10 +2334,11 @@ impl<S: System> Hold<S> {
         Ok(unlocked?)
     }
 
-    /// Run `then` under the sync lock, taken whatever the durable number is, and let it go whatever `then` answers.
+    /// Run `then` under the sync lock, taken whatever the durable number is, and let it go whatever `then` answers; or
+    /// without it, if its holder was passed.
     fn under_the_sync_lock<T>(&mut self, then: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
-        self.sync_lock(None)?;
-        self.holding_the_sync_lock(then)
+        let took = self.sync_lock(None)?;
+        self.as_taken(took, then)
     }
 
     /// Run `then` with the sync lock held, and let it go after, as `then` unwinds too.
@@ -2591,6 +2682,141 @@ fn changed_by_stamps<F: File>(tree: &mut Db<F>, read: &tracked::Ranges, since: S
         }
     }
     Ok(false)
+}
+
+/// A database opened without its lock file, which writes nothing (`docs/design.md`, Read-only media; the model is
+/// `models::read_only`). It asks the system for the data file, the journal's segments and each segment that is
+/// there, and of those it only reads: it makes nothing, takes no lock and no slot, and syncs nothing, so it opens a
+/// database on a file system mounted read-only.
+///
+/// It reads the journal as a recovery does first (`found`), stands on the newest checkpoint whose tree verifies,
+/// or the one before it, and replays every whole transaction past it into a write held in memory
+/// ([`Db::begin_in_memory`]), each held to the content hash its record carries: so it sees every commit the
+/// journal holds, each one answered durable among them, whether the writer closed or was killed. What it reads of
+/// the data file is its checkpoint's tree, and every commit past that is in memory. It is read at
+/// [`At::Writing`].
+///
+/// It holds nothing a writer through another mount can see, so the pages it reads are kept from reuse only while
+/// its checkpoint is the newest or the one before, by the writer's own rules. Each read ends by reading the
+/// journal's checkpoints again: if its own is neither, the read expired, whatever it read or was refused; if it is
+/// one of them, what the read was refused is the database's, damage among it.
+pub struct Unlocked<S: System> {
+    system: S,
+    database: Database,
+    segment: u64,
+    /// The checkpoint it stands on: none for a database with none, whose journal it read from its first record.
+    on: Seq,
+    /// The newest commit it replayed, or its checkpoint's: the commit it reads.
+    seq: Seq,
+    db: Db<S::File>,
+}
+
+impl<S: System> fmt::Debug for Unlocked<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Unlocked").field("on", &self.on).finish_non_exhaustive()
+    }
+}
+
+impl<S: System> Unlocked<S> {
+    /// Open `database`, with segments of `segment` bytes, writing nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoCheckpoint`] if no checkpoint the journal records verifies and the journal does not begin at its
+    /// first record; [`Error::Replayed`] if a commit replayed does not come to its record's content hash; and what
+    /// the system or the file refuses.
+    pub fn open(mut system: S, database: Database, segment: u64) -> Result<Unlocked<S>, Error> {
+        let Found { begins, read, checkpoints, before, .. } = found(&mut system, database, segment, None)?;
+        let store = Rc::new(Store::reading(system.data()?).map_err(tree::Error::Store)?);
+        // Each, newest first, as a recovery takes them: all but the newest verified whole.
+        let mut taken = None;
+        for (at, (seq, kind)) in checkpoints.iter().enumerate() {
+            let Kind::Checkpoint { root, .. } = *kind else { unreachable!("it is a checkpoint's record") };
+            let since = if at == 0 { before } else { Seq::NONE };
+            let mut tree = Db::shared(Rc::clone(&store));
+            if tree.follow_root(*seq, root.map(|(child, levels)| (child.page, levels))).is_ok()
+                && tree.verify(since).is_ok()
+            {
+                taken = Some((tree, *seq));
+                break;
+            }
+        }
+        let (mut tree, on) = match taken {
+            Some(taken) => taken,
+            None if begins == Place::head(0) => {
+                let mut tree = Db::shared(store);
+                tree.follow_root(Seq::NONE, None)?;
+                (tree, Seq::NONE)
+            }
+            None => return Err(Error::NoCheckpoint),
+        };
+        tree.begin_in_memory(on)?;
+        let mut newest = on;
+        // A transaction's parts, read before its commit record: its operations are theirs and then the commit's.
+        let mut parts: Vec<tree::Done> = Vec::new();
+        for record in &read {
+            let (seq, content) = match record.kind {
+                Kind::Part => {
+                    parts.extend(record.ops.iter().cloned());
+                    continue;
+                }
+                Kind::Commit { seq, content } => (seq, content),
+                Kind::Seal { .. } => continue,
+                _ => {
+                    parts.clear();
+                    continue;
+                }
+            };
+            let before = core::mem::take(&mut parts);
+            if seq <= on {
+                continue;
+            }
+            tree.go_on_as(seq)?;
+            for done in before.iter().chain(&record.ops) {
+                tree.apply(&done.op())?;
+            }
+            if tree.content(At::Writing)? != content {
+                return Err(Error::Replayed { seq });
+            }
+            newest = seq;
+        }
+        Ok(Unlocked { system, database, segment, on, seq: newest, db: tree })
+    }
+
+    /// The checkpoint it stands on.
+    #[must_use]
+    pub fn on(&self) -> Seq {
+        self.on
+    }
+
+    /// The commit it reads: the newest the journal held whole when it opened.
+    #[must_use]
+    pub fn seq(&self) -> Seq {
+        self.seq
+    }
+
+    /// Read: `read` is given the tree, to read at [`At::Writing`], and what it answers is answered once the
+    /// journal's checkpoints, read again, still have the one it stands on as the newest or the one before.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Expired`] if they do not, whatever `read` answered; what `read` refuses; and what the system
+    /// refuses of reading the journal again.
+    pub fn read<T>(&mut self, read: impl FnOnce(&mut Db<S::File>) -> Result<T, tree::Error>) -> Result<T, Error> {
+        let answer = read(&mut self.db);
+        self.check()?;
+        Ok(answer?)
+    }
+
+    /// Whether the checkpoint it stands on is still the newest the journal records or the one before it.
+    fn check(&mut self) -> Result<(), Error> {
+        let Found { checkpoints, before, .. } = found(&mut self.system, self.database, self.segment, None)?;
+        let newest = checkpoints.first().map_or(Seq::NONE, |(seq, _)| *seq);
+        match self.on == newest || self.on == before {
+            true => Ok(()),
+            false => Err(Error::Expired),
+        }
+    }
 }
 
 /// A read of one snapshot, by a slot of its process's own: what it reads is held to that snapshot, and each read

@@ -89,6 +89,14 @@ whoever writes this up.
   writer that lists while the process is gone has no name for it at all. What names change is that no run of
   the model passes by a look the kernel would not make.
 
+- **2026-12-10, the kernel's writer. A short value linked beside a key no record holds.** `Db::put` linked any value
+  whose put no record holds, whatever its length. With a key of nearly a record and a value of 100 bytes, a link
+  fits a record where the put does not, so the value was linked; but a cell names pages only for a value longer than
+  a cell holds, and the commit was refused by the leaf's writer as a tree no page may hold (`NotTheTree(OverLimit)`).
+  Found reading W5's change of a leaf, where such a row is one no buffer can lay. A put now links only a value
+  longer than a cell holds, as `Hold::sealed` already asked, and the rest is refused at the commit as too large
+  (`long.rs`, at 4,096- and 8,192-byte pages, each side of where a cell ends).
+
 ## What a check caught
 
 For the kernel's writer and the reviewer to fill from their own work: a defect a model found before the code
@@ -316,6 +324,15 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
   asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
   most it reaches, and each was shown to fail, naming that count, when held just under it.
+- **2026-12-10, the kernel's writer. A lock that a stopped holder kept.** D3b's sync lock made one sync at a time,
+  and with it a living process stopped while it held the lock kept every other from durability and from a
+  checkpoint. The kernel's tests ran another process between calls only where neither lock was held, so they could
+  not see it; the reviewer's attached.rs stops a checkpointer at each of its calls, and found it on Linux
+  (hardwood-performance's read of #350). Before D3b nothing a process held outside the writer lock kept anyone. A
+  waiter now gives up on the lock, not on durability, after a second of the clock with the durable number unmoved,
+  and syncs as every process did before. The model came first, with a holder stopped for ever and a raise and its
+  store as two steps, since a give-up makes two raisers. The claim that said one sync at a time was withdrawn, not
+  rewritten: with a give-up it is false, and what is claimed is what a give-up costs.
 - **2026-12-10, the kernel's writer. Two places a build reads back what it laid out.** W3 keeps each page a build
   lays out until the build is done and then writes each run in one call. The kernel's own tests found the two
   places where something is read from the file before then: a load, which wrote each leaf as it went, and a root
@@ -614,3 +631,23 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   of the code passes on such a target, since the declaration is there; only a link finds the symbol missing. It is now
   the system call itself on every Linux, one path whatever the C library, with its flags given as the kernel's
   unsigned int. That a musl build links is held by CI linking one, not by this once.
+- **2026-12-10, the kernel's writer. A file split, shown to change nothing.** `tree.rs` had grown to
+  6,198 lines, with every path of the kernel in one `impl`. It was split by a script that moved each method whole
+  into a module for its path, and changed no line in it but the word that lets the other modules call it. That it
+  changed nothing was shown by comparing every line before with every line after, as two multisets: what differed
+  was the modules' headers, `pub(super)`, and three signatures the formatter wrapped once the word made them
+  longer. The split then turned up one function used only where debug assertions are, which no build had warned
+  of because nothing lints a release build.
+- **2026-12-10, the kernel's writer. A second recovery that writes to memory.** D2's open replays the journal past
+  its checkpoint into a write held only in memory, so that a database on a mount that is read-only answers every
+  commit the journal holds, where a recovery replays into the file. The two read the journal by one function, so
+  they find the same checkpoint, and the open was held over the simulated machine through a mount that refuses
+  and counts every change: an open and its reads asked for none. Its first run found the write held in memory
+  overflowing the product that decides when to count what it holds, the bound being made the largest number so
+  that it never spills. Each of the model's three checks after a read, by the checkpoints, always damage and
+  always expiry, fails a test of its own when put in place of the one built.
+  of because nothing lints a release build. A mutant
+  that #322's run left standing in the cut, letting a key whose rest is just what a cell holds go on at the first
+  narrowing of the prefix rather than the second, survived a test of four small rows, since they fit in a page
+  however the 30 bytes of the key's spill are counted. It is killed by the same rows with the page filled and the
+  last value taken a byte at a time across where it ends.
