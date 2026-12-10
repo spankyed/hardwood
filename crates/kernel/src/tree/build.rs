@@ -5,15 +5,29 @@
 use super::*;
 
 impl<F: File> Db<F> {
-    /// Bytes too long for a cell, written to pages of their own.
+    /// Bytes too long for a cell, in pages of their own: kept with the commit's pages, and written with them where
+    /// they were placed, in the call of the run they lie in (W3c).
     pub(super) fn spill(&mut self, bytes: &[u8]) -> Result<Spill, Error> {
         let pages = (bytes.len() as u64).div_ceil(self.store.page_size() as u64);
         let page = self.place(pages)?;
         if self.plan.counting {
             return Ok(Spill { len: bytes.len() as u64, page, hash: [0; 16], head: false });
         }
-        own(&mut self.store)?.write_spilled(page, bytes)?;
+        self.out_bytes(page, bytes)?;
         Ok(Spill { len: bytes.len() as u64, page, hash: Blake3::of(bytes), head: false })
+    }
+
+    /// Keep bytes that lie in pages of their own from `first` on as pages of the commit being made, the last padded
+    /// with zeros, as [`store::Store::write_spilled`] writes them: they carry no sum, and are held by the hash of the cell or
+    /// the head that names them.
+    fn out_bytes(&mut self, first: PageNumber, bytes: &[u8]) -> Result<(), Error> {
+        let size = self.store.page_size();
+        for (nth, piece) in (0..).zip(bytes.chunks(size)) {
+            let mut page = vec![0; size];
+            page[..piece.len()].copy_from_slice(piece);
+            self.out(PageNumber::new(first.get() + nth).ok_or(FULL)?, page);
+        }
+        Ok(())
     }
 
     /// What of a grown value is in memory, written as a run of its own, and its head after it, which lists the runs it
@@ -26,7 +40,7 @@ impl<F: File> Db<F> {
         if self.plan.counting {
             return Ok(spill);
         }
-        own(&mut self.store)?.write_spilled(tail, &grown.tail)?;
+        self.out_bytes(tail, &grown.tail)?;
         let stack: Vec<[u8; 32]> = grown.hashing.before_the_last_chunk().1.collect();
         let mut page = vec![0; size];
         let file = self.store.file();

@@ -78,6 +78,24 @@ fn a_commits_pages_are_written_in_a_call_for_each_run_and_the_file_is_as_if_writ
     assert!(writes * 2 < by_page, "{writes} writes by runs, {by_page} by pages");
 }
 
+/// The figure expected before it was read (W3c): a commit's values too long for a cell go out with its leaves and
+/// branches, in the calls of the runs they lie in, so the file is asked exactly a call for each run the commit counts,
+/// at every commit, a spill's before it among them. Before, each such value was a call of its own, and two where its
+/// last page was not whole.
+#[test]
+fn a_commit_with_values_in_pages_of_their_own_asks_the_file_a_call_for_each_run_it_counts() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    let mut draw = Draw(3);
+    let (mut writes, mut runs) = (db.store().file().asked(Call::Write).0 as u64, db.runs_written().1);
+    for commit in 0..80u64 {
+        work(&mut db, &mut draw, commit);
+        let (writes_now, runs_now) = (db.store().file().asked(Call::Write).0 as u64, db.runs_written().1);
+        assert_eq!(writes_now - writes, runs_now - runs, "commit {commit}: a call for each run counted");
+        (writes, runs) = (writes_now, runs_now);
+    }
+    eprintln!("values: {writes} calls over 80 commits, each a run counted");
+}
+
 /// The figures expected before they were read, for a commit shaped as the door's step is: a handful of rows put into
 /// a tree of a hundred thousand, no spill, on space a long run of such commits has broken up. A commit's pages were
 /// taken to come from the smallest free extent that holds them all, and only where none does from the largest first;
