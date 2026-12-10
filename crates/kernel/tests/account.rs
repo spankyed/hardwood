@@ -34,8 +34,13 @@ impl Drawn {
 
     /// A key from a space of `keys`; one in forty is long, some past a page, so that keys spill.
     fn key(&mut self, keys: u64) -> Vec<u8> {
+        self.key_long(keys, 40)
+    }
+
+    /// A key from a space of `keys`, one in `long` of them long.
+    fn key_long(&mut self, keys: u64, long: u64) -> Vec<u8> {
         let number = format!("{:06}", self.below(keys));
-        if self.below(40) == 0 {
+        if self.below(long) == 0 {
             let shared = [300, 700, 5000][self.below(3) as usize];
             return [vec![b'L'; shared], number.into_bytes()].concat();
         }
@@ -264,7 +269,19 @@ fn same(db: &mut Db<Sim>, at: At, trees: &Trees, refusals: &mut u32, said: &str)
 /// past the end, in one run when a free extent held them; and what a held commit reads is what it was.
 #[test]
 fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one() {
-    for seed in 1..=10u64 {
+    accounted_over(1..=10, 40);
+}
+
+/// The same with a tenth of the keys long, so that a leaf a write changes as its page's bytes holds long keys whose
+/// rests stay where they lie, are written again where its prefix changes, and go where they are taken out (W5): a page
+/// of a rest is free only where no page written names it (`space.every-page-accounted`).
+#[test]
+fn every_page_is_accounted_for_where_a_tenth_of_the_keys_are_long() {
+    accounted_over(11..=16, 10);
+}
+
+fn accounted_over(seeds: std::ops::RangeInclusive<u64>, long: u64) {
+    for seed in seeds {
         let refusing = seed % 2 == 0;
         let (keys, most) = [(300, 60), (3000, 200), (12_000, 40)][(seed % 3) as usize];
         let mut drawn = Drawn(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
@@ -297,7 +314,7 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
             let said = format!("seed {seed}, step {step}");
             let name = names[drawn.below(3) as usize];
             let other = names[drawn.below(3) as usize];
-            let key = drawn.key(keys);
+            let key = drawn.key_long(keys, long);
             match drawn.below(120) {
                 0 | 1 => {
                     let range = drawn.range(keys);
@@ -1044,4 +1061,145 @@ fn a_read_reads_the_pages_it_needs_and_no_others() {
     let read = reads(&mut db, &mut |db| assert_eq!(db.delete_range(b"t", &all), Ok(30_000)));
     // The catalog's page, to find the tree, and no page of the tree.
     assert!(read <= 1, "a delete of everything read {read} pages");
+}
+
+/// Where the rests of long keys lie that the newest commit's leaves name: the first page of each.
+fn rests(db: &Db<Sim>) -> BTreeSet<u64> {
+    let file = db.store().file().bytes();
+    let size = db.store().page_size();
+    let mut rests = BTreeSet::new();
+    for &number in reached(db, At::Newest, "rests").keys() {
+        // A page of a value or a rest is no leaf whole: its checksum is not its bytes'.
+        let Ok(leaf) = Leaf::whole(&file[number as usize * size..][..size]) else { continue };
+        for cell in leaf.cells() {
+            rests.extend(cell.expect("a cell").key.rest.map(|rest| rest.page.get()));
+        }
+    }
+    rests
+}
+
+/// A put into a leaf that holds a long key, and a put over that key, write none of its rest again while the prefix
+/// stands: it lies where it lay (W5). Counted as how many rests each commit writes again, by where the newest commit's
+/// leaves say they lie. Expected before it was read: none by bytes, and one each commit by rows, which writes the rest
+/// of 4,489 bytes again; and every page is accounted for either way.
+#[test]
+fn a_put_into_a_leaf_holding_a_long_key_writes_none_of_its_rest_again() {
+    let long = [vec![b'L'; 5000], b"k".to_vec()].concat();
+    for by_rows in [false, true] {
+        let said = format!("by rows {by_rows}");
+        let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+        db.write_by_rows(by_rows);
+        let commit = |db: &mut Db<Sim>, key: &[u8], value: &[u8]| {
+            db.begin().expect("no write is open");
+            db.put(b"t", key, value).expect("it is put");
+            db.commit().expect("it is committed");
+            accounted(db, &BTreeMap::new(), &said);
+            rests(db)
+        };
+        commit(&mut db, b"a", b"1");
+        let first = commit(&mut db, &long, b"2");
+        assert_eq!(first.len(), 1, "{said}");
+        let after_put = commit(&mut db, b"b", b"3");
+        let after_over = commit(&mut db, &long, b"4");
+        assert_eq!(db.get(At::Newest, b"t", &long), Ok(Some(b"4".to_vec())), "{said}");
+        assert_eq!(db.verify(Seq::NONE), Ok(()), "{said}");
+        let again = [first.difference(&after_put).count(), after_put.difference(&after_over).count()];
+        assert_eq!(again, if by_rows { [1, 1] } else { [0, 0] }, "{said}: rests written again");
+    }
+}
+
+/// A long key taken out and put again in one write, and taken out with a mark after it and put again and rolled back
+/// to the mark, and put over with a mark before it rolled back to: each commit holds what the reference has, and every
+/// page is accounted for, a rest taken out freed only where no page written names it (W5).
+#[test]
+fn a_long_key_taken_out_and_put_again_leaves_every_page_accounted_for() {
+    let key = |n: u8| [vec![b'L'; 1500], vec![n]].concat();
+    let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+    let mut reference: Rows = BTreeMap::new();
+    let mut check = |db: &mut Db<Sim>, reference: &Rows, said: &str| {
+        accounted(db, &BTreeMap::new(), said);
+        assert_eq!(db.verify(Seq::NONE), Ok(()), "{said}");
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        let read: Rows = db.scan(At::Newest, b"t", &all, false, usize::MAX).expect("it is read").into_iter().collect();
+        assert!(read == *reference, "{said}: the rows");
+    };
+    db.begin().expect("no write is open");
+    for n in 0..6 {
+        db.put(b"t", &[b'k', n], b"short").expect("it is put");
+        reference.insert(vec![b'k', n], b"short".to_vec());
+        db.put(b"t", &key(n), &[n; 20]).expect("it is put");
+        reference.insert(key(n), vec![n; 20]);
+    }
+    db.commit().expect("it is committed");
+    check(&mut db, &reference, "made");
+    // Out and in again in one write.
+    db.begin().expect("no write is open");
+    db.delete(b"t", &key(1)).expect("it is taken out");
+    db.put(b"t", &key(1), b"again").expect("it is put");
+    reference.insert(key(1), b"again".to_vec());
+    db.commit().expect("it is committed");
+    check(&mut db, &reference, "out and in");
+    // Out, a mark, in again, and back to the mark: it is out.
+    db.begin().expect("no write is open");
+    db.delete(b"t", &key(2)).expect("it is taken out");
+    let mark = db.savepoint().expect("a write is open");
+    db.put(b"t", &key(2), b"again").expect("it is put");
+    db.rollback(mark).expect("it is a mark");
+    reference.remove(&key(2));
+    db.commit().expect("it is committed");
+    check(&mut db, &reference, "out, a mark, in, back");
+    // A mark, out and in again, and back to the mark: it is as it was; then put over.
+    db.begin().expect("no write is open");
+    let mark = db.savepoint().expect("a write is open");
+    db.delete(b"t", &key(3)).expect("it is taken out");
+    db.put(b"t", &key(3), b"new").expect("it is put");
+    db.rollback(mark).expect("it is a mark");
+    db.put(b"t", &key(3), b"over").expect("it is put");
+    reference.insert(key(3), b"over".to_vec());
+    db.commit().expect("it is committed");
+    check(&mut db, &reference, "a mark, out, in, back, over");
+}
+
+/// A leaf of long keys cut where the prefix changes for some of its cells and not for others, and then joined: cut, the
+/// cells whose prefix stands keep their rests where they lie and the others' are written again; joined, every rest is
+/// written again, a join being made of the rows of the two; and every page is accounted for (W5). Keys of three stems, each key 1,206 bytes and each cell 581 with its slot: a page holds seven
+/// under no prefix, each rest beginning at byte 512. The leaf ends the tree, so it is filled before it is cut: nine
+/// cells are seven under no prefix and two of the third stem under a prefix of 512, where their rests begin at byte
+/// 1,024 and are written again. Joined, the two leaves are one under no prefix again.
+#[test]
+fn a_leaf_of_long_keys_cut_and_joined_keeps_the_rests_whose_prefix_stands() {
+    let key = |stem: u8, n: u8| [vec![stem], vec![b'x'; 1200], format!("{n:05}").into_bytes()].concat();
+    let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+    let mut reference: Rows = BTreeMap::new();
+    let mut commit = |db: &mut Db<Sim>, reference: &mut Rows, puts: &[(u8, u8)], deletes: &[(u8, u8)], said: &str| {
+        db.begin().expect("no write is open");
+        for &(stem, n) in puts {
+            db.put(b"t", &key(stem, n), &[n; 30]).expect("it is put");
+            reference.insert(key(stem, n), vec![n; 30]);
+        }
+        for &(stem, n) in deletes {
+            db.delete(b"t", &key(stem, n)).expect("it is taken out");
+            reference.remove(&key(stem, n));
+        }
+        db.commit().expect("it is committed");
+        accounted(db, &BTreeMap::new(), said);
+        assert_eq!(db.verify(Seq::NONE), Ok(()), "{said}");
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        let read: Rows = db.scan(At::Newest, b"t", &all, false, usize::MAX).expect("it is read").into_iter().collect();
+        assert!(read == *reference, "{said}: the rows");
+        rests(db)
+    };
+    let made = commit(&mut db, &mut reference, &[(b'a', 0), (b'b', 0), (b'c', 5), (b'c', 6)], &[], "made");
+    assert_eq!((made.len(), leaves(&db)), (4, 1));
+    // More of the third stem, before the two it has: the leaf no longer fits a page.
+    let more: Vec<(u8, u8)> = (0..5).map(|n| (b'c', n)).collect();
+    let cut = commit(&mut db, &mut reference, &more, &[], "cut");
+    assert_eq!((cut.len(), leaves(&db)), (9, 2));
+    let kept = made.intersection(&cut).count();
+    assert_eq!(kept, 2, "the first two stems' rests lie where they lay, and the third's are written again");
+    // All but one of the third stem out: the two leaves are one again, under no prefix.
+    let out: Vec<(u8, u8)> = [0, 1, 2, 3, 4, 6].map(|n| (b'c', n)).to_vec();
+    let joined = commit(&mut db, &mut reference, &[], &out, "joined");
+    assert_eq!((joined.len(), leaves(&db)), (3, 1));
+    assert_eq!(cut.intersection(&joined).count(), 0, "a join writes its rests again");
 }
