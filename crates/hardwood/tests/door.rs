@@ -219,8 +219,8 @@ fn a_wait_given_a_time_says_nothing_once_it_has_gone_by() {
 }
 
 /// A wait given a little more than the tenth of a second each system's wait sleeps at most answers none no sooner than
-/// it was told, again and again: the kernel's clock is whole milliseconds, so after its first sleep it can find the time
-/// gone by up to one sooner than the door does, and the door waits again for what is left.
+/// it was told, again and again: the kernel's clock is whole milliseconds, read rounded down, and the door gives it one
+/// more than is left so that it never finds the time gone by sooner than the door would.
 #[test]
 fn a_wait_past_the_system_s_tenth_of_a_second_answers_none_no_sooner_than_it_was_told() {
     let dir = fresh("wait-past-a-tenth");

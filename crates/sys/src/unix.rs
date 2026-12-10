@@ -275,7 +275,7 @@ const A_WHILE: u64 = 100;
 #[cfg(target_os = "linux")]
 fn wait(word: &AtomicU64, while_it_holds: u64, at_most: u64) {
     use std::sync::atomic::Ordering;
-    if at_most == 0 || word.load(Ordering::SeqCst) != while_it_holds {
+    if word.load(Ordering::SeqCst) != while_it_holds {
         return;
     }
     let timeout = libc::timespec { tv_sec: 0, tv_nsec: (at_most.min(A_WHILE) * 1_000_000) as libc::c_long };
@@ -347,7 +347,7 @@ mod address {
 #[cfg(not(target_os = "linux"))]
 fn wait(word: &AtomicU64, while_it_holds: u64, at_most: u64) {
     use std::sync::atomic::Ordering;
-    if at_most == 0 || word.load(Ordering::SeqCst) != while_it_holds {
+    if word.load(Ordering::SeqCst) != while_it_holds {
         return;
     }
     #[cfg(target_os = "macos")]

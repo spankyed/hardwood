@@ -1451,11 +1451,9 @@ impl Db {
         let until = Instant::now().checked_add(within);
         let mut mended = 0;
         loop {
-            // The wait is made again if the kernel comes back before the time has gone by here.
-            let left = milliseconds_left(until, Instant::now());
-            let waited = self.inner.hold.borrow_mut().wait_for(after, left.unwrap_or(0));
+            // What is left is measured here only for a wait made again after a mend.
+            let waited = self.inner.hold.borrow_mut().wait_for(after, milliseconds_left(until, Instant::now()));
             match waited {
-                Ok(None) if left.is_some() => {}
                 Ok(seq) => return Ok(seq),
                 Err(refused) => {
                     self.mend(&refused)?;
@@ -1806,12 +1804,17 @@ impl Drop for Sealed {
 }
 
 /// What is left of a wait that ends at `until`, as the kernel is given it: the system's clock, in whole milliseconds,
-/// rounded up, so that what is less than one is one and never a wait of none that would come straight back and spin.
-/// None once nothing is left, and the most there is for a wait with no end.
-fn milliseconds_left(until: Option<Instant>, now: Instant) -> Option<u64> {
-    until.map_or(Some(u64::MAX), |until| {
+/// which the kernel reads rounded down, so that its time can run out up to one sooner than this one's. What is left is
+/// rounded up and one more is given, so the kernel's never runs out first and it answers none only once the time has
+/// gone by here too: then a part of a millisecond is never a wait of none. Nothing once nothing is left, and the most
+/// there is for a wait with no end.
+fn milliseconds_left(until: Option<Instant>, now: Instant) -> u64 {
+    until.map_or(u64::MAX, |until| {
         let left = until.saturating_duration_since(now);
-        (!left.is_zero()).then(|| u64::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX))
+        match left.is_zero() {
+            true => 0,
+            false => u64::try_from(left.as_nanos().div_ceil(1_000_000)).map_or(u64::MAX, |n| n.saturating_add(1)),
+        }
     })
 }
 
@@ -1819,18 +1822,19 @@ fn milliseconds_left(until: Option<Instant>, now: Instant) -> Option<u64> {
 mod tests {
     use super::*;
 
-    /// What is left of a wait is rounded up to the millisecond, never down to none, and none once the time has gone by.
+    /// What is left of a wait is rounded up to the millisecond and given one more, never none while anything is left,
+    /// and none once the time has gone by.
     #[test]
-    fn what_is_left_of_a_wait_is_rounded_up_and_none_once_it_has_gone_by() {
+    fn what_is_left_of_a_wait_is_rounded_up_and_one_more_and_none_once_it_has_gone_by() {
         let now = Instant::now();
         let after = |nanos: u64| Some(now + Duration::from_nanos(nanos));
-        assert_eq!(milliseconds_left(after(1), now), Some(1), "a nanosecond is a millisecond");
-        assert_eq!(milliseconds_left(after(999_999), now), Some(1));
-        assert_eq!(milliseconds_left(after(1_000_000), now), Some(1));
-        assert_eq!(milliseconds_left(after(1_000_001), now), Some(2));
-        assert_eq!(milliseconds_left(after(0), now), None, "nothing left");
-        assert_eq!(milliseconds_left(Some(now), now + Duration::from_millis(5)), None, "gone by");
-        assert_eq!(milliseconds_left(None, now), Some(u64::MAX), "no end");
+        assert_eq!(milliseconds_left(after(1), now), 2, "a nanosecond is a millisecond, and one more");
+        assert_eq!(milliseconds_left(after(999_999), now), 2);
+        assert_eq!(milliseconds_left(after(1_000_000), now), 2);
+        assert_eq!(milliseconds_left(after(1_000_001), now), 3);
+        assert_eq!(milliseconds_left(after(0), now), 0, "nothing left");
+        assert_eq!(milliseconds_left(Some(now), now + Duration::from_millis(5)), 0, "gone by");
+        assert_eq!(milliseconds_left(None, now), u64::MAX, "no end");
     }
 
     /// What the kernel refuses, as a caller of the door is told it: each refusal it acts on by a variant of its own, a

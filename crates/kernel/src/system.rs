@@ -661,7 +661,10 @@ pub trait System {
     fn unlock(&mut self, which: Lock) -> Result<(), Fault>;
 
     /// Sleep while a word of the lock file's memory holds `while_it_holds`: return once it holds something
-    /// else, or has been [woken](System::wake), or `at_most` milliseconds have gone by, or for no reason.
+    /// else, or has been [woken](System::wake), or `at_most` milliseconds have gone by, or for no reason. It is
+    /// never asked for none: a wait whose time is up is answered without a sleep ([`Hold::wait_for`]).
+    ///
+    /// [`Hold::wait_for`]: crate::commit::Hold::wait_for
     ///
     /// # Errors
     ///

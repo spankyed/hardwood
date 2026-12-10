@@ -320,9 +320,6 @@ impl Waker {
     }
 
     pub(crate) fn wait(&self, index: usize, word: &AtomicU64, while_it_holds: u64, at_most: u64) -> io::Result<()> {
-        if at_most == 0 {
-            return Ok(());
-        }
         let event = self.event(index)?;
         // SAFETY: the handle is open until `self` drops.
         unsafe { ResetEvent(event) };
