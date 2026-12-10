@@ -927,6 +927,38 @@ there, which is why the reader is safe only on the newest checkpoint or the one 
 inode, size) still hold. A reading store (R1) is already never written; the directory and the lock file are what
 is left.
 
+### D3. The durable path, counted and timed
+
+Writer: the kernel's for the count, the measurer for the reading. From apack-state's gate (2026-12-10): apack
+lets a step's answers out only once its commit is durable, and elmdb's v3 makes it so by `Db::wait_durable` when
+an answer is held. So after a write on an idle system every answer waits one sync, and what a user feels of
+hardwood is this path and not the step's 0.3 ms.
+
+Nothing holds how many syncs that is. The kernel's tests count a sync in one place, a lent file's
+(`store.rs`), and no claim says what a round of `wait_durable` asks of the system.
+
+1. **The count, a claim first.** `cost.one-sync-a-round`: `wait_durable(seq)` on a session where commits up to
+   `seq` and past it are not yet durable asks the system for one sync of the journal and none of the data file,
+   and answers every commit made before the sync began durable; a commit asks for none. Asserted on the
+   simulated system at 1, 10 and 100 commits waiting, with the calls of every kind listed, and the plant that
+   syncs a commit at a time killed by it. A checkpoint's syncs are its own and are counted apart: a write that
+   passes the journal's bound runs one, and what it syncs is said in the same test.
+2. **The reading, on a real machine.** `speed.durable-commit-faster` is held by a record taken on a runner
+   (1.18 ms alone against LMDB's 2.60, 2.88 ms from 4 processes against 7.50), and a runner is a virtual
+   machine whose disk is its host's to flush: the ratio stands, and the time a user waits is not known from
+   it. The same reading is taken on a real machine, alone and from 4 at once, and recorded beside the runner's.
+   Written before it is read: alone, one `F_FULLFSYNC` and the commit's write, 3 to 4 ms, by
+   `os.barrier-fsync-cost.macos`; from 4, the same a round, since one sync answers all that waited. The run is
+   short, bounded, and the others are told before it starts. It is read again after W5 and W6.
+3. **The durable number, read.** The lock file keeps it in one word, and the door answers only whether one
+   commit is durable (`Db::durable(seq)`). elmdb's worker gets the number today by asking of the newest commit
+   after its round, which is enough. A read of the word itself is built when elmdb files it, and is then a row
+   of [What elmdb asks](#what-elmdb-asks).
+
+Not for this piece: `F_BARRIERFSYNC` as a named weaker level. design.md says it can be offered once measured,
+and it is measured (0.45 ms against 3.03). Offering it is the owner's decision, since what is then promised is
+a process's crash and not a power loss.
+
 ## What elmdb asks
 
 elmdb is what hardwood is for, and what it asks is an issue here. Each is closed one of two ways: landed, by the
