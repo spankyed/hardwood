@@ -3,105 +3,20 @@
 //! process attaching (its first block) or going (its file forgotten) moves. Otherwise a begin asks for the writer lock
 //! and the time, and nothing that grows with the files in the directory or the journal's segments.
 //!
-//! Every call a process makes of the simulated machine is counted by its name ([`Counted`]).
+//! Every call a process makes of the simulated machine is counted by its name ([`counted::Counted`]).
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::rc::Rc;
+mod counted;
 
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::Hold;
 use hardwood_kernel::journal::LEAST;
-use hardwood_kernel::system::{Fault, How, Lock, System};
-use hardwood_sim::machine::{Machine, Process};
+use hardwood_kernel::system::System;
+use hardwood_sim::machine::Machine;
+
+use counted::{Calls, Counted};
 
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
-
-/// How many times each call was asked, by its name.
-type Calls = Rc<RefCell<BTreeMap<&'static str, usize>>>;
-
-/// A process of the simulated machine whose every call is counted, by its name.
-struct Counted {
-    process: Process,
-    calls: Calls,
-}
-
-impl Counted {
-    fn new(process: Process) -> (Counted, Calls) {
-        let calls = Calls::default();
-        (Counted { process, calls: calls.clone() }, calls)
-    }
-
-    fn ask(&self, call: &'static str) {
-        *self.calls.borrow_mut().entry(call).or_default() += 1;
-    }
-}
-
-impl System for Counted {
-    type File = <Process as System>::File;
-    type Shared = <Process as System>::Shared;
-
-    fn data(&mut self) -> Result<Self::File, Fault> {
-        self.ask("data");
-        self.process.data()
-    }
-    fn segments(&self) -> Result<Vec<u64>, Fault> {
-        self.ask("segments");
-        self.process.segments()
-    }
-    fn segment(&mut self, number: u64, make: bool) -> Result<Option<Self::File>, Fault> {
-        self.ask("segment");
-        self.process.segment(number, make)
-    }
-    fn delete_segment(&mut self, number: u64) -> Result<(), Fault> {
-        self.ask("delete_segment");
-        self.process.delete_segment(number)
-    }
-    fn sync_directory(&mut self) -> Result<(), Fault> {
-        self.ask("sync_directory");
-        self.process.sync_directory()
-    }
-    fn shared(&mut self, words: usize) -> Result<Self::Shared, Fault> {
-        self.ask("shared");
-        self.process.shared(words)
-    }
-    fn slots(&mut self, of: u64, block: u32, words: usize) -> Result<Option<Self::Shared>, Fault> {
-        self.ask("slots");
-        self.process.slots(of, block, words)
-    }
-    fn me(&self) -> u64 {
-        self.process.me()
-    }
-    fn others(&self) -> Result<Vec<u64>, Fault> {
-        self.ask("others");
-        self.process.others()
-    }
-    fn forget(&mut self, other: u64) -> Result<(), Fault> {
-        self.ask("forget");
-        self.process.forget(other)
-    }
-    fn lock(&mut self, which: Lock, how: How, wait: bool) -> Result<bool, Fault> {
-        self.ask("lock");
-        self.process.lock(which, how, wait)
-    }
-    fn unlock(&mut self, which: Lock) -> Result<(), Fault> {
-        self.ask("unlock");
-        self.process.unlock(which)
-    }
-    fn wait(&self, word: usize, while_it_holds: u64, at_most: u64) -> Result<(), Fault> {
-        self.ask("wait");
-        self.process.wait(word, while_it_holds, at_most)
-    }
-    fn wake(&self, word: usize) -> Result<(), Fault> {
-        self.ask("wake");
-        self.process.wake(word)
-    }
-    fn now(&self) -> u64 {
-        self.ask("now");
-        self.process.now()
-    }
-}
 
 /// Commit `n`: every row written again, so that each commit stops using the pages of the one before.
 fn rewrite<S: System>(hold: &mut Hold<S>, n: u8) -> Seq {

@@ -541,9 +541,9 @@ const CLAIMS: &[Claim] = &[
     ),
     claim(
         "cost.one-sync-a-round",
-        "A round of waiting for durability asks the system to sync each journal segment the commits it makes \
-         durable lie in, once, and the data file not at all, however many commits that is; a commit asks for no sync \
-         of its own, and a checkpoint's syncs are the checkpoint's.",
+        "A round of waiting for durability asks the system to sync each journal segment that the commits it makes \
+         durable, or the seal a roll writes before them, were written to, once, and the data file not at all, however \
+         many commits that is; a commit asks for no sync of its own, and a checkpoint's syncs are the checkpoint's.",
         &[by(5, Sim)],
     ),
     claim(
