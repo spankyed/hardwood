@@ -159,6 +159,22 @@ fn what_is_held_out_is_free_and_not_given() {
     }
 }
 
+/// A space is marked from a mark until what changed since is kept or gone back from, and at no other time.
+#[test]
+fn a_space_is_marked_from_a_mark_until_it_is_kept_or_gone_back_from() {
+    let mut space = Space::new();
+    assert!(!space.is_marked(), "a new space");
+    space.mark();
+    assert!(space.is_marked(), "after a mark");
+    space.give((2, 3));
+    space.keep();
+    assert!(!space.is_marked(), "after what changed is kept");
+    space.mark();
+    space.give((8, 2));
+    space.back();
+    assert!(!space.is_marked(), "after going back");
+}
+
 /// Extents, each its first page and how many pages it is.
 type Extents = Vec<(u64, u64)>;
 
