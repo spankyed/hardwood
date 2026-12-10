@@ -229,9 +229,14 @@ fn the_same_key_and_value_cut_at_another_place_is_another_row() {
 /// has changed nothing and is made again; what is read at the end is what a database over a system that refuses nothing has.
 #[test]
 fn a_commit_the_system_refuses_is_made_again_and_nothing_is_lost() {
+    // The most times running the system is let refuse a call before the test fails, and not for ever if a change
+    // makes every call refused. The refusals are drawn by seed: the most any seed here draws running is 7, of a
+    // commit.
+    const TRIES: u32 = 64;
     for seed in 1..=12u64 {
         let mut tries = 0;
         let mut db = loop {
+            assert!(tries < u64::from(TRIES), "seed {seed}: making the database was refused {TRIES} times running");
             match Db::create(Sim::refusing(Refusing::every_call(seed + 1000 * tries, 120)), 4096, WHICH) {
                 Ok(db) => break db,
                 Err(Error::Store(store::Error::System(_))) => tries += 1,
@@ -245,7 +250,10 @@ fn a_commit_the_system_refuses_is_made_again_and_nothing_is_lost() {
         db.begin().expect("no write is open");
         for step in 0..1500 {
             let (key, value) = (drawn.key(2000), drawn.value(300));
+            let mut tried = 0;
             loop {
+                assert!(tried < TRIES, "seed {seed}, step {step}: a put was refused {TRIES} times running");
+                tried += 1;
                 match db.put(b"t", &key, &value) {
                     Ok(was) => break assert_eq!(was, rows.contains_key(&key), "seed {seed}, step {step}"),
                     Err(error) if refused(&error) => refusals += 1,
@@ -254,7 +262,10 @@ fn a_commit_the_system_refuses_is_made_again_and_nothing_is_lost() {
             }
             rows.insert(key, value);
             if step % 100 == 99 {
+                let mut tried = 0;
                 loop {
+                    assert!(tried < TRIES, "seed {seed}, step {step}: a commit was refused {TRIES} times running");
+                    tried += 1;
                     match db.commit() {
                         Ok(_) => break,
                         Err(error) if refused(&error) => refusals += 1,

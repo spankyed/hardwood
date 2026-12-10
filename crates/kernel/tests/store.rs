@@ -326,6 +326,11 @@ fn bytes_in_pages_of_their_own_are_read_as_written_and_end_in_zeros() {
     assert_eq!(store.write_spilled(number(3), &bytes).err(), Some(Error::NoSuchPage(number(3))));
 }
 
+/// The most times running the system is let refuse a call before the test fails, and not for ever if a change makes
+/// every call refused. The refusals are drawn by seed, one call in three: the most any seed here draws running is 8
+/// for a call and 13 for making the store.
+const TRIES: u32 = 64;
+
 /// Ask `call` of the store until the system does it, counting the times it would not, and holding the store to
 /// being as it was each time.
 fn until_done<T>(
@@ -333,7 +338,7 @@ fn until_done<T>(
     refusals: &mut u32,
     mut call: impl FnMut(&mut Store<Sim>) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    loop {
+    for _ in 0..TRIES {
         let before = (store.end(), store.file().len());
         match call(store) {
             Err(Error::System(Fault::Io(_) | Fault::Full)) => {
@@ -343,6 +348,7 @@ fn until_done<T>(
             answered => return answered,
         }
     }
+    panic!("the system refused a call {TRIES} times running")
 }
 
 /// Every kind of call refused one time in three, by a seed, over calls drawn from the same seed. A call the
@@ -355,6 +361,7 @@ fn a_call_the_system_refuses_has_changed_nothing_and_may_be_made_again() {
         // the refusals drawn from further along, until it is made.
         let mut tries = 0;
         let mut refused = loop {
+            assert!(tries < u64::from(TRIES), "seed {seed}: making the store was refused {TRIES} times running");
             let refusing = Refusing::every_call(seed + 1000 * tries, 3);
             match Store::create(Sim::refusing(refusing), PAGE as u32, WHICH) {
                 Ok(store) => break store,
@@ -629,6 +636,28 @@ fn a_database_s_header_says_whether_the_file_it_was_made_in_syncs() {
     let mut lent = NotSyncing(Sim::new());
     Store::create(&mut lent, PAGE as u32, WHICH).expect("an empty file takes a database");
     assert_eq!(syncs(&lent.0), Ok(false), "lent, of a system that does not sync");
+}
+
+/// A store kept quiet is written nothing: a check that is to look and not act would otherwise act, and a build that
+/// checks itself would ask the system for more than one that does not.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "nothing is written to a store kept quiet")]
+fn nothing_is_written_to_a_store_kept_quiet() {
+    let mut store = made();
+    store.take(1).expect("there is room");
+    let _quiet = store.quiet();
+    let _ = store.write(number(1), &leaf(1, Seq::new(1, 2)));
+}
+
+/// Nor is a page taken for it, which would grow the file.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "nothing is written to a store kept quiet")]
+fn no_page_is_taken_for_a_store_kept_quiet() {
+    let mut store = made();
+    let _quiet = store.quiet();
+    let _ = store.take(1);
 }
 
 /// A file that takes its sums as the format does, with `off` put into each, and counts them.
