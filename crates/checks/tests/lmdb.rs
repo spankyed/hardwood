@@ -18,9 +18,7 @@
 //! whose handles are not to be opened by one transaction while another that opened one is live, as a commit
 //! held while a write makes a tree would have it. A tree made with a layout is made with none: LMDB keeps none.
 //!
-//! LMDB is linked on macOS and Linux, and this is held there.
-
-#![cfg(unix)]
+//! LMDB is linked on Linux, macOS and Windows, and this is held on all three.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;

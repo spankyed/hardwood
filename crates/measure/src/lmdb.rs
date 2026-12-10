@@ -7,7 +7,6 @@
 
 use std::ffi::{CStr, CString};
 use std::ops::Bound;
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::{io, ptr};
 
@@ -39,7 +38,12 @@ fn checked(code: libc::c_int) -> io::Result<()> {
 impl Env {
     /// Open the environment in the directory `dir`, making it and the database `rows` if they are not there.
     pub fn open(dir: &Path) -> io::Result<Env> {
-        let path = CString::new(dir.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        // LMDB takes the path as bytes: a Unix path's own, and on Windows UTF-8, which it widens itself.
+        #[cfg(unix)]
+        let bytes = std::os::unix::ffi::OsStrExt::as_bytes(dir.as_os_str()).to_vec();
+        #[cfg(not(unix))]
+        let bytes = dir.to_str().ok_or_else(|| io::Error::other("LMDB: a path that is not UTF-8"))?.as_bytes().to_vec();
+        let path = CString::new(bytes).map_err(io::Error::other)?;
         let mut env = ptr::null_mut();
         // SAFETY: `env` is somewhere to put the new environment.
         checked(unsafe { ffi::mdb_env_create(&raw mut env) })?;
