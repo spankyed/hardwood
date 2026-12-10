@@ -849,6 +849,38 @@ mod tests {
         eprintln!("group_sync: design: {} states, depth {}", report.states, report.depth);
     }
 
+    /// The design over a larger run than `RUN`, asked all the same, with room for more states: the reviewer's, run
+    /// on a throwaway branch's CI and not kept.
+    fn larger(name: &str, model: &GroupSync) {
+        let report = asked(model).limit(400_000_000).run();
+        report.assert_holds();
+        eprintln!("group_sync larger, {name}: holds over {} states, depth {}", report.states, report.depth);
+    }
+
+    #[test]
+    #[ignore = "larger runs, the reviewer's"]
+    fn larger_two_checkpoints_two_unvouched() {
+        larger("2 checkpoints, 2 unvouched", &GroupSync { checkpoints: 2, unvouched: 2, ..RUN });
+    }
+
+    #[test]
+    #[ignore = "larger runs, the reviewer's"]
+    fn larger_three_deaths_six_commits() {
+        larger("3 deaths, 6 commits", &GroupSync { deaths: 3, commits: 6, ..RUN });
+    }
+
+    #[test]
+    #[ignore = "larger runs, the reviewer's"]
+    fn larger_two_checkpoints_two_deaths_six_commits() {
+        larger("2 checkpoints, 6 commits", &GroupSync { checkpoints: 2, commits: 6, ..RUN });
+    }
+
+    #[test]
+    #[ignore = "larger runs, the reviewer's: with PROCESSES made 4 by the workflow"]
+    fn larger_processes_four_commits_one_death() {
+        larger(&format!("{PROCESSES} processes, 4 commits, 1 death"), &GroupSync { commits: 4, deaths: 1, ..RUN });
+    }
+
     #[test]
     fn every_process_syncing_for_itself_makes_a_waiter_wait_for_every_sync_ahead_of_it() {
         broken("as built before D3b", with(Protocol::BEFORE), "one sync is in flight at a time");
