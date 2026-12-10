@@ -339,6 +339,10 @@ pub struct Ghost {
     pub checkpointed_past_a_stalled: bool,
     /// Where to vouch from was stored behind where it stood.
     pub went_back: bool,
+    /// A waiter that gave up on a holder took the writer lock to append again.
+    pub appends_past_a_holder: bool,
+    /// A checkpoint that gave up on a holder synced its record alone.
+    pub alone_past_a_holder: bool,
 }
 
 /// How much of the run is spent.
@@ -417,6 +421,9 @@ pub enum Action {
     /// The checkpoint, wanting the sync lock another holds for its record's sync, gives up on it and begins the sync
     /// without it.
     RecordGivesUp(u8),
+    /// The checkpoint, wanting the sync lock another holds for its record's sync, gives up on it and syncs the record
+    /// alone without it, finding it cannot vouch for what lies before it.
+    RecordGivesUpAlone(u8),
     /// The process stores where the record of the durable number it raised ends.
     Stores(u8),
     /// The process stops for ever, holding what it holds.
@@ -452,6 +459,7 @@ impl Action {
             | Action::GivesUp(who)
             | Action::CheckpointGivesUp(who)
             | Action::RecordGivesUp(who)
+            | Action::RecordGivesUpAlone(who)
             | Action::Stores(who)
             | Action::Stalls(who) => Some(who),
             Action::Completes(_) => None,
@@ -513,6 +521,10 @@ impl Parted for GroupSync {
                 // Stopped: it takes no step but to die.
             } else if system.storing[usize::from(who)].is_some() {
                 actions.push(Action::Stores(who));
+                // Stopped between its raise and its store, holding the lock it raised under.
+                if system.sync == Some(who) && system.writer != Some(who) && spent.stalls < self.stalls {
+                    actions.push(Action::Stalls(who));
+                }
             } else {
                 if system.sync == Some(who) && system.writer != Some(who) && spent.stalls < self.stalls {
                     actions.push(Action::Stalls(who));
@@ -547,6 +559,14 @@ impl Parted for GroupSync {
                         } else if passes && system.durable < commit {
                             // It looks at the durable number before it gives up, as before every try.
                             actions.push(Action::GivesUp(who));
+                            // Or it finds it cannot vouch for what lies before its commit, and takes the writer lock to
+                            // append again, as a holder of the lock does.
+                            if protocol.writer_before_sync
+                                && system.writer != Some(who)
+                                && spent.unvouched < self.unvouched
+                            {
+                                actions.push(Action::Unvouched(who));
+                            }
                         }
                     }
                     Process::Blocked(_) => {
@@ -595,6 +615,9 @@ impl Parted for GroupSync {
                                 }
                             } else if passes {
                                 actions.push(Action::RecordGivesUp(who));
+                                if protocol.the_record_notes && spent.unvouched < self.unvouched {
+                                    actions.push(Action::RecordGivesUpAlone(who));
+                                }
                             }
                         }
                         Checkpoint::RecordDone(_) => actions.push(Action::CheckpointEnds(who)),
@@ -650,7 +673,10 @@ impl Parted for GroupSync {
             Action::Unvouched(who) => {
                 let commit = system.processes[at(who)].waits_for().expect("it waits");
                 system.processes[at(who)] = if protocol.writer_before_sync {
-                    system.sync = None;
+                    // A holder lets the lock go first; one that gave up on another's holds nothing to let go.
+                    if system.sync == Some(who) {
+                        system.sync = None;
+                    }
                     Process::Waiting { commit, writer_first: true }
                 } else {
                     Process::LockedForWriter(commit)
@@ -728,13 +754,17 @@ impl Parted for GroupSync {
             Action::CheckpointAppends(who) => {
                 system.processes[at(who)] = Process::Checkpointing(Checkpoint::Appended);
             }
-            Action::SyncsRecord(who) | Action::SyncsRecordAlone(who) | Action::RecordGivesUp(who) => {
-                let gave_up = matches!(action, Action::RecordGivesUp(_));
+            Action::SyncsRecord(who)
+            | Action::SyncsRecordAlone(who)
+            | Action::RecordGivesUp(who)
+            | Action::RecordGivesUpAlone(who) => {
+                let gave_up = matches!(action, Action::RecordGivesUp(_) | Action::RecordGivesUpAlone(_));
                 if protocol.checkpoint_takes_the_sync_lock && !gave_up {
                     system.sync = Some(who);
                 }
                 system.unlocked[at(who)] = gave_up;
-                let notes = protocol.the_record_notes && !matches!(action, Action::SyncsRecordAlone(_));
+                let notes = protocol.the_record_notes
+                    && !matches!(action, Action::SyncsRecordAlone(_) | Action::RecordGivesUpAlone(_));
                 let noted = notes.then_some(system.committed);
                 system.drive.push((who, noted));
                 system.processes[at(who)] = Process::Checkpointing(Checkpoint::Record(noted));
@@ -797,8 +827,10 @@ impl Parted for GroupSync {
             | Action::SyncsJournal(_)
             | Action::SyncsRecord(_)
             | Action::SyncsRecordAlone(_)
-            | Action::RecordGivesUp(_) => {
+            | Action::RecordGivesUp(_)
+            | Action::RecordGivesUpAlone(_) => {
                 ghost.two_in_flight |= after.drive.len() > 1;
+                ghost.alone_past_a_holder |= matches!(action, Action::RecordGivesUpAlone(_));
             }
             Action::Completes(place) => {
                 let (of, noted) = before.drive[usize::from(place)];
@@ -816,7 +848,13 @@ impl Parted for GroupSync {
                     }
                 }
             }
-            Action::Unvouched(_) => ghost.let_go_for_the_writer = true,
+            Action::Unvouched(who) => {
+                if before.sync == Some(who) {
+                    ghost.let_go_for_the_writer = true;
+                } else {
+                    ghost.appends_past_a_holder = true;
+                }
+            }
             Action::Raises(who) => ghost.answered_past_a_holder |= before.unlocked[usize::from(who)],
             Action::CheckpointEnds(who) => {
                 ghost.checkpointed_past_a_stalled |=
@@ -836,6 +874,10 @@ impl Parted for GroupSync {
             Action::Commits(_) | Action::CommitsHolding(_) => spent.commits += 1,
             Action::Dies(_) => spent.deaths += 1,
             Action::Unvouched(_) | Action::SyncsRecordAlone(_) => spent.unvouched += 1,
+            Action::RecordGivesUpAlone(_) => {
+                spent.unvouched += 1;
+                spent.give_ups = (spent.give_ups + 1).min(self.give_ups);
+            }
             Action::Checkpoints(_) => spent.checkpoints += 1,
             Action::GivesUp(_) | Action::CheckpointGivesUp(_) | Action::RecordGivesUp(_) => {
                 spent.give_ups = (spent.give_ups + 1).min(self.give_ups);
@@ -1132,6 +1174,9 @@ mod tests {
     fn a_holder_of_the_sync_lock_stopped_for_ever_keeps_no_other_from_durability_or_a_checkpoint() {
         let report = asked(&STALLED)
             .sometimes("a holder of the sync lock stops", |state| state.system.stalled.contains(&true))
+            .sometimes("a holder stops between its raise and its store", |state| {
+                (0..PROCESSES).any(|who| state.system.stalled[who] && state.system.storing[who].is_some())
+            })
             .sometimes("a checkpoint is taken past a holder stopped for ever", |state| {
                 state.ghost.checkpointed_past_a_stalled
             })
@@ -1167,6 +1212,12 @@ mod tests {
             .sometimes("where to vouch from is stored behind where another raiser stored it", |state| {
                 state.ghost.went_back
             })
+            .sometimes("a waiter that gave up on a holder takes the writer lock to append again", |state| {
+                state.ghost.appends_past_a_holder
+            })
+            .sometimes("a checkpoint that gave up on a holder syncs its record alone", |state| {
+                state.ghost.alone_past_a_holder
+            })
             .sometimes("a checkpoint gives up on a holder", |state| {
                 state
                     .system
@@ -1178,5 +1229,35 @@ mod tests {
             .run();
         report.assert_holds();
         eprintln!("group_sync: a holder passed: {} states, depth {}", report.states, report.depth);
+    }
+
+    /// The same with a death beside the holder stopped: the dead's locks let go and its sync left in the drive, while
+    /// the stopped one holds the sync lock still. Apart from [`STALLED`]'s other additions, whose states together pass
+    /// what a run may visit, and with a commit fewer, since with three it came within a million states of that.
+    #[test]
+    fn a_holder_stopped_for_ever_and_another_that_dies_keep_no_other_from_durability_or_a_checkpoint() {
+        let report = asked(&GroupSync { commits: 2, deaths: 1, ..STALLED })
+            .sometimes("a process dies while a holder is stopped", |state| {
+                state.system.stalled.contains(&true) && state.system.processes.contains(&Process::Dead)
+            })
+            .run();
+        report.assert_holds();
+        eprintln!("group_sync: a holder stopped, another dead: {} states, depth {}", report.states, report.depth);
+    }
+
+    /// The same where a waiter past the holder stopped cannot vouch for what lies before its commit, and takes the
+    /// writer lock to append again, and a checkpoint past it syncs its record alone.
+    #[test]
+    fn a_holder_stopped_for_ever_keeps_no_waiter_that_must_append_again_from_durability() {
+        let report = asked(&GroupSync { unvouched: 1, ..STALLED })
+            .sometimes("a waiter appends again past a holder stopped for ever", |state| {
+                state.ghost.appends_past_a_holder && state.system.stalled.contains(&true)
+            })
+            .sometimes("a checkpoint syncs its record alone past a holder stopped for ever", |state| {
+                state.ghost.alone_past_a_holder && state.system.stalled.contains(&true)
+            })
+            .run();
+        report.assert_holds();
+        eprintln!("group_sync: a holder stopped, a waiter unvouched: {} states, depth {}", report.states, report.depth);
     }
 }
