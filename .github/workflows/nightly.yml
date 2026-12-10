@@ -15,9 +15,12 @@ on:
 permissions:
   contents: read
 
+# A run started by hand is what a gate stands on, and takes hours: nothing cancels it, and neither does it cancel the
+# night's. Each kind of start has a group of its own, so a night and a run by hand at the same ref both run. Only a
+# pull request's run gives way, to its next push.
 concurrency:
-  group: nightly-${{ github.ref }}
-  cancel-in-progress: true
+  group: nightly-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # The nightly toolchain the tools below need, by date, so that a night's failure is the repository's and not
