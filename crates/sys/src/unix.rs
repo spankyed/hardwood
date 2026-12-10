@@ -82,8 +82,8 @@ impl Waker {
         Waker
     }
 
-    pub(crate) fn wait(&self, _: usize, word: &AtomicU64, while_it_holds: u64) -> io::Result<()> {
-        wait(word, while_it_holds);
+    pub(crate) fn wait(&self, _: usize, word: &AtomicU64, while_it_holds: u64, at_most: u64) -> io::Result<()> {
+        wait(word, while_it_holds, at_most);
         Ok(())
     }
 
@@ -96,6 +96,11 @@ impl Waker {
 /// Whether a call just made failed because the name it was given is no file's.
 pub(crate) fn gone(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
+}
+
+/// Remove the file `path` names.
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
+    std::fs::remove_file(path)
 }
 
 /// Whether `path` names the file `file` is an open of: the same device and inode.
@@ -199,6 +204,9 @@ pub(crate) fn unmap(at: *mut c_void, len: usize) {
     unsafe { libc::munmap(at, len) };
 }
 
+/// The monotonic clock, in milliseconds: never set back. On Linux it stands still while the machine is suspended, so
+/// a wait for a commit given a time that spans a suspend waits that much longer; on macOS it goes on, so the wait
+/// answers none as soon as the machine wakes past its time.
 pub(crate) fn now() -> u64 {
     // SAFETY: all zeroes is a `timespec`, and the call only writes it.
     let mut now: libc::timespec = unsafe { std::mem::zeroed() };
@@ -280,14 +288,18 @@ fn low(word: &AtomicU64) -> *const u32 {
     if cfg!(target_endian = "little") { at } else { at.wrapping_add(1) }
 }
 
+/// How long a wait sleeps at most, in milliseconds, whatever it was given: it comes back after a while whatever
+/// happens, since a wake can be lost and the numbers are the truth.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const A_WHILE: u64 = 100;
+
 #[cfg(target_os = "linux")]
-fn wait(word: &AtomicU64, while_it_holds: u64) {
+fn wait(word: &AtomicU64, while_it_holds: u64, at_most: u64) {
     use std::sync::atomic::Ordering;
     if word.load(Ordering::SeqCst) != while_it_holds {
         return;
     }
-    // A wait comes back after a while whatever happens, since a wake can be lost: the numbers are the truth.
-    let timeout = libc::timespec { tv_sec: 0, tv_nsec: 100_000_000 };
+    let timeout = libc::timespec { tv_sec: 0, tv_nsec: (at_most.min(A_WHILE) * 1_000_000) as libc::c_long };
     // SAFETY: the address is of a word of a shared mapping that outlives the call, aligned to four; the futex is not
     // private, since other processes wait on it; the timeout outlives the call.
     unsafe {
@@ -354,14 +366,13 @@ mod address {
 /// Sleep while the word holds `while_it_holds`, on macOS's wait on an address where it has one, and for a moment
 /// where it has not: the waiter looks again either way.
 #[cfg(not(target_os = "linux"))]
-fn wait(word: &AtomicU64, while_it_holds: u64) {
+fn wait(word: &AtomicU64, while_it_holds: u64, at_most: u64) {
     use std::sync::atomic::Ordering;
     if word.load(Ordering::SeqCst) != while_it_holds {
         return;
     }
     #[cfg(target_os = "macos")]
     if let Some((wait, _)) = address::calls() {
-        // A wait comes back after a while whatever happens, since a wake can be lost: the numbers are the truth.
         // SAFETY: the address is of a word of a shared mapping that outlives the call, aligned to eight, and eight
         // bytes long; the shared flag is what a word other processes wake asks for.
         unsafe {
@@ -371,7 +382,7 @@ fn wait(word: &AtomicU64, while_it_holds: u64) {
                 8,
                 libc::OS_SYNC_WAIT_ON_ADDRESS_SHARED,
                 libc::OS_CLOCK_MACH_ABSOLUTE_TIME,
-                100_000_000,
+                at_most.min(A_WHILE) * 1_000_000,
             )
         };
         return;
