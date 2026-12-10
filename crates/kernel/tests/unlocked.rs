@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold, Unlocked};
-use hardwood_kernel::journal::LEAST;
+use hardwood_kernel::journal::{LEAST, Place};
 use hardwood_kernel::store;
 use hardwood_kernel::system::{Fault, File, How, Lock, System};
 use hardwood_kernel::tree::{self, At};
@@ -453,6 +453,58 @@ fn a_read_whose_last_record_was_written_over_reads_the_journal_again() {
     opener.sync().expect("it syncs");
     let read = unlocked.read(|db| db.get(At::Writing, b"t", &key(7)));
     assert!(matches!(read, Err(Error::Expired)), "{read:?}");
+    assert_eq!(*asked.borrow(), BTreeMap::new());
+}
+
+/// A writer commits once past its last sync, a value of 2,000 bytes, and an open reads to that commit; the writer is
+/// killed, and the journal loses what it had not synced; a writer that opens recovers, begins its epoch where the lost
+/// commit began, commits a value `less` bytes shorter, and syncs. What it leaves: the open, what the open read, where
+/// its reading ended, and where the recovering writer's tail is.
+fn outlived(less: usize) -> (Machine, Unlocked<Mounted>, Asked, u64, Place, Place) {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, SEGMENT, 1).expect("it is made");
+    let mut n = 0u32;
+    appended(&mut hold, &mut n, 20, false);
+    assert!(hold.checkpoint().expect("it is taken").is_some());
+    appended(&mut hold, &mut n, 2, false);
+    hold.sync().expect("it syncs");
+    let synced = machine.bytes(Name::Segment(0)).expect("there is a segment");
+    hold.transact(|db| db.put(b"t", &key(22), &[22; 2_000])).expect("it is committed");
+    let ended = hold.journal().tail();
+    let (mounted, asked) = Mounted::new(&machine);
+    let unlocked = Unlocked::open(mounted, WHICH, SEGMENT).expect("it opens");
+    let opened = unlocked.journal_read();
+    machine.kill(hold.system().me());
+    for (lock, of) in machine.held_by_the_dead() {
+        machine.let_go(lock, of);
+    }
+    std::mem::forget(hold);
+    let mut segment = machine.process().segment(0, false).expect("it is there").expect("it is there");
+    segment.write(0, &synced).expect("what was not synced is lost");
+    let mut opener = Hold::open(machine.process(), WHICH, SEGMENT).expect("it recovers");
+    opener.transact(|db| db.put(b"t", &key(22), &vec![9; 2_000 - less])).expect("it is committed");
+    opener.sync().expect("it syncs");
+    let tail = opener.journal().tail();
+    (machine, unlocked, asked, opened, ended, tail)
+}
+
+/// Crafted: a read whose reading again comes to where the last ended by other records. As [`outlived`], with the
+/// recovering writer's value as much shorter as its epoch record and what else it wrote are long, taken from the same
+/// commits made with a value no shorter, so that its records end where the open's reading did. Read again from the
+/// place vouched for, the journal comes to that place by another chain, and is read again from the oldest segment
+/// kept: as many bytes as the open read at least. What it says is answered, its checkpoint the newest.
+#[test]
+fn a_read_whose_reading_again_comes_to_its_end_by_other_records_reads_the_journal_again() {
+    let (_, _, _, _, ended, longer) = outlived(0);
+    assert_eq!(longer.segment, ended.segment, "in one segment");
+    let less = usize::try_from(longer.at - ended.at).expect("a record's length");
+    let (_machine, mut unlocked, asked, opened, ended, tail) = outlived(less);
+    assert_eq!(tail, ended, "its records end where the open's reading did");
+    let before = unlocked.journal_read();
+    assert_eq!(unlocked.read(|db| db.get(At::Writing, b"t", &key(7))), Ok(Some(7u32.to_le_bytes().to_vec())));
+    let bytes = unlocked.journal_read() - before;
+    eprintln!("unlocked: {less} bytes shorter; read again, {bytes} bytes, where the open read {opened}");
+    assert!(bytes >= opened, "the journal is read again: {bytes} bytes");
     assert_eq!(*asked.borrow(), BTreeMap::new());
 }
 
