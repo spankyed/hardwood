@@ -7,9 +7,10 @@
 //! answered by one sync between them. Each process of the simulated machine runs in an
 //! order a seed draws, and its every call for a lock and every sync is logged by a wrapper of its system.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use hardwood_format::seq::Seq;
@@ -42,15 +43,23 @@ struct Log {
     tries: BTreeMap<u64, Tries>,
     /// Wakes of the word made by processes in the round being counted.
     wakes: usize,
-    /// Processes that let the sync lock go and have not woken the word since.
+    /// Processes that let the sync lock or the writer lock go and have not woken the word since.
     owed: BTreeSet<u64>,
-    /// Calls made by a process that owed a wake: a let go of the sync lock not followed by one.
+    /// Calls made by a process that owed a wake: a let go of a lock not followed by one.
     unwoken: usize,
+    /// Rounds of the round being counted that took the writer lock, to append again or to wait for a commit being
+    /// published as they looked.
+    writer_rounds: usize,
+    /// Grants of the writer lock to another process while the holder of the sync lock has synced the data file in
+    /// this hold of it, so far; and all of those once the holds have ended.
+    granted_in_hold: usize,
+    synced_the_data: bool,
+    granted_in_checkpoints: usize,
 }
 
 impl Log {
-    /// Every let go of the sync lock was followed by a wake, before its process made any other call for a lock or a
-    /// sleep, and before it ended.
+    /// Every let go of the sync lock or the writer lock was followed by a wake, before its process made any other call
+    /// for a lock or a sleep, and before it ended.
     fn woke_after_every_let_go(&self) -> bool {
         self.unwoken == 0 && self.owed.is_empty()
     }
@@ -72,23 +81,29 @@ struct Tries {
     sleeps: usize,
 }
 
-/// A process whose calls for locks and syncs are logged: and, once, something run as it calls for the sync lock,
-/// before the call is made.
+/// What a test runs once, from inside a process's call.
+type Once<'p> = Box<dyn FnOnce() + 'p>;
+
+/// A process whose calls for locks and syncs are logged: and, once, something run as it calls for the sync lock, at
+/// the call of that number counted from 0, before the call is made; and, once, something run as it syncs a segment,
+/// after it has noted what the sync covers and before the sync is made.
 struct Watched<'p> {
     process: &'p mut Process,
     log: Shared,
-    hook: RefCell<Option<Box<dyn FnOnce()>>>,
+    hook: RefCell<Option<(usize, Once<'p>)>>,
+    during: Rc<RefCell<Option<Once<'p>>>>,
 }
 
 /// A file of that process: the data file, or a segment by its number.
-struct Of {
+struct Of<'p> {
     file: <Process as System>::File,
     name: String,
     me: u64,
     log: Shared,
+    during: Rc<RefCell<Option<Once<'p>>>>,
 }
 
-impl File for Of {
+impl File for Of<'_> {
     fn len(&self) -> u64 {
         self.file.len()
     }
@@ -121,7 +136,16 @@ impl File for Of {
         {
             let mut log = self.log.lock().expect("held");
             let held = log.holder == Some(self.me);
+            if held && self.name == "data" {
+                log.synced_the_data = true;
+            }
             log.syncs.push((self.me, self.name.clone(), held));
+        }
+        if self.name.starts_with("segment") {
+            let during = self.during.borrow_mut().take();
+            if let Some(run) = during {
+                run();
+            }
         }
         self.file.sync()
     }
@@ -133,19 +157,19 @@ impl File for Of {
 
 impl<'p> Watched<'p> {
     fn new(process: &'p mut Process, log: &Shared) -> Watched<'p> {
-        Watched { process, log: Arc::clone(log), hook: RefCell::new(None) }
+        Watched { process, log: Arc::clone(log), hook: RefCell::new(None), during: Rc::default() }
     }
 
-    fn of(&self, file: <Process as System>::File, name: String) -> Of {
-        Of { file, name, me: self.process.me(), log: Arc::clone(&self.log) }
+    fn of(&self, file: <Process as System>::File, name: String) -> Of<'p> {
+        Of { file, name, me: self.process.me(), log: Arc::clone(&self.log), during: Rc::clone(&self.during) }
     }
 }
 
-impl System for Watched<'_> {
-    type File = Of;
+impl<'p> System for Watched<'p> {
+    type File = Of<'p>;
     type Shared = <Process as System>::Shared;
 
-    fn data(&mut self) -> Result<Of, Fault> {
+    fn data(&mut self) -> Result<Of<'p>, Fault> {
         let file = self.process.data()?;
         Ok(self.of(file, "data".into()))
     }
@@ -154,7 +178,7 @@ impl System for Watched<'_> {
         self.process.segments()
     }
 
-    fn segment(&mut self, number: u64, make: bool) -> Result<Option<Of>, Fault> {
+    fn segment(&mut self, number: u64, make: bool) -> Result<Option<Of<'p>>, Fault> {
         let file = self.process.segment(number, make)?;
         Ok(file.map(|file| self.of(file, format!("segment {number}"))))
     }
@@ -202,12 +226,31 @@ impl System for Watched<'_> {
                 log.writer_waited += 1;
             }
         }
-        if which == Lock::Sync
-            && let Some(hook) = self.hook.borrow_mut().take()
-        {
-            hook();
+        if which == Lock::Sync {
+            let mut hook = self.hook.borrow_mut();
+            let now = match hook.as_mut() {
+                Some((0, _)) => hook.take().map(|(_, run)| run),
+                Some((n, _)) => {
+                    *n -= 1;
+                    None
+                }
+                None => None,
+            };
+            drop(hook);
+            if let Some(run) = now {
+                run();
+            }
         }
         let taken = self.process.lock(which, how, wait)?;
+        if which == Lock::Writer && taken {
+            let mut log = self.log.lock().expect("held");
+            if log.waiting.contains(&me) {
+                log.writer_rounds += 1;
+            }
+            if log.holder.is_some_and(|holder| holder != me) && log.synced_the_data {
+                log.granted_in_hold += 1;
+            }
+        }
         if matches!(which, Lock::Sync | Lock::Writer) && !wait {
             let mut log = self.log.lock().expect("held");
             if log.waiting.contains(&me) {
@@ -229,9 +272,13 @@ impl System for Watched<'_> {
 
     fn unlock(&mut self, which: Lock) -> Result<(), Fault> {
         self.process.unlock(which)?;
+        let mut log = self.log.lock().expect("held");
         if which == Lock::Sync {
-            let mut log = self.log.lock().expect("held");
             log.holder = None;
+            log.granted_in_checkpoints += core::mem::take(&mut log.granted_in_hold);
+            log.synced_the_data = false;
+        }
+        if matches!(which, Lock::Sync | Lock::Writer) {
             log.owed.insert(self.process.me());
         }
         Ok(())
@@ -295,7 +342,7 @@ fn made(commits: u8) -> (Machine, Hold<Process>, Seq) {
 fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sync() {
     const PROCESSES: usize = 4;
     let mut most = Tries::default();
-    let mut most_wakes = 0;
+    let (mut most_wakes, mut writer_rounds) = (0, 0);
     for seed in 0..32_u64 {
         let (machine, maker, newest) = made(4);
         let log = Shared::default();
@@ -322,6 +369,7 @@ fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sy
         assert_eq!((log.blocked, log.writer_under_sync, log.writer_waited), (0, 0, 0), "seed {seed}");
         assert!(log.woke_after_every_let_go(), "seed {seed}: a let go of the sync lock woke nobody");
         assert!(log.wakes <= 2 * PROCESSES, "seed {seed}: {} wakes", log.wakes);
+        writer_rounds += log.writer_rounds;
         most_wakes = most_wakes.max(log.wakes);
         for (who, &it) in &log.tries {
             assert!(it.refused <= it.sleeps, "seed {seed}: process {who} spun: {it:?}");
@@ -340,6 +388,7 @@ fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sy
         most.sleeps,
         2 * PROCESSES
     );
+    eprintln!("group_sync: {writer_rounds} of {} waiters took the writer lock in their round", 32 * PROCESSES);
 }
 
 /// Every sync of the journal and of the data file, of commits, rounds, checkpoints and closes, in every order a
@@ -348,7 +397,7 @@ fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sy
 /// three times, and two of them take a checkpoint between.
 #[test]
 fn every_sync_is_made_under_the_sync_lock_whoever_makes_it() {
-    let (mut checkpoints, mut syncs) = (0, 0);
+    let (mut checkpoints, mut syncs, mut granted) = (0, 0, 0);
     for seed in 0..32_u64 {
         let (machine, maker, _) = made(1);
         drop(maker);
@@ -378,10 +427,17 @@ fn every_sync_is_made_under_the_sync_lock_whoever_makes_it() {
         assert!(log.woke_after_every_let_go(), "seed {seed}: a let go of the sync lock woke nobody");
         checkpoints += log.syncs.iter().filter(|(_, file, _)| file == "data").count();
         syncs += log.syncs.len();
+        granted += log.granted_in_checkpoints;
     }
-    // That the checkpoints synced the data file, and the test is not empty.
+    // That the checkpoints synced the data file, and the test is not empty; and that the writer lock was given another
+    // process while a checkpoint held the sync lock past its sync of the data file, which is why a checkpoint holds
+    // no writer lock.
     assert!(checkpoints > 0, "no checkpoint synced the data file");
-    eprintln!("group_sync: 32 orders, {syncs} syncs, {checkpoints} of the data file, every one under the sync lock");
+    assert!(granted > 0, "no process took the writer lock while a checkpoint held the sync lock");
+    eprintln!(
+        "group_sync: 32 orders, {syncs} syncs, {checkpoints} of the data file, every one under the sync lock; the \
+         writer lock taken by another {granted} times while a checkpoint held it"
+    );
 }
 
 /// A process that takes the sync lock after another's sync covered the commit it waits for syncs nothing, though a
@@ -396,10 +452,13 @@ fn a_waiter_that_takes_the_lock_after_another_s_sync_covered_its_commit_syncs_no
     let mut process = machine.process();
     let mut waiter = Hold::join(Watched::new(&mut process, &log), WHICH, LEAST, 1).expect("it is laid out");
     let (first, ()) = maker.transact(|db| db.put(b"t", b"a", b"1").map(|_| ())).expect("it is committed");
-    *waiter.system().hook.borrow_mut() = Some(Box::new(move || {
-        assert_eq!(maker.sync(), Ok(first), "the other's sync covers the commit");
-        maker.transact(|db| db.put(b"t", b"b", b"2").map(|_| ())).expect("it is committed");
-    }));
+    *waiter.system().hook.borrow_mut() = Some((
+        0,
+        Box::new(move || {
+            assert_eq!(maker.sync(), Ok(first), "the other's sync covers the commit");
+            maker.transact(|db| db.put(b"t", b"b", b"2").map(|_| ())).expect("it is committed");
+        }),
+    ));
     let durable = waiter.sync().expect("it syncs");
     assert_eq!(durable, first);
     let log = log.lock().expect("held");
@@ -477,4 +536,99 @@ fn an_opener_after_a_death_begins_its_epoch_and_syncs_what_it_zeroed_under_the_s
     assert_eq!(journal, 3, "{:?}", log.syncs);
     assert!(log.syncs.iter().all(|(.., held)| *held), "synced without the lock: {:?}", log.syncs);
     assert!(log.woke_after_every_let_go(), "a let go of the sync lock woke nobody");
+}
+
+/// A wait for a commit is answered once the durable number has come to that commit, though commits were made after
+/// it: it is not made to wait for the newest. A sync by another covers the waiter's commit, and another commit
+/// follows. Written before it was read: no sync of its own, and its commit answered.
+#[test]
+fn a_wait_for_a_commit_another_s_sync_covered_is_answered_though_commits_followed() {
+    let machine = Machine::new();
+    let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    maker.sync().expect("what making wrote is synced");
+    let log = Shared::default();
+    let mut process = machine.process();
+    let mut waiter = Hold::join(Watched::new(&mut process, &log), WHICH, LEAST, 1).expect("it is laid out");
+    let (mine, ()) = waiter.transact(|db| db.put(b"t", b"a", b"1").map(|_| ())).expect("it is committed");
+    assert_eq!(maker.sync(), Ok(mine), "the other's sync covers it");
+    let (after, ()) = maker.transact(|db| db.put(b"t", b"b", b"2").map(|_| ())).expect("it is committed");
+    assert!(after > mine);
+    log.lock().expect("held").syncs.clear();
+    assert_eq!(waiter.sync_to(mine), Ok(mine));
+    let log = log.lock().expect("held");
+    assert_eq!(log.syncs, Vec::new(), "it synced for a commit made after the one it waited for");
+    assert!(log.woke_after_every_let_go(), "a let go woke nobody");
+}
+
+/// A checkpoint's sync of its record notes everything committed, and commits made while it held the sync lock for
+/// the data file, or while its record waited for the writer lock, are answered by it: they do not wait behind it for
+/// nothing and sync again. Another process commits as the checkpoint calls for the sync lock the second time, for
+/// its record. Written before it was read: that commit durable as the checkpoint returns.
+#[test]
+fn a_checkpoint_s_record_sync_answers_what_was_committed_while_it_waited() {
+    let machine = Machine::new();
+    let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    maker.sync().expect("what making wrote is synced");
+    let log = Shared::default();
+    let mut process = machine.process();
+    let mut checkpoints = Hold::join(Watched::new(&mut process, &log), WHICH, LEAST, 1).expect("it is laid out");
+    for n in 0..4_u8 {
+        checkpoints.transact(|db| db.put(b"t", &[n], &[n; 300]).map(|_| ())).expect("it is committed");
+    }
+    let committed: Rc<Cell<Option<Seq>>> = Rc::default();
+    let noted = Rc::clone(&committed);
+    *checkpoints.system().hook.borrow_mut() = Some((
+        1,
+        Box::new(move || {
+            let (seq, ()) = maker.transact(|db| db.put(b"t", b"z", b"9").map(|_| ())).expect("it is committed");
+            noted.set(Some(seq));
+        }),
+    ));
+    assert!(checkpoints.checkpoint().expect("it checkpoints").is_some(), "there was something to checkpoint");
+    let made = committed.get().expect("another committed as the record called for the lock");
+    assert_eq!(checkpoints.lock_file().durable(), made, "the record's sync left the commit made while it waited");
+    assert!(log.lock().expect("held").woke_after_every_let_go(), "a let go woke nobody");
+}
+
+/// Commits made while another process's sync of the journal is in the drive are answered by the next one sync: the
+/// holder's sync noted what was committed as it began and covers none of them, and the first of their waiters to take
+/// the lock syncs everything committed, so the other finds its commit durable and syncs nothing. Two processes commit
+/// as the holder syncs, and each waits for its own commit after the holder's sync returns. Written before it was read:
+/// the holder's one sync, of segment 0; then one sync between the two waiters, the first's, and none of the second's.
+#[test]
+fn commits_made_during_a_sync_are_answered_by_the_next_one_sync() {
+    let machine = Machine::new();
+    let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    maker.sync().expect("what making wrote is synced");
+    drop(maker);
+    let log = Shared::default();
+    let (mut zero, mut one, mut two) = (machine.process(), machine.process(), machine.process());
+    let mut holder = Hold::join(Watched::new(&mut zero, &log), WHICH, LEAST, 1).expect("it is laid out");
+    let first = Rc::new(RefCell::new(Hold::join(Watched::new(&mut one, &log), WHICH, LEAST, 1).expect("laid out")));
+    let second = Rc::new(RefCell::new(Hold::join(Watched::new(&mut two, &log), WHICH, LEAST, 1).expect("laid out")));
+    let (held, ()) = holder.transact(|db| db.put(b"t", b"a", b"1").map(|_| ())).expect("it is committed");
+    let made: Rc<Cell<Option<(Seq, Seq)>>> = Rc::default();
+    let (one_of, two_of, noted) = (Rc::clone(&first), Rc::clone(&second), Rc::clone(&made));
+    *holder.system().during.borrow_mut() = Some(Box::new(move || {
+        let (x, ()) = one_of.borrow_mut().transact(|db| db.put(b"t", b"x", b"2").map(|_| ())).expect("committed");
+        let (y, ()) = two_of.borrow_mut().transact(|db| db.put(b"t", b"y", b"3").map(|_| ())).expect("committed");
+        noted.set(Some((x, y)));
+    }));
+    log.lock().expect("held").syncs.clear();
+    assert_eq!(holder.sync(), Ok(held), "the holder's sync covers what it noted, and no commit made during it");
+    let (x, y) = made.get().expect("they committed as the holder synced");
+    assert!(held < x && x < y);
+    let me = |hold: &Rc<RefCell<Hold<Watched<'_>>>>| hold.borrow_mut().system().me();
+    let segment =
+        |log: &Log, of: u64| log.syncs.iter().filter(|(by, file, _)| *by == of && file.starts_with("segment")).count();
+    assert_eq!(segment(&log.lock().expect("held"), holder.system().me()), 1, "the holder's own sync");
+    log.lock().expect("held").syncs.clear();
+    assert_eq!(first.borrow_mut().sync_to(x), Ok(y), "its sync noted everything committed, the other's commit too");
+    assert_eq!(second.borrow_mut().sync_to(y), Ok(y), "the first's sync covered its commit");
+    let log = log.lock().expect("held");
+    assert_eq!(segment(&log, me(&first)), 1, "{:?}", log.syncs);
+    assert_eq!(segment(&log, me(&second)), 0, "it synced for a commit another's sync covered: {:?}", log.syncs);
+    assert_eq!(log.syncs.len(), 1, "one sync between them: {:?}", log.syncs);
+    assert!(log.syncs.iter().all(|(.., held)| *held), "synced without the lock: {:?}", log.syncs);
+    assert!(log.woke_after_every_let_go(), "a let go woke nobody");
 }

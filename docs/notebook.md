@@ -586,3 +586,15 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   asked that a waiter's loop, bounded by the model's leads-to and not by a count, show a spin as a number. The figure
   written first, two tries and one sleep, was wrong: the simulator's sleep ends at any change of the machine, as a
   real one may end for nothing, so what is bounded is a refused try by a sleep, and the sleeps are reported.
+- **2026-12-10, the kernel's writer. Four findings from the one reading the code was not written for.** Reading D3b's
+  code at 0e01aa3, hardwood-performance found what no test had been written to see. First, the writer lock was
+  tried with a sleep between tries, but the commit's publish woke the word while the writer lock was still held, and
+  its let go woke nobody: a waiter behind a writer slept out its bound (the reviewer's Sim mark found the same, at
+  seed 46). Second, a wait was for the newest commit as it began, so a sync that covered the waiter's own commit
+  did not answer it. Third, a checkpoint's sync of its record noted nothing, so commits made while the data file
+  synced waited behind the record's sync and then synced again. Fourth, the hidden-process tests did not say they
+  ever ran the other process. Each rule went into the model first, where the record's noting taken out is shown to
+  cover no waiter over 7.6 million states, and the design holds over 11.3 million. A plant of each was killed. One
+  test written last, that commits made during a sync are answered by the next one sync, is the only one that kills
+  a durable number raised to what was committed as the sync returned, a lie about durability that the seven tests
+  before it let stand.

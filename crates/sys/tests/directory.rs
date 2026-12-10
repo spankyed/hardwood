@@ -140,14 +140,18 @@ fn a_forgotten_process_is_not_listed_though_a_writer_keeps_a_view_of_its_slots()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The writer lock and the sync lock are each one holder's at a time, and two opens in one process are two holders
+/// (`os.lock-belongs-to-its-open`).
 #[test]
 fn the_writer_lock_is_one_holder_s_at_a_time() {
     let dir = fresh("writer");
     let (mut one, mut two) = (Directory::open(&dir).expect("there"), Directory::open(&dir).expect("there"));
-    assert_eq!(one.lock(Lock::Writer, How::Exclusive, false), Ok(true));
-    assert_eq!(two.lock(Lock::Writer, How::Exclusive, false), Ok(false));
-    one.unlock(Lock::Writer).expect("let go");
-    assert_eq!(two.lock(Lock::Writer, How::Exclusive, false), Ok(true));
+    for which in [Lock::Writer, Lock::Sync] {
+        assert_eq!(one.lock(which, How::Exclusive, false), Ok(true), "{which:?}");
+        assert_eq!(two.lock(which, How::Exclusive, false), Ok(false), "{which:?}");
+        one.unlock(which).expect("let go");
+        assert_eq!(two.lock(which, How::Exclusive, false), Ok(true), "{which:?}");
+    }
     // The lock file's memory is one for both, and a wake is heard.
     let (a, b) = (one.shared(8).expect("made"), two.shared(8).expect("there"));
     a.store(3, 9);

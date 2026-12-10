@@ -18,10 +18,13 @@
 //! - **A sync notes everything committed as it begins**, not only the commit of the process that makes it: so the
 //!   next sync after one in flight covers every commit made before it began, whoever made them.
 //! - **The durable number is raised only once the sync has returned**, to the most of what it was and what it
-//!   noted, and the lock let go after. Whoever lets the lock go bumps the wake word after it has, never before, and
-//!   wakes its sleepers: a waiter woken by the bump finds the lock free. The word is not modelled: a waiter here
-//!   tries whenever the lock is free, which that order makes true of a woken one, and a sleep the word did not end
+//!   noted, and the lock let go after. Whoever lets the sync lock or the writer lock go bumps the wake word after it
+//!   has, never before, and wakes its sleepers: a waiter woken by the bump finds the lock free. A commit's publish
+//!   wakes nobody under the writer lock; its let go, which follows, does. The word is not modelled: a waiter here
+//!   tries whenever a lock is free, which that order makes true of a woken one, and a sleep the word did not end
 //!   ends by its bound.
+//! - **A waiter waits for its own commit**, not the newest as it began to wait: a sync that covers it answers it,
+//!   though commits were made after.
 //! - **The writer lock comes before the sync lock, never after.** A process whose write is open holds the writer
 //!   lock as it waits for the sync lock; a process that must append again before it can note (it cannot vouch for
 //!   a record, or its session's epoch is not begun) needs the writer lock to do it. A holder of the sync lock that
@@ -33,8 +36,11 @@
 //!   data file syncs, and syncs the data file and then the journal under it: its syncs are in flight one at a time
 //!   with everybody's. Its journal sync notes everything committed as it begins, as any does, and raises the durable
 //!   number. It lets the sync lock go, appends its record under the writer lock alone, and takes the sync lock again
-//!   to sync the record. Its syncs of the data file and of its record are its own: a waiter behind one waits for it
-//!   beside the syncs of the journal it is counted in.
+//!   to sync the record. That sync notes everything committed as any does, and raises the durable number once it has
+//!   returned, so that commits made while the data file synced and while the record waited for the writer lock are
+//!   answered by it; where it cannot vouch for what lies before the record, it syncs the record alone, which the run
+//!   allows as often as a holder finds it must append again. Its sync of the data file, and of a record alone, are its
+//!   own: a waiter behind one waits for it beside the syncs of the journal it is counted in.
 //!
 //! The drive here completes the syncs in it in any order: nothing here rests on a drive taking them one after
 //! another, though that is what makes several in flight cost each waiter a sync for each one ahead of it. A sync
@@ -81,6 +87,9 @@ pub struct Protocol {
     /// A waiter that must take the writer lock to append again tries it, looking between tries, and is never blocked
     /// in a call for it: one whose commit a sync covers meanwhile is answered.
     pub tries_the_writer_lock: bool,
+    /// A checkpoint's sync of its record notes everything committed, as any sync of the journal does, and raises the
+    /// durable number once it has returned; where it cannot vouch for what lies before, it syncs the record alone.
+    pub the_record_notes: bool,
 }
 
 impl Protocol {
@@ -95,6 +104,7 @@ impl Protocol {
         writer_before_sync: true,
         checkpoint_takes_the_sync_lock: true,
         tries_the_writer_lock: true,
+        the_record_notes: true,
     };
 
     /// What was built before D3b: every process that waits syncs for itself, and so does a checkpoint, there being
@@ -103,6 +113,7 @@ impl Protocol {
         one_sync_at_a_time: false,
         checkpoint_takes_the_sync_lock: false,
         tries_the_writer_lock: false,
+        the_record_notes: false,
         ..Protocol::DESIGN
     };
 }
@@ -141,10 +152,10 @@ pub enum Checkpoint {
     Appending,
     /// Its record appended and the writer lock let go, trying the sync lock to sync it.
     Appended,
-    /// Its sync of the record is in the drive.
-    Record,
-    /// Its sync of the record has returned.
-    RecordDone,
+    /// Its sync of the record, which noted this or nothing, is in the drive.
+    Record(Option<u8>),
+    /// Its sync of the record, which noted this or nothing, has returned.
+    RecordDone(Option<u8>),
 }
 
 /// Where a process is.
@@ -208,7 +219,10 @@ impl Process {
     /// Its sync of the journal is in the drive.
     #[must_use]
     pub fn syncs_the_journal(self) -> bool {
-        matches!(self, Process::Syncing { .. } | Process::Checkpointing(Checkpoint::Journal(_)))
+        matches!(
+            self,
+            Process::Syncing { .. } | Process::Checkpointing(Checkpoint::Journal(_) | Checkpoint::Record(Some(_)))
+        )
     }
 }
 
@@ -270,6 +284,8 @@ pub struct Ghost {
     pub let_go_for_the_writer: bool,
     /// A waiter saw a checkpoint's own sync complete, of the data file or of its record.
     pub behind_a_checkpoint: bool,
+    /// A waiter's commit was covered by a checkpoint's sync of its record.
+    pub answered_by_a_record: bool,
 }
 
 /// How much of the run is spent.
@@ -327,8 +343,12 @@ pub enum Action {
     CheckpointRaises(u8),
     /// The checkpoint takes the writer lock, appends its record, and lets it go.
     CheckpointAppends(u8),
-    /// The checkpoint takes the sync lock and begins its sync of the record.
+    /// The checkpoint takes the sync lock and begins its sync of the record, noting everything committed if the
+    /// protocol has it.
     SyncsRecord(u8),
+    /// The checkpoint takes the sync lock and begins its sync of the record alone, finding it cannot vouch for what
+    /// lies before it.
+    SyncsRecordAlone(u8),
     /// The checkpoint lets the sync lock go, done.
     CheckpointEnds(u8),
     /// The process dies.
@@ -358,6 +378,7 @@ impl Action {
             | Action::CheckpointRaises(who)
             | Action::CheckpointAppends(who)
             | Action::SyncsRecord(who)
+            | Action::SyncsRecordAlone(who)
             | Action::CheckpointEnds(who)
             | Action::Dies(who) => Some(who),
             Action::Completes(_) => None,
@@ -467,10 +488,13 @@ impl Parted for GroupSync {
                     Checkpoint::Appended => {
                         if !protocol.checkpoint_takes_the_sync_lock || system.sync.is_none() {
                             actions.push(Action::SyncsRecord(who));
+                            if protocol.the_record_notes && spent.unvouched < self.unvouched {
+                                actions.push(Action::SyncsRecordAlone(who));
+                            }
                         }
                     }
-                    Checkpoint::RecordDone => actions.push(Action::CheckpointEnds(who)),
-                    Checkpoint::Data | Checkpoint::Journal(_) | Checkpoint::Record => {}
+                    Checkpoint::RecordDone(_) => actions.push(Action::CheckpointEnds(who)),
+                    Checkpoint::Data | Checkpoint::Journal(_) | Checkpoint::Record(_) => {}
                 },
             }
             if process != Process::Dead && spent.deaths < self.deaths {
@@ -547,7 +571,9 @@ impl Parted for GroupSync {
                     Process::Checkpointing(Checkpoint::Journal(noted)) => {
                         Process::Checkpointing(Checkpoint::JournalDone(noted))
                     }
-                    Process::Checkpointing(Checkpoint::Record) => Process::Checkpointing(Checkpoint::RecordDone),
+                    Process::Checkpointing(Checkpoint::Record(noted)) => {
+                        Process::Checkpointing(Checkpoint::RecordDone(noted))
+                    }
                     Process::Dead => {
                         if !protocol.the_lock_after_a_dead_sync && noted.is_some() {
                             system.dead_sync_completed = true;
@@ -594,14 +620,19 @@ impl Parted for GroupSync {
             Action::CheckpointAppends(who) => {
                 system.processes[at(who)] = Process::Checkpointing(Checkpoint::Appended);
             }
-            Action::SyncsRecord(who) => {
+            Action::SyncsRecord(who) | Action::SyncsRecordAlone(who) => {
                 if protocol.checkpoint_takes_the_sync_lock {
                     system.sync = Some(who);
                 }
-                system.drive.push((who, None));
-                system.processes[at(who)] = Process::Checkpointing(Checkpoint::Record);
+                let notes = protocol.the_record_notes && matches!(action, Action::SyncsRecord(_));
+                let noted = notes.then_some(system.committed);
+                system.drive.push((who, noted));
+                system.processes[at(who)] = Process::Checkpointing(Checkpoint::Record(noted));
             }
             Action::CheckpointEnds(who) => {
+                if let Process::Checkpointing(Checkpoint::RecordDone(Some(noted))) = system.processes[at(who)] {
+                    system.durable = system.durable.max(noted);
+                }
                 system.let_go(who);
                 system.processes[at(who)] = Process::Idle;
             }
@@ -638,11 +669,13 @@ impl Parted for GroupSync {
                 ghost.idle_sync |= noted.is_some_and(|noted| noted <= before.durable);
                 ghost.two_in_flight |= after.drive.len() > 1;
             }
-            Action::SyncsData(_) | Action::SyncsJournal(_) | Action::SyncsRecord(_) => {
+            Action::SyncsData(_) | Action::SyncsJournal(_) | Action::SyncsRecord(_) | Action::SyncsRecordAlone(_) => {
                 ghost.two_in_flight |= after.drive.len() > 1;
             }
             Action::Completes(place) => {
-                let (_, noted) = before.drive[usize::from(place)];
+                let (of, noted) = before.drive[usize::from(place)];
+                let a_record =
+                    matches!(before.processes[usize::from(of)], Process::Checkpointing(Checkpoint::Record(_)));
                 for who in 0..PROCESSES {
                     let Some(commit) = after.processes[who].waits_for() else { continue };
                     match noted {
@@ -650,7 +683,7 @@ impl Parted for GroupSync {
                             ghost.short[who] += 1;
                             ghost.most_short = ghost.most_short.max(ghost.short[who]);
                         }
-                        Some(_) => {}
+                        Some(_) => ghost.answered_by_a_record |= a_record && commit > before.durable,
                         None => ghost.behind_a_checkpoint = true,
                     }
                 }
@@ -668,7 +701,7 @@ impl Parted for GroupSync {
         match action {
             Action::Commits(_) | Action::CommitsHolding(_) => spent.commits += 1,
             Action::Dies(_) => spent.deaths += 1,
-            Action::Unvouched(_) => spent.unvouched += 1,
+            Action::Unvouched(_) | Action::SyncsRecordAlone(_) => spent.unvouched += 1,
             Action::Checkpoints(_) => spent.checkpoints += 1,
             _ => {}
         }
@@ -801,6 +834,9 @@ mod tests {
                 state.ghost.let_go_for_the_writer
             })
             .sometimes("a waiter sees a checkpoint's own sync", |state| state.ghost.behind_a_checkpoint)
+            .sometimes("a waiter's commit is covered by a checkpoint's sync of its record", |state| {
+                state.ghost.answered_by_a_record
+            })
             .sometimes("a checkpoint syncs the data file while another process holds the writer lock", |state| {
                 let system = &state.system;
                 system.processes.iter().enumerate().any(|(who, process)| {
@@ -883,6 +919,20 @@ mod tests {
             with(protocol),
             "a waiter whose commit is durable is in no call it cannot leave",
         );
+    }
+
+    /// A record's sync that notes nothing covers no waiter's commit: its waiters wait behind it for nothing, and sync
+    /// again after. What the rule is for is reached by the design, and is not by the rule taken out.
+    #[test]
+    fn a_record_s_sync_that_notes_nothing_answers_no_waiter() {
+        let report = asked(&with(Protocol { the_record_notes: false, ..Protocol::DESIGN }))
+            .sometimes("a waiter's commit is covered by a checkpoint's sync of its record", |state| {
+                state.ghost.answered_by_a_record
+            })
+            .run();
+        let Finding::Unreached { properties } = &report.finding else { panic!("{report}") };
+        assert_eq!(properties, &["a waiter's commit is covered by a checkpoint's sync of its record"]);
+        eprintln!("group_sync: the record noting nothing: never covers a waiter, over {} states", report.states);
     }
 
     #[test]
