@@ -9,6 +9,7 @@
 mod helper;
 
 use std::ops::Bound;
+use std::time::Duration;
 
 use hardwood::{Db, Error, Ranges, Seq};
 use hardwood_exemplars::Place;
@@ -164,7 +165,7 @@ fn a_watch_runs_again_for_another_process_s_commits_that_changed_it_and_no_other
         let committed = other.next();
         assert!(committed.starts_with("committed"), "{put}: {committed}");
         // Heard, not looked for: the commit is published once the other process says so, and the wait ends.
-        db.wait_for_commit(eu.read_at).expect("it waits");
+        db.wait_for_commit(eu.read_at, Duration::MAX).expect("it waits");
         let moved = eu.after_a_commit(&db);
         ran += u64::from(moved);
         assert_eq!(moved, put.contains("/eu") && !put.starts_with("customers"), "{put}");

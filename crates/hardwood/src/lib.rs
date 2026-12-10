@@ -32,6 +32,7 @@ use std::fmt;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use hardwood_format::Malformed;
 use hardwood_format::file::{Database, Header};
@@ -1439,20 +1440,30 @@ impl Db {
         self.inner.hold.borrow().lock_file().committed()
     }
 
-    /// Sleep until a commit after `after` is published, by any process, and say the newest then.
+    /// Sleep until a commit after `after` is published, by any process, and say the newest then; or until `within`
+    /// has gone by, and say nothing, so that a thread blocked here looks up at least that often (to stop when its
+    /// database is closed, say). A commit there is is said however little time was given, none at all included.
     ///
     /// # Errors
     ///
     /// What the kernel refused, after recovering and attaching again.
-    pub fn wait_for_commit(&self, after: Seq) -> Result<Seq, Error> {
-        for _ in 0..AGAIN {
-            let waited = self.inner.hold.borrow_mut().wait_for(after);
+    pub fn wait_for_commit(&self, after: Seq, within: Duration) -> Result<Option<Seq>, Error> {
+        let until = Instant::now().checked_add(within);
+        let mut mended = 0;
+        loop {
+            // What is left is measured here only for a wait made again after a mend.
+            let waited = self.inner.hold.borrow_mut().wait_for(after, milliseconds_left(until, Instant::now()));
             match waited {
                 Ok(seq) => return Ok(seq),
-                Err(refused) => self.mend(&refused)?,
+                Err(refused) => {
+                    self.mend(&refused)?;
+                    mended += 1;
+                    if mended == AGAIN {
+                        return Err(Error::Poisoned);
+                    }
+                }
             }
         }
-        Err(Error::Poisoned)
     }
 
     /// The database outside a write, for staging.
@@ -1792,9 +1803,39 @@ impl Drop for Sealed {
     }
 }
 
+/// What is left of a wait that ends at `until`, as the kernel is given it: the system's clock, in whole milliseconds,
+/// which the kernel reads rounded down, so that its time can run out up to one sooner than this one's. What is left is
+/// rounded up and one more is given, so the kernel's never runs out first and it answers none only once the time has
+/// gone by here too: then a part of a millisecond is never a wait of none. Nothing once nothing is left, and the most
+/// there is for a wait with no end.
+fn milliseconds_left(until: Option<Instant>, now: Instant) -> u64 {
+    until.map_or(u64::MAX, |until| {
+        let left = until.saturating_duration_since(now);
+        match left.is_zero() {
+            true => 0,
+            false => u64::try_from(left.as_nanos().div_ceil(1_000_000)).map_or(u64::MAX, |n| n.saturating_add(1)),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is left of a wait is rounded up to the millisecond and given one more, never none while anything is left,
+    /// and none once the time has gone by.
+    #[test]
+    fn what_is_left_of_a_wait_is_rounded_up_and_one_more_and_none_once_it_has_gone_by() {
+        let now = Instant::now();
+        let after = |nanos: u64| Some(now + Duration::from_nanos(nanos));
+        assert_eq!(milliseconds_left(after(1), now), 2, "a nanosecond is a millisecond, and one more");
+        assert_eq!(milliseconds_left(after(999_999), now), 2);
+        assert_eq!(milliseconds_left(after(1_000_000), now), 2);
+        assert_eq!(milliseconds_left(after(1_000_001), now), 3);
+        assert_eq!(milliseconds_left(after(0), now), 0, "nothing left");
+        assert_eq!(milliseconds_left(Some(now), now + Duration::from_millis(5)), 0, "gone by");
+        assert_eq!(milliseconds_left(None, now), u64::MAX, "no end");
+    }
 
     /// What the kernel refuses, as a caller of the door is told it: each refusal it acts on by a variant of its own, a
     /// file the system refused by the kind of error, and the rest as what it was.
