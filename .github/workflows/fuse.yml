@@ -1,0 +1,83 @@
+name: fuse
+
+# Two openers of one database over LazyFS, a filesystem in user space that libfuse's high-level interface reaches by
+# names (#318). There a second name made by a link is a node of its own, whose lock nobody holds, and a process named
+# by a link was found gone by the next opener: no local filesystem tells a link from a rename, so this is the only
+# job that can. `crates/hardwood/examples/two_openers.rs` opens a second beside the first three times, and each must
+# find the other listed, keep its own name, and read and write after the other joined.
+#
+# Each night beside the nightly, on a dispatch, and on a pull request that changes what it reaches: the system crate,
+# the example, or this file. A file of its own, so that a change to it does not run the whole nightly.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/fuse.yml
+      - crates/sys/**
+      - crates/hardwood/examples/two_openers.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuse-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fuse:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # LazyFS at the commit elmdb's lossy filesystem job pins (read 2026-11-12).
+      LAZYFS_COMMIT: 3edad01aa936b81fed9bd64e47e725fc5ef6c977
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: LazyFS, built at its pinned commit
+        timeout-minutes: 15
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake libfuse3-dev libfuse3-3 fuse3
+          git clone https://github.com/dsrhaslab/lazyfs.git "$RUNNER_TEMP/lazyfs"
+          git -C "$RUNNER_TEMP/lazyfs" checkout --detach "$LAZYFS_COMMIT"
+          (cd "$RUNNER_TEMP/lazyfs/libs/libpcache" && ./build.sh)
+          (cd "$RUNNER_TEMP/lazyfs/lazyfs" && ./build.sh)
+      - name: The example, built before the filesystem is mounted
+        run: cargo build -p hardwood --example two_openers
+      - name: LazyFS mounted
+        run: |
+          mnt="$RUNNER_TEMP/lazyfs.mnt"
+          root="$RUNNER_TEMP/lazyfs.root"
+          mkdir -p "$mnt" "$root"
+          cat > "$RUNNER_TEMP/lazyfs.toml" <<CONFIG
+          [faults]
+          fifo_path="$RUNNER_TEMP/faults.fifo"
+          [cache]
+          apply_eviction=false
+          [cache.simple]
+          custom_size="1gb"
+          blocks_per_page=1
+          [filesystem]
+          log_all_operations=false
+          logfile=""
+          CONFIG
+          cd "$RUNNER_TEMP/lazyfs/lazyfs"
+          nohup ./scripts/mount-lazyfs.sh -c "$RUNNER_TEMP/lazyfs.toml" -m "$mnt" -r "$root" -f >> "$RUNNER_TEMP/lazyfs.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            if mountpoint -q "$mnt" && ls "$mnt" > /dev/null 2>&1; then
+              # The mount is LazyFS's, reached through FUSE, and not the runner's disk.
+              findmnt -n -o FSTYPE "$mnt" | grep -q fuse
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::LazyFS did not mount"
+          exit 1
+      - name: Two openers, each finding the other
+        run: ./target/debug/examples/two_openers "$RUNNER_TEMP/lazyfs.mnt"
+      - name: LazyFS's log
+        if: always()
+        run: tail -n 100 "$RUNNER_TEMP/lazyfs.log" || true
