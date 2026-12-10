@@ -358,3 +358,38 @@ fn a_commit_s_chain_goes_out_with_its_last_run_wherever_the_page_past_it_is_free
         );
     }
 }
+
+#[test]
+fn probe_chain_at_the_end() {
+    let row = |n: u64| format!("row/{n:08}").into_bytes();
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    for c in 0..40u64 {
+        db.begin().expect("no write is open");
+        for n in 0..500 {
+            db.put(b"s", &row(c * 500 + n), &[1; 100]).expect("open");
+            db.put(b"u", &row(c * 500 + n), &[2; 100]).expect("open");
+        }
+        db.commit().expect("it is committed");
+    }
+    db.begin().expect("no write is open");
+    db.drop_tree(b"s").expect("open");
+    db.commit().expect("it is committed");
+    for c in 0..12u64 {
+        let (chain, runs) = (db.chain_written(), db.runs_written());
+        let end = db.store().end();
+        db.begin().expect("no write is open");
+        (0..3_000 * (c % 3)).for_each(|n| _ = db.put(b"big", &row(c * 100_000 + n), &[3; 100]).expect("open"));
+        db.put(b"u", b"x", &[c as u8]).expect("open");
+        db.commit().expect("it is committed");
+        let (chain_now, runs_now) = (db.chain_written(), db.runs_written());
+        let free: u64 = db.space().free().map(|(_, n)| n).sum();
+        eprintln!(
+            "probe {c}: end {end}->{}, pages {}, chain pages {}, follows {}, added {}, free after {free}",
+            db.store().end(),
+            runs_now.0 - runs.0,
+            chain_now.2 - chain.2,
+            chain_now.1 - chain.1,
+            chain_now.3 - chain.3
+        );
+    }
+}
