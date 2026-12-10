@@ -839,6 +839,13 @@ pub struct Db<F: File> {
     /// How many bytes changes to leaves in memory have moved, and the most one has: [`Db::bytes_moved`].
     #[cfg(debug_assertions)]
     moved: (u64, u64),
+    /// In the crate's own tests, whether a leaf written of rows is laid under one byte less of prefix than its keys
+    /// share: a leaf the format reads and the writer never lays.
+    #[cfg(test)]
+    lay_otherwise: bool,
+    /// In the crate's own tests, how many leaves a write that holds leaves as bytes has loaded to change as rows.
+    #[cfg(test)]
+    changed_as_rows: u64,
 }
 
 /// What a build with debug assertions held the count of each commit's pages from its cuts to: the count of every
@@ -1180,6 +1187,10 @@ impl<F: File> Db<F> {
             by_rows: false,
             #[cfg(debug_assertions)]
             moved: (0, 0),
+            #[cfg(test)]
+            lay_otherwise: false,
+            #[cfg(test)]
+            changed_as_rows: 0,
         }
     }
 
@@ -2989,5 +3000,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A leaf the format reads and the writer never lays, one under less prefix than its keys share, is changed by a
+    /// write that holds leaves as bytes on the path of rows, and what the write comes to is what a reference holds:
+    /// over drawn commits of puts, puts over, deletes, a value longer than a cell and a range taken out, every key read
+    /// back as the reference has it and the file verifying. Only the leaves laid otherwise are loaded as rows, and
+    /// none written since is.
+    #[test]
+    fn a_leaf_laid_otherwise_is_changed_as_rows() {
+        let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
+        let key = |n: u64| alloc::format!("row/{n:03}").into_bytes();
+        let mut reference = BTreeMap::new();
+        db.lay_otherwise = true;
+        db.by_rows = true;
+        db.begin().expect("no write is open");
+        for n in 0..40 {
+            db.put(b"t", &key(n), &[n as u8; 20]).expect("it is put");
+            reference.insert(key(n), alloc::vec![n as u8; 20]);
+        }
+        db.commit().expect("it is committed");
+        (db.lay_otherwise, db.by_rows) = (false, false);
+        // The file holds a whole leaf of the rows that is not laid as the writer lays them.
+        let file = &db.store().file().0;
+        let otherwise = file
+            .chunks(4096)
+            .filter_map(|page| Leaf::whole(page).ok())
+            .filter(|leaf| !leaf.laid() && leaf.len() == 40 && leaf.prefix() == b"row/")
+            .count();
+        assert_eq!(otherwise, 1, "a leaf of the rows laid under less prefix than its keys share");
+        let mut draw = 0x2545_f491_4f6c_dd1d_u64;
+        let mut below = |below: u64| {
+            draw = draw.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (draw >> 33) % below
+        };
+        let mut loaded = 0;
+        for commit in 1..=30u64 {
+            db.begin().expect("no write is open");
+            for _ in 0..1 + below(20) {
+                let n = below(60);
+                match below(10) {
+                    0..5 => {
+                        let value = alloc::vec![commit as u8; 1 + below(40) as usize];
+                        db.put(b"t", &key(n), &value).expect("it is put");
+                        reference.insert(key(n), value);
+                    }
+                    5 => {
+                        let value = alloc::vec![commit as u8; 3_000];
+                        db.put(b"t", &key(n), &value).expect("it is put");
+                        reference.insert(key(n), value);
+                    }
+                    6..9 => {
+                        db.delete(b"t", &key(n)).expect("it is deleted");
+                        reference.remove(&key(n));
+                    }
+                    _ => {
+                        let range = (Bound::Included(key(n)), Bound::Excluded(key(n + below(8))));
+                        db.delete_range(b"t", &range).expect("it is taken out");
+                        reference.retain(|row, _| !range.contains(row));
+                    }
+                }
+            }
+            db.commit().expect("it is committed");
+            for n in 0..60 {
+                assert_eq!(db.get(At::Newest, b"t", &key(n)), Ok(reference.get(&key(n)).cloned()), "commit {commit}");
+            }
+            assert_eq!(db.verify(Seq::NONE), Ok(()), "commit {commit}");
+            if commit == 1 {
+                loaded = db.changed_as_rows;
+                assert!(loaded >= 1, "the leaf laid otherwise was not changed as rows");
+            }
+        }
+        assert_eq!(db.changed_as_rows, loaded, "a leaf written by the writer was changed as rows");
     }
 }

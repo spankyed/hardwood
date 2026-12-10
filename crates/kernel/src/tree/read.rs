@@ -125,6 +125,10 @@ impl<F: File> Db<F> {
             }
             (Kind::Leaf, 1) => {
                 let leaf = Leaf::open(&bytes)?;
+                #[cfg(test)]
+                if changing && !self.holds_rows() {
+                    self.changed_as_rows += 1;
+                }
                 let mut rows = Vec::with_capacity(leaf.len());
                 for cell in leaf.cells() {
                     let cell = cell?;

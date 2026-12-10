@@ -423,6 +423,8 @@ impl<F: File> Db<F> {
                 }
                 continue;
             }
+            #[cfg(test)]
+            let prefix = if self.lay_otherwise { prefix.saturating_sub(1) } else { prefix };
             let mut page = vec![0; size];
             let (mut count, mut hash, mut summary) = (0, 0u128, Summary::NONE);
             let checksum = {
