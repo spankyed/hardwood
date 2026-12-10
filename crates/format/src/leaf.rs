@@ -702,6 +702,29 @@ impl<'p> Changing<'p> {
         Ok(())
     }
 
+    /// Say where the rest of the `nth` cell's key lies: `rest`, over what the cell has for it now, which is to be a key
+    /// that goes on elsewhere. The spill lies right after the bytes of the key the cell holds, and is of one length
+    /// whatever it says, so nothing else of the leaf changes.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused::NotACell`] if the cell's key does not go on elsewhere, or `rest` is not one a cell may hold for it: a
+    /// key's rest has no head, and is not in the file's first page. The leaf is then as it was.
+    pub fn place_key(&mut self, nth: usize, rest: Spill) -> Result<(), Refused> {
+        assert!(nth < self.cells, "a cell of the leaf");
+        let cell = self.leaf_cell(nth);
+        let limits = Limits::of(self.page.len());
+        let here = cell.key.here.len();
+        if cell.key.rest.is_none()
+            || !limits.takes(&Cell { key: Part { here: cell.key.here, rest: Some(rest) }, ..cell })
+        {
+            return Err(Refused::NotACell);
+        }
+        let at = self.begins(nth) + CELL + here;
+        rest.write(&mut self.page[at..at + Spill::BYTES]);
+        Ok(())
+    }
+
     /// Give the page its header, under `stamp`, and its checksum taken by `sum`, as [`Writer::finish_by`] does.
     pub fn finish_by(self, stamp: Seq, sum: impl Fn(u32, &[u8]) -> u32) -> u32 {
         let header = page::Header { kind: Kind::Leaf, entries: self.cells as u16, stamp };

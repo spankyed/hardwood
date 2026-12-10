@@ -304,3 +304,47 @@ fn a_value_placed_is_the_writer_s_bytes_with_where_it_lies() {
     assert_eq!(changing.place_value(1, spill(limits.value as u64, false)), Err(Refused::NotACell), "a cell holds it");
     assert_eq!(page, before);
 }
+
+/// Where a key's rest lies placed where a cell said it would, the cell's stand-in spill written over: the cell then
+/// says that spill, and no other byte of the page changes. A cell whose key it holds whole is refused, and so is a
+/// spill no key's rest may be, with a head or in the file's first page; the page is then as it was.
+#[test]
+fn a_key_s_rest_placed_is_said_where_the_cell_said_its_stand_in() {
+    let size = 512;
+    let long = [b"key:b".as_slice(), &[b'r'; 100]].concat();
+    let rows = vec![
+        (b"key:a".to_vec(), Value::Here(1, 3)),
+        (long, Value::Here(4, 5)),
+        (b"key:c".to_vec(), Value::There(900, false)),
+    ];
+    let mut page = laid(&rows, size).expect("they fit");
+    let before = page.clone();
+    let stand_in = Leaf::open(&before).expect("it is laid").cell(1).expect("a cell").key.rest.expect("it goes on");
+    let placed =
+        Spill { len: stand_in.len, page: PageNumber::new(4242).expect("within 48 bits"), hash: [6; 16], head: false };
+    let mut changing = Changing::new(&mut page).expect("it is laid");
+    changing.place_key(1, placed).expect("its key goes on elsewhere");
+    changing.finish(STAMP);
+    let leaf = Leaf::open(&page).expect("it is still a leaf");
+    assert_eq!(leaf.cell(1).expect("a cell").key.rest, Some(placed));
+    for nth in [0, 2] {
+        assert_eq!(leaf.cell(nth), Leaf::open(&before).expect("it is laid").cell(nth), "cell {nth}");
+    }
+    // Past the page's header, whose checksum is the page's, what changed is one spill's bytes at most.
+    let changed: Vec<usize> = (16..size).filter(|at| page[*at] != before[*at]).collect();
+    assert!(
+        changed.first().zip(changed.last()).is_some_and(|(first, last)| last - first < Spill::BYTES),
+        "{changed:?}"
+    );
+    let before = page.clone();
+    let mut changing = Changing::new(&mut page).expect("it is laid");
+    assert_eq!(changing.place_key(0, placed), Err(Refused::NotACell), "its key is whole");
+    assert_eq!(
+        changing.place_key(1, Spill { head: true, ..placed }),
+        Err(Refused::NotACell),
+        "a key's rest has no head"
+    );
+    let first = Spill { page: PageNumber::new(0).expect("within 48 bits"), ..placed };
+    assert_eq!(changing.place_key(1, first), Err(Refused::NotACell), "the file's first page");
+    assert_eq!(page, before);
+}

@@ -241,7 +241,13 @@ impl<F: File> Db<F> {
                 }
             }
             Node::Page(child) => drop(had.kept.insert(child.page.get())),
-            Node::Laid(..) => self.reached(&node.clone().by_rows(), level, seq, had, live)?,
+            // Its rows, and the rests of its long keys left where they lie: carried on as a value left where it lies.
+            Node::Laid(laid, _) => {
+                for rest in laid.rests_lying() {
+                    self.carry(&rest, had, live)?;
+                }
+                self.reached(&node.clone().by_rows(), level, seq, had, live)?;
+            }
             Node::Leaf(rows, from) => {
                 had.read.extend(from.pages.iter().map(|page| page.get()));
                 for (_, value) in rows.iter() {
@@ -495,13 +501,18 @@ impl<F: File> Db<F> {
         if buffer.len() == 0 {
             return Ok(Vec::new());
         }
-        debug_assert!(buffer.names_what_it_holds(), "a value held beside a leaf is named by one cell of it");
-        let mut placed = Vec::new();
-        for (nth, value) in buffer.waiting() {
+        debug_assert!(buffer.names_what_it_holds(), "what is held beside a leaf is named by its cells");
+        // Placed cell by cell, a key's rest before its value, as the path of rows places them.
+        let (mut keys, mut placed) = (Vec::new(), Vec::new());
+        for (nth, rest, value) in buffer.waiting() {
+            if let Some(rest) = rest {
+                keys.push((nth, self.spill(rest)?));
+            }
             let spill = match value {
-                Value::Here(bytes) => self.spill(bytes)?,
-                Value::Grown(grown) => self.write_grown(grown, seq)?,
-                Value::There(_) => unreachable!("a value that lies elsewhere has its place"),
+                None => continue,
+                Some(Value::Here(bytes)) => self.spill(bytes)?,
+                Some(Value::Grown(grown)) => self.write_grown(grown, seq)?,
+                Some(Value::There(_)) => unreachable!("a value that lies elsewhere has its place"),
             };
             placed.push((nth, spill));
         }
@@ -513,20 +524,37 @@ impl<F: File> Db<F> {
             return Ok(vec![(fence.to_vec(), Self::counted(self.place(1)?, seq))]);
         }
         let (page, checksum, rows) = if self.plan.counting {
-            buffer.with_placed(&placed, seq, hardwood_format::hash::crc32c)
+            buffer.with_placed(&keys, &placed, seq, hardwood_format::hash::crc32c)
         } else {
             let file = self.store.file();
-            buffer.with_placed(&placed, seq, |before, input| file.crc32c(before, input))
+            buffer.with_placed(&keys, &placed, seq, |before, input| file.crc32c(before, input))
         };
         if cfg!(debug_assertions) {
             let size = self.store.page_size();
             let cuts = leaf_cuts(rows.len(), |at| &rows[at], size, last);
             assert_eq!(cuts, [(0, rows.len(), buffer.leaf().prefix().len())], "a leaf held as bytes is a page of rows");
-            let again = Buffer::lay(&rows, size).map(|again| again.written(seq, hardwood_format::hash::crc32c).0);
-            assert_eq!(again.as_deref(), Some(&page[..]), "the writer's bytes, with the values where they were placed");
+            // Each long key's rest is where it was placed or where it lay, of its length and hash: none stands in.
             let leaf = Leaf::open(&page).expect("it was laid");
-            for (nth, spill) in &placed {
-                assert_eq!(leaf.cell(*nth).ok().and_then(|cell| cell.value.rest), Some(*spill), "a stand-in written");
+            let ends = leaf.prefix().len() + Limits::of(size).key;
+            let mut kept = BTreeMap::new();
+            for (nth, (key, _)) in rows.iter().enumerate() {
+                let rest = leaf.cell(nth).expect("a cell").key.rest;
+                assert_eq!(rest.is_some(), key.len() > ends, "a key goes on elsewhere where it is long");
+                if let Some(rest) = rest {
+                    // A count places everything in page one, and sums nothing.
+                    if !self.plan.counting {
+                        assert!(!laid::stands_in(&rest), "a stand-in written for a key's rest");
+                        assert_eq!((rest.len, rest.hash), (key[ends..].len() as u64, Blake3::of(&key[ends..])));
+                    }
+                    kept.insert(key.clone(), (ends, rest));
+                }
+            }
+            let again = Buffer::lay_keeping(&rows, size, &kept)
+                .map(|again| again.written(seq, hardwood_format::hash::crc32c).0);
+            assert_eq!(again.as_deref(), Some(&page[..]), "the writer's bytes, with the values where they were placed");
+            for (nth, spill) in keys.iter().chain(&placed) {
+                let cell = leaf.cell(*nth).expect("a cell");
+                assert!([cell.key.rest, cell.value.rest].contains(&Some(*spill)), "a stand-in written");
             }
         }
         debug_assert_eq!(page::checksum(&page), Ok(checksum), "a page is sealed with its sum");

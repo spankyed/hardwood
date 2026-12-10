@@ -89,7 +89,7 @@ use crate::store::{self, Access, Kept, Store};
 use crate::system::File;
 use crate::tracked::Ranges;
 use cuts::{branch_cuts, leaf_cuts};
-use laid::{Buffer, Laid, Made};
+use laid::{Buffer, Laid};
 pub use load::{LOAD_EXTENT, Load};
 
 /// Bytes: a key, a value or a tree's name.

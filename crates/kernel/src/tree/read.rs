@@ -97,27 +97,41 @@ impl<F: File> Db<F> {
         self.load_as(child, level, false)
     }
 
-    /// [`Db::load`], of a node a write is to change: a leaf laid as the writer lays it, with no key that goes on
-    /// elsewhere, is held as its page's bytes (W5), after just what its rows are held to.
+    /// [`Db::load`], of a node a write is to change: a leaf laid as the writer lays it is held as its page's bytes
+    /// (W5), with the rests of its long keys read and each held to its hash, after just what its rows are held to.
     pub(super) fn load_as(&mut self, child: &Child, level: u8, changing: bool) -> Result<Node, Error> {
         let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
         match (page::Header::read(&bytes)?.kind, level) {
-            (Kind::Leaf, 1) if changing && !self.holds_rows() && Buffer::of(Rc::clone(&bytes)).is_some() => {
-                let laid = Buffer::of(bytes).expect("it was just looked at");
-                let leaf = laid.leaf();
+            (Kind::Leaf, 1) if changing && !self.holds_rows() && Leaf::open(&bytes).is_ok_and(|leaf| leaf.laid()) => {
+                let leaf = Leaf::open(&bytes)?;
                 let size = self.store.page_size() as u64;
+                let mut rests: BTreeMap<[u8; 16], Bytes> = BTreeMap::new();
                 for nth in 0..leaf.len() {
                     let cell = leaf.cell(nth)?;
                     if let Some(rest) = cell.value.rest {
                         self.store.holds(rest.page, if rest.head { size } else { rest.len })?;
                     }
-                    // Keys out of order are a page no writer writes: every key begins with the prefix, so the parts
-                    // here are in the order the keys are.
-                    if nth > 0 && leaf.cell(nth - 1)?.key.here >= cell.key.here {
-                        return Err(Error::NotTheTree(Malformed::Reserved));
+                    if let Some(rest) = cell.key.rest.filter(|rest| !rests.contains_key(&rest.hash)) {
+                        let bytes = self.spilled(&rest)?;
+                        rests.insert(rest.hash, bytes);
+                    }
+                    // Keys out of order are a page no writer writes: every key begins with the prefix, so what follows
+                    // it, here and where it goes on, is in the order the keys are.
+                    if nth > 0 {
+                        fn after<'a>(
+                            cell: &Cell<'a>,
+                            rests: &'a BTreeMap<[u8; 16], Bytes>,
+                        ) -> impl Iterator<Item = &'a u8> {
+                            let rest = cell.key.rest.map_or(&[][..], |rest| &rests[&rest.hash][..]);
+                            cell.key.here.iter().chain(rest)
+                        }
+                        if after(&leaf.cell(nth - 1)?, &rests).cmp(after(&cell, &rests)) != Ordering::Less {
+                            return Err(Error::NotTheTree(Malformed::Reserved));
+                        }
                     }
                 }
-                self.brought += laid.page().len();
+                self.brought += bytes.len() + rests.values().map(Vec::len).sum::<usize>();
+                let laid = Buffer::of(Rc::clone(&bytes), rests);
                 if let Some(write) = self.write.as_mut().filter(|write| write.seq == child.stamp) {
                     write.loaded.insert(child.page.get(), laid.spills().collect());
                 }
