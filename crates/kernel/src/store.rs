@@ -140,6 +140,9 @@ const NOTHING: Belief = (0, Seq::NONE);
 /// How many pages' beliefs are made at once, the first time one of them is summed.
 const RUN: usize = 64;
 
+/// A run of pages: what is believed of each, and a bit for each whose structure was held as it is believed.
+type Run = ([Belief; RUN], u64);
+
 /// How many pages the file grows by when it has no room.
 pub const GROWS_BY: u64 = 64;
 
@@ -183,12 +186,16 @@ pub struct Store<F: File> {
     next: Cell<u64>,
     /// What was summed whole of each page, by runs of [`RUN`] pages, a run made when one of its pages is first
     /// summed: a store that believes nothing has eight bytes for each run, and one that believes a page sixteen more.
-    believed: RefCell<Vec<Option<Box<[Belief; RUN]>>>>,
+    /// With each run, a bit for each of its pages: whether the page, as it was summed, has been held to its structure
+    /// since ([`Store::structure_held`]).
+    believed: RefCell<Vec<Option<Box<Run>>>>,
     /// Whether the store is one a hold's readers share: it poisons nothing, and its end follows the file.
     reading: bool,
     poisoned: AtomicBool,
     /// How many pages have been copied out of the file: a read that found the page kept in memory is not one.
     read: AtomicU64,
+    /// How many pages have been held to their structure: a read that found it held already is not one.
+    held: AtomicU64,
     /// Whether the store is kept quiet: [`Store::quiet`].
     #[cfg(debug_assertions)]
     quiet: Arc<AtomicBool>,
@@ -321,6 +328,7 @@ impl<F: File> Store<F> {
             reading: false,
             poisoned: AtomicBool::new(false),
             read: AtomicU64::new(0),
+            held: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             quiet: Arc::new(AtomicBool::new(false)),
         }
@@ -412,7 +420,7 @@ impl<F: File> Store<F> {
     fn belief(&self, number: u64) -> Belief {
         let believed = self.believed.borrow();
         let run = believed.get(number as usize / RUN).and_then(Option::as_ref);
-        run.map_or(NOTHING, |run| run[number as usize % RUN])
+        run.map_or(NOTHING, |run| run.0[number as usize % RUN])
     }
 
     fn believe(&self, number: u64, belief: Belief) {
@@ -424,7 +432,38 @@ impl<F: File> Store<F> {
         if believed.len() <= at {
             believed.resize_with(at + 1, || None);
         }
-        believed[at].get_or_insert_with(|| Box::new([NOTHING; RUN]))[number as usize % RUN] = belief;
+        // What was held of its structure was held of the bytes believed before, and goes with them.
+        let run = believed[at].get_or_insert_with(|| Box::new(([NOTHING; RUN], 0)));
+        run.0[number as usize % RUN] = belief;
+        run.1 &= !(1 << (number as usize % RUN));
+    }
+
+    /// Whether the page summed whole as `expected` has been held to its structure since
+    /// ([`Store::hold_structure`]): then the pass over its every cell that holds it so is not made again, for as
+    /// long as that is what is believed of the page. It is as a sum spared: said of the bytes that were summed.
+    #[must_use]
+    pub fn structure_held(&self, page: PageNumber, expected: Expected) -> bool {
+        let number = page.get();
+        let believed = self.believed.borrow();
+        let run = believed.get(number as usize / RUN).and_then(Option::as_ref);
+        run.is_some_and(|run| {
+            let nth = number as usize % RUN;
+            run.0[nth] == expected && run.1 & (1 << nth) != 0
+        })
+    }
+
+    /// Say the page summed whole as `expected` was held to its structure, by whoever reads it as what it is: a
+    /// tree its leaf or its branch. Nothing is said of a page believed to be anything else, or of which nothing is.
+    pub fn hold_structure(&self, page: PageNumber, expected: Expected) {
+        let number = page.get();
+        let mut believed = self.believed.borrow_mut();
+        if let Some(run) = believed.get_mut(number as usize / RUN).and_then(Option::as_mut) {
+            let nth = number as usize % RUN;
+            if run.0[nth] == expected {
+                run.1 |= 1 << nth;
+                self.held.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Believe no page: each is held to its checksum again the next time it is read from the file. It is for a
@@ -504,6 +543,13 @@ impl<F: File> Store<F> {
     #[must_use]
     pub fn pages_read(&self) -> u64 {
         self.read.load(Ordering::Relaxed)
+    }
+
+    /// How many times a page has been held to its structure since the store was opened
+    /// ([`Store::hold_structure`]): once for each page as it is believed, however often it is searched.
+    #[must_use]
+    pub fn structures_held(&self) -> u64 {
+        self.held.load(Ordering::Relaxed)
     }
 
     /// Give out `pages` pages one after another, and say which is the first. Nothing is written.

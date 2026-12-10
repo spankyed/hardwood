@@ -1320,6 +1320,48 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
+    /// Begin a write that is only ever held in memory, as of commit `seq`: one a store that is read and not written
+    /// may have, since it is never committed, and never spilled, however much it holds. It is how an open that
+    /// writes nothing holds what the journal has past its checkpoint (`docs/design.md`, Read-only media), and it is
+    /// read at [`At::Writing`]. What it is given is held to what the commit after it says by its content hash, and
+    /// not written: one that would ask for a page of the file, a value staged or a spill, is refused as the store
+    /// refuses a write ([`Error::Reading`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WriteOpen`] if a write is open.
+    pub fn begin_in_memory(&mut self, seq: Seq) -> Result<(), Error> {
+        if self.write.is_some() {
+            return Err(Error::WriteOpen);
+        }
+        self.bound = usize::MAX;
+        self.write = Some(Write {
+            seq,
+            trees: BTreeMap::new(),
+            done: Vec::new(),
+            marks: Vec::new(),
+            spilled: Vec::new(),
+            read: Vec::new(),
+            passed: Vec::new(),
+            taken: Vec::new(),
+            latest: BTreeMap::new(),
+            loaded: BTreeMap::new(),
+        });
+        Ok(())
+    }
+
+    /// Go on with the write held in memory as of the commit after it, `seq`: what it is given from here is that
+    /// commit's.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWrite`] if no write is open.
+    pub fn go_on_as(&mut self, seq: Seq) -> Result<(), Error> {
+        let write = self.write.as_mut().ok_or(Error::NoWrite)?;
+        write.seq = seq;
+        Ok(())
+    }
+
     /// The sequence number of a commit: what the write that is open is to be committed as, asked of it.
     ///
     /// # Errors
