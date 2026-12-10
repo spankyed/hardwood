@@ -14,6 +14,13 @@
 //!   leaves small is what a join would cut back: its commits past the path are at most 10 of 1,000. The old rule
 //!   joins those again at each commit that meets one, so its rate is above its rate on the tree as built.
 //!
+//! Read at 09bd025 (run 48439665669): the first three held; the fourth did not. Halved, the new rule wrote past the
+//! path in 1, 62 and 54 commits of 1,000, and its tree had fewer pages than the old rule's, not more. So, written
+//! before the second run: if what the new rule writes past the path on the halved tree is a rebalance made once, the
+//! same 1,000 commits again write past the path in none of them by the new rule, and 1,000 commits of keys not met
+//! yet write past it about as often as the first 1,000 did. The old rule, which joins a pair the write cuts back
+//! again each time it meets one, writes past it in the repeat about as often as in the first.
+//!
 //! Run by hand: `cargo run --release -p hardwood-checks --example w8_reading`.
 
 use std::cell::Cell;
@@ -192,16 +199,28 @@ fn tree_pages(db: &mut Db<Counting>, round: u64, key_len: usize, live: impl Fn(u
 /// Over `SETTLED` one-key commits of keys that are there: the path's pages, how many commits wrote other tree pages,
 /// and how many pages past the path they wrote in all.
 fn settled(db: &mut Db<Counting>, key_len: usize, live: impl Fn(u64) -> u64 + Copy) -> (usize, u64, usize) {
+    settled_from(db, key_len, live, 0)
+}
+
+/// As [`settled`], its commits' keys taken from round `from` on.
+fn settled_from(
+    db: &mut Db<Counting>,
+    key_len: usize,
+    live: impl Fn(u64) -> u64 + Copy,
+    from: u64,
+) -> (usize, u64, usize) {
     db.forget();
     forget_log(db);
     db.get(At::Newest, TREE, &key(live(COUNT / 2), key_len)).expect("it is read").expect("it is there");
     let path = moved(db, Call::CopyOut).0;
-    for round in 0..=MORE {
-        tree_pages(db, round, key_len, live);
+    if from == 0 {
+        for round in 0..=MORE {
+            tree_pages(db, round, key_len, live);
+        }
     }
     let (mut commits, mut pages) = (0, 0);
     for round in 0..SETTLED {
-        let tree = tree_pages(db, MORE + 1 + round, key_len, live);
+        let tree = tree_pages(db, from + MORE + 1 + round, key_len, live);
         if tree != path {
             commits += 1;
             pages += tree.abs_diff(path);
@@ -220,6 +239,7 @@ fn main() {
         "| key | rule | as built: height, leaves, branches | settled: path, past the path, pages | halved: height, leaves, branches | settled: path, past the path, pages |"
     );
     println!("| --- | --- | --- | --- | --- | --- |");
+    let mut again_lines = Vec::new();
     for key_len in KEY_LENGTHS {
         for old in [true, false] {
             let mut db = made(key_len, old);
@@ -229,7 +249,14 @@ fn main() {
             let half = shape(&mut db, key_len);
             // Only odd keys are left: a key numbered n is read as the odd one at or after it.
             let half_settled = settled(&mut db, key_len, |n| (n | 1) % COUNT);
+            // The same keys again, and then keys not met yet.
+            let again = settled_from(&mut db, key_len, |n| (n | 1) % COUNT, 0);
+            let fresh = settled_from(&mut db, key_len, |n| (n | 1) % COUNT, 100_000);
             let rule = if old { "old" } else { "new" };
+            again_lines.push(format!(
+                "| {key_len} | {rule} | {}, {} | {}, {} | {}, {} |",
+                half_settled.1, half_settled.2, again.1, again.2, fresh.1, fresh.2
+            ));
             println!(
                 "| {key_len} | {rule} | {}, {}, {} | {}, {}, {} | {}, {}, {} | {}, {}, {} |",
                 built.0,
@@ -246,5 +273,15 @@ fn main() {
                 half_settled.2
             );
         }
+    }
+    println!();
+    println!(
+        "Halved, {SETTLED} one-key commits past the path (commits, pages): the first, the same keys again, and keys not met yet."
+    );
+    println!();
+    println!("| key | rule | first | the same again | not met yet |");
+    println!("| --- | --- | --- | --- | --- |");
+    for line in again_lines {
+        println!("{line}");
     }
 }
