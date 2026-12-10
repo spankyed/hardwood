@@ -573,9 +573,6 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
 - **Every row of a leaf written is hashed again.** A leaf's content hash is a sum of its rows' lifts, and a leaf
   written again lifts every row, changed or not: about 1,090 rows a step for 43 changed. Carried with each node in
   memory, it would take only what a put or a delete changed. Stage 5, the second half of W3 (`docs/track.md`).
-- **A write lists the directory when it begins.** A writer's look asks the system which processes there are
-  (`System::others`), which the real system answers by listing the database's directory, the journal's segments
-  with it: what beginning a write costs grows with the journal ([track.md](track.md), W4).
 - **What a commit stops using is found by walking the commit before again**, along every page the write read
   (`left`), where the write could note each page as it replaces it ([track.md](track.md), W6).
 - **The catalog's pages are not joined.** Its entries are of one size and a tree made or dropped is rare, so

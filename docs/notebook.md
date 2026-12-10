@@ -381,6 +381,16 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   run let a follower's stop at `&&` made `||` live: a follower would stop at any page with its commit's stamp. No
   case had a page of that stamp that was not the one it had; one made again after a recovery went back past it,
   and one written again elsewhere, now kill it.
+- **2026-12-10, the kernel's writer. A file a writer keeps a view of, and the check that read an add as a
+  recovery.** W4 lets a writer keep another process's blocks of slots while the membership word stands, where
+  before it had them only for one look. The measurer, reading it, found what that does on Windows: a file with a
+  view cannot be removed, the removal that forgets a gone process is refused, quietly as a tidy's is, and the
+  writer, listing again for the add that came with it, finds the file there and keeps its view, so the file is
+  never removed while that writer lives. A forgotten file that cannot be removed is now renamed to a name the
+  listing does not read, and a test on the three systems holds the listing to it. The reviewer found the
+  second on CI: the check of who recovers took a process's first set word as its recovery beginning, and the
+  add an opener makes when it forgets a gone process was reported as one. An add is now a call of its own to the
+  check, and a mutant of the look that recovers with others there still fails the check by its own words.
 
 ## What was believed and was wrong
 
@@ -483,6 +493,20 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   model, `journal.rs`, holds it already, broken by a sync that lies. So the rule left this model's protocol, and the
   reader may now open on the one before at any read. A rule whose test passes with it taken away is either held
   elsewhere or not a rule.
+- **2026-12-09. A block made at attach looked free, and cost each later look 32 turns a process.** W4 first made
+  a process's first block of reader slots as it attached, so that one add served both the file and the block. In
+  the simulation every load of shared memory is a turn, and a look reads every slot of a block. So each process
+  that attached and died without reading added 32 turns to every later look, where it had added none. Six tests
+  that kill a checkpointer at a call seven further on each round never reached their record, and looped with no
+  bound. The first block is made by the first read again, added for as every block is; a process that never reads
+  has nothing to look at, and adds nothing as it attaches. The loop has a bound of 256 rounds, where 41 is the most
+  seen, and under the old placement it fails with what it means instead of running on.
+- **2026-12-09. The rule the model breaks alone is stronger than the kernel needs.** The model has a reader add
+  to the word before it marks its slot, and a reader that marks first loses its snapshot there. In the kernel a
+  reader reads the root the root word names once its slot holds, never older than what it holds. So a writer that
+  misses its slot before that load reuses only what is older than the root it reads, and an add moved to just
+  after the swap broke no assertion that is about a snapshot. An add moved past the load of the root does, and that
+  is the plant the tests hold. The kernel keeps the add before the mark, as the model has it.
 - **2026-12-10, the kernel's writer. A run's length, written before it was read.** W3 writes a commit's pages one
   call a run. Before the reading, the figure written was a run of at least 8 pages over the sim's drive of 80
   commits. It was 7.9: 12,201 pages in 1,545 runs, 3,513 writes against 14,169 a page at a time. How long a run

@@ -392,6 +392,12 @@ impl Directory {
 fn tidy(dir: &Path, me: u64) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let name = entry?.file_name();
+        // A forgotten process's file that could not be removed when it was forgotten: nobody's, removed once nothing
+        // keeps a view of it.
+        if name.to_str().and_then(|name| name.strip_prefix("own-")?.strip_suffix(".gone")).is_some() {
+            tidied(&dir.join(&name))?;
+            continue;
+        }
         let Some(number) = name
             .to_str()
             .and_then(|name| name.strip_prefix("own-")?.strip_suffix(".new").map(str::to_owned))
@@ -427,6 +433,11 @@ fn tidied(path: &Path) -> io::Result<()> {
 
 fn own(number: u64) -> String {
     format!("own-{number:016x}")
+}
+
+/// What a forgotten process's own file is called where it could not be removed yet: a name `others` does not list.
+fn gone(number: u64) -> String {
+    format!("own-{number:016x}.gone")
 }
 
 /// What a process's own file is called until its lock is held: a name `others` does not list.
@@ -568,7 +579,23 @@ impl System for Directory {
     }
 
     fn forget(&mut self, other: u64) -> Result<(), Fault> {
-        tidied(&self.path(&own(other))).map_err(|error| fault(&error))
+        let path = self.path(&own(other));
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                // Not removable yet: on Windows, while a writer elsewhere keeps a view of its slots. Given a name
+                // `others` does not list, so that the writer, listing again, lets it go, and a later tidy removes it.
+                match fs::rename(&path, self.path(&gone(other))) {
+                    Err(error)
+                        if !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
+                    {
+                        Err(fault(&error))
+                    }
+                    _ => Ok(()),
+                }
+            }
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(fault(&error)),
+            _ => Ok(()),
+        }
     }
 
     fn lock(&mut self, which: Lock, how: How, wait: bool) -> Result<bool, Fault> {
