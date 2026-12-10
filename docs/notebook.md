@@ -549,6 +549,9 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   listing where Windows refused to remove it while a writer kept a view of its slots. The throwaway that took the
   rename out was green on Windows: NTFS there removes a file another process maps, its name at once, and the
   forget test held a view the whole time. So the rename answered a refusal no run made. It stays, for a file system
-  that refuses, and is now reached by a refusal made on purpose: a read-only attribute, which Windows refuses to
-  remove for permission. The plant that takes the rename out was read red on the Windows leg of this branch's first
-  head before the second put it back.
+  that refuses, and is now reached by a refusal made on purpose: a read-only attribute. The first try at that was
+  wrong twice. `std::fs::remove_file` ignores the attribute on this toolchain, so the test's own setup, which asked
+  std's remove to be refused, failed before the forget was called; and the plant was read red by that same failure,
+  so it said nothing of the rename (the reviewer, reading af291c3). The forget and the tidy now remove through sys's
+  own remove, std's but keeping the attribute, and the test says the refusal by what follows the forget, not by
+  asking std. A plant is read red only at an assertion after the call it plants in.
