@@ -179,6 +179,35 @@ fn an_open_after_a_clean_close_says_nothing_whatever_came_before() {
     }
 }
 
+/// After an open that said it restored, a write far shorter than the transaction the dead writer left cut, a clean
+/// close, and every process dying or the power going, the next open says nothing (#204): what lay past the short
+/// write's record, of the long one cut, is not found again as a write cut short.
+#[test]
+fn an_open_after_a_restore_a_shorter_write_and_a_clean_close_says_nothing() {
+    for synced in [false, true] {
+        let mut shorter = 0;
+        'calls: for call in 0.. {
+            for power in [None, Some(call), Some(call + 1000)] {
+                let Some((machine, _, _, mut opened)) = opened_after_a_death(call, synced) else { break 'calls };
+                let Some(was) = opened.restored() else { continue 'calls };
+                let wrote = put(&mut opened, 9);
+                opened.close(false);
+                drop(opened);
+                match power {
+                    Some(seed) => machine.restart(seed),
+                    None => all_die(&machine),
+                }
+                let again = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
+                let said =
+                    format!("synced {synced}, dying at call {call}, restored {was:?}, wrote {wrote:?}, then {power:?}");
+                assert_eq!(again.restored(), None, "{said}");
+                shorter += 1;
+            }
+        }
+        assert!(shorter > 3, "synced {synced}: {shorter}");
+    }
+}
+
 /// A writer whose transaction of several records is refused at each of its calls to the journal in turn gives it up
 /// and zeros what it wrote; and an open after every process died says nothing, nothing having been cut short.
 #[test]

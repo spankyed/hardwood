@@ -419,3 +419,110 @@ fn a_chain_said_in_no_pages_or_in_part_of_one_is_refused() {
     assert_eq!(adopted(&[(3, &bytes)], 3, size + 1), REFUSED, "a page and a byte");
     assert_eq!(adopted(&[(3, &bytes)], 3, 2 * size - 1), REFUSED, "a byte short of two pages");
 }
+
+/// A follower that read a commit stops reading a chain back only at the very page it has, by page, checksum and stamp
+/// together, and never at another page of that commit's stamp. A commit written in two pages, read; then a chain where
+/// its newer page is another with its stamp, other extents and a right checksum of its own, as a commit numbered again
+/// after a recovery leaves: the follower reads that chain whole, as one that has nothing does, and comes to what it
+/// says. Stopped at the page of the same stamp, it would apply only what is after it to what it had, and keep extents
+/// the chain no longer says.
+#[test]
+fn a_follower_stops_only_at_the_page_it_has_and_not_at_another_of_its_stamp() {
+    let at = |page: u64, checksum: u32, stamp: Seq| Before {
+        page: PageNumber::new(page).expect("not zero"),
+        checksum,
+        stamp,
+    };
+    let (n, after) = (Seq::new(1, 2), Seq::new(1, 3));
+    let change = |free: &'static [(u64, u64)]| Change { end: 12, free_in: free, ..Change::default() };
+    // Commit n, in two pages: 3, then 4.
+    let (first, first_sum) = page(n, None, &change(&[(5, 1)]));
+    let (had, _) = page(n, Some(at(3, first_sum, n)), &change(&[(7, 1)]));
+    // Its newer page made again at 5, and the commit after it at 6.
+    let (again, again_sum) = page(n, Some(at(3, first_sum, n)), &change(&[(9, 1)]));
+    let (next, _) = page(after, Some(at(5, again_sum, n)), &change(&[(2, 1)]));
+    let size = u64::from(PAGE);
+    let spill = |newest: u64, pages: u64, bytes: &[u8]| Spill {
+        len: pages * size,
+        page: PageNumber::new(newest).expect("not zero"),
+        hash: Blake3::of(bytes),
+        head: false,
+    };
+    let mut follower = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
+    for (page, bytes) in [(3, &first), (4, &had), (5, &again), (6, &next)] {
+        follower.store_mut().file_mut().write(page * size, bytes).expect("it is written");
+    }
+    follower.adopt_space(spill(4, 2, &had)).expect("commit n's chain");
+    assert_eq!(followers(&follower).1, vec![(5, 1), (7, 1)]);
+    let before = follower.store().file().asked(Call::CopyOut).0;
+    follower.adopt_space(spill(6, 3, &next)).expect("the chain after it");
+    assert_eq!(follower.store().file().asked(Call::CopyOut).0 - before, 3, "the chain is read whole");
+    assert_eq!(followers(&follower).1, vec![(2, 1), (5, 1), (9, 1)], "what the chain says, and not what was had");
+}
+
+/// A writer commits n and a follower reads its space; a recovery goes back past n, and commit n is made again with
+/// other work, as a commit that was not yet durable is. The follower reads the new chain back whole, by its pages, and
+/// has the new writer's space: the newest page of the new n has n's stamp and is not the page it has, so it does not
+/// stop there. Stopped at the first page of n's stamp, it would read nothing and keep the space of the n that is gone.
+#[test]
+fn a_follower_of_a_commit_a_recovery_went_back_past_reads_the_chain_of_the_one_made_again_whole() {
+    let mut writer = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
+    for c in 0..3 {
+        writer.begin().expect("no write is open");
+        work(&mut writer, c);
+        writer.commit().expect("it is committed");
+    }
+    // The file as the commit before n left it, which a recovery goes back to.
+    let back = writer.store().file().bytes().to_vec();
+    let seq = writer.seq(At::Newest).expect("it is there");
+    let root = writer.root(At::Newest).expect("it is there").map(|root| (root.child, root.height));
+    let space = writer.space_of(At::Newest).expect("it is there");
+    writer.begin().expect("no write is open");
+    let n = writer.seq(At::Writing).expect("a write is open");
+    work(&mut writer, 3);
+    writer.commit().expect("it is committed");
+    let mut follower = Db::open(file_of(writer.store().file().bytes())).expect("it opens");
+    let had = writer.space_of(At::Newest).expect("it is there").expect("a commit says what the space is");
+    assert_eq!(follower.adopt_space(had), Ok(()));
+    assert_eq!(followers(&follower), writers(&writer), "the follower has n");
+    // Gone back past n, n is made again, with other work.
+    let mut again = Db::open(file_of(&back)).expect("it opens");
+    again.follow(seq, root, space).expect("it follows");
+    again.begin_as(n).expect("no write is open");
+    work(&mut again, 7);
+    again.commit().expect("it is committed");
+    assert_eq!(again.seq(At::Newest), Ok(n), "made again as n");
+    assert_ne!(writers(&again), writers(&writer), "the n made again says another space");
+    let spill = again.space_of(At::Newest).expect("it is there").expect("a commit says what the space is");
+    share(&mut follower, again.store().file().bytes());
+    assert_eq!(follower.adopt_space(spill), Ok(()));
+    assert_eq!(follower.store().file().asked(Call::CopyOut).0, stamps(&again).len(), "the new chain is read whole");
+    assert_eq!(followers(&follower), writers(&again), "the follower has the n made again");
+}
+
+/// The pages of a commit's chain are found in a few rounds of the 64 it is given, however many pages its change takes:
+/// a round takes the pages the change needs, and those change what is free by an extent each at most, a few bytes of
+/// a page of the chain. A tree in thousands of leaves, then a row deleted from every other leaf, so that each leaf
+/// written again leaves its old page waiting between two in use: thousands of extents, said in tens of pages. Every
+/// commit takes two rounds at least: one takes its pages, and the next finds them enough.
+#[test]
+fn a_change_said_in_many_pages_of_the_chain_finds_its_pages_in_a_few_rounds() {
+    let mut db = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
+    let row = |n: u64| format!("row/{n:07}").into_bytes();
+    db.begin().expect("no write is open");
+    (0..200_000).for_each(|n| _ = db.put(b"t", &row(n), &[7; 100]).expect("a write is open"));
+    db.commit().expect("it is committed");
+    db.begin().expect("no write is open");
+    let seq = db.seq(At::Writing).expect("a write is open");
+    (0..200_000).step_by(70).for_each(|n| _ = db.delete(b"t", &row(n)).expect("a write is open"));
+    db.commit().expect("it is committed");
+    let pages = stamps(&db).iter().filter(|stamp| **stamp == seq).count();
+    let waiting = db.space().queued().count();
+    eprintln!(
+        "followed: a change of {waiting} waiting extents, in {pages} pages of the chain, found in {} rounds",
+        db.rounds()
+    );
+    assert!(waiting > 2_000 && pages > 10, "{waiting} waiting extents in {pages} pages");
+    // Found in two, and in three at most: the 64 a commit is given leave a margin of twenty times.
+    assert!((2..=3).contains(&db.rounds()), "{} rounds", db.rounds());
+}

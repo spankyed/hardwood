@@ -298,7 +298,10 @@ impl Lossy {
     /// any more, it goes on from the cursor the database has. Say how many times it was refused.
     fn catch_up(&mut self, at: &str) -> u32 {
         let mut refused = 0;
+        let mut looked = 0;
         loop {
+            assert!(looked < LOOKS, "{at}: read on {LOOKS} times and not at the newest");
+            looked += 1;
             self.hold.catch_up().unwrap_or_else(|failed| panic!("{at}: {failed:?}"));
             let Some(changes) = self.hold.changes(self.read_to).expect("the journal is read") else {
                 panic!("{at}: told it is behind, in a journal nothing trimmed")
@@ -334,6 +337,10 @@ impl Lossy {
         }
     }
 }
+
+/// The most times a consumer reads on before it is at the newest, and not for ever if reading never ends: each time
+/// it is refused (at most 8) or goes on past at least one commit, and the most any catch-up here takes is 4.
+const LOOKS: u32 = 64;
 
 /// Whether a commit's ranges name a key put into `t`, which only the writer does.
 fn writes(changed: &Ranges) -> bool {

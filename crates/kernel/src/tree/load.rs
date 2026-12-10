@@ -97,6 +97,28 @@ impl Load {
         }
     }
 
+    /// How many bytes it keeps in memory, to the byte: what it has asked the allocator for and not given back, every
+    /// vector counted by its capacity. That is the rows of the leaf it is filling, the last key of the leaf before, what
+    /// each leaf it wrote is to its parent, and the extents it filled. What each leaf is to its parent is kept until
+    /// the load is done and its branches are written, so this grows with the leaves: about a hundred and forty bytes
+    /// a leaf kept, and as much again at most of room the list has grown to and not filled; and by sixteen bytes an
+    /// extent it filled.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        let row = |(key, value): &Row| {
+            key.capacity()
+                + match value {
+                    Value::Here(bytes) => bytes.capacity(),
+                    Value::There(_) | Value::Grown(_) => 0,
+                }
+        };
+        let rows = self.rows.capacity() * size_of::<Row>() + self.rows.iter().map(row).sum::<usize>();
+        let leaves = self.leaves.capacity() * size_of::<(Bytes, Under)>()
+            + self.leaves.iter().map(|(key, _)| key.capacity()).sum::<usize>();
+        let before = self.before.as_ref().map_or(0, Vec::capacity);
+        rows + leaves + before + self.filled.capacity() * size_of::<Extent>()
+    }
+
     /// How many pages it has filled of all it was given.
     #[must_use]
     pub fn pages(&self) -> u64 {
@@ -225,10 +247,12 @@ impl<F: File> Db<F> {
             return Ok(None);
         }
         let (stamp, layout, leaves) = (load.stamp, load.layout, core::mem::take(&mut load.leaves));
+        // Each level is written from the one below it, the leaves read where they are and not copied: a load keeps
+        // what each leaf is to its parent and nothing more.
         let branches = |db: &mut Self| {
-            let (mut top, mut height) = (leaves.clone(), 1u8);
-            while top.len() > 1 {
-                top = db.write_branches(&top, stamp, layout, true)?;
+            let (mut top, mut height): (Option<Vec<(Bytes, Under)>>, u8) = (None, 1);
+            while top.as_ref().map_or(leaves.len(), Vec::len) > 1 {
+                top = Some(db.write_branches(top.as_deref().unwrap_or(&leaves), stamp, layout, true)?);
                 height = height.checked_add(1).ok_or(Error::TooDeep)?;
             }
             Ok((top, height))
@@ -237,14 +261,17 @@ impl<F: File> Db<F> {
             .pages_written(&branches)
             .and_then(|pages| self.room(load, pages))
             .and_then(|()| self.filled(load, branches));
-        let (mut top, height) = match written {
+        let (top, height) = match written {
             Ok(written) => written,
             Err(refused) => {
                 load.leaves = leaves;
                 return Err(refused);
             }
         };
-        let (_, root) = top.pop().expect("a tree with a leaf has a root");
+        let root = match top {
+            Some(mut top) => top.pop().expect("a level written has a branch").1,
+            None => leaves.into_iter().next_back().expect("a tree with a leaf has a root").1,
+        };
         let mut extents = Vec::new();
         for (first, pages) in load.extents() {
             extents.extend_from_slice(&Extents::one(PageNumber::new(first).ok_or(Malformed::Reserved)?, pages));
