@@ -9,6 +9,8 @@ use hardwood_sim::machine::Process;
 /// A call the hook is told of.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Call {
+    /// The data file was opened.
+    Data,
     /// The segments were listed.
     Listed,
     /// A segment was opened, or found gone.
@@ -38,7 +40,9 @@ impl System for Hooked<'_> {
     type Shared = <Process as System>::Shared;
 
     fn data(&mut self) -> Result<Self::File, Fault> {
-        self.process.data()
+        let opened = self.process.data();
+        self.at(Call::Data);
+        opened
     }
 
     fn segments(&self) -> Result<Vec<u64>, Fault> {

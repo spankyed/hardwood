@@ -601,7 +601,7 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   journal gives a root from the file: the target then has a second arm, a `Db` opened over such bytes and asked
   every read.
 
-- **A reader opens the data file again and starts with nothing in memory.** Each `Hold::read` takes a descriptor and a tree of its own, and finds a free slot by looking at each of its process's slots in turn. Stage 5, where reads are measured. What a process's readers share is the map: each open of the data file finds the one its process has of it (Decisions, the map), so a reader reserves nothing and faults in nothing another has read; its descriptor and its fstat are its own.
+- **A reader maps the lock file again and starts with nothing in memory.** A hold's readers share one store, opened by the first read of an attachment (design.md, Readers; track.md, R1), so a second snapshot opens no data file, and what one reader summed another is spared where its parent names it. Each `Hold::read` still maps the lock file and finds a free slot by looking at each of its process's slots in turn, so `cost.snapshot-opens-nothing` is not held: that is R4's. Stage 5, where reads are measured.
 - **The tree as first written is right before it is fast.** A point read searches each page on its path in its
   bytes and copies out only the value it finds (Decisions, a page searched in its bytes). A scan, a count, a rank
   and a write still turn each page into rows in memory, every key put together from the page's prefix and every
