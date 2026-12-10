@@ -208,6 +208,23 @@ fn accounted(db: &Db<Sim>, holds: &BTreeMap<u64, u64>, said: &str) -> BTreeMap<u
     newest
 }
 
+/// The most times running the system is let refuse a call before the test fails, and not for ever if a change makes
+/// every call refused. The refusals are drawn by seed, and the most any seed here draws running is 3.
+const TRIES: u32 = 64;
+
+/// Commit nothing until all that was dropped has been read: each commit reads some of it, so it is done in no
+/// more commits than the file has pages, where a commit that read none would go on for ever.
+fn read_through(db: &mut Db<Sim>) {
+    let most = db.store().end();
+    let mut commits = 0;
+    while db.dropped().count() > 0 {
+        assert!(commits < most, "{commits} commits read what was dropped and it is not all read");
+        db.begin().expect("no write is open");
+        db.commit().expect("it is committed");
+        commits += 1;
+    }
+}
+
 fn refused(error: &Error) -> bool {
     matches!(error, Error::Store(store::Error::System(Fault::Io(_) | Fault::Full)))
 }
@@ -218,12 +235,13 @@ fn asked<T>(
     refusals: &mut u32,
     mut ask: impl FnMut(&mut Db<Sim>) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    loop {
+    for _ in 0..TRIES {
         match ask(db) {
             Err(error) if refused(&error) => *refusals += 1,
             answered => return answered,
         }
     }
+    panic!("the system refused a call {TRIES} times running")
 }
 
 /// What is read of the trees at `at` is what the map has.
@@ -253,6 +271,7 @@ fn every_page_is_accounted_for_after_every_commit_and_no_held_commit_loses_one()
         let mut refusals = 0;
         let mut tries = 0;
         let mut db = loop {
+            assert!(tries < u64::from(TRIES), "seed {seed}: making the database was refused {TRIES} times running");
             let file =
                 if refusing { Sim::refusing(Refusing::every_call(seed + 1000 * tries, 300)) } else { Sim::new() };
             match Db::create(file, PAGE as u32, WHICH) {
@@ -523,7 +542,9 @@ fn a_tree_dropped_whole_is_freed_a_few_pages_a_commit() {
     db.commit().expect("it is committed");
     let holds = BTreeMap::from([(handle, 1)]);
     let mut commits = 0;
+    let most = db.store().end();
     while db.dropped().count() > 0 {
+        assert!(commits < most, "{commits} commits read what was dropped and it is not all read");
         accounted(&db, &holds, "dropped and held");
         db.begin().expect("no write is open");
         db.commit().expect("it is committed");
@@ -554,10 +575,7 @@ fn a_tree_dropped_whole_is_freed_a_few_pages_a_commit() {
         assert_eq!(db.commit(), Ok(db.newest()), "a commit of nothing reads only what was dropped, and is made");
         assert_eq!((db.put_off(), db.dropped().count()), (1, waiting), "the read was put off, and nothing read");
         accounted(&db, &BTreeMap::new(), "a read put off");
-        while db.dropped().count() > 0 {
-            db.begin().expect("no write is open");
-            db.commit().expect("it is committed");
-        }
+        read_through(&mut db);
         assert_eq!(db.put_off(), 1);
         accounted(&db, &BTreeMap::new(), "read after all");
     }
@@ -626,10 +644,7 @@ fn a_page_that_gives_way_is_accounted_for_whoever_wrote_it() {
         assert_eq!(reached(&db, At::Newest, said).len(), 2, "{said}");
         assert_eq!(db.count(At::Held(handle), b"t", &(Bound::Unbounded, Bound::Unbounded)), Ok(15_002), "{said}");
         db.let_go(handle).expect("it is held");
-        while db.dropped().count() > 0 {
-            db.begin().expect("no write is open");
-            db.commit().expect("it is committed");
-        }
+        read_through(&mut db);
         accounted(&db, &BTreeMap::new(), said);
         // Nothing waits but what the newest commit stopped using, which the next commit frees.
         let newest = u64::from_le_bytes(db.seq(At::Newest).expect("it is there").to_bytes());
