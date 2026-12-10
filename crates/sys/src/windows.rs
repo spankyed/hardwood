@@ -159,9 +159,15 @@ pub(crate) fn same(file: &File, path: &Path) -> io::Result<bool> {
 /// removed. A link on NTFS is a name of the same file, which a lock taken on any open of it holds.
 /// [`io::ErrorKind::AlreadyExists`] if `to` is there, with nothing renamed. (On Unix a rename moves a node that a link
 /// would not keep (#318); here a file open without sharing deletion could not be renamed, and the link is what was.)
+///
+/// Once the link is made the name is this file's, whatever the remove that follows is answered: a remove refused
+/// leaves the file a second name, `.new`, that nobody lists and that is held by this process's lock, and the first
+/// opener to find that lock free tidies it (`tidy`). Refusing then would leave the name taken by this process's own
+/// file, and every later ask of its own lock refused.
 pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::hard_link(from, to)?;
-    std::fs::remove_file(from)
+    let _ = std::fs::remove_file(from);
+    Ok(())
 }
 
 /// Flush the directory's own entries, where the file system allows a directory to be flushed: on NTFS a file made or
