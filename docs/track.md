@@ -961,6 +961,14 @@ Nothing holds how many syncs that is. The kernel's tests count a sync in one pla
    committed since, would answer each commit in under two syncs and the four at about four times the rate.
    That is across processes, which (1)'s counts in one process do not show. It is put to (1) as a count of its
    own: 4 processes each committing and waiting, syncs made against commits answered.
+
+   **Read four times that day, and the record is the last.** The machine was never quiet (the system's storage
+   scan and index, then the others' checks), and the reading did not move with it: alone 4.07, 3.97, 3.97 and
+   3.96 ms at loads of 10.7, 19.8, 11.8 and 5.2 against LMDB's 8.97, 8.04, 7.99 and 7.99; from 4 at once
+   16.03, 15.99, 12.97 and 14.01 ms against 30.96, 33.09, 31.99 and 31.99, and 236, 228, 293 and 277 commits a
+   second against 124, 116, 123 and 124. So it is the disk's reading: alone it is settled at 4 ms, half of
+   LMDB's, and from 4 it is 13 to 16 ms and a sync a commit each time. The code read is f7a3670's; the
+   record's commit is this branch's, which changes no code.
 3. **The durable number, read.** The lock file keeps it in one word, and the door answers only whether one
    commit is durable (`Db::durable(seq)`). elmdb's worker gets the number today by asking of the newest commit
    after its round, which is enough. A read of the word itself is built when elmdb files it, and is then a row
