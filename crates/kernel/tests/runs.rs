@@ -89,7 +89,16 @@ fn a_commits_pages_are_written_in_a_call_for_each_run_and_the_file_is_as_if_writ
 /// such commits free is the pages they wrote again, here and there, so no free extent holds a commit's pages, and the
 /// largest first are of three to seven pages. The bound of four holds and is kept. The other is placement's to meet,
 /// not this count's, and is not asserted: a run taken where one is free before single pages (`docs/track.md`).
-const STEP_RUNS_AT_MOST: u64 = 4;
+///
+/// Read again with W3b (2026-12-10), the commit's own runs counted apart from its chain's: the same 11.8 pages in 3.3
+/// runs, nine in ten in four or fewer, and one commit of the thousand in five. The chain is now taken from the page
+/// past a commit's last where that is free, which is the head of a free extent a later commit's pages would have
+/// had whole; with the chain placed as before, the most is four again. What a step asks the system fell all the
+/// same: 5,102 calls over the thousand commits, its chain's with its own, to 4,882, nine in ten in eleven or fewer
+/// to ten, the most twelve either way. Calls are what a run costs, so the bound on a commit's own runs is five, and
+/// its calls are held to the twelve read before W3b.
+const STEP_RUNS_AT_MOST: u64 = 5;
+const STEP_CALLS_AT_MOST: u64 = 12;
 
 #[test]
 fn a_commit_of_a_handful_of_rows_on_space_broken_up_by_use_is_written_in_a_call_or_two() {
@@ -116,7 +125,7 @@ fn a_commit_of_a_handful_of_rows_on_space_broken_up_by_use_is_written_in_a_call_
     };
     (0..1_000).for_each(|_| step(&mut db, &mut draw));
     // A thousand steps more, each read for its pages and runs.
-    let mut runs: Vec<(u64, u64)> = Vec::new();
+    let (mut runs, mut calls): (Vec<(u64, u64)>, Vec<u64>) = (Vec::new(), Vec::new());
     for _ in 0..1_000 {
         let (before, chain_before) = (db.runs_written(), db.chain_written());
         step(&mut db, &mut draw);
@@ -124,7 +133,15 @@ fn a_commit_of_a_handful_of_rows_on_space_broken_up_by_use_is_written_in_a_call_
         // The commit's own pages and runs, the chain's taken off: what the chain costs is W3b's count, below.
         let chain = (chain_after.2 - chain_before.2, chain_after.3 - chain_before.3);
         runs.push((after.0 - before.0 - chain.0, after.1 - before.1 - chain.1));
+        calls.push(after.1 - before.1);
     }
+    calls.sort_unstable();
+    eprintln!(
+        "step calls, the chain's with the commit's: {} over 1,000 commits, nine in ten in {} or fewer, the most {}",
+        calls.iter().sum::<u64>(),
+        calls[899],
+        calls[999]
+    );
     let mut by_runs: Vec<u64> = runs.iter().map(|(_, runs)| *runs).collect();
     by_runs.sort_unstable();
     let (pages, all): (u64, u64) = runs.iter().fold((0, 0), |(p, r), (pages, runs)| (p + pages, r + runs));
@@ -135,6 +152,7 @@ fn a_commit_of_a_handful_of_rows_on_space_broken_up_by_use_is_written_in_a_call_
         pages / 1_000
     );
     assert!(most <= STEP_RUNS_AT_MOST, "the most, {most} runs");
+    assert!(calls[999] <= STEP_CALLS_AT_MOST, "the most, {} calls", calls[999]);
 }
 
 /// The figure expected before it was read, for the same step on a database fresh from its making: a hundred thousand
@@ -161,15 +179,17 @@ fn a_commit_of_a_handful_of_rows_on_a_database_fresh_from_its_making_is_written_
     }
     let mut runs: Vec<(u64, u64)> = Vec::new();
     for _ in 0..1_000 {
-        let before = db.runs_written();
+        let (before, chain_before) = (db.runs_written(), db.chain_written());
         db.begin().expect("no write is open");
         for _ in 0..5 {
             let n = draw.below(100_000);
             db.put(b"t", &row(n), &vec![n as u8; 60 + draw.below(120) as usize]).expect("a write is open");
         }
         db.commit().expect("it is committed");
-        let after = db.runs_written();
-        runs.push((after.0 - before.0, after.1 - before.1));
+        let (after, chain_after) = (db.runs_written(), db.chain_written());
+        // The commit's own pages and runs, the chain's taken off, as the step's above.
+        let chain = (chain_after.2 - chain_before.2, chain_after.3 - chain_before.3);
+        runs.push((after.0 - before.0 - chain.0, after.1 - before.1 - chain.1));
     }
     let mut by_runs: Vec<u64> = runs.iter().map(|(_, runs)| *runs).collect();
     by_runs.sort_unstable();
@@ -275,7 +295,7 @@ fn each_page_a_commit_writes_is_summed_once_by_the_file() {
 /// chain added to them, and whether the chain lay whole from the page past the commit's last on.
 fn chained(db: &mut Db<Sim>, draw: &mut Draw) -> (u64, u64, u64, bool) {
     let row = |n: u64| format!("row/{n:08}").into_bytes();
-    let (runs, chain) = (db.runs_written(), db.chain_written());
+    let (runs, chain, writes) = (db.runs_written(), db.chain_written(), db.store().file().asked(Call::Write).0);
     db.begin().expect("no write is open");
     for _ in 0..5 {
         let n = draw.below(100_000);
@@ -284,6 +304,9 @@ fn chained(db: &mut Db<Sim>, draw: &mut Draw) -> (u64, u64, u64, bool) {
     db.commit().expect("it is committed");
     let (runs_now, chain_now) = (db.runs_written(), db.chain_written());
     assert_eq!(chain_now.0 - chain.0, 1, "a commit writes a chain");
+    // The runs counted are the calls the file was asked, the chain's among them.
+    let asked = (db.store().file().asked(Call::Write).0 - writes) as u64;
+    assert_eq!(asked, runs_now.1 - runs.1, "a commit asks the file a call for each run it counts");
     let added = chain_now.3 - chain.3;
     (runs_now.1 - runs.1 - added, chain_now.2 - chain.2, added, chain_now.1 - chain.1 == 1)
 }
@@ -293,6 +316,12 @@ fn chained(db: &mut Db<Sim>, draw: &mut Draw) -> (u64, u64, u64, bool) {
 /// use, where a commit's last page lies in an extent it did not fill, one commit in three; on a database fresh from
 /// its making, whose steps take and free single pages, one in ten or fewer. Wherever it does, the chain adds no call
 /// to the commit's own; wherever it does not, a call for each of its pages at most.
+///
+/// Read (2026-12-10): on the broken-up space, 191 commits of the thousand, their 1,777 chain pages adding 1,552 calls
+/// where each was a call of its own before; on the fresh database, 342, its 1,000 adding 658. Fewer than expected on
+/// the first and more on the second; why is not read here. Neither is asserted: where the page past is free is the
+/// space's. What is asserted is that wherever it is, the chain costs no call, and that the chain's pages cost fewer
+/// calls than they are, counted as the file is asked them.
 #[test]
 fn a_commit_s_chain_goes_out_with_its_last_run_wherever_the_page_past_it_is_free() {
     let row = |n: u64| format!("row/{n:08}").into_bytes();
@@ -321,6 +350,7 @@ fn a_commit_s_chain_goes_out_with_its_last_run_wherever_the_page_past_it_is_free
             past += u64::from(at_the_page_past);
             (runs, pages, added) = (runs + own, pages + chain, added + calls);
         }
+        assert!(added < pages, "{pages} pages of the chain cost {added} calls");
         let space = if broken_up { "broken up" } else { "fresh" };
         eprintln!(
             "chain, {space}: {past} of 1,000 commits at the page past their last; {pages} chain pages added {added} \
