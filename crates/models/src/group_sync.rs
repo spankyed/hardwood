@@ -25,10 +25,12 @@
 //!   finds it needs the writer lock lets the sync lock go, takes the writer lock, and tries the sync lock again
 //!   under it: so nobody holding the sync lock waits for the writer lock, and the two are never waited for in both
 //!   orders.
-//! - **A checkpoint takes the sync lock**, under the writer lock it holds, and syncs the data file and then the
-//!   journal under it: its syncs are in flight one at a time with everybody's. Its journal sync notes everything
-//!   committed, since nobody commits while it holds the writer lock; its sync of the data file covers no commit,
-//!   and a waiter behind it waits for it beside the syncs of the journal it is counted in.
+//! - **A checkpoint takes the sync lock** as a waiter does, holding no writer lock, so that commits go on while the
+//!   data file syncs, and syncs the data file and then the journal under it: its syncs are in flight one at a time
+//!   with everybody's. Its journal sync notes everything committed as it begins, as any does, and raises the durable
+//!   number. It lets the sync lock go, appends its record under the writer lock alone, and takes the sync lock again
+//!   to sync the record. Its syncs of the data file and of its record are its own: a waiter behind one waits for it
+//!   beside the syncs of the journal it is counted in.
 //!
 //! The drive here completes the syncs in it in any order: nothing here rests on a drive taking them one after
 //! another, though that is what makes several in flight cost each waiter a sync for each one ahead of it. A sync
@@ -87,8 +89,8 @@ impl Protocol {
         checkpoint_takes_the_sync_lock: true,
     };
 
-    /// What was built before D3b: every process that waits syncs for itself, and a checkpoint under the writer lock
-    /// alone, there being no sync lock.
+    /// What was built before D3b: every process that waits syncs for itself, and so does a checkpoint, there being
+    /// no sync lock.
     pub const BEFORE: Protocol =
         Protocol { one_sync_at_a_time: false, checkpoint_takes_the_sync_lock: false, ..Protocol::DESIGN };
 }
@@ -111,9 +113,9 @@ pub struct GroupSync {
 /// Where a checkpoint is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Checkpoint {
-    /// Holding the writer lock, trying the sync lock.
+    /// Trying the sync lock.
     Wants,
-    /// Holding both.
+    /// Holding the sync lock.
     Locked,
     /// Its sync of the data file is in the drive.
     Data,
@@ -123,6 +125,14 @@ pub enum Checkpoint {
     Journal(u8),
     /// Its sync of the journal, which noted this, has returned.
     JournalDone(u8),
+    /// The durable number raised and the sync lock let go, waiting for the writer lock to append its record.
+    Appending,
+    /// Its record appended and the writer lock let go, trying the sync lock to sync it.
+    Appended,
+    /// Its sync of the record is in the drive.
+    Record,
+    /// Its sync of the record has returned.
+    RecordDone,
 }
 
 /// Where a process is.
@@ -242,7 +252,7 @@ pub struct Ghost {
     pub died_syncing: u8,
     /// A holder of the sync lock let it go to take the writer lock.
     pub let_go_for_the_writer: bool,
-    /// A waiter saw a checkpoint's sync of the data file complete.
+    /// A waiter saw a checkpoint's own sync complete, of the data file or of its record.
     pub behind_a_checkpoint: bool,
 }
 
@@ -287,7 +297,7 @@ pub enum Action {
     Completes(u8),
     /// The process raises the durable number to what its sync noted, lets the lock go, and is answered.
     Raises(u8),
-    /// The process takes the writer lock to checkpoint.
+    /// The process begins a checkpoint.
     Checkpoints(u8),
     /// The checkpoint takes the sync lock.
     CheckpointTakes(u8),
@@ -295,7 +305,13 @@ pub enum Action {
     SyncsData(u8),
     /// The checkpoint begins its sync of the journal.
     SyncsJournal(u8),
-    /// The checkpoint raises the durable number and lets both locks go.
+    /// The checkpoint raises the durable number and lets the sync lock go.
+    CheckpointRaises(u8),
+    /// The checkpoint takes the writer lock, appends its record, and lets it go.
+    CheckpointAppends(u8),
+    /// The checkpoint takes the sync lock and begins its sync of the record.
+    SyncsRecord(u8),
+    /// The checkpoint lets the sync lock go, done.
     CheckpointEnds(u8),
     /// The process dies.
     Dies(u8),
@@ -320,6 +336,9 @@ impl Action {
             | Action::CheckpointTakes(who)
             | Action::SyncsData(who)
             | Action::SyncsJournal(who)
+            | Action::CheckpointRaises(who)
+            | Action::CheckpointAppends(who)
+            | Action::SyncsRecord(who)
             | Action::CheckpointEnds(who)
             | Action::Dies(who) => Some(who),
             Action::Completes(_) => None,
@@ -367,7 +386,7 @@ impl Parted for GroupSync {
                         actions.push(Action::Commits(who));
                         actions.push(Action::CommitsHolding(who));
                     }
-                    if system.writer.is_none() && spent.checkpoints < self.checkpoints {
+                    if spent.checkpoints < self.checkpoints {
                         actions.push(Action::Checkpoints(who));
                     }
                 }
@@ -418,8 +437,19 @@ impl Parted for GroupSync {
                     }
                     Checkpoint::Locked => actions.push(Action::SyncsData(who)),
                     Checkpoint::DataDone => actions.push(Action::SyncsJournal(who)),
-                    Checkpoint::JournalDone(_) => actions.push(Action::CheckpointEnds(who)),
-                    Checkpoint::Data | Checkpoint::Journal(_) => {}
+                    Checkpoint::JournalDone(_) => actions.push(Action::CheckpointRaises(who)),
+                    Checkpoint::Appending => {
+                        if system.writer.is_none() {
+                            actions.push(Action::CheckpointAppends(who));
+                        }
+                    }
+                    Checkpoint::Appended => {
+                        if !protocol.checkpoint_takes_the_sync_lock || system.sync.is_none() {
+                            actions.push(Action::SyncsRecord(who));
+                        }
+                    }
+                    Checkpoint::RecordDone => actions.push(Action::CheckpointEnds(who)),
+                    Checkpoint::Data | Checkpoint::Journal(_) | Checkpoint::Record => {}
                 },
             }
             if process != Process::Dead && spent.deaths < self.deaths {
@@ -491,6 +521,7 @@ impl Parted for GroupSync {
                     Process::Checkpointing(Checkpoint::Journal(noted)) => {
                         Process::Checkpointing(Checkpoint::JournalDone(noted))
                     }
+                    Process::Checkpointing(Checkpoint::Record) => Process::Checkpointing(Checkpoint::RecordDone),
                     Process::Dead => {
                         if !protocol.the_lock_after_a_dead_sync && noted.is_some() {
                             system.dead_sync_completed = true;
@@ -509,7 +540,6 @@ impl Parted for GroupSync {
                 system.processes[at(who)] = Process::Idle;
             }
             Action::Checkpoints(who) => {
-                system.writer = Some(who);
                 system.processes[at(who)] = Process::Checkpointing(Checkpoint::Wants);
             }
             Action::CheckpointTakes(who) => {
@@ -527,11 +557,25 @@ impl Parted for GroupSync {
                 system.drive.push((who, Some(noted)));
                 system.processes[at(who)] = Process::Checkpointing(Checkpoint::Journal(noted));
             }
-            Action::CheckpointEnds(who) => {
+            Action::CheckpointRaises(who) => {
                 let Process::Checkpointing(Checkpoint::JournalDone(noted)) = system.processes[at(who)] else {
                     unreachable!("its syncs returned")
                 };
                 system.durable = system.durable.max(noted);
+                system.let_go(who);
+                system.processes[at(who)] = Process::Checkpointing(Checkpoint::Appending);
+            }
+            Action::CheckpointAppends(who) => {
+                system.processes[at(who)] = Process::Checkpointing(Checkpoint::Appended);
+            }
+            Action::SyncsRecord(who) => {
+                if protocol.checkpoint_takes_the_sync_lock {
+                    system.sync = Some(who);
+                }
+                system.drive.push((who, None));
+                system.processes[at(who)] = Process::Checkpointing(Checkpoint::Record);
+            }
+            Action::CheckpointEnds(who) => {
                 system.let_go(who);
                 system.processes[at(who)] = Process::Idle;
             }
@@ -568,7 +612,9 @@ impl Parted for GroupSync {
                 ghost.idle_sync |= noted.is_some_and(|noted| noted <= before.durable);
                 ghost.two_in_flight |= after.drive.len() > 1;
             }
-            Action::SyncsData(_) | Action::SyncsJournal(_) => ghost.two_in_flight |= after.drive.len() > 1,
+            Action::SyncsData(_) | Action::SyncsJournal(_) | Action::SyncsRecord(_) => {
+                ghost.two_in_flight |= after.drive.len() > 1;
+            }
             Action::Completes(place) => {
                 let (_, noted) = before.drive[usize::from(place)];
                 for who in 0..PROCESSES {
@@ -728,7 +774,14 @@ mod tests {
             .sometimes("a holder of the sync lock lets it go for the writer lock", |state| {
                 state.ghost.let_go_for_the_writer
             })
-            .sometimes("a waiter sees a checkpoint's sync of the data file", |state| state.ghost.behind_a_checkpoint)
+            .sometimes("a waiter sees a checkpoint's own sync", |state| state.ghost.behind_a_checkpoint)
+            .sometimes("a checkpoint syncs the data file while another process holds the writer lock", |state| {
+                let system = &state.system;
+                system.processes.iter().enumerate().any(|(who, process)| {
+                    *process == Process::Checkpointing(Checkpoint::Data)
+                        && system.writer.is_some_and(|writer| usize::from(writer) != who)
+                })
+            })
             .run();
         report.assert_holds();
         eprintln!("group_sync: design: {} states, depth {}", report.states, report.depth);
