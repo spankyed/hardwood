@@ -97,6 +97,13 @@ whoever writes this up.
   longer than a cell holds, as `Hold::sealed` already asked, and the rest is refused at the commit as too large
   (`long.rs`, at 4,096- and 8,192-byte pages, each side of where a cell ends).
 
+- **2026-12-10, the kernel's writer. Zeros where a value ends, and bytes that were already zeros.** W3c writes a
+  commit's long values with its pages, the last page padded with zeros. The crafted check of the pad laid the value
+  where a deleted value had lain, to read zeros where that one's bytes were, and found zeros there before the commit:
+  a freed page reads as zeros. So the check plants bytes in the free pages the value takes, and reads zeros past its
+  end after. The figure written before the reading was exact, a call for each run counted at every commit; it held at
+  every commit, and the 80 commits' calls fell from 3,433 to 2,152.
+
 ## What a check caught
 
 For the kernel's writer and the reviewer to fill from their own work: a defect a model found before the code
