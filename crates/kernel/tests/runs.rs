@@ -2,6 +2,12 @@
 //! file comes to the bytes it came to when they were written a page at a time, in fewer calls.
 #![cfg(debug_assertions)]
 
+use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use hardwood_format::page;
+use hardwood_kernel::system::{Fault, File};
 use hardwood_kernel::tree::Db;
 use hardwood_sim::{Call, Sim};
 
@@ -19,7 +25,7 @@ impl Draw {
 
 /// One commit's work: puts, puts over and deletes, some with values that lie in pages of their own, and some with a
 /// write that spills before it commits.
-fn work(db: &mut Db<Sim>, draw: &mut Draw, commit: u64) {
+fn work<F: File>(db: &mut Db<F>, draw: &mut Draw, commit: u64) {
     let row = |n: u64| format!("row/{n:06}").into_bytes();
     db.begin().expect("no write is open");
     let base = draw.below(4_000);
@@ -174,4 +180,91 @@ fn a_commit_of_a_handful_of_rows_on_a_database_fresh_from_its_making_is_written_
         by_runs[899], by_runs[999]
     );
     assert!(runs.iter().all(|(pages, runs)| 1 <= *runs && runs <= pages), "a commit's runs are of its pages");
+}
+
+/// The simulated file, keeping what it is asked to sum of whole pages: for each page's bytes past its sum, how many
+/// times they have been summed since they were last written.
+struct Summed {
+    sim: Sim,
+    size: usize,
+    summed: RefCell<HashMap<Vec<u8>, u64>>,
+    /// Pages written that carry a sum, and how many of them were summed once since they were last written.
+    sealed: Cell<(u64, u64)>,
+}
+
+impl File for Summed {
+    fn len(&self) -> u64 {
+        self.sim.len()
+    }
+
+    fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+        self.sim.copy_out(at, into)
+    }
+
+    fn compare(&self, at: u64, len: usize, with: &[u8]) -> Result<Ordering, Fault> {
+        self.sim.compare(at, len, with)
+    }
+
+    fn crc32c(&self, before: u32, input: &[u8]) -> u32 {
+        // A page is summed in three parts, its first four bytes, four zeros for its sum, and the rest in one.
+        if input.len() == self.size - 8 {
+            *self.summed.borrow_mut().entry(input.to_vec()).or_default() += 1;
+        }
+        self.sim.crc32c(before, input)
+    }
+
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+        if at % self.size as u64 == 0 && bytes.len() % self.size == 0 {
+            for written in bytes.chunks(self.size) {
+                // A page with a sum is one whose sum is its bytes': a value's pages carry none.
+                if page::check(written).is_ok() {
+                    let times = self.summed.borrow_mut().remove(&written[8..]).unwrap_or(0);
+                    let (pages, once) = self.sealed.get();
+                    self.sealed.set((pages + 1, once + u64::from(times == 1)));
+                }
+            }
+        }
+        self.sim.write(at, bytes)
+    }
+
+    fn grow(&mut self, len: u64) -> Result<(), Fault> {
+        self.sim.grow(len)
+    }
+
+    fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
+        self.sim.punch(at, len)
+    }
+
+    fn cut(&mut self, len: u64) -> Result<(), Fault> {
+        self.sim.cut(len)
+    }
+
+    fn sync(&mut self) -> Result<(), Fault> {
+        self.sim.sync()
+    }
+
+    fn syncs(&self) -> bool {
+        self.sim.syncs()
+    }
+}
+
+/// Each page a commit writes with a sum is summed once, by the file, as a page it reads is: the system's sum, which is
+/// the processor's instruction where it has one, and not the format's, and not twice. Counted at every commit of the
+/// same drive as above, where the files' sums are told from what else they sum by being of a whole page's bytes past
+/// its sum, and each page written is held to having been summed so exactly once since those bytes were last written.
+#[test]
+fn each_page_a_commit_writes_is_summed_once_by_the_file() {
+    let file = Summed { sim: Sim::new(), size: 4096, summed: RefCell::new(HashMap::new()), sealed: Cell::new((0, 0)) };
+    let mut db = Db::create(file, 4096, WHICH).expect("an empty file takes a database");
+    let mut draw = Draw(3);
+    let mut before = db.store().file().sealed.get();
+    for commit in 0..80u64 {
+        work(&mut db, &mut draw, commit);
+        let now = db.store().file().sealed.get();
+        let (pages, once) = (now.0 - before.0, now.1 - before.1);
+        assert!(pages > 0, "commit {commit} writes pages with a sum");
+        assert_eq!(once, pages, "commit {commit}: of {pages} pages with a sum, {once} were summed once by the file");
+        before = now;
+    }
+    eprintln!("sums: {} pages with a sum written, each summed once by the file", before.0);
 }
