@@ -599,7 +599,11 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   changed nothing was shown by comparing every line before with every line after, as two multisets: what differed
   was the modules' headers, `pub(super)`, and three signatures the formatter wrapped once the word made them
   longer. The split then turned up one function used only where debug assertions are, which no build had warned
-  of because nothing lints a release build.
+  of because nothing lints a release build. A mutant
+  that #322's run left standing in the cut, letting a key whose rest is just what a cell holds go on at the first
+  narrowing of the prefix rather than the second, survived a test of four small rows, since they fit in a page
+  however the 30 bytes of the key's spill are counted. It is killed by the same rows with the page filled and the
+  last value taken a byte at a time across where it ends.
 - **2026-12-10, the kernel's writer. A test that had stopped reaching what it was for.** W3b writes a commit's chain
   pages in the call that writes its runs, and its first run broke no check of what a stop leaves: it broke the
   check that a stop had come after a chain page. A stop before a call can never come after the last call, and the
@@ -607,10 +611,7 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   has the pages, before anything names the commit, lies. The placement's first test asserted only that a chain
   past the commit's last cost no call; three plants of where it is taken passed it, since it never said how often
   that was or reached the end of the file with pages free elsewhere. A crafted history, two trees grown among each
-  other and one dropped, reaches both, and each plant fails it. And the piece costs one step in a thousand a run of
-  its own pages, written down with the calls it saved, rather than the bound left to say four.
-  of because nothing lints a release build. A mutant
-  that #322's run left standing in the cut, letting a key whose rest is just what a cell holds go on at the first
-  narrowing of the prefix rather than the second, survived a test of four small rows, since they fit in a page
-  however the 30 bytes of the key's spill are counted. It is killed by the same rows with the page filled and the
-  last value taken a byte at a time across where it ends.
+  other and one dropped, reaches both, and each plant fails it. Taking the end of the file there was
+  wrong all the same: master's test of a tree written over and over found the file grown by two thirds over four
+  thousand commits, and the crafted history had asserted the wrong thing of it. The end is now taken only when
+  nothing is free, and with that the one step in a thousand whose own pages took a fifth run is gone.

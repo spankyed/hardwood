@@ -91,13 +91,13 @@ fn a_commits_pages_are_written_in_a_call_for_each_run_and_the_file_is_as_if_writ
 /// not this count's, and is not asserted: a run taken where one is free before single pages (`docs/track.md`).
 ///
 /// Read again with W3b (2026-12-10), the commit's own runs counted apart from its chain's: the same 11.8 pages in 3.3
-/// runs, nine in ten in four or fewer, and one commit of the thousand in five. The chain is now taken from the page
-/// past a commit's last where that is free, which is the head of a free extent a later commit's pages would have
-/// had whole; with the chain placed as before, the most is four again. What a step asks the system fell all the
-/// same: 5,102 calls over the thousand commits, its chain's with its own, to 4,882, nine in ten in eleven or fewer
-/// to ten, the most twelve either way. Calls are what a run costs, so the bound on a commit's own runs is five, and
-/// its calls are held to the twelve read before W3b.
-const STEP_RUNS_AT_MOST: u64 = 5;
+/// runs, nine in ten in four or fewer, the most four. The chain is now taken from the page past a commit's last where
+/// that is free, which is the head of a free extent a later commit's pages would have had whole. Read first with the
+/// end of the file taken for that page too, one commit of the thousand was in five; with the end taken only when
+/// nothing is free, none is. What a step asks the system fell: 5,102 calls over the thousand commits, its chain's
+/// with its own, to 4,919, nine in ten in eleven or fewer to ten, the most twelve either way. The bound on a commit's
+/// own runs stays four, and its calls are held to the twelve read before W3b.
+const STEP_RUNS_AT_MOST: u64 = 4;
 const STEP_CALLS_AT_MOST: u64 = 12;
 
 #[test]
@@ -312,14 +312,15 @@ fn chained(db: &mut Db<Sim>, draw: &mut Draw) -> (u64, u64, u64, bool) {
 }
 
 /// The figures expected before they were read (W3b): a commit's chain lies from the page past its last on, and goes
-/// out in the call that writes its last run, wherever those pages are free or the end of the file. On space broken up by
+/// out in the call that writes its last run, wherever those pages are free. On space broken up by
 /// use, where a commit's last page lies in an extent it did not fill, one commit in three; on a database fresh from
 /// its making, whose steps take and free single pages, one in ten or fewer. Wherever it does, the chain adds no call
 /// to the commit's own; wherever it does not, a call for each of its pages at most.
 ///
-/// Read (2026-12-10): on the broken-up space, 191 commits of the thousand, their 1,777 chain pages adding 1,552 calls
-/// where each was a call of its own before; on the fresh database, 342, its 1,000 adding 658. Fewer than expected on
-/// the first and more on the second; why is not read here. Neither is asserted: where the page past is free is the
+/// Read (2026-12-10): on the broken-up space, 183 commits of the thousand, their 1,777 chain pages adding 1,548 calls
+/// where each was a call of its own before; on the fresh database, 328, its 1,000 adding 672. Fewer than expected on
+/// the first and more on the second; why is not read here. (Read first with the end of the file taken for the page
+/// past as well: 191 and 1,552, 342 and 658; that grew the file while pages were free elsewhere, and was undone.) Neither is asserted: where the page past is free is the
 /// space's. What is asserted is that wherever it is, the chain costs no call, and that the chain's pages cost fewer
 /// calls than they are, counted as the file is asked them.
 #[test]
@@ -362,15 +363,17 @@ fn a_commit_s_chain_goes_out_with_its_last_run_wherever_the_page_past_it_is_free
 /// Crafted: two trees grown together, so that each one's pages lie among the other's, one of them dropped, and then
 /// commits of a few pages, of about ninety and of about a hundred and seventy by turns. One of the last takes more
 /// than is free and goes on at the end of the file, and what the drop let go is reclaimed after its pages are
-/// placed: its chain's page past its last is the end of the file while pages are free elsewhere. And a chain of two
-/// pages is laid where the page past the commit's last and the one past that are both free.
+/// placed: its chain's page past its last is the end of the file while pages are free elsewhere, and the chain is
+/// laid in those, not past the end, which would grow the file for it (`account.rs`,
+/// `a_tree_written_over_and_over_stays_the_size_it_was`, found it so). And a chain of two pages is laid where the page
+/// past the commit's last and the one past that are both free.
 ///
-/// Read (2026-12-10): of twelve such commits, the file grew under five, two of them with pages left free, and both
-/// their chains went out with their last runs; one chain of two pages followed the commit's last page whole. With the
-/// end of the file not taken for the page past, the two grew and took a call each for their chains; with a chain's
-/// later pages not taken after its first, the one of two did.
+/// Read (2026-12-10), with the end of the file taken for the page past: of twelve such commits, the file grew under
+/// five, two of them with pages left free, and both their chains went out with their last runs; one chain of two pages
+/// followed the commit's last page whole. That grew the file over four thousand commits by two thirds, and the end is
+/// now taken only when nothing is free.
 #[test]
-fn a_chain_goes_out_with_the_last_run_at_the_end_of_the_file_and_when_it_is_more_than_a_page() {
+fn a_chain_is_laid_in_what_is_free_and_not_past_the_end_and_goes_out_with_the_last_run_when_it_is_more_than_a_page() {
     let row = |n: u64| format!("row/{n:08}").into_bytes();
     let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
     for c in 0..40u64 {
@@ -397,7 +400,9 @@ fn a_chain_goes_out_with_the_last_run_at_the_end_of_the_file_and_when_it_is_more
             assert_eq!(added, 0, "commit {c}: a chain that follows the commit's last page costs no call");
         }
         if db.store().end() > end && db.space().free().next().is_some() {
-            assert!(follows, "commit {c}: the file grew, and the chain went elsewhere");
+            // The commit's last page is then the file's last, and the page past it is the end, which is not taken
+            // while pages are free.
+            assert!(!follows, "commit {c}: the file grew for the chain with pages left free");
             grown_with_free += 1;
         }
         whole_of_more_than_one += usize::from(follows && pages > 1);

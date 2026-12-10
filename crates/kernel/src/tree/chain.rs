@@ -336,13 +336,13 @@ impl<F: File> Db<F> {
                 break;
             }
             for _ in taken.len()..needs {
-                // The page past the last the commit writes, or past the chain's last, where it is free or is the end
-                // of the file: so the chain goes out in the call that writes the commit's last run (W3b). Else the
-                // smallest free extent, and else the end of the file.
+                // The page past the last the commit writes, or past the chain's last, where a free extent begins there:
+                // so the chain goes out in the call that writes the commit's last run (W3b). Else the smallest free
+                // extent, and only then the end of the file, which grows the file while pages are free elsewhere
+                // (`a_tree_written_over_and_over_stays_the_size_it_was`), though it would be past the last too.
                 let past = taken.last().or(pages.keys().next_back()).map(|page| page + 1);
                 let page = match past {
                     Some(past) if self.space.take_head(past) => past,
-                    Some(past) if past == self.store.end() => own(&mut self.store)?.take(1)?.get(),
                     _ => match self.space.take(1) {
                         Some(page) => page,
                         None => own(&mut self.store)?.take(1)?.get(),
