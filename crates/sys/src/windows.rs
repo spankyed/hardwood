@@ -10,20 +10,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL, ERROR_INVALID_FUNCTION,
-    ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, HANDLE, NTSTATUS, STATUS_DELETE_PENDING, STATUS_FILE_DELETED,
+    ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED, HANDLE, NTSTATUS,
+    STATUS_DELETE_PENDING, STATUS_FILE_DELETED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FlushFileBuffers, GetFileInformationByHandle, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-    UnlockFileEx,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileDispositionInfo, FileDispositionInfoEx, FlushFileBuffers, GetFileInformationByHandle,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, SetFileInformationByHandle, UnlockFileEx,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject};
+use windows_sys::Win32::System::WindowsProgramming::QueryInterruptTimePrecise;
 
 /// Where every lock is taken: one byte, far past anything a file holds. A `LockFileEx` lock refuses reads and writes
 /// of the range it covers to every other handle, and a process's own file is also where its reader slots are.
@@ -170,6 +172,46 @@ pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Remove the file `path` names, as `std::fs::remove_file` does but for one thing: a read-only file is refused, for
+/// permission, where std ignores the attribute. The name goes at once where the file system deletes as POSIX does,
+/// though another process keeps the file open or mapped; where it does not, the delete is the old one, which a file
+/// mapped elsewhere refuses for permission too. Those refusals are what `forget` renames a file out of the listing
+/// for and what the tidy leaves for later, and the attribute is the one of them a test can make on every file system
+/// (#334).
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
+    let file = options().access_mode(DELETE).open(path)?;
+    let posix =
+        FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS };
+    // SAFETY: the handle is open for the call, and the size is that of what is pointed at, which lives across it.
+    let done = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&raw const posix).cast(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if done != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    let unsupported = [ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_INVALID_FUNCTION];
+    if !error.raw_os_error().is_some_and(|code| unsupported.contains(&(code as u32))) {
+        return Err(error);
+    }
+    let old = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: as above.
+    let done = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const old).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if done == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
 /// Flush the directory's own entries, where the file system allows a directory to be flushed: on NTFS a file made or
 /// deleted is in its journal already, and one that refuses the flush is let be.
 pub(crate) fn sync_directory(dir: &Path) -> io::Result<()> {
@@ -231,9 +273,16 @@ pub(crate) fn unmap(at: *mut c_void, _: usize) {
     unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at }) };
 }
 
+/// Milliseconds since the system started, rounded down, never set back, and counting while it is suspended: a wait
+/// for a commit given a time that spans a suspend answers none as soon as the machine wakes past its time. The
+/// interrupt time, read precisely, in hundreds of nanoseconds: the tick count is the same clock read at the timer's
+/// interrupt, up to a tick of about 15.6 ms behind, so that a wait read from it ran out up to a tick before its time
+/// (`a_wait_past_the_system_s_tenth_of_a_second_answers_none_no_sooner_than_it_was_told`, on the CI's Windows).
 pub(crate) fn now() -> u64 {
-    // SAFETY: the call takes nothing and only reads the system's count.
-    unsafe { GetTickCount64() }
+    let mut hundreds = 0;
+    // SAFETY: the call writes the count to the one `u64` it is given, which lives for the call.
+    unsafe { QueryInterruptTimePrecise(&mut hundreds) };
+    hundreds / 10_000
 }
 
 /// Where a range starts, as the lock calls are told it.
@@ -317,7 +366,7 @@ impl Waker {
         Ok(handle)
     }
 
-    pub(crate) fn wait(&self, index: usize, word: &AtomicU64, while_it_holds: u64) -> io::Result<()> {
+    pub(crate) fn wait(&self, index: usize, word: &AtomicU64, while_it_holds: u64, at_most: u64) -> io::Result<()> {
         let event = self.event(index)?;
         // SAFETY: the handle is open until `self` drops.
         unsafe { ResetEvent(event) };
@@ -326,7 +375,7 @@ impl Waker {
         }
         // A wait comes back after a while whatever happens, since a wake can be lost: the numbers are the truth.
         // SAFETY: the handle is open until `self` drops.
-        unsafe { WaitForSingleObject(event, 100) };
+        unsafe { WaitForSingleObject(event, at_most.min(100) as u32) };
         Ok(())
     }
 
