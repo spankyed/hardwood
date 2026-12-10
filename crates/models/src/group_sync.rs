@@ -18,13 +18,17 @@
 //! - **A sync notes everything committed as it begins**, not only the commit of the process that makes it: so the
 //!   next sync after one in flight covers every commit made before it began, whoever made them.
 //! - **The durable number is raised only once the sync has returned**, to the most of what it was and what it
-//!   noted, and the lock let go after.
+//!   noted, and the lock let go after. Whoever lets the lock go bumps the wake word after it has, never before, and
+//!   wakes its sleepers: a waiter woken by the bump finds the lock free. The word is not modelled: a waiter here
+//!   tries whenever the lock is free, which that order makes true of a woken one, and a sleep the word did not end
+//!   ends by its bound.
 //! - **The writer lock comes before the sync lock, never after.** A process whose write is open holds the writer
 //!   lock as it waits for the sync lock; a process that must append again before it can note (it cannot vouch for
 //!   a record, or its session's epoch is not begun) needs the writer lock to do it. A holder of the sync lock that
 //!   finds it needs the writer lock lets the sync lock go, takes the writer lock, and tries the sync lock again
 //!   under it: so nobody holding the sync lock waits for the writer lock, and the two are never waited for in both
-//!   orders.
+//!   orders. The writer lock is tried too, looking between tries, and never waited for in a call: a sync another
+//!   makes meanwhile may cover the commit, and the waiter is answered.
 //! - **A checkpoint takes the sync lock** as a waiter does, holding no writer lock, so that commits go on while the
 //!   data file syncs, and syncs the data file and then the journal under it: its syncs are in flight one at a time
 //!   with everybody's. Its journal sync notes everything committed as it begins, as any does, and raises the durable
@@ -74,6 +78,9 @@ pub struct Protocol {
     pub writer_before_sync: bool,
     /// A checkpoint syncs under the sync lock.
     pub checkpoint_takes_the_sync_lock: bool,
+    /// A waiter that must take the writer lock to append again tries it, looking between tries, and is never blocked
+    /// in a call for it: one whose commit a sync covers meanwhile is answered.
+    pub tries_the_writer_lock: bool,
 }
 
 impl Protocol {
@@ -87,12 +94,17 @@ impl Protocol {
         the_lock_after_a_dead_sync: true,
         writer_before_sync: true,
         checkpoint_takes_the_sync_lock: true,
+        tries_the_writer_lock: true,
     };
 
     /// What was built before D3b: every process that waits syncs for itself, and so does a checkpoint, there being
     /// no sync lock.
-    pub const BEFORE: Protocol =
-        Protocol { one_sync_at_a_time: false, checkpoint_takes_the_sync_lock: false, ..Protocol::DESIGN };
+    pub const BEFORE: Protocol = Protocol {
+        one_sync_at_a_time: false,
+        checkpoint_takes_the_sync_lock: false,
+        tries_the_writer_lock: false,
+        ..Protocol::DESIGN
+    };
 }
 
 /// The model.
@@ -154,6 +166,9 @@ pub enum Process {
     Locked(u8),
     /// Holding the sync lock and waiting for the writer lock: [`Protocol::writer_before_sync`] taken out.
     LockedForWriter(u8),
+    /// Blocked in a call for the writer lock, to append again, which sees nothing until it is given:
+    /// [`Protocol::tries_the_writer_lock`] taken out.
+    BlockedForWriter(u8),
     /// Its sync is in the drive.
     Syncing {
         /// The commit it waits for.
@@ -183,6 +198,7 @@ impl Process {
             | Process::Blocked(commit)
             | Process::Locked(commit)
             | Process::LockedForWriter(commit)
+            | Process::BlockedForWriter(commit)
             | Process::Syncing { commit, .. }
             | Process::Synced { commit, .. } => Some(commit),
             Process::Idle | Process::Checkpointing(_) | Process::Dead => None,
@@ -287,6 +303,8 @@ pub enum Action {
     Takes(u8),
     /// The process blocks in a call for the sync lock.
     Blocks(u8),
+    /// The process blocks in a call for the writer lock, to append again.
+    BlocksForWriter(u8),
     /// The process, holding the lock, finds its commit durable and lets the lock go.
     LetsGo(u8),
     /// The process, holding the sync lock, finds it must append again before it can note.
@@ -328,6 +346,7 @@ impl Action {
             | Action::TakesWriter(who)
             | Action::Takes(who)
             | Action::Blocks(who)
+            | Action::BlocksForWriter(who)
             | Action::LetsGo(who)
             | Action::Unvouched(who)
             | Action::Begins(who)
@@ -396,7 +415,9 @@ impl Parted for GroupSync {
                         actions.push(Action::Answered(who));
                     }
                     if writer_first {
-                        if system.writer.is_none() {
+                        if !protocol.tries_the_writer_lock {
+                            actions.push(Action::BlocksForWriter(who));
+                        } else if system.writer.is_none() {
                             actions.push(Action::TakesWriter(who));
                         }
                     } else if !protocol.one_sync_at_a_time || system.dead_sync_completed {
@@ -422,7 +443,7 @@ impl Parted for GroupSync {
                         }
                     }
                 }
-                Process::LockedForWriter(_) => {
+                Process::LockedForWriter(_) | Process::BlockedForWriter(_) => {
                     if system.writer.is_none() {
                         actions.push(Action::TakesWriter(who));
                     }
@@ -480,6 +501,7 @@ impl Parted for GroupSync {
                 system.processes[at(who)] = match system.processes[at(who)] {
                     Process::Waiting { commit, .. } => Process::Waiting { commit, writer_first: false },
                     Process::LockedForWriter(commit) => Process::Locked(commit),
+                    Process::BlockedForWriter(commit) => Process::Waiting { commit, writer_first: false },
                     other => unreachable!("{other:?} takes no writer lock"),
                 };
             }
@@ -491,6 +513,10 @@ impl Parted for GroupSync {
             Action::Blocks(who) => {
                 let commit = system.processes[at(who)].waits_for().expect("it waits");
                 system.processes[at(who)] = Process::Blocked(commit);
+            }
+            Action::BlocksForWriter(who) => {
+                let commit = system.processes[at(who)].waits_for().expect("it waits");
+                system.processes[at(who)] = Process::BlockedForWriter(commit);
             }
             Action::Unvouched(who) => {
                 let commit = system.processes[at(who)].waits_for().expect("it waits");
@@ -683,7 +709,7 @@ pub mod holds {
     /// No process whose commit is durable is in a call it cannot leave until it is given a lock.
     pub fn a_durable_waiter_is_free(state: &State) -> bool {
         state.system.processes.iter().all(|process| match process {
-            Process::Blocked(commit) => *commit > state.system.durable,
+            Process::Blocked(commit) | Process::BlockedForWriter(commit) => *commit > state.system.durable,
             _ => true,
         })
     }
@@ -854,6 +880,16 @@ mod tests {
         let protocol = Protocol { tries_the_lock: false, ..Protocol::DESIGN };
         broken(
             "blocked for the lock",
+            with(protocol),
+            "a waiter whose commit is durable is in no call it cannot leave",
+        );
+    }
+
+    #[test]
+    fn a_waiter_blocked_in_a_call_for_the_writer_lock_to_append_again_is_held_there_after_its_commit_is_durable() {
+        let protocol = Protocol { tries_the_writer_lock: false, ..Protocol::DESIGN };
+        broken(
+            "blocked for the writer lock",
             with(protocol),
             "a waiter whose commit is durable is in no call it cannot leave",
         );
