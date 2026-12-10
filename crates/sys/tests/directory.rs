@@ -194,7 +194,7 @@ fn the_writer_lock_is_one_holder_s_at_a_time() {
     assert_eq!(a.add(3, 1), 10);
     assert!(matches!(two.shared(9), Err(hardwood_kernel::system::Fault::Words { asked: 9, has: 8 })));
     one.wake(3).expect("it wakes");
-    two.wait(3, 0).expect("it returns at once: the word holds something else");
+    two.wait(3, 0, u64::MAX).expect("it returns at once: the word holds something else");
     let earlier = one.now();
     assert!(two.now() >= earlier, "one clock");
     let _ = std::fs::remove_dir_all(&dir);
@@ -268,7 +268,7 @@ fn a_wait_sleeps_until_another_process_wakes_it() {
     // Unwoken, it sleeps for as long as a wait is let sleep, a tenth of a second, and not much longer: a wait told
     // its timeout in another unit would sleep for ever or not at all.
     let began = Instant::now();
-    one.wait(2, 0).expect("it returns");
+    one.wait(2, 0, u64::MAX).expect("it returns");
     let slept = began.elapsed();
     assert!(slept >= Duration::from_millis(80), "it slept {slept:?}: it looked again, not slept");
     assert!(slept < Duration::from_secs(2), "it slept {slept:?}: past its timeout");
@@ -284,11 +284,19 @@ fn a_wait_sleeps_until_another_process_wakes_it() {
             waker.wake(word).expect("it wakes");
         });
         let began = Instant::now();
-        one.wait(word, 0).expect("it returns");
+        one.wait(word, 0, u64::MAX).expect("it returns");
         fastest = fastest.min(began.elapsed());
         woke.join().expect("it woke");
     }
     assert!(fastest < Duration::from_millis(40), "woken, the fastest of five slept {fastest:?}");
+    // Given less than its tenth of a second, unwoken, it sleeps that long and not the tenth; given none, not at all.
+    let began = Instant::now();
+    one.wait(2, 0, 20).expect("it returns");
+    let slept = began.elapsed();
+    assert!(slept >= Duration::from_millis(15) && slept < Duration::from_millis(70), "given 20 ms it slept {slept:?}");
+    let began = Instant::now();
+    one.wait(2, 0, 0).expect("it returns");
+    assert!(began.elapsed() < Duration::from_millis(5), "given none it slept {:?}", began.elapsed());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

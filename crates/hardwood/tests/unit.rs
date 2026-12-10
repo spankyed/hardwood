@@ -16,7 +16,8 @@ fn fresh(name: &str) -> PathBuf {
     dir
 }
 
-/// A database with `t` holding `a` and `b`.
+/// A database with `t` holding `a` and `b`, in a directory of its own: `name` is the test's, and no two tests give
+/// the same, since they run at once in one process and each tidies its directory away.
 fn made(name: &str) -> (PathBuf, Db) {
     let dir = fresh(name);
     let db = Db::open(&dir).expect("it opens");
@@ -123,7 +124,7 @@ fn past_the_journal_a_unit_s_first_write_is_checked_by_stamps() {
 /// A unit that never wrote commits nothing, and answers with the commit it read.
 #[test]
 fn a_unit_that_never_wrote_commits_nothing() {
-    let (dir, db) = made("nothing");
+    let (dir, db) = made("unit-nothing");
     let before = db.committed();
     let mut unit = db.begin().expect("it begins");
     assert_eq!(unit.read(|snap| snap.count(b"t")), Ok(2));
