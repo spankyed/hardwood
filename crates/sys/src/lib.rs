@@ -584,7 +584,9 @@ impl System for Directory {
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 // Not removable yet: on Windows, while a writer elsewhere keeps a view of its slots. Given a name
                 // `others` does not list, so that the writer, listing again, lets it go, and a later tidy removes it.
-                match fs::rename(&path, self.path(&gone(other))) {
+                // PLANT, taken back in the next commit: the rename made onto the file's own name.
+                let _ = gone;
+                match fs::rename(&path, self.path(&own(other))) {
                     Err(error)
                         if !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
                     {
