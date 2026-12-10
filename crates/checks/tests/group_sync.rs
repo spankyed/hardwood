@@ -16,7 +16,7 @@ use hardwood_checks::Drawn;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::Hold;
 use hardwood_kernel::journal::LEAST;
-use hardwood_kernel::system::{Fault, File, How, Lock, System};
+use hardwood_kernel::system::{Fault, File, How, Lock, Shared as Words, System};
 use hardwood_kernel::tree::At;
 use hardwood_sim::machine::{Machine, Process};
 use hardwood_sim::schedule::{self, Deaths, Part};
@@ -69,9 +69,10 @@ struct Log {
 }
 
 /// A process's count toward passing a holder (`durable.one-sync-at-a-time-past-a-stopped-holder`): the clock as it
-/// first found the lock held with the durable number as it is, and that number. The kernel looks at the clock and
-/// then the number after each refused try, so they are read as it reads the clock then. Taking the lock ends the
-/// count, and a rise of the number begins it again.
+/// first found the lock held with the durable number as it is, and that number. After each refused try the kernel
+/// looks at the clock and then loads the number, and the count is kept from what those two calls answered it, not
+/// from what the check might read on its own a turn apart. Taking the lock ends the count, and a rise of the number
+/// begins it again.
 #[derive(Clone, Copy, Debug)]
 struct Counting {
     since: Option<u64>,
@@ -79,6 +80,53 @@ struct Counting {
     /// The process's last call for a lock was a try of the sync lock that was refused, and it has not looked at the
     /// clock since.
     refused: bool,
+    /// The clock as the process looked at it after a refused try, until it loads the durable number.
+    looked: Option<u64>,
+}
+
+/// Memory handed to a watched process, the lock file's or a block of slots: the lock file's durable number as the
+/// process loads it after looking at the clock past a refused try is what its count is kept by.
+struct Memory {
+    inner: <Process as System>::Shared,
+    me: u64,
+    log: Shared,
+    /// It is the lock file's memory.
+    lock: bool,
+}
+
+impl Words for Memory {
+    fn words(&self) -> usize {
+        self.inner.words()
+    }
+
+    fn load(&self, word: usize) -> u64 {
+        let value = self.inner.load(word);
+        if self.lock && word == DURABLE {
+            let mut log = self.log.lock().expect("held");
+            if let Some(counting) = log.counting.get_mut(&self.me)
+                && let Some(now) = counting.looked.take()
+            {
+                let rose = counting.since.is_some() && value != counting.durable;
+                if counting.since.is_none() || rose {
+                    (counting.since, counting.durable) = (Some(now), value);
+                }
+                log.restarts += usize::from(rose);
+            }
+        }
+        value
+    }
+
+    fn store(&self, word: usize, value: u64) {
+        self.inner.store(word, value);
+    }
+
+    fn swap(&self, word: usize, current: u64, new: u64) -> Result<u64, u64> {
+        self.inner.swap(word, current, new)
+    }
+
+    fn add(&self, word: usize, more: u64) -> u64 {
+        self.inner.add(word, more)
+    }
 }
 
 /// A request of `me`'s begins: its count toward a pass is its own (`Hold::refused`, cleared where a request begins),
@@ -91,11 +139,9 @@ fn begins(log: &Shared, me: u64) {
 const DURABLE: usize = 43;
 
 /// How long a process finds the sync lock held, the durable number unmoved, before it may pass its holder
-/// (`commit.rs`, `GIVE_UP`); and how long its sleeps between tries are bounded by (`LOOK`). The check reads the number
-/// a turn before the kernel does, so it may begin a count one try after the kernel's: a sync without the lock is held
-/// to `GIVE_UP` less one `LOOK`.
+/// (`commit.rs`, `GIVE_UP`). A pass is made at a refused try whose clock is this or more past the count's first, and
+/// its syncs come after, so each is held to this whole: the count is the kernel's own, read from its calls.
 const GIVE_UP: u64 = 1_000;
-const LOOK: u64 = 100;
 
 impl Log {
     /// Every let go of the sync lock was followed by a wake, before its process made any other call for a lock or a
@@ -188,7 +234,7 @@ impl File for Of {
                         "process {} synced {} without the sync lock, not having been refused it",
                         self.me, self.name
                     )),
-                    Some(since) if now.saturating_sub(since) + LOOK < GIVE_UP => Err(format!(
+                    Some(since) if now.saturating_sub(since) < GIVE_UP => Err(format!(
                         "process {} synced {} without the sync lock {} ms after it was first refused it with the durable number as it was",
                         self.me,
                         self.name,
@@ -231,7 +277,7 @@ impl<'p> Watched<'p> {
 
 impl System for Watched<'_> {
     type File = Of;
-    type Shared = <Process as System>::Shared;
+    type Shared = Memory;
 
     fn data(&mut self) -> Result<Of, Fault> {
         let file = self.process.data()?;
@@ -255,12 +301,19 @@ impl System for Watched<'_> {
         self.process.sync_directory()
     }
 
-    fn shared(&mut self, words: usize) -> Result<Self::Shared, Fault> {
-        self.process.shared(words)
+    fn shared(&mut self, words: usize) -> Result<Memory, Fault> {
+        let inner = self.process.shared(words)?;
+        Ok(Memory { inner, me: self.process.me(), log: Arc::clone(&self.log), lock: true })
     }
 
-    fn slots(&mut self, of: u64, block: u32, words: usize) -> Result<Option<Self::Shared>, Fault> {
-        self.process.slots(of, block, words)
+    fn slots(&mut self, of: u64, block: u32, words: usize) -> Result<Option<Memory>, Fault> {
+        let me = self.process.me();
+        Ok(self.process.slots(of, block, words)?.map(|inner| Memory {
+            inner,
+            me,
+            log: Arc::clone(&self.log),
+            lock: false,
+        }))
     }
 
     fn me(&self) -> u64 {
@@ -312,7 +365,10 @@ impl System for Watched<'_> {
             if taken {
                 log.counting.remove(&me);
             } else {
-                log.counting.entry(me).or_insert(Counting { since: None, durable: 0, refused: true }).refused = true;
+                log.counting
+                    .entry(me)
+                    .or_insert(Counting { since: None, durable: 0, refused: true, looked: None })
+                    .refused = true;
             }
         }
         if which == Lock::Sync && taken {
@@ -367,19 +423,11 @@ impl System for Watched<'_> {
 
     fn now(&self) -> u64 {
         let now = self.process.now();
-        // The kernel looks at the clock and then the durable number after each refused try: a rise of the number
-        // since the count began begins it again, from now.
+        // After a refused try the kernel looks at the clock, and then loads the durable number (`Memory::load`).
         let me = self.process.me();
         let mut log = self.log.lock().expect("held");
         if let Some(counting) = log.counting.get_mut(&me).filter(|counting| counting.refused) {
-            let (_, durable) = self.process.machine().seen(DURABLE);
-            let durable = durable.expect("the lock file's memory is made before its lock is tried");
-            let rose = counting.since.is_some() && durable != counting.durable;
-            if counting.since.is_none() || rose {
-                (counting.since, counting.durable) = (Some(now), durable);
-            }
-            counting.refused = false;
-            log.restarts += usize::from(rose);
+            (counting.refused, counting.looked) = (false, Some(now));
         }
         now
     }
