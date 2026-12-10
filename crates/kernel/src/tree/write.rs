@@ -37,7 +37,7 @@ impl<F: File> Db<F> {
         }
         match node {
             Node::Page(_) => unreachable!("it was read into memory"),
-            Node::Laid(laid, _) => {
+            Node::Laid(laid, read) => {
                 let place = laid.find(key);
                 let was = laid.get(place);
                 let value = with(self, was.as_ref())?;
@@ -45,9 +45,21 @@ impl<F: File> Db<F> {
                 // buffer cut in two is a page more in memory, which is brought as what is read is, so that what the
                 // write holds is weighed as often as it grows.
                 let held = laid.bytes();
-                let moved = laid.change(key, place, value.as_ref());
+                let made = laid.change(key, place, value.as_ref());
                 self.brought += laid.bytes().saturating_sub(held);
-                self.moved(moved);
+                if let Some(moved) = made {
+                    self.moved(moved);
+                } else {
+                    let mut rows = laid.rows();
+                    self.moved(rows.len() * size_of::<Row>());
+                    match (laid.index(place), value) {
+                        (Ok(at), Some(value)) => rows[at].1 = value,
+                        (Ok(at), None) => drop(rows.remove(at)),
+                        (Err(at), Some(value)) => rows.insert(at, (key.to_vec(), value)),
+                        (Err(_), None) => {}
+                    }
+                    *node = Node::Leaf(Rc::new(rows), read.clone());
+                }
                 Ok(place.found())
             }
             Node::Leaf(rows, _) => {
