@@ -352,11 +352,11 @@ fn made(commits: u8) -> (Machine, Hold<Process>, Seq) {
 /// for nothing, and its clock passes every sleep's bound at one turn in sixteen. It is reported. (Written first: at
 /// most two tries and one sleep. Read: a waiter refused 11 times and sleeping as often as the holder's round ran on.)
 ///
-/// So the simulator's clock passes a second in about 160 turns, whatever the holder does in them, and the holder's
-/// round, which appends again under the writer lock, takes more: waiters give up on the sync lock in nearly every
-/// order (read with the give-up first built, expecting none: one to three waiters of four in each of the first
-/// seventeen seeds). That is the clock's pace and not a holder making no progress, so they are counted and reported,
-/// not refused; a round tries the lock twice at most, so none gives up more often. What they cost is held all the
+/// The scheduler also moves the clock thirty seconds at one turn in sixteen, whatever runs, so that leases expire;
+/// one that falls while a holder is inside the sync lock is the holder stopped there for thirty seconds, which is
+/// what the give-up is for. So waiters give up in nearly every order (read with the give-up first built, expecting
+/// none: one to three waiters of four in each of the first seventeen seeds). They are counted and reported, not
+/// refused; a round tries the lock twice at most, so none gives up more often. What they cost is held all the
 /// same: a waiter that gives up and cannot vouch for what lies before its commit appends again, by which time the
 /// holder's sync has answered it, and the round is still one sync, the holder's, under the lock. On a system whose
 /// clock is time, none is expected (`docs/track.md`'s reading from four processes).
@@ -690,7 +690,7 @@ fn a_holder_of_the_sync_lock_that_makes_no_progress_is_passed_after_a_second_of_
     let mut waiter = Hold::join(Watched::new(&mut process, &log), WHICH, LEAST, 1).expect("it is laid out");
     log.lock().expect("held").waiting.insert(waiter.system().me());
     let me = waiter.system().me();
-    let mut case = |waiter: &mut Hold<Watched<'_>>, what: &str, seq: Seq, give_ups: u64, within: (u64, u64)| {
+    let case = |waiter: &mut Hold<Watched<'_>>, what: &str, seq: Seq, give_ups: u64, within: (u64, u64)| {
         log.lock().expect("held").syncs.clear();
         let (passed, sleeps) = (waiter.passed(), log.lock().expect("held").tries.get(&me).map_or(0, |it| it.sleeps));
         let began = waiter.system().now();
