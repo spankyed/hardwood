@@ -570,9 +570,11 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   that holds them is found by their count. Counting finds where each changed leaf and branch is cut and what of
   it lies in pages of its own, and lays out, hashes, seals and sums nothing; but the cuts are found again when it
   is written, each in one pass over the rows. Stage 5, where what a commit costs is read.
-- **Every row of a leaf written is hashed again.** A leaf's content hash is a sum of its rows' lifts, and a leaf
-  written again lifts every row, changed or not: about 1,090 rows a step for 43 changed. Carried with each node in
-  memory, it would take only what a put or a delete changed. Stage 5, the second half of W3 (`docs/track.md`).
+- **A leaf cut or joined at the commit is hashed again from its rows.** A leaf's content hash is a sum of its rows'
+  lifts. A leaf a write holds as its page's bytes carries it, moved by each change, and a commit that writes it as
+  one page hashes none of its rows (W5, 2026-12-10; `moved.rs`). One the commit cuts into more than one page, two it
+  joins, and every leaf on the path of rows still lift every row, changed or not, as each page's hash is said apart.
+  Stage 5, where what a commit costs is read.
 - **What a commit stops using is found by walking the commit before again**, along every page the write read
   (`left`), where the write could note each page as it replaces it ([track.md](track.md), W6).
 - **The catalog's pages are not joined.** Its entries are of one size and a tree made or dropped is rare, so
@@ -604,8 +606,9 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   value copied: a point read that way was 78 µs where LMDB's was 1.5 µs (Decisions, the read path). Each page a
   point read searches is held whole first, every cell and its keys' order, a pass over the page at every read
   where a page believed once would be one; a key that lies in part elsewhere is read whole, into an allocation, to
-  be held, and read again by the search wherever a probe ties with all its cell holds. And a
-  changed leaf's content hash is summed again from its rows when it is written.
+  be held, and read again by the search wherever a probe ties with all its cell holds. A leaf a write changes is
+  held as its page's bytes and changed there (W5, 2026-12-10), and only one cut or joined at the commit is hashed
+  again from its rows; a branch a write changes is still held as entries.
   `space.every-page-accounted` says where every page is and nothing of how many a tree should need: no claim
   says that yet. Stage 5, where reads are held to LMDB's and the format is fixed ([track.md](track.md), W5 for a
   write and R3 to R9 for reads).

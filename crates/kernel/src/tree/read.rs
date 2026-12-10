@@ -135,7 +135,8 @@ impl<F: File> Db<F> {
                 if let Some(write) = self.write.as_mut().filter(|write| write.seq == child.stamp) {
                     write.loaded.insert(child.page.get(), laid.spills().collect());
                 }
-                Ok(Node::Laid(Laid::one(laid), Read::of(child)))
+                // What its rows hash to is what its parent says, as the path of rows would sum it from them.
+                Ok(Node::Laid(Laid::one(laid, u128::from_le_bytes(child.hash)), Read::of(child)))
             }
             (Kind::Leaf, 1) => {
                 let leaf = Leaf::open(&bytes)?;

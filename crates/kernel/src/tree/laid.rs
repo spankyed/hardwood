@@ -69,6 +69,8 @@ fn waits(value: &Value, limits: Limits) -> bool {
 #[derive(Clone, Debug)]
 pub(super) struct Laid {
     run: Vec<Buffer>,
+    /// What its rows hash to, summed ([`Value::lift`]): as its parent said it was read, moved by each change.
+    hash: u128,
 }
 
 /// Where a key is in a leaf held as bytes, or would go: its buffer, and where in it as `binary_search` gives it.
@@ -170,6 +172,11 @@ impl Buffer {
     /// The rests of its long keys that lie where they lie.
     pub(super) fn rests_lying(&self) -> impl Iterator<Item = Spill> + '_ {
         (0..self.len()).filter(|nth| !self.rest_waits(*nth)).filter_map(|nth| self.cell(nth).key.rest)
+    }
+
+    /// Whether a key of it goes on elsewhere.
+    pub(super) fn has_long_keys(&self) -> bool {
+        !self.rests.is_empty()
     }
 
     /// Whether the `nth` cell's key goes on elsewhere with a stand-in for where.
@@ -426,15 +433,21 @@ impl Buffer {
 }
 
 impl Laid {
-    /// A leaf of one buffer.
-    pub(super) fn one(buffer: Buffer) -> Laid {
-        Laid { run: vec![buffer] }
+    /// A leaf of one buffer, whose rows hash to `hash`.
+    pub(super) fn one(buffer: Buffer, hash: u128) -> Laid {
+        Laid { run: vec![buffer], hash }
     }
 
     /// The leaf the writer lays for `rows`, as one buffer, if a buffer holds them.
     #[cfg(test)]
     fn lay(rows: &[Row], size: usize) -> Option<Laid> {
-        Buffer::lay(rows, size).map(Laid::one)
+        let hash = rows.iter().fold(0u128, |hash, (key, value)| hash.wrapping_add(value.lift(key)));
+        Buffer::lay(rows, size).map(|buffer| Laid::one(buffer, hash))
+    }
+
+    /// What its rows hash to, summed.
+    pub(super) fn hash(&self) -> u128 {
+        self.hash
     }
 
     /// Its buffer, if it is one.
@@ -516,6 +529,11 @@ impl Laid {
     /// is not one a leaf holds, the leaf as it was and the change the rows' to make.
     pub(super) fn change(&mut self, key: &[u8], place: Place, value: Option<&Value>) -> Option<usize> {
         let size = self.size();
+        // What the row there added to the hash, taken out if the change is made.
+        let lost = place.at.ok().map_or(0, |at| {
+            let buffer = &self.run[place.buffer];
+            buffer.value(at).lift(&buffer.key(at))
+        });
         let buffer = &mut self.run[place.buffer];
         let moved = match buffer.try_change(key, place.at, value) {
             Tried::Made(moved) => moved,
@@ -545,6 +563,7 @@ impl Laid {
         if self.run.is_empty() {
             self.run.push(Buffer::lay(&[], size).expect("nothing fits a page"));
         }
+        self.hash = self.hash.wrapping_sub(lost).wrapping_add(value.map_or(0, |value| value.lift(key)));
         Some(moved)
     }
 }

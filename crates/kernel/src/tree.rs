@@ -839,6 +839,9 @@ pub struct Db<F: File> {
     /// How many bytes changes to leaves in memory have moved, and the most one has: [`Db::bytes_moved`].
     #[cfg(debug_assertions)]
     moved: (u64, u64),
+    /// How many rows the commits' builds have hashed: [`Db::rows_lifted`].
+    #[cfg(debug_assertions)]
+    lifted: u64,
     /// In the crate's own tests, whether a leaf written of rows is laid under one byte less of prefix than its keys
     /// share: a leaf the format reads and the writer never lays.
     #[cfg(test)]
@@ -1190,6 +1193,8 @@ impl<F: File> Db<F> {
             by_rows: false,
             #[cfg(debug_assertions)]
             moved: (0, 0),
+            #[cfg(debug_assertions)]
+            lifted: 0,
             #[cfg(test)]
             lay_otherwise: false,
             #[cfg(test)]
@@ -1245,6 +1250,15 @@ impl<F: File> Db<F> {
         self.by_rows = by_rows;
     }
 
+    /// How many rows the builds of its commits have hashed, writing a leaf: for a count that a leaf held as bytes is
+    /// not hashed again, its hash moved by its changes.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn rows_lifted(&self) -> u64 {
+        self.lifted
+    }
+
     /// Whether a write holds leaves it changes as rows.
     fn holds_rows(&self) -> bool {
         #[cfg(debug_assertions)]
@@ -1281,7 +1295,7 @@ impl<F: File> Db<F> {
             true => Node::Leaf(Rc::default(), Read::default()),
             false => {
                 let buffer = Buffer::lay(&[], self.store.page_size()).expect("nothing fits a page");
-                Node::Laid(Laid::one(buffer), Read::default())
+                Node::Laid(Laid::one(buffer, 0), Read::default())
             }
         }
     }

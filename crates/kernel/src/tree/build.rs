@@ -464,10 +464,14 @@ impl<F: File> Db<F> {
                     };
                     cells.push(Cell { key: key_part, value: value_part });
                     count += 1;
-                    hash = hash.wrapping_add(value.lift(key));
-                    // What a value is summed to does not change how many pages there are, and a count reads nothing
-                    // for it.
+                    // What a row is hashed and summed to does not change how many pages there are, and a count does
+                    // neither.
                     if !self.plan.counting {
+                        hash = hash.wrapping_add(value.lift(key));
+                        #[cfg(debug_assertions)]
+                        {
+                            self.lifted += 1;
+                        }
                         summary = summary.with(self.summary_of(layout, value)?);
                     }
                 }
@@ -516,13 +520,19 @@ impl<F: File> Db<F> {
     ) -> Result<Vec<(Bytes, Under)>, Error> {
         // A run of buffers is cut over all its rows, as a leaf of rows is; and so is a buffer whose rows the commit cuts
         // into more than one page. Where keys go on elsewhere, a shorter prefix does not lengthen their cells, so rows
-        // that fit a page under the prefix of all of them may be cut where the first of them share a longer one.
+        // that fit a page under the prefix of all of them may be cut where the first of them share a longer one. Where
+        // none does under the buffer's prefix, none does under a longer one, and every cell is shorter by what a longer
+        // prefix keeps: every run of the rows fits under its own, and the cuts are the one page.
         let size = self.store.page_size();
-        let rows = laid.rows();
-        let cuts = leaf_cuts(rows.len(), |at| &rows[at], size, last);
         let buffer = match laid.single() {
-            Some(buffer) if cuts.len() == 1 => buffer,
-            _ => return self.write_leaves(&rows, fence, seq, layout, last, &laid.kept()),
+            Some(buffer) if !buffer.has_long_keys() => buffer,
+            _ => {
+                let rows = laid.rows();
+                match laid.single() {
+                    Some(buffer) if leaf_cuts(rows.len(), |at| &rows[at], size, last).len() == 1 => buffer,
+                    _ => return self.write_leaves(&rows, fence, seq, layout, last, &laid.kept()),
+                }
+            }
         };
         if buffer.len() == 0 {
             return Ok(Vec::new());
@@ -560,6 +570,7 @@ impl<F: File> Db<F> {
         };
         if cfg!(debug_assertions) {
             let rows = placed_rows;
+            let cuts = leaf_cuts(rows.len(), |at| &rows[at], size, last);
             assert_eq!(cuts, [(0, rows.len(), buffer.leaf().prefix().len())], "a leaf held as bytes is a page of rows");
             // Each long key's rest is where it was placed or where it lay, of its length and hash: none stands in.
             let leaf = Leaf::open(&page).expect("it was laid");
@@ -585,12 +596,18 @@ impl<F: File> Db<F> {
             }
         }
         debug_assert_eq!(page::checksum(&page), Ok(checksum), "a page is sealed with its sum");
-        // What a row adds is of its value as the write holds it, as on the path of rows: not read back from where it
-        // was just placed.
-        let (mut hash, mut summary) = (0u128, Summary::NONE);
-        for (key, value) in &rows {
-            hash = hash.wrapping_add(value.lift(key));
-            if !self.plan.counting {
+        // What its rows hash to is carried with it, each change moving it by the rows it took out and put in; the sum
+        // over its rows is what it is held to, each row's value as the write holds it, not read back from where it was
+        // just placed. What they are summed to is summed again, where the tree keeps a summary.
+        let hash = laid.hash();
+        debug_assert_eq!(
+            hash,
+            buffer.rows().iter().fold(0u128, |hash, (key, value)| hash.wrapping_add(value.lift(key))),
+            "a leaf's hash is moved by its changes to what its rows hash to"
+        );
+        let mut summary = Summary::NONE;
+        if !self.plan.counting && layout.summary() > 0 {
+            for (_, value) in &buffer.rows() {
                 summary = summary.with(self.summary_of(layout, value)?);
             }
         }
@@ -601,7 +618,7 @@ impl<F: File> Db<F> {
             self.plan.laid_out += 1;
         }
         self.out(number, page);
-        let count = rows.len() as u64;
+        let count = buffer.len() as u64;
         let child = Child { page: number, checksum, stamp: seq, interval: seq, count, hash: hash.to_le_bytes() };
         Ok(vec![(fence.to_vec(), Under { child, summary: summary.bytes(layout) })])
     }

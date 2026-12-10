@@ -1116,7 +1116,7 @@ fn a_long_key_taken_out_and_put_again_leaves_every_page_accounted_for() {
     let key = |n: u8| [vec![b'L'; 1500], vec![n]].concat();
     let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
     let mut reference: Rows = BTreeMap::new();
-    let mut check = |db: &mut Db<Sim>, reference: &Rows, said: &str| {
+    let check = |db: &mut Db<Sim>, reference: &Rows, said: &str| {
         accounted(db, &BTreeMap::new(), said);
         assert_eq!(db.verify(Seq::NONE), Ok(()), "{said}");
         let all = (Bound::Unbounded, Bound::Unbounded);
@@ -1171,7 +1171,7 @@ fn a_leaf_of_long_keys_cut_and_joined_keeps_the_rests_whose_prefix_stands() {
     let key = |stem: u8, n: u8| [vec![stem], vec![b'x'; 1200], format!("{n:05}").into_bytes()].concat();
     let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
     let mut reference: Rows = BTreeMap::new();
-    let mut commit = |db: &mut Db<Sim>, reference: &mut Rows, puts: &[(u8, u8)], deletes: &[(u8, u8)], said: &str| {
+    let commit = |db: &mut Db<Sim>, reference: &mut Rows, puts: &[(u8, u8)], deletes: &[(u8, u8)], said: &str| {
         db.begin().expect("no write is open");
         for &(stem, n) in puts {
             db.put(b"t", &key(stem, n), &[n; 30]).expect("it is put");
