@@ -310,23 +310,38 @@ fn an_open_whose_newest_checkpoint_does_not_verify_stands_on_the_one_before_and_
 /// its tail moved.
 const SEGMENT: u64 = 2 * LEAST;
 
-/// What a read reads of the journal (D2b): the record that ended the last reading, read again to see it is there as
-/// it was read, and on from its end, what was appended since. Written before it was read: with nothing appended, each
-/// read alike, the record and the four bytes where the next would begin, under 200 bytes, where the check before
-/// read the journal again from its first segment, as the open did; with k commits appended, that and those k records'
-/// bytes and four more for each, read where its reading had ended.
+/// Make `k` commits of a row each, the `n`th on, each synced or not, and say how many bytes the journal grew by.
+fn appended<S: System>(hold: &mut Hold<S>, n: &mut u32, k: u32, synced: bool) -> u64 {
+    let from = hold.journal().tail();
+    for _ in 0..k {
+        hold.transact(|db| db.put(b"t", &key(*n), &n.to_le_bytes())).expect("it is committed");
+        *n += 1;
+        if synced {
+            hold.sync().expect("it syncs");
+        }
+    }
+    let to = hold.journal().tail();
+    assert_eq!(from.segment, to.segment, "in one segment");
+    to.at - from.at
+}
+
+/// What a read reads of the journal (D2b): again, what lies from the end of the newest commit a record read names
+/// durable to where the last reading ended, held to the chain hash it had there; and on from there, what was appended
+/// since. A record of W bytes read costs W and the four bytes of the length before the next, and a reading ends on four
+/// more. Written before it was read, with each commit synced before the next is made, so that each record names the
+/// commit before it durable: with nothing appended, each read alike, the last record and eight bytes, under 200 bytes,
+/// where the check before read the journal again from its first segment, as the open did; with k commits appended,
+/// that and those k records and four bytes more for each. With k commits made and not synced, each names durable the
+/// last synced, so every read reads them again, and four bytes for each and four more, until a commit made after a
+/// sync names them durable; and then a read with nothing appended is as before.
 #[test]
-fn a_read_reads_the_journal_on_from_where_the_last_ended() {
+fn a_read_reads_again_what_no_record_vouches_was_synced_and_on_from_where_the_last_ended() {
     let machine = Machine::new();
     let mut hold = Hold::make(machine.process(), PAGE, WHICH, SEGMENT, 1).expect("it is made");
-    for n in 0..40u32 {
-        hold.transact(|db| db.put(b"t", &key(n), &n.to_le_bytes())).expect("it is committed");
-    }
+    let mut n = 0u32;
+    appended(&mut hold, &mut n, 40, true);
     assert!(hold.checkpoint().expect("it is taken").is_some());
-    for n in 40..60u32 {
-        hold.transact(|db| db.put(b"t", &key(n), &n.to_le_bytes())).expect("it is committed");
-    }
-    hold.sync().expect("it syncs");
+    appended(&mut hold, &mut n, 20, true);
     let (mounted, asked) = Mounted::new(&machine);
     let mut unlocked = Unlocked::open(mounted, WHICH, SEGMENT).expect("it opens");
     let opened = unlocked.journal_read();
@@ -338,25 +353,27 @@ fn a_read_reads_the_journal_on_from_where_the_last_ended() {
     let idle: Vec<u64> = (0..5).map(|_| read(&mut unlocked)).collect();
     eprintln!("unlocked: the open read {opened} bytes of the journal; a read with nothing appended {idle:?}");
     assert!(idle.iter().all(|bytes| *bytes == idle[0]) && idle[0] < 200, "{idle:?}");
-    let mut n = 60u32;
     for k in [1u32, 3, 10] {
         let base = read(&mut unlocked);
         // Each commit's record here is as long as the last, so a reading that ended where the last did reads as much.
         assert_eq!(base, idle[0], "it read on from where the last reading ended");
-        let from = hold.journal().tail();
-        for _ in 0..k {
-            hold.transact(|db| db.put(b"t", &key(n), &n.to_le_bytes())).expect("it is committed");
-            n += 1;
-        }
-        let to = hold.journal().tail();
-        assert_eq!(from.segment, to.segment, "in one segment");
-        let appended = to.at - from.at;
+        let bytes_appended = appended(&mut hold, &mut n, k, true);
         let bytes = read(&mut unlocked);
         eprintln!(
-            "unlocked: {k} commits appended, {appended} bytes: a read read {bytes}, with nothing appended {base}"
+            "unlocked: {k} commits appended, {bytes_appended} bytes: a read read {bytes}, with nothing appended {base}"
         );
-        assert_eq!(bytes, base + appended + 4 * u64::from(k), "{k} commits");
+        assert_eq!(bytes, base + bytes_appended + 4 * u64::from(k), "{k} commits");
     }
+    let base = read(&mut unlocked);
+    let unsynced = appended(&mut hold, &mut n, 3, false);
+    assert_eq!(read(&mut unlocked), base + unsynced + 12, "3 commits appended and not synced");
+    let again: Vec<u64> = (0..3).map(|_| read(&mut unlocked)).collect();
+    eprintln!("unlocked: 3 commits not synced, {unsynced} bytes: each read after read {again:?}");
+    assert!(again.iter().all(|bytes| *bytes == unsynced + 16), "{again:?}");
+    hold.sync().expect("it syncs");
+    let vouching = appended(&mut hold, &mut n, 1, true);
+    assert_eq!(read(&mut unlocked), unsynced + vouching + 20, "the three and the commit that names them durable");
+    assert_eq!(read(&mut unlocked), idle[0], "and then as before");
     assert_eq!(*asked.borrow(), BTreeMap::new());
 }
 

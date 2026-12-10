@@ -43,7 +43,7 @@
 //!
 //! What is not here yet: a value too large for any record, which is staged (stage 4).
 
-use alloc::collections::BTreeSet;
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::fmt;
@@ -176,8 +176,6 @@ struct Found<F: File> {
     begins: Place,
     read: Vec<Read>,
     tail: (Place, Option<Hash128>),
-    /// Where the record begins whose end is the tail: none if none was read.
-    last: Option<Place>,
     /// Each commit read, by its number, and where its record ends.
     commits: Vec<(Seq, Place)>,
     checkpoints: Vec<(Seq, Kind)>,
@@ -195,16 +193,15 @@ fn found<S: System>(
     let mut read: Vec<Read> = Vec::new();
     // The tail is where the last transaction ended: the records of one its writer did not finish are written
     // over, and never stepped past.
-    let mut last = None;
     let (tail, chain) = {
         let mut reading = journal.read();
         let mut ended = reading.end();
-        while let Some((place, record)) = reading.next(system)? {
+        while let Some((_, record)) = reading.next(system)? {
             let ops: Option<Vec<tree::Done>> = record.ops().map(|op| tree::Done::of(&op)).collect();
             let (kind, epoch, durable) = (record.kind, record.epoch, record.durable);
             let end = reading.end();
             if !matches!(kind, Kind::Part | Kind::Seal { .. }) {
-                (ended, last) = (end, Some(place));
+                ended = end;
             }
             read.push(Read { end: end.0, kind, epoch, durable, ops: ops.unwrap_or_default() });
         }
@@ -251,7 +248,7 @@ fn found<S: System>(
         },
         _ => Seq::NONE,
     };
-    Ok(Found { journal, begins, read, tail: (tail, chain), last, commits, checkpoints, before })
+    Ok(Found { journal, begins, read, tail: (tail, chain), commits, checkpoints, before })
 }
 
 /// What the journal's records say of its checkpoints, folded one record at a time as a reading reaches it: each commit
@@ -261,29 +258,40 @@ fn found<S: System>(
 /// where `found` reads the journal again from the oldest segment kept.
 #[derive(Clone, Default, Debug)]
 struct Folded {
-    commits: BTreeSet<Seq>,
+    /// Each commit read, and where its record ends.
+    commits: BTreeMap<Seq, Place>,
     checkpoints: Vec<(Seq, Kind)>,
     stood: Option<(Seq, Seq)>,
+    /// The newest commit a record read names durable: what lies to its record's end was synced when that record was
+    /// appended, so no crash or write-back since has taken it.
+    durable: Seq,
 }
 
 impl Folded {
-    /// Fold a record of `kind`. A checkpoint's record comes after its commit's, which it is taken of once durable.
-    fn fold(&mut self, kind: Kind) {
+    /// Fold a record of `kind` that ends at `end`, appended when `durable` was. A checkpoint's record comes after its
+    /// commit's, which it is taken of once durable.
+    fn fold(&mut self, kind: Kind, durable: Seq, end: Place) {
+        self.durable = self.durable.max(durable);
         match kind {
             Kind::Commit { seq, .. } => {
-                self.commits.insert(seq);
+                self.commits.insert(seq, end);
             }
             Kind::Epoch { stands_on, before } => {
                 self.checkpoints.retain(|(seq, _)| *seq <= stands_on);
                 self.stood = Some((stands_on, before));
             }
-            Kind::Checkpoint { seq, .. } if self.commits.contains(&seq) => {
+            Kind::Checkpoint { seq, .. } if self.commits.contains_key(&seq) => {
                 self.checkpoints.retain(|(other, _)| *other != seq);
                 self.checkpoints.push((seq, kind));
                 self.stood = self.stood.filter(|(on, _)| *on != seq);
             }
             _ => {}
         }
+    }
+
+    /// Where the bytes a record read vouches were synced end: past the newest commit one names durable, if it was read.
+    fn vouched(&self) -> Option<Place> {
+        self.commits.get(&self.durable).copied()
     }
 
     /// The newest checkpoint and what is held before it, as [`found`] says them with no lock file to say what a
@@ -2520,11 +2528,9 @@ pub struct Unlocked<S: System> {
     /// The newest commit it replayed, or its checkpoint's: the commit it reads.
     seq: Seq,
     db: Db<S::File>,
-    /// The journal as it read it, where the last reading ended and the chain hash there, and where the record that
-    /// ended it begins.
+    /// The journal as it read it, and where the last reading ended and the chain hash there.
     journal: Journal<S::File>,
     tail: (Place, Option<Hash128>),
-    last: Option<Place>,
     /// What the records read say of the checkpoints.
     folded: Folded,
     /// The bytes read of the journal by readings of it given up for one from the oldest segment kept.
@@ -2546,10 +2552,10 @@ impl<S: System> Unlocked<S> {
     /// first record; [`Error::Replayed`] if a commit replayed does not come to its record's content hash; and what
     /// the system or the file refuses.
     pub fn open(mut system: S, database: Database, segment: u64) -> Result<Unlocked<S>, Error> {
-        let Found { journal, begins, read, tail, last, checkpoints, before, .. } =
+        let Found { journal, begins, read, tail, checkpoints, before, .. } =
             found(&mut system, database, segment, None)?;
         let mut folded = Folded::default();
-        read.iter().for_each(|record| folded.fold(record.kind));
+        read.iter().for_each(|record| folded.fold(record.kind, record.durable, record.end));
         debug_assert_eq!(
             folded.newest(),
             (checkpoints.first().map_or(Seq::NONE, |(seq, _)| *seq), before),
@@ -2608,19 +2614,7 @@ impl<S: System> Unlocked<S> {
             }
             newest = seq;
         }
-        Ok(Unlocked {
-            system,
-            database,
-            segment,
-            on,
-            seq: newest,
-            db: tree,
-            journal,
-            tail,
-            last,
-            folded,
-            read_before: 0,
-        })
+        Ok(Unlocked { system, database, segment, on, seq: newest, db: tree, journal, tail, folded, read_before: 0 })
     }
 
     /// The checkpoint it stands on.
@@ -2678,47 +2672,62 @@ impl<S: System> Unlocked<S> {
     }
 
     /// Read on from where the last reading ended, and fold what was appended since: the newest checkpoint and what is
-    /// held before it, as the records then say. None inside, if the reading comes to a segment that is gone: only a
-    /// trim deletes one, and one past where it read was trimmed only once a checkpoint committed after the open was
-    /// held before the newest, so its own is neither. None, if the record that ended the last reading is not there as
-    /// it was read: a writer that lost what it had not synced wrote over it, and the journal is read again.
+    /// held before it, as the records then say.
+    ///
+    /// What lies between the place the records read vouch was synced and where the last reading ended is read again
+    /// first, and has to come to that place with the chain hash it had: a record's own chain hash says what lay before
+    /// it when it was appended, not that it still does, since a crash or a failed write-back can lose an unsynced
+    /// sector and keep a later one. None, if it does not, or nothing read vouches for a place: the journal is read
+    /// again. None inside, if the reading on comes to a segment that is gone: only a trim deletes one, and one past
+    /// where it read was trimmed only once a checkpoint committed after the open was held before the newest, so its
+    /// own is neither.
     fn read_on(&mut self) -> Result<Option<Option<(Seq, Seq)>>, Error> {
         let (tail, chain) = self.tail;
-        if let Some(last) = self.last {
-            self.journal.at(last, None);
-            let mut reading = self.journal.read();
-            let read = reading.next(&mut self.system)?.map(|(_, record)| record.chain());
-            if read.is_none() || read != chain || reading.end().0 != tail {
-                return Ok(None);
+        let Some(from) = self.folded.vouched() else { return Ok(None) };
+        // From the place vouched for, the first record is taken on its own checksum: the chain hash at the tail holds
+        // it and every record after.
+        let mut past = from == tail;
+        self.journal.at(from, if past { chain } else { None });
+        let mut reading = self.journal.read();
+        let (mut ended, mut records) = (self.tail, Vec::new());
+        while let Some((_, record)) = reading.next(&mut self.system)? {
+            let (kind, durable, held) = (record.kind, record.durable, Some(record.chain()) == chain);
+            let end = reading.end();
+            if !past {
+                match end.0.cmp(&tail) {
+                    core::cmp::Ordering::Less => continue,
+                    core::cmp::Ordering::Equal if held => {
+                        past = true;
+                        continue;
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            if !matches!(kind, Kind::Part | Kind::Seal { .. }) {
+                ended = end;
+                records.push((kind, durable, end.0));
             }
         }
-        self.journal.at(tail, chain);
-        let mut reading = self.journal.read();
-        let (mut ended, mut last, mut kinds) = (self.tail, self.last, Vec::new());
-        while let Some((place, record)) = reading.next(&mut self.system)? {
-            let kind = record.kind;
-            if !matches!(kind, Kind::Part | Kind::Seal { .. }) {
-                (ended, last) = (reading.end(), Some(place));
-                kinds.push(kind);
-            }
+        if !past {
+            return Ok(None);
         }
         let end = reading.end().0;
         if end == Place::head(end.segment) && !self.journal.holds(end.segment) {
             return Ok(Some(None));
         }
-        kinds.into_iter().for_each(|kind| self.folded.fold(kind));
-        (self.tail, self.last) = (ended, last);
+        records.into_iter().for_each(|(kind, durable, end)| self.folded.fold(kind, durable, end));
+        self.tail = ended;
         Ok(Some(Some(self.folded.newest())))
     }
 
     /// Read the journal again from the oldest segment kept, as the open did: the newest checkpoint and what is held
     /// before it.
     fn read_again(&mut self) -> Result<(Seq, Seq), Error> {
-        let Found { journal, read, tail, last, .. } = found(&mut self.system, self.database, self.segment, None)?;
+        let Found { journal, read, tail, .. } = found(&mut self.system, self.database, self.segment, None)?;
         self.read_before += self.journal.copied();
         let mut folded = Folded::default();
-        read.iter().for_each(|record| folded.fold(record.kind));
-        (self.journal, self.tail, self.last, self.folded) = (journal, tail, last, folded);
+        read.iter().for_each(|record| folded.fold(record.kind, record.durable, record.end));
+        (self.journal, self.tail, self.folded) = (journal, tail, folded);
         Ok(self.folded.newest())
     }
 }
