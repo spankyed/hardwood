@@ -540,6 +540,13 @@ const CLAIMS: &[Claim] = &[
         &[by(5, Model), by(5, Sim)],
     ),
     claim(
+        "cost.one-sync-a-round",
+        "A round of waiting for durability asks the system to sync each journal segment the commits it makes \
+         durable lie in, once, and the data file not at all, however many commits that is; a commit asks for no sync \
+         of its own, and a checkpoint's syncs are the checkpoint's.",
+        &[by(5, Sim)],
+    ),
+    claim(
         "cost.snapshot-opens-nothing",
         "A snapshot begun in a process that has begun one before opens no file and maps none.",
         &[by(5, Sim)],
