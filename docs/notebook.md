@@ -263,6 +263,18 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   panicked, and each looking part has a counted bound, held to four times what it comes to (61 and 72 looks at
   most, of 4,096). Planted again, the same count fails in a hundredth of a second. A test that waits on another
   part's success hides that part's failure as a timeout.
+- **2026-12-09, the kernel's writer. The same shape a third time, found by capping the runner.** With those two
+  bounded, five of the twelve plants still never ended: their runners were shut down, not timed out. Run one test
+  at a time under a cap on memory, all five stopped in one test, `unwinds.rs`'s checkpoint given up at any step,
+  asking for 8 GiB: its checkpointing part looked for a flag only the writing part's finish set, and kept every
+  answer, so a panicked writer left it filling memory until the machine gave out. Bounded as the other two (at
+  most 949 checkpoints asked for in a run, of 8,192), a writer that panics now ends the run at once. Reading the
+  tests for the shape, `probes/tests/locks.rs` has it with real threads. Then every open loop in the kernel's and the checks'
+  tests was read for it: six wait on a flag another part sets, of which five had no end but the flag (now each
+  bounded, here, in #305 and in #310). Fifteen more end only on the kernel's own progress or the system's answer:
+  committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
+  asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
+  most it reaches, and each was shown to fail, naming that count, when held just under it.
 
 ## What review changed
 
