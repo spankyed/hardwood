@@ -172,3 +172,30 @@ fn evened(
         cuts[pages - 1] = (cut, to, other);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key whose rest is just what a cell holds once the prefix first narrows stays wholly in the page then, and
+    /// goes on elsewhere at a second narrowing in the same page, where the cut counts what it then takes. Four rows of
+    /// a 4096-byte page: `abcd` sets the prefix at four; the next, `abcd` and 511 bytes more, lies wholly in the cell;
+    /// `abce` narrows it to three, where that key's rest is 512 bytes, all a cell may hold; `abf` narrows it to two,
+    /// where it is 513 and goes on. The cut is held to the search in a build that checks itself, which a cut that let
+    /// the key go at the first narrowing would not be (#322's mutant at `len - shared > limits.key`).
+    #[test]
+    fn a_key_whose_rest_is_just_what_a_cell_holds_at_one_narrowing_goes_on_at_the_next() {
+        let size = 4096;
+        let limits = Limits::of(size);
+        assert_eq!(limits.key, 512);
+        let long = [&b"abcd"[..], &[b'q'; 511]].concat();
+        let rows: Vec<Row> = [b"abcd".to_vec(), long, b"abce".to_vec(), b"abf".to_vec()]
+            .into_iter()
+            .map(|key| (key, Value::Here(b"v".to_vec())))
+            .collect();
+        assert!(rows.windows(2).all(|pair| pair[0].0 < pair[1].0), "in order");
+        assert_eq!(rows[1].0.len() - 3, limits.key, "its rest at the first narrowing is all a cell holds");
+        let cuts = leaf_cuts(rows.len(), |at| &rows[at], size, true);
+        assert_eq!(cuts, vec![(0, 4, 2)], "one leaf under a prefix of two");
+    }
+}
