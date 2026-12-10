@@ -545,6 +545,33 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   true, and nothing held it. The figure was written before it was read, one sync of the one segment and nothing
   else that syncs or changes a file, and it was what was read at 1, 10 and 100 commits. Two plants, a sync at each
   commit and a sync for each commit a round covers, each fail it.
+- **2026-12-10, the kernel's writer. A fix that nothing reached.** W4 renamed a forgotten process's file out of the
+  listing where Windows refused to remove it while a writer kept a view of its slots. The throwaway that took the
+  rename out was green on Windows: NTFS there removes a file another process maps, its name at once, and the
+  forget test held a view the whole time. So the rename answered a refusal no run made. It stays, for a file system
+  that refuses, and is now reached by a refusal made on purpose: a read-only attribute. The first try at that was
+  wrong twice. `std::fs::remove_file` ignores the attribute on this toolchain, so the test's own setup, which asked
+  std's remove to be refused, failed before the forget was called; and the plant was read red by that same failure,
+  so it said nothing of the rename (the reviewer, reading af291c3). The forget and the tidy now remove through sys's
+  own remove, std's but keeping the attribute, and the test says the refusal by what follows the forget, not by
+  asking std. A plant is read red only at an assertion after the call it plants in.
+- **2026-12-10, the kernel's writer. A branch two days old, brought across.** D1 was written on 2026-12-08 and never
+  built: its commit sat on a branch of a clone, not on the remote, where track.md's name for it found nothing. Two
+  test systems written since on master had the wait without its time, which the compiler would have said; what it
+  would not have said is that the old commit's tests left two of track.md's three things unasked, a wake lost to the
+  time and a thread that ends on a close. A wait's time is a bound, not a deadline: each system's wait is told at
+  most its tenth of a second, and the time is looked at again on the system's clock each time it comes back.
+- **2026-12-10, the kernel's writer. Two lines a real clock never tells apart.** Planting on each comparison of D1's
+  times left two standing. The door made a wait again when the kernel came back before the door's time was up, which
+  the kernel's whole milliseconds allow by up to one; the system's sleep always ran past that, so no run reached the
+  second wait, and twenty-four waits a part of a millisecond past the tenth all passed without it. A wait that cannot
+  be reached is not held by the clock that would reach it. The door now gives the kernel one millisecond more, which an
+  argument shows enough and a test of the function that computes it pins, and makes the wait once. The other was a
+  system wait given none answering before it slept: the kernel answers a wait whose time is up without one, so no call
+  asks it, and the line is gone with the contract saying so. The argument for the one millisecond took the clock to be
+  exact to it, and Windows' tick count is not: it moves at the timer's interrupt, about every 15.6 ms, and the CI's
+  Windows answered a wait told 102.192 ms after 100.285. The twenty-four waits found it where no run on this machine
+  could. Windows now reads the same clock precisely.
 - **2026-12-10, the kernel's writer. A sentence of the design that nothing built.** design.md had said since the
   beginning that one sync runs at a time, guarded by a sync lock, and the kernel has no sync lock: the measurer's
   reading of four processes, a sync a commit in turn, is what showed it. D3's claim, a round syncs once, was true

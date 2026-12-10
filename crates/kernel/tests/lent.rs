@@ -86,9 +86,9 @@ impl System for Told {
         Err(Fault::Full)
     }
 
-    fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
+    fn wait(&self, word: usize, while_it_holds: u64, at_most: u64) -> Result<(), Fault> {
         self.told("wait");
-        assert_eq!((word, while_it_holds), (1, 2));
+        assert_eq!((word, while_it_holds, at_most), (1, 2, 3));
         Err(Fault::Full)
     }
 
@@ -119,7 +119,7 @@ fn each<S: System>(mut system: S) {
     assert_eq!(system.forget(5), full);
     assert_eq!(system.lock(Lock::Writer, How::Shared, true), Ok(false));
     assert_eq!(system.unlock(Lock::Recovery), full);
-    assert_eq!(system.wait(1, 2), full);
+    assert_eq!(system.wait(1, 2, 3), full);
     assert_eq!(system.wake(6), full);
     assert_eq!(system.now(), 77);
 }

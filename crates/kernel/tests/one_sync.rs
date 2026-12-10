@@ -145,9 +145,9 @@ impl System for Counted {
         self.process.unlock(which)
     }
 
-    fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
+    fn wait(&self, word: usize, while_it_holds: u64, at_most: u64) -> Result<(), Fault> {
         ask(&self.asked, "wait".into());
-        self.process.wait(word, while_it_holds)
+        self.process.wait(word, while_it_holds, at_most)
     }
 
     fn wake(&self, word: usize) -> Result<(), Fault> {
