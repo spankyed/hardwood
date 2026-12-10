@@ -1027,7 +1027,7 @@ impl<S: System> Hold<S> {
             let _ = self.checkpoint_unless_writing();
         }
         if self.lock.committed() > self.lock.durable() {
-            let _ = self.sync_if(false, false);
+            let _ = self.sync_if(false, false, None);
         }
         if self.journal.has_zeros_unsynced() {
             let _ = self.under_the_sync_lock(|hold| Ok(hold.journal.sync_zeros()));
@@ -1292,7 +1292,7 @@ impl<S: System> Hold<S> {
                 self.lock.poison();
             }
             self.tree.abandon();
-            let _ = self.system.unlock(Lock::Writer);
+            let _ = self.let_go_of_the_writer_lock();
         }
     }
 
@@ -1317,7 +1317,7 @@ impl<S: System> Hold<S> {
             Ok(seq) => Ok(seq),
             Err(refused) => {
                 let refused = self.as_in_session(refused);
-                self.system.unlock(Lock::Writer)?;
+                self.let_go_of_the_writer_lock()?;
                 Err(refused)
             }
         }
@@ -1331,7 +1331,7 @@ impl<S: System> Hold<S> {
         locked.unwinding = false;
         drop(locked);
         let answer = answer.map_err(|refused| self.as_in_session(refused));
-        self.system.unlock(Lock::Writer)?;
+        self.let_go_of_the_writer_lock()?;
         answer
     }
 
@@ -1412,8 +1412,18 @@ impl<S: System> Hold<S> {
         locked.unwinding = false;
         drop(locked);
         let answer = answer.map_err(|refused| self.as_in_session(refused));
-        self.system.unlock(Lock::Writer)?;
+        self.let_go_of_the_writer_lock()?;
         answer.map(Some)
+    }
+
+    /// Let the writer lock go, then bump the wake word and wake whoever sleeps on it: one that waits for a commit, and
+    /// one that tries the lock between sleeps, which finds it free. Woken before the lock is let go, the second would
+    /// be refused and sleep its whole bound; and a write that commits nothing wakes it too.
+    fn let_go_of_the_writer_lock(&mut self) -> Result<(), Error> {
+        let unlocked = self.system.unlock(Lock::Writer);
+        self.lock.bump_wake();
+        let _ = self.system.wake(WAKE);
+        Ok(unlocked?)
     }
 
     /// Under the writer lock: refuse a poisoned session, mend what a dead writer left, and follow the commit the
@@ -1923,7 +1933,7 @@ impl<S: System> Hold<S> {
         })?;
         // What must append again first, or looked as a commit was published, syncs as a round does, its sync lock taken
         // under the writer lock. A sync with nothing to do does nothing.
-        if synced.is_none() && self.sync_if(wait, false)?.is_none() {
+        if synced.is_none() && self.sync_if(wait, false, None)?.is_none() {
             return Ok(None);
         }
         let appended = self.locked_if(wait, |hold| {
@@ -1949,12 +1959,19 @@ impl<S: System> Hold<S> {
             Ok(Some((before, hold.lock.epoch().map(|(epoch, _)| epoch))))
         })?;
         let Some(Some((before, appended_in))) = appended else { return Ok(None) };
-        // The record's sync, a checkpoint's own, under the sync lock again and with the writer lock let go.
-        let synced = self.under_the_sync_lock(|hold| Ok(hold.journal.sync()))?;
-        if synced.is_err() {
-            self.lock.poison();
-            return Err(Error::Poisoned);
-        }
+        // The record's sync, under the sync lock again and with the writer lock let go. It notes everything committed
+        // as any sync does, where this process vouches for it: commits made while the data file synced and while the
+        // record waited for the writer lock lie before the tail it notes, and their waiters are answered by it rather
+        // than wait behind it for nothing and sync again. Where it does not vouch, or nothing is past the durable
+        // number, it syncs the record alone.
+        self.under_the_sync_lock(|hold| match hold.noted_without_the_lock() {
+            Some(noted @ (_, _, Some(_))) => hold.synced(noted).map(|_| ()),
+            _ if hold.journal.sync().is_err() => {
+                hold.lock.poison();
+                Err(Error::Poisoned)
+            }
+            _ => Ok(()),
+        })?;
         let below = self.locked_if(wait, |hold| {
             hold.in_session()?;
             let (newest, _) = hold.lock.checkpoints();
@@ -2066,13 +2083,25 @@ impl<S: System> Hold<S> {
     ///
     /// [`Error::Poisoned`] if the session is or if the sync failed, and what the system and the journal refuse.
     pub fn sync(&mut self) -> Result<Seq, Error> {
-        Ok(self.sync_if(true, true)?.expect("a lock waited for is given"))
+        Ok(self.sync_if(true, true, None)?.expect("a lock waited for is given"))
+    }
+
+    /// [`Hold::sync`] for the commit of `seq`: answered once the durable number has come to it, or to the newest
+    /// commit if `seq` is past that, though commits made since are not durable. A process whose commit a sync in
+    /// flight noted is answered as that sync returns, and does not make the next for commits made after its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Hold::sync`].
+    pub fn sync_to(&mut self, seq: Seq) -> Result<Seq, Error> {
+        Ok(self.sync_if(true, true, Some(seq))?.expect("a lock waited for is given"))
     }
 
     /// [`Hold::sync`], waiting for the writer lock or not: none, and nothing synced, if it is not waited for and
     /// another process holds it. One that does not `begin` leaves an epoch not begun to the next write or sync: a
-    /// close or a checkpoint, which a session that only reads does not append for.
-    fn sync_if(&mut self, wait: bool, begin: bool) -> Result<Option<Seq>, Error> {
+    /// close or a checkpoint, which a session that only reads does not append for. With `until`, the commit waited for
+    /// is that, or the newest if it is past it; without, the newest.
+    fn sync_if(&mut self, wait: bool, begin: bool, until: Option<Seq>) -> Result<Option<Seq>, Error> {
         // A thread whose write is open holds the writer lock, and tries the sync lock under it.
         if self.open.is_some() {
             self.in_session()?;
@@ -2089,6 +2118,7 @@ impl<S: System> Hold<S> {
         }
         let beginning = begin && self.epoch_not_begun();
         let newest = self.lock.committed();
+        let newest = until.map_or(newest, |until| until.min(newest));
         if !beginning {
             if !self.sync_lock(Some(newest))? {
                 return Ok(Some(self.lock.durable()));
@@ -2101,7 +2131,7 @@ impl<S: System> Hold<S> {
             self.let_go_of_the_sync_lock()?;
         }
         if !wait {
-            return self.locked_if(false, |hold| hold.round_under_the_writer_lock(beginning));
+            return self.locked_if(false, |hold| hold.round_under_the_writer_lock(beginning, newest));
         }
         // The writer lock is tried too, never waited for in a call, with the durable number looked at between tries: a
         // sync another makes meanwhile may cover the newest commit, and the round is answered. An epoch to begin is not
@@ -2115,7 +2145,7 @@ impl<S: System> Hold<S> {
                     return Ok(Some(self.lock.durable()));
                 }
             }
-            if let Some(durable) = self.locked_if(false, |hold| hold.round_under_the_writer_lock(beginning))? {
+            if let Some(durable) = self.locked_if(false, |hold| hold.round_under_the_writer_lock(beginning, newest))? {
                 return Ok(Some(durable));
             }
             self.system.wait(WAKE, wake, LOOK)?;
@@ -2123,11 +2153,13 @@ impl<S: System> Hold<S> {
     }
 
     /// Under the writer lock: the round of a sync that must append again or begin the session's epoch, with the sync
-    /// lock tried under it.
-    fn round_under_the_writer_lock(&mut self, beginning: bool) -> Result<Seq, Error> {
+    /// lock tried under it. Answered without a sync once the durable number has come to `waited`, unless an epoch is
+    /// begun, whose commit is then the one waited for.
+    fn round_under_the_writer_lock(&mut self, beginning: bool, waited: Seq) -> Result<Seq, Error> {
         let copy = self.ready()?;
         let copy = if beginning { self.begun(copy)? } else { copy };
-        if !self.sync_lock(Some(copy.committed))? {
+        let enough = if beginning { copy.committed } else { waited.min(copy.committed) };
+        if !self.sync_lock(Some(enough))? {
             return Ok(self.lock.durable());
         }
         self.holding_the_sync_lock(|hold| {
@@ -2396,9 +2428,8 @@ impl<S: System> Hold<S> {
         self.lock.store_root(root.map(|root| (root.child.page, root.height)));
         self.lock.store_committed(seq);
         self.lock.clear();
-        self.lock.bump_wake();
-        // A process that waits on the word is woken by the bump; one the system could not wake looks again.
-        let _ = self.system.wake(WAKE);
+        // Whoever waits for the commit is woken as the writer lock is let go, which follows in the same call: woken
+        // here, a process that tries the writer lock would find it held, and sleep its whole bound.
     }
 
     /// What a writer does that finds the in-progress word set.
@@ -2494,7 +2525,7 @@ impl<S: System> Drop for Locked<'_, S> {
             }
             self.hold.tree.abandon();
             self.hold.open = None;
-            let _ = self.hold.system.unlock(Lock::Writer);
+            let _ = self.hold.let_go_of_the_writer_lock();
         }
     }
 }

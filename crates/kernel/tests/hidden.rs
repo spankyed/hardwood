@@ -4,7 +4,7 @@
 mod between;
 mod chain;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use hardwood_format::journal::Kind;
@@ -20,16 +20,33 @@ use hardwood_sim::schedule::{self, Deaths, Ended, Part};
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
 
+thread_local! {
+    /// How many times another process ran between a process's calls, in the test this thread runs.
+    static RAN: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Whether neither the writer lock nor the sync lock is held: another process run between a process's calls runs
-/// only then, since what it would wait for the paused one to let go of, nothing would.
+/// only then, since what it would wait for the paused one to let go of, nothing would. Each time it is, it is counted.
 fn free(other: &mut Hold<Process>) -> bool {
-    [Lock::Writer, Lock::Sync].into_iter().all(|which| {
+    let free = [Lock::Writer, Lock::Sync].into_iter().all(|which| {
         let taken = other.system().lock(which, How::Exclusive, false).expect("it is asked");
         if taken {
             other.system().unlock(which).expect("it is let go");
         }
         taken
-    })
+    });
+    if free {
+        RAN.set(RAN.get() + 1);
+    }
+    free
+}
+
+/// That another process ran between calls in the test this thread runs, said and asserted: that a lock was held at
+/// every call would leave the test asking nothing, unseen.
+fn ran_between(test: &str) {
+    let ran = RAN.take();
+    eprintln!("hidden: {test}: another process ran between calls {ran} times");
+    assert!(ran > 0, "{test}: another process ran at no call");
 }
 
 fn put(hold: &mut Hold<Process>, n: u8, with: u8) -> Seq {
@@ -231,6 +248,7 @@ fn a_process_a_recovery_expired_publishes_no_checkpoint() {
         }
     }
     assert!(expired > 10 && whole > 0, "{expired} expired, {whole} whole");
+    ran_between("a_process_a_recovery_expired_publishes_no_checkpoint");
 }
 
 /// The journal's records that are no commit's: each checkpoint's commit, and what each epoch stands on.
@@ -428,6 +446,7 @@ fn a_checkpoint_an_epoch_was_begun_across_is_not_published() {
         }
     }
     assert!(refused > 0 && published > 0, "{refused} refused, {published} published");
+    ran_between("a_checkpoint_an_epoch_was_begun_across_is_not_published");
 }
 
 /// A checkpoint whose record was refused its sync has its pages written over, all but what was stamped since the one
@@ -641,6 +660,7 @@ fn a_checkpoint_whose_commit_is_trimmed_is_none() {
         none += 1;
     }
     assert!(none > 3, "{none}");
+    ran_between("a_checkpoint_whose_commit_is_trimmed_is_none");
 }
 
 /// What an open replays after the newest is laid out in what the one before it does not hold: both are whole after.
@@ -739,6 +759,7 @@ fn a_checkpoint_a_newer_is_published_across_is_not_published() {
         }
     }
     assert!(newer > 10 && own > 0, "{newer} newer, {own} its own");
+    ran_between("a_checkpoint_a_newer_is_published_across_is_not_published");
 }
 
 /// The first checkpoint there is, with commits made between any two of its calls, and with another's that notes a newer
@@ -803,6 +824,7 @@ fn the_first_checkpoint_s_pages_are_held_as_it_is_taken() {
         }
         assert!(across > 3, "another {another}: {across}");
     }
+    ran_between("the_first_checkpoint_s_pages_are_held_as_it_is_taken");
 }
 
 /// A checkpointer dies before it publishes, and the next is the first published: an open does not take the other, which

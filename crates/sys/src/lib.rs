@@ -778,18 +778,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hardwood-unlocks-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut closes = Directory::open(&dir).expect("it opens");
-        for which in [Lock::Writer, Lock::Recovery, Lock::Own] {
+        for which in [Lock::Writer, Lock::Sync, Lock::Recovery, Lock::Own] {
             assert_eq!(closes.lock(which, How::Exclusive, true), Ok(true));
         }
         let of = closes.me();
         let copies: Vec<_> = closes.opens.values().map(|file| file.try_clone().expect("it is copied")).collect();
-        assert_eq!(copies.len(), 3);
+        assert_eq!(copies.len(), 4);
         let mut asks = Directory::open(&dir).expect("it opens");
         assert_eq!(asks.lock(Lock::Of(of), How::Shared, false), Ok(false));
         drop(closes);
-        for (which, how) in
-            [(Lock::Writer, How::Exclusive), (Lock::Recovery, How::Exclusive), (Lock::Of(of), How::Shared)]
-        {
+        for (which, how) in [
+            (Lock::Writer, How::Exclusive),
+            (Lock::Sync, How::Exclusive),
+            (Lock::Recovery, How::Exclusive),
+            (Lock::Of(of), How::Shared),
+        ] {
             assert_eq!(asks.lock(which, how, false), Ok(true), "{which:?}");
         }
         drop((asks, copies));
