@@ -200,7 +200,7 @@ fn checkpoints_never_published_hide_none_that_were() {
 /// expired one does from there publishes no checkpoint: nothing has held its pages since.
 #[test]
 fn a_process_a_recovery_expired_publishes_no_checkpoint() {
-    let (mut expired, mut whole) = (0, 0);
+    let (mut expired, mut whole, mut after) = (0, 0, 0);
     for call in 0.. {
         let machine = Machine::new();
         machine.sync_as(Syncing::AsLinux);
@@ -237,10 +237,23 @@ fn a_process_a_recovery_expired_publishes_no_checkpoint() {
             || answered = Some(hold.checkpoint()),
         );
         if let Some(stood) = *stood.borrow() {
-            assert!(matches!(answered, Some(Err(Error::Expired | Error::Poisoned))), "call {call}: {answered:?}");
+            // A recovery made at a call after the checkpoint was published, the wake as its writer lock is let go,
+            // found it published: it was not the expired one's.
+            match answered {
+                Some(Ok(Some(seq))) => {
+                    assert_eq!(stood.0, seq, "call {call}: published after the recovery");
+                    after += 1;
+                }
+                _ => {
+                    assert!(
+                        matches!(answered, Some(Err(Error::Expired | Error::Poisoned))),
+                        "call {call}: {answered:?}"
+                    );
+                    expired += 1;
+                }
+            }
             let now = other.borrow().lock_file().checkpoints();
             assert_eq!(now, stood, "call {call}: answered {answered:?}");
-            expired += 1;
         }
         whole += u32::from(matches!(answered, Some(Ok(Some(_)))));
         if !more {
@@ -248,6 +261,7 @@ fn a_process_a_recovery_expired_publishes_no_checkpoint() {
         }
     }
     assert!(expired > 10 && whole > 0, "{expired} expired, {whole} whole");
+    eprintln!("hidden: {expired} checkpoints expired by a recovery, {after} recovered after it was published");
     ran_between("a_process_a_recovery_expired_publishes_no_checkpoint");
 }
 
