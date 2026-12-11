@@ -880,7 +880,18 @@ code.
 - **R7.** `Store::page` copies a page out into a vector and then into a counted slice: one allocation and one
   copy. Whether a reader keeps pages at all above the leaf is decided here: kept for the process and the leaf
   copied (design.md stands), or searched through small copies (design.md's "copied out of the map whole"
-  changes). Decide by a reading of both.
+  changes). Decide by a reading of both. **Landed, the first way, and the second not built**: the page is copied
+  out once, into the slice it is kept in; and the pages a reader kept are left with its process's reading store
+  for the next reader, where each snapshot had begun with none and copied every page it reached out of the file
+  again. A page kept is used only where it is the child its parent has, as it always was. A commit's root has no
+  parent, so what is kept at its number is dropped before each begin reads it: `held.rs` makes commits until a
+  root lies at a number an earlier root lay at, and without the drop a reader is answered an earlier commit.
+  Two readers at once: the second begins with none. Read on a real machine, unrecorded, twice (load 46 to 77 on
+  10 cores, the ratios within one run and the same both times): a point read with a snapshot around it 3.6 µs
+  against LMDB's 2.4, 1.47 of it, where it was 1.65; inside one snapshot 2.2 against 1.4, 1.58, where it was
+  1.68. The second way is not read: a point read inside one snapshot of a million keys misses what is kept at
+  the leaf nearly every time, so what is left there is the leaf's copy out of the file, which is R10's (the map)
+  to remove and not a smaller copy's.
 - **R8.** `scan`, `count`, `rank` and the reads a write makes walk `Leaf::cells` and `Branch` entries in a page's
   bytes. W5 does this for a write; R8 is the rest.
   - **Written before it was built** (the floor table, #371): a scan asks the allocator twice a row where it asked
@@ -903,9 +914,11 @@ code.
     every kind of end, keys that go on elsewhere and values that lie elsewhere, forward, backward and limited;
     every row selected by its place and every key got; every key, every key between two and every beginning of
     each as a start and as an end, which is every separator; the pages read at each; and all of it inside a
-    write that has changed some leaves. `crates/measure/tests/walks.rs` holds the allocator's counts. 44 mutants
-    planted by hand, 43 caught. The one left is the answer of none for a row past a leaf's last, which only a
-    leaf of fewer rows than its parent says reaches, and no writer writes one.
+    write that has changed some leaves. `crates/measure/tests/walks.rs` holds the allocator's counts. 45 mutants
+    planted by hand, each caught. One was left at first, the answer of none for a row past a leaf's last, which
+    only a leaf of fewer rows than its parent says reaches and no writer writes. It is reached by an operation
+    written by hand (the kernel's writer, reading #372): a tree built aside and planted with one added to its
+    root's count, the row past its last then asked of a leaf, and of a branch that has no entry it is under.
   - **What is left of a scan's row:** the key and the value copied out, which `scan` answers. R9 and E3 give
     them to a closure where they lie.
 - **R9.** The door's scan gives each row to a closure, or fills one buffer: plan.md already owes reads by

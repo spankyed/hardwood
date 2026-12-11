@@ -296,6 +296,12 @@ impl Buffer {
         }
     }
 
+    /// Its values that are not in its cells, as a row holds each, in order: where one lies, or one held beside the
+    /// stand-in its cell has. The rows it holds have these values and no others but in their cells.
+    pub(super) fn elsewhere(&self) -> impl Iterator<Item = Value> + '_ {
+        (0..self.len()).filter(|nth| self.cell(*nth).value.rest.is_some()).map(|nth| self.value(nth))
+    }
+
     /// What of its values lies in pages of its own: no stand-in.
     pub(super) fn spills(&self) -> impl Iterator<Item = Spill> + '_ {
         (0..self.len()).filter(|nth| self.held(*nth).is_none()).filter_map(|nth| self.cell(nth).value.rest)
@@ -464,6 +470,11 @@ impl Laid {
     /// Its long keys whose rests lie where they lie, by key: where the rest begins in the key, and its spill.
     pub(super) fn kept(&self) -> BTreeMap<Bytes, (usize, Spill)> {
         self.run.iter().flat_map(Buffer::kept).collect()
+    }
+
+    /// Its values that are not in its cells, as [`Buffer::elsewhere`] says them, buffer after buffer.
+    pub(super) fn elsewhere(&self) -> impl Iterator<Item = Value> + '_ {
+        self.run.iter().flat_map(Buffer::elsewhere)
     }
 
     /// Its rows, as the path of rows holds them.
