@@ -30,10 +30,21 @@ use crate::space::{Changed, Extent, Space};
 use crate::system::File;
 
 /// How many rounds of taking pages a commit's chain is given to find as many as its change needs. A round takes what
-/// the change then needs. A page taken from what is free changes one free extent at most, said as one gone and one
-/// come, 32 bytes, and one from the end of the file changes the end alone; a page of 4 KiB or more says over a hundred
-/// such, so each round needs at most a hundredth as many more pages as the one before took, and any change is found in
-/// a handful of rounds.
+/// the change then needs. A page taken from what is free is taken from the head of an extent (`Space::take`,
+/// `Space::take_head`), so it changes that extent alone and never splits one: said as one gone and one come, 32 bytes.
+/// One from the end of the file changes the end alone. So the pages a round takes add at most 32 bytes each to the
+/// change, at the head of its lists. What a change takes of pages is its bytes and what each page leaves unfilled at
+/// its end; a page within one list leaves the same whatever came before it, so entries added change what is left
+/// unfilled only on the pages where one list gives way to the next, five at most, by less than the largest entry each
+/// (59 bytes). A round that took `Δ` pages makes the next need at most `⌈(32·Δ + 5·59) / room⌉` more, `room` being what a
+/// page holds of the lists (4,042 bytes of a 4 KiB page): no more than `⌈Δ / b⌉` for `b = ⌊(room − 5·59) / 32⌋`, 117.
+/// Rounding up never reaches none by itself: what ends it is slack. A round that takes one page leaves at least
+/// `room − 32·Δ − 5·59` unfilled, `Δ` being what the round before took, and the next round fits there and takes none, or
+/// where `Δ` was over a hundred and six, takes one more page and the round after it none. So a commit whose first round
+/// takes `p` pages is found in at most `3 + ⌈log_b p⌉` rounds (`crates/kernel/tests/left.rs`), three for a chain of up
+/// to 117 pages. The last round takes no page, and still finds the change: where the chain begins again, it looks at
+/// every extent as each round before did, and its looks are counted in that bound. The bound here only makes sure no
+/// change to how either ends keeps a commit from ending.
 pub(super) const ROUNDS: usize = 64;
 
 /// What a commit said of the file's space, and the chain it said it in. What it said is free and waits is what the
@@ -479,6 +490,10 @@ impl<F: File> Db<F> {
         let size = self.store.page_size();
         // The chain is begun again once its pages after its whole are as many as the whole was when it began.
         let again = said.is_none_or(|said| said.chain.len() - said.whole >= said.whole);
+        #[cfg(debug_assertions)]
+        {
+            self.begun_again += u64::from(again);
+        }
         let from = match said {
             Some(said) if !again => Some(said),
             Some(said) => {
@@ -509,14 +524,22 @@ impl<F: File> Db<F> {
             #[cfg(debug_assertions)]
             assert_eq!(
                 diff,
-                Diff::between(from.unwrap_or(&Said::default()), &self.now(), &self.dropped),
+                self.space.unlooked(|| Diff::between(from.unwrap_or(&Said::default()), &self.now(), &self.dropped)),
                 "what the space kept of what changed is what comparing finds"
             );
             let needs = diff.change(end).pages(size);
             if taken.len() >= needs {
                 found = Some((end, diff));
                 self.rounds = self.rounds.max(round);
+                #[cfg(debug_assertions)]
+                {
+                    self.chain_rounds.0 = round as u64;
+                }
                 break;
+            }
+            #[cfg(debug_assertions)]
+            if round == 1 {
+                self.chain_rounds.1 = needs as u64;
             }
             for _ in taken.len()..needs {
                 // The page past the last the commit writes, or past the chain's last, where a free extent begins there:
@@ -576,7 +599,7 @@ impl<F: File> Db<F> {
             whole,
             #[cfg(debug_assertions)]
             lists: {
-                let now = self.now();
+                let now = self.space.unlooked(|| self.now());
                 (now.free, now.waiting)
             },
         };

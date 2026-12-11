@@ -389,6 +389,31 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
   asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
   most it reaches, and each was shown to fail, naming that count, when held just under it.
+- **2026-12-10, the kernel's writer. A loop that ended only when others stopped, found by D2c's model and its
+  review.** A sync that finds the writer lock held leaves the vouching record to whoever holds it. As first written,
+  a process that took the lock to vouch looked again once it let go, once. The design run failed in 29 steps: a sync
+  that ended during its second hold left the record to it, and it had no look left. Looking again after every hold
+  passed the run, and I called the loop bounded by the durable number's range. The reviewer, on #366, showed it was
+  not: a process that commits between another's holds, and whose sync finds it holding, buys it one more round,
+  without end, and a model with three commits cannot show that. The reviewer's bound, that a holder looks again only
+  if nothing was committed since its round began, broke in the model in 22 steps: the record was left to the very
+  holder told not to look. Any rule in which the sync never waits and only the holder looks again goes round, since
+  the holder's own gap between its look and its letting go is where the next sync lands. So the rule changed. Every
+  taker of the lock writes in a word of the lock file why it holds it, before its look; a sync that reads that a
+  vouch holds waits for the lock, which a vouch holds for a look and an append; one that reads anything else leaves
+  the record to that holder, which looks once when it lets go. Nothing loops, and a check holds that no process
+  takes the lock to vouch twice in one round. The reviewer also had the model split a commit's append from its
+  letting go, give it a recovery that takes the lock, and let a wait give up, which costs freshness only.
+  Read on #366, two more. A hand mutant in which a sync answered by another's does not look passed: in the model the
+  one that raised the number always looks after, and only its death between the two needs the answered look, and
+  the model had no death. It has one now, with a ghost of who is still to look, and the end property allows a commit
+  left unvouched only where what was to be looked at was left to nobody living. Writing that ghost took three runs,
+  each a trace that showed it too generous or too strict: a death excused while another was still to look; a sync
+  that left the record to a hold that then ended by a death, which hands it to nobody and costs freshness only; and
+  a vouch counted as still to look after its look under the lock, its last. And a sync waited out a whole write
+  behind a vouch: now every mark of the word wakes the waiters, and one woken reads it again and leaves the record
+  to any holder but a vouch. The recovery that does not mark, removed, now breaks that sooner than the property that
+  named it before.
 - **2026-12-10, the kernel's writer. A page a refused commit wrote over, that the refusal left dropped.** #354's
   head, with W3c and #361 merged in, failed the reviewer's long run under refusals at one seed: a commit answered
   that its store was poisoned. A trace of the one page said why. A commit walked a page of a subtree dropped whole,
@@ -611,6 +636,29 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   misses its slot before that load reuses only what is older than the root it reads, and an add moved to just
   after the swap broke no assertion that is about a snapshot. An add moved past the load of the root does, and that
   is the plant the tests hold. The kernel keeps the add before the mark, as the model has it.
+- **2026-12-11, the kernel's writer. What W6's note missed, and two figures written before the reading.** W6 has a
+  write note what each page of the commit before names as it loads it to change, so that its commit finds what it
+  stops using without reading the page again. `left.rs` counts the pages read again that were not noted, and found
+  three ways in. A commit changes the catalog as it builds, with the write taken out, so the catalog's leaf was
+  loaded with nowhere to note it. A cut, a root giving way and neighbours read aside to be joined loaded through the
+  path that does not note. And once the catalog was noted beside the write, the note was cleared as each try of a
+  commit began, while a commit refused and made again keeps the catalog in memory and loads it no more, so every try
+  after the first read it again. The note is now kept until the next write begins. Two figures were written before
+  the reading and were wrong. Fewer than six of eighteen commits would begin the space's chain again: nine did,
+  since a commit of a hundred rows writes several pages of the chain's change and the whole of a small space is a
+  page or two. And such a commit would look at every extent once more: it looks once in each round of taking the
+  chain's pages, two in these runs. The test holds the bound that was read, the per-page figure and every extent
+  once a round, and says what was guessed. The reviewer then showed the claim itself was false: a commit that begins
+  the chain again writes the space whole, so its cost grows with the free extents, and the cost is paid for only over
+  the commits before it. `cost.commit-by-what-it-changed` is withdrawn for `cost.run-by-what-it-changed`, and a
+  thousand commits with tables dropped and ranges deleted hold it. That run proved three more figures wrong, each
+  written before its reading. A commit's looks per page written held over eighteen commits and failed at the
+  ninety-ninth: a commit makes free what the commits before it stopped using, and looks at each such extent.
+  Counted as one look each, that failed after a range deleted made a hundred free: freeing an extent looks at it
+  five times, in the queue, joining it, and telling it free. And rounds of taking a chain's pages, written as
+  `2 + ⌈log₁₂₈ p⌉` with slack said to end them at once, came to three where the first took one page: a round's
+  slack may be anything short of a page, and entries added at the head of the lists change what the pages where
+  one list gives way to the next leave unfilled. The bound now derived is `3 + ⌈log₁₁₇ p⌉`.
 - **2026-12-10, the kernel's writer. A run's length, written before it was read.** W3 writes a commit's pages one
   call a run. Before the reading, the figure written was a run of at least 8 pages over the sim's drive of 80
   commits. It was 7.9: 12,201 pages in 1,545 runs, 3,513 writes against 14,169 a page at a time. How long a run

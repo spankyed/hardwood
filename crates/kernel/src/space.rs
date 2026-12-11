@@ -46,7 +46,25 @@ pub struct Space {
     changed: Changed,
     /// Since a mark, each change and what undoes it.
     undo: Option<Undo>,
+    /// How many extents it has looked at, in a build with checks: [`Space::looked`].
+    looked: Looked,
+    /// Of those, how many it looked at to make free what waited: [`Space::released`].
+    released: Looked,
 }
+
+/// A count of the extents a space has looked at: each one an operation reads of its free extents, of those held out,
+/// of those a commit says are free, or of those waiting, whether it then changes it or not. It is not what the space
+/// is, so two spaces alike but for it are alike.
+#[derive(Clone, Default, Debug)]
+struct Looked(core::cell::Cell<u64>);
+
+impl PartialEq for Looked {
+    fn eq(&self, _: &Looked) -> bool {
+        true
+    }
+}
+
+impl Eq for Looked {}
 
 /// What changed of the space since it was last said: what stopped being free and what came to be, and what stopped
 /// waiting and what came to.
@@ -101,6 +119,42 @@ impl Space {
         Space::default()
     }
 
+    /// That `extents` more were looked at.
+    #[allow(clippy::unused_self, reason = "a build with checks counts them")]
+    fn look(&self, extents: u64) {
+        #[cfg(debug_assertions)]
+        self.looked.0.set(self.looked.0.get() + extents);
+        let _ = extents;
+    }
+
+    /// How many extents it has looked at since it was made: each one an operation read of what is free, held out, said
+    /// to be free or waiting. Counted in a build with checks, for `cost.run-by-what-it-changed`.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn looked(&self) -> u64 {
+        self.looked.0.get()
+    }
+
+    /// Of what [`Space::looked`] counts, the extents it made free that waited, each once, as the oldest commit held
+    /// passes the commit that stopped using it: what a commit looks at for what commits before it stopped using.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn released(&self) -> u64 {
+        self.released.0.get()
+    }
+
+    /// What `check` answers, what it looks at not counted: a check's reading of the space is not an operation's.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn unlooked<T>(&self, check: impl FnOnce() -> T) -> T {
+        let looked = self.looked.0.get();
+        let answer = check();
+        self.looked.0.set(looked);
+        answer
+    }
+
     fn step(&mut self, step: Step) {
         if let Some(undo) = &mut self.undo {
             undo.steps.push(step);
@@ -136,6 +190,7 @@ impl Space {
 
     /// Pages are free as a commit says it, joined to those on either side. They were not.
     fn tell_given(&mut self, (mut first, mut pages): Extent) {
+        self.look(2);
         debug_assert!(
             self.told.range(..first + pages).next_back().is_none_or(|(&at, &held)| at + held <= first),
             "pages {first}..{} are told free, and some of them are",
@@ -159,6 +214,7 @@ impl Space {
         if pages == 0 {
             return;
         }
+        self.look(1);
         let (at, held) = self.told.range(..=first).next_back().map(|(&at, &held)| (at, held)).expect("it was told");
         debug_assert!(first + pages <= at + held, "pages {first}..{} are taken, and not all were free", first + pages);
         self.tell((at, held), false);
@@ -185,6 +241,7 @@ impl Space {
         if pages == 0 {
             return;
         }
+        self.look(2);
         debug_assert!(
             self.free.range(..first + pages).next_back().is_none_or(|(&at, &held)| at + held <= first),
             "pages {first}..{} are given, and some of them are free",
@@ -206,6 +263,7 @@ impl Space {
     /// Take `pages` pages one after another from the smallest free extent that holds them, the lowest of those
     /// that are as small, and say which is the first: or nothing, if no extent holds them.
     pub fn take(&mut self, pages: u64) -> Option<u64> {
+        self.look(1);
         let &(held, first) = self.sizes.range((pages, 0)..).next()?;
         self.remove(first, held);
         if held > pages {
@@ -218,6 +276,7 @@ impl Space {
     /// Take the one page `page` if a free extent begins there, and say whether one did: the page past the last a
     /// commit writes, which is in use, so the page past it is free only as the first of an extent (W3b).
     pub fn take_head(&mut self, page: u64) -> bool {
+        self.look(1);
         let Some(&held) = self.free.get(&page) else { return false };
         self.remove(page, held);
         if held > 1 {
@@ -241,6 +300,7 @@ impl Space {
 
     /// Take the largest free extent, whole, the lowest of those that are as large: or nothing, if nothing is free.
     pub fn take_largest(&mut self) -> Option<Extent> {
+        self.look(2);
         let &(pages, _) = self.sizes.iter().next_back()?;
         let &(_, first) = self.sizes.range((pages, 0)..).next()?;
         self.remove(first, pages);
@@ -282,6 +342,7 @@ impl Space {
     pub fn claim(&mut self, (first, pages): Extent) {
         let end = first + pages;
         let out: Vec<Extent> = core::mem::take(&mut self.out);
+        self.look(out.len() as u64);
         for (at, held) in out {
             if overlap((at, held), (first, pages)) {
                 // What of it is this extent is no longer free as a commit says it.
@@ -306,7 +367,10 @@ impl Space {
 
     /// The free extents, with what is held out among them, in the order they lie in: what a commit says is free.
     pub fn told(&self) -> impl Iterator<Item = Extent> + '_ {
-        self.told.iter().map(|(&first, &pages)| (first, pages))
+        self.told.iter().map(|(&first, &pages)| {
+            self.look(1);
+            (first, pages)
+        })
     }
 
     /// Hold the space to what it is said to be, for a check to ask after each change: no extent of no pages, free,
@@ -319,9 +383,10 @@ impl Space {
     #[doc(hidden)]
     pub fn assert_whole(&self) {
         let lists = [
-            ("free", self.free().collect::<Vec<_>>()),
+            // Read from the maps, and not counted as looked at: this is a check, not an operation.
+            ("free", self.free.iter().map(|(&first, &pages)| (first, pages)).collect::<Vec<_>>()),
             ("held out", self.out.clone()),
-            ("told", self.told().collect()),
+            ("told", self.told.iter().map(|(&first, &pages)| (first, pages)).collect()),
         ];
         for (what, extents) in &lists {
             assert!(extents.iter().all(|(_, pages)| *pages > 0), "an extent of no pages {what}: {extents:?}");
@@ -349,6 +414,7 @@ impl Space {
     /// does. It stays free.
     #[must_use]
     pub fn smallest(&self, pages: u64) -> Option<u64> {
+        self.look(1);
         self.sizes.range((pages, 0)..).next().map(|&(_, first)| first)
     }
 
@@ -378,6 +444,9 @@ impl Space {
     pub fn release(&mut self, oldest: u64) {
         while let Some(entry) = self.queued.first_entry().filter(|entry| *entry.key() <= oldest) {
             let (commit, extents) = entry.remove_entry();
+            self.look(extents.len() as u64);
+            #[cfg(debug_assertions)]
+            self.released.0.set(self.released.0.get() + extents.len() as u64);
             self.queued_pages.remove(&commit);
             for &extent in &extents {
                 self.wait((commit, extent), false);
@@ -395,12 +464,20 @@ impl Space {
 
     /// The free extents, in the order they lie in.
     pub fn free(&self) -> impl Iterator<Item = Extent> + '_ {
-        self.free.iter().map(|(&first, &pages)| (first, pages))
+        self.free.iter().map(|(&first, &pages)| {
+            self.look(1);
+            (first, pages)
+        })
     }
 
     /// What is waiting: the commit that stopped using it, and the pages.
     pub fn queued(&self) -> impl Iterator<Item = (u64, Extent)> + '_ {
-        self.queued.iter().flat_map(|(&commit, extents)| extents.iter().map(move |&extent| (commit, extent)))
+        self.queued.iter().flat_map(move |(&commit, extents)| {
+            extents.iter().map(move |&extent| {
+                self.look(1);
+                (commit, extent)
+            })
+        })
     }
 
     /// How many pages wait under the commits up to `oldest`, or under any if none is named. It sums one count for
@@ -409,15 +486,15 @@ impl Space {
     #[must_use]
     pub fn waiting(&self, oldest: Option<u64>) -> u64 {
         match oldest {
-            Some(oldest) => self.queued_pages.range(..=oldest).map(|(_, pages)| pages).sum(),
-            None => self.queued_pages.values().sum(),
+            Some(oldest) => self.queued_pages.range(..=oldest).inspect(|_| self.look(1)).map(|(_, pages)| pages).sum(),
+            None => self.queued_pages.values().inspect(|_| self.look(1)).sum(),
         }
     }
 
     /// How many pages are free.
     #[must_use]
     pub fn free_pages(&self) -> u64 {
-        self.free.values().sum()
+        self.free.values().inspect(|_| self.look(1)).sum()
     }
 
     /// What changed since the space was last said.

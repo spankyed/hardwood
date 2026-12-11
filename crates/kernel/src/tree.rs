@@ -520,7 +520,41 @@ struct Write {
     /// Of each page the write spilled, as its leaf was when it was last read back, the values in pages of their own it
     /// held: what a spill frees of them once that leaf is in memory and none there holds them now.
     loaded: BTreeMap<u64, Vec<Spill>>,
+    /// Of each page of a commit before that it loaded to change, as its parent named it, what the page names: the
+    /// rests in pages of their own, and the children (W6). What a commit stops using is found from these, and the
+    /// page is not read again for it. A page of a commit before is never written while the write is open, so what is
+    /// noted of it stays so whatever the write does after, a mark rolled back or a commit refused among it; and it is
+    /// asked only of a page the write still reads, as a node in memory or one it spilled.
+    noted: Noted,
 }
+
+/// What a database has cost since it was made or opened, of what the file it writes does not say ([`Db::costs`]).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Costs {
+    /// The rows its commits' builds hashed, writing a leaf: [`Db::rows_lifted`].
+    pub rows_hashed: u64,
+    /// The extents its space looked at, each one an operation read of what is free, held out, said to be free or
+    /// waiting: [`Space::looked`](crate::space::Space::looked).
+    pub extents_looked_at: u64,
+    /// The commits that began the space's chain again, writing all of the space, and looking at every extent it has
+    /// once, as many commits after as the chain's whole has pages (design.md, What a commit says of the space).
+    pub chains_begun_again: u64,
+    /// Of the extents looked at, those made free that waited, each once: what commits before stopped using, looked at
+    /// by the commit that frees it ([`Space::released`](crate::space::Space::released)).
+    pub extents_released: u64,
+    /// The extents its commits put in the queue as they read what was dropped whole, a page or a value's run each:
+    /// what a drop or a range deleted stopped using, which no page written stands for.
+    pub extents_walked: u64,
+}
+
+/// What a page names: the rests in pages of their own, each key's then each value's in the order of its cells or its
+/// entries, and its children in order.
+type Parts = (Vec<Spill>, Vec<Child>);
+
+/// Of each page noted, as its parent named it, what it names.
+type Noted = BTreeMap<u64, (Child, Parts)>;
 
 /// What a write was when a mark was set: its trees, and how much it had done, spilled, read and passed.
 #[derive(Clone, Default, Debug)]
@@ -839,9 +873,30 @@ pub struct Db<F: File> {
     /// Whether a build's pages are written a page at a time: [`Db::write_by_page`].
     #[cfg(debug_assertions)]
     by_page: bool,
+    /// What a commit noted of the pages of the commit before that it loaded as it built, the catalog's, with the write
+    /// taken out to be built from: found from as the write's own note is (W6). It is kept until the next write begins,
+    /// since a commit refused and made again keeps in memory the catalog it loaded, and loads it no more.
+    noted_building: Noted,
     /// How many pages its builds have written, and in how many runs: [`Db::runs_written`].
     #[cfg(debug_assertions)]
     runs_written: (u64, u64),
+    /// Of the last commit's space chain, the rounds of taking its pages and the pages the first round took:
+    /// [`Db::chain_rounds`].
+    #[cfg(debug_assertions)]
+    chain_rounds: (u64, u64),
+    /// How many pages finding what its commits stop using has read, of those the write that made each had loaded and
+    /// of the rest: [`Db::left_read`].
+    #[cfg(debug_assertions)]
+    left_read: (u64, u64),
+    /// How many leaves held as bytes a commit's finding of what it stops using reached: [`Db::reached_laid`].
+    #[cfg(debug_assertions)]
+    reached_laid: u64,
+    /// How many of its commits began the space's chain again, writing it whole: [`Db::costs`].
+    #[cfg(debug_assertions)]
+    begun_again: u64,
+    /// How many extents its commits put in the queue as they read what was dropped whole: [`Db::costs`].
+    #[cfg(debug_assertions)]
+    walked: u64,
     /// Whether a write holds a leaf it changes as rows: [`Db::write_by_rows`].
     #[cfg(debug_assertions)]
     by_rows: bool,
@@ -984,22 +1039,33 @@ fn in_memory(node: &Node, page: usize) -> usize {
 
 /// What the values of the leaves in memory under `node` hold of pages of their own, as far as a leaf says it: the first
 /// page of each that lies in them, or its head, and every page of the runs one appended to keeps.
+fn value_held(value: &Value, held: &mut BTreeSet<u64>) {
+    match value {
+        Value::Here(_) => {}
+        Value::There(rest) => drop(held.insert(rest.page.get())),
+        Value::Grown(grown) => {
+            held.extend(grown.kept.iter().flat_map(|run| run.page.get()..run.page.get() + run.pages))
+        }
+    }
+}
+
 fn values_held(node: &Node, held: &mut BTreeSet<u64>) {
     match node {
         Node::Page(_) => {}
-        Node::Leaf(rows, _) => {
-            for (_, value) in rows.iter() {
-                match value {
-                    Value::Here(_) => {}
-                    Value::There(rest) => drop(held.insert(rest.page.get())),
-                    Value::Grown(grown) => {
-                        held.extend(grown.kept.iter().flat_map(|run| run.page.get()..run.page.get() + run.pages));
-                    }
-                }
+        Node::Leaf(rows, _) => rows.iter().for_each(|(_, value)| value_held(value, held)),
+        // Its values held beside it, appended to, keep runs of pages as a row's do. They are read from its cells, and
+        // no row is made of it (W6); a build with checks makes the rows and holds what was found to theirs.
+        Node::Laid(laid, _) => {
+            #[cfg(debug_assertions)]
+            let before = held.clone();
+            laid.elsewhere().for_each(|value| value_held(&value, held));
+            #[cfg(debug_assertions)]
+            {
+                let mut rows = before;
+                values_held(&node.clone().by_rows(), &mut rows);
+                assert_eq!(*held, rows, "a leaf's values held elsewhere are its rows'");
             }
         }
-        // Its values held beside it, appended to, keep runs of pages as a row's do.
-        Node::Laid(..) => values_held(&node.clone().by_rows(), held),
         Node::Branch(entries, _) => entries.iter().for_each(|(_, child)| values_held(child, held)),
     }
 }
@@ -1220,8 +1286,19 @@ impl<F: File> Db<F> {
             wholes: Wholes { on: true, compared: 0, skipped: 0 },
             #[cfg(debug_assertions)]
             by_page: false,
+            noted_building: BTreeMap::new(),
             #[cfg(debug_assertions)]
             runs_written: (0, 0),
+            #[cfg(debug_assertions)]
+            chain_rounds: (0, 0),
+            #[cfg(debug_assertions)]
+            left_read: (0, 0),
+            #[cfg(debug_assertions)]
+            reached_laid: 0,
+            #[cfg(debug_assertions)]
+            begun_again: 0,
+            #[cfg(debug_assertions)]
+            walked: 0,
             #[cfg(debug_assertions)]
             by_rows: false,
             #[cfg(debug_assertions)]
@@ -1275,6 +1352,40 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn runs_written(&self) -> (u64, u64) {
         self.runs_written
+    }
+
+    /// How many pages finding what its commits stop using has read again, since it was made or opened: of those the
+    /// write had loaded and noted, read in a build with checks to hold what was noted to the page, and of the rest,
+    /// which a commit reads to find what they name (W6).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn left_read(&self) -> (u64, u64) {
+        self.left_read
+    }
+
+    /// How many leaves held as bytes a commit, finding what it stops using, reached through the write's trees: each
+    /// read for the values that lie in pages of their own from its cells, with no row made of it (W6).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reached_laid(&self) -> u64 {
+        self.reached_laid
+    }
+
+    /// What it has cost since it was made or opened, of what the file it writes does not say: for a check that each is
+    /// bounded by what a commit changed (`cost.run-by-what-it-changed`), in a build with checks.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn costs(&self) -> Costs {
+        Costs {
+            rows_hashed: self.lifted,
+            extents_looked_at: self.space.looked(),
+            chains_begun_again: self.begun_again,
+            extents_released: self.space.released(),
+            extents_walked: self.walked,
+        }
     }
 
     /// Whether a write holds a leaf it changes as rows, as it did before it held one as its page's bytes: for a check
@@ -1350,6 +1461,15 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn chain_written(&self) -> (u64, u64, u64, u64) {
         self.chain_written
+    }
+
+    /// Of the last commit's space chain, how many rounds of taking its pages it took, and how many the first round
+    /// took (`chain.rs`, `ROUNDS`).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn chain_rounds(&self) -> (u64, u64) {
+        self.chain_rounds
     }
 
     /// Keep no more than `keeps` pages in memory from now on, for a check that wants what is kept to run short. What
@@ -1460,6 +1580,7 @@ impl<F: File> Db<F> {
         }
         // What an abandoned write left of the space may have given out pages the newest commit reaches.
         assert!(!self.abandoned, "a commit is followed after a write is abandoned and before one is begun");
+        self.noted_building.clear();
         self.write = Some(Write {
             seq,
             trees: BTreeMap::new(),
@@ -1471,6 +1592,7 @@ impl<F: File> Db<F> {
             taken: Vec::new(),
             latest: BTreeMap::new(),
             loaded: BTreeMap::new(),
+            noted: BTreeMap::new(),
         });
         Ok(())
     }
@@ -1490,6 +1612,7 @@ impl<F: File> Db<F> {
             return Err(Error::WriteOpen);
         }
         self.bound = usize::MAX;
+        self.noted_building.clear();
         self.write = Some(Write {
             seq,
             trees: BTreeMap::new(),
@@ -1501,6 +1624,7 @@ impl<F: File> Db<F> {
             taken: Vec::new(),
             latest: BTreeMap::new(),
             loaded: BTreeMap::new(),
+            noted: BTreeMap::new(),
         });
         Ok(())
     }
