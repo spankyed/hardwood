@@ -26,7 +26,7 @@ pub struct Env {
     page_size: usize,
 }
 
-fn checked(code: libc::c_int) -> io::Result<()> {
+fn checked(code: core::ffi::c_int) -> io::Result<()> {
     if code == 0 {
         return Ok(());
     }
@@ -563,7 +563,7 @@ impl Writing<'_> {
         walked
     }
 
-    fn put_with(&mut self, database: Database, key: &[u8], value: &[u8], flags: libc::c_uint) -> libc::c_int {
+    fn put_with(&mut self, database: Database, key: &[u8], value: &[u8], flags: core::ffi::c_uint) -> core::ffi::c_int {
         let mut key = ffi::MDB_val { mv_size: key.len(), mv_data: key.as_ptr().cast_mut().cast() };
         let mut value = ffi::MDB_val { mv_size: value.len(), mv_data: value.as_ptr().cast_mut().cast() };
         // SAFETY: the transaction is live, the handle is its environment's, and LMDB copies the key and the value
