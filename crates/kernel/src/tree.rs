@@ -795,6 +795,8 @@ pub struct Db<F: File> {
     key_bytes: u64,
     /// How many pages gets have gone into to search them ([`Db::pages_searched`]).
     gone_into: u64,
+    /// How many cells of leaves keys asked for together have been looked for among ([`Db::cells_looked_at`]).
+    looked: u64,
     /// Whether a get reads a leaf that is believed and not kept by parts ([`Db::read_leaves_in_parts`]).
     in_parts: bool,
     /// The bytes the parts of such a leaf are copied into, each where it lies in its page.
@@ -1211,6 +1213,7 @@ impl<F: File> Db<F> {
             as_rows: 0,
             key_bytes: 0,
             gone_into: 0,
+            looked: 0,
             in_parts: false,
             parts: Vec::new(),
             parted: None,
@@ -1381,6 +1384,14 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn pages_searched(&self) -> u64 {
         self.gone_into
+    }
+
+    /// How many cells of leaves have been looked at for keys asked for together ([`Db::get_many_with`]), since it
+    /// was made or opened: each cell a key of the list was ordered against, in a leaf that has several of the
+    /// list's keys. A key alone in its leaf is got as a get gets it, and is not counted.
+    #[must_use]
+    pub fn cells_looked_at(&self) -> u64 {
+        self.looked
     }
 
     /// Of what [`Db::runs_written`] counts, the space chain's, since it was made or opened: the commits that wrote a

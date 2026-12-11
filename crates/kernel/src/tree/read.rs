@@ -1065,7 +1065,11 @@ impl<F: File> Db<F> {
         if is_leaf {
             let leaf = Leaf::open(&bytes)?;
             for (nth, key) in keys.iter().enumerate() {
-                let Ok(at) = cells::find(&leaf, key.as_ref(), |rest| self.spilled(rest))? else {
+                let found = cells::search(leaf.len(), |at| {
+                    self.looked += 1;
+                    cells::order(leaf.prefix(), &leaf.cell(at)?.key, key.as_ref(), |rest| self.spilled(rest))
+                })?;
+                let Ok(at) = found else {
                     each(first + nth, None);
                     continue;
                 };

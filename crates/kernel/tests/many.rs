@@ -261,6 +261,48 @@ fn keys_asked_for_together_go_into_each_page_on_their_paths_once() {
     }
 }
 
+/// Of the keys of a list that lie in one leaf, each is looked for from the cell after the one the key before it was
+/// found at, or from the cell it would have been at. Keys that are a leaf's cells one after another look at one cell
+/// each, where a search of the leaf for each looks at as many as its count has bits; a key that goes on elsewhere
+/// lies between two of them once a leaf, and costs the key after it two looks more. A key given again looks at
+/// nothing. Keys that are not there, each between two cells one after another, look at three each.
+#[test]
+fn keys_of_one_leaf_are_looked_for_from_where_the_last_was() {
+    let machine = Machine::new();
+    let (mut hold, rows) = made(&machine);
+    let pages = Pages::of(&machine.bytes(Name::Data).expect("it is there"));
+    let mut lists = whole_lists(&pages);
+    let twice: Vec<Vec<u8>> = lists[1].1.iter().flat_map(|key| [key.clone(), key.clone()]).collect();
+    lists.push(("those of one leaf, each twice", twice));
+    lists.push(("neighbours that are not there", keys((1_001..1_121).step_by(2))));
+    let mut reader = hold.read().expect("it begins");
+    for (name, keys) in lists {
+        let looked = reader
+            .read(|tree| {
+                let before = tree.cells_looked_at();
+                asked(tree, At::Newest, b"t", &rows, &keys)?;
+                Ok(tree.cells_looked_at() - before)
+            })
+            .expect("it reads");
+        let count = keys.len() as u64;
+        match name {
+            "one" => assert_eq!(looked, 0, "a key alone in its leaf is got as a get gets it"),
+            "those of one leaf" => assert!((count..=count + 2).contains(&looked), "{looked} looks for {count} keys"),
+            "those of one leaf, each twice" => {
+                assert!((count / 2..=count / 2 + 2).contains(&looked), "{looked} looks for {count} keys, each twice");
+            }
+            "neighbours" | "every one" => {
+                assert!(
+                    looked >= count / 2 && looked <= count + count / 50 + 8,
+                    "{name}: {looked} looks, {count} keys"
+                );
+            }
+            "neighbours that are not there" => assert!(looked <= 3 * count + 8, "{looked} looks for {count} keys"),
+            _ => assert!(looked <= 2 * count, "{name}: {looked} looks for {count} keys"),
+        }
+    }
+}
+
 /// What a reader that has read every page, and keeps few of them, copies out of the file for a list of keys:
 /// pages whole, and bytes in all.
 fn copied(list: usize, together: bool) -> (u64, u64) {
