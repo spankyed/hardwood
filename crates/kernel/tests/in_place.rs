@@ -412,4 +412,29 @@ fn a_walk_copies_a_leaf_s_prefix_once_and_of_each_key_what_its_cell_has_after_it
         assert!(bytes <= most, "{bytes} bytes copied for {ROWS} keys read from {pages} pages: more than {most}");
         assert!(bytes >= u64::from(ROWS), "{bytes} bytes copied for {ROWS} keys");
     }
+    // A walk that gives one row copies its leaf's prefix and what the row's cell has after it: the key's forty-eight
+    // bytes, whatever the prefix is. One that gives the row after it too copies the second's part and no prefix again.
+    let mut together = 0;
+    for n in [0, 1, 1_999, 2_000, ROWS - 2] {
+        for (rows, most) in [(1, 48), (2, 53)] {
+            let db = reader.tree();
+            let bytes = db.key_bytes_copied();
+            let range: Range = (Bound::Included(key(n)), Bound::Included(key(n + rows - 1)));
+            let mut given = 0;
+            db.scan_with(At::Newest, b"w", &range, false, &mut |_, _| {
+                given += 1;
+                true
+            })
+            .expect("it is walked");
+            let bytes = db.key_bytes_copied() - bytes;
+            assert_eq!(given, rows);
+            // Two rows may lie in two leaves, and then each is a key whole.
+            assert!(
+                bytes == 48 * u64::from(rows) || (rows == 2 && (49..=most).contains(&bytes)),
+                "{bytes} bytes copied for {rows} rows from {n}"
+            );
+            together += u32::from(rows == 2 && bytes < 96);
+        }
+    }
+    assert!(together >= 3, "of five pairs of rows, {together} lay in one leaf");
 }

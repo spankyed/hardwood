@@ -420,11 +420,9 @@ impl<F: File> Db<F> {
         let within = self.cells_within(&leaf, range)?;
         // The leaf's prefix is written once, and each key's part after it over the one before (R14).
         let prefix = leaf.prefix().len();
-        if !within.is_empty() {
-            key.clear();
-            key.extend_from_slice(leaf.prefix());
-            self.key_bytes += prefix as u64;
-        }
+        key.clear();
+        key.extend_from_slice(leaf.prefix());
+        self.key_bytes += prefix as u64;
         for nth in 0..within.len() {
             let cell = leaf.cell(if backward { within.end - 1 - nth } else { within.start + nth })?;
             key.truncate(prefix);
