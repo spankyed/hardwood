@@ -310,6 +310,9 @@ fn an_open_whose_newest_checkpoint_does_not_verify_stands_on_the_one_before_and_
 /// its tail moved.
 const SEGMENT: u64 = 2 * LEAST;
 
+/// A record that vouches (D2c): its header alone.
+const VOUCH: u64 = 40;
+
 /// Make `k` commits of a row each, the `n`th on, each synced or not, and say how many bytes the journal grew by.
 fn appended<S: System>(hold: &mut Hold<S>, n: &mut u32, k: u32, synced: bool) -> u64 {
     let from = hold.journal().tail();
@@ -334,6 +337,11 @@ fn appended<S: System>(hold: &mut Hold<S>, n: &mut u32, k: u32, synced: bool) ->
 /// that and those k records and four bytes more for each. With k commits made and not synced, each names durable the
 /// last synced, so every read reads them again, and four bytes for each and four more, until a commit made after a
 /// sync names them durable; and then a read with nothing appended is as before.
+///
+/// With D2c, each sync that leaves every commit durable appends a record that vouches, of [`VOUCH`] bytes, so the last
+/// record read again is that, and each synced commit appended is two records, four bytes more for the second. Written
+/// before it was read: the commits not synced are read again with the vouch before them, and the sync that names
+/// them durable appends one, read with the commit after it and that commit's.
 #[test]
 fn a_read_reads_again_what_no_record_vouches_was_synced_and_on_from_where_the_last_ended() {
     let machine = Machine::new();
@@ -362,18 +370,66 @@ fn a_read_reads_again_what_no_record_vouches_was_synced_and_on_from_where_the_la
         eprintln!(
             "unlocked: {k} commits appended, {bytes_appended} bytes: a read read {bytes}, with nothing appended {base}"
         );
-        assert_eq!(bytes, base + bytes_appended + 4 * u64::from(k), "{k} commits");
+        assert_eq!(bytes, base + bytes_appended + 8 * u64::from(k), "{k} commits, each with its vouch");
     }
     let base = read(&mut unlocked);
     let unsynced = appended(&mut hold, &mut n, 3, false);
     assert_eq!(read(&mut unlocked), base + unsynced + 12, "3 commits appended and not synced");
     let again: Vec<u64> = (0..3).map(|_| read(&mut unlocked)).collect();
     eprintln!("unlocked: 3 commits not synced, {unsynced} bytes: each read after read {again:?}");
-    assert!(again.iter().all(|bytes| *bytes == unsynced + 16), "{again:?}");
+    assert!(again.iter().all(|bytes| *bytes == unsynced + 20 + VOUCH), "{again:?}");
     hold.sync().expect("it syncs");
     let vouching = appended(&mut hold, &mut n, 1, true);
-    assert_eq!(read(&mut unlocked), unsynced + vouching + 20, "the three and the commit that names them durable");
+    assert_eq!(
+        read(&mut unlocked),
+        unsynced + vouching + 2 * VOUCH + 32,
+        "the vouch and the three again, the sync's vouch, and the commit and its vouch"
+    );
     assert_eq!(read(&mut unlocked), idle[0], "and then as before");
+    assert_eq!(*asked.borrow(), BTreeMap::new());
+}
+
+/// A writer gone idle vouches for what it synced (`docs/track.md`, D2c): a hundred commits made and not synced, and
+/// then a sync, which appends one record that carries the durable number, and syncs nothing more. Written before it
+/// was read: the record is its header alone, 40 bytes, and is not on the medium; from the first read after it, each
+/// read reads it again and eight bytes, 48, as a read with a closed writer's last record does, where without it every
+/// read would read the hundred again; and a sync after, with nothing committed since, appends nothing.
+#[test]
+fn a_writer_gone_idle_vouches_for_what_it_synced_and_a_read_reads_one_record_again() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, SEGMENT, 1).expect("it is made");
+    let mut n = 0u32;
+    appended(&mut hold, &mut n, 40, true);
+    assert!(hold.checkpoint().expect("it is taken").is_some());
+    let (mounted, asked) = Mounted::new(&machine);
+    let mut unlocked = Unlocked::open(mounted, WHICH, SEGMENT).expect("it opens");
+    let read = |unlocked: &mut Unlocked<Mounted>| {
+        let before = unlocked.journal_read();
+        unlocked.read(|db| db.get(At::Writing, b"t", &key(7))).expect("it is read");
+        unlocked.journal_read() - before
+    };
+    read(&mut unlocked);
+    let unsynced = appended(&mut hold, &mut n, 100, false);
+    let unvouched: Vec<u64> = (0..2).map(|_| read(&mut unlocked)).collect();
+    let (vouched, tail) = (hold.vouched(), hold.journal().tail());
+    hold.sync().expect("it syncs");
+    assert_eq!(hold.vouched(), vouched + 1, "one record vouches");
+    let vouch = hold.journal().tail();
+    assert_eq!((vouch.segment, vouch.at - tail.at), (tail.segment, VOUCH), "its header alone");
+    let on_the_medium = machine.synced(Name::Segment(tail.segment)).expect("the segment is there");
+    let at = usize::try_from(tail.at).expect("it is small");
+    assert!(on_the_medium[at..at + 40].iter().all(|byte| *byte == 0), "the vouch is not synced by its sync");
+    let first = read(&mut unlocked);
+    let idle: Vec<u64> = (0..5).map(|_| read(&mut unlocked)).collect();
+    eprintln!(
+        "unlocked: 100 commits not synced, {unsynced} bytes: a read read {unvouched:?}; vouched, the first read \
+         {first}, then {idle:?}"
+    );
+    assert!(unvouched.iter().all(|bytes| *bytes > unsynced), "unvouched, each read reads the hundred again");
+    assert!(idle.iter().all(|bytes| *bytes == VOUCH + 8), "{idle:?}");
+    hold.sync().expect("it syncs");
+    assert_eq!((hold.vouched(), hold.journal().tail()), (vouched + 1, vouch), "a sync after appends nothing");
+    assert_eq!(read(&mut unlocked), VOUCH + 8);
     assert_eq!(*asked.borrow(), BTreeMap::new());
 }
 
