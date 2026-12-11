@@ -613,11 +613,15 @@ impl<F: File> Db<F> {
     ///
     /// A process that stopped at a page of its own commit does what each page after it says to the space it has, which
     /// is as that commit said it, and makes nothing whole (W7): what it looks at is what changed and the leases. One
-    /// that reached the chain's first page builds the space from nothing. In a build that checks itself, what doing
+    /// that reached the chain's first page builds the space from nothing, and one whose write was abandoned builds it
+    /// from what its commit said. In a build that checks itself, what doing
     /// comes to is held to what building from what was said comes to, which is the definition.
     pub fn adopt_space(&mut self, spill: Spill) -> Result<(), Error> {
         let end = self.store.end();
-        let adopted = self.read_chain(spill).and_then(|back| match (back.stopped, self.said.is_some()) {
+        // A write abandoned partway left what it changed in the space, a mark and what it held out among it, which no
+        // commit said: the space is built again, as it was before W7, and nothing of it is kept.
+        let applies = !self.abandoned && !self.space.is_marked();
+        let adopted = self.read_chain(spill).and_then(|back| match (back.stopped && applies, self.said.is_some()) {
             (true, true) => self.follow_space(&back),
             _ => self.build_space(back),
         });
