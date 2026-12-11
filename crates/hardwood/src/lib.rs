@@ -74,7 +74,8 @@ pub enum Error {
     TooLarge,
     /// A tree is already there under the name a tree was to be made or planted at.
     TreeThere,
-    /// A row given to a load is not past the last one given. Nothing of it is taken.
+    /// A row given to a load is not past the last one given, and nothing of it is taken; or a key of those asked
+    /// for together is before the one given before it, and none is answered.
     OutOfOrder,
     /// The snapshot a read or a unit was of has expired: a writer or a recovery took its slot back. The unit is
     /// ended, and the caller begins again.
@@ -137,7 +138,7 @@ impl fmt::Display for Error {
             Error::NoLease => write!(f, "every lease is taken"),
             Error::TooLarge => write!(f, "an operation no record holds"),
             Error::TreeThere => write!(f, "a tree is already there under that name"),
-            Error::OutOfOrder => write!(f, "a row not past the last one given"),
+            Error::OutOfOrder => write!(f, "a row or a key out of order after the one given before it"),
             Error::Expired => write!(f, "the snapshot expired"),
             Error::Poisoned => write!(f, "the session failed and could not be recovered"),
             Error::NotHardwood => write!(f, "the file is not a data file of hardwood's"),
@@ -295,6 +296,17 @@ fn get_with<T>(
 ) -> Result<Option<T>, Error> {
     named(tree)?;
     Ok(db.get_with(at, tree, key, with)?)
+}
+
+fn get_many_with<K: AsRef<[u8]>>(
+    db: &mut Tree<Handle>,
+    at: At,
+    tree: &[u8],
+    keys: &[K],
+    mut each: impl FnMut(usize, Option<&[u8]>),
+) -> Result<(), Error> {
+    named(tree)?;
+    Ok(db.get_many_with(at, tree, keys, &mut each)?)
 }
 
 fn scan_with<B>(
@@ -498,6 +510,20 @@ impl Tx<'_> {
     /// As [`Tx::put`].
     pub fn get_with<T>(&mut self, tree: &[u8], key: &[u8], with: impl FnOnce(&[u8]) -> T) -> Result<Option<T>, Error> {
         get_with(self.tree, At::Writing, tree, key, with)
+    }
+
+    /// What is under each of `keys`, which are in order, as the write has it: as [`Snap::get_many_with`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfOrder`] for a key before the one given before it; and as [`Tx::put`].
+    pub fn get_many_with<K: AsRef<[u8]>>(
+        &mut self,
+        tree: &[u8],
+        keys: &[K],
+        each: impl FnMut(usize, Option<&[u8]>),
+    ) -> Result<(), Error> {
+        get_many_with(self.tree, At::Writing, tree, keys, each)
     }
 
     /// [`Tx::scan`], with each row given to `each` as it lies and not copied out, until `each` breaks: as
@@ -708,6 +734,9 @@ impl Snap<'_> {
     /// Nothing is copied out for a value that lies in its leaf; one that lies in pages of its own is put together
     /// once, for the call.
     ///
+    /// What `with` saw counts only where the read answers `Ok`: a reader whose read is then answered
+    /// [`Error::Expired`] may have been given bytes that are no value of its snapshot's.
+    ///
     /// # Errors
     ///
     /// As [`Snap::get`].
@@ -715,10 +744,34 @@ impl Snap<'_> {
         get_with(self.tree, self.at, tree, key, with)
     }
 
+    /// What is under each of `keys` in `tree`, the keys in order: `each` is called once for every key, in their
+    /// order, with how many keys come before it in `keys` and what is under it where it lies, as
+    /// [`Snap::get_with`] gives it, or none if the key is not there. A key given twice is answered twice.
+    ///
+    /// The tree is gone down once for all of them: a page that several of the keys are under is gone into once.
+    /// It answers what a [`Snap::get_with`] of each key answers, and what `each` saw counts only where the read
+    /// answers `Ok`, as there.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfOrder`] for a key before the one given before it: no key is answered, and the keys are not
+    /// sorted. And as [`Snap::get`].
+    pub fn get_many_with<K: AsRef<[u8]>>(
+        &mut self,
+        tree: &[u8],
+        keys: &[K],
+        each: impl FnMut(usize, Option<&[u8]>),
+    ) -> Result<(), Error> {
+        get_many_with(self.tree, self.at, tree, keys, each)
+    }
+
     /// The rows of `tree` in `range`, in order or the reverse, each given to `each` where it lies, its key and what
     /// is under it, until `each` breaks or there are no more: what it broke with, or none. The bytes are the row's
     /// for the length of the call and no longer. Nothing is copied out for a row that lies in its leaf; a value
     /// that lies in pages of its own is put together once, for the call.
+    ///
+    /// What `each` saw counts only where the read answers `Ok`: a reader whose read is then answered
+    /// [`Error::Expired`] may have been given bytes that are no row of its snapshot's.
     ///
     /// # Errors
     ///
