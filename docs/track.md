@@ -931,16 +931,18 @@ code.
   - **What I had wrong first, found reading the reader's start against it:** that a slot which holds a commit
     keeps that commit's tree whole. It does not, where the commit after was published between the reader's load
     of the number and its slot's holding it. The begin now loads the committed number again once its slot holds
-    and takes the tree only if it has not moved (design.md, Where the roots live). No test here can make that
-    order; `reclaim.rs` owes the move with its guard and without, and this is not asked to be read before it
-    has it.
+    and takes the tree only if it has not moved (design.md, Where the roots live). No test here can make the
+    order that harms, a reader and a writer each stopped between two words; `reclaim.rs` owes the move with its
+    guard and without, and this is not asked to be read before it has it.
   - **Built** on `kernel/begin-at-the-same-commit`, with the counts in `crates/kernel/tests/held.rs` (no page
     copied at the same commit; a tree of a commit newer than its slot held is not taken; a tree left before a
     recovery is not taken; a reader's tree knows one commit) and `crates/measure/tests/begins.rs` (the
     allocator asked nothing). `readers.rs`'s every-order test begins two snapshots at once in each reader, so
     both ways of beginning are run; alone, a reader that takes the tree left makes too few calls for an order to
-    pass between. Seven mutants planted by hand, six caught; the seventh is the second load, which waits on the
-    model.
+    pass between. And another process commits before each call of a begin in turn: where it commits between the
+    begin's two loads of the number, the slot holds the earlier commit and the snapshot is of the later. Eight
+    mutants planted by hand, each caught, the second load's among them. What the model owes is not that line
+    but that it is enough, and that without it a page is used again under a reader.
 
 ## The checkpoint
 
