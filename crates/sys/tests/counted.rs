@@ -535,8 +535,9 @@ fn edge_keys(from: u64, to: u64) -> [Vec<u8>; 2] {
 /// and copies 9 out of the file. A flush that folds writes 15 or 16 pages and its text and 5,003 bytes to the
 /// journal, and asks about 4,000 times for about a million bytes.
 ///
-/// What holds the asks is what the pieces that follow bring down (`docs/track.md`, W14), as the put's are held
-/// above.
+/// With W14, a branch gathering its children once, a flush that does not fold asks about 1,170 times for about
+/// 360,000 bytes, nine times what it writes, and one that folds about 3,520 times for about 820,000. What holds the
+/// asks is what the pieces that follow bring down (`docs/track.md`, W14), as the put's are held above.
 #[test]
 fn a_reply_flush_as_the_app_writes_it_asks_for_twelve_times_what_it_writes() {
     const MESSAGE: u64 = 10_000;

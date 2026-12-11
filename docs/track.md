@@ -1316,6 +1316,34 @@ not fold, in a release build: asks of more than a page 32 to under 12; bytes ask
 count is to say. The pages written, 10, and the journal's 300 bytes do not move. The test's ranges are what it
 changes.
 
+**Built (2026-12-11, by the measurer, the owner having given it the piece that day).** `write_below` makes
+`below` with room for every child, and a child that is a page not changed is put into it where it goes, under the
+one path that gives the first its fence and moves the interval of what follows an emptied first child. Read, for
+the flush that does not fold, in a release build:
+
+| | Before | Written | Read |
+| --- | --- | --- | --- |
+| Asks | about 1,500 | under 900 | about 1,170: **missed** |
+| Bytes asked | about 500,000 | under 300,000 | about 360,000: **missed** |
+| Pages written, bytes to the journal | 10, 300 | The same | The same |
+
+**Why both missed:** the figures took every small ask for a copied fence. By line, 338 are, one a child kept,
+and those stay: `below` owns its keys, and a key borrowed from the branch is a change to what `write_out`,
+`write_branches` and `kept` pass, which is not this piece. 330 more are every row's key gathered when a laid
+leaf is written (`laid.rs:284` under `with_placed`) and 175 a leaf turned into rows (`read.rs:69`). A fold: about
+3,520 asks for about 820,000 bytes, from 4,040 and a million. The large value put whole moves with it, 380 to
+390 asks from about 500. `counted.rs` holds each range.
+
+Mutants, three, against the kernel's whole test binary and the count tests: no room made for the children,
+caught by the reply flush's bytes asked; what follows an emptied first child keeps its interval, caught by
+`tracked::keys_deleted_one_by_one_are_seen_by_the_stamps`; a page put under its separator and not the fence,
+**which survived all 537**, no case having read a branch's first key. A check in a checked build that such a
+page's fence is its separator already was wrong, and three cases said so. The case added,
+`account::a_branch_begins_at_its_fence_whatever_went_from_under_it`, holds every branch's first key to the
+separator its parent has for it, and no key under a root, after every length of rows is deleted from a tree's
+front; it catches it. That mutant is of a line master had too (`write_out`'s arm for a page), so the case holds
+what was not held before W14.
+
 ## The read path
 
 After #251 a point read in a snapshot is about 9.6 µs (LMDB 1.1), a snapshot around each read 87 µs (LMDB 2.1), a
