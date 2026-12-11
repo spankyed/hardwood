@@ -20,6 +20,15 @@ whoever writes this up.
 
 ## What was found
 
+- **2026-12-11, the kernel's writer. A wait that synced to a number the durable number was past.** elmdb (issue
+  370): `wait_durable` for a commit of an earlier epoch, once the current epoch had a commit and no sync, answered
+  not yet for as long as it waited. The answer for such a number waits on the newer epoch's first commit, which says
+  where the older epoch ended; the wait synced to the number itself, which compares before the durable number, and so
+  synced nothing. `Hold::sync_to` came in D3b's findings without a rule in the model: `epochs.rs` had syncs only of
+  everything. Its caller now has a sync of its own, to its number, and a liveness check fair to no other sync; the
+  rule is a sync for an earlier epoch's number to the newest epoch's first commit, and without it the caller is never
+  answered (11 steps, then its sync syncs nothing for ever). The kernel's test fails on master. Of three hand
+  mutants, a sync to the newest, `<=` for `<`, and the number itself, each fails a test.
 - **2026-12-08, the measurer. A checksum a byte at a step came to half of a point read, timed by a scratch
   program.** A point read through the door took about 22 µs where LMDB's took about 1; about 11 µs of it was
   CRC32C over a 4 KiB page, one table, a byte at a step, and a point read meets four pages. Eight tables brought a
