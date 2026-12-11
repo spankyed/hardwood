@@ -151,7 +151,7 @@ fn a_checkpoint_that_does_not_wait_goes_no_further_than_where_another_writes() {
     use std::cell::{Cell, RefCell};
 
     use crate::hooked::{Call, Hooked};
-    for step in 1..=6 {
+    for step in 1..=7 {
         let machine = Machine::new();
         let mut maker = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
         for n in 0..6 {
@@ -176,12 +176,18 @@ fn a_checkpoint_that_does_not_wait_goes_no_further_than_where_another_writes() {
         counting.set(true);
         let taken = hold.checkpoint_unless_writing();
         counting.set(false);
-        // Its record is published at its fourth step, its fifth trims, and its sixth gives back what is free.
-        let wanted = if step >= 5 { Some(last) } else { None };
-        assert_eq!((taken, asked.get()), (Ok(wanted), step), "another writes at step {step}");
+        // Its second step is a round that appends again what it cannot vouch for and makes it durable, which no record
+        // carries, so its third looks and takes the lock to vouch for it (D2c). Its record is appended at its fourth,
+        // published at its fifth; its sixth trims, and its seventh gives back what is free. Where another writes as
+        // the third asks, the record is left to the writer, the sync's own look finds the lock held too, and the
+        // fourth is refused: two asks more.
+        let wanted = if step >= 6 { Some(last) } else { None };
+        let asks = if step == 3 { step + 2 } else { step };
+        assert_eq!((taken, asked.get()), (Ok(wanted), asks), "another writes at step {step}");
+        assert_eq!(hold.vouched(), u64::from(step > 3), "step {step}");
         assert_eq!(hold.lock_file().checkpoints().0, wanted.unwrap_or(before), "step {step}");
         let trimmed = machine.process().segments().expect("listed")[0] > first;
-        assert_eq!(trimmed, step == 6, "step {step}");
+        assert_eq!(trimmed, step == 7, "step {step}");
         writing.borrow_mut().unlock(Lock::Writer).expect("let go");
         // Whatever was left, the next goes on from it.
         let next = put(&mut maker, 10);

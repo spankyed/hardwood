@@ -317,13 +317,18 @@ fn a_process_that_joined_before_the_last_place_begins_the_next_epoch_when_it_wri
 }
 
 /// A database with two commits made and synced, the machine restarted, and a recovery that found nobody there: the
-/// session's epoch, 2, is left to its first write. Say the newest commit the recovery kept.
+/// session's epoch, 2, is left to its first write. Say the newest commit the recovery kept. The sync finds a write of
+/// another process's holding the lock and leaves the record that vouches to it, and both end before it is appended
+/// (D2c): so no record carries the newest commit durable, and the recovery publishes what the newest commit's carries.
 fn recovered() -> (Machine, Hold<Process>, Seq) {
     let (machine, mut hold) = made();
     hold.transact(|db| db.put(b"t", b"a", b"1")).expect("it is committed");
     let (newest, _) = hold.transact(|db| db.put(b"t", b"b", b"2")).expect("it is committed");
+    let mut writing = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+    writing.begin().expect("a write is open");
     assert_eq!(hold.sync(), Ok(newest));
-    drop(hold);
+    assert_eq!(hold.vouched(), 0, "left to the write");
+    drop((hold, writing));
     machine.restart(0);
     let opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
     assert_eq!((opened.lock_file().committed(), opened.lock_file().pending_epoch()), (newest, Some(2)));
@@ -343,11 +348,14 @@ fn a_sync_after_a_recovery_begins_the_session_s_epoch_and_answers_what_it_kept()
     assert_eq!((lock.pending_epoch(), lock.epoch(), lock.committed()), (None, Some((2, false)), Seq::new(2, 1)));
     assert_eq!(opened.durable(newest), Ok(Durability::Durable));
     assert_eq!(opened.durable(newest.next().expect("a place")), Ok(Durability::Lost));
+    // And the sync, leaving its commit durable, vouches for it (D2c).
     let all = records(&machine);
-    assert_eq!(all.len(), before + 2, "{all:?}");
+    assert_eq!(all.len(), before + 3, "{all:?}");
     assert!(matches!(all[before].0, Kind::Epoch { .. }), "{all:?}");
     assert!(matches!(all[before + 1].0, Kind::Commit { seq, .. } if seq == Seq::new(2, 1)), "{all:?}");
     assert_eq!(all[before + 1].1, first_end(1, newest.place()));
+    assert!(matches!(all[before + 2].0, Kind::Vouch), "{all:?}");
+    assert_eq!(opened.vouched(), 1);
     let (next, _) = opened.transact(|db| db.put(b"t", b"c", b"3")).expect("it is committed");
     assert_eq!(next, Seq::new(2, 2), "the epoch is begun once");
 }

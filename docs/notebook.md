@@ -154,6 +154,26 @@ whoever writes this up.
   buffer cannot lay. Reached by a drawn put in `laid.rs`'s property test, it panicked as "unreachable" in the change;
   the change goes as rows there, as it did before W5.
 
+- **2026-12-11, the kernel's writer. A writer open and idle made every read read its unsynced tail again.** D2b
+  read on from the newest commit a record names durable. A writer that synced and then wrote nothing more left that
+  number in the lock file, where a read-only open cannot look, so every read read again what it had appended since
+  the last record that carried it: 0.26 to 7.3 ms a get where a closed writer's was 4 µs. D2c's writer appends a
+  record that carries the number, a vouch, when a sync leaves every commit durable and the newest record does not
+  say so. Its model (#366) settled who appends it when several processes go idle at once: the holder of the writer
+  lock marks why it holds it, and a sync waits only behind a vouch, which holds the lock for a look and an append,
+  and leaves the record to any other holder, which looks as it lets go. Written before the run: behind a vouch that
+  never ends, ten waits of a tenth of a second and no record; with a write holding the lock, no wait and one record,
+  the write's; a read after a hundred commits and a sync, 48 bytes where it read 9,706. Each came out as written on
+  the first run. The one compile error was a name: the look under the lock and the count of vouches were both
+  `vouched`. The whole kernel suite then failed ten files, and two of them were the code's. Every take of the writer
+  lock woke the word's sleepers, a call to the system at each begin that `membership.rs` counted: the wake is now
+  made only while a word of the lock file counts a waiter. And the vouch's tries, which never wait, broke counts
+  written of the steps around them: a checkpoint has a seventh step where its round made something durable, and a
+  waiter's tries are held as the round's and the look's apart. The rest read the journal's tail, now a vouch past
+  where they looked, or set up a recovery whose last record carried less than the newest: those leave the record
+  to a write held open. One, that no holder of the sync lock is passed, held with the clock's jumps on its 32
+  seeds by their draws, and the looks' calls moved one: it runs with the clock still, as what it holds needs.
+
 - **2026-12-10, the kernel's writer. A check that read the whole journal to say two numbers.** D2's read-only open
   checked, after each read, that its checkpoint was still the newest or the one before, by reading the journal again
   from the oldest segment kept and decoding every operation in it. D2b keeps what the open read and reads on from

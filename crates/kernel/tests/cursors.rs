@@ -120,7 +120,7 @@ fn a_cursor_past_the_cap_is_kept_for_to_the_cap_and_no_further() {
 fn a_cursor_registered_as_a_checkpoint_is_under_way_is_kept_for() {
     // The writer lock is asked for by each of a checkpoint's steps but its sync, which notes without it what this
     // process vouches for; then by the trim, and last to give back what is free: here none is free as many pages
-    // together as are given back, so nothing is leased, and no sixth turn ends it.
+    // together as are given back, so nothing is leased, and no sixth turn ends it but a vouch's.
     let mut kept_for = 0;
     for step in 1..=4 {
         let (machine, mut other) = made();
@@ -140,9 +140,15 @@ fn a_cursor_registered_as_a_checkpoint_is_under_way_is_kept_for() {
         hold.checkpoint().expect("it is taken");
         large(&mut hold, 9);
         counting.set(true);
+        let vouched = hold.vouched();
         hold.checkpoint().expect("it is taken");
         counting.set(false);
-        assert_eq!(asked.get(), 5, "a checkpoint asks for the writer lock at each of its steps");
+        // A commit made as the record is to be appended is made durable by the record's sync, and no record carries
+        // that: the next letting go of the lock vouches for it, a sixth take (D2c). One made before is noted by the data
+        // file's sync and carried by the record; one made after is not yet durable.
+        let vouched = hold.vouched() - vouched;
+        assert_eq!(vouched, u64::from(step == 2), "step {step}");
+        assert_eq!(asked.get(), 5 + vouched, "a checkpoint asks for the writer lock at each of its steps, and to vouch");
         let changes = hold.changes(early).expect("read");
         assert!(changes.is_some(), "registered at step {step}");
         kept_for += 1;

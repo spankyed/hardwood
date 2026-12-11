@@ -468,6 +468,9 @@ pub struct Hold<S: System> {
     vouched: u64,
     /// How many times it waited behind another's vouch: [`Hold::vouched_waits`].
     vouched_waits: u64,
+    /// Of its looks to vouch, those that found a record wanted, and their tries of the writer lock, taken and
+    /// refused: [`Hold::vouch_looks`].
+    vouch_looks: [u64; 3],
     /// When, in the request this process is making (a sync, a checkpoint, a write's beginning, a recovery or a
     /// close), it first found the sync lock held, and the durable number then: carried from one try of the lock to the
     /// next until it takes the lock or finds its commit durable, so that one that gave up and must append again does
@@ -551,6 +554,7 @@ impl<S: System> Hold<S> {
             passed: 0,
             vouched: 0,
             vouched_waits: 0,
+            vouch_looks: [0; 3],
             refused: None,
         };
         hold.begin_epoch(epoch, None)?;
@@ -804,6 +808,7 @@ impl<S: System> Hold<S> {
             passed: 0,
             vouched: 0,
             vouched_waits: 0,
+            vouch_looks: [0; 3],
             refused: None,
         };
         // Joined a session whose sync has failed: the processes are there, and this one recovers it with them. If
@@ -891,6 +896,7 @@ impl<S: System> Hold<S> {
             passed: 0,
             vouched: 0,
             vouched_waits: 0,
+            vouch_looks: [0; 3],
             refused: None,
         })
     }
@@ -1566,10 +1572,11 @@ impl<S: System> Hold<S> {
     }
 
     /// Mark why this process holds the writer lock, which it has just taken, before it looks at anything, and wake
-    /// whoever waits for the lock (`LockFile::mark`).
+    /// whoever waits for the lock (`LockFile::mark`): asked of the system only where somebody waits.
     fn mark(&mut self, holder: Holder) {
-        self.lock.mark(holder);
-        let _ = self.system.wake(WAKE);
+        if self.lock.mark(holder) {
+            let _ = self.system.wake(WAKE);
+        }
     }
 
     /// Whether a record that vouches is wanted: no write of this process's is open, the session is not poisoned, its
@@ -1593,31 +1600,46 @@ impl<S: System> Hold<S> {
     /// to the holder, who looks once it lets go. The wait gives up by the clock, as the sync lock's does: giving up
     /// costs only freshness, as does any refusal on the way, which is not the caller's to have.
     ///
-    /// It ends: the lock is taken to vouch at most once, the word read once a try, and a try made once at first and
-    /// once for each wake while it waits, which the clock bounds.
+    /// It ends: the lock is taken to vouch at most once, the word read once a try, and a try made once at first, once
+    /// more as it is first counted among the waiters, and once for each wake while it waits, which the clock bounds.
     fn look_to_vouch(&mut self) {
+        let mut waiting = false;
         let mut since = None;
+        if self.vouch_wanted() {
+            self.vouch_looks[0] += 1;
+        }
         while self.vouch_wanted() {
             let wake = self.lock.wake();
             match self.system.lock(Lock::Writer, How::Exclusive, false) {
                 Ok(true) => {
+                    self.vouch_looks[1] += 1;
                     let _ = self.vouch();
-                    return;
+                    break;
                 }
-                Ok(false) => {}
-                Err(_) => return,
+                Ok(false) => self.vouch_looks[2] += 1,
+                Err(_) => break,
             }
             if self.lock.holder() != Some(Holder::Vouch) {
-                return;
+                break;
+            }
+            if !waiting {
+                // Counted before the two words are read again to wait by: a mark after them wakes it, and one
+                // before them is read (`LockFile::mark`). So the try and the reads are made once more first.
+                self.lock.begin_waiting();
+                waiting = true;
+                continue;
             }
             let now = self.system.now();
             if now.saturating_sub(*since.get_or_insert(now)) >= GIVE_UP {
-                return;
+                break;
             }
             self.vouched_waits += 1;
             if self.system.wait(WAKE, wake, LOOK).is_err() {
-                return;
+                break;
             }
+        }
+        if waiting {
+            self.lock.end_waiting();
         }
     }
 
@@ -2551,6 +2573,16 @@ impl<S: System> Hold<S> {
     #[must_use]
     pub fn vouched_waits(&self) -> u64 {
         self.vouched_waits
+    }
+
+    /// Of this process's looks to vouch: how many found a record wanted, and how many times they tried the writer lock
+    /// and took it, and were refused it. A look takes it at most once, and is refused it at most twice more than it
+    /// waits ([`Hold::vouched_waits`]): once to be counted among the waiters, and once as it leaves the record to
+    /// another holder or gives up.
+    #[must_use]
+    pub fn vouch_looks(&self) -> (u64, u64, u64) {
+        let [looks, taken, refused] = self.vouch_looks;
+        (looks, taken, refused)
     }
 
     /// Run `then` as [`Hold::sync_lock`] came to: under the lock if it is held, letting it go after; without it if its

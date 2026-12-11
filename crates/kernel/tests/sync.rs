@@ -53,10 +53,16 @@ fn what_a_process_syncs_of_its_own_is_on_the_medium() {
         }
         assert_eq!(writer.lock_file().durable(), Seq::NONE);
         assert_eq!(writer.sync(), Ok(Seq::new(1, 4)));
+        // Durable to where the fourth commit's record ends, and past it a record that vouches for that, of 40 bytes
+        // (D2c).
         let lock = writer.lock_file();
-        assert_eq!((lock.durable(), lock.durable_at()), (Seq::new(1, 4), lock.words(lock.state().in_use).tail));
-        // Nothing more to sync: it says so and does nothing. And what it vouched for it did not append again.
+        let (at, tail) = (lock.durable_at(), lock.words(lock.state().in_use).tail);
+        assert_eq!((lock.durable(), at.segment, at.at + 40), (Seq::new(1, 4), tail.segment, tail.at));
+        assert_eq!((lock.carried(), writer.vouched()), (Seq::new(1, 4), 1));
+        // Nothing more to sync: it says so and does nothing, and vouches again for nothing. And what it vouched for it
+        // did not append again.
         assert_eq!(writer.sync(), Ok(Seq::new(1, 4)));
+        assert_eq!((writer.vouched(), writer.journal().tail()), (1, tail));
         assert_eq!(writer.journal().appended_again(), 0);
         // A process that joined after the maker's epoch commit was written, and nobody synced it, could not vouch
         // for it: that is the case appending again is for.

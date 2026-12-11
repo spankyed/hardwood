@@ -51,6 +51,9 @@ struct Log {
     unwoken: usize,
     /// How many times each process in the round being counted gave up on the sync lock.
     passed: BTreeMap<u64, u64>,
+    /// Of each process in the round being counted, its looks to vouch as it counts them (`Hold::vouch_looks`): those
+    /// that found a record wanted, their tries of the writer lock taken and refused, and their waits.
+    looked: BTreeMap<u64, (u64, u64, u64, u64)>,
     /// Rounds of the round being counted that took the writer lock, to append again or to wait for a commit being
     /// published as they looked.
     writer_rounds: usize,
@@ -365,6 +368,7 @@ fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sy
     const PROCESSES: usize = 4;
     let mut most = Tries::default();
     let (mut most_wakes, mut writer_rounds, mut passed, mut most_passed) = (0, 0, 0, 0);
+    let mut most_looked = (0, 0);
     for seed in 0..32_u64 {
         let (machine, maker, newest) = made(4);
         let log = Shared::default();
@@ -378,6 +382,8 @@ fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sy
                     assert!(durable >= newest, "answered {durable:?}, short of {newest:?}");
                     let me = hold.system().me();
                     log.lock().expect("held").passed.insert(me, hold.passed());
+                    let (looks, taken, refused) = hold.vouch_looks();
+                    log.lock().expect("held").looked.insert(me, (looks, taken, refused, hold.vouched_waits()));
                 }) as Part
             })
             .collect();
@@ -401,7 +407,20 @@ fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sy
             most_passed = most_passed.max(times);
         }
         most_wakes = most_wakes.max(log.wakes);
-        for (who, &it) in &log.tries {
+        for (who, &all) in &log.tries {
+            // The looks to vouch after the round are held apart (D2c): a look takes the writer lock at most once, and
+            // is refused it at most twice more than it waits, to be counted among the waiters and as it leaves the
+            // record to another or gives up. What is left is the round's.
+            let (looks, look_taken, look_refused, look_waits) = log.looked[who];
+            assert!(look_taken <= looks, "seed {seed}: process {who} took the lock to vouch {look_taken} times");
+            assert!(look_refused <= look_waits + 2 * looks, "seed {seed}: process {who} spun looking to vouch");
+            most_looked = most_looked.max((look_refused, look_waits));
+            let as_usize = |n: u64| usize::try_from(n).expect("it is small");
+            let it = Tries {
+                taken: all.taken - as_usize(look_taken),
+                refused: all.refused - as_usize(look_refused),
+                sleeps: all.sleeps - as_usize(look_waits),
+            };
             // A try refused is followed by a sleep, but for the one after which it gave up on the lock.
             let passed = log.passed.get(who).copied().unwrap_or(0) as usize;
             assert!(it.refused <= it.sleeps + passed, "seed {seed}: process {who} spun: {it:?}");
@@ -422,12 +441,16 @@ fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sy
     );
     eprintln!("group_sync: {writer_rounds} of {} waiters took the writer lock in their round", 32 * PROCESSES);
     eprintln!("group_sync: {passed} give-ups of the sync lock in all, at most {most_passed} by a waiter");
+    eprintln!("group_sync: a look to vouch was refused the lock at most {} times and waited {}", most_looked.0, most_looked.1);
 }
 
 /// Every sync of the journal and of the data file, of commits, rounds, checkpoints and closes, in every order a
 /// seed draws, is made by the process that holds the sync lock, which the system gives one process at a time; it is
 /// never waited for in a call, and nobody holding it waits for the writer lock. Three processes each commit and wait
-/// three times, and two of them take a checkpoint between.
+/// three times, and two of them take a checkpoint between. The clock does not jump (`schedule::run_still`): a waiter
+/// gives the sync lock up only once its holder has made no progress for a while by the clock, and a jump of thirty
+/// seconds while one is refused it is that, whoever holds it; that each holder goes on is what is held here. With the
+/// jumps it held on these seeds by their draws, until D2c's looks to vouch, which make calls of their own, moved one.
 #[test]
 fn every_sync_is_made_under_the_sync_lock_whoever_makes_it() {
     let (mut checkpoints, mut syncs, mut granted) = (0, 0, 0);
@@ -452,7 +475,7 @@ fn every_sync_is_made_under_the_sync_lock_whoever_makes_it() {
                 }) as Part
             })
             .collect();
-        let outcome = schedule::run(&machine, seed, Deaths::None, parts);
+        let outcome = schedule::run_still(&machine, seed, Deaths::None, parts);
         assert_eq!(outcome.finding, None, "seed {seed}");
         let log = log.lock().expect("held");
         let outside: Vec<_> = log.syncs.iter().filter(|(.., held)| !held).collect();

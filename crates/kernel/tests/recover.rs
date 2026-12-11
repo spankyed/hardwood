@@ -201,7 +201,9 @@ fn a_newest_checkpoint_damaged_only_below_its_root_is_passed_over() {
 
 /// What is published durable is the durable number the last record read carries when that is later than the
 /// checkpoint's commit, with where its record ends; here every record is on the medium, and the last carries the
-/// commit before it.
+/// commit before it. The second sync finds a write of another process's holding the lock and leaves the record that
+/// would vouch for the second commit to it, and both end first (D2c); the first sync's vouch lies before the second
+/// commit, and carries the first.
 #[test]
 fn what_recovery_publishes_durable_is_what_the_last_record_carries() {
     let machine = Machine::new();
@@ -210,8 +212,11 @@ fn what_recovery_publishes_durable_is_what_the_last_record_carries() {
     assert_eq!(hold.sync(), Ok(first));
     let at = hold.lock_file().durable_at();
     let (second, ()) = hold.transact(|db| db.put(b"t", b"b", b"2").map(|_| ())).expect("it is committed");
+    let mut writing = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+    writing.begin().expect("a write is open");
     assert_eq!(hold.sync(), Ok(second));
-    drop(hold);
+    assert_eq!(hold.vouched(), 1, "the first sync's, and not the second's");
+    drop((hold, writing));
     machine.restart(0);
     let opened = Hold::open(machine.process(), WHICH, LEAST).expect("it is recovered");
     let lock = opened.lock_file();
