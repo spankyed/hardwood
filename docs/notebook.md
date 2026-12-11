@@ -32,7 +32,13 @@ whoever writes this up.
   it makes, failed in a build with checks. A grow that panics once the system has grown the file left the store's
   length as it was before, and the next grow was handed that. The store now forgets the length before it grows or
   cuts and sets it once the call returns, so a panic anywhere leaves it unknown. `measured.rs` holds the claim on
-  the simulated system: a writer alone, a commit after another's, after a panic, after an abandoned write.
+  the simulated system: a writer alone, a commit after another's, after a panic, after an abandoned write. Four hand
+  mutants: two survived, each by the other, a mark that forgot nothing and a `ready` that trusted any length it
+  knew, since the mark forgot the length and `ready` checked the count as well. One way is kept, the mark's, and
+  each mutant of it fails, as an ask too few in a release build and as a length the file does not have in one with
+  checks. An unwind or an abandon that kept its take fails `measured.rs` by its count alone: with both, no check
+  saw a wrong length, the store's own order keeping it right. Kept anyway, as the model has it: one ask after a
+  panic inside the kernel, which is a defect's, before what it knew is trusted again.
 
 - **2026-12-11, the kernel's writer. A segment's length is a floor, not a fact.** W10, the journal's ask of its
   segment at every append, from the measurer's count (#388). track.md had it as a length known once a segment is

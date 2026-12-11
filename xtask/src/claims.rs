@@ -571,8 +571,8 @@ const CLAIMS: &[Claim] = &[
     claim(
         "cost.write-begins-without-a-measure",
         "A write begins without asking the system how long the data file is, unless another process has taken the \
-         writer lock since this one let it go, or this one's last take unwound or had a grow or a cut of the file \
-         refused: and the length a grow is handed is the file's, through any process's death.",
+         writer lock since this one let it go, or this one's last take unwound, was abandoned, or had a grow or a cut \
+         of the file refused: and the length a grow is handed is the file's, through any process's death.",
         &[by(5, Model), by(5, Sim)],
     ),
     Claim {
