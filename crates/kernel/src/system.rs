@@ -469,6 +469,10 @@ pub enum Lock {
     Writer,
     /// The recovery lock: held by an opener while it asks whether anyone is there, and while it recovers.
     Recovery,
+    /// The sync lock: held by the one process that syncs the journal, or a checkpoint's data file, at a time. It is
+    /// only ever tried, without waiting, and it is taken under the writer lock or with none, never before it
+    /// (`docs/design.md`, Group sync).
+    Sync,
     /// This process's own lock, which it holds exclusively for as long as it has the database open.
     Own,
     /// The own lock of the process of this number. It is only ever tried, shared and without waiting, to ask
@@ -661,12 +665,15 @@ pub trait System {
     fn unlock(&mut self, which: Lock) -> Result<(), Fault>;
 
     /// Sleep while a word of the lock file's memory holds `while_it_holds`: return once it holds something
-    /// else, or has been [woken](System::wake), or for no reason.
+    /// else, or has been [woken](System::wake), or `at_most` milliseconds have gone by, or for no reason. It is
+    /// never asked for none: a wait whose time is up is answered without a sleep ([`Hold::wait_for`]).
+    ///
+    /// [`Hold::wait_for`]: crate::commit::Hold::wait_for
     ///
     /// # Errors
     ///
     /// What the system could not do.
-    fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault>;
+    fn wait(&self, word: usize, while_it_holds: u64, at_most: u64) -> Result<(), Fault>;
 
     /// Wake every process that waits on a word.
     ///
@@ -732,8 +739,8 @@ impl<S: System + ?Sized> System for &mut S {
         (**self).unlock(which)
     }
 
-    fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
-        (**self).wait(word, while_it_holds)
+    fn wait(&self, word: usize, while_it_holds: u64, at_most: u64) -> Result<(), Fault> {
+        (**self).wait(word, while_it_holds, at_most)
     }
 
     fn wake(&self, word: usize) -> Result<(), Fault> {

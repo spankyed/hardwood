@@ -32,13 +32,14 @@ use std::fmt;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use hardwood_format::Malformed;
 use hardwood_format::file::{Database, Header};
 use hardwood_format::leaf::{Limits, Spill};
 pub use hardwood_format::seq::Seq;
 pub use hardwood_kernel::commit::Durability;
-use hardwood_kernel::commit::{self, Hold, Lease, Reader};
+use hardwood_kernel::commit::{self, Hold, Lease, Reader, Unlocked};
 use hardwood_kernel::journal::LEAST;
 use hardwood_kernel::store;
 use hardwood_kernel::system::Fault;
@@ -1078,6 +1079,75 @@ fn attach(dir: &Path, options: Options) -> Result<Hold<Directory>, Error> {
     Ok(hold)
 }
 
+/// A database opened to read, which writes nothing: what a directory mounted read-only can be opened as
+/// (`docs/design.md`, Read-only media). It makes no file, takes no lock, holds no slot and syncs nothing, and it
+/// has nothing that writes, so no write reaches the database through it.
+///
+/// It reads the commit the journal held whole when it opened, the newest of them, whether the last writer closed
+/// or was killed: every commit answered durable among them. A writer through another mount does not know it is
+/// there, so a read of it lasts while the checkpoint it stands on is the newest or the one before, and is
+/// [`Error::Expired`] after; it is then opened again to read what was written since. On media nobody writes, a read
+/// never expires.
+pub struct ReadOnly {
+    unlocked: RefCell<Unlocked<Directory>>,
+}
+
+impl fmt::Debug for ReadOnly {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadOnly").field("seq", &self.unlocked.borrow().seq()).finish_non_exhaustive()
+    }
+}
+
+impl ReadOnly {
+    /// Open the database in the directory `path` to read, writing nothing.
+    ///
+    /// # Errors
+    ///
+    /// What the system refuses, a directory with no database in it among it; and what replaying its journal
+    /// refuses.
+    pub fn open(path: impl AsRef<Path>) -> Result<ReadOnly, Error> {
+        let dir = path.as_ref();
+        let mut bytes = [0; Header::BYTES];
+        std::io::Read::read_exact(&mut std::fs::File::open(dir.join("data"))?, &mut bytes)?;
+        let header = Header::from_bytes(&bytes).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+        let unlocked = Unlocked::open(Directory::open_reading(dir)?, header.database(), LEAST)?;
+        Ok(ReadOnly { unlocked: RefCell::new(unlocked) })
+    }
+
+    /// The commit it reads.
+    #[must_use]
+    pub fn seq(&self) -> Seq {
+        self.unlocked.borrow().seq()
+    }
+
+    /// Read, and answer with what `read` answered and the number of the commit it read.
+    ///
+    /// Each `read` ends by checking the journal's checkpoints, once for the whole `read` and not once a get, and as
+    /// built that check reads the journal again from the oldest segment it keeps to its end. A caller with many gets
+    /// makes them in one `read`.
+    ///
+    /// # Errors
+    ///
+    /// What `read` answered, and [`Error::Expired`] if the checkpoint it stands on is no longer the newest or the
+    /// one before, whatever `read` answered.
+    pub fn read<T, E: From<Error>>(&self, read: impl FnOnce(&mut Snap<'_>) -> Result<T, E>) -> Result<(T, Seq), E> {
+        let mut unlocked = self.unlocked.borrow_mut();
+        let mut failed = None;
+        let answer = unlocked.read(|tree| {
+            let from = tree.store().pages_read();
+            read(&mut Snap { tree, from, at: At::Writing }).map_err(|error| {
+                failed = Some(error);
+                tree::Error::NoWrite
+            })
+        });
+        match answer {
+            Ok(answer) => Ok((answer, unlocked.seq())),
+            Err(commit::Error::Expired) => Err(E::from(Error::Expired)),
+            Err(refused) => Err(failed.unwrap_or_else(|| E::from(refused.into()))),
+        }
+    }
+}
+
 /// What [`attach`] attaches, with the kernel's feed cap.
 fn attached(dir: &Path, options: Options) -> Result<Hold<Directory>, Error> {
     // The header's bytes alone, and not the whole file, which may be large.
@@ -1425,7 +1495,7 @@ impl Db {
                 Ok(answer) => return Ok(answer),
                 Err(other) => return Err(other),
             }
-            let synced = self.inner.hold.borrow_mut().sync();
+            let synced = self.inner.hold.borrow_mut().sync_to(seq);
             if let Err(refused) = synced {
                 self.mend(&refused)?;
             }
@@ -1439,20 +1509,30 @@ impl Db {
         self.inner.hold.borrow().lock_file().committed()
     }
 
-    /// Sleep until a commit after `after` is published, by any process, and say the newest then.
+    /// Sleep until a commit after `after` is published, by any process, and say the newest then; or until `within`
+    /// has gone by, and say nothing, so that a thread blocked here looks up at least that often (to stop when its
+    /// database is closed, say). A commit there is is said however little time was given, none at all included.
     ///
     /// # Errors
     ///
     /// What the kernel refused, after recovering and attaching again.
-    pub fn wait_for_commit(&self, after: Seq) -> Result<Seq, Error> {
-        for _ in 0..AGAIN {
-            let waited = self.inner.hold.borrow_mut().wait_for(after);
+    pub fn wait_for_commit(&self, after: Seq, within: Duration) -> Result<Option<Seq>, Error> {
+        let until = Instant::now().checked_add(within);
+        let mut mended = 0;
+        loop {
+            // What is left is measured here only for a wait made again after a mend.
+            let waited = self.inner.hold.borrow_mut().wait_for(after, milliseconds_left(until, Instant::now()));
             match waited {
                 Ok(seq) => return Ok(seq),
-                Err(refused) => self.mend(&refused)?,
+                Err(refused) => {
+                    self.mend(&refused)?;
+                    mended += 1;
+                    if mended == AGAIN {
+                        return Err(Error::Poisoned);
+                    }
+                }
             }
         }
-        Err(Error::Poisoned)
     }
 
     /// The database outside a write, for staging.
@@ -1792,9 +1872,39 @@ impl Drop for Sealed {
     }
 }
 
+/// What is left of a wait that ends at `until`, as the kernel is given it: the system's clock, in whole milliseconds,
+/// which the kernel reads rounded down, so that its time can run out up to one sooner than this one's. What is left is
+/// rounded up and one more is given, so the kernel's never runs out first and it answers none only once the time has
+/// gone by here too: then a part of a millisecond is never a wait of none. Nothing once nothing is left, and the most
+/// there is for a wait with no end.
+fn milliseconds_left(until: Option<Instant>, now: Instant) -> u64 {
+    until.map_or(u64::MAX, |until| {
+        let left = until.saturating_duration_since(now);
+        match left.is_zero() {
+            true => 0,
+            false => u64::try_from(left.as_nanos().div_ceil(1_000_000)).map_or(u64::MAX, |n| n.saturating_add(1)),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is left of a wait is rounded up to the millisecond and given one more, never none while anything is left,
+    /// and none once the time has gone by.
+    #[test]
+    fn what_is_left_of_a_wait_is_rounded_up_and_one_more_and_none_once_it_has_gone_by() {
+        let now = Instant::now();
+        let after = |nanos: u64| Some(now + Duration::from_nanos(nanos));
+        assert_eq!(milliseconds_left(after(1), now), 2, "a nanosecond is a millisecond, and one more");
+        assert_eq!(milliseconds_left(after(999_999), now), 2);
+        assert_eq!(milliseconds_left(after(1_000_000), now), 2);
+        assert_eq!(milliseconds_left(after(1_000_001), now), 3);
+        assert_eq!(milliseconds_left(after(0), now), 0, "nothing left");
+        assert_eq!(milliseconds_left(Some(now), now + Duration::from_millis(5)), 0, "gone by");
+        assert_eq!(milliseconds_left(None, now), u64::MAX, "no end");
+    }
 
     /// What the kernel refuses, as a caller of the door is told it: each refusal it acts on by a variant of its own, a
     /// file the system refused by the kind of error, and the rest as what it was.

@@ -85,6 +85,9 @@ pub struct Outcome {
     pub turns: u64,
     /// The turns, in order: whose each was.
     pub trace: Vec<u64>,
+    /// How many times, after a death, every process that lived slept with nothing to wake one but the clock, and
+    /// the clock was brought to the soonest of their bounds.
+    pub bounds: u64,
 }
 
 /// What became of one process.
@@ -179,6 +182,18 @@ impl Inner {
             if let Some(&(lock, process)) = machine.held_by_the_dead().first() {
                 machine.let_go(lock, process);
                 self.changes += 1;
+                return self.choose(machine);
+            }
+            // A process died in this run, and the system may have let go of what it held after one that tried it was
+            // refused and before that one slept: nobody wakes a word for the dead, and a wait on one is bounded for
+            // that. The clock comes to the soonest bound, which ends that sleep. With no death, a sleep that only its
+            // bound would end is a wake lost, and is found.
+            if self.died > 0
+                && let Some(until) = machine.soonest_bound(&woken_for_nothing)
+            {
+                machine.advance(until.saturating_sub(machine.clock()));
+                self.changes += 1;
+                self.outcome.bounds += 1;
                 return self.choose(machine);
             }
             for process in woken_for_nothing {

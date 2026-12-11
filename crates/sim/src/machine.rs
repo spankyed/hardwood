@@ -37,6 +37,8 @@ pub enum Held {
     Writer,
     /// The recovery lock.
     Recovery,
+    /// The sync lock.
+    Sync,
     /// The own lock of the process of this number.
     Own(u64),
 }
@@ -61,7 +63,16 @@ pub trait Turns: Send + Sync {
 }
 
 /// No schedule: one process at a time, run by whoever called it.
-struct AtOnce;
+#[derive(Default)]
+struct AtOnce {
+    /// The process whose sleeps, one after another, have each ended only by its bound, with nothing but the clock
+    /// moved since the first: its number, the clock as the first began, and the world as it was then.
+    asleep: Mutex<Option<(u64, u64, u64)>>,
+}
+
+/// How long of the clock a process may sleep, wait after wait, each ended by its bound alone and nothing else moving,
+/// before it is taken for a loop that sleeps for ever: an hour.
+const SLEPT_FOR_EVER: u64 = 3_600_000;
 
 impl Turns for AtOnce {
     fn turn(&self, machine: &Machine, process: u64) {
@@ -74,7 +85,27 @@ impl Turns for AtOnce {
     }
 
     fn sleep(&self, machine: &Machine, process: u64, ready: &dyn Fn(&Machine) -> bool) {
-        assert!(ready(machine), "process {process} sleeps, and with nothing else running nothing would wake it");
+        if ready(machine) {
+            return;
+        }
+        // With nothing else running, only the clock ends it, as it would a wait on a real system: at its bound. One
+        // with no bound, or a lock waited for, is never ended.
+        let Some(until) = machine.bound(process) else {
+            panic!("process {process} sleeps, and with nothing else running nothing would wake it");
+        };
+        let (clock, world) = (machine.clock(), machine.world());
+        let mut asleep = self.asleep.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *asleep {
+            Some((sleeper, since, was)) if sleeper == process && was == world => assert!(
+                until - since <= SLEPT_FOR_EVER,
+                "process {process} has slept from {since} ms to {until} ms of the clock, each sleep ended by its bound \
+                 alone and nothing else moved: a wait that loops for ever"
+            ),
+            _ => *asleep = Some((process, clock, world)),
+        }
+        drop(asleep);
+        machine.advance(until - clock);
+        assert!(ready(machine), "process {process}'s sleep is not ended by its bound");
     }
 }
 
@@ -120,6 +151,8 @@ struct State {
     blocks: BTreeMap<(u64, u32), Vec<u64>>,
     /// How many times each word has been woken.
     woken: BTreeMap<usize, u64>,
+    /// For each process asleep in a wait on a word, the clock by which its wait ends at most.
+    bounds: BTreeMap<u64, u64>,
     /// Who holds each lock, and how. A dead process holds what it held until the system lets it go.
     locks: BTreeMap<Held, Vec<(u64, How)>>,
     /// Each process there has been since the last restart, and whether it lives.
@@ -158,7 +191,7 @@ impl Machine {
     /// A machine with an empty directory, no process, and no schedule.
     #[must_use]
     pub fn new() -> Machine {
-        Machine::scheduled(Arc::new(AtOnce))
+        Machine::scheduled(Arc::new(AtOnce::default()))
     }
 
     /// A machine whose processes run as `turns` says.
@@ -172,6 +205,7 @@ impl Machine {
             shared: None,
             blocks: BTreeMap::new(),
             woken: BTreeMap::new(),
+            bounds: BTreeMap::new(),
             locks: BTreeMap::new(),
             processes: BTreeMap::new(),
             buried: BTreeSet::new(),
@@ -335,6 +369,38 @@ impl Machine {
     /// Time passes.
     pub fn advance(&self, milliseconds: u64) {
         self.state().clock += milliseconds;
+    }
+
+    /// The clock, for a schedule.
+    pub(crate) fn clock(&self) -> u64 {
+        self.state().clock
+    }
+
+    /// The bound of `process`'s wait on a word, if it is asleep in one that has a bound the clock can reach.
+    fn bound(&self, process: u64) -> Option<u64> {
+        self.state().bounds.get(&process).copied().filter(|until| *until < u64::MAX)
+    }
+
+    /// What a process asleep could find moved, as one number: the directory, the shared words and the reader slots,
+    /// the wakes, the locks and who lives. Not the clock, nor the files' bytes, which a protocol says it moved in these.
+    fn world(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let state = self.state();
+        let mut hasher = std::hash::DefaultHasher::new();
+        (&state.names, &state.changed, &state.shared, &state.blocks, &state.woken, &state.locks, &state.processes)
+            .hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Of `processes`, those asleep in a wait on a word with a bound the clock can reach, the soonest bound.
+    pub(crate) fn soonest_bound(&self, processes: &[u64]) -> Option<u64> {
+        let state = self.state();
+        processes
+            .iter()
+            .filter_map(|process| state.bounds.get(process))
+            .copied()
+            .filter(|until| *until < u64::MAX)
+            .min()
     }
 
     /// The machine loses power and starts again, as `seed` says: every process is gone and every lock with it,
@@ -537,6 +603,7 @@ impl Process {
         match which {
             Lock::Writer => Held::Writer,
             Lock::Recovery => Held::Recovery,
+            Lock::Sync => Held::Sync,
             Lock::Own => Held::Own(self.number),
             Lock::Of(other) => Held::Own(other),
         }
@@ -738,18 +805,24 @@ impl System for Process {
         Ok(())
     }
 
-    fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
+    fn wait(&self, word: usize, while_it_holds: u64, at_most: u64) -> Result<(), Fault> {
         if !self.turn() {
             return Err(Fault::Io(EIO));
         }
-        let woken = self.machine.state().woken.get(&word).copied().unwrap_or(0);
+        let (woken, until) = {
+            let state = self.machine.state();
+            (state.woken.get(&word).copied().unwrap_or(0), state.clock.saturating_add(at_most))
+        };
+        // Ready once the word changes, a wake comes, or the clock passes what it was given.
         let ready = move |machine: &Machine| {
             let state = machine.state();
             let holds = state.shared.as_ref().map_or(0, |words| words[word]);
-            holds != while_it_holds || state.woken.get(&word).copied().unwrap_or(0) != woken
+            holds != while_it_holds || state.woken.get(&word).copied().unwrap_or(0) != woken || state.clock >= until
         };
         if !ready(&self.machine) {
+            self.machine.state().bounds.insert(self.number, until);
             self.machine.turns.sleep(&self.machine, self.number, &ready);
+            self.machine.state().bounds.remove(&self.number);
         }
         Ok(())
     }

@@ -270,6 +270,8 @@ pub struct Directory {
     waker: os::Waker,
     /// Whether a sync of a file or of the directory puts anything on the medium.
     syncs: bool,
+    /// Whether it was opened to read, and changes nothing ([`Directory::open_reading`]).
+    reading: bool,
 }
 
 impl Drop for Directory {
@@ -337,6 +339,35 @@ impl Directory {
             lock: None,
             waker,
             syncs: true,
+            reading: false,
+        })
+    }
+
+    /// The database in `dir`, opened to read and change nothing, as a file system mounted read-only has it
+    /// (`docs/design.md`, Read-only media): the directory is not made, no file is made, locked or removed, and the
+    /// data file and the journal's segments are opened only to read. What would change the directory, a segment
+    /// made or deleted, the lock file, a lock, a slot, a gone process forgotten or a sync of the directory, is
+    /// refused as such a file system refuses it, and asked of nothing. It is for the kernel's open that writes
+    /// nothing (`hardwood_kernel::commit::Unlocked`), which asks for none of them.
+    ///
+    /// # Errors
+    ///
+    /// What the system answers of the directory: that it is not there, among others.
+    pub fn open_reading(dir: &Path) -> io::Result<Directory> {
+        if !fs::metadata(dir)?.is_dir() {
+            return Err(io::Error::from(io::ErrorKind::NotADirectory));
+        }
+        Ok(Directory {
+            dir: dir.to_path_buf(),
+            me: drawn(),
+            // Nothing of its own is there, to be named or tidied.
+            named: true,
+            opens: HashMap::new(),
+            held: HashSet::new(),
+            lock: None,
+            waker: os::Waker::new(dir),
+            syncs: true,
+            reading: true,
         })
     }
 
@@ -360,7 +391,15 @@ impl Directory {
     }
 
     fn file(&self, name: &str, make: bool) -> io::Result<File> {
-        os::options().read(true).write(true).create(make).open(self.path(name))
+        os::options().read(true).write(!self.reading).create(make && !self.reading).open(self.path(name))
+    }
+
+    /// Refused, where it is opened to read: what a file system mounted read-only answers a change.
+    fn changes(&self) -> Result<(), Fault> {
+        match self.reading {
+            true => Err(Fault::Io(os::READ_ONLY)),
+            false => Ok(()),
+        }
     }
 
     /// The open whose lock `which` is, opened if this process has none. Nothing for another process's own file
@@ -370,6 +409,7 @@ impl Directory {
             let opened = match which {
                 Lock::Writer => Some(self.file("writer", true)?),
                 Lock::Recovery => Some(self.file("recovery", true)?),
+                Lock::Sync => Some(self.file("sync", true)?),
                 Lock::Own => Some(self.file(&self.own_name(), false)?),
                 Lock::Of(other) => match self.file(&own(other), false) {
                     Ok(file) => Some(file),
@@ -425,7 +465,7 @@ fn tidy(dir: &Path, me: u64) -> io::Result<()> {
 /// Remove a gone process's file, if it is there and can be removed: removing it is tidying, and one that cannot be yet,
 /// or that another is removing, is left for the next opener (`docs/design.md`, Concurrency).
 fn tidied(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
+    match os::remove(path) {
         Err(error) if !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => Err(error),
         _ => Ok(()),
     }
@@ -486,6 +526,9 @@ impl System for Directory {
     }
 
     fn segment(&mut self, number: u64, make: bool) -> Result<Option<Handle>, Fault> {
+        if make {
+            self.changes()?;
+        }
         match self.file(&segment_name(number), make) {
             Ok(file) => Ok(Some(Handle::of(file, false, self.syncs))),
             Err(error) if os::gone(&error) => Ok(None),
@@ -494,6 +537,7 @@ impl System for Directory {
     }
 
     fn delete_segment(&mut self, number: u64) -> Result<(), Fault> {
+        self.changes()?;
         match fs::remove_file(self.path(&segment_name(number))) {
             Err(error) if !os::gone(&error) => Err(fault(&error)),
             _ => Ok(()),
@@ -501,6 +545,7 @@ impl System for Directory {
     }
 
     fn sync_directory(&mut self) -> Result<(), Fault> {
+        self.changes()?;
         if !self.syncs {
             return Ok(());
         }
@@ -508,6 +553,7 @@ impl System for Directory {
     }
 
     fn shared(&mut self, words: usize) -> Result<Words, Fault> {
+        self.changes()?;
         let file = self.file("lock", true).map_err(|error| fault(&error))?;
         let len = (words * 8) as u64;
         let has = file.metadata().map_err(|error| fault(&error))?.len();
@@ -525,6 +571,7 @@ impl System for Directory {
     }
 
     fn slots(&mut self, of: u64, block: u32, words: usize) -> Result<Option<Words>, Fault> {
+        self.changes()?;
         let mine = of == self.me;
         let name = if mine { self.own_name() } else { own(of) };
         let file = match self.file(&name, false) {
@@ -579,11 +626,17 @@ impl System for Directory {
     }
 
     fn forget(&mut self, other: u64) -> Result<(), Fault> {
+        self.changes()?;
         let path = self.path(&own(other));
-        match fs::remove_file(&path) {
+        match os::remove(&path) {
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                // Not removable yet: on Windows, while a writer elsewhere keeps a view of its slots. Given a name
-                // `others` does not list, so that the writer, listing again, lets it go, and a later tidy removes it.
+                // Not removable yet: on Windows, while a writer elsewhere keeps a view of its slots on a file system
+                // that refuses to remove a file another process maps, or while the file is read-only (`os::remove`
+                // keeps the attribute, where std's remove ignores it). Given a name `others` does not list, so that the
+                // writer, listing again, lets it go, and a later tidy removes it. Where the remove is refused for
+                // permission, no refusal of the rename is known but for permission or a file gone: a directory
+                // read-only or sticky refuses both alike, and Windows renames a file read-only or mapped. Any other is
+                // passed up all the same, and no input reaches it (#334's mutant of this guard, read on three systems).
                 match fs::rename(&path, self.path(&gone(other))) {
                     Err(error)
                         if !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
@@ -599,6 +652,7 @@ impl System for Directory {
     }
 
     fn lock(&mut self, which: Lock, how: How, wait: bool) -> Result<bool, Fault> {
+        self.changes()?;
         assert!(!self.held.contains(&which), "{which:?} is asked for by the process that holds it");
         // Its own file is locked from when it was made: taking its lock gives it its name, and asks nothing more.
         let made_locked = which == Lock::Own && !self.named;
@@ -632,9 +686,9 @@ impl System for Directory {
         Ok(())
     }
 
-    fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
+    fn wait(&self, word: usize, while_it_holds: u64, at_most: u64) -> Result<(), Fault> {
         let Some(map) = &self.lock else { return Ok(()) };
-        self.waker.wait(word, map.word(word), while_it_holds).map_err(|error| fault(&error))
+        self.waker.wait(word, map.word(word), while_it_holds, at_most).map_err(|error| fault(&error))
     }
 
     fn wake(&self, word: usize) -> Result<(), Fault> {
@@ -777,18 +831,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hardwood-unlocks-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut closes = Directory::open(&dir).expect("it opens");
-        for which in [Lock::Writer, Lock::Recovery, Lock::Own] {
+        for which in [Lock::Writer, Lock::Sync, Lock::Recovery, Lock::Own] {
             assert_eq!(closes.lock(which, How::Exclusive, true), Ok(true));
         }
         let of = closes.me();
         let copies: Vec<_> = closes.opens.values().map(|file| file.try_clone().expect("it is copied")).collect();
-        assert_eq!(copies.len(), 3);
+        assert_eq!(copies.len(), 4);
         let mut asks = Directory::open(&dir).expect("it opens");
         assert_eq!(asks.lock(Lock::Of(of), How::Shared, false), Ok(false));
         drop(closes);
-        for (which, how) in
-            [(Lock::Writer, How::Exclusive), (Lock::Recovery, How::Exclusive), (Lock::Of(of), How::Shared)]
-        {
+        for (which, how) in [
+            (Lock::Writer, How::Exclusive),
+            (Lock::Sync, How::Exclusive),
+            (Lock::Recovery, How::Exclusive),
+            (Lock::Of(of), How::Shared),
+        ] {
             assert_eq!(asks.lock(which, how, false), Ok(true), "{which:?}");
         }
         drop((asks, copies));
