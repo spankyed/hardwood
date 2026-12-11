@@ -175,7 +175,7 @@ impl<F: File> Db<F> {
 
     /// What a page has under it: where its keys and values lie that lie in pages of their own, and its children. Of a
     /// value with a head, the head says where its runs are, and is read when they are asked for ([`Db::extents`]).
-    pub(super) fn parts(&mut self, child: &Child, level: u8) -> Result<(Vec<Spill>, Vec<Child>), Error> {
+    pub(super) fn parts(&mut self, child: &Child, level: u8) -> Result<Parts, Error> {
         let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
         let (mut spills, mut children) = (Vec::new(), Vec::new());
         match (page::Header::read(&bytes)?.kind, level) {
@@ -297,7 +297,10 @@ impl<F: File> Db<F> {
     /// used, with all under it. A page the write read into memory is written again somewhere else, so it is no
     /// longer used, nor what it spilled but for a value carried on, and each of its children is asked the same. And a page the write
     /// neither has nor read went with everything under it: it is `dropped`, and nothing of it is read here.
-    fn leaves(&mut self, child: &Child, level: u8, had: &Had, left: &mut Left) -> Result<(), Error> {
+    ///
+    /// What a page names is what the write noted of it as it loaded it, where it noted that page as `child` names it;
+    /// the page is read for it otherwise. In a build with checks the page is read either way, and the two held equal.
+    fn leaves(&mut self, child: &Child, level: u8, had: &Had, noted: &Noted, left: &mut Left) -> Result<(), Error> {
         let page = child.page.get();
         if had.kept.contains(&page) {
             return Ok(());
@@ -306,7 +309,23 @@ impl<F: File> Db<F> {
             left.dropped.push((*child, level));
             return Ok(());
         }
-        let (spills, children) = self.parts(child, level)?;
+        let (spills, children) = match noted.get(&page).filter(|(named, _)| named == child) {
+            Some((_, parts)) => {
+                #[cfg(debug_assertions)]
+                {
+                    self.left_read.0 += 1;
+                    assert_eq!(&self.parts(child, level)?, parts, "what was noted of page {page} is what it names");
+                }
+                parts.clone()
+            }
+            None => {
+                #[cfg(debug_assertions)]
+                {
+                    self.left_read.1 += 1;
+                }
+                self.parts(child, level)?
+            }
+        };
         left.freed.push((page, 1));
         for spill in spills.iter().filter(|spill| !had.carried.contains(&spill.page.get())) {
             // Of a value appended to, the runs it keeps stay, and of the last of them, all but the page it copied.
@@ -318,7 +337,7 @@ impl<F: File> Db<F> {
             }
         }
         for child in &children {
-            self.leaves(child, level - 1, had, left)?;
+            self.leaves(child, level - 1, had, noted, left)?;
         }
         Ok(())
     }
@@ -346,16 +365,16 @@ impl<F: File> Db<F> {
         // A tree's pages are under one name in the commit before, whatever name the write has them under now.
         for name in write.trees.keys() {
             if let Some(Tree { root: Some(Node::Page(root)), height, .. }) = self.committed(before, name)? {
-                self.leaves(&root, height, &had, &mut left)?;
+                self.leaves(&root, height, &had, &write.noted, &mut left)?;
             }
         }
         if let Some(root) = before.catalog {
-            self.leaves(&root, before.height, &had, &mut left)?;
+            self.leaves(&root, before.height, &had, &write.noted, &mut left)?;
         }
         // A tree planted is had as a tree of the commit before is: what the write no longer reaches of it is left.
         for done in &write.done {
             if let Done::Plant { planted, .. } = done {
-                self.leaves(&planted.root, planted.height, &had, &mut left)?;
+                self.leaves(&planted.root, planted.height, &had, &write.noted, &mut left)?;
             }
         }
         Ok(left)

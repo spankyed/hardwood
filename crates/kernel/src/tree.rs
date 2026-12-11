@@ -520,7 +520,20 @@ struct Write {
     /// Of each page the write spilled, as its leaf was when it was last read back, the values in pages of their own it
     /// held: what a spill frees of them once that leaf is in memory and none there holds them now.
     loaded: BTreeMap<u64, Vec<Spill>>,
+    /// Of each page of a commit before that it loaded to change, as its parent named it, what the page names: the
+    /// rests in pages of their own, and the children (W6). What a commit stops using is found from these, and the
+    /// page is not read again for it. A page of a commit before is never written while the write is open, so what is
+    /// noted of it stays so whatever the write does after, a mark rolled back or a commit refused among it; and it is
+    /// asked only of a page the write still reads, as a node in memory or one it spilled.
+    noted: Noted,
 }
+
+/// What a page names: the rests in pages of their own, each key's then each value's in the order of its cells or its
+/// entries, and its children in order.
+type Parts = (Vec<Spill>, Vec<Child>);
+
+/// Of each page noted, as its parent named it, what it names.
+type Noted = BTreeMap<u64, (Child, Parts)>;
 
 /// What a write was when a mark was set: its trees, and how much it had done, spilled, read and passed.
 #[derive(Clone, Default, Debug)]
@@ -834,6 +847,10 @@ pub struct Db<F: File> {
     /// How many pages its builds have written, and in how many runs: [`Db::runs_written`].
     #[cfg(debug_assertions)]
     runs_written: (u64, u64),
+    /// How many pages finding what its commits stop using has read, of those the write that made each had loaded and
+    /// of the rest: [`Db::left_read`].
+    #[cfg(debug_assertions)]
+    left_read: (u64, u64),
     /// Whether a write holds a leaf it changes as rows: [`Db::write_by_rows`].
     #[cfg(debug_assertions)]
     by_rows: bool,
@@ -1194,6 +1211,8 @@ impl<F: File> Db<F> {
             #[cfg(debug_assertions)]
             runs_written: (0, 0),
             #[cfg(debug_assertions)]
+            left_read: (0, 0),
+            #[cfg(debug_assertions)]
             by_rows: false,
             #[cfg(debug_assertions)]
             moved: (0, 0),
@@ -1246,6 +1265,16 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn runs_written(&self) -> (u64, u64) {
         self.runs_written
+    }
+
+    /// How many pages finding what its commits stop using has read again, since it was made or opened: of those the
+    /// write had loaded and noted, read in a build with checks to hold what was noted to the page, and of the rest,
+    /// which a commit reads to find what they name (W6).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn left_read(&self) -> (u64, u64) {
+        self.left_read
     }
 
     /// Whether a write holds a leaf it changes as rows, as it did before it held one as its page's bytes: for a check
@@ -1425,6 +1454,7 @@ impl<F: File> Db<F> {
             taken: Vec::new(),
             latest: BTreeMap::new(),
             loaded: BTreeMap::new(),
+            noted: BTreeMap::new(),
         });
         Ok(())
     }
@@ -1455,6 +1485,7 @@ impl<F: File> Db<F> {
             taken: Vec::new(),
             latest: BTreeMap::new(),
             loaded: BTreeMap::new(),
+            noted: BTreeMap::new(),
         });
         Ok(())
     }
