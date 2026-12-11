@@ -348,8 +348,14 @@ fn over_a_thousand_commits_what_beginning_the_chain_again_costs_is_paid_for_by_t
          {largest}"
     );
     assert!(beginnings > 0, "no commit began the chain again");
-    assert!(beginnings <= changes / least + 1, "{beginnings} beginnings, {changes} pages of change, the least whole {least}");
-    assert!(wholes <= changes + largest, "{wholes} pages of the chain whole, {changes} of change, the largest whole {largest}");
+    assert!(
+        beginnings <= changes / least + 1,
+        "{beginnings} beginnings, {changes} pages of change, the least whole {least}"
+    );
+    assert!(
+        wholes <= changes + largest,
+        "{wholes} pages of the chain whole, {changes} of change, the largest whole {largest}"
+    );
     assert!(
         looked <= 8 * written + 16 * commits + LOOKS_A_RELEASE * released + 3 * at_beginnings,
         "{looked} extents looked at, {written} pages written, {at_beginnings} extents at the beginnings"
