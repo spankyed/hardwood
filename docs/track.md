@@ -1508,13 +1508,13 @@ holds its changed leaves as bytes, and one that holds them as rows, the answers 
 neighbours under a branch held in memory go into at most four pages. `cells::run_before` is held to its answer
 and to its looks for every run of every length to three hundred. The count test was first run against a loop
 of gets, which answered rightly and failed it. 34 mutants planted by hand, each caught, three by cases added
-for them (a write's leaves held as rows, pages gone into inside a write). Two things tried and taken out, since
+for them (a write's leaves held as rows, pages gone into inside a write, the looks a run is found in). Two things tried and taken out, since
 no case could tell them from their absence: a branch searched from the entry the key before was under, and a
 leaf from the cell the key before was at. The second is built again below, with a count that holds it.
 
 **The time, against what was written** (E4 over every read piece in a copy never pushed, a tree of a million
 rows, load 15 to 40 with other sessions' work on the machine; each of the three given keys of its own every
-round, in turns; the least of rounds and the median):
+round, in turns; the least of rounds and the median, each the mean of two sittings, here and below):
 
 | | Together, a key | As many gets, a key | As many gets of LMDB, a key | Of a get | Written |
 | --- | --- | --- | --- | --- | --- |
@@ -1538,6 +1538,33 @@ search of the leaf looks at its bits, eight of 243; keys of a leaf that are not 
 another, one each; and no list looks at more cells than twice what a search of the leaf for each key would.
 The time: 150 keys one after another **45 ns a key from 126**, 0.1 of a get; keys spread over the tree no
 change, each being alone in its leaf.
+
+**Built, and read.** `cells::search_from` looks at the cell searched from, then two on, then four on from
+there, and halves once it is past the key; the leaf's loop keeps where the last key was found or would have
+been, and answers a key given again as it was answered. The count
+(`keys_of_one_leaf_are_looked_for_from_where_the_last_was`, which failed first at 165 looks for 37 keys): the
+keys of one leaf look at one cell each and two more for the leaf's one long key between; given twice each, no
+more; every key of the tree, no more than one each and a fiftieth. **Keys that are not there, between cells one
+after another, look at two or three each, where one was written:** the cell a key would have been at is before
+the key after it, which would go one cell on, so the look at it is followed by one two on and one between.
+`search_from` is held to a search's answer and to its looks from every place of every length to a hundred and
+fifty. 11 more mutants, each caught, one by a case added for it: 45 in all for E4, four of them caught by cases
+added after they were not.
+
+| | Together, a key | As many gets, a key | As many gets of LMDB, a key | Of a get | Written |
+| --- | --- | --- | --- | --- | --- |
+| 150 keys one after another | **23 ns**, 40 at the median | 443 ns, 500 | 282 ns, 350 | **0.05**, 0.08 at the median | 45 ns, 0.1 |
+| 450 keys spread over the tree | 740 ns, 845 | 918 ns, 1,010 | 1,072 ns, 1,240 | 0.81 | no change |
+
+Better than written at the least of rounds and as written at the median: a key that is the next cell costs one
+look and its closure. Of LMDB's gets the list is 0.08 for neighbours and 0.69 for keys spread over the tree. LMDB's
+own way to read keys in order, a cursor set to each, has not been timed here, and is what the list is to be read
+beside before it is called under LMDB's.
+
+**What is left.** A leaf that several keys of a list are in is read whole and kept, an allocation and a page
+copied a leaf; R16's bytes would take that away for a reader that holds its commit. A branch is searched for
+each run's first key from its first entry. `cost.keys-in-one-descent` is declared and its check is its
+reviewer's.
 
 ## The step's budget
 

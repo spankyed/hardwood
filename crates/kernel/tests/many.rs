@@ -265,7 +265,7 @@ fn keys_asked_for_together_go_into_each_page_on_their_paths_once() {
 /// found at, or from the cell it would have been at. Keys that are a leaf's cells one after another look at one cell
 /// each, where a search of the leaf for each looks at as many as its count has bits; a key that goes on elsewhere
 /// lies between two of them once a leaf, and costs the key after it two looks more. A key given again looks at
-/// nothing. Keys that are not there, each between two cells one after another, look at three each.
+/// nothing. Keys that are not there, each between two cells one after another, look at two or three each.
 #[test]
 fn keys_of_one_leaf_are_looked_for_from_where_the_last_was() {
     let machine = Machine::new();
@@ -297,7 +297,11 @@ fn keys_of_one_leaf_are_looked_for_from_where_the_last_was() {
                     "{name}: {looked} looks, {count} keys"
                 );
             }
-            "neighbours that are not there" => assert!(looked <= 3 * count + 8, "{looked} looks for {count} keys"),
+            // The cell a key would have been at is before the key after it, which would go one cell on: a look at
+            // it, one two on, and one between.
+            "neighbours that are not there" => {
+                assert!((2 * count..=3 * count + 8).contains(&looked), "{looked} looks for {count} keys");
+            }
             _ => assert!(looked <= 2 * count, "{name}: {looked} looks for {count} keys"),
         }
     }
