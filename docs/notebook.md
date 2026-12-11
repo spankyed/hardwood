@@ -20,6 +20,17 @@ whoever writes this up.
 
 ## What was found
 
+- **2026-12-11, the kernel's writer. W12 asked nothing it needed to, and its first check could fail with no defect.**
+  The piece as first written read without asking only within what the open knew, and asked past it. A mutant that
+  read without asking everywhere would pass every case: a file longer than the open knew reads whole, and one
+  shorter reads short and is asked then, so the ask past what the open knew answered nothing the read did not.
+  It reads without asking everywhere now. Two reads the read cannot answer: one of nothing, which reads nothing past
+  the end, where asking first says past it; and one ending past `i64::MAX`, which the system refuses as an error,
+  not as a short read. Either is reached by a crafted page number, so both ask first. And the check in a build with
+  checks asked first and held the read to it, which another process cutting or growing the file between the ask and
+  the read would fail; it asks again where the two differ and holds nothing where the length moved. Asking twice
+  at every copy would have broken `counted.rs`'s one ask a copy at most, so it asks the second time only there.
+
 - **2026-12-11, the kernel's writer. The route R12 did not take, still the model's design.** With R12 on master,
   its reader loads the committed number again once its slot holds and reads a tree it kept only where the number is
   still its own, and every other reader reads the root word; so the writer's refused give still counts nothing, and
