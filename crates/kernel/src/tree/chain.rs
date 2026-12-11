@@ -26,7 +26,7 @@ use hardwood_format::{Malformed, PageNumber};
 
 use super::{Db, Error, FULL, own};
 
-use crate::space::{Extent, Space};
+use crate::space::{Changed, Extent, Space};
 use crate::system::File;
 
 /// How many rounds of taking pages a commit's chain is given to find as many as its change needs. A round takes what
@@ -158,6 +158,192 @@ impl Diff {
     }
 }
 
+/// Do what a page says of the dropped subtrees: what leaves the list was in it, and what joins it was not.
+fn drop_as_said(dropped: &mut Vec<(u64, Child, u8)>, page: &space::Space<'_>) -> Result<(), Malformed> {
+    let out: BTreeSet<(u64, u64)> = page.dropped_out().map(|dropped| which(&dropped)).collect();
+    let before = dropped.len();
+    dropped.retain(|dropped| !out.contains(&which(dropped)));
+    if before - dropped.len() != out.len() {
+        return Err(Malformed::Reserved);
+    }
+    let had: BTreeSet<(u64, u64)> = dropped.iter().map(which).collect();
+    for one in page.dropped_in() {
+        if had.contains(&which(&one)) {
+            return Err(Malformed::Reserved);
+        }
+        dropped.push(one);
+    }
+    Ok(())
+}
+
+/// What the pages of a chain after a follower's own commit come to, read against the space as that commit said it
+/// (W7): what changed, net, the end, and what was dropped. The space the follower has is that, with what changed since
+/// it was said done (`Space::changed`), which is set aside here as `Space::as_said` sets it aside. Each page is held to
+/// what the space as said with the pages before it done would be, as [`Building`] holds it to what it built, and
+/// nothing whole is made: a lookup in the space is by where an extent lies, and what changed on either side is set
+/// beside it.
+struct Following<'a> {
+    space: &'a Space,
+    /// What changed of the space since it was said, which the space as said is without.
+    since: &'a Changed,
+    /// The end the follower's own commit said.
+    was: u64,
+    end: u64,
+    changed: Changed,
+    dropped: Vec<(u64, Child, u8)>,
+}
+
+impl<'a> Following<'a> {
+    fn from(said: &Said, space: &'a Space) -> Following<'a> {
+        let since = space.changed();
+        Following {
+            space,
+            since,
+            was: said.end,
+            end: said.end,
+            changed: Changed::default(),
+            dropped: said.dropped.clone(),
+        }
+    }
+
+    /// Whether `extent` was free as the follower's own commit said it, whole.
+    fn said_told(&self, extent: Extent) -> bool {
+        (self.space.is_told(extent) && !self.since.free_in.contains(&extent)) || self.since.free_out.contains(&extent)
+    }
+
+    /// Whether `extent` is free as a commit says it, whole, with what the pages read say done.
+    fn told(&self, extent: Extent) -> bool {
+        self.changed.free_in.contains(&extent) || (self.said_told(extent) && !self.changed.free_out.contains(&extent))
+    }
+
+    /// Whether `entry` waits, with what the pages read say done.
+    fn waits(&self, entry: (u64, Extent)) -> bool {
+        let said = (self.space.waits(entry) && !self.since.waiting_in.contains(&entry))
+            || self.since.waiting_out.contains(&entry);
+        self.changed.waiting_in.contains(&entry) || (said && !self.changed.waiting_out.contains(&entry))
+    }
+
+    /// Whether an extent free as the follower's own commit said it is still so, with what the pages read say done.
+    fn kept(&self, extent: &Extent) -> bool {
+        !self.since.free_in.contains(extent) && !self.changed.free_out.contains(extent)
+    }
+
+    /// Do what a page says, as [`Building::apply`] does: what leaves a list was in it, and what joins it was not, or the
+    /// chain is not one. An extent that comes and goes again, or goes and comes, is no change.
+    fn apply(&mut self, page: &space::Space<'_>) -> Result<(), Malformed> {
+        self.end = page.end;
+        for extent in page.free_out() {
+            if !self.told(extent) {
+                return Err(Malformed::Reserved);
+            }
+            if !self.changed.free_in.remove(&extent) {
+                self.changed.free_out.insert(extent);
+            }
+        }
+        for extent in page.free_in() {
+            if self.told(extent) {
+                return Err(Malformed::Reserved);
+            }
+            if !self.changed.free_out.remove(&extent) {
+                self.changed.free_in.insert(extent);
+            }
+        }
+        for entry in page.waiting_out() {
+            if !self.waits(entry) {
+                return Err(Malformed::Reserved);
+            }
+            if !self.changed.waiting_in.remove(&entry) {
+                self.changed.waiting_out.insert(entry);
+            }
+        }
+        for entry in page.waiting_in() {
+            if self.waits(entry) {
+                return Err(Malformed::Reserved);
+            }
+            if !self.changed.waiting_out.remove(&entry) {
+                self.changed.waiting_in.insert(entry);
+            }
+        }
+        drop_as_said(&mut self.dropped, page)
+    }
+
+    /// The nearest extent free as a commit says it, with what changed done, that begins before `page`.
+    fn before(&self, page: u64) -> Option<Extent> {
+        let kept = self.space.told_before(page).find(|extent| self.kept(extent));
+        let had = self.since.free_out.range(..(page, 0)).rev().find(|e| !self.changed.free_out.contains(e)).copied();
+        let came = self.changed.free_in.range(..(page, 0)).next_back().copied();
+        kept.max(had).max(came)
+    }
+
+    /// The nearest extent free as a commit says it, with what changed done, that begins after `page`.
+    fn after(&self, page: u64) -> Option<Extent> {
+        let kept = self.space.told_from(page + 1).find(|extent| self.kept(extent));
+        let had = self.since.free_out.range((page + 1, 0)..).find(|e| !self.changed.free_out.contains(e)).copied();
+        let came = self.changed.free_in.range((page + 1, 0)..).next().copied();
+        [kept, had, came].into_iter().flatten().min()
+    }
+
+    /// Whether an extent other than `extent` that is free as a commit says it, with what the pages read say done,
+    /// begins where it does.
+    fn another_at(&self, extent: Extent) -> bool {
+        let first = extent.0;
+        let at = |e: &&Extent| e.0 == first && **e != extent;
+        let kept = self.space.told_from(first).next().filter(|e| e.0 == first && *e != extent && self.kept(e));
+        let had = self
+            .since
+            .free_out
+            .range((first, 0)..(first + 1, 0))
+            .filter(at)
+            .any(|e| !self.changed.free_out.contains(e));
+        let came = self.changed.free_in.range((first, 0)..(first + 1, 0)).any(|e| *e != extent);
+        kept.is_some() || had || came
+    }
+
+    /// What it comes to, held to what a commit's space is, as [`Building::done`] holds it: every extent within the end,
+    /// and the free ones none touching another. Only what came to be is looked at, and its neighbours, while the end
+    /// does not fall: what was there was so at the end before. Where the end falls, as a vacuum's cut has it, every
+    /// extent is looked at.
+    fn done(self) -> Result<(u64, Changed, Vec<(u64, Child, u8)>), Malformed> {
+        // Each page's own extents are within its own end and begin past the header's page, or it was not read: what
+        // is looked at here is what an earlier page put in and a later one's end left out.
+        let within = |first: u64, pages: u64| first + pages <= self.end;
+        for &(first, pages) in &self.changed.free_in {
+            if !within(first, pages) {
+                return Err(Malformed::Reserved);
+            }
+            if self.another_at((first, pages))
+                || self.before(first).is_some_and(|(at, held)| at + held + 1 > first)
+                || self.after(first).is_some_and(|(at, _)| first + pages + 1 > at)
+            {
+                return Err(Malformed::Reserved);
+            }
+        }
+        if self.changed.waiting_in.iter().any(|&(_, (first, pages))| first + pages > self.end) {
+            return Err(Malformed::Reserved);
+        }
+        if self.end < self.was {
+            let (told, waiting) = self.space.as_said();
+            let told = told.into_iter().filter(|extent| !self.changed.free_out.contains(extent));
+            let waiting = waiting.into_iter().filter(|entry| !self.changed.waiting_out.contains(entry));
+            if told.into_iter().any(|(first, pages)| first + pages > self.end)
+                || waiting.into_iter().any(|(_, (first, pages))| first + pages > self.end)
+            {
+                return Err(Malformed::Reserved);
+            }
+        }
+        Ok((self.end, self.changed, self.dropped))
+    }
+}
+
+/// What the pages read back after a follower's own commit, which said `said`, come to against `space` (W7).
+fn following(said: &Said, space: &Space, back: &Back) -> Result<(u64, Changed, Vec<(u64, Child, u8)>), Error> {
+    let mut following = Following::from(said, space);
+    for (_, bytes) in back.read.iter().rev() {
+        following.apply(&space::read(bytes)?)?;
+    }
+    Ok(following.done()?)
+}
+
 /// A saying of the space being built up from the pages of a chain, one after another.
 struct Building {
     end: u64,
@@ -198,20 +384,7 @@ impl Building {
         for entry in page.waiting_in() {
             self.waiting.insert(entry).then_some(()).ok_or(Malformed::Reserved)?;
         }
-        let out: BTreeSet<(u64, u64)> = page.dropped_out().map(|dropped| which(&dropped)).collect();
-        let before = self.dropped.len();
-        self.dropped.retain(|dropped| !out.contains(&which(dropped)));
-        if before - self.dropped.len() != out.len() {
-            return Err(Malformed::Reserved);
-        }
-        let had: BTreeSet<(u64, u64)> = self.dropped.iter().map(which).collect();
-        for dropped in page.dropped_in() {
-            if had.contains(&which(&dropped)) {
-                return Err(Malformed::Reserved);
-            }
-            self.dropped.push(dropped);
-        }
-        Ok(())
+        drop_as_said(&mut self.dropped, page)
     }
 
     /// What it comes to, held to what a commit's space is: its extents within the end, and the free ones none
@@ -240,6 +413,13 @@ impl Building {
         };
         Ok(Read { said, free, waiting })
     }
+}
+
+/// A commit's chain as it was read back: its pages after the follower's own commit, newest first, and whether it
+/// stopped at that commit's newest page, or else read to the chain's first.
+struct Back {
+    read: Vec<(Before, Vec<u8>)>,
+    stopped: bool,
 }
 
 /// A commit's chain as it is read: what it said, and what it said is free and waits.
@@ -427,30 +607,113 @@ impl<F: File> Db<F> {
     ///
     /// [`Error::NotTheTree`] for a chain that is not one, and what the page store refuses. The space is then as it
     /// was. [`Error::Reading`] for a reader's tree, which has no space: refused by its first change to the store.
+    ///
+    /// A process that stopped at a page of its own commit does what each page after it says to the space it has, which
+    /// is as that commit said it, and makes nothing whole (W7): what it looks at is what changed and the leases. One
+    /// that reached the chain's first page builds the space from nothing. In a build that checks itself, what doing
+    /// comes to is held to what building from what was said comes to, which is the definition.
     pub fn adopt_space(&mut self, spill: Spill) -> Result<(), Error> {
         let end = self.store.end();
-        match self.read_chain(spill) {
-            Ok(Read { said, free, waiting }) => {
-                let mut space = Space::new();
-                free.iter().for_each(|extent| space.give(*extent));
-                waiting.iter().for_each(|(commit, extent)| space.queue(*commit, *extent));
-                space.said();
-                own(&mut self.store)?.given_out(said.end)?;
-                self.space = space;
-                self.dropped = said.dropped.clone();
-                self.said = Some(said);
-                Ok(())
-            }
-            Err(refused) => {
-                own(&mut self.store)?.given_out(end)?;
-                Err(refused)
-            }
+        let adopted = self.read_chain(spill).and_then(|back| match (back.stopped, self.said.is_some()) {
+            (true, true) => self.follow_space(&back),
+            _ => self.build_space(back),
+        });
+        if adopted.is_err() {
+            own(&mut self.store)?.given_out(end)?;
         }
+        adopted
+    }
+
+    /// Build the space from nothing, or from what the process's own commit said, by the pages read back.
+    fn build_space(&mut self, back: Back) -> Result<(), Error> {
+        let Read { said, free, waiting } = self.built(&back)?;
+        self.followed += (free.len() + waiting.len()) as u64;
+        let mut space = Space::new();
+        free.iter().for_each(|extent| space.give(*extent));
+        waiting.iter().for_each(|(commit, extent)| space.queue(*commit, *extent));
+        space.said();
+        own(&mut self.store)?.given_out(said.end)?;
+        self.space = space;
+        self.dropped = said.dropped.clone();
+        self.said = Some(said);
+        Ok(())
+    }
+
+    /// What the pages read back come to, built whole: from what the process's own commit said if it stopped at it, or
+    /// else from nothing.
+    fn built(&self, back: &Back) -> Result<Read, Error> {
+        let Some((newest, _)) = back.read.first() else {
+            // The commit this process has is the newest: nothing changed.
+            let said = self.said.clone().expect("it has one");
+            let (free, waiting) = self.space.as_said();
+            return Ok(Read { said, free: free.into_iter().collect(), waiting: waiting.into_iter().collect() });
+        };
+        let (mut building, mut chain, whole) = match (back.stopped, &self.said) {
+            (true, Some(said)) => (Building::from(said, &self.space), said.chain.clone(), said.whole),
+            _ => {
+                let first = back.read.last().expect("a page was read").0.stamp;
+                let whole = back.read.iter().filter(|(this, _)| this.stamp == first).count();
+                (Building::empty(), Vec::new(), whole)
+            }
+        };
+        for (this, bytes) in back.read.iter().rev() {
+            building.apply(&space::read(bytes)?)?;
+            chain.push(*this);
+        }
+        Ok(building.done(newest.stamp, chain, whole)?)
+    }
+
+    /// Do what the pages read back after the process's own commit say to the space it has, which is as that commit
+    /// said it (W7).
+    fn follow_space(&mut self, back: &Back) -> Result<(), Error> {
+        let said = self.said.as_ref().expect("it stopped at a commit of its own");
+        let Some((newest, _)) = back.read.first() else {
+            // The commit this process has is the newest: nothing changed.
+            return Ok(());
+        };
+        let followed = following(said, &self.space, back);
+        // The definition: what building from what was said comes to.
+        #[cfg(debug_assertions)]
+        let built = self.built(back);
+        #[cfg(debug_assertions)]
+        assert_eq!(followed.is_ok(), built.is_ok(), "following refuses what building refuses: {followed:?}");
+        let (end, changed, dropped) = followed?;
+        let mut chain = said.chain.clone();
+        chain.extend(back.read.iter().rev().map(|(this, _)| *this));
+        let whole = said.whole;
+        self.followed +=
+            (changed.free_out.len() + changed.free_in.len() + changed.waiting_out.len() + changed.waiting_in.len())
+                as u64;
+        own(&mut self.store)?.given_out(end)?;
+        self.space.follow(&changed);
+        #[cfg(debug_assertions)]
+        let lists = {
+            let built = built.expect("it was built");
+            let mut waiting: Vec<(u64, Extent)> = self.space.queued().collect();
+            waiting.sort_unstable();
+            let told: Vec<Extent> = self.space.told().collect();
+            assert!(
+                told == built.free && waiting == built.waiting,
+                "what following does is what building from what was said comes to"
+            );
+            (told, waiting)
+        };
+        self.dropped.clone_from(&dropped);
+        self.said = Some(Said {
+            seq: newest.stamp,
+            end,
+            dropped,
+            chain,
+            whole,
+            #[cfg(debug_assertions)]
+            lists,
+        });
+        Ok(())
     }
 
     /// Read a commit's chain back from its newest page, to the newest page of the commit this process has the space
-    /// of, or else to its first, and say what it comes to.
-    fn read_chain(&mut self, spill: Spill) -> Result<Read, Error> {
+    /// of, or else to its first.
+    fn read_chain(&mut self, spill: Spill) -> Result<Back, Error> {
         let size = self.store.page_size() as u64;
         if spill.len == 0 || !spill.len.is_multiple_of(size) {
             return Err(Error::NotTheTree(Malformed::Reserved));
@@ -484,28 +747,14 @@ impl<F: File> Db<F> {
                 None => break,
             }
         }
-        let Some((newest, _)) = read.first().map(|(this, bytes)| (*this, bytes)) else {
-            // The commit this process has is the newest: nothing changed.
-            let said = self.said.clone().expect("it has one");
-            let (free, waiting) = self.space.as_said();
-            return Ok(Read { said, free: free.into_iter().collect(), waiting: waiting.into_iter().collect() });
+        let had = match (stopped, &self.said) {
+            (true, Some(said)) => said.chain.len(),
+            _ => 0,
         };
-        let (mut building, mut chain, whole) = match (stopped, &self.said) {
-            (true, Some(said)) => (Building::from(said, &self.space), said.chain.clone(), said.whole),
-            _ => {
-                let first = read.last().expect("a page was read").0.stamp;
-                let whole = read.iter().filter(|(this, _)| this.stamp == first).count();
-                (Building::empty(), Vec::new(), whole)
-            }
-        };
-        for (this, bytes) in read.iter().rev() {
-            building.apply(&space::read(bytes)?)?;
-            chain.push(*this);
-        }
-        if chain.len() as u64 != count {
+        if (had + read.len()) as u64 != count {
             return Err(Error::NotTheTree(Malformed::Reserved));
         }
-        Ok(building.done(newest.stamp, chain, whole)?)
+        Ok(Back { read, stopped })
     }
 
     /// Write again each page of the newest commit's chain stamped after `since` and not after `to`, read back and
