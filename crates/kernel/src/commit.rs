@@ -2427,15 +2427,17 @@ impl<S: System> Hold<S> {
             if took == SyncLock::Enough {
                 return Ok(Some(self.lock.durable()));
             }
-            if let Some(noted) = self.noted_without_the_lock() {
-                return self.as_taken(took, |hold| hold.synced(noted)).map(Some);
+            // What it notes is looked at under the lock it took, which is let go of if that unwinds.
+            let synced = self.as_taken(took, |hold| match hold.noted_without_the_lock() {
+                Some(noted) => hold.synced(noted).map(Some),
+                None => Ok(None),
+            })?;
+            if synced.is_some() {
+                return Ok(synced);
             }
             // It must append again, or a commit was being published as it looked, and that is the writer's to do: the
-            // sync lock is let go before the writer lock is taken, if it was taken and not passed, and tried again
-            // under it.
-            if took == SyncLock::Held {
-                self.let_go_of_the_sync_lock()?;
-            }
+            // sync lock was let go, if it was taken and not passed, before the writer lock is taken, and it is tried
+            // again under it.
         }
         if !wait {
             return self.locked_if(false, |hold| hold.round_under_the_writer_lock(beginning, newest));
@@ -2523,8 +2525,14 @@ impl<S: System> Hold<S> {
                 }
             }
             if self.system.lock(Lock::Sync, How::Exclusive, false)? {
-                self.refused = None;
-                if enough.is_some_and(|enough| self.lock.durable() >= enough) {
+                // Guarded from the moment it is held: what is looked at under it may unwind, and the lock with it.
+                let mut held = SyncLocked { hold: self, unwinding: true };
+                held.hold.refused = None;
+                let answered = enough.is_some_and(|enough| held.hold.lock.durable() >= enough);
+                // Handed on held: the caller lets it go, under a guard of its own.
+                held.unwinding = false;
+                drop(held);
+                if answered {
                     self.let_go_of_the_sync_lock()?;
                     return Ok(SyncLock::Enough);
                 }
