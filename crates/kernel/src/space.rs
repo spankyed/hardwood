@@ -145,6 +145,12 @@ impl Space {
         self.released.0.get()
     }
 
+    /// Carry on the counts of what `before` looked at, as a space built in its place.
+    pub fn counted_as(&mut self, before: &Space) {
+        self.looked = before.looked.clone();
+        self.released = before.released.clone();
+    }
+
     /// What `check` answers, what it looks at not counted: a check's reading of the space is not an operation's.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
@@ -517,6 +523,141 @@ impl Space {
         }
         waiting.extend(self.changed.waiting_out.iter().copied());
         (free, waiting)
+    }
+
+    /// Whether `extent` is free as a commit says it, whole: an extent of [`Space::told`].
+    #[must_use]
+    pub fn is_told(&self, (first, pages): Extent) -> bool {
+        self.look(1);
+        self.told.get(&first) == Some(&pages)
+    }
+
+    /// The extents free as a commit says it that begin before `page`, the nearest first.
+    pub fn told_before(&self, page: u64) -> impl Iterator<Item = Extent> + '_ {
+        self.told.range(..page).rev().inspect(|_| self.look(1)).map(|(&first, &pages)| (first, pages))
+    }
+
+    /// The extents free as a commit says it that begin at `page` or after, the nearest first.
+    pub fn told_from(&self, page: u64) -> impl Iterator<Item = Extent> + '_ {
+        self.told.range(page..).inspect(|_| self.look(1)).map(|(&first, &pages)| (first, pages))
+    }
+
+    /// What waits under `commit`, each looked at.
+    pub fn waiting_under(&self, commit: u64) -> impl Iterator<Item = Extent> + '_ {
+        self.queued.get(&commit).into_iter().flatten().inspect(|_| self.look(1)).copied()
+    }
+
+    /// Have the space be as it was last said, with `changed` done, as a process that follows another's commits reads
+    /// it from their chain (W7): what changed since it was said is undone first, as [`Space::as_said`] has it, and then
+    /// what `changed` says is done. What it says stopped being free was, as a commit said it, an extent of
+    /// [`Space::told`] whole; what came to be was not, and touches none that is after; what stopped waiting waited, and
+    /// what came to did not. Whoever read it held it to that. Each is done where it is: an extent that stopped being
+    /// free leaves what is free and what is held out where it lay, and one that came to be is free, with what is leased
+    /// of it held out. So it is as long as what changed on either side and the leases, and not as what is free. The
+    /// space is then said.
+    ///
+    /// # Panics
+    ///
+    /// With a mark kept: a follower has no write open.
+    pub fn follow(&mut self, changed: &Changed) {
+        assert!(self.undo.is_none(), "a space is followed with no mark kept");
+        let since = core::mem::take(&mut self.changed);
+        let undone = Changed {
+            free_out: since.free_in,
+            free_in: since.free_out,
+            waiting_out: since.waiting_in,
+            waiting_in: since.waiting_out,
+        };
+        self.change(&undone);
+        self.change(changed);
+        self.said();
+    }
+
+    /// Do what `changed` says, held to it as [`Space::follow`] says.
+    fn change(&mut self, changed: &Changed) {
+        for &(first, pages) in &changed.free_out {
+            #[cfg(debug_assertions)]
+            debug_assert!(
+                self.unlooked(|| self.is_told((first, pages))),
+                "{first}..{} was free as a commit says it",
+                first + pages
+            );
+            self.look(1);
+            self.tell((first, pages), false);
+            // Its pages are free, or held out, and every extent of either that has one lies within it: none touches
+            // another extent free as a commit says it.
+            let free: Vec<Extent> = self.free.range(first..first + pages).map(|(&at, &held)| (at, held)).collect();
+            self.look(free.len() as u64);
+            for (at, held) in free {
+                self.remove(at, held);
+            }
+            self.look(self.out.len() as u64);
+            self.out.retain(|&extent| !overlap(extent, (first, pages)));
+        }
+        // What stops waiting under a commit is taken from what waits under it at once, each of that looked at once:
+        // a release takes all of it, and an entry at a time would look at what waits under it again for each.
+        let mut leaving: BTreeMap<u64, BTreeSet<Extent>> = BTreeMap::new();
+        for &(commit, extent) in &changed.waiting_out {
+            leaving.entry(commit).or_default().insert(extent);
+        }
+        for (commit, extents) in leaving {
+            let under = self.queued.get_mut(&commit).expect("what stopped waiting waited");
+            let had = under.len();
+            under.retain(|extent| !extents.contains(extent));
+            assert_eq!(had - under.len(), extents.len(), "what stopped waiting waited");
+            let left = under.is_empty();
+            self.look(had as u64);
+            if left {
+                self.queued.remove(&commit);
+            }
+            let pages = self.queued_pages.get_mut(&commit).expect("what waited is counted");
+            *pages -= extents.iter().map(|&(_, pages)| pages).sum::<u64>();
+            if *pages == 0 {
+                self.queued_pages.remove(&commit);
+            }
+            for extent in extents {
+                self.wait((commit, extent), false);
+            }
+        }
+        for &extent in &changed.free_in {
+            self.look(1);
+            self.tell(extent, true);
+            self.join(extent);
+            self.hold_out_of(extent);
+        }
+        for &(commit, extent) in &changed.waiting_in {
+            self.queue(commit, extent);
+        }
+    }
+
+    /// Hold out what is leased of `extent`, which is free: what [`Space::hold_out`] does, for it alone.
+    fn hold_out_of(&mut self, (first, pages): Extent) {
+        self.look(self.leased.len() as u64);
+        for (at, held) in self.leased.clone() {
+            let (from, to) = (first.max(at), (first + pages).min(at + held));
+            if from >= to {
+                continue;
+            }
+            let over: Vec<Extent> = self
+                .free
+                .range(..to)
+                .rev()
+                .take_while(|&(&at, &held)| at + held > from)
+                .map(|(&at, &held)| (at, held))
+                .collect();
+            self.look(over.len() as u64);
+            for (at, held) in over {
+                self.remove(at, held);
+                let (from, to) = (from.max(at), to.min(at + held));
+                if at < from {
+                    self.insert(at, from - at);
+                }
+                if to < at + held {
+                    self.insert(to, at + held - to);
+                }
+                self.out.push((from, to - from));
+            }
+        }
     }
 
     /// What is so now is said: nothing has changed since.
