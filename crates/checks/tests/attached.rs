@@ -849,48 +849,66 @@ fn a_process_that_joined_before_a_segment_was_made_makes_durable_what_is_in_it()
 /// A process joins a session whose epoch is not begun, since the one that recovered it has written nothing: it
 /// answers a number of an epoch before as the one that recovered does, and never against the durable number, once a
 /// sync by the one that recovered has begun the epoch and made durable where the epochs before ended.
+///
+/// And where the session before went idle vouching for what it made durable (D2c), and the record that vouches is kept
+/// by the power going, which it need not be, not being synced: the recovery publishes that durable number, of the
+/// later epoch, whose epoch record says where the one lost from ended, and both answer it lost at once, before any
+/// sync. Where the power took the record, it is as if there had been none.
 // holds: durable.answered-by-its-epoch
 #[test]
 fn a_process_that_joins_before_the_epoch_is_begun_answers_a_number_by_its_own_epoch() {
-    let mut asked = 0;
-    for seed in 0..32 {
-        let machine = Machine::new();
-        let mut made = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
-        made.transact(|db| db.put(TREE, &[0], b"kept")).expect("it is committed");
-        made.sync().expect("it is synced");
-        let (lost, _) = made.transact(|db| db.put(TREE, &[1], b"lost")).expect("it is committed");
-        drop(made);
-        machine.restart(seed);
-        let mut next = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
-        if next.lock_file().committed() >= lost {
-            continue;
+    // Asked without the vouch, with it and it kept, and with it and it lost to the power going.
+    let mut asked = [0; 3];
+    for vouched in [false, true] {
+        for seed in 0..32 {
+            let machine = Machine::new();
+            let mut made = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+            made.transact(|db| db.put(TREE, &[0], b"kept")).expect("it is committed");
+            made.sync().expect("it is synced");
+            let (lost, _) = made.transact(|db| db.put(TREE, &[1], b"lost")).expect("it is committed");
+            drop(made);
+            machine.restart(seed);
+            let mut next = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+            if next.lock_file().committed() >= lost {
+                continue;
+            }
+            // Another session after it, durable, so that the durable number is of a later epoch than the one lost.
+            // Without the vouch, its sync finds a write of another process's holding the lock and leaves the record
+            // that would vouch for it to that write, and both end first: so the recovery publishes durable what the
+            // session's last commit carries, which is of the epoch lost, and nothing believes where that epoch ended.
+            let (after, _) = next.transact(|db| db.put(TREE, &[2], b"after")).expect("it is committed");
+            let writing = if vouched {
+                None
+            } else {
+                let mut writing = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+                writing.begin().expect("a write is open");
+                Some(writing)
+            };
+            next.sync().expect("it is synced");
+            assert_eq!(next.vouched(), u64::from(vouched), "seed {seed}: vouched {vouched}");
+            drop((next, writing));
+            machine.restart(seed);
+            let mut recovered = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+            // It joins with the session's own epoch not begun: nothing has written or synced.
+            let mut joined = Hold::open(machine.process(), WHICH, LEAST).expect("it joins");
+            assert!(joined.lock_file().pending_epoch().is_some(), "seed {seed}: the epoch is begun");
+            // Without the vouch nothing believes where the epoch lost from ended until the commit that says so is
+            // durable; with it kept, the durable number published is the later epoch's, and says so already.
+            let kept = recovered.lock_file().durable() >= after;
+            assert!(vouched || !kept, "seed {seed}: durable as far as {after:?} with nothing to vouch for it");
+            let before = if kept { Durability::Lost } else { Durability::NotYet };
+            assert_eq!(recovered.durable(lost), Ok(before), "seed {seed}: the one that recovered, before");
+            assert_eq!(joined.durable(lost), Ok(before), "seed {seed}: the one that joined, before");
+            // The sync begins it, and the commit that says where the epoch lost from ended is durable.
+            recovered.sync().expect("it is synced");
+            assert_eq!(joined.lock_file().pending_epoch(), None, "seed {seed}: the sync began the epoch");
+            assert_eq!(recovered.durable(lost), Ok(Durability::Lost), "seed {seed}: the one that recovered");
+            assert_eq!(joined.durable(lost), Ok(Durability::Lost), "seed {seed}: the one that joined");
+            asked[if kept { 2 } else { usize::from(vouched) }] += 1;
         }
-        // Another session after it, durable, so that the durable number is of a later epoch than the one lost. Its sync
-        // finds a write of another process's holding the lock and leaves the record that would vouch for it to that
-        // write, and both end first (D2c): so the recovery publishes durable what the session's last commit carries,
-        // which is of the epoch lost, and nothing believes where that epoch ended.
-        next.transact(|db| db.put(TREE, &[2], b"after")).expect("it is committed");
-        let mut writing = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
-        writing.begin().expect("a write is open");
-        next.sync().expect("it is synced");
-        assert_eq!(next.vouched(), 0, "seed {seed}: left to the write");
-        drop((next, writing));
-        machine.restart(seed);
-        let mut recovered = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
-        // It joins with the session's own epoch not begun: nothing has written or synced.
-        let mut joined = Hold::open(machine.process(), WHICH, LEAST).expect("it joins");
-        assert!(joined.lock_file().pending_epoch().is_some(), "seed {seed}: the epoch is begun");
-        // Nothing believes where the epoch lost from ended until the commit that says so is durable.
-        assert_eq!(recovered.durable(lost), Ok(Durability::NotYet), "seed {seed}: the one that recovered, before");
-        assert_eq!(joined.durable(lost), Ok(Durability::NotYet), "seed {seed}: the one that joined, before");
-        // The sync begins it, and the commit that says where the epoch lost from ended is durable.
-        recovered.sync().expect("it is synced");
-        assert_eq!(joined.lock_file().pending_epoch(), None, "seed {seed}: the sync began the epoch");
-        assert_eq!(recovered.durable(lost), Ok(Durability::Lost), "seed {seed}: the one that recovered");
-        assert_eq!(joined.durable(lost), Ok(Durability::Lost), "seed {seed}: the one that joined");
-        asked += 1;
     }
-    assert!(asked > 4, "{asked}");
+    assert!(asked[0] > 4 && asked[2] > 4, "{asked:?}");
+    assert!(asked[1] > 0, "the power took the record that vouches at no seed: {asked:?}");
 }
 
 /// What a run of sessions held: each number a commit was answered with, the key it alone put, and whether it was

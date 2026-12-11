@@ -172,7 +172,12 @@ whoever writes this up.
   waiter's tries are held as the round's and the look's apart. The rest read the journal's tail, now a vouch past
   where they looked, or set up a recovery whose last record carried less than the newest: those leave the record
   to a write held open. One, that no holder of the sync lock is passed, held with the clock's jumps on its 32
-  seeds by their draws, and the looks' calls moved one: it runs with the clock still, as what it holds needs.
+  seeds by their draws, and the looks' calls moved one: it runs with the clock still, as what it holds needs. The
+  checks crate then failed four files on CI and on the desk. One was the code's, below under what a check caught.
+  The rest D2c moves by design: a round writes the vouch after its sync, a write and no sync (`rounds.rs`); a look's
+  tries in a wait are held apart (`group_sync.rs`); the slow waiter, slow by turns, runs with the clock still, since
+  one load fewer as nothing is wanted moved seed 52 onto an earned pass; and a recovery after a session that vouched
+  answers a number of the epoch lost Lost at once, before any sync, where the power kept the record (`attached.rs`).
 
 - **2026-12-10, the kernel's writer. A check that read the whole journal to say two numbers.** D2's read-only open
   checked, after each read, that its checkpoint was still the newest or the one before, by reading the journal again
@@ -204,6 +209,14 @@ whoever writes this up.
 For the kernel's writer and the reviewer to fill from their own work: a defect a model found before the code
 was written, a survivor of a mutant run that showed a test checked nothing, a property no run could break. Each
 with what kind of check it was, and whether a test of the ordinary kind would have found it.
+
+- **2026-12-11, the kernel's writer. A panic in the mark left the writer lock held for good.** D2c's first build
+  marked why the writer lock was held just after taking it, and made the guard that lets the lock go on an unwind
+  after that. The mark may call the system to wake a waiter, and a panic there unwound past a lock with no guard:
+  the reviewer's check that panics at each call in turn (`panics.rs`) found the other process asleep on it, with
+  nothing left to wake it. The guard now comes first at each of the three takes, and the count of those waiting
+  behind a vouch is a guard of its own, so that a look that unwinds leaves the count as it found it. A test of the
+  ordinary kind would not have found it: the wake panics only where a system call does.
 
 - **2026-12-09, the measurer and the kernel's writer. A review found a check the model could not tell from a wrong
   one; the model then broke it in 11 steps.** The first model of a store a process's readers share (#264) had a

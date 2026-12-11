@@ -694,6 +694,11 @@ fn two_to_four_waiting_at_once_for_commits_made_before_are_answered_by_one_sync(
 /// waiter looks at the durable number, is set aside before its try of the sync lock while the other syncs everything
 /// committed and the third commits again, and then takes the lock. It looks again under the lock and syncs nothing:
 /// each of its waits is answered by one round, its own or the other's, among those begun after it began.
+///
+/// The clock stands still while anything runs ([`schedule::run_still`]): the waiter is slow by turns, and no holder of
+/// the sync lock is slow by the clock, so none may be passed and every sync is made under the lock. With the clock
+/// jumping, a jump inside a hold earns a pass, which the claim allows and the drawn runs above hold; that none came here
+/// held only by the draws, and D2c moved them (seed 52 passed a holder, earned).
 // holds: durable.one-sync-at-a-time-past-a-stopped-holder
 #[test]
 fn a_slow_waiter_whose_commit_another_s_round_covered_syncs_nothing_of_its_own() {
@@ -747,7 +752,7 @@ fn a_slow_waiter_whose_commit_another_s_round_covered_syncs_nothing_of_its_own()
                 }) as Part
             })
             .collect();
-        let outcome = schedule::run(&machine, seed, Deaths::None, parts);
+        let outcome = schedule::run_still(&machine, seed, Deaths::None, parts);
         assert_eq!(outcome.finding, None, "seed {seed}");
         let log = log.lock().expect("held");
         for (who, rounds) in &log.waits {
