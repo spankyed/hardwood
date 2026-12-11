@@ -186,6 +186,19 @@ mod tests {
                 }
             }
         }
+        // A key the looks on land at is found by them, the last key of all too: at the place, two on, six on,
+        // fourteen on, in one look, two, three, four.
+        for from in 0..5_usize {
+            for landed in 0..6_u32 {
+                let len = from + (2 << landed) - 1;
+                let mut looks = 0;
+                let found = search_from(len, from, |at| {
+                    looks += 1;
+                    Ok::<_, ()>(at.cmp(&(len - 1)))
+                });
+                assert_eq!((found, looks), (Ok(Ok(len - 1)), landed + 1), "the last of {len} from {from}");
+            }
+        }
         // A look that is refused is the answer: one of the looks further on, and one of the halving.
         let refused = search_from(9, 2, |at| if at == 4 { Err("refused") } else { Ok(at.cmp(&7)) });
         assert_eq!(refused, Err("refused"));
