@@ -818,6 +818,20 @@ a defect. It is none: in such a build `Unlocked::check` reads the whole journal 
 it read on to it, and a count taken at the system has that reading in it. The test holds each build's figures
 apart. A count at the system is taken in a release build, or says what a build with checks adds.
 
+### What a large value put whole writes
+
+Counted 2026-12-11 for the kernel's writer, who asked before anyone guesses at a piece for the three unsynced rows
+(`crates/sys/tests/counted.rs`, #389): a text of 18,800 bytes put again at every commit, over a tree of 2,000
+rows. Each figure was written before the run and read as written. A commit writes 36,864 bytes to the data file,
+nine pages: the value's five and four of the tree and the space kept. It writes 18,890 to the journal: the record
+carries the value whole, and 90 bytes of its own. So the text goes out twice a put, 55,754 bytes for 18,800, in
+two to four writes. The counts are the measurer's; a record that names a value's pages and does not carry its
+bytes is the kernel writer's piece, a change of format, its model first.
+
+What the count does not say: that the bytes are where the time is. LMDB at 16 KiB writes the value's two pages
+and its path, more bytes than this. The floor's count of the same row has the door turning pages into rows and
+calling for pages several times a page written, which W5 and W6 began on.
+
 ## The read path
 
 After #251 a point read in a snapshot is about 9.6 µs (LMDB 1.1), a snapshot around each read 87 µs (LMDB 2.1), a

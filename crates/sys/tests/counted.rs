@@ -29,6 +29,7 @@ struct Counts {
     of_data: AtomicU64,
     writes: AtomicU64,
     bytes: AtomicU64,
+    to_data: AtomicU64,
     syncs: AtomicU64,
     grows: AtomicU64,
     cuts: AtomicU64,
@@ -47,6 +48,8 @@ struct Read {
     of_data: u64,
     writes: u64,
     bytes: u64,
+    /// Of the bytes written, those to the data file: the rest are the journal's.
+    to_data: u64,
     syncs: u64,
     grows: u64,
     cuts: u64,
@@ -63,6 +66,7 @@ impl Counts {
             of_data: self.of_data.load(Relaxed),
             writes: self.writes.load(Relaxed),
             bytes: self.bytes.load(Relaxed),
+            to_data: self.to_data.load(Relaxed),
             syncs: self.syncs.load(Relaxed),
             grows: self.grows.load(Relaxed),
             cuts: self.cuts.load(Relaxed),
@@ -81,6 +85,7 @@ impl Read {
             of_data: self.of_data - before.of_data,
             writes: self.writes - before.writes,
             bytes: self.bytes - before.bytes,
+            to_data: self.to_data - before.to_data,
             syncs: self.syncs - before.syncs,
             grows: self.grows - before.grows,
             cuts: self.cuts - before.cuts,
@@ -147,6 +152,9 @@ impl File for Tallied {
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
         self.counts.writes.fetch_add(1, Relaxed);
         self.counts.bytes.fetch_add(bytes.len() as u64, Relaxed);
+        if self.data {
+            self.counts.to_data.fetch_add(bytes.len() as u64, Relaxed);
+        }
         self.asking_mut(|handle| handle.write(at, bytes))
     }
 
@@ -381,4 +389,37 @@ fn a_read_that_writes_nothing_ends_by_reading_the_journal_and_asks_its_length_at
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// What a commit that puts a large value whole writes, against the value's length: a reply's text of 18,800 bytes,
+/// put again at every flush, over a tree of 2,000 rows.
+///
+/// Written before the run: the journal's record carries the value whole, 18,800 bytes and some 200 of its own; and
+/// the data file takes the value's five pages and four of the tree and the space kept, nine pages, 36,864 bytes.
+/// So the text goes out twice a put, some 55,900 bytes for 18,800.
+///
+/// Read: as written. 36,864 bytes to the data file and 18,890 to the journal, the value and 90 bytes: 55,754 for
+/// 18,800, in two to four writes. LMDB writes the value once, in pages of 16 KiB.
+#[test]
+fn a_large_value_put_whole_is_written_to_the_journal_and_to_the_data_file() {
+    const TEXT: usize = 18_800;
+    let dir = fresh("counted-whole");
+    let counts = Arc::new(Counts::default());
+    let directory = Directory::open(&dir).expect("it is there").without_sync();
+    let system = Counted { directory, counts: Arc::clone(&counts) };
+    let mut hold = Hold::make(system, PAGE, WHICH, LEAST, 1).expect("it is made");
+    hold.transact(|db| (0..ROWS).try_for_each(|n| db.put(b"t", &key(n), &[7; 100]).map(|_| ()))).expect("it loads");
+    let mut each = Vec::new();
+    for round in 0..6u8 {
+        let before = counts.read();
+        hold.transact(|db| db.put(b"t", &key(1_000), &vec![round; TEXT]).map(|_| ())).expect("it is committed");
+        each.push(counts.read().since(before));
+    }
+    for (round, commit) in each.iter().enumerate() {
+        assert_eq!(commit.to_data, 9 * u64::from(PAGE), "commit {round}: {each:#?}");
+        assert_eq!(commit.bytes - commit.to_data, TEXT as u64 + 90, "commit {round}: {each:#?}");
+        assert!((2..=4).contains(&commit.writes), "commit {round}: {each:#?}");
+        assert_eq!(commit.syncs, 0, "commit {round}: {each:#?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
