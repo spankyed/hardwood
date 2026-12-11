@@ -39,6 +39,26 @@ pub(super) struct Buffer {
     rests: Rc<BTreeMap<[u8; 16], Bytes>>,
     /// The long keys whose rests have no place yet: each cell of one has a stand-in, as a value held has.
     placing: Rc<BTreeSet<Bytes>>,
+    /// How many of its cells were read, in a build with checks: what [`Db::cells_read`] counts from.
+    reads: Reads,
+}
+
+/// A count a build with checks keeps and no other does.
+#[derive(Clone, Debug, Default)]
+struct Reads(#[cfg(debug_assertions)] core::cell::Cell<u64>);
+
+impl Reads {
+    fn one(&self) {
+        #[cfg(debug_assertions)]
+        self.0.set(self.0.get() + 1);
+    }
+
+    fn so_far(&self) -> u64 {
+        #[cfg(debug_assertions)]
+        return self.0.get();
+        #[cfg(not(debug_assertions))]
+        0
+    }
 }
 
 /// The spill a cell is laid with for the rest of a key that has no place yet: of the rest's length and hash, as its
@@ -115,7 +135,7 @@ impl Buffer {
             Leaf::open(&page).is_ok_and(|leaf| leaf.laid()),
             "a leaf held laid is laid as the writer lays it"
         );
-        Buffer { page, held: Rc::default(), rests: Rc::new(rests), placing: Rc::default() }
+        Buffer { page, held: Rc::default(), rests: Rc::new(rests), placing: Rc::default(), reads: Reads::default() }
     }
 
     /// The page the writer lays for `rows` in a page of `size`, if they fit one: every value in its cell or where it
@@ -159,7 +179,13 @@ impl Buffer {
             }
         }
         writer.finish();
-        Some(Buffer { page: page.into(), held: Rc::new(held), rests: Rc::new(rests), placing: Rc::new(placing) })
+        Some(Buffer {
+            page: page.into(),
+            held: Rc::new(held),
+            rests: Rc::new(rests),
+            placing: Rc::new(placing),
+            reads: Reads::default(),
+        })
     }
 
     /// Its long keys whose rests lie where they lie, by key: where the rest begins in the key, and its spill.
@@ -281,7 +307,13 @@ impl Buffer {
     }
 
     fn cell(&self, nth: usize) -> Cell<'_> {
+        self.reads.one();
         self.leaf().cell(nth).expect("its cells are cells")
+    }
+
+    /// How many of its cells have been read, in a build with checks; nothing in any other.
+    pub(super) fn reads(&self) -> u64 {
+        self.reads.so_far()
     }
 
     /// The key of the `nth` cell, whole.
@@ -482,6 +514,11 @@ impl Laid {
     /// Its values that are not in its cells, as [`Buffer::elsewhere`] says them, buffer after buffer.
     pub(super) fn elsewhere(&self) -> impl Iterator<Item = Value> + '_ {
         self.run.iter().flat_map(Buffer::elsewhere)
+    }
+
+    /// How many cells of its buffers have been read, in a build with checks; nothing in any other.
+    pub(super) fn reads(&self) -> u64 {
+        self.run.iter().map(Buffer::reads).sum()
     }
 
     /// Its rows, as the path of rows holds them.

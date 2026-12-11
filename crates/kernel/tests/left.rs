@@ -96,6 +96,47 @@ fn a_commit_finds_what_it_stops_using_from_what_its_write_noted_and_reads_no_pag
     assert!(refusals > 0 && rolled_back > 0, "{refusals} refused, {rolled_back} marks");
 }
 
+/// The figure written before it was read (W18): a commit that changes leaves held as bytes with no long key and no
+/// value held beside them reads no cell to find what of them waits for a place or what rests lie where they lie, and
+/// reads each cell once, and no more, to find what values lie elsewhere. Where a value does lie elsewhere it is found.
+#[test]
+fn a_commit_reads_no_cell_of_a_leaf_with_nothing_beside_it_but_once_for_what_lies_elsewhere() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("it is made");
+    let row = |n: u64| format!("row/{n:06}").into_bytes();
+    const ROWS: u64 = 4_000;
+    db.begin().expect("no write is open");
+    for n in 0..ROWS {
+        db.put(b"t", &row(n), &[7; 40]).expect("a write is open");
+    }
+    db.commit().expect("it is committed");
+    // Every twentieth row put over: some two hundred leaves changed where they lie, none with anything beside it.
+    let (cells, leaves) = (db.cells_read(), db.reached_laid());
+    db.begin().expect("no write is open");
+    for n in (0..ROWS).step_by(20) {
+        db.put(b"t", &row(n), &[8; 40]).expect("a write is open");
+    }
+    db.commit().expect("it is committed");
+    let (read, reached) = (db.cells_read() - cells, db.reached_laid() - leaves);
+    assert!(reached >= 40, "{reached} leaves held as bytes reached");
+    // Each cell of each leaf reached, once, for what lies elsewhere: no more than there are rows, and nothing for what
+    // waits or what rests lie.
+    assert!(read > 0 && read <= ROWS, "{read} cells read of {reached} leaves, of {ROWS} rows");
+    // A value in pages of its own, and its neighbours changed after: it is found from its cell, and still read.
+    db.begin().expect("no write is open");
+    db.put(b"t", &row(1_000), &[9; 9_000]).expect("a write is open");
+    db.commit().expect("it is committed");
+    let cells = db.cells_read();
+    db.begin().expect("no write is open");
+    for n in 990..1_010 {
+        if n != 1_000 {
+            db.put(b"t", &row(n), &[6; 40]).expect("a write is open");
+        }
+    }
+    db.commit().expect("it is committed");
+    let read = db.cells_read() - cells;
+    assert!(read > 0 && read <= 400, "{read} cells read where twenty neighbours of a long value changed");
+}
+
 /// A database of `rows` rows, its free space in few extents or, by deleting every seventh row and making three hundred
 /// commits of a handful of rows put at random, in many.
 fn shaped(rows: u64, many: bool) -> Db<Sim> {
