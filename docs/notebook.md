@@ -374,6 +374,31 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
   asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
   most it reaches, and each was shown to fail, naming that count, when held just under it.
+- **2026-12-10, the kernel's writer. A loop that ended only when others stopped, found by D2c's model and its
+  review.** A sync that finds the writer lock held leaves the vouching record to whoever holds it. As first written,
+  a process that took the lock to vouch looked again once it let go, once. The design run failed in 29 steps: a sync
+  that ended during its second hold left the record to it, and it had no look left. Looking again after every hold
+  passed the run, and I called the loop bounded by the durable number's range. The reviewer, on #366, showed it was
+  not: a process that commits between another's holds, and whose sync finds it holding, buys it one more round,
+  without end, and a model with three commits cannot show that. The reviewer's bound, that a holder looks again only
+  if nothing was committed since its round began, broke in the model in 22 steps: the record was left to the very
+  holder told not to look. Any rule in which the sync never waits and only the holder looks again goes round, since
+  the holder's own gap between its look and its letting go is where the next sync lands. So the rule changed. Every
+  taker of the lock writes in a word of the lock file why it holds it, before its look; a sync that reads that a
+  vouch holds waits for the lock, which a vouch holds for a look and an append; one that reads anything else leaves
+  the record to that holder, which looks once when it lets go. Nothing loops, and a check holds that no process
+  takes the lock to vouch twice in one round. The reviewer also had the model split a commit's append from its
+  letting go, give it a recovery that takes the lock, and let a wait give up, which costs freshness only.
+  Read on #366, two more. A hand mutant in which a sync answered by another's does not look passed: in the model the
+  one that raised the number always looks after, and only its death between the two needs the answered look, and
+  the model had no death. It has one now, with a ghost of who is still to look, and the end property allows a commit
+  left unvouched only where what was to be looked at was left to nobody living. Writing that ghost took three runs,
+  each a trace that showed it too generous or too strict: a death excused while another was still to look; a sync
+  that left the record to a hold that then ended by a death, which hands it to nobody and costs freshness only; and
+  a vouch counted as still to look after its look under the lock, its last. And a sync waited out a whole write
+  behind a vouch: now every mark of the word wakes the waiters, and one woken reads it again and leaves the record
+  to any holder but a vouch. The recovery that does not mark, removed, now breaks that sooner than the property that
+  named it before.
 - **2026-12-10, the kernel's writer. A page a refused commit wrote over, that the refusal left dropped.** #354's
   head, with W3c and #361 merged in, failed the reviewer's long run under refusals at one seed: a commit answered
   that its store was poisoned. A trace of the one page said why. A commit walked a page of a subtree dropped whole,
