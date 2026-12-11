@@ -242,3 +242,39 @@ fn a_checkpoint_s_syncs_are_its_own_and_the_round_after_it_still_syncs_once() {
     assert_eq!(syncs(&round).get("sync data"), None, "the round syncs no data file: {round:?}");
     assert!(syncs(&round).values().all(|n| *n <= 1), "nor any file twice: {round:?}");
 }
+
+/// A wait for a number of an earlier epoch (`Hold::sync_to`, the door's `wait_durable`) syncs to the newest epoch's
+/// first commit, which says where the epoch before ended, and not to the number, which is durable already: one that
+/// synced to the number found the durable number past it, synced nothing, and left it unanswered for as long as it
+/// waited (issue 370; `crates/models/src/epochs.rs`, a wait that syncs to an earlier epoch's number). It costs what
+/// any round does: one sync of the journal, and none of the data file.
+#[test]
+fn a_wait_for_a_number_of_an_earlier_epoch_syncs_the_journal_once_and_is_answered() {
+    use hardwood_format::seq::Seq;
+    use hardwood_kernel::commit::Durability;
+    let machine = Machine::new();
+    let asked = Asked::default();
+    let counted = Counted { process: machine.process(), asked: Rc::clone(&asked) };
+    let mut hold = Hold::make(counted, PAGE, WHICH, LEAST, 1).expect("it is made");
+    let (one, _) = hold.transact(|db| db.put(b"t", b"k", b"1")).expect("it is committed");
+    assert_eq!(hold.sync(), Ok(one));
+    hold.begin_epoch(2, Some((one.epoch(), one.place()))).expect("it begins");
+    let (two, _) = hold.transact(|db| db.put(b"t", b"k", b"2")).expect("it is committed");
+    assert_eq!((one, two), (Seq::new(1, 2), Seq::new(2, 2)));
+    assert!(hold.lock_file().durable() >= one, "the number is past, compared");
+    assert_eq!(hold.durable(one), Ok(Durability::NotYet), "its epoch's end is not believed yet");
+    asked.borrow_mut().clear();
+    assert_eq!(hold.sync_to(one), Ok(two), "the round syncs every commit it notes");
+    let waited = asked.take();
+    // Written before it was read: one sync, of the segment the commits lie in, and nothing else that changes a file.
+    let expected = BTreeMap::from([("sync segment 0".to_string(), 1)]);
+    assert_eq!(syncs_and_changes(&waited), expected, "everything it asked for was {waited:?}");
+    assert_eq!(hold.durable(one), Ok(Durability::Durable));
+    assert_eq!(hold.sync_to(one), Ok(two), "and a wait after is answered by the number");
+    assert_eq!(syncs(&asked.take()), BTreeMap::new(), "with nothing synced");
+    // A commit made since is not what answers the number, and a wait for it does not sync that.
+    let (three, _) = hold.transact(|db| db.put(b"t", b"k", b"3")).expect("it is committed");
+    asked.borrow_mut().clear();
+    assert_eq!(hold.sync_to(one), Ok(two), "answered by the epoch's first commit, durable");
+    assert_eq!(syncs(&asked.take()), BTreeMap::new(), "with {three:?} left unsynced");
+}
