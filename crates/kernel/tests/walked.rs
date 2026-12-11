@@ -1,5 +1,5 @@
-//! What a commit reads of a subtree dropped whole, and frees, it does not write over: it is free once the commit is
-//! made. A commit refused leaves what was dropped as it found it, to be read again, so a page of it the refused
+//! What a commit reads of a subtree dropped whole, and frees, it does not write over: it waits under that commit,
+//! and is free as the next commit begins. A commit refused leaves what was dropped as it found it, to be read again, so a page of it the refused
 //! commit had written over would be read as damage by the next.
 //!
 //! Found by the checks' long runs under refusals (`crates/checks/tests/kernel.rs`, deep drawing, one call in 25, seed

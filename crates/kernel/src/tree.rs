@@ -76,9 +76,11 @@ use hardwood_format::{Malformed, PageNumber};
 use crate::space::{Extent, Space};
 
 mod build;
+mod cells;
 mod chain;
 mod changed;
 mod cuts;
+mod laid;
 mod load;
 mod read;
 mod verify;
@@ -88,6 +90,7 @@ use crate::store::{self, Access, Kept, Store};
 use crate::system::File;
 use crate::tracked::Ranges;
 use cuts::{branch_cuts, leaf_cuts};
+use laid::{Buffer, Laid};
 pub use load::{LOAD_EXTENT, Load};
 
 /// Bytes: a key, a value or a tree's name.
@@ -412,9 +415,22 @@ enum Node {
     Page(Under),
     /// Keys in order and what is under each, and what they were read from.
     Leaf(Rc<Vec<Row>>, Read),
+    /// A leaf a write changes, as the bytes the writer lays for its cells, and what it was read from (W5).
+    Laid(Laid, Read),
     /// Separators in order and the node each leads to, and what they were read from. The first is the branch's
     /// fence.
     Branch(Rc<Vec<(Bytes, Node)>>, Read),
+}
+
+impl Node {
+    /// A leaf held as bytes as the rows the path of rows holds; any other node as it is. Where a leaf's rows are
+    /// changed as a whole, by a cut of a range, a join or a weighing of two side by side, it is held so from then on.
+    fn by_rows(self) -> Node {
+        match self {
+            Node::Laid(laid, read) => Node::Leaf(Rc::new(laid.rows()), read),
+            node => node,
+        }
+    }
 }
 
 /// What a node in memory was read from: its pages, none if it was made in memory and more than one if nodes were
@@ -504,7 +520,41 @@ struct Write {
     /// Of each page the write spilled, as its leaf was when it was last read back, the values in pages of their own it
     /// held: what a spill frees of them once that leaf is in memory and none there holds them now.
     loaded: BTreeMap<u64, Vec<Spill>>,
+    /// Of each page of a commit before that it loaded to change, as its parent named it, what the page names: the
+    /// rests in pages of their own, and the children (W6). What a commit stops using is found from these, and the
+    /// page is not read again for it. A page of a commit before is never written while the write is open, so what is
+    /// noted of it stays so whatever the write does after, a mark rolled back or a commit refused among it; and it is
+    /// asked only of a page the write still reads, as a node in memory or one it spilled.
+    noted: Noted,
 }
+
+/// What a database has cost since it was made or opened, of what the file it writes does not say ([`Db::costs`]).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Costs {
+    /// The rows its commits' builds hashed, writing a leaf: [`Db::rows_lifted`].
+    pub rows_hashed: u64,
+    /// The extents its space looked at, each one an operation read of what is free, held out, said to be free or
+    /// waiting: [`Space::looked`](crate::space::Space::looked).
+    pub extents_looked_at: u64,
+    /// The commits that began the space's chain again, writing all of the space, and looking at every extent it has
+    /// once, as many commits after as the chain's whole has pages (design.md, What a commit says of the space).
+    pub chains_begun_again: u64,
+    /// Of the extents looked at, those made free that waited, each once: what commits before stopped using, looked at
+    /// by the commit that frees it ([`Space::released`](crate::space::Space::released)).
+    pub extents_released: u64,
+    /// The extents its commits put in the queue as they read what was dropped whole, a page or a value's run each:
+    /// what a drop or a range deleted stopped using, which no page written stands for.
+    pub extents_walked: u64,
+}
+
+/// What a page names: the rests in pages of their own, each key's then each value's in the order of its cells or its
+/// entries, and its children in order.
+type Parts = (Vec<Spill>, Vec<Child>);
+
+/// Of each page noted, as its parent named it, what it names.
+type Noted = BTreeMap<u64, (Child, Parts)>;
 
 /// What a write was when a mark was set: its trees, and how much it had done, spilled, read and passed.
 #[derive(Clone, Default, Debug)]
@@ -821,9 +871,46 @@ pub struct Db<F: File> {
     /// Whether a build's pages are written a page at a time: [`Db::write_by_page`].
     #[cfg(debug_assertions)]
     by_page: bool,
+    /// What a commit noted of the pages of the commit before that it loaded as it built, the catalog's, with the write
+    /// taken out to be built from: found from as the write's own note is (W6). It is kept until the next write begins,
+    /// since a commit refused and made again keeps in memory the catalog it loaded, and loads it no more.
+    noted_building: Noted,
     /// How many pages its builds have written, and in how many runs: [`Db::runs_written`].
     #[cfg(debug_assertions)]
     runs_written: (u64, u64),
+    /// Of the last commit's space chain, the rounds of taking its pages and the pages the first round took:
+    /// [`Db::chain_rounds`].
+    #[cfg(debug_assertions)]
+    chain_rounds: (u64, u64),
+    /// How many pages finding what its commits stop using has read, of those the write that made each had loaded and
+    /// of the rest: [`Db::left_read`].
+    #[cfg(debug_assertions)]
+    left_read: (u64, u64),
+    /// How many leaves held as bytes a commit's finding of what it stops using reached: [`Db::reached_laid`].
+    #[cfg(debug_assertions)]
+    reached_laid: u64,
+    /// How many of its commits began the space's chain again, writing it whole: [`Db::costs`].
+    #[cfg(debug_assertions)]
+    begun_again: u64,
+    /// How many extents its commits put in the queue as they read what was dropped whole: [`Db::costs`].
+    #[cfg(debug_assertions)]
+    walked: u64,
+    /// Whether a write holds a leaf it changes as rows: [`Db::write_by_rows`].
+    #[cfg(debug_assertions)]
+    by_rows: bool,
+    /// How many bytes changes to leaves in memory have moved, and the most one has: [`Db::bytes_moved`].
+    #[cfg(debug_assertions)]
+    moved: (u64, u64),
+    /// How many rows the commits' builds have hashed: [`Db::rows_lifted`].
+    #[cfg(debug_assertions)]
+    lifted: u64,
+    /// In the crate's own tests, whether a leaf written of rows is laid under one byte less of prefix than its keys
+    /// share: a leaf the format reads and the writer never lays.
+    #[cfg(test)]
+    lay_otherwise: bool,
+    /// In the crate's own tests, how many leaves a write that holds leaves as bytes has loaded to change as rows.
+    #[cfg(test)]
+    changed_as_rows: u64,
     /// Of what its commits have written, the chain's: [`Db::chain_written`].
     #[cfg(debug_assertions)]
     chain_written: (u64, u64, u64, u64),
@@ -877,6 +964,9 @@ struct Plan {
     /// The pages laid out, by where each was placed, to be written once the build is done: a run of them one after
     /// another in one call ([`Db::put_out`]).
     pages: BTreeMap<u64, Vec<u8>>,
+    /// The rests of long keys it keeps where they lie, by their first page: what the commit carries on of a leaf
+    /// it read, as it carries on a value left where it lies.
+    rests: BTreeMap<u64, Spill>,
     /// How many leaves and branches it placed: each pass places the same ones.
     #[cfg(debug_assertions)]
     nodes: u64,
@@ -940,24 +1030,38 @@ fn in_memory(node: &Node, page: usize) -> usize {
     match node {
         Node::Page(_) => 0,
         Node::Leaf(rows, _) => bytes_of(rows),
+        Node::Laid(laid, _) => laid.bytes(),
         Node::Branch(entries, _) => page + entries.iter().map(|(_, child)| in_memory(child, page)).sum::<usize>(),
     }
 }
 
 /// What the values of the leaves in memory under `node` hold of pages of their own, as far as a leaf says it: the first
 /// page of each that lies in them, or its head, and every page of the runs one appended to keeps.
+fn value_held(value: &Value, held: &mut BTreeSet<u64>) {
+    match value {
+        Value::Here(_) => {}
+        Value::There(rest) => drop(held.insert(rest.page.get())),
+        Value::Grown(grown) => {
+            held.extend(grown.kept.iter().flat_map(|run| run.page.get()..run.page.get() + run.pages))
+        }
+    }
+}
+
 fn values_held(node: &Node, held: &mut BTreeSet<u64>) {
     match node {
         Node::Page(_) => {}
-        Node::Leaf(rows, _) => {
-            for (_, value) in rows.iter() {
-                match value {
-                    Value::Here(_) => {}
-                    Value::There(rest) => drop(held.insert(rest.page.get())),
-                    Value::Grown(grown) => {
-                        held.extend(grown.kept.iter().flat_map(|run| run.page.get()..run.page.get() + run.pages));
-                    }
-                }
+        Node::Leaf(rows, _) => rows.iter().for_each(|(_, value)| value_held(value, held)),
+        // Its values held beside it, appended to, keep runs of pages as a row's do. They are read from its cells, and
+        // no row is made of it (W6); a build with checks makes the rows and holds what was found to theirs.
+        Node::Laid(laid, _) => {
+            #[cfg(debug_assertions)]
+            let before = held.clone();
+            laid.elsewhere().for_each(|value| value_held(&value, held));
+            #[cfg(debug_assertions)]
+            {
+                let mut rows = before;
+                values_held(&node.clone().by_rows(), &mut rows);
+                assert_eq!(*held, rows, "a leaf's values held elsewhere are its rows'");
             }
         }
         Node::Branch(entries, _) => entries.iter().for_each(|(_, child)| values_held(child, held)),
@@ -976,6 +1080,7 @@ fn holds_nothing(node: &Node) -> bool {
     match node {
         Node::Page(_) => false,
         Node::Leaf(rows, _) => rows.is_empty(),
+        Node::Laid(laid, _) => laid.is_empty(),
         Node::Branch(entries, _) => entries.iter().all(|(_, child)| holds_nothing(child)),
     }
 }
@@ -1003,6 +1108,8 @@ fn weight(node: &Node, size: usize, wide: usize) -> usize {
             let cell = |(key, value): &Row| 7 + sizes(key, Some(value), prefix, limits);
             18 + prefix + rows.iter().map(cell).sum::<usize>()
         }
+        // The bytes the writer lays for its cells, as many as the page's but for the room left between.
+        Node::Laid(laid, _) => laid.weight(),
         Node::Branch(entries, _) => {
             // A branch of entries none of which is written is nothing: it is not small, and nothing beside it
             // is read to be joined to it.
@@ -1130,7 +1237,19 @@ impl<F: File> Db<F> {
     /// a write begun on it panics at its first change of the store.
     #[must_use]
     pub fn shared(store: Rc<Store<F>>) -> Db<F> {
-        Db::over(Access::Shared(store))
+        // It begins with the pages the store's last reader kept, if no reader has them (R7).
+        let kept = store.lend_kept();
+        let mut db = Db::over(Access::Shared(store));
+        if let Some(kept) = kept {
+            db.kept = kept;
+        }
+        db
+    }
+
+    /// End a tree that was only read: the pages it kept are left with its store for the next reader.
+    pub fn leave(self) {
+        let Db { store, kept, .. } = self;
+        store.leave_kept(kept);
     }
 
     fn over(store: Access<F>) -> Db<F> {
@@ -1164,8 +1283,29 @@ impl<F: File> Db<F> {
             wholes: Wholes { on: true, compared: 0, skipped: 0 },
             #[cfg(debug_assertions)]
             by_page: false,
+            noted_building: BTreeMap::new(),
             #[cfg(debug_assertions)]
             runs_written: (0, 0),
+            #[cfg(debug_assertions)]
+            chain_rounds: (0, 0),
+            #[cfg(debug_assertions)]
+            left_read: (0, 0),
+            #[cfg(debug_assertions)]
+            reached_laid: 0,
+            #[cfg(debug_assertions)]
+            begun_again: 0,
+            #[cfg(debug_assertions)]
+            walked: 0,
+            #[cfg(debug_assertions)]
+            by_rows: false,
+            #[cfg(debug_assertions)]
+            moved: (0, 0),
+            #[cfg(debug_assertions)]
+            lifted: 0,
+            #[cfg(test)]
+            lay_otherwise: false,
+            #[cfg(test)]
+            changed_as_rows: 0,
             #[cfg(debug_assertions)]
             chain_written: (0, 0, 0, 0),
         }
@@ -1211,6 +1351,98 @@ impl<F: File> Db<F> {
         self.runs_written
     }
 
+    /// How many pages finding what its commits stop using has read again, since it was made or opened: of those the
+    /// write had loaded and noted, read in a build with checks to hold what was noted to the page, and of the rest,
+    /// which a commit reads to find what they name (W6).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn left_read(&self) -> (u64, u64) {
+        self.left_read
+    }
+
+    /// How many leaves held as bytes a commit, finding what it stops using, reached through the write's trees: each
+    /// read for the values that lie in pages of their own from its cells, with no row made of it (W6).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reached_laid(&self) -> u64 {
+        self.reached_laid
+    }
+
+    /// What it has cost since it was made or opened, of what the file it writes does not say: for a check that each is
+    /// bounded by what a commit changed (`cost.run-by-what-it-changed`), in a build with checks.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn costs(&self) -> Costs {
+        Costs {
+            rows_hashed: self.lifted,
+            extents_looked_at: self.space.looked(),
+            chains_begun_again: self.begun_again,
+            extents_released: self.space.released(),
+            extents_walked: self.walked,
+        }
+    }
+
+    /// Whether a write holds a leaf it changes as rows, as it did before it held one as its page's bytes: for a check
+    /// that the two come to the same, and for a count of what each moves.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn write_by_rows(&mut self, by_rows: bool) {
+        self.by_rows = by_rows;
+    }
+
+    /// How many rows the builds of its commits have hashed, writing a leaf: for a count that a leaf held as bytes is
+    /// not hashed again, its hash moved by its changes.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn rows_lifted(&self) -> u64 {
+        self.lifted
+    }
+
+    /// Whether a write holds leaves it changes as rows.
+    fn holds_rows(&self) -> bool {
+        #[cfg(debug_assertions)]
+        return self.by_rows;
+        #[cfg(not(debug_assertions))]
+        false
+    }
+
+    /// How many bytes changes to leaves in memory have moved since it was made or opened, and the most one change has:
+    /// of a leaf held as bytes, the cells and slots after a change's place, and a buffer's cells where it is laid
+    /// again; of one held as rows, the rows after a change's place, each the size of a row. The copy a page is when a
+    /// write first changes it is not among them.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bytes_moved(&self) -> (u64, u64) {
+        self.moved
+    }
+
+    /// That a change moved `bytes`.
+    #[allow(clippy::unused_self, reason = "a build with checks counts it")]
+    fn moved(&mut self, bytes: usize) {
+        #[cfg(debug_assertions)]
+        {
+            self.moved.0 += bytes as u64;
+            self.moved.1 = self.moved.1.max(bytes as u64);
+        }
+        let _ = bytes;
+    }
+
+    /// A leaf that holds nothing, as a write holds one: a buffer of no cells, or no rows.
+    fn empty_leaf(&self) -> Node {
+        match self.holds_rows() {
+            true => Node::Leaf(Rc::default(), Read::default()),
+            false => {
+                let buffer = Buffer::lay(&[], self.store.page_size()).expect("nothing fits a page");
+                Node::Laid(Laid::one(buffer, 0), Read::default())
+            }
+        }
+    }
+
     /// How many times a catalog has been searched for a name: once for each name a read asks of in one catalog, and
     /// not once a read (R6).
     #[must_use]
@@ -1226,6 +1458,15 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn chain_written(&self) -> (u64, u64, u64, u64) {
         self.chain_written
+    }
+
+    /// Of the last commit's space chain, how many rounds of taking its pages it took, and how many the first round
+    /// took (`chain.rs`, `ROUNDS`).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn chain_rounds(&self) -> (u64, u64) {
+        self.chain_rounds
     }
 
     /// Keep no more than `keeps` pages in memory from now on, for a check that wants what is kept to run short. What
@@ -1327,6 +1568,7 @@ impl<F: File> Db<F> {
         }
         // What an abandoned write left of the space may have given out pages the newest commit reaches.
         assert!(!self.abandoned, "a commit is followed after a write is abandoned and before one is begun");
+        self.noted_building.clear();
         self.write = Some(Write {
             seq,
             trees: BTreeMap::new(),
@@ -1338,6 +1580,7 @@ impl<F: File> Db<F> {
             taken: Vec::new(),
             latest: BTreeMap::new(),
             loaded: BTreeMap::new(),
+            noted: BTreeMap::new(),
         });
         Ok(())
     }
@@ -1357,6 +1600,7 @@ impl<F: File> Db<F> {
             return Err(Error::WriteOpen);
         }
         self.bound = usize::MAX;
+        self.noted_building.clear();
         self.write = Some(Write {
             seq,
             trees: BTreeMap::new(),
@@ -1368,6 +1612,7 @@ impl<F: File> Db<F> {
             taken: Vec::new(),
             latest: BTreeMap::new(),
             loaded: BTreeMap::new(),
+            noted: BTreeMap::new(),
         });
         Ok(())
     }
@@ -2988,5 +3233,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A leaf the format reads and the writer never lays, one under less prefix than its keys share, is changed by a
+    /// write that holds leaves as bytes on the path of rows, and what the write comes to is what a reference holds:
+    /// over drawn commits of puts, puts over, deletes, a value longer than a cell and a range taken out, every key read
+    /// back as the reference has it and the file verifying. Only the leaves laid otherwise are loaded as rows, and
+    /// none written since is.
+    #[test]
+    fn a_leaf_laid_otherwise_is_changed_as_rows() {
+        let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
+        let key = |n: u64| alloc::format!("row/{n:03}").into_bytes();
+        let mut reference = BTreeMap::new();
+        db.lay_otherwise = true;
+        db.by_rows = true;
+        db.begin().expect("no write is open");
+        for n in 0..40 {
+            db.put(b"t", &key(n), &[n as u8; 20]).expect("it is put");
+            reference.insert(key(n), alloc::vec![n as u8; 20]);
+        }
+        db.commit().expect("it is committed");
+        (db.lay_otherwise, db.by_rows) = (false, false);
+        // The file holds a whole leaf of the rows that is not laid as the writer lays them.
+        let file = &db.store().file().0;
+        let otherwise = file
+            .chunks(4096)
+            .filter_map(|page| Leaf::whole(page).ok())
+            .filter(|leaf| !leaf.laid() && leaf.len() == 40 && leaf.prefix() == b"row/")
+            .count();
+        assert_eq!(otherwise, 1, "a leaf of the rows laid under less prefix than its keys share");
+        let mut draw = 0x2545_f491_4f6c_dd1d_u64;
+        let mut below = |below: u64| {
+            draw = draw.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (draw >> 33) % below
+        };
+        let mut loaded = 0;
+        for commit in 1..=30u64 {
+            db.begin().expect("no write is open");
+            for _ in 0..1 + below(20) {
+                let n = below(60);
+                match below(10) {
+                    0..5 => {
+                        let value = alloc::vec![commit as u8; 1 + below(40) as usize];
+                        db.put(b"t", &key(n), &value).expect("it is put");
+                        reference.insert(key(n), value);
+                    }
+                    5 => {
+                        let value = alloc::vec![commit as u8; 3_000];
+                        db.put(b"t", &key(n), &value).expect("it is put");
+                        reference.insert(key(n), value);
+                    }
+                    6..9 => {
+                        db.delete(b"t", &key(n)).expect("it is deleted");
+                        reference.remove(&key(n));
+                    }
+                    _ => {
+                        let range = (Bound::Included(key(n)), Bound::Excluded(key(n + below(8))));
+                        db.delete_range(b"t", &range).expect("it is taken out");
+                        reference.retain(|row, _| !range.contains(row));
+                    }
+                }
+            }
+            db.commit().expect("it is committed");
+            for n in 0..60 {
+                assert_eq!(db.get(At::Newest, b"t", &key(n)), Ok(reference.get(&key(n)).cloned()), "commit {commit}");
+            }
+            assert_eq!(db.verify(Seq::NONE), Ok(()), "commit {commit}");
+            if commit == 1 {
+                loaded = db.changed_as_rows;
+                assert!(loaded >= 1, "the leaf laid otherwise was not changed as rows");
+            }
+        }
+        assert_eq!(db.changed_as_rows, loaded, "a leaf written by the writer was changed as rows");
     }
 }
