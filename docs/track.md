@@ -1348,6 +1348,23 @@ And by the function the time is in, whatever called it:
   which keeps it laid, so the walk can be made once a leaf and where the lowest cell begins kept beside it.
   **Written before it is built:** `Leaf::lies` from 12% of the door's time in this row to under 1%; a flush of
   the reply appended to 62 ms to under 56, at this shape, with nothing else changed.
+  **Built (2026-12-11, by the measurer, the owner having given it the write path's pieces that day).**
+  `Leaf::low` reads where the lowest cell begins from the last cell's slot, `Leaf::room_held` and
+  `Changing::held` use it and look at no cell, and `laid.rs` calls them where it called `Leaf::room` and
+  `Changing::new`. A leaf is held laid by the one look made when it is read (`read.rs`), and a build with checks
+  makes the look still at every change, as an assertion. Read, the same copy and shape, loaded (load 22 to 41
+  on 10 cores, where the reading before was at 7):
+
+  | | Before | Written | Read |
+  | --- | --- | --- | --- |
+  | `Leaf::lies`, samples of the door's | 2,850 (12%) | Under 1% | 251 (1.1%): the look at read, which stays |
+  | A flush of the reply appended to | 62.3 ms, 6.0 of LMDB's | Under 56 ms | 59.5 ms, 5.7 of LMDB's, loaded: **not read quiet yet** |
+
+  The time is owed a quiet reading before it is called a miss: LMDB's flush read 10.4 ms in both, at three to
+  six times the load. Mutants, four, each caught in both builds by
+  `a_leaf_changed_where_it_lies_is_the_writer_s_bytes_for_its_cells`, which takes every other seed's leaf through
+  `Changing::held` and holds its room and its count to what the look gives: the first cell's slot for the last's,
+  an empty leaf's low as nothing, `room_held` without the slots, `held` taking the end of the page.
 - **W16. A row that asks for no sync pays for a checkpoint's three syncs.** 14.8% of the door's time in the
   unsynced reply is under `Hold::checkpoint_if`: the data file synced (8.8%), and two syncs of the journal, one
   by `Hold::synced` (4.0%) and one by `Journal::sync` under the sync lock (1.9%). The door syncs at a checkpoint
