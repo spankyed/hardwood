@@ -896,7 +896,7 @@ code.
   bytes. W5 does this for a write; R8 is the rest.
 - **R9.** The door's scan gives each row to a closure, or fills one buffer: plan.md already owes reads by
   closure. This changes the door, so its exemplars change with it.
-- **R11.** A reader keeps its branches apart from its leaves ([The floor](#the-floor)). Counted on #365's head,
+- **R11.** A reader keeps its branches apart from its leaves. Counted for the floor table on #365's head,
   a get inside a snapshot over a million rows copied 1.78 pages out of the file where its leaf is one (keys
   drawn at random; 2.06 on keys a fixed stride apart): a reader kept 256 pages in the order they came, and the
   leaves of a tree wider than that pushed its branches out.
