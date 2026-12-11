@@ -115,11 +115,19 @@ fn answers_as(db: &mut Db<<Process as System>::File>, at: At, rows: &Rows) -> u6
         assert_eq!(db.rank(at, b"t", &probe).expect("it is ranked"), before, "the rank of {probe:?}");
         reads += 1;
     }
-    let len = rows.len() as u64;
-    for n in [0, 1, 96, 97, 98, len / 2, len - 2, len - 1, len, len + 1, u64::MAX] {
-        let held =
-            usize::try_from(n).ok().and_then(|n| rows.iter().nth(n)).map(|(key, value)| (key.clone(), value.clone()));
-        assert!(db.select(at, b"t", n).expect("it is selected") == held, "the row with {n} before it");
+    // Every row by how many are before it, so the first and the last under every entry of every branch, and past
+    // the last.
+    let held: Vec<(&Vec<u8>, &Vec<u8>)> = rows.iter().collect();
+    for n in (0..held.len() as u64 + 2).chain([u64::MAX]) {
+        let row =
+            usize::try_from(n).ok().and_then(|n| held.get(n)).map(|(key, value)| ((*key).clone(), (*value).clone()));
+        assert!(db.select(at, b"t", n).expect("it is selected") == row, "the row with {n} before it");
+        reads += 1;
+    }
+    // Every key there is and every one between two: a key a branch has as a separator is under that entry.
+    for n in 0..6_000 {
+        let key = key(n);
+        assert!(db.get(at, b"t", &key).expect("it is read").as_ref() == rows.get(&key), "row {n}");
         reads += 1;
     }
     reads
