@@ -988,27 +988,6 @@ impl<F: File> Db<F> {
         })
     }
 
-    /// How many of `keys`, which are in order, come first and are `before` something: the keys before it lie
-    /// together at the front. It looks one key on, then two, then four, and halves what is left, so that a few keys
-    /// before it of many cost a few looks and many cost no more than a search of them all.
-    fn run_before<K>(keys: &[K], mut before: impl FnMut(&K) -> Result<bool, Error>) -> Result<usize, Error> {
-        let (mut low, mut step) = (0, 1);
-        while low + step <= keys.len() && before(&keys[low + step - 1])? {
-            low += step;
-            step *= 2;
-        }
-        let mut high = (low + step - 1).min(keys.len());
-        while low < high {
-            let middle = low + (high - low) / 2;
-            if before(&keys[middle])? {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
-        Ok(low)
-    }
-
     /// [`Db::get_many_with`] of `keys` under `node`, the first of them with `first` keys before it in the list.
     fn many_in<K: AsRef<[u8]>>(
         &mut self,
@@ -1049,7 +1028,9 @@ impl<F: File> Db<F> {
                     let under = Self::under(entries, keys[from].as_ref());
                     let run = match entries.get(under + 1) {
                         Some((next, _)) => {
-                            1 + Self::run_before(&keys[from + 1..], |key| Ok(key.as_ref() < next.as_slice()))?
+                            1 + cells::run_before(&keys[from + 1..], |key| {
+                                Ok::<bool, Error>(key.as_ref() < next.as_slice())
+                            })?
                         }
                         None => keys.len() - from,
                     };
@@ -1124,9 +1105,9 @@ impl<F: File> Db<F> {
             // The keys under it: those before the next entry's separator, the first of which this one is.
             let run = if under + 1 < branch.len() {
                 let next = branch.entry(under + 1)?.key;
-                1 + Self::run_before(&keys[from + 1..], |key| {
+                1 + cells::run_before(&keys[from + 1..], |key| {
                     let order = cells::order(branch.prefix(), &next, key.as_ref(), |rest| self.spilled(rest))?;
-                    Ok(order == Ordering::Greater)
+                    Ok::<bool, Error>(order == Ordering::Greater)
                 })?
             } else {
                 keys.len() - from
