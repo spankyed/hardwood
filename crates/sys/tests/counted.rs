@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use hardwood_kernel::commit::Hold;
+use hardwood_kernel::commit::{Hold, Unlocked};
 use hardwood_kernel::journal::LEAST;
 use hardwood_kernel::system::{Fault, File, How, Lock, System};
 use hardwood_kernel::tree::At;
@@ -23,6 +23,9 @@ const ROWS: u32 = 2_000;
 #[derive(Debug, Default)]
 struct Counts {
     asked: AtomicU64,
+    copies: AtomicU64,
+    copied: AtomicU64,
+    of_data: AtomicU64,
     writes: AtomicU64,
     bytes: AtomicU64,
     syncs: AtomicU64,
@@ -31,10 +34,13 @@ struct Counts {
     punches: AtomicU64,
 }
 
-/// The counts as they stand: asks of the length, writes, bytes written, syncs, grows, cuts, holes punched.
+/// The counts as they stand: asks of the length, copies out of a file, their bytes and how many were of the data file, writes, bytes written, syncs, grows, cuts, holes punched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Read {
     asked: u64,
+    copies: u64,
+    copied: u64,
+    of_data: u64,
     writes: u64,
     bytes: u64,
     syncs: u64,
@@ -47,6 +53,9 @@ impl Counts {
     fn read(&self) -> Read {
         Read {
             asked: self.asked.load(Relaxed),
+            copies: self.copies.load(Relaxed),
+            copied: self.copied.load(Relaxed),
+            of_data: self.of_data.load(Relaxed),
             writes: self.writes.load(Relaxed),
             bytes: self.bytes.load(Relaxed),
             syncs: self.syncs.load(Relaxed),
@@ -61,6 +70,9 @@ impl Read {
     fn since(self, before: Read) -> Read {
         Read {
             asked: self.asked - before.asked,
+            copies: self.copies - before.copies,
+            copied: self.copied - before.copied,
+            of_data: self.of_data - before.of_data,
             writes: self.writes - before.writes,
             bytes: self.bytes - before.bytes,
             syncs: self.syncs - before.syncs,
@@ -75,6 +87,8 @@ impl Read {
 #[derive(Debug)]
 struct Tallied {
     handle: Handle,
+    /// Whether it is the data file, and not a segment of the journal.
+    data: bool,
     counts: Arc<Counts>,
 }
 
@@ -101,6 +115,9 @@ impl File for Tallied {
     }
 
     fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+        self.counts.copies.fetch_add(1, Relaxed);
+        self.counts.of_data.fetch_add(u64::from(self.data), Relaxed);
+        self.counts.copied.fetch_add(into.len() as u64, Relaxed);
         self.asking(|handle| handle.copy_out(at, into))
     }
 
@@ -151,8 +168,8 @@ struct Counted {
 }
 
 impl Counted {
-    fn tallied(&self, handle: Handle) -> Tallied {
-        Tallied { handle, counts: Arc::clone(&self.counts) }
+    fn tallied(&self, handle: Handle, data: bool) -> Tallied {
+        Tallied { handle, data, counts: Arc::clone(&self.counts) }
     }
 }
 
@@ -161,7 +178,7 @@ impl System for Counted {
     type Shared = <Directory as System>::Shared;
 
     fn data(&mut self) -> Result<Tallied, Fault> {
-        self.directory.data().map(|handle| self.tallied(handle))
+        self.directory.data().map(|handle| self.tallied(handle, true))
     }
 
     fn segments(&self) -> Result<Vec<u64>, Fault> {
@@ -169,7 +186,7 @@ impl System for Counted {
     }
 
     fn segment(&mut self, number: u64, make: bool) -> Result<Option<Tallied>, Fault> {
-        Ok(self.directory.segment(number, make)?.map(|handle| self.tallied(handle)))
+        Ok(self.directory.segment(number, make)?.map(|handle| self.tallied(handle, false)))
     }
 
     fn delete_segment(&mut self, number: u64) -> Result<(), Fault> {
@@ -282,4 +299,56 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
     let grown: u64 = each.iter().chain(&wide).map(|commit| commit.grows).sum();
     assert!(grown > 0, "no commit grew the file: the asks of a grow were not met");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a read through an open that writes nothing asks of the system once its pages are kept: the check of the
+/// journal's checkpoints that ends it, and nothing of the data file. One get of a tree of 2,000 rows loaded in one
+/// commit and synced, then `small` commits of one row, each synced before the next, and the writer closed.
+///
+/// Written before the run: three copies out of the journal, of under 300 bytes together, design.md's "one record
+/// and eight bytes"; and an ask of a length for each copy, since a file read with no map asks before every copy
+/// (`Handle::copy_out`).
+///
+/// Read, and held here as it is today, which is a defect (2026-12-11, D2b, the kernel writer's): every read reads
+/// the load's record again, some 252 KiB, however many synced commits follow it, each of which adds its own 194
+/// bytes; and with none after it the whole journal, twice that. Record k+1 names commit k durable, so a check
+/// should read again from the end of commit k-1's record: 194 bytes and 8 at every `small` of one or more. The fix
+/// brings [`TODAY`] down to that, and this test's figures with it. The load's record does not cross a segment:
+/// a segment is 1 MiB.
+#[test]
+fn a_read_that_writes_nothing_ends_by_reading_the_journal_and_asks_its_length_at_each_copy() {
+    /// Copies and bytes a read, by how many small commits follow the load.
+    const TODAY: [(u64, u64); 4] = [(16, 504_514), (13, 252_649), (15, 252_843), (17, 253_037)];
+    for (small, today) in TODAY.into_iter().enumerate() {
+        let dir = fresh("counted-reading");
+        {
+            let directory = Directory::open(&dir).expect("it opens");
+            let mut hold = Hold::make(directory, PAGE, WHICH, LEAST, 1).expect("it is made");
+            hold.transact(|db| (0..ROWS).try_for_each(|n| db.put(b"t", &key(n), &[7; 100]).map(|_| ())))
+                .expect("it loads");
+            hold.sync().expect("it syncs");
+            for _ in 0..small {
+                hold.transact(|db| db.put(b"t", &key(1_000), &[7; 100]).map(|_| ())).expect("it is committed");
+                hold.sync().expect("it syncs");
+            }
+        }
+        let counts = Arc::new(Counts::default());
+        let directory = Directory::open_reading(&dir).expect("it opens");
+        let system = Counted { directory, counts: Arc::clone(&counts) };
+        let mut unlocked = Unlocked::open(system, WHICH, LEAST).expect("it opens");
+        let mut each = Vec::new();
+        for _ in 0..5 {
+            let before = counts.read();
+            let got = unlocked.read(|db| db.get(At::Writing, b"t", &key(1_000))).expect("it is read");
+            assert_eq!(got, Some(vec![7; 100]));
+            each.push(counts.read().since(before));
+        }
+        for (round, read) in each.iter().enumerate().skip(1) {
+            assert_eq!(read.of_data, 0, "{small} small commits, read {round}: {each:#?}");
+            assert_eq!(read.asked, read.copies, "{small} small commits, read {round}: {each:#?}");
+            assert_eq!((read.copies, read.copied), today, "{small} small commits, read {round}: {each:#?}");
+            assert_eq!((read.writes, read.syncs, read.grows, read.cuts, read.punches), (0, 0, 0, 0, 0));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

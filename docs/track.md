@@ -800,6 +800,21 @@ Three pieces, in this order, each with the figure #388's test is changed to hold
   lock last, and its model comes before its code. After it: no ask for a commit that does not grow, and none for
   one that grows the file itself.
 
+### W12. A copy out of a segment within the length its open knows asks nothing
+
+Writer: the kernel's. The reader's piece of W10: a file read with no map asks its length before every copy
+(`Handle::copy_out`), so a check of the journal asks as many lengths as it makes copies. Read 2026-12-11
+(`crates/sys/tests/counted.rs`): 13 to 17 asks a read through an open that writes nothing.
+
+**A defect that count found, the kernel writer's (D2b).** A read through an open that writes nothing ends by
+reading the journal again from the place its records vouch was synced. Over a tree loaded in one commit and
+synced, with k commits of one row after it, each synced before the next, and the writer closed, every read
+copies the load's record again: 252,649 bytes at k of one, 252,843 at two, 253,037 at three, and 504,514 at
+none, the whole journal. Written before the run: three copies of under 300 bytes, design.md's "one record and
+eight bytes". Record k+1 names commit k durable, so the place should be the end of commit k-1's record, and a
+read 194 bytes and 8 at every k of one or more: the place does not move. The test holds today's figures, marked
+as what the fix brings down.
+
 ## The read path
 
 After #251 a point read in a snapshot is about 9.6 µs (LMDB 1.1), a snapshot around each read 87 µs (LMDB 2.1), a
