@@ -6,8 +6,8 @@
 //! as it was when it was appended, so a writer that goes on committing vouches for its commits by its next record.
 //! One that syncs and then has nothing more to write leaves its durable number in the lock file, which such an open
 //! cannot see, and the open reads the whole tail again at every read for as long as the writer lives. So once a sync
-//! leaves every commit durable, and the last record does not carry that number, a record that carries it is appended.
-//! The rules that keep that right, and few:
+//! leaves every commit durable, and the last record does not carry that number, a record that carries it is appended,
+//! under the writer lock. The rules that keep that right, and few:
 //!
 //! - **Once every commit is durable.** A vouching record carries every commit before it, or it is not appended: one
 //!   appended while a commit is not yet durable carries less than the commits before it, and a reader still reads
@@ -17,31 +17,49 @@
 //! - **Taken for the commits before it, not for itself.** The record is appended after the sync it vouches for, and
 //!   is not synced by it: a reader takes as synced what lies to the end of the newest commit it names, and reads
 //!   the record itself again, as it does any record after that.
-//! - **Looked at again once the lock is let go.** The writer lock is tried, never waited for, so a sync that finds
-//!   it held leaves the record to whoever holds it: and that one looks again once it has let go, since what it looked
-//!   at under the lock may have been before the sync. Without it a write held open while a sync ends, and let go of
-//!   with nothing committed, leaves every commit durable and none vouched. It looks again after every hold, with no
-//!   count: one process may be left the record by one sync after another, each finding it holding the lock it took
-//!   to vouch for the one before, and a process that stops after so many looks leaves the next unvouched. What ends
-//!   it is the durable number's range. While a process holds the lock nothing commits, so the durable number rises
-//!   in a hold only toward a committed number set before it; a look that finds no record wanted ends the round, and
-//!   a record appended carries the durable number, so the next round wants a rise past it. A process goes round at
-//!   most once for each commit made durable while it held the lock.
+//! - **Marked by every taker of the lock, before its look.** Whoever takes the writer lock writes in a word of the
+//!   lock file why it holds it: to vouch, or for anything else (a write, a recovery). It writes it before it looks at
+//!   anything, and nobody clears it.
+//! - **Waited for where a vouch holds.** The lock is tried, not waited for, since a write may hold it long. A sync
+//!   whose try finds it held reads the word. Where it says a vouch, the sync waits for the lock and looks under it:
+//!   a vouch holds the lock for a look and an append, with no sync and no caller's code, and it does not look again
+//!   once it lets go, so a sync that ends between its look and its letting go is the sync's own to vouch for. Where
+//!   the word says anything else, the record is left to the holder.
+//! - **Looked at once after any other hold.** Whoever lets go of the lock having held it for anything but a vouch
+//!   looks once, as a sync that ended does. A commit's record carries the durable number only as of its append, and
+//!   a sync can end between the append and the letting go; a write let go of with nothing committed, and a recovery,
+//!   append nothing.
 //!
-//! **The model.** Processes each write, committing or letting go of the write with nothing committed, and sync what
-//! they committed, as `wait_durable` does. A commit appends a record that carries the durable number as it then is.
-//! A sync notes the commits and records there are, writes back those records, and raises the durable number to what
-//! it noted. A process whose sync left every commit durable, or that let go of the writer lock, looks at the lock
-//! file's words without the lock: if every commit is durable and the last record carries less, it tries the writer
-//! lock, and if it takes it looks again under it, appends the record if it is still wanted, and lets go. Looking,
-//! trying the lock, appending and letting go are each a step, as they are in the kernel, where another process may
-//! move between any two. A reader is a function of the records alone: what it takes as synced.
+//! Nothing loops. A process looks once for each sync that returns and each hold it lets go of but a vouch's, tries
+//! the lock once for each look that finds a record wanted, and takes the lock to vouch at most once for each of
+//! those: so the reviewer's run, in which one process is left the record by sync after sync of commits made between
+//! its holds, has nowhere to go round. An earlier rule had the holder of a vouch look again once it let go, which
+//! ends only when others stop committing, and one that looked again a counted number of times left a commit durable
+//! and unvouched (`docs/notebook.md`).
 //!
-//! **What it leaves out.** A crash, and what recovery makes of the records (`journal.rs`: it publishes the durable
+//! What a sync that finds the word stale does is right either way. The word is written after the lock is taken, so
+//! a try can find the lock held and read what the holder before wrote. If that holder was the last to look, the new
+//! one has not looked yet: it marks, then looks, after the sync's durable number rose, and sees it. A sync that
+//! waits because of a stale word, or waits for a vouch while a write takes the lock first, waits behind a write: it
+//! is slower, not wrong. The wait gives up by the clock, as the sync lock's does (D3b), and giving up costs only
+//! freshness: what a reader takes as synced is never more than is.
+//!
+//! **The model.** Processes each write, committing or letting go of the write with nothing committed, sync what they
+//! committed or not, and recover, which takes the lock and lets go. Taking the lock and marking its word are two
+//! steps; so are a commit's append and its letting go. A sync notes the commits and records there are, writes back
+//! those records, and raises the durable number to what it noted, or to nothing more if another sync got there
+//! first. Looking, trying, reading the word, waiting, appending and letting go are each a step, as they are in the
+//! kernel, where another process may move between any two. A reader is a function of the records alone: what it
+//! takes as synced.
+//!
+//! **What it leaves out.** How the word and the durable number are ordered in memory: the holder stores the word and
+//! then loads the durable number, a sync stores the durable number and then loads the word, which is Dekker's
+//! pattern and is right only if neither load passes its own store. This model is sequentially consistent, and so is
+//! the simulator's lock file, so neither holds it: the kernel orders both sides `SeqCst`, and a mutant that weakens
+//! either is the reviewer's. A crash, and what recovery makes of the records (`journal.rs`: it publishes the durable
 //! number the last record read carries, which a vouching record carries truly, since it is appended after the sync
 //! of every commit it names); the sync lock and who syncs whose commits (`group_sync.rs`); a sync that fails
-//! (`failed_sync.rs`, `poison.rs`); epochs, since a record is appended in the epoch begun, as a commit's is
-//! (`epochs.rs`); and segments.
+//! (`failed_sync.rs`, `poison.rs`); epochs and segments.
 
 use crate::explore::{Parted, Whole};
 
@@ -56,8 +74,14 @@ pub struct Protocol {
     pub only_where_none_vouches: bool,
     /// A reader takes it as vouching for the commits before it, and not for itself.
     pub taken_for_the_commits_before_it: bool,
-    /// A process that lets go of the writer lock looks again.
-    pub looked_at_again_once_let_go: bool,
+    /// A taker of the lock to vouch marks the word before it looks, not after.
+    pub marked_before_the_look: bool,
+    /// A recovery marks the word as every taker does.
+    pub marked_by_every_taker: bool,
+    /// A sync whose try finds a vouch holding waits for the lock.
+    pub waited_for_where_a_vouch_holds: bool,
+    /// Whoever lets go of a hold but a vouch's looks once.
+    pub looked_at_once_after_any_other_hold: bool,
 }
 
 impl Protocol {
@@ -67,14 +91,17 @@ impl Protocol {
         once_every_commit_is_durable: true,
         only_where_none_vouches: true,
         taken_for_the_commits_before_it: true,
-        looked_at_again_once_let_go: true,
+        marked_before_the_look: true,
+        marked_by_every_taker: true,
+        waited_for_where_a_vouch_holds: true,
+        looked_at_once_after_any_other_hold: true,
     };
 }
 
 /// How many processes there are.
 const PROCESSES: usize = 3;
 
-/// Processes writing and syncing one journal, and how much they may do.
+/// Processes writing, syncing and recovering one journal, and how much they may do.
 #[derive(Clone, Copy, Debug)]
 pub struct Idle {
     /// The rules in force.
@@ -83,9 +110,10 @@ pub struct Idle {
     pub commits: u8,
     /// Writes let go of with nothing committed.
     pub aborts: u8,
-    /// How many times at most a process that took the writer lock to vouch looks again once it has let go of it: `None`,
-    /// as the design has it, for every time, ended by the durable number's range and not by a count.
-    pub looks: Option<u8>,
+    /// Recoveries, each a hold of the lock that appends nothing.
+    pub recoveries: u8,
+    /// Whether a wait for the lock may give up, as one by the clock does.
+    pub gives_up: bool,
 }
 
 /// What a record is.
@@ -103,24 +131,57 @@ struct Record {
     written: bool,
 }
 
+/// Why the writer lock is held, as its word says.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Hold {
+    /// A write, which commits or not.
+    Write,
+    /// A recovery, or anything else that appends nothing.
+    Other,
+    /// A vouch.
+    Vouch,
+}
+
 /// Where a process is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Phase {
     /// Nothing under way.
     Idle,
-    /// It holds the writer lock for a write.
+    /// It took the lock and is to mark its word; for a vouch, whether it has looked already.
+    Marking { hold: Hold, looked: bool },
+    /// It holds the lock for a write.
     Writing,
+    /// It appended its commit's record and is to let go.
+    Appended,
+    /// It holds the lock for a recovery and is to let go.
+    Recovering,
     /// It is syncing what it noted: commits and records.
     Syncing { commits: u8, records: u8 },
-    /// It is to look at the lock file's words, and, where looks are counted, may look this many times more after a
-    /// hold to vouch.
-    Looking { left: u8 },
-    /// It looked and a record is wanted: it is to try the writer lock.
-    Trying { left: u8 },
-    /// It holds the writer lock to vouch.
-    Vouching { left: u8 },
-    /// It looked under the lock and is to let go of it.
-    Letting { left: u8 },
+    /// It is to look at the lock file's words.
+    Looking,
+    /// It looked and a record is wanted: it is to try the lock.
+    Trying,
+    /// Its try found the lock held: it is to read the word.
+    Reading,
+    /// It waits for the lock.
+    Waiting,
+    /// It holds the lock to vouch, and is to look under it.
+    Vouching,
+    /// It looked under the lock and is to let go.
+    Letting,
+}
+
+impl Phase {
+    /// Why a process in this phase holds the lock, if it does, and whether it has marked the word.
+    fn hold(self) -> Option<(Hold, bool)> {
+        match self {
+            Phase::Marking { hold, .. } => Some((hold, false)),
+            Phase::Writing | Phase::Appended => Some((Hold::Write, true)),
+            Phase::Recovering => Some((Hold::Other, true)),
+            Phase::Vouching | Phase::Letting => Some((Hold::Vouch, true)),
+            _ => None,
+        }
+    }
 }
 
 /// One process.
@@ -142,6 +203,8 @@ pub struct System {
     durable: u8,
     /// The process that holds the writer lock.
     holder: Option<usize>,
+    /// Why it is held, as the last taker to mark it wrote: the lock file's word.
+    word: Option<Hold>,
 }
 
 impl System {
@@ -151,14 +214,21 @@ impl System {
     }
 }
 
-/// What the checks keep: nothing a step may not see.
+/// What the checks keep.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub struct Ghost;
+pub struct Ghost {
+    /// How many times each process took the lock to vouch since its round began: since its sync returned, or it let
+    /// go of a hold that was not a vouch's.
+    vouches: [u8; PROCESSES],
+    /// A sync returned to find what it noted durable already, by another's.
+    answered: bool,
+}
 
 /// How much of what [`Idle`] allows has happened.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Spent {
     aborts: u8,
+    recoveries: u8,
 }
 
 /// Everything that tells one moment from another.
@@ -169,18 +239,32 @@ pub type State = Whole<System, Ghost, Spent>;
 pub enum Action {
     /// It takes the writer lock for a write.
     Begin(usize),
-    /// It commits, and lets go of the lock.
+    /// It takes the writer lock to recover.
+    Recover(usize),
+    /// It marks the lock's word.
+    Mark(usize),
+    /// It appends its commit's record.
     Commit(usize),
     /// It lets go of the write with nothing committed.
     Abort(usize),
+    /// It lets go of the lock after a commit or a recovery.
+    Release(usize),
     /// It notes what to sync.
     Note(usize),
+    /// It leaves what it committed for another to sync, or for none.
+    Leave(usize),
     /// Its sync returns.
     Synced(usize),
     /// It looks at the lock file's words.
     Look(usize),
     /// It tries the writer lock.
     Try(usize),
+    /// Its try found the lock held, and it reads the word.
+    Read(usize),
+    /// The lock it waits for is free, and it takes it.
+    Take(usize),
+    /// Its wait gives up.
+    GiveUp(usize),
     /// Under the lock, it looks again, and appends a vouching record if one is still wanted.
     Vouch(usize),
     /// It lets go of the lock it took to vouch.
@@ -196,21 +280,17 @@ impl Idle {
             && system.durable > 0
     }
 
-    /// How many more times a process may look again, as it begins to look: none counted, where looks are not.
-    fn looks(&self) -> u8 {
-        self.looks.unwrap_or(0)
+    /// Where a process goes once it lets go of a hold that was not a vouch's.
+    fn after_a_hold(&self) -> Phase {
+        if self.protocol.looked_at_once_after_any_other_hold { Phase::Looking } else { Phase::Idle }
     }
 
-    /// Where a process goes once it lets go of the writer lock: to look again, if that rule is kept and, where looks
-    /// are counted, it has one left.
-    fn let_go(&self, left: Option<u8>) -> Phase {
-        if !self.protocol.looked_at_again_once_let_go {
-            return Phase::Idle;
-        }
-        match (self.looks, left) {
-            (None, _) => Phase::Looking { left: 0 },
-            (Some(_), Some(left)) => Phase::Looking { left },
-            (Some(_), None) => Phase::Idle,
+    /// Where a process that took the lock to vouch goes: to mark the word, or, without that rule, to look first.
+    fn taken_to_vouch(&self) -> Phase {
+        if self.protocol.marked_before_the_look {
+            Phase::Marking { hold: Hold::Vouch, looked: false }
+        } else {
+            Phase::Vouching
         }
     }
 
@@ -243,9 +323,15 @@ impl Parted for Idle {
 
     fn initial(&self) -> Vec<State> {
         let process = Process { phase: Phase::Idle, wants: false };
-        let system =
-            System { records: Vec::new(), processes: [process; PROCESSES], committed: 0, durable: 0, holder: None };
-        vec![Whole { system, ghost: Ghost, spent: Spent::default() }]
+        let system = System {
+            records: Vec::new(),
+            processes: [process; PROCESSES],
+            committed: 0,
+            durable: 0,
+            holder: None,
+            word: None,
+        };
+        vec![Whole { system, ghost: Ghost::default(), spent: Spent::default() }]
     }
 
     fn actions(&self, system: &System, spent: &Spent) -> Vec<Action> {
@@ -256,10 +342,15 @@ impl Parted for Idle {
                     if system.holder.is_none() && (system.committed < self.commits || spent.aborts < self.aborts) {
                         actions.push(Action::Begin(at));
                     }
+                    if system.holder.is_none() && spent.recoveries < self.recoveries {
+                        actions.push(Action::Recover(at));
+                    }
                     if process.wants {
                         actions.push(Action::Note(at));
+                        actions.push(Action::Leave(at));
                     }
                 }
+                Phase::Marking { .. } => actions.push(Action::Mark(at)),
                 Phase::Writing => {
                     if system.committed < self.commits {
                         actions.push(Action::Commit(at));
@@ -268,11 +359,21 @@ impl Parted for Idle {
                         actions.push(Action::Abort(at));
                     }
                 }
+                Phase::Appended | Phase::Recovering => actions.push(Action::Release(at)),
                 Phase::Syncing { .. } => actions.push(Action::Synced(at)),
-                Phase::Looking { .. } => actions.push(Action::Look(at)),
-                Phase::Trying { .. } => actions.push(Action::Try(at)),
-                Phase::Vouching { .. } => actions.push(Action::Vouch(at)),
-                Phase::Letting { .. } => actions.push(Action::LetGo(at)),
+                Phase::Looking => actions.push(Action::Look(at)),
+                Phase::Trying => actions.push(Action::Try(at)),
+                Phase::Reading => actions.push(Action::Read(at)),
+                Phase::Waiting => {
+                    if system.holder.is_none() {
+                        actions.push(Action::Take(at));
+                    }
+                    if self.gives_up {
+                        actions.push(Action::GiveUp(at));
+                    }
+                }
+                Phase::Vouching => actions.push(Action::Vouch(at)),
+                Phase::Letting => actions.push(Action::LetGo(at)),
             }
         }
         actions
@@ -283,69 +384,110 @@ impl Parted for Idle {
         match *action {
             Action::Begin(at) => {
                 system.holder = Some(at);
-                system.processes[at].phase = Phase::Writing;
+                system.processes[at].phase = Phase::Marking { hold: Hold::Write, looked: false };
+            }
+            Action::Recover(at) => {
+                system.holder = Some(at);
+                system.processes[at].phase = if self.protocol.marked_by_every_taker {
+                    Phase::Marking { hold: Hold::Other, looked: false }
+                } else {
+                    Phase::Recovering
+                };
+            }
+            Action::Mark(at) => {
+                let Phase::Marking { hold, looked } = system.processes[at].phase else { unreachable!() };
+                system.word = Some(hold);
+                system.processes[at].phase = match hold {
+                    Hold::Write => Phase::Writing,
+                    Hold::Other => Phase::Recovering,
+                    Hold::Vouch if looked => Phase::Letting,
+                    Hold::Vouch => Phase::Vouching,
+                };
             }
             Action::Commit(at) => {
                 system.records.push(Record { kind: Kind::Commit, carries: system.durable, written: false });
                 system.committed += 1;
-                system.holder = None;
-                system.processes[at] = Process { phase: self.let_go(Some(self.looks())), wants: true };
+                system.processes[at] = Process { phase: Phase::Appended, wants: true };
             }
             Action::Abort(at) => {
                 system.holder = None;
-                system.processes[at].phase = self.let_go(Some(self.looks()));
+                system.processes[at].phase = self.after_a_hold();
+            }
+            Action::Release(at) => {
+                system.holder = None;
+                system.processes[at].phase = self.after_a_hold();
             }
             Action::Note(at) => {
                 let (commits, records) = (system.committed, system.records.len() as u8);
                 system.processes[at] = Process { phase: Phase::Syncing { commits, records }, wants: false };
             }
+            Action::Leave(at) => system.processes[at].wants = false,
             Action::Synced(at) => {
                 let Phase::Syncing { commits, records } = system.processes[at].phase else { unreachable!() };
                 for record in system.records.iter_mut().take(usize::from(records)) {
                     record.written = true;
                 }
                 system.durable = system.durable.max(commits);
-                system.processes[at].phase =
-                    if self.protocol.vouched_once_idle { Phase::Looking { left: self.looks() } } else { Phase::Idle };
+                system.processes[at].phase = if self.protocol.vouched_once_idle { Phase::Looking } else { Phase::Idle };
             }
             Action::Look(at) => {
-                let Phase::Looking { left } = system.processes[at].phase else { unreachable!() };
-                system.processes[at].phase = if self.wanted(&system) { Phase::Trying { left } } else { Phase::Idle };
+                system.processes[at].phase = if self.wanted(&system) { Phase::Trying } else { Phase::Idle };
             }
             Action::Try(at) => {
-                let Phase::Trying { left } = system.processes[at].phase else { unreachable!() };
                 system.processes[at].phase = if system.holder.is_none() {
                     system.holder = Some(at);
-                    Phase::Vouching { left }
+                    self.taken_to_vouch()
                 } else {
-                    // Whoever holds it looks again once it lets go.
-                    Phase::Idle
+                    Phase::Reading
                 };
             }
+            Action::Read(at) => {
+                let waits = self.protocol.waited_for_where_a_vouch_holds && system.word == Some(Hold::Vouch);
+                system.processes[at].phase = if waits { Phase::Waiting } else { Phase::Idle };
+            }
+            Action::Take(at) => {
+                system.holder = Some(at);
+                system.processes[at].phase = self.taken_to_vouch();
+            }
+            Action::GiveUp(at) => system.processes[at].phase = Phase::Idle,
             Action::Vouch(at) => {
-                let Phase::Vouching { left } = system.processes[at].phase else { unreachable!() };
                 if self.wanted(&system) {
                     system.records.push(Record { kind: Kind::Vouch, carries: system.durable, written: false });
                 }
-                system.processes[at].phase = Phase::Letting { left };
+                system.processes[at].phase = if self.protocol.marked_before_the_look {
+                    Phase::Letting
+                } else {
+                    Phase::Marking { hold: Hold::Vouch, looked: true }
+                };
             }
             Action::LetGo(at) => {
-                let Phase::Letting { left } = system.processes[at].phase else { unreachable!() };
                 system.holder = None;
-                system.processes[at].phase = self.let_go(left.checked_sub(1));
+                system.processes[at].phase = Phase::Idle;
             }
         }
         system
     }
 
-    fn note(&self, ghost: &Ghost, _: &System, _: &Action, _: &System) -> Ghost {
-        *ghost
+    fn note(&self, ghost: &Ghost, before: &System, action: &Action, after: &System) -> Ghost {
+        let mut ghost = *ghost;
+        match *action {
+            Action::Synced(at) => {
+                ghost.vouches[at] = 0;
+                ghost.answered |= after.durable == before.durable;
+            }
+            Action::Abort(at) | Action::Release(at) => ghost.vouches[at] = 0,
+            Action::Try(at) | Action::Take(at) if after.holder == Some(at) => ghost.vouches[at] += 1,
+            _ => {}
+        }
+        ghost
     }
 
     fn spend(&self, spent: &Spent, action: &Action) -> Spent {
         let mut spent = *spent;
-        if let Action::Abort(_) = action {
-            spent.aborts += 1;
+        match action {
+            Action::Abort(_) => spent.aborts += 1,
+            Action::Recover(_) => spent.recoveries += 1,
+            _ => {}
         }
         spent
     }
@@ -353,7 +495,7 @@ impl Parted for Idle {
 
 /// What must hold, and what must be reached for the rest to mean anything.
 pub mod holds {
-    use super::{Idle, Kind, Phase, State};
+    use super::{Action, Hold, Idle, Kind, Phase, State};
 
     /// What a reader takes as synced is written back.
     pub fn what_a_reader_takes_as_synced_is(model: &Idle, state: &State) -> bool {
@@ -374,22 +516,71 @@ pub mod holds {
         state.system.records.windows(2).all(|two| two[1].kind == Kind::Commit || two[1].carries > two[0].carries)
     }
 
-    /// Where every process has nothing more to do, every commit is durable and the last record says so: a reader
+    /// No process takes the lock to vouch twice in one round: nothing goes round.
+    pub fn a_process_takes_the_lock_to_vouch_once_a_round_at_most(state: &State) -> bool {
+        state.ghost.vouches.iter().all(|vouches| *vouches <= 1)
+    }
+
+    /// A sync waits only behind a hold that is a vouch's, or one that has not marked the word yet, or for a lock let go
+    /// of since its try, which it takes at once.
+    pub fn a_sync_waits_only_behind_a_vouch_or_a_hold_not_marked(
+        before: &State,
+        action: &Action,
+        after: &State,
+    ) -> bool {
+        let Action::Read(at) = *action else { return true };
+        if after.system.processes[at].phase != Phase::Waiting {
+            return true;
+        }
+        let holder = before.system.holder.map(|holder| before.system.processes[holder].phase.hold());
+        matches!(holder, None | Some(Some((Hold::Vouch, _) | (_, false))))
+    }
+
+    /// Where every process has nothing more to do and every commit is durable, the last record says so: a reader
     /// takes as synced every record but the last, if it vouches, and reads that one again.
     pub fn every_commit_durable_is_vouched_for(state: &State) -> bool {
         let system = &state.system;
-        system.durable == system.committed && system.last_carries() == system.durable
+        system.durable < system.committed || system.last_carries() == system.durable
     }
 
     /// A process found the writer lock held when it tried it to vouch.
     pub fn a_try_found_the_lock_held(state: &State) -> bool {
+        state.system.processes.iter().any(|process| process.phase == Phase::Reading)
+    }
+
+    /// A process waits for a vouch.
+    pub fn a_sync_waits_for_a_vouch(state: &State) -> bool {
         let system = &state.system;
-        system.holder.is_some()
+        system.processes.iter().any(|process| process.phase == Phase::Waiting)
+            && system.holder.is_some_and(|holder| system.processes[holder].phase.hold() == Some((Hold::Vouch, true)))
+    }
+
+    /// A process waits while a write holds the lock: slower, not wrong.
+    pub fn a_sync_waits_behind_a_write(state: &State) -> bool {
+        let system = &state.system;
+        system.processes.iter().any(|process| process.phase == Phase::Waiting)
             && system
-                .processes
-                .iter()
-                .enumerate()
-                .any(|(at, process)| matches!(process.phase, Phase::Trying { .. }) && system.holder != Some(at))
+                .holder
+                .is_some_and(|holder| matches!(system.processes[holder].phase.hold(), Some((Hold::Write, _))))
+    }
+
+    /// A sync read the word as another holder left it: the one holding had not marked it yet.
+    pub fn a_sync_reads_a_word_the_holder_has_not_marked(state: &State) -> bool {
+        let system = &state.system;
+        system.processes.iter().any(|process| process.phase == Phase::Reading)
+            && system.holder.is_some_and(|holder| matches!(system.processes[holder].phase.hold(), Some((_, false))))
+    }
+
+    /// Every commit became durable while the writer of the newest held the lock, between its append and its letting
+    /// go.
+    pub fn a_sync_ends_between_a_commit_and_its_letting_go(state: &State) -> bool {
+        let system = &state.system;
+        system.durable == system.committed && system.processes.iter().any(|process| process.phase == Phase::Appended)
+    }
+
+    /// A sync returned to find what it noted made durable by another's.
+    pub fn a_sync_is_answered_by_another(state: &State) -> bool {
+        state.ghost.answered
     }
 
     /// Two vouching records were appended.
@@ -403,12 +594,12 @@ mod tests {
     use super::{Idle, Protocol, holds};
     use crate::explore::{Check, Finding};
 
-    const RUN: Idle = Idle { protocol: Protocol::DESIGN, commits: 3, aborts: 1, looks: None };
+    const RUN: Idle = Idle { protocol: Protocol::DESIGN, commits: 3, aborts: 1, recoveries: 1, gives_up: false };
 
     fn check(model: &Idle) -> Check<'_, Idle> {
         Check::new(model)
             .may_end(|_| true)
-            .limit(20_000_000)
+            .limit(60_000_000)
             .always("what a reader takes as synced is", move |state| {
                 holds::what_a_reader_takes_as_synced_is(model, state)
             })
@@ -420,11 +611,19 @@ mod tests {
                 "no record vouches for what the one before it did",
                 holds::no_record_vouches_for_what_the_one_before_did,
             )
+            .always(
+                "a process takes the lock to vouch once a round at most",
+                holds::a_process_takes_the_lock_to_vouch_once_a_round_at_most,
+            )
+            .step(
+                "a sync waits only behind a vouch or a hold not marked",
+                holds::a_sync_waits_only_behind_a_vouch_or_a_hold_not_marked,
+            )
             .ends("every commit durable is vouched for", holds::every_commit_durable_is_vouched_for)
     }
 
-    fn broken(protocol: Protocol, looks: Option<u8>) -> (&'static str, usize) {
-        let model = Idle { protocol, looks, ..RUN };
+    fn broken(protocol: Protocol) -> (&'static str, usize) {
+        let model = Idle { protocol, ..RUN };
         let report = check(&model).run();
         let Finding::Broken { property, trace } = &report.finding else { panic!("{report}") };
         (property, trace.steps.len())
@@ -434,70 +633,110 @@ mod tests {
     fn an_idle_writer_vouches_for_every_commit_once_and_a_reader_takes_nothing_unsynced() {
         let report = check(&RUN)
             .sometimes("a try found the lock held", holds::a_try_found_the_lock_held)
+            .sometimes("a sync waits for a vouch", holds::a_sync_waits_for_a_vouch)
+            .sometimes("a sync waits behind a write", holds::a_sync_waits_behind_a_write)
+            .sometimes(
+                "a sync reads a word the holder has not marked",
+                holds::a_sync_reads_a_word_the_holder_has_not_marked,
+            )
+            .sometimes(
+                "a sync ends between a commit and its letting go",
+                holds::a_sync_ends_between_a_commit_and_its_letting_go,
+            )
+            .sometimes("a sync is answered by another", holds::a_sync_is_answered_by_another)
             .sometimes("two vouching records", holds::two_vouching_records)
             .run();
         report.assert_holds();
         eprintln!("idle: design: {} states, depth {}", report.states, report.depth);
     }
 
-    /// One size up, where one process may be left the record by more syncs than at three commits.
+    /// One size up.
     #[test]
-    fn an_idle_writer_vouches_for_every_commit_once_at_four_commits_and_two_aborts() {
-        let model = Idle { commits: 4, aborts: 2, ..RUN };
+    fn an_idle_writer_vouches_for_every_commit_once_at_four_commits_two_aborts_and_two_recoveries() {
+        let model = Idle { commits: 4, aborts: 2, recoveries: 2, ..RUN };
         let report = check(&model).run();
         report.assert_holds();
         eprintln!("idle: design at four commits: {} states, depth {}", report.states, report.depth);
     }
 
+    /// A wait that gives up by the clock costs freshness, and nothing a reader takes: the record may be left
+    /// unappended, and every other property holds.
+    #[test]
+    fn a_wait_that_gives_up_leaves_a_commit_unvouched_and_nothing_unsynced_taken() {
+        let model = Idle { gives_up: true, ..RUN };
+        let report = check(&model).run();
+        let Finding::Broken { property, trace } = &report.finding else { panic!("{report}") };
+        assert_eq!(*property, "every commit durable is vouched for");
+        eprintln!("idle: a wait that gives up leaves a commit unvouched, in {} steps", trace.steps.len());
+        let report = Check::new(&model)
+            .may_end(|_| true)
+            .limit(60_000_000)
+            .always("what a reader takes as synced is", |state| holds::what_a_reader_takes_as_synced_is(&model, state))
+            .always(
+                "a vouching record carries every commit before it",
+                holds::a_vouching_record_carries_every_commit_before_it,
+            )
+            .always(
+                "no record vouches for what the one before it did",
+                holds::no_record_vouches_for_what_the_one_before_did,
+            )
+            .run();
+        report.assert_holds();
+    }
+
     #[test]
     fn without_vouching_an_idle_writer_leaves_its_commits_unvouched() {
-        let (property, steps) = broken(Protocol { vouched_once_idle: false, ..Protocol::DESIGN }, RUN.looks);
+        let (property, steps) = broken(Protocol { vouched_once_idle: false, ..Protocol::DESIGN });
         assert_eq!(property, "every commit durable is vouched for");
         eprintln!("idle: broken without vouching, in {steps} steps");
     }
 
     #[test]
     fn a_record_appended_before_every_commit_is_durable_carries_less_than_the_commits_before_it() {
-        let (property, steps) = broken(Protocol { once_every_commit_is_durable: false, ..Protocol::DESIGN }, RUN.looks);
+        let (property, steps) = broken(Protocol { once_every_commit_is_durable: false, ..Protocol::DESIGN });
         assert_eq!(property, "a vouching record carries every commit before it");
         eprintln!("idle: broken appending before every commit is durable, in {steps} steps");
     }
 
     #[test]
     fn appended_where_a_record_vouches_already_syncs_ending_together_append_one_each() {
-        let (property, steps) = broken(Protocol { only_where_none_vouches: false, ..Protocol::DESIGN }, RUN.looks);
+        let (property, steps) = broken(Protocol { only_where_none_vouches: false, ..Protocol::DESIGN });
         assert_eq!(property, "no record vouches for what the one before it did");
         eprintln!("idle: broken appending where one vouches, in {steps} steps");
     }
 
     #[test]
     fn a_reader_that_takes_the_record_for_itself_takes_bytes_not_synced() {
-        let (property, steps) =
-            broken(Protocol { taken_for_the_commits_before_it: false, ..Protocol::DESIGN }, RUN.looks);
+        let (property, steps) = broken(Protocol { taken_for_the_commits_before_it: false, ..Protocol::DESIGN });
         assert_eq!(property, "what a reader takes as synced is");
         eprintln!("idle: broken taking the record for itself, in {steps} steps");
     }
 
     #[test]
-    fn a_holder_that_does_not_look_again_leaves_a_sync_that_found_it_held_unvouched() {
-        let (property, steps) = broken(Protocol { looked_at_again_once_let_go: false, ..Protocol::DESIGN }, RUN.looks);
+    fn a_vouch_that_marks_after_its_look_leaves_a_sync_that_read_the_word_before_unvouched() {
+        let (property, steps) = broken(Protocol { marked_before_the_look: false, ..Protocol::DESIGN });
         assert_eq!(property, "every commit durable is vouched for");
-        eprintln!("idle: broken not looking again once let go, in {steps} steps");
+        eprintln!("idle: broken marking after the look, in {steps} steps");
     }
 
     #[test]
-    fn a_process_that_vouches_and_looks_no_more_leaves_a_sync_that_ended_meanwhile_unvouched() {
-        let (property, steps) = broken(Protocol::DESIGN, Some(0));
-        assert_eq!(property, "every commit durable is vouched for");
-        eprintln!("idle: broken looking no more after a hold to vouch, in {steps} steps");
+    fn a_recovery_that_does_not_mark_has_a_sync_wait_behind_it() {
+        let (property, steps) = broken(Protocol { marked_by_every_taker: false, ..Protocol::DESIGN });
+        assert_eq!(property, "a sync waits only behind a vouch or a hold not marked");
+        eprintln!("idle: broken with a recovery that does not mark, in {steps} steps");
     }
 
-    /// Found by the design run when it counted one look: a process vouched, looked again and took the lock again, a
-    /// sync found it held, and it let go with no look left.
     #[test]
-    fn a_process_that_looks_again_a_counted_number_of_times_leaves_the_sync_after_the_last_unvouched() {
-        let (property, steps) = broken(Protocol::DESIGN, Some(1));
+    fn a_sync_that_leaves_the_record_to_a_vouch_leaves_it_unvouched() {
+        let (property, steps) = broken(Protocol { waited_for_where_a_vouch_holds: false, ..Protocol::DESIGN });
         assert_eq!(property, "every commit durable is vouched for");
-        eprintln!("idle: broken counting one look, in {steps} steps");
+        eprintln!("idle: broken not waiting for a vouch, in {steps} steps");
+    }
+
+    #[test]
+    fn a_hold_let_go_of_with_no_look_leaves_a_sync_that_found_it_held_unvouched() {
+        let (property, steps) = broken(Protocol { looked_at_once_after_any_other_hold: false, ..Protocol::DESIGN });
+        assert_eq!(property, "every commit durable is vouched for");
+        eprintln!("idle: broken not looking after a hold, in {steps} steps");
     }
 }
