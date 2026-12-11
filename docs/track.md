@@ -771,6 +771,35 @@ touched, not when it shrinks. The first commit to meet a leaf that deletes left 
 either rule: 62 and 54 of the first 1,000 commits on a tree just halved at keys of 16 and 64 bytes, and 100 and 58
 of 1,000 on keys not met yet. That is not W8's doing, but a step timed after a large delete pays it.
 
+### W9 to W11. What a commit asks of a file's length
+
+Writer: the kernel's. Found 2026-12-11 by the count #380 was owed, taken as a test since the measuring program
+does not end on a desk (`crates/sys/tests/counted.rs`, #388).
+
+**What was read.** A commit that changes one row of a tree of 2,000 asks two files their length, where none was
+written before the run. No write asks, which is what #380 says. The two are the kernel's: `Store::measure` as a
+write opens (`commit.rs`, `ready`), and `Journal::append` asking its segment's length for room. A commit that
+grows the data file asks twice more: `Store::room_for` asks before it grows, and the file that grows asks again.
+A commit that changes every fifth row asks the same two: a commit's asks do not rise with its writes.
+
+The rest as read: one row is two or three writes of 16,574 bytes, four pages and a record of 190. Every fifth row
+is three or four writes of 288,032 bytes, where ten or more was written: 70 pages that lie one after another go
+out in one.
+
+Three pieces, in this order, each with the figure #388's test is changed to hold after it:
+
+- **W9. A grow is handed the length `room_for` read.** Bookkeeping, in sys and the store: the length is asked
+  once, and held equal to an ask in a build with checks. After it: two asks a commit, and three where it grows
+  the data file, from four.
+- **W10. A segment's length is known once it is opened or readied, and kept.** Only the holder of the writer lock
+  appends, and nobody changes a segment's length but by readying it; that a mend or a recovery that cuts a segment
+  is no exception is checked before it is written. Held equal to an ask in a build with checks. After it: one ask
+  a commit, and two where it grows.
+- **W11. A write opens without measuring the data file.** A protocol piece: another process may have cut or grown
+  the file while it held the lock. It needs a word of the lock file that says the file's room, or who held the
+  lock last, and its model comes before its code. After it: no ask for a commit that does not grow, and none for
+  one that grows the file itself.
+
 ## The read path
 
 After #251 a point read in a snapshot is about 9.6 µs (LMDB 1.1), a snapshot around each read 87 µs (LMDB 2.1), a
