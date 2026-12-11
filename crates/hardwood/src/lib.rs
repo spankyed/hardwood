@@ -29,7 +29,7 @@
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::HashMap;
 use std::fmt;
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
@@ -286,6 +286,37 @@ fn scan(
     }
 }
 
+fn get_with<T>(
+    db: &mut Tree<Handle>,
+    at: At,
+    tree: &[u8],
+    key: &[u8],
+    with: impl FnOnce(&[u8]) -> T,
+) -> Result<Option<T>, Error> {
+    named(tree)?;
+    Ok(db.get_with(at, tree, key, with)?)
+}
+
+fn scan_with<B>(
+    db: &mut Tree<Handle>,
+    at: At,
+    tree: &[u8],
+    range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+    reverse: bool,
+    mut each: impl FnMut(&[u8], &[u8]) -> ControlFlow<B>,
+) -> Result<Option<B>, Error> {
+    named(tree)?;
+    let mut broke = None;
+    db.scan_with(at, tree, range, reverse, &mut |key, value| match each(key, value) {
+        ControlFlow::Continue(()) => true,
+        ControlFlow::Break(with) => {
+            broke = Some(with);
+            false
+        }
+    })?;
+    Ok(broke)
+}
+
 fn count_in(
     db: &mut Tree<Handle>,
     at: At,
@@ -458,6 +489,31 @@ impl Tx<'_> {
         limit: usize,
     ) -> Result<Vec<Row>, Error> {
         scan(self.tree, At::Writing, tree, range, reverse, limit)
+    }
+
+    /// [`Tx::get`], with what is under `key` given to `with` as it lies and not copied out: as [`Snap::get_with`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn get_with<T>(&mut self, tree: &[u8], key: &[u8], with: impl FnOnce(&[u8]) -> T) -> Result<Option<T>, Error> {
+        get_with(self.tree, At::Writing, tree, key, with)
+    }
+
+    /// [`Tx::scan`], with each row given to `each` as it lies and not copied out, until `each` breaks: as
+    /// [`Snap::scan_with`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Tx::put`].
+    pub fn scan_with<B>(
+        &mut self,
+        tree: &[u8],
+        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+        reverse: bool,
+        each: impl FnMut(&[u8], &[u8]) -> ControlFlow<B>,
+    ) -> Result<Option<B>, Error> {
+        scan_with(self.tree, At::Writing, tree, range, reverse, each)
     }
 
     /// The commit that made `tree`, as the write has it, if it is there: what an index is known by (`docs/design.md`, The
@@ -645,6 +701,36 @@ impl Snap<'_> {
         limit: usize,
     ) -> Result<Vec<Row>, Error> {
         scan(self.tree, self.at, tree, range, reverse, limit)
+    }
+
+    /// What is under `key` in `tree`, given to `with` where it lies, and what `with` answers of it: none, and `with`
+    /// not called, if the key is not there. The bytes are the value's for the length of the call and no longer.
+    /// Nothing is copied out for a value that lies in its leaf; one that lies in pages of its own is put together
+    /// once, for the call.
+    ///
+    /// # Errors
+    ///
+    /// As [`Snap::get`].
+    pub fn get_with<T>(&mut self, tree: &[u8], key: &[u8], with: impl FnOnce(&[u8]) -> T) -> Result<Option<T>, Error> {
+        get_with(self.tree, self.at, tree, key, with)
+    }
+
+    /// The rows of `tree` in `range`, in order or the reverse, each given to `each` where it lies, its key and what
+    /// is under it, until `each` breaks or there are no more: what it broke with, or none. The bytes are the row's
+    /// for the length of the call and no longer. Nothing is copied out for a row that lies in its leaf; a value
+    /// that lies in pages of its own is put together once, for the call.
+    ///
+    /// # Errors
+    ///
+    /// As [`Snap::get`].
+    pub fn scan_with<B>(
+        &mut self,
+        tree: &[u8],
+        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+        reverse: bool,
+        each: impl FnMut(&[u8], &[u8]) -> ControlFlow<B>,
+    ) -> Result<Option<B>, Error> {
+        scan_with(self.tree, self.at, tree, range, reverse, each)
     }
 
     /// The commit that made `tree`, if it is there: what an index is known by. As [`Tx::made`].

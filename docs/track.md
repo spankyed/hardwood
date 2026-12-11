@@ -771,6 +771,36 @@ touched, not when it shrinks. The first commit to meet a leaf that deletes left 
 either rule: 62 and 54 of the first 1,000 commits on a tree just halved at keys of 16 and 64 bytes, and 100 and 58
 of 1,000 on keys not met yet. That is not W8's doing, but a step timed after a large delete pays it.
 
+### W9 to W11. What a commit asks of a file's length
+
+Writer: the kernel's. Found 2026-12-11 by the count #380 was owed, taken as a test since the measuring program
+does not end on a desk (`crates/sys/tests/counted.rs`, #388).
+
+**What was read.** A commit that changes one row of a tree of 2,000 asks two files their length, where none was
+written before the run. No write asks, which is what #380 says. The two are the kernel's: `Store::measure` as a
+write opens (`commit.rs`, `ready`), and `Journal::append` asking its segment's length for room. A commit that
+grows the data file asks twice more: `Store::room_for` asks before it grows, and the file that grows asks again.
+A commit that changes every fifth row asks the same two: a commit's asks do not rise with its writes.
+On Windows a commit asks five: its few reads are of what no map covers there, and each copy asks, which is a piece of its own after these.
+
+The rest as read: one row is two or three writes of 16,574 bytes, four pages and a record of 190. Every fifth row
+is three or four writes of 288,032 bytes, where ten or more was written: 70 pages that lie one after another go
+out in one.
+
+Three pieces, in this order, each with the figure #388's test is changed to hold after it:
+
+- **W9. A grow is handed the length `room_for` read.** Bookkeeping, in sys and the store: the length is asked
+  once, and held equal to an ask in a build with checks. After it: two asks a commit, and three where it grows
+  the data file, from four.
+- **W10. A segment's length is known once it is opened or readied, and kept.** Only the holder of the writer lock
+  appends, and nobody changes a segment's length but by readying it; that a mend or a recovery that cuts a segment
+  is no exception is checked before it is written. Held equal to an ask in a build with checks. After it: one ask
+  a commit, and two where it grows.
+- **W11. A write opens without measuring the data file.** A protocol piece: another process may have cut or grown
+  the file while it held the lock. It needs a word of the lock file that says the file's room, or who held the
+  lock last, and its model comes before its code. After it: no ask for a commit that does not grow, and none for
+  one that grows the file itself.
+
 ## The read path
 
 After #251 a point read in a snapshot is about 9.6 µs (LMDB 1.1), a snapshot around each read 87 µs (LMDB 2.1), a
@@ -921,8 +951,6 @@ code.
     root's count, the row past its last then asked of a leaf, and of a branch that has no entry it is under.
   - **What is left of a scan's row:** the key and the value copied out, which `scan` answers. R9 and E3 give
     them to a closure where they lie.
-- **R9.** The door's scan gives each row to a closure, or fills one buffer: plan.md already owes reads by
-  closure. This changes the door, so its exemplars change with it.
 - **R11.** A reader keeps its branches apart from its leaves. Counted for the floor table on #365's head,
   a get inside a snapshot over a million rows copied 1.78 pages out of the file where its leaf is one (keys
   drawn at random; 2.06 on keys a fixed stride apart): a reader kept 256 pages in the order they came, and the
@@ -971,6 +999,221 @@ code.
     begin's two loads of the number, the slot holds the earlier commit and the snapshot is of the later. Eight
     mutants planted by hand, each caught, the second load's among them. What the model holds is not that line
     but that it is enough, and that without it a page is used again under a reader (`reclaim.rs`, #373).
+- **R9.** The door's scan gives each row to a closure, or fills one buffer: plan.md already owes reads by
+  closure. This changes the door, so its exemplars change with it.
+  - **Written before it was built:** E3's count below, no allocation for a row that lies in its leaf and one for
+    a value in pages of its own; and the floor table's time, a scan under LMDB's by closure.
+  - **Read, the counts** (`crates/measure/tests/walks.rs`): 2,000 gets by closure, half of keys that are there,
+    ask the allocator nothing, where each get that finds a row asked once. A scan of 10,000 rows by closure asks
+    once, for the buffer each key is put together in, where `scan` asks 20,017 times. A value in pages of its
+    own asks once, where it asked twice: the list of its one run is not made. One with a head still asks three
+    times, for its head's page, its runs and itself.
+  - **The time** beside LMDB is owed, quiet, against "under LMDB's".
+  - **Built** on `kernel/reads-by-closure`, over R8: the kernel's `Db::get_with` and `Db::scan_with`, with `get`
+    and `scan` over them, and the door's `get_with` and `scan_with` on `Snap` and `Tx`. Two exemplars read by
+    closure: the backup of `restore_while_open.rs`, and the document lengths of `text_index.rs`, four bytes of
+    each record. 15 mutants planted by hand, 14 caught; the one left is said in plan.md's row.
+- **R14.** A row of a walk in place. With R8 and R9 a scan turns no page into rows and asks the allocator once,
+  and a row still costs 33 ns where LMDB's cursor steps in 10: the scan beside LMDB read 1.64 times LMDB's
+  against the 1.2 predicted (The floor, the reads timed together). Sampled, a row is the walk's own loop 42%,
+  the cell read 27%, and the key built again from the leaf's prefix and the cell's part 18%.
+  - **Written before it was built:** of a key, a walk copies its leaf's prefix once for the leaf and what the
+    key's cell has after it for the row: in the index beside LMDB, 8 bytes a row where it copied 32. A row by
+    closure 17 ns at the least of rounds, from 33; the scan beside LMDB, which copies each row out on both, 7.0
+    ms from 8.64 against 5.26: 1.33 times. Both times are from changes tried on a copy first, so they are
+    expectations of the piece and not of a guess.
+  - **What was tried, and what it said** (a row by closure, the least of rounds, loaded): the head 33.0 to 33.6
+    ns; the prefix written once a leaf 28.4 to 29.2; with that, the cell read without being held to its limits
+    again 13.8 to 14.1; every check kept and the reader of a cell forced inline 16.0 to 17.8; the reader marked
+    inline and not forced 27.5 to 31.8, which is the head's: the compiler does not inline it for the asking. So
+    what a row paid was a cell of a hundred bytes written to memory by the call and read back, not the checks,
+    and no reader that checks less is needed.
+  - **Built** on `kernel/a-row-of-a-walk`, over R9: `walk_on_page` writes a leaf's prefix once and cuts the key
+    back to it for each row; `Leaf::cell` is inlined where it is called, its checks as they were;
+    `Db::key_bytes_copied` counts what walks copy for their keys.
+  - **Read, the count** (`crates/kernel/tests/in_place.rs`): 4,000 keys of 48 bytes that share 43, walked
+    forward and backward, copy no more than five bytes a row and a key a page read, where they copied 192,000; a
+    walk that gives one row copies its key's 48 bytes whatever its leaf's prefix is; one that gives the row
+    after it too copies 49 to 53 where both lie in one leaf. Six mutants planted by hand, each caught: the
+    prefix written every row, the key not cut back, cut back a byte short, not cleared at a leaf, and each half
+    of the count left out.
+  - **The time, against what was written** (R14 over R11, R12, R8 and R9 merged in a copy never pushed, 200
+    rounds beside LMDB, load 10 to 15): a scan of 100,000 rows copied out **6.95 ms against 5.00**, 1.39 of
+    LMDB's, where 7.0 ms was written and 8.64 was read before; a row by closure **16.5 ns** at the least of
+    rounds, where 17 was written. The time is as written; the ratio is 1.39 and not 1.33 because LMDB read 5.00
+    this time and 5.26 the last.
+  - **What is left of a scan's row.** By closure, 16.5 ns against the cursor's 9.8. Copied out, 69.5 ns against
+    50.0: the walk is 6.8 of that 19.5, and both make the same two copies into the same kind of list, so some 12
+    ns a row is not yet accounted for. It is to be split by samples of the two side by side before anything is
+    changed for it.
+- **R13.** A leaf searched by parts. With R11 a get copies one page, its leaf, where the leaf is not among the
+  pages kept, and that copy is what is left over LMDB's: with every leaf kept, on a copy, a get read 1.40 µs
+  where the head read 1.69 and LMDB 1.35 to 1.4 (The floor, the reads timed together). The design's first answer,
+  the leaf's bytes read into a page already allocated, was tried there too and bought nothing: what a get pays is
+  the four thousand bytes brought through memory, not the allocation.
+  - **Written before it was built:** a get of a leaf that is believed and not kept copies the leaf's first 256
+    bytes, 64 bytes at each cell its search looks at and the cell it finds: under 700 bytes of a page of 4,096
+    where a leaf has some thirty rows, in seven or eight copies. A get inside a snapshot **1.50 µs** at the least
+    of rounds, from 1.69, against LMDB's 1.35 to 1.4: the 0.29 the whole copy costs, less what seven guarded
+    copies cost over one. A leaf read by parts and read again before another is costs a whole read the second
+    time, so a get of one key again and again is not slower than it was after its second.
+  - **Built** on `kernel/a-leaf-searched-by-parts`, over R14. The store gives a part of a page through the
+    copy's guard (`Store::part`), says whether what a page begins with is what its parent names
+    (`Store::begins_as`) and counts the bytes it copies out of the file (`Store::bytes_copied`). The format says
+    where a leaf's head ends, where a cell begins and how far its key and the whole of it go from its first five
+    bytes (`Leaf::head`, `begins`, `extent`), and reads a cell's key alone (`Leaf::key`) by the reading
+    `Leaf::cell` begins with. `Db::get_in_parts` is tried at a leaf by a tree told to (`read_leaves_in_parts`,
+    which only `Hold::read`'s reader is), where the leaf is held to its structure, is not kept and was not the
+    leaf last read by parts; anywhere else, and where what the page begins with is not its parent's, the get
+    goes on as it did. design.md's Reads, a Decisions row and `cost.leaf-read-by-parts` say it.
+  - **Read, the count** (`crates/kernel/tests/by_parts.rs`, 48,000 gets of each of two trees by a reader that
+    holds its commit): a first pass in key order copies whole pages and nothing else, a leaf not yet held being
+    never read by parts; a pass from leaf to leaf then copies **396 bytes a get** where a leaf has some thirty
+    rows, and 1,235 where it has three hundred and its slots alone are seven hundred, of a page of 4,096, and
+    under 40 pages whole where it copied one a get. The same leaf got again is read whole and kept, and a third
+    get copies nothing. The hold's own tree copies whole pages. A leaf's page replaced by another leaf's is
+    answered as not the child; a cell that says its key or its value goes past the page is refused, by a length
+    no cell may have and by one a cell may have. In `crates/format`, at every one-byte change of the golden
+    leaf, a cell read from the leaf's head and its extent alone is the cell a whole page gives, a key from its
+    extent the key, and neither with the last of those bytes changed. 27 mutants planted by hand, 26 caught:
+    each gate left out (told to, held to its structure, the leaf last read by parts, kept, the note of the last,
+    what the page begins with), each copy left out or not held to the page's length, each count, the store's
+    part read from the page's start, given by a poisoned store, past its page, or cut off and not answered as
+    damage, and eight of the format's readers. The one left is the fill of the reader's bytes before a read,
+    which a build with checks makes and nothing reads unless a copy is missing.
+  - **The time, against what was written** (R13 over R11, R12, R8, R9 and R14 merged in a copy never pushed,
+    load 9 to 12). A get inside a snapshot, R13 switched off and on in one sitting: **1.07 µs at the least of
+    rounds against 1.36**, 1.22 against 1.56 at the median, 1.29 against 1.59 at the mean. Beside LMDB, 200
+    rounds: **1.5 µs against 1.3**, 1.13 of LMDB's, where 1.9 against 1.3 was read before; a get with a snapshot
+    of its own 1.7 against 2.3, 0.72, where 0.88 was read. 1.50 was written for the mean and 1.29 was read: the
+    whole of the 0.29 the leaf's copy cost came off, where a third of it was expected to stay as the cost of
+    seven copies over one. The copies of parts do not show in the time.
+  - **What is left of a get.** 0.2 µs over LMDB's inside a snapshot, in a run where LMDB's median was 1.3 and
+    the door's 1.5. The door's get goes through the catalog's leaf and three levels where LMDB's goes through
+    three pages, and copies a leaf's parts where LMDB compares in the map. It is to be split by samples before
+    anything is changed for it. A reader that holds no slot still copies a leaf whole.
+- **R15.** An entry of a branch read where its search is. Sampled with R13 (12 seconds of gets, 1.22 µs at the
+  median), a get by parts is: the search of its two branches a third, `Branch::entry` 19% of the whole by
+  itself; the leaf by parts a third, `Leaf::open` 7% of the whole; keys compared 12%; the pages found among what
+  is kept 16%. `Branch::entry` is called and not inlined, as `Leaf::cell` was before R14, and what it answers,
+  an entry of a separator and a child, goes through memory at every probe of a search.
+  - **Written before it was built:** no count moves: the same bytes are read and the same checks made. A get
+    inside a snapshot **0.93 µs at the least of rounds, from 1.09**, and beside LMDB about 1.35 µs against 1.3,
+    from 1.5. Both are from the change tried on a copy first.
+  - **What was tried, and what it said** (a get by parts, the least of four rounds in turns and the least of
+    their medians, load 9 to 12): the head 1.089 and 1.187 µs; `Branch::entry` forced inline 0.921 to 0.925 and
+    1.025 to 1.089; the leaf opened once a get, where the search opens it some twenty times, 1.209 and 1.340
+    with a helper that answers the kernel's error, and with both changes 0.948 and 1.049 against 0.921 and 1.025
+    for the first alone. So opening the leaf again costs nothing, the samples in it being waits for the bytes
+    just copied, and it is left as it is.
+  - **Built** on `kernel/an-entry-of-a-search`, over R13: `Branch::entry` is inlined where it is called, its
+    checks as they were. No test can hold it, since nothing a test reads moves; what holds a get's counts is
+    R11's, R9's and R13's tests.
+  - **The time, against what was written** (R15 over the six read pieces merged in a copy never pushed, 200
+    rounds beside LMDB, load 7 to 10): a get inside a snapshot **1.3 µs against 1.3, 0.99 of LMDB's: it holds**,
+    where about 1.35 was written and 1.5 was read before; a get with a snapshot of its own 1.5 against 2.3,
+    0.63; a count 11.8 µs against 969; a scan 6.50 ms against 5.20, 1.25, which this does not change. So of
+    `speed.reads-no-slower` three rows hold with the read pieces built, and the scan is what keeps its record
+    from being taken.
+- **R16.** A walk's leaf in the reader's bytes, and a row that lies whole given as it is. With R14 a row of a
+  scan by closure is 14.2 ns at the least of rounds against the 9.8 of LMDB's cursor, and a scan copied out
+  1.25 of LMDB's. Sampled and read in the machine's own instructions, a row is: the cell written whole to the
+  stack every row, because the walk hands a reference to what a key has elsewhere to the reader of it, which
+  almost no row has; and, a leaf, a page asked of the allocator, zeroed, copied into, put among what is kept
+  and another pushed out and freed, some 2 ns a row by closure and more where the scan's own rows are being
+  allocated between, the new page being memory not yet touched.
+  - **Written before it was built:** a walk by a reader that holds its commit, of a leaf it has held whole and
+    does not keep, reads no page to be kept and asks the allocator for none, where it read one a leaf: the
+    leaf's bytes are copied once, into bytes the reader has. What the reader keeps is what it kept before the
+    walk, where a walk of more leaves than are kept pushed every one out. A row by closure **10.7 ns** at the
+    least of rounds, from 14.2: 12.1 with the row given as it is alone. A scan copied out, timed without its
+    list dropped, 53 ns a row at the least and 56 at the median, where the copies alone are 35 and 38: beside
+    LMDB about **5.7 ms against 5.2, 1.1 of LMDB's**, from 6.50. Both are from the changes tried on a copy
+    first.
+  - **Built** on `kernel/a-walk-s-leaf-in-the-reader-s-bytes`, over R15. `Db::walk_in_parts` is tried at a leaf
+    by a tree told to read leaves in parts, where the leaf is held to its structure and is not kept: the page
+    is copied whole into the bytes a get by parts uses, what it begins with is held to its parent as there, and
+    the leaf is walked from them. Unlike a get's, a walk's leaf read so is read so again the next time: nothing
+    is kept for a walk. `walk_leaf` gives a row that lies whole in its leaf to the closure as it is, and
+    `row_elsewhere`, which is not inlined, reads a key or a value that goes on in pages of its own.
+    design.md's Reads and a Decisions row say it.
+  - **Read, the count.** `crates/kernel/tests/by_parts.rs`: a tree of 676 pages walked a second time by a
+    reader that holds its commit reads 8 pages to be kept, then none, where it read 676, and copies each leaf it
+    does not keep whole and once; a first walk reads every page whole, to be summed and held; a get's leaf kept
+    before a walk of every leaf is kept after it; a walk stopped after three rows is given no fourth and copies
+    one leaf or two; the hold's own tree walks as it did; a leaf's page replaced, or a cell that says it goes
+    past the page, is refused to a walk as to a get. `crates/measure/tests/walks.rs`: a walk of 100,000 rows,
+    some four hundred leaves where a reader keeps 256, asks the allocator once where it asked once a leaf, and
+    1,000 gets from leaf to leaf of that tree ask for nothing. 14 mutants planted by hand, each caught, the
+    last by a case added for it: each of the three gates left out, the header not held or the leaf passed
+    over, the reader's bytes not put back or not made a page long, no leaf walked so, a walk stopped going on,
+    and five of the row given as it is and of the one that goes on elsewhere.
+  - **The time, against what was written** (R16 over the seven read pieces merged in a copy never pushed, load
+    6 to 10). A row by closure **10.8 ns at the least of rounds**, 11.1 at the median, where 10.7 was written
+    and 14.2 was read before. Beside LMDB, 200 rounds: a scan copied out **6.16 ms against 5.22, 1.18 of
+    LMDB's**, where 5.7 ms was written and 6.50 was read before; a get inside a snapshot 1.4 µs against 1.4
+    (0.98), with its own snapshot 1.6 against 2.4 (0.65), a count 13.2 µs against 987.
+  - **Why the scan's time missed.** The row by closure is as written. The scan copied out was written from the
+    door timed alone, 56 ns a row at the median, and set against LMDB's time in the measuring program, where
+    the two take turns and each reads some 5 ns a row more than alone. Timed in one program in turns, the least
+    of rounds and the median: the door 53.5 and 56.4 ns a row, LMDB 44.8 and 47.7. So the door is 8.7 ns a row
+    over LMDB's in both places, and the error was setting a time taken alone beside one taken in turns.
+  - **What is left of a scan's row**, from the two timed in one program: 8.7 ns copied out, of which the walk
+    is 2.2 (10.8 against the cursor's 8.6 there). Of the other 6.5, which is the same two copies and the same
+    list on both: 3.3 is read on the copies alone, where a key copied right after its last eight bytes were
+    written waits for that write, and a key copied where it has lain does not; the door writes each key's end
+    into the bytes the key is given from, and LMDB gives a key where it lies in the map. Some 3 ns is not
+    found. **Corrected the same day, by the piece after:** that 3.3 ns is not what the scan pays over LMDB's.
+    The walk that reads a cell as two parts still writes each key's end right before the key is copied, and
+    its copies of a row cost the door what they cost LMDB. What the scan paid was in the walk, the cell put
+    together on the stack every row and read back: R17, whose record has the readings.
+- **R17.** A cell that lies whole in its leaf read as its key's part and its value. The 3.3 ns R16's record
+  laid to a key copied after a write is not what the scan paid over LMDB's: with this piece the walk still
+  writes each key's end right before the key is copied, and the copies of a row cost the door what they cost
+  LMDB (below). The copies alone still read 2.5 ns apart with that write and without it; what that is in a
+  scan is not found, and it is not a gap to LMDB. What the door's scan paid over LMDB's was found in the
+  walk's own instructions, sampled while the scan copies rows out: 14 ns a row where a row by closure is 10.8
+  in all, at the place where the cell `Leaf::cell` answers is put together. A cell is two parts, each with
+  what it has here and where the rest lies if it goes on elsewhere, a hundred bytes, and R16's walk still
+  builds it on the stack every row to hand it to the reader of a row that goes on elsewhere, reading back with
+  loads wider than the writes that made it, which wait.
+  - **Written before it was built:** no count moves: the same bytes of a leaf are read and the same checks
+    made. A row by closure **6.7 ns at the least of rounds, from 10.8**, where LMDB's cursor steps in 8.6 in
+    the same program; a scan copied out 43.4 ns a row at the least and 48.2 at the median, where LMDB's reads
+    45.8 and 50.7 in turns with it: beside LMDB in the measuring program **about 5.2 ms against 5.2**, from
+    6.16. All from the change tried on a copy first, both timed in one program in turns this time.
+  - **Built** on `kernel/a-cell-that-lies-whole`, over R16. `Leaf::cell_here` answers, for a cell neither of
+    whose parts goes on elsewhere, the key's part and the value as `Leaf::cell` gives them, holding the cell to
+    what `Leaf::cell` holds it to: its place, the five bytes it begins with, the flags, the most a key and a
+    value may have here, and the page's end. For a cell that says it goes on it answers none, having held the
+    five bytes, and the cell is then read whole. `walk_leaf` reads each row so and gives it; `row_elsewhere`,
+    not inlined, reads the rare other with `Leaf::cell` as before. No design changes: the same bytes are read
+    and the same things refused.
+  - **Read, the count.** No count moves, so what holds the piece is that the new reader answers as the old.
+    `crates/format/src/leaf.rs`, `a_cell_that_lies_whole_is_read_as_its_cell_is`: every byte of the golden leaf
+    made every value it can be, and each cell read both ways: 24,634 times a cell that lies whole is the same
+    two slices where they lie, 24,594 times one that goes on elsewhere is none, 4,489 times a cell is refused
+    for the same reason by both, and 45 times one that says it goes on is none here and refused whole, never
+    for its lengths. `crates/kernel/tests/in_place.rs`: a row whose value lies in pages of its own, walked
+    alone, is given whole and its key's 48 bytes counted. 19 mutants planted by hand, each caught, two by
+    cases added for them: eleven of the reader (a cell past the last, a place among the slots, each flag
+    check, each length, each of the two that say a part goes on, the key or the value read a byte on, the
+    lengths held after the cell is called one that goes on) and eight of the walk (a key or a value elsewhere
+    not read, either row's key not cut back to the prefix or not counted, a row that goes on passed over, a
+    walk stopped at one going on).
+  - **The time, against what was written** (R17 over the seven read pieces merged in a copy never pushed, load
+    10 to 12, another session's build running beside it). A row by closure **6.7 ns at the least of rounds**
+    as written, 6.8 in a second sitting, where LMDB's cursor steps in 8.8 in the same program. A scan copied
+    out in that program 44.8 ns a row at the least against LMDB's 47.4, and 54.2 against 54.7 in the louder
+    sitting: the copies of a row cost the door 38.1 and LMDB 38.6. Beside LMDB in the measuring program, 200
+    rounds, twice: a scan **5.07 ms against 5.31, 0.95 of LMDB's**, and 6.90 against 7.03 (0.98) in the louder
+    run, where 5.2 against 5.2 was written and 6.16 against 5.22 was read before. A get inside a snapshot 1.4 µs
+    against 1.4 (1.00) and 2.0 against 1.9 (1.06); with its own snapshot 1.5 against 2.4 (0.64) and 2.2
+    against 3.3 (0.67); a count 13.0 µs against 1.01 ms and 14.2 against 1.30 ms (0.01).
+  - **What is left.** A scan is under LMDB's. A get inside a snapshot has read 0.99, 0.98, 1.00 and 1.06 of
+    LMDB's in four runs: it is at LMDB's and has no margin, so `speed.reads-no-slower` holds or does not by
+    the run. What a get still pays that LMDB does not, from R15's sample: finding its three kept pages, a
+    sixth of it, and the leaf's parts copied where LMDB compares in the map.
 
 ## The checkpoint
 
@@ -1304,6 +1547,10 @@ R7 to R9 where they come to this, and by a piece after R9 for what they leave: a
 once, with a scan stopped by what the closure answers. Its count, asserted on the simulated system and in the
 door's exemplars: no allocation for a row that lies in its leaf, and one for a value in pages of its own. The
 copying `get` and `scan` stay, written over these.
+
+Built with R9 (2026-12-11), and its count read as written: none for a row in its leaf, one for a value in pages
+of its own that lies in one run. What it leaves: a value with a head asks three times, and a scan's key is
+put together in a buffer where a leaf with no prefix could lend it as it lies.
 
 ### E4. Many sorted keys in one descent
 

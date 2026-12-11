@@ -376,6 +376,85 @@ fn a_count_and_a_sum_read_the_pages_a_range_s_ends_are_in_and_no_page_between() 
     }
 }
 
+/// A walk copies a leaf's prefix once for the leaf, and of each key only what its cell has after it (R14): every key
+/// of this tree begins with the same forty-three bytes and ends in five of its own, so a walk of all of it copies no
+/// more than five bytes a row and a key a page it read, where each row's whole key would be forty-eight a row; and it
+/// copies a byte a row at least, since no two keys of a leaf are the same.
+#[test]
+fn a_walk_copies_a_leaf_s_prefix_once_and_of_each_key_what_its_cell_has_after_it() {
+    const ROWS: u32 = 4_000;
+    let shared = b"what every key of this tree begins with, 43";
+    let key = |n: u32| [shared.as_slice(), format!("{n:05}").as_bytes()].concat();
+    let machine = Machine::new();
+    let mut writer = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    writer
+        .transact(|db| {
+            db.create_tree(b"w", Layout::default())?;
+            (0..ROWS).try_for_each(|n| db.put(b"w", &key(n), &[7; 16]).map(|_| ()))
+        })
+        .expect("it is committed");
+    let mut reader = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+    reader.catch_up().expect("it follows");
+    let whole: Range = (Bound::Unbounded, Bound::Unbounded);
+    for backward in [false, true] {
+        let db = reader.tree();
+        let (bytes, pages) = (db.key_bytes_copied(), db.store().pages_read());
+        let mut next = if backward { ROWS } else { 0 };
+        db.scan_with(At::Newest, b"w", &whole, backward, &mut |found, _| {
+            next -= u32::from(backward);
+            assert_eq!(found, key(next).as_slice());
+            next += u32::from(!backward);
+            true
+        })
+        .expect("it is walked");
+        assert_eq!(next, if backward { 0 } else { ROWS }, "every row was given");
+        let (bytes, pages) = (db.key_bytes_copied() - bytes, db.store().pages_read() - pages);
+        let most = u64::from(ROWS) * 5 + pages * 48;
+        assert!(bytes <= most, "{bytes} bytes copied for {ROWS} keys read from {pages} pages: more than {most}");
+        assert!(bytes >= u64::from(ROWS), "{bytes} bytes copied for {ROWS} keys");
+    }
+    // A walk that gives one row copies its leaf's prefix and what the row's cell has after it: the key's forty-eight
+    // bytes, whatever the prefix is. One that gives the row after it too copies the second's part and no prefix again.
+    let mut together = 0;
+    for n in [0, 1, 1_999, 2_000, ROWS - 2] {
+        for (rows, most) in [(1, 48), (2, 53)] {
+            let db = reader.tree();
+            let bytes = db.key_bytes_copied();
+            let range: Range = (Bound::Included(key(n)), Bound::Included(key(n + rows - 1)));
+            let mut given = 0;
+            db.scan_with(At::Newest, b"w", &range, false, &mut |_, _| {
+                given += 1;
+                true
+            })
+            .expect("it is walked");
+            let bytes = db.key_bytes_copied() - bytes;
+            assert_eq!(given, rows);
+            // Two rows may lie in two leaves, and then each is a key whole.
+            assert!(
+                bytes == 48 * u64::from(rows) || (rows == 2 && (49..=most).contains(&bytes)),
+                "{bytes} bytes copied for {rows} rows from {n}"
+            );
+            together += u32::from(rows == 2 && bytes < 96);
+        }
+    }
+    assert!(together >= 3, "of five pairs of rows, {together} lay in one leaf");
+    // A row whose value lies in pages of its own is read apart from the rows that lie whole (R17), and its key is
+    // counted as theirs are: walked alone, the forty-eight bytes of it.
+    writer.transact(|db| db.put(b"w", &key(2_000), &[9; 3_000]).map(|_| ())).expect("it is committed");
+    reader.catch_up().expect("it follows");
+    let db = reader.tree();
+    let bytes = db.key_bytes_copied();
+    let range: Range = (Bound::Included(key(2_000)), Bound::Included(key(2_000)));
+    let mut given = 0;
+    db.scan_with(At::Newest, b"w", &range, false, &mut |found, value| {
+        assert_eq!((found, value), (key(2_000).as_slice(), [9; 3_000].as_slice()));
+        given += 1;
+        true
+    })
+    .expect("it is walked");
+    assert_eq!((given, db.key_bytes_copied() - bytes), (1, 48), "a row whose value lies elsewhere, walked alone");
+}
+
 /// A tree whose root says it holds a row more than its pages do: planted so by an operation written by hand, the
 /// root of a tree built aside with one added to its count, which nothing holds to the pages under it. The row past
 /// the last is then asked of a page that does not have it, a leaf where the tree is one leaf and a branch where it

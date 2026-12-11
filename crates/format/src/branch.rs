@@ -340,6 +340,11 @@ impl<'p> Branch<'p> {
     /// [`Malformed::Reserved`] if it says what no entry says: a flag there is not, a separator that goes on from
     /// an entry not full of it, a spill of no bytes or in the file's first page, a child that is the file's first
     /// page.
+    #[allow(
+        clippy::inline_always,
+        reason = "a search reads one a probe: called, an entry goes through memory, a seventh of a get's time (R15)"
+    )]
+    #[inline(always)]
     pub fn entry(&self, nth: usize) -> Result<Entry<'p>, Malformed> {
         let page = self.page;
         if nth >= self.len() {

@@ -824,6 +824,14 @@ pub struct Db<F: File> {
     searched: u64,
     /// How many pages have been turned into rows or entries in memory.
     as_rows: u64,
+    /// How many bytes walks have copied to make the keys they gave.
+    key_bytes: u64,
+    /// Whether a get reads a leaf that is believed and not kept by parts ([`Db::read_leaves_in_parts`]).
+    in_parts: bool,
+    /// The bytes the parts of such a leaf are copied into, each where it lies in its page.
+    parts: Bytes,
+    /// The leaf last read by parts: read again before another is, it is read whole and kept.
+    parted: Option<u64>,
     /// What each handle holds: the commit's place among the commits.
     held: BTreeMap<u64, usize>,
     /// How many handles have been given.
@@ -1243,6 +1251,15 @@ impl<F: File> Db<F> {
         Db::over(Access::Shared(store))
     }
 
+    /// Have a get read a leaf by parts where it may (R13): one that was summed whole and held to its structure
+    /// before and is not among the pages kept is not copied whole again, but its header, its prefix and its slots,
+    /// then the cells its search looks at, then the cell found. It is for a reader whose slot holds the commit it
+    /// reads, so that no page of it is given out again while it reads: a page read in parts is copied at several
+    /// moments, and one that changed between them would be read as neither what it was nor what it became.
+    pub fn read_leaves_in_parts(&mut self) {
+        self.in_parts = true;
+    }
+
     fn over(store: Access<F>) -> Db<F> {
         let none = Commit { seq: Seq::NONE, catalog: None, height: 0, space: None };
         Db {
@@ -1252,6 +1269,10 @@ impl<F: File> Db<F> {
             found: (None, Vec::new()),
             searched: 0,
             as_rows: 0,
+            key_bytes: 0,
+            in_parts: false,
+            parts: Vec::new(),
+            parted: None,
             held: BTreeMap::new(),
             handles: 0,
             write: None,
@@ -1448,6 +1469,14 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn pages_as_rows(&self) -> u64 {
         self.as_rows
+    }
+
+    /// How many bytes walks of pages have copied to make the keys they gave, since it was made or opened: a leaf's
+    /// prefix once for the leaf, and of each key what its cell has after that (R14). A key's rest that lies elsewhere
+    /// is not counted.
+    #[must_use]
+    pub fn key_bytes_copied(&self) -> u64 {
+        self.key_bytes
     }
 
     /// Of what [`Db::runs_written`] counts, the space chain's, since it was made or opened: the commits that wrote a
@@ -1853,9 +1882,18 @@ impl<F: File> Db<F> {
         let len = usize::try_from(spill.len).map_err(|_| Malformed::OverLimit)?;
         // A length is what a page says, and memory is not taken on a page's word: the bytes are in the file or
         // they are not.
-        let (runs, _) = self.lying(spill)?;
-        let mut bytes = vec![0; len];
-        self.read_runs(&runs, &mut bytes)?;
+        let mut bytes;
+        if spill.head {
+            let (runs, _) = self.lying(spill)?;
+            bytes = vec![0; len];
+            self.read_runs(&runs, &mut bytes)?;
+        } else {
+            // One run, which its cell names: nothing is asked for but the bytes (as [`Db::lying`] says where it lies).
+            let size = self.store.page_size() as u64;
+            self.store.holds(spill.page, spill.len)?;
+            bytes = vec![0; len];
+            self.read_runs(&[Run { page: spill.page, pages: spill.len.div_ceil(size) }], &mut bytes)?;
+        }
         if Blake3::of(&bytes) == spill.hash { Ok(bytes) } else { Err(Error::NotTheTree(Malformed::Reserved)) }
     }
 }

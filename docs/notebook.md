@@ -20,6 +20,15 @@ whoever writes this up.
 
 ## What was found
 
+- **2026-12-11, the kernel's writer. A wait that synced to a number the durable number was past.** elmdb (issue
+  370): `wait_durable` for a commit of an earlier epoch, once the current epoch had a commit and no sync, answered
+  not yet for as long as it waited. The answer for such a number waits on the newer epoch's first commit, which says
+  where the older epoch ended; the wait synced to the number itself, which compares before the durable number, and so
+  synced nothing. `Hold::sync_to` came in D3b's findings without a rule in the model: `epochs.rs` had syncs only of
+  everything. Its caller now has a sync of its own, to its number, and a liveness check fair to no other sync; the
+  rule is a sync for an earlier epoch's number to the newest epoch's first commit, and without it the caller is never
+  answered (11 steps, then its sync syncs nothing for ever). The kernel's test fails on master. Of three hand
+  mutants, a sync to the newest, `<=` for `<`, and the number itself, each fails a test.
 - **2026-12-11, the kernel's writer. A follower's space was not as its commit said it.** W7's note had a follower
   that stopped at a page of its own commit holding the space as that commit said it, with nothing changed since
   under the writer lock. The lease tests found otherwise at once: the follower had freed (414, 2) itself, a release

@@ -2130,7 +2130,12 @@ impl<S: System> Hold<S> {
                 if let Ok(store) = &store {
                     self.reading = Some((self.attached, Rc::clone(store)));
                 }
-                store.map(Db::shared).and_then(|mut db| db.follow_root_to_read(held, root).map(|seq| (db, seq)))
+                // The reader's slot holds the commit it reads, so it may read a leaf by parts (R13). A tree a reader
+                // left was told so when it was made here.
+                store.map(Db::shared).and_then(|mut db| {
+                    db.read_leaves_in_parts();
+                    db.follow_root_to_read(held, root).map(|seq| (db, seq))
+                })
             }
         };
         match db {
@@ -2359,7 +2364,8 @@ impl<S: System> Hold<S> {
     }
 
     /// [`Hold::sync`] for the commit of `seq`: answered once the durable number has come to it, or to the newest
-    /// commit if `seq` is past that, though commits made since are not durable. A process whose commit a sync in
+    /// commit if `seq` is past that, though commits made since are not durable; for a number of an epoch before the
+    /// newest commit's, once it has come to that epoch's first commit, which answers the number. A process whose commit a sync in
     /// flight noted is answered as that sync returns, and does not make the next for commits made after its own.
     ///
     /// # Errors
@@ -2368,6 +2374,18 @@ impl<S: System> Hold<S> {
     pub fn sync_to(&mut self, seq: Seq) -> Result<Seq, Error> {
         self.refused = None;
         Ok(self.sync_if(true, true, Some(seq))?.expect("a lock waited for is given"))
+    }
+
+    /// The commit a wait for `until` syncs to, the newest being `newest`: `until`, or the newest if it is past it; and,
+    /// for a number of an epoch before the newest's, that epoch's first commit, its epoch commit. A number of an earlier
+    /// epoch is answered by where its epoch ended, believed once the epoch commit after it is durable
+    /// ([`Hold::durable`]); compared, it is before the durable number already, and a wait that synced to it would sync
+    /// nothing and be answered nothing (issue 370, `crates/models/src/epochs.rs`).
+    fn answered_by(until: Seq, newest: Seq) -> Seq {
+        match until.epoch() < newest.epoch() {
+            true => Seq::new(newest.epoch(), 1),
+            false => until.min(newest),
+        }
     }
 
     /// [`Hold::sync`], waiting for the writer lock or not: none, and nothing synced, if it is not waited for and
@@ -2403,7 +2421,7 @@ impl<S: System> Hold<S> {
         }
         let beginning = begin && self.epoch_not_begun();
         let newest = self.lock.committed();
-        let newest = until.map_or(newest, |until| until.min(newest));
+        let newest = until.map_or(newest, |until| Self::answered_by(until, newest));
         if !beginning {
             let took = self.sync_lock(Some(newest))?;
             if took == SyncLock::Enough {
