@@ -315,6 +315,10 @@ of master's run, so a time here is not set beside a time there.
 | A step, W6 | **21.9** (1.3 leaves, 20.5 branches) | **128**, 52.7 | **46.2, 0** | 47.4 in 21.4 | 25.5 |
 | A reply flush, master | 123 (73 leaves, 50 branches) | 410, 224 | 0, 120 | 125 in 31 | 35 |
 | A reply flush, W6 | **51.9** (2.4 leaves, 49.5 branches) | **290**, 124.3 | **118.9, 0** | 124.2 in 32.9 | 37.0 |
+| A flush with the text put whole, master | 2,370 | 7,060, 4,690 | 0, 2,340 | 2,400 in 610 | 610 |
+| A flush with the text put whole, W6 | **1,106** (21.6 leaves, 1,084.7 branches) | **4,721**, 2,374 | **2,323.7, 0** | 2,388 in 599 | 604 |
+| A flush by append, master | 4 leaves | 18, 2 | 0, 2 | 6.1 in 3.2 | 7 |
+| A flush by append, W6 | **1** leaf | 16, 2 | **2, 0** | 6.4 in 3.4 | 7.4 |
 
 W5 holds: 26.5 of a step's 27.9 leaves are taken as their page's bytes. W6 holds: no page is read again for
 `left()`. A page is now copied out of the file once in a commit, 52.7 copies for a step and 124.3 for a flush,
@@ -335,6 +339,11 @@ where a flush copied 224.
 | `reclaim_before` | 0.3 | | 107 | 84 in a durable step |
 | Not under a timer | 24 | | 87 | |
 | **The whole** | **899** | **19.0** | **3,053** | 24.6 µs a page of a flush |
+
+A flush with the text put whole is the same shares at twenty times the pages: 64 ms of tree commit, the pass
+that writes 28.0 of it, `left()` 11.7, the counting build 10.3, the calls that write 4.9, the join 3.7. A flush
+by append is 128 µs under this load, 109 of it the tree's commit: the chain's pages 32, the calls that write 21,
+`reclaim_before` 20, the pass that writes 15; a reply of 240 such flushes is 31.5 ms at the median.
 
 Outside the tree's commit, a step's write appends its record in 105 µs and a flush's in 308. Inside the write
 and before the commit, loaded, a get is 2.5 µs, a put 6.6 and a delete 11.6.
