@@ -1242,8 +1242,9 @@ fn fenced(file: &[u8], (number, checksum): (PageNumber, u32), level: u8, is_cata
 #[test]
 fn a_branch_begins_at_its_fence_whatever_went_from_under_it() {
     let key = |n: u32| format!("k{n:05}").into_bytes();
-    let front = (20..140).step_by(10).map(|len| (600_u32, 0_u32, len));
-    let within = [(600, 300, 290), (9000, 0, 290), (9000, 2500, 290), (9000, 6000, 75), (9000, 0, 3000)];
+    // Every length at the front, one of which is of just the first leaf's rows, and runs within.
+    let front = (1..140).map(|len| (600_u32, 0_u32, len));
+    let within = [(600, 1, 290), (600, 300, 290), (9000, 0, 290), (9000, 2500, 290), (9000, 6000, 75), (9000, 0, 3000)];
     for (rows, start, len) in front.chain(within) {
         let said = format!("{rows} rows, {len} deleted from {start}");
         let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
