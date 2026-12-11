@@ -865,6 +865,9 @@ pub struct Db<F: File> {
     joins_cut_back: u64,
     /// How many nodes joins made of more than two: counted only in a build with checks.
     joins_of_more: u64,
+    /// How many places where what joins made met were taken away by settling what a join of branches put side by
+    /// side: counted only in a build with checks.
+    met_settled_away: u64,
     /// How many pages beside a small node a write has read to weigh a join.
     neighbours_read: u64,
     /// The oldest commit held from outside this process, if any is: the checkpoint before the newest, which a
@@ -1292,6 +1295,7 @@ impl<F: File> Db<F> {
             join_as_before: false,
             joins_cut_back: 0,
             joins_of_more: 0,
+            met_settled_away: 0,
             neighbours_read: 0,
             floor: None,
             bound: BOUND,
@@ -1837,6 +1841,13 @@ impl<F: File> Db<F> {
     #[doc(hidden)]
     pub fn joins_of_more(&self) -> u64 {
         self.joins_of_more
+    }
+
+    /// How many places where what joins made met were taken away by settling what a join of branches put side by
+    /// side, its two sides joined, in a build with checks.
+    #[doc(hidden)]
+    pub fn met_settled_away(&self) -> u64 {
+        self.met_settled_away
     }
 
     /// The pages the write that is open has spilled, which are its own: none outside one. For a check to account

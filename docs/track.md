@@ -154,7 +154,7 @@ until a whole nightly run started by hand is named. Stage 5 still needs two clai
 | Claim | Stands | What is between it and held |
 | --- | --- | --- |
 | `speed.durable-commit-faster` | Held by its record: 0.45 of LMDB's time alone, 0.38 from four processes | Nothing |
-| `speed.reads-no-slower` | Not held. On the runner after #256 (run 48259124922): a point read in a snapshot 6.31 times LMDB's, a snapshot around each read 22.8 times, a scan of 100,000 rows 3.35 times; a count holds | [The read path](#the-read-path), R1 to R9 |
+| `speed.reads-no-slower` | **Held by its record** (2026-12-11, `records/speed.reads-no-slower.md`): on the runner at master `e33edcf`, R7 to R17 merged (run 48827772442, load 0.58 on 3 cores), at the median a point read in a snapshot 0.89 of LMDB's, a snapshot around each read 0.56, a count 0.02, a scan of 100,000 rows 0.94. On the runner after #256 they were 6.31, 22.8 and 3.35 times LMDB's, and at `4562723`, before R9 to R17, a point read was 1.5 times and a scan 1.77 (run 48825788202) | [The read path](#the-read-path), R1 to R18 |
 | `speed.step-and-reply` | Not held. A step with nothing synced is 11 to 13 times LMDB's, and a commit of one row 47 to 63 times | [The write path](#the-write-path), W1 to W6. It is the tightest of the three: [The step's budget](#the-steps-budget) |
 
 What is open and what is running are not kept here: `gh pr list` and the runs are the record of those. This file
@@ -801,6 +801,88 @@ Three pieces, in this order, each with the figure #388's test is changed to hold
   lock last, and its model comes before its code. After it: no ask for a commit that does not grow, and none for
   one that grows the file itself.
 
+### W12. A copy out of a segment within the length its open knows asks nothing
+
+Writer: the kernel's. The reader's piece of W10: a file read with no map asks its length before every copy
+(`Handle::copy_out`), so a check of the journal asks as many lengths as it makes copies. Read 2026-12-11
+(`crates/sys/tests/counted.rs`): three asks a read through an open that writes nothing, one for each copy.
+
+**What a read through an open that writes nothing copies, read with it** (2026-12-11, #389): over a tree loaded
+in one commit and synced, with one to three commits of one row after it, each synced before the next, and the
+writer closed, a read copies the last record and eight bytes out of the journal, 198 bytes in three copies, and
+nothing out of the data file: as written before the run, and as design.md says. With no commit after the load no
+record vouches for a place, and a read copies the whole journal, 252,257 bytes.
+
+It was first read in a build with checks alone, 252 KiB a read at every case, and sent to the kernel's writer as
+a defect. It is none: in such a build `Unlocked::check` reads the whole journal again at every read, to hold what
+it read on to it, and a count taken at the system has that reading in it. The test holds each build's figures
+apart. A count at the system is taken in a release build, or says what a build with checks adds.
+
+### What a large value put whole writes
+
+Counted 2026-12-11 for the kernel's writer, who asked before anyone guesses at a piece for the three unsynced rows
+(`crates/sys/tests/counted.rs`, #389): a text of 18,800 bytes put again at every commit, over a tree of 2,000
+rows. Each figure was written before the run and read as written. A commit writes 36,864 bytes to the data file,
+nine pages: the value's five and four of the tree and the space kept. It writes 18,890 to the journal: the record
+carries the value whole, and 90 bytes of its own. So the text goes out twice a put, 55,754 bytes for 18,800, in
+two to four writes. The counts are the measurer's; a record that names a value's pages and does not carry its
+bytes is the kernel writer's piece, a change of format, its model first.
+
+**The work of that put, split** (the same test; asked for by the kernel's writer before a piece is chosen).
+Written before the run: two pages turned into rows, none copied out of the file, 60 asks of the allocator or
+fewer. Read, every put the same but the allocator's by a few:
+
+- one page turned into rows, and one held to its structure;
+- three pages copied out of the file, 12,288 bytes, where none was written: which three is not yet said;
+- some 500 asks of the allocator, for some 350,000 bytes: nineteen times the value. By size, in one put: 8 asks
+  of 16 to 32 KiB, 145,568 bytes, the value copied seven or eight times, and one more of 32 KiB; 19 of a page's
+  size, 81,744 bytes, two for each page written; 124 of 128 to 255 bytes, 66 of 64 to 127 and 214 of under 16,
+  rows and keys. (A release build's. A build with checks asks twice as often, 1,030 times for 570,000 bytes,
+  which was read first and is not what a put costs.)
+- 21 checksums of 28,672 bytes through the file's own sum.
+
+So what a put of a large value costs over LMDB's is not bytes written but copies: of the value, of each page it
+writes, and of a leaf's rows. The test holds these as they are today.
+
+What the count does not say: that the bytes are where the time is. LMDB at 16 KiB writes the value's two pages
+and its path, more bytes than this. The floor's count of the same row has the door turning pages into rows and
+calling for pages several times a page written, which W5 and W6 began on.
+
+### W13. A put copies its value once
+
+Writer: the kernel's. Bookkeeping: what is written to the file and to the journal is byte for byte as before,
+held by the sim's log of writes against the build before it. It is the piece for the gate's open row, the text
+put whole, which W5 and W6 did not move.
+
+**Where the copies are** (2026-12-11, the measurer's: every ask of 3,000 bytes or more in one put of the
+18,800-byte text, each with the stack that made it, in a release build with symbols). The value is copied whole
+six times, and a seventh as its pages are gathered:
+
+1. `tree/write.rs`, `put`: `Value::Here(value.to_vec())`, handed to the change.
+2. `tree/laid.rs`, `try_change`: cloned into the leaf's held rows.
+3. `tree/write.rs`, `put`: `Done::Put { .. value: value.to_vec() }`.
+4. `commit.rs`, `write`: the list of what was done cloned whole, each `Done` with its value.
+5. `tree/build.rs`, `reached`: cloned as the values that lie elsewhere are collected (`Laid::value`).
+6. `tree/laid.rs`, `with_placed`: cloned as the leaf's rows are collected (`Laid::value` again).
+7. `tree/build.rs`, `put_out`: the run's pages gathered into one buffer that grows by doubling, five asks to 32 KiB.
+
+And a page's size: five from `out_bytes`, a page made for each of the value's five; three from `Store::page`,
+the three pages copied out of the file; three from `try_change`, a leaf's page cloned to be changed; two from
+`with_placed`; and one or two each from `write_branches`, `write_space_after` and `write_below`. The record's
+encoding asks for nothing of that size.
+
+**The piece.**
+
+- A value in memory is shared and not owned: `Value::Here`, `Done::Put` and a leaf's held rows hold one `Rc` of
+  the bytes the put copied. Copies 2 to 6 become a count raised.
+- A run of pages a value spills to is laid straight into one buffer of its exact length: no page made for each,
+  and no gathering by doubling.
+
+**Written before it is built**, for a put of the 18,800-byte text, a release build: asks of 16 KiB or more, 9 to
+2, the put's one copy and the run's buffer; asks of a page's size from `out_bytes`, 5 to 0; all asks, some 500 to
+under 100; bytes asked for, some 350,000 to under 80,000. The record's encoding stays a copy, and the entry says
+so. `crates/sys/tests/counted.rs` holds today's figures and is changed to hold these.
+
 ## The read path
 
 After #251 a point read in a snapshot is about 9.6 µs (LMDB 1.1), a snapshot around each read 87 µs (LMDB 2.1), a
@@ -1214,6 +1296,25 @@ code.
     LMDB's in four runs: it is at LMDB's and has no margin, so `speed.reads-no-slower` holds or does not by
     the run. What a get still pays that LMDB does not, from R15's sample: finding its three kept pages, a
     sixth of it, and the leaf's parts copied where LMDB compares in the map.
+- **R18.** A reader's kept pages are found in a table, not an ordered map. A get looks for three or four kept
+  pages, and `Kept` found each by going down a `BTreeMap` of 256 to 1,280 numbers: by R15's sample 16% of a get
+  inside a snapshot, which is at LMDB's with no margin (0.98 to 1.06 by the run), the one read row that holds or
+  fails `speed.reads-no-slower` by the run.
+  - **No count moves**, as with R15: the same pages are kept, copied and let go. What holds it is the table held
+    to an ordered map over 80,000 puts, gets and takings-out drawn at random, among them numbers put again, and
+    numbers whose slots crowd (`store.rs`, `a_table_of_pages_answers_what_an_ordered_map_answers`): after each,
+    the answer is the map's, the count is the map's and half the slots are free.
+  - **The time was read before the piece was written, not written before it**: a first cut of the table in a
+    copy never pushed, beside the map in turns, four rounds under load 37 (2026-12-11). A get inside a snapshot
+    976 ns against 1,015 at the least of rounds, 1,098 against 1,188 at the median: 4% to 8%, where a look that
+    cost nothing would give 16%. Read again quieter (load 5 to 7, six rounds in turns, the same two programs):
+    866 to 880 ns against 909 to 924 at the least of rounds, every round under; 975 to 1,036 against 1,044 to
+    1,094 at the median, but for one round of the table's at 1,177. **5% at the least and 6% at the median.** It
+    is owed beside LMDB in the measuring program, over the read pieces merged.
+  - **Built** on `kernel/kept-pages-by-table`, over E4: open addressing, a number's slot its bits mixed, half the
+    slots free, and what follows a number taken out moved back into its place. 11 mutants planted by hand, each
+    caught; one of them, a table that grows only when full, did not end until the half-free rule was held at
+    every step and not every 257th.
 
 ## The checkpoint
 

@@ -28,6 +28,36 @@ whoever writes this up.
   now: the design's runs ask every property but that a slot keeps what it holds whole, which it does not keep and
   its readers do not need, and the run that shows that property broken, and R12's reader without its second load
   reading reused pages, are runs of the design itself. Counting the slot is the alternative's runs.
+- **2026-12-11, the kernel's writer. W8's assert fired in the night's long test.** `the_kernel_answers_as_the_reference_on_deep_trees_at_length`
+  failed at master on "a join wrote again the pages it read", at seeds 1, 4 and 10 of ten deep trees. Two things
+  were wrong with the decision, both in what it weighed and not in the assert. Two branches were weighed with the
+  second's first *written* entry under the separator, where the join gives the separator to its first entry: they
+  differ where this write emptied that entry, and the pair cut back was joined. And a join was weighed only as two
+  pages, where the node it joined into may itself have been made by joins: a leaf of six rows, then two, then two,
+  each join seen as not cutting back where the last two met, was cut at six and eight, the three pages it was read
+  as. The decision now weighs every place its parts met, which joins keep in every build and not only in one with
+  checks. That turned up a third thing: a part that held nothing is no page, and a join of it reads and writes
+  nothing more, so such a join is always made, or what is small beside it stops there (`account.rs` caught that,
+  at a page of 187 bytes). The old rule's count of joins cut back now counts one more in `joined.rs`: the page
+  before an emptied one and a small one, read and written as it was. Of four mutants then missed by `joined.rs`
+  and caught by none of the kernel's tests, one said a rule was weighed that need not be: what joins made of the
+  second of two. The second is small, so all of it lies in one page of their cut, and a cut where its parts met
+  never comes; weighing those places made the join where the cut was only where the two meet, and wrote the page
+  before again as it was. `what_joins_made_of_the_second_of_two_is_not_weighed` built it by hand: two leaves of the
+  tree written where one was, red first, and one after. The two others, which keep a place at a node's start or end
+  among where its pages begin, change only what the assert after the joining holds, which holds. And the reviewer, on #391,
+  found where parts met kept as places, counted in rows or written entries: settling what a join of branches puts
+  side by side may join an entry to the one before it and take it away, and a place counted after it is then
+  another entry's, which the weighing of the next join and the check after the joining read. They are kept by the
+  key of the row or entry after each now, found when weighed; a key settling took away is gone, its two sides one.
+  `a_tree_that_only_shrinks_is_no_larger_than_by_the_old_rule` meets it, and now says so. No decision is known to
+  have gone wrong by the places; looking for the newest entry first takes away a search over all of them per join.
+  The reviewer's plant that recorded a joined branch's own first key, not its parent's separator, survived the join
+  tests, and I took it for equivalent: a fence, I said, is the separator its parent holds for it. An assert of that
+  failed in eight tests, the deep tree's first (a fence of key/25 under a separator of key/18846): a branch's first
+  entry keeps the key it was written with. With the plant the place's key is not in the joined branch, and drops as
+  if settling took it. A check after the join, before anything settles, that the key is there now fails it in
+  three files.
 - **2026-12-11, the kernel's writer. A wait that synced to a number the durable number was past.** elmdb (issue
   370): `wait_durable` for a commit of an earlier epoch, once the current epoch had a commit and no sync, answered
   not yet for as long as it waited. The answer for such a number waits on the newer epoch's first commit, which says
