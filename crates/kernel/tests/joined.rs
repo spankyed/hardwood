@@ -131,6 +131,8 @@ fn path(db: &Db<Sim>) -> usize {
 struct Wrote {
     branch: bool,
     small: bool,
+    /// Whether it is the catalog's, which every commit writes.
+    catalog: bool,
 }
 
 /// What a commit of `write` wrote of the tree.
@@ -167,7 +169,7 @@ fn tree_pages(db: &mut Db<Sim>, write: impl FnOnce(&mut Db<Sim>)) -> Vec<Wrote> 
                 _ => continue,
             };
             let small = number != root && number != catalog && used < PAGE / 2;
-            wrote.push(Wrote { branch: kind == Ok(Kind::Branch), small });
+            wrote.push(Wrote { branch: kind == Ok(Kind::Branch), small, catalog: number == catalog });
         }
     }
     wrote
@@ -343,8 +345,13 @@ fn a_tree_is_no_larger_than_by_the_old_rule() {
 /// A tree that only shrinks: every second key of one of 30,000 rows deleted, a hundred to a commit. Its height and
 /// its pages, against the old rule's, are said, and held to no higher and at most two pages in a hundred more: what
 /// is left alone is two pages that are already as full as the cut makes them.
+///
+/// Here settling what a join of branches put side by side joins an entry to the one before it where the two met, at
+/// least once: what joins made says where its parts met by keys, so the one taken away is gone from them, and a place
+/// counted after it is not read as another entry's (the reviewer, on #391, found the places kept by count).
 #[test]
 fn a_tree_that_only_shrinks_is_no_larger_than_by_the_old_rule() {
+    let mut settled_away = 0;
     for key_len in [16, 64] {
         let mut dbs = [false, true].map(|as_before| made(30_000, SHARING_ONE(key_len), as_before));
         for from in (0..30_000).step_by(200) {
@@ -367,13 +374,15 @@ fn a_tree_that_only_shrinks_is_no_larger_than_by_the_old_rule() {
         );
         assert!(now.len() <= before.len(), "keys of {key_len}: higher than by the old rule");
         assert!(pages(&now) * 100 <= pages(&before) * 102, "keys of {key_len}: more pages than by the old rule");
+        settled_away += dbs[0].met_settled_away();
     }
+    assert!(settled_away > 0, "a place where joins met is settled away: the case is met");
 }
 
 /// A join of a page emptied and a small one after it, then of the two to the page before, which was not read: the
-/// page before is written as it was, but the two after it are one page now, so nothing was cut back where it was.
-/// By the old rule, which joins it, it is not counted as cut back, which it would be if where the two after it met
-/// were lost when they were joined to the one before; by the new rule the last join is left alone. Leaves of 64
+/// page before is read and written as it was, and the one emptied is no page of what is written, so the pages read
+/// are cut back where they met. By the old rule, which joins it, it is counted as cut back; by the new rule the
+/// last join is left alone, and what holds nothing is joined to what is small, as every such join is. Leaves of 64
 /// rows of 55-byte values, put in order; the second cut to 33 rows, then the third emptied and the fourth cut to 32.
 #[test]
 fn a_join_to_the_page_before_keeps_where_what_it_joined_met() {
@@ -402,7 +411,92 @@ fn a_join_to_the_page_before_keeps_where_what_it_joined_met() {
         }
         db.commit().expect("it is committed");
         assert_eq!(shape(&db)[0], [64, 33, 32, 64, 64, 16], "{as_before}: the 32 rows are left beside the 33");
-        assert_eq!(db.joins_cut_back(), 0, "{as_before}: a join that made one page of two was counted as cut back");
+        assert_eq!(db.joins_cut_back(), u64::from(as_before), "{as_before}: the page before written as it was");
         assert_eq!(db.joins_of_more(), u64::from(as_before), "{as_before}: a join of three");
     }
+}
+
+/// Run `ops`, written one to a line as `begin`, `commit`, `put <key> <bytes>` or `delete <key>`, on a database of
+/// pages of `PAGE` bytes that joins by the old rule or not, and say how many joins the old rule cut back. A value is
+/// as many bytes of one value as its line says: only its length weighs. What an operation answers is not looked at.
+fn run(ops: &str, as_before: bool) -> u64 {
+    let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+    if as_before {
+        db.join_as_before();
+    }
+    for line in ops.lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        let _ = match words[..] {
+            ["begin"] => db.begin(),
+            ["commit"] => db.commit().map(|_| ()),
+            ["put", key, bytes] => {
+                db.put(b"t0", key.as_bytes(), &vec![7; bytes.parse().expect("a length")]).map(|_| ())
+            }
+            ["delete", key] => db.delete(b"t0", key.as_bytes()).map(|_| ()),
+            _ => panic!("no such operation: {line}"),
+        };
+    }
+    db.joins_cut_back()
+}
+
+/// Two branches are weighed as the join gives them: the second's first entry under the separator its parent has for
+/// it, where that entry holds nothing and the first written keeps its own key. Weighed with the separator on the first
+/// written, as it once was, the pair was joined and cut back where they met. Of the night's long test (2026-12-11),
+/// a deep tree's seed 1 at 65,730 operations, made small: keys of 405 bytes.
+#[test]
+fn two_branches_are_weighed_with_the_separator_where_the_join_puts_it() {
+    let ops = include_str!("joined/seed-1.txt");
+    assert!(run(ops, true) > 0, "the old rule cuts a join back: the case is met");
+    assert_eq!(run(ops, false), 0);
+}
+
+/// A node joins made is weighed against every page what it was made of was read as, and not where the last two met
+/// alone: a leaf of six rows, then of two, then two, was cut at six and eight, the three it was read as, with each
+/// join seen as cutting back nowhere. Of the night's long test (2026-12-11), a deep tree's seed 4 at 31,011
+/// operations, made small: keys of 405 bytes.
+#[test]
+fn a_join_of_three_is_weighed_against_every_page_it_was_read_as() {
+    let ops = include_str!("joined/seed-4.txt");
+    assert!(run(ops, true) > 0, "the old rule cuts a join back: the case is met");
+    assert_eq!(run(ops, false), 0);
+}
+
+/// What joins made of the second of two is not weighed: it is small, so the two are cut at most once, and a cut
+/// where they meet gives back the page before as it was read, whatever the second was made of. A page of 30 rows
+/// and one of a value of 1,000 bytes, then one left small beside it, its join left alone, then a third cut small and
+/// joined to it: the 28 rows the two make are small and the cut of all of it is where they meet. Weighed against
+/// where the second's parts met as well, the join was made and the page before written again as it was. Written
+/// before it was read: one leaf written by the last commit, and its shape as before it but for the third.
+#[test]
+fn what_joins_made_of_the_second_of_two_is_not_weighed() {
+    let key = |n: u64| (0x1000 + n).to_be_bytes();
+    let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+    db.begin().expect("it begins");
+    db.create_tree(TREE, hardwood_kernel::tree::Layout::default()).expect("the tree is made");
+    for n in 0..400 {
+        db.put(TREE, &key(n), &[7; 55]).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    assert_eq!(shape(&db)[0], [64, 64, 64, 64, 64, 64, 16], "rows put in order fill their leaves");
+    db.begin().expect("it begins");
+    for n in 64 + 30..127 {
+        db.delete(TREE, &key(n)).expect("it is deleted");
+    }
+    db.put(TREE, &key(127), &[7; 1000]).expect("it is put");
+    db.commit().expect("it is committed");
+    assert_eq!(shape(&db)[0], [64, 31, 64, 64, 64, 64, 16], "30 rows and a long one");
+    db.begin().expect("it begins");
+    for n in 128 + 20..192 {
+        db.delete(TREE, &key(n)).expect("it is deleted");
+    }
+    db.commit().expect("it is committed");
+    assert_eq!(shape(&db)[0], [64, 31, 20, 64, 64, 64, 16], "the 20 rows' join is left alone");
+    let wrote = tree_pages(&mut db, |db| {
+        for n in 192 + 8..256 {
+            db.delete(TREE, &key(n)).expect("it is deleted");
+        }
+    });
+    assert_eq!(shape(&db)[0], [64, 31, 28, 64, 64, 16], "the 8 rows joined to the 20");
+    let leaves = wrote.iter().filter(|wrote| !wrote.branch && !wrote.catalog).count();
+    assert_eq!(leaves, 1, "the page before is not written again");
 }
