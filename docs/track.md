@@ -828,6 +828,21 @@ carries the value whole, and 90 bytes of its own. So the text goes out twice a p
 two to four writes. The counts are the measurer's; a record that names a value's pages and does not carry its
 bytes is the kernel writer's piece, a change of format, its model first.
 
+**The work of that put, split** (the same test; asked for by the kernel's writer before a piece is chosen).
+Written before the run: two pages turned into rows, none copied out of the file, 60 asks of the allocator or
+fewer. Read, every put the same but the allocator's by a few:
+
+- one page turned into rows, and one held to its structure;
+- three pages copied out of the file, 12,288 bytes, where none was written: which three is not yet said;
+- some 1,030 asks of the allocator, for some 570,000 bytes: thirty times the value. By size, in one put: 12 asks
+  of 16 to 32 KiB, 220,768 bytes, the value copied a dozen times; 36 of a page's size, 151,456 bytes, four for
+  each page written; 242 of some 100 bytes and 424 of under 16, which is a leaf's rows and keys made several
+  times over;
+- 21 checksums of 28,672 bytes through the file's own sum.
+
+So what a put of a large value costs over LMDB's is not bytes written but copies: of the value, of each page it
+writes, and of a leaf's rows. The test holds these as they are today.
+
 What the count does not say: that the bytes are where the time is. LMDB at 16 KiB writes the value's two pages
 and its path, more bytes than this. The floor's count of the same row has the door turning pages into rows and
 calling for pages several times a page written, which W5 and W6 began on.

@@ -449,6 +449,14 @@ fn a_read_that_writes_nothing_ends_by_reading_the_journal_and_asks_its_length_at
 ///
 /// Read: as written. 36,864 bytes to the data file and 18,890 to the journal, the value and 90 bytes: 55,754 for
 /// 18,800, in two to four writes. LMDB writes the value once, in pages of 16 KiB.
+///
+/// And the work of a put, for the kernel's writer, who asked for the split before a piece. Written before the run:
+/// two pages turned into rows, the branch the write changes under and the catalog's leaf; no page copied out of the
+/// file; 60 asks of the allocator or fewer. Read: one page turned into rows; three pages copied out of the file,
+/// 12,288 bytes, every put; and some 1,030 asks of the allocator for some 570,000 bytes, thirty times the value.
+/// By size, in one put: 12 asks of 16 to 32 KiB, 220,768 bytes, the value copied a dozen times; 36 of a page's
+/// size, 151,456 bytes, four for each page written; 242 of some 100 bytes and 424 of under 16, a leaf's rows and
+/// keys made several times over. The allocator's figures move by a few a put, so they are held to a range.
 #[test]
 fn a_large_value_put_whole_is_written_to_the_journal_and_to_the_data_file() {
     const TEXT: usize = 18_800;
@@ -477,7 +485,12 @@ fn a_large_value_put_whole_is_written_to_the_journal_and_to_the_data_file() {
         ));
         each.push(counts.read().since(before));
     }
-    panic!("{work:?}\n{each:#?}");
+    // The work of a put, held as it is today: what the pieces that follow bring down.
+    for (round, (as_rows, copied, held, allocations, allocated)) in work.iter().copied().enumerate() {
+        assert_eq!((as_rows, copied, held), (1, 3, 1), "put {round}: {work:?}");
+        assert!((900..=1_100).contains(&allocations), "put {round}: {work:?}");
+        assert!((500_000..=620_000).contains(&allocated), "put {round}: {work:?}");
+    }
     for (round, commit) in each.iter().enumerate() {
         assert_eq!(commit.to_data, 9 * u64::from(PAGE), "commit {round}: {each:#?}");
         assert_eq!(commit.bytes - commit.to_data, TEXT as u64 + 90, "commit {round}: {each:#?}");
