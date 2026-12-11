@@ -20,6 +20,15 @@ whoever writes this up.
 
 ## What was found
 
+- **2026-12-11, the kernel's writer. A grow asked the length the store had just asked.** W9, from the measurer's
+  count (#388): a commit that grows the data file asked its length four times, two of them for the grow, the
+  store to know its room and the file to be sure it would not cut. The file grows only under the writer lock, so
+  the first ask holds until the second; `File::grow_from` hands it on, the real file takes it, and every other file,
+  each one that only passes a call on among them, asks as before. Written before the run: two asks a commit and
+  three where it grows, in a release build, and four still in one with checks, which asks again to hold what it
+  was handed. Each came out as written. Two hand mutants: a real grow that asks again fails `counted.rs`, and a
+  store that hands a length one off fails six of `store.rs`'s tests, by the simulation's hold of it.
+
 - **2026-12-11, the kernel's writer. A wait that synced to a number the durable number was past.** elmdb (issue
   370): `wait_durable` for a commit of an earlier epoch, once the current epoch had a commit and no sync, answered
   not yet for as long as it waited. The answer for such a number waits on the newer epoch's first commit, which says
