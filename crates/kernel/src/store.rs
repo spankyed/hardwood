@@ -146,19 +146,41 @@ type Run = ([Belief; RUN], u64);
 /// How many pages the file grows by when it has no room.
 pub const GROWS_BY: u64 = 64;
 
-/// The pages a reader has read, which are its own: so many of them, the one brought in longest ago going first.
+/// The pages a reader has read, which are its own: so many leaves and so many branches, each kept apart from the
+/// other, and of each the one brought in longest ago going first. Kept together, the leaves of a tree wider than
+/// what is kept would push out the branches over them, and a read would copy a branch again at every leaf (R11).
 #[derive(Debug)]
 pub struct Kept {
     pages: BTreeMap<u64, Rc<[u8]>>,
+    /// The numbers of the pages kept that are not branches, in the order they were brought in.
     order: VecDeque<u64>,
+    /// The numbers of the branches kept, in the order they were brought in.
+    above: VecDeque<u64>,
+    /// How many pages that are not branches are kept, and how many branches.
     keeps: usize,
+    above_keeps: usize,
+}
+
+/// How many pages that are not branches a database keeps in memory.
+pub const KEEPS: usize = 256;
+
+/// How many branches a database keeps in memory, 4 MiB of pages of 4 KiB. A branch is over some seventy pages, so
+/// these are the branches of a tree of some 70,000 leaves, and under a tree no wider a read copies its leaf out of
+/// the file and no branch. Under a wider one it copies a branch for the share of them not kept.
+pub const KEEPS_ABOVE: usize = 1024;
+
+impl Default for Kept {
+    /// What a database keeps: [`KEEPS`] pages that are not branches, and [`KEEPS_ABOVE`] that are.
+    fn default() -> Kept {
+        Kept { above_keeps: KEEPS_ABOVE, ..Kept::new(KEEPS) }
+    }
 }
 
 impl Kept {
-    /// Room for `keeps` pages.
+    /// Room for `keeps` branches, and for `keeps` pages that are not.
     #[must_use]
     pub fn new(keeps: usize) -> Kept {
-        Kept { pages: BTreeMap::new(), order: VecDeque::new(), keeps }
+        Kept { pages: BTreeMap::new(), order: VecDeque::new(), above: VecDeque::new(), keeps, above_keeps: keeps }
     }
 
     /// Keep the page at `number` no longer: what is read at it next is read from the file. It is for a page read
@@ -168,30 +190,52 @@ impl Kept {
     /// forgets the root and keeps it again: a number left in the order would be one more at every begin, and
     /// would later be taken for the oldest and push out the page then kept at it.
     pub fn forget(&mut self, number: PageNumber) {
-        if self.pages.remove(&number.get()).is_some()
-            && let Some(at) = self.order.iter().rposition(|kept| *kept == number.get())
-        {
-            self.order.remove(at);
+        if let Some(bytes) = self.pages.remove(&number.get()) {
+            let order = if is_a_branch(&bytes) { &mut self.above } else { &mut self.order };
+            if let Some(at) = order.iter().rposition(|kept| *kept == number.get()) {
+                order.remove(at);
+            }
         }
     }
 
-    /// How many page numbers are in the order the pages were brought in: as many as the pages kept.
+    /// Keep no page any longer, and as many from now on as before.
+    pub fn clear(&mut self) {
+        self.pages.clear();
+        self.order.clear();
+        self.above.clear();
+    }
+
+    /// How many page numbers are in the orders the pages were brought in: as many as the pages kept.
     #[must_use]
     pub fn numbers(&self) -> usize {
-        self.order.len()
+        self.order.len() + self.above.len()
     }
 
     fn keep(&mut self, number: u64, bytes: Rc<[u8]>) {
-        if self.pages.insert(number, bytes).is_none() {
-            self.order.push_back(number);
+        let branch = is_a_branch(&bytes);
+        // A page kept at the number before is an earlier page, replaced: its number leaves the order it was in,
+        // which is the other one if the number was a leaf's and is a branch's now.
+        if let Some(earlier) = self.pages.insert(number, bytes) {
+            let order = if is_a_branch(&earlier) { &mut self.above } else { &mut self.order };
+            if let Some(at) = order.iter().rposition(|kept| *kept == number) {
+                order.remove(at);
+            }
         }
-        while self.pages.len() > self.keeps {
-            match self.order.pop_front() {
+        let (order, keeps) = if branch { (&mut self.above, self.above_keeps) } else { (&mut self.order, self.keeps) };
+        order.push_back(number);
+        while order.len() > keeps {
+            match order.pop_front() {
                 Some(oldest) => self.pages.remove(&oldest),
                 None => break,
             };
         }
     }
+}
+
+/// Whether a page's header says it is a branch. Anything else, a page with no header a reader can make out
+/// among it, is kept with the leaves.
+fn is_a_branch(bytes: &[u8]) -> bool {
+    page::Header::read(bytes).is_ok_and(|header| header.kind == page::Kind::Branch)
 }
 
 /// The data file as numbered pages.
@@ -214,8 +258,6 @@ pub struct Store<F: File> {
     poisoned: AtomicBool,
     /// How many pages have been copied out of the file: a read that found the page kept in memory is not one.
     read: AtomicU64,
-    /// The pages a reader of this store kept, left for the next (R7): none while a reader has them.
-    spare: RefCell<Option<Kept>>,
     /// How many pages have been held to their structure: a read that found it held already is not one.
     held: AtomicU64,
     /// Whether the store is kept quiet: [`Store::quiet`].
@@ -350,7 +392,6 @@ impl<F: File> Store<F> {
             reading: false,
             poisoned: AtomicBool::new(false),
             read: AtomicU64::new(0),
-            spare: RefCell::new(None),
             held: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             quiet: Arc::new(AtomicBool::new(false)),
@@ -578,18 +619,6 @@ impl<F: File> Store<F> {
     #[must_use]
     pub fn pages_read(&self) -> u64 {
         self.read.load(Ordering::Relaxed)
-    }
-
-    /// The pages the last reader of this store kept, for the next to begin with, or none: a reader has them, or
-    /// none has read yet. A page kept is no more than bytes that were once at its number, and is used only where
-    /// it is the child its parent has ([`Store::page`]).
-    pub fn lend_kept(&self) -> Option<Kept> {
-        self.spare.borrow_mut().take()
-    }
-
-    /// Leave `kept` for the next reader of this store.
-    pub fn leave_kept(&self, kept: Kept) {
-        *self.spare.borrow_mut() = Some(kept);
     }
 
     /// How many times a page has been held to its structure since the store was opened
