@@ -178,3 +178,47 @@ fn a_root_at_a_number_used_again_is_read_from_the_file_and_not_from_what_was_kep
     }
     assert!(again > 0, "no root lay at a number an earlier root lay at: the case was not met");
 }
+
+/// The figure written before it was read: over a tree of more leaves than a reader keeps pages, a get copies no
+/// more than its leaf out of the file once every branch has been read. A reader keeps its branches apart from its
+/// leaves, each to its own bound (R11): kept together, in the order they were brought in, the leaves of a wide
+/// tree push its branches out and a get copies a branch again, 2.06 pages a get over a million rows where 1.0 is
+/// the leaf.
+#[test]
+fn a_get_over_a_tree_wider_than_what_is_kept_copies_its_leaf_and_no_branch() {
+    const WIDE: u32 = 40_000;
+    const GETS: u32 = 2_000;
+    let machine = Machine::new();
+    let mut writer = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    for chunk in 0..4 {
+        writer
+            .transact(|db| {
+                for n in chunk * (WIDE / 4)..(chunk + 1) * (WIDE / 4) {
+                    db.put(b"t", &key(n), &[1; 100])?;
+                }
+                Ok(())
+            })
+            .expect("it is committed");
+    }
+    let mut hold = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+    let mut reader = hold.read().expect("it begins");
+    let (leaves, copied) = reader
+        .read(|tree| {
+            // Every key once, in order: every leaf and every branch is read, and believed.
+            for n in 0..WIDE {
+                assert_eq!(tree.get(At::Newest, b"t", &key(n))?, Some(vec![1; 100]));
+            }
+            let leaves = tree.store().pages_read();
+            // Then keys far from one another, each in a leaf long since let go.
+            let before = tree.store().pages_read();
+            for i in 0..GETS {
+                let n = (i * 7_919 + 13) % WIDE;
+                assert_eq!(tree.get(At::Newest, b"t", &key(n))?, Some(vec![1; 100]));
+            }
+            Ok((leaves, tree.store().pages_read() - before))
+        })
+        .expect("it reads");
+    assert!(leaves > 600, "the tree has more leaves than a reader keeps: {leaves} pages were read to pass over it");
+    assert!(copied <= u64::from(GETS), "{GETS} gets copied {copied} pages: more than a leaf each");
+    assert!(copied >= u64::from(GETS) * 3 / 4, "{GETS} gets copied {copied} pages: their leaves were not let go");
+}
