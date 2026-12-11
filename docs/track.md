@@ -1286,6 +1286,25 @@ The 1,393 small asks were not traced by line. `write_out`'s arm for a child that
 fence (`fence.to_vec()`), is asked once for every child of every branch written, and a flush writes four or five
 branches of some hundred children each.
 
+**What this flush is not (corrected the day it was written).** It is the trace's flush by hand and leaves out
+what the measuring program adds to it: the program runs every commit through `ElmdbV2::plan`, for the door as for
+LMDB, so a text put carries the writes of its text index and its trigram index. The flush above has none. It
+writes 10 pages where the program's mean over a reply is about 120 a flush ([The floor](#the-floor)), so nearly
+all of that row's pages are the fold's, one flush in 32 and a few thousand pages each, as the text put whole's
+2,340 a flush are. So the two reply rows and the step with nothing synced are one gap: what a commit pays for
+each page when it changes a row in each of many leaves, 51 µs a page against LMDB's 9 when Part 1 read it. What
+is counted above is true of the 31 flushes in 32 that do not fold, which are a few pages in a hundred of the
+row. W13 and W14 take asks from those pages and are not what the reply rows wait for. The piece they wait for
+is the one the commit's time split on master names, which is taken next and goes ahead of both in the order.
+
+**The small asks, traced by line** (2026-12-11, the same flush, with `write_below` given its room and a page
+put straight in, a trial on a copy that is not pushed): 338 at `fence.to_vec()` in `write_below`, one a child
+kept, which only a key borrowed from the branch would take away; 330 at `laid.rs:284` under `with_placed`
+(`laid.rs:255`), every row's key gathered when a laid leaf is written; 175 at `read.rs:69` under `read.rs:232`,
+a leaf turned into rows; 32 at `cuts.rs:65`. The guess above, that the copied fences were all of them, was a
+third right. With the trial a flush asks about 1,170 times for about 360,000 bytes, so both of W14's figures
+written below are missed by what it alone can do: under 900 and under 300,000 want the laid leaf's rows too.
+
 ### W14. A branch written again gathers its children once
 
 A finding for the kernel's writer. `Builder::write_below` builds `below` with no capacity and extends it a child

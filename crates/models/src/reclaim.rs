@@ -67,7 +67,10 @@ pub struct Protocol {
     pub root_before_committed: bool,
     /// A writer that finds a slot pending, and whose swap of it for given is then refused, counts what the slot holds
     /// by then. Without it, it counts nothing, as one that finds that the reader holds what it loaded, no older than
-    /// the newest commit; and a reader may have loaded a number the commit before has passed since.
+    /// the newest commit; and a reader may have loaded a number the commit before has passed since. The kernel counts
+    /// nothing, and a slot then does not keep what it holds whole: its readers read the root word, and R12's reader
+    /// loads the committed number again once its slot holds ([`Root::AsHeldWhereNewest`]). Counting the slot is the
+    /// route R12 did not take.
     pub refused_give_counts_the_slot: bool,
 }
 
@@ -102,7 +105,7 @@ impl Protocol {
         given_is_taken_by_a_swap: true,
         root: Root::AfterHolding,
         root_before_committed: true,
-        refused_give_counts_the_slot: true,
+        refused_give_counts_the_slot: false,
     };
 }
 
@@ -1002,8 +1005,9 @@ mod tests {
             .always("the committed snapshot is held", holds::the_committed_snapshot_is_held)
     }
 
-    /// As [`check`], and a slot keeps what it holds whole, which the design keeps and a reader that reads at what its
-    /// slot holds needs.
+    /// As [`check`], and a slot keeps what it holds whole: what a writer whose refused give counts the slot keeps, the
+    /// route R12 did not take, and a reader that reads at what its slot holds with no second load needs. The design
+    /// does not keep it, and its readers do not need it.
     fn check_slots(model: &Reclaiming) -> Check<'_, Reclaiming> {
         check(model).always("a slot keeps what it holds whole", holds::a_slot_keeps_what_it_holds_whole)
     }
@@ -1031,7 +1035,7 @@ mod tests {
 
     /// The run, with what shows each holder and each race was reached.
     fn held(name: &str, model: &Reclaiming) {
-        let report = check_slots(model)
+        let report = check(model)
             .limit(30_000_000)
             .sometimes("pages are reused under a reader", holds::pages_are_reused_under_a_reader)
             .sometimes("a reader holds pages back", holds::a_reader_holds_pages_back)
@@ -1056,21 +1060,21 @@ mod tests {
         eprintln!("reclaim: {name}: {} states, depth {}", report.states, report.depth);
     }
 
-    /// The kernel as it was before R12 (hardwood-performance, on R12): a writer whose give is refused counts nothing.
-    fn refused_counts_nothing(model: Reclaiming) -> Reclaiming {
-        Reclaiming { protocol: Protocol { refused_give_counts_the_slot: false, ..model.protocol }, ..model }
+    /// The route R12 did not take: a writer whose give is refused counts what the slot then holds.
+    fn counting_the_slot(model: Reclaiming) -> Reclaiming {
+        Reclaiming { protocol: Protocol { refused_give_counts_the_slot: true, ..model.protocol }, ..model }
     }
 
     fn reading(root: super::Root, model: Reclaiming) -> Reclaiming {
         Reclaiming { protocol: Protocol { root, ..model.protocol }, ..model }
     }
 
-    /// Counting nothing for a slot whose give was refused, a writer reuses what the commit after the number the
-    /// reader loaded freed: that commit's pages, while the slot holds it. A reader of the published root reads the
-    /// newer commit and is not harmed, which is the kernel before R12; but the slot does not keep what it holds.
+    /// Counting nothing for a slot whose give was refused, as the kernel does, a writer reuses what the commit after the
+    /// number the reader loaded freed: that commit's pages, while the slot holds it. A reader of the published root
+    /// reads the newer commit and is not harmed; but the slot does not keep what it holds.
     #[test]
     fn a_refused_give_that_counts_nothing_leaves_a_slot_that_does_not_keep_what_it_holds() {
-        let model = refused_counts_nothing(RUN);
+        let model = RUN;
         assert!(breaks(&model, "a slot keeps what it holds whole", holds::a_slot_keeps_what_it_holds_whole));
         let report = check(&model)
             .limit(30_000_000)
@@ -1084,14 +1088,14 @@ mod tests {
     /// R12 without its second load of the committed number.
     #[test]
     fn a_reader_of_a_tree_it_kept_reads_reused_pages_where_a_refused_give_counts_nothing() {
-        let model = reading(super::Root::AsHeld, refused_counts_nothing(RUN));
+        let model = reading(super::Root::AsHeld, RUN);
         assert!(breaks(&model, "a reader holds its snapshot", holds::a_reader_holds_its_snapshot));
     }
 
     /// With the second load, R12's (d), what it reads is whole, the refused give counting nothing.
     #[test]
     fn a_reader_of_a_tree_it_kept_that_finds_the_committed_number_still_its_own_reads_nothing_reused() {
-        let model = reading(super::Root::AsHeldWhereNewest, refused_counts_nothing(RUN));
+        let model = reading(super::Root::AsHeldWhereNewest, RUN);
         let report = check(&model)
             .limit(30_000_000)
             .sometimes("a writer's give is refused", holds::a_writers_give_is_refused)
@@ -1108,13 +1112,13 @@ mod tests {
     /// second load.
     #[test]
     fn where_a_refused_give_counts_the_slot_a_reader_reads_a_tree_it_kept_at_what_it_holds() {
-        kept("a kept tree, read at what the slot holds", &reading(super::Root::AsHeld, RUN));
+        kept("a kept tree, read at what the slot holds", &reading(super::Root::AsHeld, counting_the_slot(RUN)));
     }
 
     /// And with both.
     #[test]
     fn where_a_refused_give_counts_the_slot_a_reader_with_a_tree_kept_may_load_the_number_again() {
-        kept("a kept tree, the number loaded again", &reading(super::Root::AsHeldWhereNewest, RUN));
+        kept("a kept tree, the number loaded again", &reading(super::Root::AsHeldWhereNewest, counting_the_slot(RUN)));
     }
 
     /// A run of a reader that reads a tree it kept: every property, and the race reached.
