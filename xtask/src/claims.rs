@@ -617,6 +617,13 @@ const CLAIMS: &[Claim] = &[
         &[by(5, Sim)],
     ),
     claim(
+        "cost.keys-in-one-descent",
+        "Keys asked for together, in order, are each answered as a get of it answers, and each page on their paths \
+         is gone into once, however many of the keys are under it. They copy no more out of the file than as many \
+         gets, and keys out of order are refused with none answered.",
+        &[by(5, Sim)],
+    ),
+    claim(
         "cost.snapshot-opens-nothing",
         "A snapshot begun in a process that has begun one before opens no file and maps none.",
         &[by(5, Sim)],

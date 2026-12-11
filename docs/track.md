@@ -1564,6 +1564,122 @@ path once, not k times, and k keys in k leaves under one branch read the branch 
 reads on the simulated system for both, and for keys spread over the whole tree, where it must cost no more
 than k gets. The reading: 150 and 450 keys of a tree of 500 thousand, beside as many gets.
 
+**What a get counts today.** A reader keeps the pages it read (R7, R11), so k gets of one leaf already copy its
+path out of the file once. What they still do k times is go down: each get finds the root among what is kept,
+searches it, finds the branch under it, searches that, and finds the leaf. So the count E4 moves is not pages
+copied, which it must not raise, but **pages searched**: how many times a page is gone into to be searched. The
+tree counts it (`Db::pages_searched`), one for each page of a get's path.
+
+**Written before it was built** (2026-12-11, on `kernel/keys-in-one-descent`, over R17):
+
+- **The count.** Of a tree of three levels, k keys of one leaf search 3 pages where k gets search 3k. Keys of L
+  leaves under one branch search L + 2. Every key of a tree, asked for together, searches each of its pages
+  once. Keys spread over the tree search no more pages than as many gets, and copy no more bytes out of the
+  file than as many gets by a reader in the same state.
+- **The time.** A get inside a snapshot is 1.1 to 1.3 µs here, a third of it the search of two branches, a sixth
+  finding three kept pages, a third its leaf read by parts. 450 keys spread evenly over 500,000 rows lie each
+  in a leaf of its own, two or so under each lowest branch: the root is searched once, a lowest branch once
+  for two keys, and each leaf as a get reads it: **0.8 of a get a key**. 150 keys that lie one after another
+  are in half a dozen leaves, each read whole once and searched from where the key before was found: **under
+  0.2 of a get a key**. Beside LMDB, whose cursor set to a key looks first in the page it is on: not written,
+  since LMDB's time for it has not been read here.
+
+**Built.** `Db::get_many_with` in the kernel, and `Snap::get_many_with` and `Tx::get_many_with` over it: keys in
+order, each answered to a closure with how many keys come before it and what is under it or none, as
+`get_with` gives a value. A branch gives each child the keys under it, found by looking one key on, then two
+more, then four, and halving (`cells::run_before`); one key under a page is got as a get gets it, its leaf by
+parts where it may be (R13); several keys of a leaf are looked for in the leaf read whole. A write's own nodes
+are gone through the same way. Keys out of order are refused with `OutOfOrder`, before a key is answered or
+recorded or a page gone into; a key given twice is answered twice. A read records each key asked for.
+
+**Read, the count** (`crates/kernel/tests/many.rs`; the paths found by reading every page of the data file,
+not by the tree). Of a tree of three levels: the keys of one leaf, more than twenty, go into 3 pages together
+and 3 each alone; neighbours, keys far from one another and every key of the tree go into exactly the pages on
+their paths, each once. Together they copy no more pages and no more bytes out of the file than as many gets by
+a reader in the same state, and a leaf with one key of the list is still read by parts. Inside a write that
+holds its changed leaves as bytes, and one that holds them as rows, the answers are the write's, and forty
+neighbours under a branch held in memory go into at most four pages. `cells::run_before` is held to its answer
+and to its looks for every run of every length to three hundred. The count test was first run against a loop
+of gets, which answered rightly and failed it. 34 mutants planted by hand, each caught, three by cases added
+for them (a write's leaves held as rows, pages gone into inside a write, the looks a run is found in). Two things tried and taken out, since
+no case could tell them from their absence: a branch searched from the entry the key before was under, and a
+leaf from the cell the key before was at. The second is built again below, with a count that holds it.
+
+**The time, against what was written** (E4 over every read piece in a copy never pushed, a tree of a million
+rows, load 15 to 40 with other sessions' work on the machine; each of the three given keys of its own every
+round, in turns; the least of rounds and the median, each the mean of two sittings, here and below):
+
+| | Together, a key | As many gets, a key | As many gets of LMDB, a key | Of a get | Written |
+| --- | --- | --- | --- | --- | --- |
+| 450 keys spread over the tree | 745 ns, 860 | 917 ns, 1,025 | 1,073 ns, 1,270 | **0.81** | 0.8 |
+| 150 keys one after another | 126 ns, 150 | 452 ns, 500 | 292 ns, 350 | 0.28: **missed** | under 0.2 |
+
+A first reading gave the gets the same keys as the list and after it, and read the two as equal: the gets found
+in the processor's cache what the list had just read. Each is given keys of its own since.
+
+**Why the neighbours missed.** A get of a key next to the last is cheaper than a get far from it, 452 ns
+against 917, its pages being where the last get left them, so the same leaf search is more of it; and each key
+of the list is searched for among all 243 cells of its leaf, eight looks, where it is the cell after the one
+before.
+
+**A leaf's keys looked for from where the last was, written before it is built.** Of the keys of a list that
+lie in one leaf, each is looked for from the cell after the one the key before was found at, or the cell it
+would have been at: one cell on, then two more, then four, then by halves. A key the same as the one before is
+answered as that one was and looks at nothing. The count: cells looked at (`Db::cells_looked_at`), counted for
+keys asked for together. Keys that are a leaf's cells one after another look at **one cell each**, where a
+search of the leaf looks at its bits, eight of 243; keys of a leaf that are not there, between cells one after
+another, one each; and no list looks at more cells than twice what a search of the leaf for each key would.
+The time: 150 keys one after another **45 ns a key from 126**, 0.1 of a get; keys spread over the tree no
+change, each being alone in its leaf.
+
+**Built, and read.** `cells::search_from` looks at the cell searched from, then two on, then four on from
+there, and halves once it is past the key; the leaf's loop keeps where the last key was found or would have
+been, and answers a key given again as it was answered. The count
+(`keys_of_one_leaf_are_looked_for_from_where_the_last_was`, which failed first at 165 looks for 37 keys): the
+keys of one leaf look at one cell each and two more for the leaf's one long key between; given twice each, no
+more; every key of the tree, no more than one each and a fiftieth. **Keys that are not there, between cells one
+after another, look at two or three each, where one was written:** the cell a key would have been at is before
+the key after it, which would go one cell on, so the look at it is followed by one two on and one between.
+`search_from` is held to a search's answer and to its looks from every place of every length to a hundred and
+fifty. 11 more mutants, each caught, one by a case added for it: 45 in all for E4, four of them caught by cases
+added after they were not.
+
+| | Together, a key | As many gets, a key | As many gets of LMDB, a key | Of a get | Written |
+| --- | --- | --- | --- | --- | --- |
+| 150 keys one after another | **23 ns**, 40 at the median | 443 ns, 500 | 282 ns, 350 | **0.05**, 0.08 at the median | 45 ns, 0.1 |
+| 450 keys spread over the tree | 740 ns, 845 | 918 ns, 1,010 | 1,072 ns, 1,240 | 0.81 | no change |
+
+Better than written at the least of rounds and as written at the median: a key that is the next cell costs one
+look and its closure. Of LMDB's gets the list is 0.08 for neighbours and 0.69 for keys spread over the tree. LMDB's
+own way to read keys in order, a cursor set to each, has not been timed here, and is what the list is to be read
+beside before it is called under LMDB's.
+
+**LMDB's cursor set to each key, written before it is timed.** One cursor, `MDB_SET` for each key in order, is
+LMDB's own way to read sorted keys. A set looks first at the leaf the cursor is on: the key against its first
+key and its last, and a search of the leaf if it is between, some ten comparisons of a leaf of three hundred
+rows; a key not in that leaf is searched for from the root, as a get is. Written: 150 keys one after another
+**50 ns a key**, so the list at 23 ns is about half of it at the least of rounds and at it at the median; 450
+keys spread over the tree what its gets take, some 1,050 ns a key, the list 0.7 of it.
+
+**Read** (2026-12-11, three sittings of twelve seconds each, load 9 to 27 on 10 cores, the four timed in turns in
+one program; each the least of rounds, a key):
+
+| | The list | The door's gets | LMDB's gets | LMDB's cursor set to each | The list of the cursor |
+| --- | --- | --- | --- | --- | --- |
+| 150 keys one after another | 22 ns | 434 to 442 | 260 to 286 | 125 to 132 | **0.17** |
+| 450 keys spread over the tree | 683 to 753 | 851 to 930 | 924 to 1,042 | 897 to 1,001 | **0.75** |
+
+The cursor's neighbours missed: 50 ns was written and 125 to 132 read. A set to the next key is not ten
+comparisons of the leaf it is on: it is a third to a half of a get from the root. The list is a sixth of it at
+the least of rounds and a quarter at the median (38 to 41 against 152 to 156). Spread keys are as written: the
+cursor takes what LMDB's gets take, less some 3%, and the list is three quarters of it. So the list is under
+LMDB's own way to read sorted keys, on both.
+
+**What is left.** A leaf that several keys of a list are in is read whole and kept, an allocation and a page
+copied a leaf; R16's bytes would take that away for a reader that holds its commit. A branch is searched for
+each run's first key from its first entry. `cost.keys-in-one-descent` is declared and its check is its
+reviewer's.
+
 ## The step's budget
 
 `speed.step-and-reply` holds only if a step with nothing synced is faster than LMDB's at the median, and LMDB's is
