@@ -198,6 +198,13 @@ impl Kept {
         }
     }
 
+    /// Keep no page any longer, and as many from now on as before.
+    pub fn clear(&mut self) {
+        self.pages.clear();
+        self.order.clear();
+        self.above.clear();
+    }
+
     /// How many page numbers are in the orders the pages were brought in: as many as the pages kept.
     #[must_use]
     pub fn numbers(&self) -> usize {

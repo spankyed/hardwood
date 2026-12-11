@@ -1257,7 +1257,7 @@ impl<F: File> Db<F> {
     /// file and holds each to its checksum, as a database just opened would. What a write has changed is the
     /// write's and is not forgotten. It is for a check: when a database can be opened again, this goes.
     pub fn forget(&mut self) {
-        self.kept = Kept::default();
+        self.kept.clear();
         self.store.forget();
         self.found = (None, Vec::new());
     }
