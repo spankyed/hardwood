@@ -1,6 +1,7 @@
 //! A get reads a leaf that is believed and is not kept by copies of what its search looks at (`docs/track.md`, R13):
 //! the leaf's head and slots, the cells a search of them looks at, and the cell found. It answers what a list of the
-//! rows answers, of a tree whose leaves have prefixes, keys that go on elsewhere and values that lie elsewhere.
+//! rows answers, of a tree whose leaves have prefixes, keys that go on elsewhere and values that lie elsewhere. A
+//! walk reads such a leaf whole into bytes the reader has, and keeps none (R16).
 
 use std::collections::BTreeMap;
 
@@ -144,6 +145,9 @@ fn a_tree_not_told_to_reads_no_leaf_by_parts() {
         assert_eq!(bytes, pages * u64::from(PAGE), "scattered: {scattered}");
         assert!(pages > 600);
     }
+    let (pages, bytes) = walked(hold.tree(), &rows, false).expect("it reads");
+    assert_eq!(bytes, pages * u64::from(PAGE), "a walk");
+    assert!(pages > 600);
 }
 
 /// The page number of the one leaf of the data file that has `key`, and where in that page the key's cell begins.
@@ -191,6 +195,23 @@ fn a_leaf_that_changed_since_it_was_believed_is_refused_as_a_whole_read_refuses_
                 file.write(at + begins as u64 + 3, &1_024_u16.to_le_bytes()).expect("it is written");
             }
         }
+        // A walk over the leaf is refused as a get of it is, and gives no row of the page that is there now.
+        let walk = reader.read(|tree| {
+            let from = (std::ops::Bound::Included(key(2)), std::ops::Bound::Included(key(4)));
+            let mut given = Vec::new();
+            tree.scan_with(At::Newest, b"t", &from, false, &mut |key, _| {
+                given.push(key.to_vec());
+                true
+            })
+            .map(|()| given)
+        });
+        match change {
+            0 => assert!(
+                matches!(walk, Err(Error::Tree(tree::Error::Store(store::Error::NotTheChild { .. })))),
+                "{walk:?}"
+            ),
+            _ => assert!(matches!(walk, Err(Error::Tree(_))), "change {change}: {walk:?}"),
+        }
         let got = reader.read(|tree| tree.get(At::Newest, b"t", &key(2)));
         match change {
             0 => assert!(
@@ -229,13 +250,18 @@ fn a_walk_reads_a_leaf_held_and_not_kept_into_the_reader_s_bytes_and_keeps_none(
     let (mut hold, [rows, _]) = made(&machine);
     let mut reader = hold.read().expect("it begins");
     let page = u64::from(PAGE);
-    let (first, _) = reader.read(|tree| walked(tree, &rows, false)).expect("it reads");
+    let (first, bytes) = reader.read(|tree| walked(tree, &rows, false)).expect("it reads");
     assert!(first > 600, "the tree is of {first} pages, more than twice what a reader keeps");
+    assert_eq!(bytes, first * page, "a leaf not yet held is read whole, to be summed and held");
     for backward in [false, true] {
         let (pages, bytes) = reader.read(|tree| walked(tree, &rows, backward)).expect("it reads");
-        eprintln!("WALK backward {backward}: pages {pages} bytes {bytes} first {first}");
-        assert!(pages < first / 4, "{pages} pages read to be kept by a walk of leaves held, of {first}");
-        assert!(bytes < (first + first / 4) * page, "{bytes} bytes copied by a walk of {first} pages");
+        assert!(pages < 16, "{pages} pages read to be kept by a walk of leaves held, of {first}");
+        // The leaves the reader keeps, some two hundred and fifty, are walked where they are kept; every other
+        // is copied once, whole.
+        let in_parts = bytes - pages * page;
+        assert_eq!(in_parts % page, 0, "{in_parts} bytes: a leaf is copied whole, once");
+        assert!(in_parts >= (first - 300) * page, "{in_parts} bytes copied by a walk of {first} pages");
+        assert!(in_parts <= (first - 200) * page, "{in_parts} bytes copied: a leaf that is kept is not copied");
     }
     // A leaf kept before a walk is kept after it.
     let costs = reader
