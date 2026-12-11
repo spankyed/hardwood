@@ -163,8 +163,16 @@ impl Kept {
 
     /// Keep the page at `number` no longer: what is read at it next is read from the file. It is for a page read
     /// with no parent to say what it is, a commit's root, where what was kept may be an earlier page at the number.
+    ///
+    /// Its number goes out of the order too. What is kept is lent from one snapshot to the next, and each begin
+    /// forgets the root and keeps it again: a number left in the order would be one more at every begin, and
+    /// would later be taken for the oldest and push out the page then kept at it.
     pub fn forget(&mut self, number: PageNumber) {
-        self.pages.remove(&number.get());
+        if self.pages.remove(&number.get()).is_some()
+            && let Some(at) = self.order.iter().rposition(|kept| *kept == number.get())
+        {
+            self.order.remove(at);
+        }
     }
 
     /// How many page numbers are in the order the pages were brought in: as many as the pages kept.
