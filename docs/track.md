@@ -883,6 +883,51 @@ encoding asks for nothing of that size.
 under 100; bytes asked for, some 350,000 to under 80,000. The record's encoding stays a copy, and the entry says
 so. `crates/sys/tests/counted.rs` holds today's figures and is changed to hold these.
 
+### What a reply flush as the app writes it asks for
+
+2026-12-11, master `dbb4ac6`, the kernel over the counting system
+(`a_reply_flush_as_the_app_writes_it_asks_for_twelve_times_what_it_writes` in `crates/sys/tests/counted.rs`): the
+flush `Trace::streamed_reply_as_the_app_writes_it` makes, by hand, over 20,000 rows, as many links and 200 texts.
+A flush that does not fold reads the message and puts three keys: a segment of 78 bytes and the two keys of its
+link. **Written before the run:** 8 to 10 pages to the data file and about 400 bytes to the journal. **Read:** 10
+pages and 300 bytes, as written. What was not written and is the finding is what it asks of the allocator, in a
+release build:
+
+| A flush | To the data file | To the journal | Pages into rows | Pages copied | Asks | Bytes asked |
+| --- | --- | --- | --- | --- | --- | --- |
+| That does not fold | 10 pages in 4 to 8 writes | 300 bytes | 5 | 9 | 1,470 to 1,580 | 490,000 to 532,000 |
+| That folds 32 segments | 15 or 16 pages | The text and 5,003 bytes | 7 | 12 | 4,040 | 1,010,000 to 1,030,000 |
+
+So a flush asks for twelve times the bytes it writes. One flush's asks by size: 1,393 of under 256 bytes
+(86,037 bytes together), 55 of under a kilobyte (25,408), 43 of under a page (77,088), 17 of a page (69,632), 32
+of more than a page (237,696). Those of a kilobyte or more, by the line that asks:
+
+| Where | Asks | Bytes | What it is |
+| --- | --- | --- | --- |
+| `build.rs:799`, `write_below` | 26 | 124,928 | `below.extend(written)`: a branch's entries gathered again one child at a time into a vector made with no room, which doubles to hold them |
+| `build.rs:119`, `put_out` | 4 | 49,152 | The run's buffer, doubling as pages join it (W13 names it) |
+| `store.rs:633`, `Store::page` | 9 | 37,008 | A page copied out of the file, one ask each (R7) |
+| `read.rs:225` and `:226` | 7 | 33,616 | A leaf turned into rows |
+| `laid.rs:254` and `:255`, `with_placed` | 7 | 37,312 | A leaf's page copied, and its rows gathered beside it |
+| `laid.rs:367` | 5 | 20,560 | A row held for a change |
+| `build.rs:731` and `:734`, `write_branches` | 8 | 29,328 | A branch's page and its parts |
+| `space.rs:166`, `cuts.rs:65`, `chain.rs:583` and `:588` | 13 | 30,080 | The space kept and the cuts |
+
+The 1,393 small asks were not traced by line. `write_out`'s arm for a child that is a page, which copies its
+fence (`fence.to_vec()`), is asked once for every child of every branch written, and a flush writes four or five
+branches of some hundred children each.
+
+### W14. A branch written again gathers its children once
+
+A finding for the kernel's writer. `Builder::write_below` builds `below` with no capacity and extends it a child
+at a time, and for a child that is a page not changed `write_out` returns a new vector of one entry holding a copy
+of its key. For a branch of a hundred children of which one changed that is a hundred vectors of one, a hundred
+keys copied and a vector doubled seven times. **Figures written before it is built**, for the flush that does
+not fold, in a release build: asks of more than a page 32 to under 12; bytes asked about 500,000 to under
+300,000; asks about 1,500 to under 900, if the copied fences are what the small asks are, which the piece's own
+count is to say. The pages written, 10, and the journal's 300 bytes do not move. The test's ranges are what it
+changes.
+
 ## The read path
 
 After #251 a point read in a snapshot is about 9.6 µs (LMDB 1.1), a snapshot around each read 87 µs (LMDB 2.1), a
