@@ -74,8 +74,7 @@ pub struct Handle {
     known: AtomicU64,
     /// Whether a sync puts what was written on the medium: not in a directory opened without ([`Directory::without_sync`]).
     syncs: bool,
-    /// How many times it has asked the system the file's length, in a build with checks: [`Handle::asked`].
-    #[cfg(debug_assertions)]
+    /// How many times it has asked the system the file's length: [`Handle::asked`].
     asked: AtomicU64,
 }
 
@@ -83,19 +82,11 @@ impl Handle {
     fn of(file: File, map: bool, syncs: bool) -> Handle {
         let map = if map { mapped::Mapped::of(&file) } else { None };
         let known = AtomicU64::new(file.metadata().map_or(0, |metadata| metadata.len()));
-        Handle {
-            file,
-            map,
-            known,
-            syncs,
-            #[cfg(debug_assertions)]
-            asked: AtomicU64::new(0),
-        }
+        Handle { file, map, known, syncs, asked: AtomicU64::new(0) }
     }
 
     /// How many times it has asked the system how long the file is since it was opened: a write within what it knows
-    /// asks nothing.
-    #[cfg(debug_assertions)]
+    /// asks nothing. For tests and readings; not part of the door.
     #[doc(hidden)]
     #[must_use]
     pub fn asked(&self) -> u64 {
@@ -122,7 +113,6 @@ impl Handle {
 impl system::File for Handle {
     /// Asked of the system, and kept as what this open knows.
     fn len(&self) -> u64 {
-        #[cfg(debug_assertions)]
         self.asked.fetch_add(1, Ordering::Relaxed);
         let len = self.file.metadata().map_or(0, |metadata| metadata.len());
         self.known.store(len, Ordering::Release);
@@ -893,7 +883,7 @@ mod tests {
         file.write_all_at(&bytes, 0).expect("it is written");
         let map = super::mapped::Mapped::reserve(&file, 1 << 16, 1 << 12).map(std::sync::Arc::new);
         assert!(map.is_some());
-        let handle = super::Handle { file, map, known: AtomicU64::new(1 << 20), syncs: true };
+        let handle = super::Handle { file, map, known: AtomicU64::new(1 << 20), syncs: true, asked: AtomicU64::new(0) };
         for at in [0, (1 << 16) - 4096, (1 << 16) - 2048, 1 << 16, (1 << 19) + 7, (1 << 20) - 4096] {
             let mut page = vec![0; 4096];
             assert_eq!(handle.copy_out(at, &mut page), Ok(()), "{at}");
@@ -921,7 +911,13 @@ mod tests {
         };
         let ((mapped, of_the_map), (read, of_the_handle)) = (made("mapped", 1, 1 << 17), made("read", 2, 1 << 15));
         let map = super::mapped::Mapped::reserve(&of_the_map, 1 << 16, 1 << 12).map(std::sync::Arc::new);
-        let handle = super::Handle { file: of_the_handle, map, known: AtomicU64::new(1 << 16), syncs: true };
+        let handle = super::Handle {
+            file: of_the_handle,
+            map,
+            known: AtomicU64::new(1 << 16),
+            syncs: true,
+            asked: AtomicU64::new(0),
+        };
         // Past the second's end first, the first to the end last seen: a read that asked the length would be refused,
         // and would then hold the handle to the second's length.
         for at in [(1 << 16) - 4096, 1 << 15, 0] {
@@ -955,7 +951,13 @@ mod tests {
     fn a_read_refused_is_the_system_s_error_and_one_cut_short_past_the_end() {
         use hardwood_kernel::system::File as _;
         use std::sync::atomic::AtomicU64;
-        let of = |file: std::fs::File| super::Handle { file, map: None, known: AtomicU64::new(0), syncs: true };
+        let of = |file: std::fs::File| super::Handle {
+            file,
+            map: None,
+            known: AtomicU64::new(0),
+            syncs: true,
+            asked: AtomicU64::new(0),
+        };
         let dir = std::fs::File::open(std::env::temp_dir()).expect("it opens");
         let mut byte = [0; 1];
         if std::fs::metadata(std::env::temp_dir()).expect("it is there").len() > 0 {

@@ -326,7 +326,6 @@ fn a_punch_or_a_cut_to_the_end_is_done_and_one_past_it_refused() {
 /// before every write, 27 for 24 writes a step). Past it, the length is asked again, and a write within what another
 /// open grew the file to is done; one past what another cut it to, once the length is asked, as the writer asks it
 /// under the lock, is refused.
-#[cfg(debug_assertions)]
 #[test]
 fn a_write_within_the_length_an_open_knows_asks_the_system_nothing() {
     use hardwood_kernel::system::{Fault, File as _};
