@@ -208,12 +208,14 @@ fn a_branch_is_kept_until_branches_push_it_out_and_a_leaf_until_leaves_do() {
     assert_eq!(read(&store, &mut kept, 1), 1, "the oldest branch went");
     assert_eq!([read(&store, &mut kept, 9), read(&store, &mut kept, 7)], [0, 0], "no branch pushed a leaf out");
     assert_eq!(kept.numbers(), 4);
-    // A branch forgotten a thousand times leaves no number of itself.
+    // A branch forgotten a thousand times leaves no number of itself: it is kept once read again, and the other
+    // branch with it, where a number left behind would be taken for the oldest and push one of them out.
     for _ in 0..1_000 {
         kept.forget(number(1));
         assert_eq!(read(&store, &mut kept, 1), 1);
     }
     assert_eq!(kept.numbers(), 4);
+    assert_eq!([read(&store, &mut kept, 1), read(&store, &mut kept, 3)], [0, 0], "both branches are kept");
     // A leaf's number used again for a branch: the page kept is replaced, and its number is a branch's now. Two
     // leaves after it leave it kept, where a leaf's number would have gone.
     let (was, is) = (leaf(9, stamp(9)), branch(9, Seq::new(2, 1)));
