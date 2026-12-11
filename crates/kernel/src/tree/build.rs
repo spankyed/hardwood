@@ -777,7 +777,8 @@ impl<F: File> Db<F> {
         layout: Layout,
         last: bool,
     ) -> Result<Vec<(Bytes, Under)>, Error> {
-        let mut below: Vec<(Bytes, Under)> = Vec::new();
+        // Room for every child at once (W14): a child that is a page comes to one entry, and all but a few are.
+        let mut below: Vec<(Bytes, Under)> = Vec::with_capacity(entries.len());
         // Whether a child that held nothing came first: the keys it covered fall to the next written.
         let mut emptied_first = false;
         for (at, (separator, child)) in entries.iter().enumerate() {
@@ -785,6 +786,16 @@ impl<F: File> Db<F> {
             // hold nothing now.
             let fence = if below.is_empty() { fence } else { separator.as_slice() };
             let last = last && at + 1 == entries.len();
+            if let Node::Page(child) = child {
+                // A page not changed is what it was, put where it goes and into no vector of its own (W14).
+                below.push((fence.to_vec(), *child));
+                if emptied_first {
+                    let from = below.len() - 1;
+                    below[from].1.child.interval = seq;
+                    emptied_first = false;
+                }
+                continue;
+            }
             let written = self.write_out(child, fence, seq, layout, last)?;
             if written.is_empty() {
                 // It holds nothing and goes: the keys it covered are the entry's before it now, or the next's if it

@@ -617,7 +617,7 @@ fn a_reply_flush_as_the_app_writes_it_asks_for_twelve_times_what_it_writes() {
         // A build with checks asks more than twice as often, for its checks.
         let checked = cfg!(debug_assertions);
         let (often, bytes) = match (folds, checked) {
-            (false, false) => (1_400..=1_700, 470_000..=560_000),
+            (false, false) => (0..=899, 0..=299_999),
             (false, true) => (3_100..=3_900, 940_000..=1_070_000),
             (true, false) => (3_900..=4_200, 950_000..=1_100_000),
             (true, true) => (7_400..=7_800, 1_750_000..=1_950_000),
