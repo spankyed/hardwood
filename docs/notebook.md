@@ -30,7 +30,14 @@ whoever writes this up.
   for the length fails it, the journal sealed where the segment once ended. Written before the run: one ask a
   commit and two where it grows, in a release build, and two and four in one with checks. Each came out as
   written. A second mutant, the length asked and not kept, passed every test until `counted.rs` was given a hold
-  opened again, whose commits after its first now ask as a made one's do.
+  opened again, whose commits after its first now ask as a made one's do. The reviewer's plants found two more the
+  tests did not see, the length a making learned not kept: no counted commit crossed a seal. `counted.rs` now counts
+  forty commits of 100,000 bytes from the first after a make, across the seals the journal's files show: one that
+  seals asks two more, the old segment's and the new one's, and the one after it asks as any, as written before
+  the run. That catches the readying's keep. The making's keep of the first segment still passes: the ask it saves
+  is the epoch record's, appended inside `Hold::make`, which nothing counts, once a database. Let stand with it, as
+  the reviewer agreed: a floor read with `<` for `<=`, and a making that answers its size for its length, each an
+  ask more only where a record ends at a seal's room exactly or a segment was made longer before.
 
 - **2026-12-11, the kernel's writer. A grow asked the length the store had just asked.** W9, from the measurer's
   count (#388): a commit that grows the data file asked its length four times, two of them for the grow, the
