@@ -259,6 +259,7 @@ impl<F: File> Db<F> {
         let (mut child, mut level) = (*child, level);
         let mut with = Some(with);
         loop {
+            self.gone_into += 1;
             if level == 1 {
                 match self.get_in_parts(&child, key, with.take().expect("it is given once"))? {
                     Ok(answer) => return Ok(answer),
@@ -952,6 +953,190 @@ impl<F: File> Db<F> {
                 None => Ok(None),
             }
         })
+    }
+
+    /// What is under each of `keys`, which are in order, given to `each` where it is and not copied out: `each` is
+    /// called once for every key, in their order, with how many keys come before it and what is under it, or none
+    /// if the key is not there. A key given twice is answered twice.
+    ///
+    /// The tree is gone down once for them all (E4): each page on the keys' paths is gone into once, however many
+    /// of the keys are under it, and a key is looked for in a leaf from where the key before it was.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfOrder`] where a key is before the one given before it, with no key answered and nothing
+    /// read; and as [`Db::trees`].
+    pub fn get_many_with<K: AsRef<[u8]>>(
+        &mut self,
+        at: At,
+        tree: &[u8],
+        keys: &[K],
+        each: &mut dyn FnMut(usize, Option<&[u8]>),
+    ) -> Result<(), Error> {
+        if keys.windows(2).any(|pair| pair[0].as_ref() > pair[1].as_ref()) {
+            return Err(Error::OutOfOrder);
+        }
+        self.record(|read| keys.iter().for_each(|key| read.key(tree, key.as_ref())));
+        self.reading(at, tree, |db, tree| {
+            match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
+                Some((root, height)) => db.many_in(root, height, keys, 0, each),
+                None => {
+                    (0..keys.len()).for_each(|nth| each(nth, None));
+                    Ok(())
+                }
+            }
+        })
+    }
+
+    /// How many of `keys`, which are in order, come first and are `before` something: the keys before it lie
+    /// together at the front. It looks one key on, then two, then four, and halves what is left, so that a few keys
+    /// before it of many cost a few looks and many cost no more than a search of them all.
+    fn run_before<K>(keys: &[K], mut before: impl FnMut(&K) -> Result<bool, Error>) -> Result<usize, Error> {
+        let (mut low, mut step) = (0, 1);
+        while low + step <= keys.len() && before(&keys[low + step - 1])? {
+            low += step;
+            step *= 2;
+        }
+        let mut high = (low + step - 1).min(keys.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if before(&keys[middle])? {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        Ok(low)
+    }
+
+    /// [`Db::get_many_with`] of `keys` under `node`, the first of them with `first` keys before it in the list.
+    fn many_in<K: AsRef<[u8]>>(
+        &mut self,
+        node: &Node,
+        level: u8,
+        keys: &[K],
+        first: usize,
+        each: &mut dyn FnMut(usize, Option<&[u8]>),
+    ) -> Result<(), Error> {
+        match node {
+            Node::Page(child) => self.many_on_page(child, level, keys, first, each),
+            Node::Leaf(rows, _) => {
+                for (nth, key) in keys.iter().enumerate() {
+                    match rows.binary_search_by(|(held, _)| held.as_slice().cmp(key.as_ref())) {
+                        Ok(at) => self.value_with(&rows[at].1, |value| each(first + nth, Some(value)))?,
+                        Err(_) => each(first + nth, None),
+                    }
+                }
+                Ok(())
+            }
+            Node::Laid(laid, _) => {
+                for (nth, key) in keys.iter().enumerate() {
+                    match laid.get(laid.find(key.as_ref())) {
+                        Some(value) => self.value_with(&value, |value| each(first + nth, Some(value)))?,
+                        None => each(first + nth, None),
+                    }
+                }
+                Ok(())
+            }
+            Node::Branch(entries, _) if entries.is_empty() => {
+                (0..keys.len()).for_each(|nth| each(first + nth, None));
+                Ok(())
+            }
+            Node::Branch(entries, _) => {
+                let mut from = 0;
+                while from < keys.len() {
+                    // The keys under the entry the first is under: those before the next entry's separator.
+                    let under = Self::under(entries, keys[from].as_ref());
+                    let run = match entries.get(under + 1) {
+                        Some((next, _)) => {
+                            1 + Self::run_before(&keys[from + 1..], |key| Ok(key.as_ref() < next.as_slice()))?
+                        }
+                        None => keys.len() - from,
+                    };
+                    self.many_in(&entries[under].1, level - 1, &keys[from..from + run], first + from, each)?;
+                    from += run;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// [`Db::many_in`] of the page `child` and those under it, each searched in its bytes as a get searches it
+    /// ([`Db::get_on_page_with`]). One key is got as a get gets it, its leaf by parts where it may be. Several are
+    /// looked for in the page read whole: a branch gives each of its children the keys under it, and a leaf's
+    /// cells are searched for each key from where the key before it was or would be.
+    fn many_on_page<K: AsRef<[u8]>>(
+        &mut self,
+        child: &Child,
+        level: u8,
+        keys: &[K],
+        first: usize,
+        each: &mut dyn FnMut(usize, Option<&[u8]>),
+    ) -> Result<(), Error> {
+        if let [key] = keys {
+            if self.get_on_page_with(child, level, key.as_ref(), |value| each(first, Some(value)))?.is_none() {
+                each(first, None);
+            }
+            return Ok(());
+        }
+        self.gone_into += 1;
+        let (bytes, is_leaf) = self.believed(child, level)?;
+        if is_leaf {
+            let leaf = Leaf::open(&bytes)?;
+            // The cells before this one are before every key left.
+            let mut from = 0;
+            for (nth, key) in keys.iter().enumerate() {
+                let found = cells::search(leaf.len() - from, |at| {
+                    cells::order(leaf.prefix(), &leaf.cell(from + at)?.key, key.as_ref(), |rest| self.spilled(rest))
+                })?;
+                match found {
+                    Ok(at) => {
+                        from += at;
+                        // Where a value that lies elsewhere lies was held with the leaf.
+                        let value = leaf.cell(from)?.value;
+                        match value.rest {
+                            Some(rest) => each(first + nth, Some(&self.spilled(&rest)?)),
+                            None => each(first + nth, Some(value.here)),
+                        }
+                    }
+                    Err(at) => {
+                        from += at;
+                        each(first + nth, None);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let branch = Branch::open(&bytes)?;
+        if branch.is_empty() {
+            (0..keys.len()).for_each(|nth| each(first + nth, None));
+            return Ok(());
+        }
+        // The entries before `at` are before every key left, and `from` keys are answered.
+        let (mut from, mut at) = (0, 0);
+        while from < keys.len() {
+            // The last entry whose separator is not past the key, and the first of those left if none is.
+            let key = keys[from].as_ref();
+            let under = at
+                + cells::below(branch.len() - 1 - at, true, |nth| {
+                    cells::order(branch.prefix(), &branch.entry(at + nth + 1)?.key, key, |rest| self.spilled(rest))
+                })?;
+            // The keys under it: those before the next entry's separator, the first of which this one is.
+            let run = if under + 1 < branch.len() {
+                let next = branch.entry(under + 1)?.key;
+                1 + Self::run_before(&keys[from + 1..], |key| {
+                    let order = cells::order(branch.prefix(), &next, key.as_ref(), |rest| self.spilled(rest))?;
+                    Ok(order == Ordering::Greater)
+                })?
+            } else {
+                keys.len() - from
+            };
+            let under_it = branch.entry(under)?.child;
+            self.many_on_page(&under_it, level - 1, &keys[from..from + run], first + from, each)?;
+            from += run;
+            at = under;
+        }
+        Ok(())
     }
 
     /// The keys of a range and what is under them, in order from its start or backward from its end, and no more

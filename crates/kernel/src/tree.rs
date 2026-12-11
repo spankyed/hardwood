@@ -792,6 +792,8 @@ pub struct Db<F: File> {
     as_rows: u64,
     /// How many bytes walks have copied to make the keys they gave.
     key_bytes: u64,
+    /// How many pages gets have gone into to search them ([`Db::pages_searched`]).
+    gone_into: u64,
     /// Whether a get reads a leaf that is believed and not kept by parts ([`Db::read_leaves_in_parts`]).
     in_parts: bool,
     /// The bytes the parts of such a leaf are copied into, each where it lies in its page.
@@ -1207,6 +1209,7 @@ impl<F: File> Db<F> {
             searched: 0,
             as_rows: 0,
             key_bytes: 0,
+            gone_into: 0,
             in_parts: false,
             parts: Vec::new(),
             parted: None,
@@ -1369,6 +1372,14 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn key_bytes_copied(&self) -> u64 {
         self.key_bytes
+    }
+
+    /// How many pages gets have gone into to search them, since it was made or opened: one for each page of a get's
+    /// path, kept or not, and for keys asked for together ([`Db::get_many_with`]) one for each page on their paths,
+    /// however many of them are under it (E4). A node a write holds in memory is not a page, and is not counted.
+    #[must_use]
+    pub fn pages_searched(&self) -> u64 {
+        self.gone_into
     }
 
     /// Of what [`Db::runs_written`] counts, the space chain's, since it was made or opened: the commits that wrote a

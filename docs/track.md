@@ -1471,6 +1471,26 @@ path once, not k times, and k keys in k leaves under one branch read the branch 
 reads on the simulated system for both, and for keys spread over the whole tree, where it must cost no more
 than k gets. The reading: 150 and 450 keys of a tree of 500 thousand, beside as many gets.
 
+**What a get counts today.** A reader keeps the pages it read (R7, R11), so k gets of one leaf already copy its
+path out of the file once. What they still do k times is go down: each get finds the root among what is kept,
+searches it, finds the branch under it, searches that, and finds the leaf. So the count E4 moves is not pages
+copied, which it must not raise, but **pages searched**: how many times a page is gone into to be searched. The
+tree counts it (`Db::pages_searched`), one for each page of a get's path.
+
+**Written before it was built** (2026-12-11, on `kernel/keys-in-one-descent`, over R17):
+
+- **The count.** Of a tree of three levels, k keys of one leaf search 3 pages where k gets search 3k. Keys of L
+  leaves under one branch search L + 2. Every key of a tree, asked for together, searches each of its pages
+  once. Keys spread over the tree search no more pages than as many gets, and copy no more bytes out of the
+  file than as many gets by a reader in the same state.
+- **The time.** A get inside a snapshot is 1.1 to 1.3 µs here, a third of it the search of two branches, a sixth
+  finding three kept pages, a third its leaf read by parts. 450 keys spread evenly over 500,000 rows lie each
+  in a leaf of its own, two or so under each lowest branch: the root is searched once, a lowest branch once
+  for two keys, and each leaf as a get reads it: **0.8 of a get a key**. 150 keys that lie one after another
+  are in half a dozen leaves, each read whole once and searched from where the key before was found: **under
+  0.2 of a get a key**. Beside LMDB, whose cursor set to a key looks first in the page it is on: not written,
+  since LMDB's time for it has not been read here.
+
 ## The step's budget
 
 `speed.step-and-reply` holds only if a step with nothing synced is faster than LMDB's at the median, and LMDB's is
