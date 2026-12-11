@@ -480,6 +480,20 @@ Not claims yet: each needs a decision before it can be one.
   after its process added to the word, and that what it reads is no older than a number loaded after that write.
   The start as designed marks, then loads; the one weighed here stores, then loads the root. Either reads what a
   writer that did not look at it reuses nothing of.
+- Whether a believed page is searched in the map, and not copied out to be searched ([track.md](track.md), The
+  floor, R13). design.md's Reads has a page whose structure a read walks copied out of the map whole, into bytes
+  the door owns. LMDB searches a page where it lies, and that copy is what is left of a point read over LMDB's
+  once a reader keeps its branches (R11) and begins with the tree the reader before it left (R12). It would cost
+  the rule that a page is read from owned bytes, and a second kernel that reads the map under the copy's guard,
+  where a fault in the middle of a search is a failed read as it is in the middle of a copy. It touches
+  `reader.believes-what-it-summed`: a page searched in the map was summed when it was first believed, and changes
+  under a search only by rot or by a writer that breaks `cost.page-written-once`. It is decided after a reading,
+  with the machine quiet, of what the copy costs a get.
+- Whether a page is larger than 4 KiB for a database of apack's shape ([track.md](track.md), E2 and The floor). A
+  reply flush touches 120 pages of 4 KiB where LMDB touches 81 of 16 KiB: half again as many pages and a third
+  of the bytes. What a page costs whatever its size is paid more often, and what it costs by the byte less. It
+  is decided by E2's reading once W5 and W6 have a page's cost near its floor: today's 27 µs a page says nothing
+  of what the floor's would.
 - Tail-merge exactness: that BM25 statistics and vector recall are the same with a tail as without.
 - Whether Electron's Crashpad pre-empts the fault handler on macOS. It can only be answered inside Electron, so its
   check will live with elmdb's Node binding.
