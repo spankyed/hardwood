@@ -33,6 +33,20 @@ fn syncs_and_changes(asked: &Calls) -> Calls {
         .collect()
 }
 
+/// What a round asks once its sync returns, every commit durable and no record yet carrying that (D2c): one write of
+/// the newest segment, the record that vouches, which the round does not sync.
+fn vouch(newest: u64) -> Calls {
+    Calls::from([(format!("write segment {newest}"), 1)])
+}
+
+/// `calls` with `more` added to them.
+fn with(mut calls: Calls, more: Calls) -> Calls {
+    for (call, n) in more {
+        *calls.entry(call).or_insert(0) += n;
+    }
+    calls
+}
+
 fn syncs(asked: &Calls) -> Calls {
     asked.iter().filter(|(call, _)| call.starts_with("sync ")).map(|(c, n)| (c.clone(), *n)).collect()
 }
@@ -67,7 +81,8 @@ fn segments(machine: &Machine) -> Vec<u64> {
 }
 
 /// Rounds over drawn commits, 1 to 100 of them, in a journal of one segment: each asks one sync, of that segment, and
-/// nothing else that syncs or changes a file, the data file above all; and no commit asks for a sync of its own.
+/// nothing else that syncs or changes a file, the data file above all, but the record that vouches for what it made
+/// durable, written after it and not synced ([`vouch`]); and no commit asks for a sync of its own.
 // holds: cost.one-sync-a-round
 #[test]
 fn a_round_syncs_the_one_segment_once_however_many_commits_and_a_commit_syncs_nothing() {
@@ -85,7 +100,7 @@ fn a_round_syncs_the_one_segment_once_however_many_commits_and_a_commit_syncs_no
             assert_eq!(hold.sync(), Ok(committed), "the round makes every commit durable");
             let round_asked = asked.take();
             let [only] = segments(&machine)[..] else { panic!("seed {seed}: the journal is one segment") };
-            let expected = Calls::from([(format!("sync segment {only}"), 1)]);
+            let expected = with(Calls::from([(format!("sync segment {only}"), 1)]), vouch(only));
             assert_eq!(syncs_and_changes(&round_asked), expected, "seed {seed}, round {round}: {round_asked:?}");
         }
     }
@@ -128,7 +143,10 @@ fn a_round_over_commits_in_several_segments_syncs_each_segment_written_to_once()
                 let sealed = committing.get(&format!("write segment {last}")).copied();
                 assert_eq!(sealed, Some(1), "seed {seed}, round {round}: segment {last} holds the seal alone");
             }
-            let syncs_of = syncs_and_changes(&round_asked);
+            // The record that vouches, written to the newest segment after the syncs: a change, and not synced.
+            let newest = *after.last().expect("a segment");
+            let mut syncs_of = syncs_and_changes(&round_asked);
+            assert_eq!(syncs_of.remove(&format!("write segment {newest}")), Some(1), "seed {seed}, round {round}");
             assert!(
                 syncs_of.iter().all(|(call, n)| call.starts_with("sync segment ") && *n == 1),
                 "seed {seed}, round {round}: segments only, each once: {round_asked:?}"
@@ -146,7 +164,7 @@ fn a_round_over_commits_in_several_segments_syncs_each_segment_written_to_once()
 }
 
 /// A checkpoint between commits and the round after: the checkpoint's syncs are its own, the data file once among
-/// them, and the round after it syncs no data file and no file twice.
+/// them, and the round after it syncs no data file and no file twice, and writes only the record that vouches.
 // holds: cost.one-sync-a-round
 #[test]
 fn a_checkpoint_s_syncs_are_its_own_and_the_round_after_it_syncs_no_data_file() {
@@ -168,6 +186,7 @@ fn a_checkpoint_s_syncs_are_its_own_and_the_round_after_it_syncs_no_data_file() 
         assert_eq!(hold.sync(), Ok(committed));
         let round = asked.take();
         let [only] = segments(&machine)[..] else { panic!("seed {seed}: the journal is one segment") };
-        assert_eq!(syncs_and_changes(&round), Calls::from([(format!("sync segment {only}"), 1)]), "seed {seed}");
+        let expected = with(Calls::from([(format!("sync segment {only}"), 1)]), vouch(only));
+        assert_eq!(syncs_and_changes(&round), expected, "seed {seed}");
     }
 }

@@ -406,6 +406,14 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
 /// Read: as written wherever a commit follows the load, three copies of 198 bytes, the last record and eight; and
 /// with none after it, where no record vouches for a place, the whole journal, 252,257 bytes in eight copies.
 ///
+/// Since D2c, every sync here leaves a record that vouches for what it made durable, 40 bytes, its header alone, and
+/// that is the newest record a read finds. Written before the run: the vouch and eight bytes, 48, in two copies, at
+/// every count of small commits, and at none the whole journal no longer, the load's sync vouching; with the check,
+/// that and the whole journal with one copy and 40 bytes more for each vouch in it. Read: 48 bytes at every count, as
+/// written, but in three copies, since a record is read as its length and then whole (`Reading::whole`), and four
+/// bytes more say nothing follows: #389's 198 were 4, 190 and 4 the same way. And so with the check each vouch is two
+/// copies and 44 bytes more, not one and 40.
+///
 /// A build with checks reads more, and that is not what a read costs: there `Unlocked::check` reads the whole
 /// journal again at every read, to hold what it read on to it. Counted at the system, as here, that reading is
 /// among the copies, so the figures are held by build. (It was first read in such a build alone and taken for a
@@ -413,9 +421,9 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
 #[test]
 fn a_read_that_writes_nothing_ends_by_reading_the_journal_and_asks_its_length_at_each_copy() {
     /// Copies and bytes a read, by how many small commits follow the load.
-    const READ: [(u64, u64); 4] = [(8, 252_257), (3, 198), (3, 198), (3, 198)];
+    const READ: [(u64, u64); 4] = [(3, 48), (3, 48), (3, 48), (3, 48)];
     /// The same in a build with checks, the whole journal read again among them.
-    const WITH_THE_CHECK: [(u64, u64); 4] = [(16, 504_514), (13, 252_649), (15, 252_843), (17, 253_037)];
+    const WITH_THE_CHECK: [(u64, u64); 4] = [(13, 252_349), (17, 252_587), (21, 252_825), (25, 253_063)];
     let figures = if cfg!(debug_assertions) { WITH_THE_CHECK } else { READ };
     for (small, today) in figures.into_iter().enumerate() {
         let dir = fresh("counted-reading");
@@ -511,6 +519,131 @@ fn a_large_value_put_whole_is_written_to_the_journal_and_to_the_data_file() {
         assert_eq!(commit.bytes - commit.to_data, TEXT as u64 + 90, "commit {round}: {each:#?}");
         assert!((2..=4).contains(&commit.writes), "commit {round}: {each:#?}");
         assert_eq!(commit.syncs, 0, "commit {round}: {each:#?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn row_key(kind: &str, number: u64) -> Vec<u8> {
+    [b"row/", kind.as_bytes(), b"/", &number.to_be_bytes()[..]].concat()
+}
+
+fn edge_keys(from: u64, to: u64) -> [Vec<u8>; 2] {
+    let key = |side: &[u8], at: u64, other: u64| {
+        [side, b"has_message_text/", &at.to_be_bytes()[..], b"/", &other.to_be_bytes()[..]].concat()
+    };
+    [key(b"edge/out/", from, to), key(b"edge/in/", to, from)]
+}
+
+/// A flush of a reply as the app writes one today (`Trace::streamed_reply_as_the_app_writes_it` of the measuring
+/// program, by hand): the message read, a segment of what arrived put, and the two keys of its link; and at the
+/// thirty-second segment the text so far put whole, the message put, and every segment and its link deleted. Over
+/// 20,000 rows, as many links and 200 texts.
+///
+/// Written before the run, for a flush that does not fold: 8 to 10 pages to the data file, a leaf and its branches
+/// in each of two trees, the catalog and the space kept; about 400 bytes to the journal. Read: 10 pages, as
+/// written, and 300 bytes where about 400 were. What was not written and is the finding: to write those 40,960 bytes a flush asks the
+/// allocator about 1,500 times for about 500,000 bytes, twelve times what it writes. It turns 5 pages into rows
+/// and copies 9 out of the file. A flush that folds writes 15 or 16 pages and its text and 5,003 bytes to the
+/// journal, and asks about 4,000 times for about a million bytes.
+///
+/// What holds the asks is what the pieces that follow bring down (`docs/track.md`, W14), as the put's are held
+/// above.
+#[test]
+fn a_reply_flush_as_the_app_writes_it_asks_for_twelve_times_what_it_writes() {
+    const MESSAGE: u64 = 10_000;
+    const FOLD: usize = 32;
+    let dir = fresh("counted-reply");
+    let counts = Arc::new(Counts::default());
+    let directory = Directory::open(&dir).expect("it is there").without_sync();
+    let system = Counted { directory, counts: Arc::clone(&counts) };
+    let mut hold = Hold::make(system, PAGE, WHICH, LEAST, 1).expect("it is made");
+    for thousand in 0..20u64 {
+        hold.transact(|db| {
+            (thousand * 1_000..(thousand + 1) * 1_000).try_for_each(|n| {
+                db.put(b"rows", &row_key("message", n), &[7; 185])?;
+                let [out, back] = edge_keys(n, n + 1);
+                db.put(b"edges", &out, &[])?;
+                db.put(b"edges", &back, &[])?;
+                if n % 100 == 0 {
+                    db.put(b"large", &[b"large/message/text/", &n.to_be_bytes()[..]].concat(), &[9; 18_800])?;
+                }
+                Ok(())
+            })
+        })
+        .expect("it loads");
+    }
+    let (row, field) = (row_key("message", MESSAGE), [b"large/message/text/", &MESSAGE.to_be_bytes()[..]].concat());
+    let mut text: Vec<u8> = Vec::new();
+    let mut segments: Vec<u64> = Vec::new();
+    let mut each = Vec::new();
+    for flush in 0..(2 * FOLD as u64) {
+        let more = vec![flush as u8; 78];
+        text.extend_from_slice(&more);
+        let segment = 1_000_000 + flush;
+        segments.push(segment);
+        let folds = segments.len() >= FOLD;
+        let before = counts.read();
+        let tree = hold.tree();
+        let was = (tree.pages_as_rows(), tree.store().pages_read(), tree.store().structures_held(), asks());
+        hold.transact(|db| {
+            db.get(At::Writing, b"rows", &row)?;
+            db.put(b"rows", &row_key("segment", segment), &more)?;
+            let [out, back] = edge_keys(MESSAGE, segment);
+            db.put(b"edges", &out, &[])?;
+            db.put(b"edges", &back, &[])?;
+            if folds {
+                db.get(At::Writing, b"large", &field)?;
+                db.put(b"large", &field, &text)?;
+                db.put(b"rows", &row, &[8; 185])?;
+                for segment in &segments {
+                    let [out, back] = edge_keys(MESSAGE, *segment);
+                    db.delete(b"edges", &out)?;
+                    db.delete(b"edges", &back)?;
+                    db.delete(b"rows", &row_key("segment", *segment))?;
+                }
+            }
+            Ok(())
+        })
+        .expect("it is committed");
+        if folds {
+            segments.clear();
+        }
+        let tree = hold.tree();
+        let work = (
+            tree.pages_as_rows() - was.0,
+            tree.store().pages_read() - was.1,
+            tree.store().structures_held() - was.2,
+            asks().0 - was.3.0,
+            asks().1 - was.3.1,
+        );
+        each.push((folds, text.len() as u64, counts.read().since(before), work));
+    }
+    // The first two flushes, and the two after a fold, make the segments' and the links' places again; every one
+    // between is the same.
+    let settled = each.iter().copied().enumerate().filter(|(flush, _)| flush % FOLD >= 2);
+    for (flush, (folds, text, commit, (as_rows, copied, held, asks, asked))) in settled {
+        let (pages, journal) = (commit.to_data / u64::from(PAGE), commit.bytes - commit.to_data);
+        assert_eq!(commit.to_data % u64::from(PAGE), 0, "flush {flush}: {each:#?}");
+        assert!((4..=9).contains(&commit.writes), "flush {flush}: {each:#?}");
+        // A build with checks asks more than twice as often, for its checks.
+        let checked = cfg!(debug_assertions);
+        let (often, bytes) = match (folds, checked) {
+            (false, false) => (1_400..=1_700, 470_000..=560_000),
+            (false, true) => (3_100..=3_900, 940_000..=1_070_000),
+            (true, false) => (3_900..=4_200, 950_000..=1_100_000),
+            (true, true) => (7_400..=7_800, 1_750_000..=1_950_000),
+        };
+        if folds {
+            assert!((15..=16).contains(&pages), "flush {flush}: {each:#?}");
+            assert_eq!(journal, text + 5_003, "flush {flush}: {each:#?}");
+            assert_eq!((as_rows, copied, held), (7, 12, 4), "flush {flush}: {each:#?}");
+        } else {
+            assert_eq!(pages, 10, "flush {flush}: {each:#?}");
+            assert_eq!(journal, 300, "flush {flush}: {each:#?}");
+            assert_eq!((as_rows, copied, held), (5, 9, 2), "flush {flush}: {each:#?}");
+        }
+        assert!(often.contains(&asks), "flush {flush}: {asks} asks: {each:#?}");
+        assert!(bytes.contains(&asked), "flush {flush}: {asked} bytes asked: {each:#?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

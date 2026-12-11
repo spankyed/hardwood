@@ -55,13 +55,18 @@ fn a_process_recovers_the_session_and_every_other_is_expired_until_it_attaches_a
     assert_eq!(maker.transact(|db| db.put(b"t", b"x", b"y")).map(|_| ()), Err(Error::Poisoned));
     assert_eq!(maker.read().map(|_| ()), Err(Error::Poisoned));
     // One recovers: the new epoch's commit, synced, durable.
+    let vouched = maker.vouched();
     let epoch = maker.recover().expect("it recovers");
     assert_eq!(epoch, Seq::new(2, 1));
     let lock = maker.lock_file();
     assert_eq!(lock.generation().number, generation.number + 1);
     assert!(!lock.generation().poisoned);
     assert_eq!((lock.committed(), lock.durable(), lock.epoch()), (epoch, epoch, Some((2, false))));
-    assert_eq!(lock.durable_at(), maker.journal().tail(), "the epoch commit's record ends at the tail");
+    // The epoch commit's record ends where the durable number's does, and the recovery, letting go, vouches for it
+    // in a record of 40 bytes after it (D2c).
+    assert_eq!(maker.vouched(), vouched + 1);
+    let end = lock.durable_at();
+    assert_eq!((end.segment, end.at + 40), (maker.journal().tail().segment, maker.journal().tail().at));
     // What the system still had of the stretch is kept, and written: every commit is durable, by where its
     // epoch ended.
     assert_eq!(rows(&mut maker), after);

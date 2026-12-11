@@ -478,6 +478,11 @@ impl Laid {
     }
 
     /// Its rows, as the path of rows holds them.
+    /// Its keys, in order, whole: what is weighed of it where only its keys matter, with no value copied.
+    pub(super) fn keys(&self) -> Vec<Bytes> {
+        self.run.iter().flat_map(|buffer| (0..buffer.len()).map(move |nth| buffer.key(nth))).collect()
+    }
+
     pub(super) fn rows(&self) -> Vec<Row> {
         self.run.iter().flat_map(Buffer::rows).collect()
     }
