@@ -165,11 +165,11 @@ fn leaf_with(data: &[u8], key: &[u8]) -> (usize, usize) {
 /// first and held to the parent, and the read then goes as a whole read does, which says the page is not the child.
 /// And a leaf whose page begins as its parent has it and has changed after that, which a writer that writes a page
 /// once never does, is answered with a refusal and not a panic, where a cell says it goes on past the page: its key
-/// first, then its value.
+/// first, then its value, then its value by a length a cell may have.
 #[test]
 fn a_leaf_that_changed_since_it_was_believed_is_refused_as_a_whole_read_refuses_it() {
     let size = PAGE as usize;
-    for change in 0..3 {
+    for change in 0..4 {
         let machine = Machine::new();
         let (mut hold, [rows, _]) = made(&machine);
         let mut reader = hold.read().expect("it begins");
@@ -184,7 +184,12 @@ fn a_leaf_that_changed_since_it_was_believed_is_refused_as_a_whole_read_refuses_
             0 => file.write(at, &data[other * size..(other + 1) * size]).expect("it is written"),
             // The cell's key said to be longer than a page, then its value.
             1 => file.write(at + begins as u64 + 1, &[0xff, 0xff]).expect("it is written"),
-            _ => file.write(at + begins as u64 + 3, &[0xff, 0xff]).expect("it is written"),
+            2 => file.write(at + begins as u64 + 3, &[0xff, 0xff]).expect("it is written"),
+            // Its value said to be as long as a cell may hold, which from where this cell lies is past the page.
+            _ => {
+                assert!(begins + 1_024 > size, "the cell lies within a value's length of the page's end");
+                file.write(at + begins as u64 + 3, &1_024_u16.to_le_bytes()).expect("it is written");
+            }
         }
         let got = reader.read(|tree| tree.get(At::Newest, b"t", &key(2)));
         match change {
