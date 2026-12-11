@@ -801,6 +801,88 @@ Three pieces, in this order, each with the figure #388's test is changed to hold
   lock last, and its model comes before its code. After it: no ask for a commit that does not grow, and none for
   one that grows the file itself.
 
+### W12. A copy out of a segment within the length its open knows asks nothing
+
+Writer: the kernel's. The reader's piece of W10: a file read with no map asks its length before every copy
+(`Handle::copy_out`), so a check of the journal asks as many lengths as it makes copies. Read 2026-12-11
+(`crates/sys/tests/counted.rs`): three asks a read through an open that writes nothing, one for each copy.
+
+**What a read through an open that writes nothing copies, read with it** (2026-12-11, #389): over a tree loaded
+in one commit and synced, with one to three commits of one row after it, each synced before the next, and the
+writer closed, a read copies the last record and eight bytes out of the journal, 198 bytes in three copies, and
+nothing out of the data file: as written before the run, and as design.md says. With no commit after the load no
+record vouches for a place, and a read copies the whole journal, 252,257 bytes.
+
+It was first read in a build with checks alone, 252 KiB a read at every case, and sent to the kernel's writer as
+a defect. It is none: in such a build `Unlocked::check` reads the whole journal again at every read, to hold what
+it read on to it, and a count taken at the system has that reading in it. The test holds each build's figures
+apart. A count at the system is taken in a release build, or says what a build with checks adds.
+
+### What a large value put whole writes
+
+Counted 2026-12-11 for the kernel's writer, who asked before anyone guesses at a piece for the three unsynced rows
+(`crates/sys/tests/counted.rs`, #389): a text of 18,800 bytes put again at every commit, over a tree of 2,000
+rows. Each figure was written before the run and read as written. A commit writes 36,864 bytes to the data file,
+nine pages: the value's five and four of the tree and the space kept. It writes 18,890 to the journal: the record
+carries the value whole, and 90 bytes of its own. So the text goes out twice a put, 55,754 bytes for 18,800, in
+two to four writes. The counts are the measurer's; a record that names a value's pages and does not carry its
+bytes is the kernel writer's piece, a change of format, its model first.
+
+**The work of that put, split** (the same test; asked for by the kernel's writer before a piece is chosen).
+Written before the run: two pages turned into rows, none copied out of the file, 60 asks of the allocator or
+fewer. Read, every put the same but the allocator's by a few:
+
+- one page turned into rows, and one held to its structure;
+- three pages copied out of the file, 12,288 bytes, where none was written: which three is not yet said;
+- some 500 asks of the allocator, for some 350,000 bytes: nineteen times the value. By size, in one put: 8 asks
+  of 16 to 32 KiB, 145,568 bytes, the value copied seven or eight times, and one more of 32 KiB; 19 of a page's
+  size, 81,744 bytes, two for each page written; 124 of 128 to 255 bytes, 66 of 64 to 127 and 214 of under 16,
+  rows and keys. (A release build's. A build with checks asks twice as often, 1,030 times for 570,000 bytes,
+  which was read first and is not what a put costs.)
+- 21 checksums of 28,672 bytes through the file's own sum.
+
+So what a put of a large value costs over LMDB's is not bytes written but copies: of the value, of each page it
+writes, and of a leaf's rows. The test holds these as they are today.
+
+What the count does not say: that the bytes are where the time is. LMDB at 16 KiB writes the value's two pages
+and its path, more bytes than this. The floor's count of the same row has the door turning pages into rows and
+calling for pages several times a page written, which W5 and W6 began on.
+
+### W13. A put copies its value once
+
+Writer: the kernel's. Bookkeeping: what is written to the file and to the journal is byte for byte as before,
+held by the sim's log of writes against the build before it. It is the piece for the gate's open row, the text
+put whole, which W5 and W6 did not move.
+
+**Where the copies are** (2026-12-11, the measurer's: every ask of 3,000 bytes or more in one put of the
+18,800-byte text, each with the stack that made it, in a release build with symbols). The value is copied whole
+six times, and a seventh as its pages are gathered:
+
+1. `tree/write.rs`, `put`: `Value::Here(value.to_vec())`, handed to the change.
+2. `tree/laid.rs`, `try_change`: cloned into the leaf's held rows.
+3. `tree/write.rs`, `put`: `Done::Put { .. value: value.to_vec() }`.
+4. `commit.rs`, `write`: the list of what was done cloned whole, each `Done` with its value.
+5. `tree/build.rs`, `reached`: cloned as the values that lie elsewhere are collected (`Laid::value`).
+6. `tree/laid.rs`, `with_placed`: cloned as the leaf's rows are collected (`Laid::value` again).
+7. `tree/build.rs`, `put_out`: the run's pages gathered into one buffer that grows by doubling, five asks to 32 KiB.
+
+And a page's size: five from `out_bytes`, a page made for each of the value's five; three from `Store::page`,
+the three pages copied out of the file; three from `try_change`, a leaf's page cloned to be changed; two from
+`with_placed`; and one or two each from `write_branches`, `write_space_after` and `write_below`. The record's
+encoding asks for nothing of that size.
+
+**The piece.**
+
+- A value in memory is shared and not owned: `Value::Here`, `Done::Put` and a leaf's held rows hold one `Rc` of
+  the bytes the put copied. Copies 2 to 6 become a count raised.
+- A run of pages a value spills to is laid straight into one buffer of its exact length: no page made for each,
+  and no gathering by doubling.
+
+**Written before it is built**, for a put of the 18,800-byte text, a release build: asks of 16 KiB or more, 9 to
+2, the put's one copy and the run's buffer; asks of a page's size from `out_bytes`, 5 to 0; all asks, some 500 to
+under 100; bytes asked for, some 350,000 to under 80,000. The record's encoding stays a copy, and the entry says
+so. `crates/sys/tests/counted.rs` holds today's figures and is changed to hold these.
+
 ## The read path
 
 After #251 a point read in a snapshot is about 9.6 µs (LMDB 1.1), a snapshot around each read 87 µs (LMDB 2.1), a
