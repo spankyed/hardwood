@@ -423,6 +423,7 @@ impl<F: File> Db<F> {
             key.clear();
             key.extend_from_slice(leaf.prefix());
             key.extend_from_slice(cell.key.here);
+            self.key_bytes += (leaf.prefix().len() + cell.key.here.len()) as u64;
             if let Some(rest) = &cell.key.rest {
                 key.extend(self.spilled(rest)?);
             }

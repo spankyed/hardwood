@@ -790,6 +790,8 @@ pub struct Db<F: File> {
     searched: u64,
     /// How many pages have been turned into rows or entries in memory.
     as_rows: u64,
+    /// How many bytes walks have copied to make the keys they gave.
+    key_bytes: u64,
     /// What each handle holds: the commit's place among the commits.
     held: BTreeMap<u64, usize>,
     /// How many handles have been given.
@@ -1189,6 +1191,7 @@ impl<F: File> Db<F> {
             found: (None, Vec::new()),
             searched: 0,
             as_rows: 0,
+            key_bytes: 0,
             held: BTreeMap::new(),
             handles: 0,
             write: None,
@@ -1340,6 +1343,14 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn pages_as_rows(&self) -> u64 {
         self.as_rows
+    }
+
+    /// How many bytes walks of pages have copied to make the keys they gave, since it was made or opened: a leaf's
+    /// prefix once for the leaf, and of each key what its cell has after that (R14). A key's rest that lies elsewhere
+    /// is not counted.
+    #[must_use]
+    pub fn key_bytes_copied(&self) -> u64 {
+        self.key_bytes
     }
 
     /// Of what [`Db::runs_written`] counts, the space chain's, since it was made or opened: the commits that wrote a

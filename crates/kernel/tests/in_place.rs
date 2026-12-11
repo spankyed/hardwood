@@ -374,3 +374,42 @@ fn a_count_and_a_sum_read_the_pages_a_range_s_ends_are_in_and_no_page_between() 
         assert!(read >= 4, "{read} pages read: the tree is not of three levels, or an end's pages were not read");
     }
 }
+
+/// A walk copies a leaf's prefix once for the leaf, and of each key only what its cell has after it (R14): every key
+/// of this tree begins with the same forty-three bytes and ends in five of its own, so a walk of all of it copies no
+/// more than five bytes a row and a key a page it read, where each row's whole key would be forty-eight a row; and it
+/// copies a byte a row at least, since no two keys of a leaf are the same.
+#[test]
+fn a_walk_copies_a_leaf_s_prefix_once_and_of_each_key_what_its_cell_has_after_it() {
+    const ROWS: u32 = 4_000;
+    let shared = b"what every key of this tree begins with, 43";
+    let key = |n: u32| [shared.as_slice(), format!("{n:05}").as_bytes()].concat();
+    let machine = Machine::new();
+    let mut writer = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    writer
+        .transact(|db| {
+            db.create_tree(b"w", Layout::default())?;
+            (0..ROWS).try_for_each(|n| db.put(b"w", &key(n), &[7; 16]).map(|_| ()))
+        })
+        .expect("it is committed");
+    let mut reader = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+    reader.catch_up().expect("it follows");
+    let whole: Range = (Bound::Unbounded, Bound::Unbounded);
+    for backward in [false, true] {
+        let db = reader.tree();
+        let (bytes, pages) = (db.key_bytes_copied(), db.store().pages_read());
+        let mut next = if backward { ROWS } else { 0 };
+        db.scan_with(At::Newest, b"w", &whole, backward, &mut |found, _| {
+            next -= u32::from(backward);
+            assert_eq!(found, key(next).as_slice());
+            next += u32::from(!backward);
+            true
+        })
+        .expect("it is walked");
+        assert_eq!(next, if backward { 0 } else { ROWS }, "every row was given");
+        let (bytes, pages) = (db.key_bytes_copied() - bytes, db.store().pages_read() - pages);
+        let most = u64::from(ROWS) * 5 + pages * 48;
+        assert!(bytes <= most, "{bytes} bytes copied for {ROWS} keys read from {pages} pages: more than {most}");
+        assert!(bytes >= u64::from(ROWS), "{bytes} bytes copied for {ROWS} keys");
+    }
+}
