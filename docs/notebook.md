@@ -193,6 +193,35 @@ whoever writes this up.
   buffer cannot lay. Reached by a drawn put in `laid.rs`'s property test, it panicked as "unreachable" in the change;
   the change goes as rows there, as it did before W5.
 
+- **2026-12-11, the kernel's writer. A writer open and idle made every read read its unsynced tail again.** D2b
+  read on from the newest commit a record names durable. A writer that synced and then wrote nothing more left that
+  number in the lock file, where a read-only open cannot look, so every read read again what it had appended since
+  the last record that carried it: 0.26 to 7.3 ms a get where a closed writer's was 4 µs. D2c's writer appends a
+  record that carries the number, a vouch, when a sync leaves every commit durable and the newest record does not
+  say so. Its model (#366) settled who appends it when several processes go idle at once: the holder of the writer
+  lock marks why it holds it, and a sync waits only behind a vouch, which holds the lock for a look and an append,
+  and leaves the record to any other holder, which looks as it lets go. Written before the run: behind a vouch that
+  never ends, ten waits of a tenth of a second and no record; with a write holding the lock, no wait and one record,
+  the write's; a read after a hundred commits and a sync, 48 bytes where it read 9,706. Each came out as written on
+  the first run. The one compile error was a name: the look under the lock and the count of vouches were both
+  `vouched`. The whole kernel suite then failed ten files, and two of them were the code's. Every take of the writer
+  lock woke the word's sleepers, a call to the system at each begin that `membership.rs` counted: the wake is now
+  made only while a word of the lock file counts a waiter. And the vouch's tries, which never wait, broke counts
+  written of the steps around them: a checkpoint has a seventh step where its round made something durable, and a
+  waiter's tries are held as the round's and the look's apart. The rest read the journal's tail, now a vouch past
+  where they looked, or set up a recovery whose last record carried less than the newest: those leave the record
+  to a write held open. One, that no holder of the sync lock is passed, held with the clock's jumps on its 32
+  seeds by their draws, and the looks' calls moved one: it runs with the clock still, as what it holds needs. The
+  checks crate then failed four files on CI and on the desk. One was the code's, below under what a check caught.
+  The rest D2c moves by design: a round writes the vouch after its sync, a write and no sync (`rounds.rs`); a look's
+  tries in a wait are held apart (`group_sync.rs`); the slow waiter, slow by turns, runs with the clock still, since
+  one load fewer as nothing is wanted moved seed 52 onto an earned pass; and a recovery after a session that vouched
+  answers a number of the epoch lost Lost at once, before any sync, where the power kept the record (`attached.rs`).
+  And #389's read with the writer closed, at every count of small commits, now reads the vouch: 48 bytes where it
+  read 198, and where no commit followed the load 48 where it read the whole journal, 252,257. The bytes came out as
+  written; the copies did not, three where two were written, since a record is read as its length and then whole,
+  and four bytes more say nothing follows.
+
 - **2026-12-10, the kernel's writer. A check that read the whole journal to say two numbers.** D2's read-only open
   checked, after each read, that its checkpoint was still the newest or the one before, by reading the journal again
   from the oldest segment kept and decoding every operation in it. D2b keeps what the open read and reads on from
@@ -223,6 +252,14 @@ whoever writes this up.
 For the kernel's writer and the reviewer to fill from their own work: a defect a model found before the code
 was written, a survivor of a mutant run that showed a test checked nothing, a property no run could break. Each
 with what kind of check it was, and whether a test of the ordinary kind would have found it.
+
+- **2026-12-11, the kernel's writer. A panic in the mark left the writer lock held for good.** D2c's first build
+  marked why the writer lock was held just after taking it, and made the guard that lets the lock go on an unwind
+  after that. The mark may call the system to wake a waiter, and a panic there unwound past a lock with no guard:
+  the reviewer's check that panics at each call in turn (`panics.rs`) found the other process asleep on it, with
+  nothing left to wake it. The guard now comes first at each of the three takes, and the count of those waiting
+  behind a vouch is a guard of its own, so that a look that unwinds leaves the count as it found it. A test of the
+  ordinary kind would not have found it: the wake panics only where a system call does.
 
 - **2026-12-09, the measurer and the kernel's writer. A review found a check the model could not tell from a wrong
   one; the model then broke it in 11 steps.** The first model of a store a process's readers share (#264) had a

@@ -212,8 +212,9 @@ fn a_round_of_waiting_for_durability_syncs_the_journal_once_however_many_commits
     for commits in [1, 10, 100] {
         let asked = round(commits);
         // Written before it was read: one sync, of the segment the commits lie in, and nothing else that syncs or
-        // changes a file, the data file above all.
-        let expected = BTreeMap::from([("sync segment 0".to_string(), 1)]);
+        // changes a file, the data file above all, but the record that vouches for what it made durable: one write
+        // of the segment, after the sync and not synced (D2c).
+        let expected = BTreeMap::from([("sync segment 0".to_string(), 1), ("write segment 0".to_string(), 1)]);
         assert_eq!(syncs_and_changes(&asked), expected, "{commits} commits: everything it asked for was {asked:?}");
     }
 }
@@ -266,8 +267,9 @@ fn a_wait_for_a_number_of_an_earlier_epoch_syncs_the_journal_once_and_is_answere
     asked.borrow_mut().clear();
     assert_eq!(hold.sync_to(one), Ok(two), "the round syncs every commit it notes");
     let waited = asked.take();
-    // Written before it was read: one sync, of the segment the commits lie in, and nothing else that changes a file.
-    let expected = BTreeMap::from([("sync segment 0".to_string(), 1)]);
+    // Written before it was read: one sync, of the segment the commits lie in, and nothing else that changes a file
+    // but the record that vouches for what the round made durable, written after it and not synced (D2c).
+    let expected = BTreeMap::from([("sync segment 0".to_string(), 1), ("write segment 0".to_string(), 1)]);
     assert_eq!(syncs_and_changes(&waited), expected, "everything it asked for was {waited:?}");
     assert_eq!(hold.durable(one), Ok(Durability::Durable));
     assert_eq!(hold.sync_to(one), Ok(two), "and a wait after is answered by the number");

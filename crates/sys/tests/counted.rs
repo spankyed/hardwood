@@ -395,6 +395,14 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
 /// Read: as written wherever a commit follows the load, three copies of 198 bytes, the last record and eight; and
 /// with none after it, where no record vouches for a place, the whole journal, 252,257 bytes in eight copies.
 ///
+/// Since D2c, every sync here leaves a record that vouches for what it made durable, 40 bytes, its header alone, and
+/// that is the newest record a read finds. Written before the run: the vouch and eight bytes, 48, in two copies, at
+/// every count of small commits, and at none the whole journal no longer, the load's sync vouching; with the check,
+/// that and the whole journal with one copy and 40 bytes more for each vouch in it. Read: 48 bytes at every count, as
+/// written, but in three copies, since a record is read as its length and then whole (`Reading::whole`), and four
+/// bytes more say nothing follows: #389's 198 were 4, 190 and 4 the same way. And so with the check each vouch is two
+/// copies and 44 bytes more, not one and 40.
+///
 /// A build with checks reads more, and that is not what a read costs: there `Unlocked::check` reads the whole
 /// journal again at every read, to hold what it read on to it. Counted at the system, as here, that reading is
 /// among the copies, so the figures are held by build. (It was first read in such a build alone and taken for a
@@ -402,9 +410,9 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
 #[test]
 fn a_read_that_writes_nothing_ends_by_reading_the_journal_and_asks_its_length_at_each_copy() {
     /// Copies and bytes a read, by how many small commits follow the load.
-    const READ: [(u64, u64); 4] = [(8, 252_257), (3, 198), (3, 198), (3, 198)];
+    const READ: [(u64, u64); 4] = [(3, 48), (3, 48), (3, 48), (3, 48)];
     /// The same in a build with checks, the whole journal read again among them.
-    const WITH_THE_CHECK: [(u64, u64); 4] = [(16, 504_514), (13, 252_649), (15, 252_843), (17, 253_037)];
+    const WITH_THE_CHECK: [(u64, u64); 4] = [(13, 252_349), (17, 252_587), (21, 252_825), (25, 253_063)];
     let figures = if cfg!(debug_assertions) { WITH_THE_CHECK } else { READ };
     for (small, today) in figures.into_iter().enumerate() {
         let dir = fresh("counted-reading");

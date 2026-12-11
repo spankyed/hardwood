@@ -774,6 +774,8 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
     answered what it read, that it expired or that a page is damaged by a check of the journal after the read.
     That check reads on from where the last reading ended, again from the oldest segment kept only where a writer
     wrote over the record that ended it (D2b; the reviewer, on #352, found it reading the whole journal each read).
+    A writer gone idle vouches for what it synced by a record of its own, so that beside a writer open and idle a
+    read reads that record again and no more (D2c).
     `open.writes-nothing` is due by the model and by `Sim`. `stat`'s numbers: the file's
     length, pages kept, free and waiting, the journal's length, and readers. `Db::vacuum`, a step taken when asked,
     once the vacuum is in. And a hot backup is a kept read (`Db::read_kept`) exported, which `export` says. An export

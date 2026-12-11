@@ -58,7 +58,7 @@ use hardwood_format::seq::Seq;
 use hardwood_format::{Malformed, PageNumber};
 
 use crate::journal::{self, Journal, Place};
-use crate::lockfile::{LEASES, LockFile, WAKE, Words};
+use crate::lockfile::{Holder, LEASES, LockFile, WAKE, Words};
 use crate::readers::{self, Started};
 use crate::space::Extent;
 use crate::store::{self, Store};
@@ -464,6 +464,13 @@ pub struct Hold<S: System> {
     open: Option<Open>,
     /// How many times this process gave up on the sync lock and did without it what it would have done under it.
     passed: u64,
+    /// How many records that vouch it has appended: [`Hold::vouched`].
+    vouched: u64,
+    /// How many times it waited behind another's vouch: [`Hold::vouched_waits`].
+    vouched_waits: u64,
+    /// Of its looks to vouch, those that found a record wanted, and their tries of the writer lock, taken and
+    /// refused: [`Hold::vouch_looks`].
+    vouch_looks: [u64; 3],
     /// When, in the request this process is making (a sync, a checkpoint, a write's beginning, a recovery or a
     /// close), it first found the sync lock held, and the durable number then: carried from one try of the lock to the
     /// next until it takes the lock or finds its commit durable, so that one that gave up and must append again does
@@ -545,6 +552,9 @@ impl<S: System> Hold<S> {
             left: Rc::new(RefCell::new(None)),
             open: None,
             passed: 0,
+            vouched: 0,
+            vouched_waits: 0,
+            vouch_looks: [0; 3],
             refused: None,
         };
         hold.begin_epoch(epoch, None)?;
@@ -664,6 +674,7 @@ impl<S: System> Hold<S> {
         let words = Words { tail: hold.journal.tail(), chain: hold.journal.chain(), ..copy };
         hold.lock.write_words(1 - hold.lock.state().in_use, &words);
         hold.lock.switch();
+        hold.lock.store_carried(durable);
         hold.lock.store_epoch(epoch, false);
         hold.epoch = epoch;
         let seq = Seq::new(epoch, 1);
@@ -795,6 +806,9 @@ impl<S: System> Hold<S> {
             left: Rc::new(RefCell::new(None)),
             open: None,
             passed: 0,
+            vouched: 0,
+            vouched_waits: 0,
+            vouch_looks: [0; 3],
             refused: None,
         };
         // Joined a session whose sync has failed: the processes are there, and this one recovers it with them. If
@@ -880,6 +894,9 @@ impl<S: System> Hold<S> {
             left: Rc::new(RefCell::new(None)),
             open: None,
             passed: 0,
+            vouched: 0,
+            vouched_waits: 0,
+            vouch_looks: [0; 3],
             refused: None,
         })
     }
@@ -938,6 +955,8 @@ impl<S: System> Hold<S> {
         lock.store_committed(words.committed);
         lock.store_durable(durable);
         lock.store_durable_at(durable_at);
+        // The durable number published is what the last record read carries.
+        lock.store_carried(durable);
         lock.store_checkpoints(checkpoints.0, checkpoints.1);
         lock.store_checkpoint_places(places.0, places.1);
         lock.store_pending_epoch(epoch);
@@ -1439,7 +1458,9 @@ impl<S: System> Hold<S> {
             return Err(Error::Tree(tree::Error::WriteOpen));
         }
         self.system.lock(Lock::Writer, How::Exclusive, true)?;
+        // The guard first: a mark that unwinds, as its wake may, lets the lock go.
         let mut locked = Locked { hold: self, unwinding: true };
+        locked.hold.mark(Holder::Other);
         let opened = open(locked.hold);
         locked.unwinding = false;
         drop(locked);
@@ -1448,6 +1469,7 @@ impl<S: System> Hold<S> {
             Err(refused) => {
                 let refused = self.as_in_session(refused);
                 self.let_go_of_the_writer_lock()?;
+                self.look_to_vouch();
                 Err(refused)
             }
         }
@@ -1462,6 +1484,7 @@ impl<S: System> Hold<S> {
         drop(locked);
         let answer = answer.map_err(|refused| self.as_in_session(refused));
         self.let_go_of_the_writer_lock()?;
+        self.look_to_vouch();
         answer
     }
 
@@ -1538,13 +1561,98 @@ impl<S: System> Hold<S> {
         if !self.system.lock(Lock::Writer, How::Exclusive, wait)? {
             return Ok(None);
         }
+        // The guard first: a mark that unwinds, as its wake may, lets the lock go.
         let mut locked = Locked { hold: self, unwinding: true };
+        locked.hold.mark(Holder::Other);
         let answer = then(locked.hold);
         locked.unwinding = false;
         drop(locked);
         let answer = answer.map_err(|refused| self.as_in_session(refused));
         self.let_go_of_the_writer_lock()?;
+        self.look_to_vouch();
         answer.map(Some)
+    }
+
+    /// Mark why this process holds the writer lock, which it has just taken, before it looks at anything, and wake
+    /// whoever waits for the lock (`LockFile::mark`): asked of the system only where somebody waits.
+    fn mark(&mut self, holder: Holder) {
+        if self.lock.mark(holder) {
+            let _ = self.system.wake(WAKE);
+        }
+    }
+
+    /// Whether a record that vouches is wanted: no write of this process's is open, the session is not poisoned, its
+    /// epoch is begun, no commit is in progress, every commit is durable, and the newest record published does not
+    /// carry that (`docs/track.md`, D2c).
+    fn vouch_wanted(&self) -> bool {
+        let durable = self.lock.durable();
+        self.open.is_none()
+            && !self.lock.generation().poisoned
+            && !self.epoch_not_begun()
+            && !self.lock.state().in_progress
+            && durable != Seq::NONE
+            && durable == self.lock.committed()
+            && self.lock.carried() != durable
+    }
+
+    /// Look whether a record that vouches is wanted, and if it is, try the writer lock to append it
+    /// ([`Hold::vouch`]): once a sync returns, the one that made it durable and one another's answered, and once a hold
+    /// but a vouch's is let go of. Where the lock is held, the word says why: behind a vouch it waits for the lock,
+    /// woken at each mark and each letting go, and reads the word again; behind anything else it leaves the record
+    /// to the holder, who looks once it lets go. The wait gives up by the clock, as the sync lock's does: giving up
+    /// costs only freshness, as does any refusal on the way, which is not the caller's to have.
+    ///
+    /// It ends: the lock is taken to vouch at most once, the word read once a try, and a try made once at first, once
+    /// more as it is first counted among the waiters, and once for each wake while it waits, which the clock bounds.
+    fn look_to_vouch(&mut self) {
+        if !self.vouch_wanted() {
+            return;
+        }
+        self.vouch_looks[0] += 1;
+        Looking { hold: self, waiting: false }.look();
+    }
+
+    /// Under the writer lock, just taken: mark it a vouch's, look again under it, append the record if it is wanted,
+    /// and let the lock go without looking again. The record is not synced: what it says is of the commits before
+    /// it, which are, and a reader takes it for them and reads it again as any record after them.
+    fn vouch(&mut self) -> Result<(), Error> {
+        // The guard first: a mark that unwinds, as its wake may, lets the lock go.
+        let mut locked = Locked { hold: self, unwinding: true };
+        locked.hold.mark(Holder::Vouch);
+        let appended = locked.hold.vouch_under_the_lock();
+        locked.unwinding = false;
+        drop(locked);
+        self.let_go_of_the_writer_lock()?;
+        appended
+    }
+
+    /// The look and the append of a vouch, under the lock.
+    fn vouch_under_the_lock(&mut self) -> Result<(), Error> {
+        if !self.vouch_wanted() {
+            return Ok(());
+        }
+        let copy = self.ready()?;
+        let durable = self.lock.durable();
+        if !self.vouch_wanted() || copy.committed != durable {
+            return Ok(());
+        }
+        self.lock.begin();
+        if let Err(refused) = self.journal.append(&mut self.system, Kind::Vouch, self.epoch, durable, &[]) {
+            // Nothing is committed by it: what it appended is given up as a refused part is, from the tail the copy
+            // in use names, which the next append writes over.
+            let _ = self.journal.give_up(&mut self.system, copy.tail, copy.chain);
+            self.lock.clear();
+            return Err(refused.into());
+        }
+        // The tail is past the record, which publishes nothing by being there: the copy in use is as it was but for
+        // that.
+        let words = Words { tail: self.journal.tail(), chain: self.journal.chain(), ..copy };
+        self.lock.write_words(1 - self.lock.state().in_use, &words);
+        self.lock.switch();
+        self.lock.store_carried(durable);
+        self.lock.clear();
+        self.vouched += 1;
+        Ok(())
     }
 
     /// Let the writer lock go, then bump the wake word and wake whoever sleeps on it: one that waits for a commit, and
@@ -2122,6 +2230,7 @@ impl<S: System> Hold<S> {
             let words = Words { tail: hold.journal.tail(), chain: hold.journal.chain(), ..copy };
             hold.lock.write_words(1 - hold.lock.state().in_use, &words);
             hold.lock.switch();
+            hold.lock.store_carried(durable);
             hold.lock.clear();
             Ok(Some((before, hold.lock.epoch().map(|(epoch, _)| epoch))))
         })?;
@@ -2284,6 +2393,17 @@ impl<S: System> Hold<S> {
     /// close or a checkpoint, which a session that only reads does not append for. With `until`, the commit waited for
     /// is that, or the newest if it is past it; without, the newest.
     fn sync_if(&mut self, wait: bool, begin: bool, until: Option<Seq>) -> Result<Option<Seq>, Error> {
+        let synced = self.sync_round_if(wait, begin, until);
+        // Whether it made what it noted durable or another's sync answered it, it looks: the one that made it durable
+        // looks too, and this look is for its death between the two (D2c).
+        if let Ok(Some(_)) = synced {
+            self.look_to_vouch();
+        }
+        synced
+    }
+
+    /// [`Hold::sync_if`] but for the look after it.
+    fn sync_round_if(&mut self, wait: bool, begin: bool, until: Option<Seq>) -> Result<Option<Seq>, Error> {
         // A thread whose write is open holds the writer lock, and tries the sync lock under it.
         if self.open.is_some() {
             self.in_session()?;
@@ -2429,6 +2549,28 @@ impl<S: System> Hold<S> {
     #[must_use]
     pub fn passed(&self) -> u64 {
         self.passed
+    }
+
+    /// How many records that vouch this process has appended (`docs/track.md`, D2c).
+    #[must_use]
+    pub fn vouched(&self) -> u64 {
+        self.vouched
+    }
+
+    /// How many times this process waited, looking to vouch, behind another's vouch.
+    #[must_use]
+    pub fn vouched_waits(&self) -> u64 {
+        self.vouched_waits
+    }
+
+    /// Of this process's looks to vouch: how many found a record wanted, and how many times they tried the writer lock
+    /// and took it, and were refused it. A look takes it at most once, and is refused it at most twice more than it
+    /// waits ([`Hold::vouched_waits`]): once to be counted among the waiters, and once as it leaves the record to
+    /// another holder or gives up.
+    #[must_use]
+    pub fn vouch_looks(&self) -> (u64, u64, u64) {
+        let [looks, taken, refused] = self.vouch_looks;
+        (looks, taken, refused)
     }
 
     /// Run `then` as [`Hold::sync_lock`] came to: under the lock if it is held, letting it go after; without it if its
@@ -2623,21 +2765,22 @@ impl<S: System> Hold<S> {
     fn append_commit(&mut self, seq: Seq, ops: &[Op<'_>]) -> Result<(), Error> {
         let content = self.tree.content(At::Newest)?;
         let kind = Kind::Commit { seq, content };
-        if let Err(refused) = self.journal.append(&mut self.system, kind, self.epoch, self.lock.durable(), ops) {
+        let durable = self.lock.durable();
+        if let Err(refused) = self.journal.append(&mut self.system, kind, self.epoch, durable, ops) {
             // The record may be whole on the medium, and then it is a commit: nothing may be built on the tree
             // as this process has it until a recovery has said which.
             self.lock.poison();
             let _ = refused;
             return Err(Error::Unknown);
         }
-        self.publish(seq, content);
+        self.publish(seq, content, durable);
         Ok(())
     }
 
     /// Publish the tree's newest commit: its words into the copy not in use, the switch, the root word and the
     /// committed number, and the word cleared. It wakes nobody: the writer lock is still held, and its let go, which
     /// follows, wakes (`let_go_of_the_writer_lock`).
-    fn publish(&mut self, seq: Seq, content: hardwood_format::hash::Hash128) {
+    fn publish(&mut self, seq: Seq, content: hardwood_format::hash::Hash128, carried: Seq) {
         // Both are of the newest commit, which is there: asked of it they cannot be refused.
         let root = self.tree.root(At::Newest).expect("the newest commit is there");
         let words = Words {
@@ -2651,6 +2794,7 @@ impl<S: System> Hold<S> {
         let other = 1 - self.lock.state().in_use;
         self.lock.write_words(other, &words);
         self.lock.switch();
+        self.lock.store_carried(carried);
         self.lock.store_root(root.map(|root| (root.child.page, root.height)));
         self.lock.store_committed(seq);
         self.lock.clear();
@@ -2691,13 +2835,13 @@ impl<S: System> Hold<S> {
                 Kind::Seal { .. } => {}
                 Kind::Commit { seq: said, content } if said == seq => {
                     ops.extend(done.ok_or(Error::Replayed { seq })?);
-                    break Some(content);
+                    break Some((content, record.durable));
                 }
                 _ => break None,
             }
         };
         let (end, chain) = reading.end();
-        let Some(content) = found else {
+        let Some((content, carried)) = found else {
             // Nothing whole is there: what is, is written over by the next append, and zeroed with what follows it,
             // since nothing says where what the dead writer cut short ends.
             let _ = self.journal.zero_past(&mut self.system, copy.tail);
@@ -2728,7 +2872,7 @@ impl<S: System> Hold<S> {
             return Err(Error::Replayed { seq });
         }
         self.journal.at(end, chain);
-        self.publish(seq, content);
+        self.publish(seq, content, carried);
         Ok(())
     }
 }
@@ -2752,6 +2896,59 @@ impl<S: System> Drop for Locked<'_, S> {
             self.hold.tree.abandon();
             self.hold.open = None;
             let _ = self.hold.let_go_of_the_writer_lock();
+        }
+    }
+}
+
+/// A look to vouch ([`Hold::look_to_vouch`]): once it is counted among those that wait behind a vouch, it is taken out
+/// of the count however the look ends, as it unwinds too, so that a caller that catches the panic does not leave
+/// every mark after it waking for nobody.
+struct Looking<'h, S: System> {
+    hold: &'h mut Hold<S>,
+    waiting: bool,
+}
+
+impl<S: System> Looking<'_, S> {
+    fn look(&mut self) {
+        let hold = &mut *self.hold;
+        let mut since = None;
+        while hold.vouch_wanted() {
+            let wake = hold.lock.wake();
+            match hold.system.lock(Lock::Writer, How::Exclusive, false) {
+                Ok(true) => {
+                    hold.vouch_looks[1] += 1;
+                    let _ = hold.vouch();
+                    break;
+                }
+                Ok(false) => hold.vouch_looks[2] += 1,
+                Err(_) => break,
+            }
+            if hold.lock.holder() != Some(Holder::Vouch) {
+                break;
+            }
+            if !self.waiting {
+                // Counted before the two words are read again to wait by: a mark after them wakes it, and one
+                // before them is read (`LockFile::mark`). So the try and the reads are made once more first.
+                hold.lock.begin_waiting();
+                self.waiting = true;
+                continue;
+            }
+            let now = hold.system.now();
+            if now.saturating_sub(*since.get_or_insert(now)) >= GIVE_UP {
+                break;
+            }
+            hold.vouched_waits += 1;
+            if hold.system.wait(WAKE, wake, LOOK).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+impl<S: System> Drop for Looking<'_, S> {
+    fn drop(&mut self) {
+        if self.waiting {
+            self.hold.lock.end_waiting();
         }
     }
 }

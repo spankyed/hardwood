@@ -510,6 +510,11 @@ pub enum How {
 /// - A word that does not exist is a fault of the kernel's, not of the system's: it panics.
 /// - It is of use to the process it was handed to and to no other, and to that one only while it lives: a call
 ///   through one whose process is gone does nothing and answers nothing that means anything.
+/// - Every load, store, swap and add is sequentially consistent with every other, in every process: no load passes
+///   a store made before it. A taker of the writer lock stores why it holds it and then loads the durable number,
+///   and a sync stores the durable number and then loads why the lock is held; with either load passing its own
+///   store, each could miss the other, and a commit made durable be left unvouched while both had looked
+///   (`docs/track.md`, D2c).
 pub trait Shared {
     /// How many words there are.
     fn words(&self) -> usize;
