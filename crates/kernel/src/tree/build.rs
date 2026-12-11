@@ -1032,6 +1032,7 @@ impl<F: File> Db<F> {
             let (separator, joined) = entries.remove(from);
             let begins = entries[into].0.clone();
             // Kept in every build: whether the next join gives back the pages read is weighed by it.
+            let met_now;
             {
                 let met = first_key(&joined, &separator);
                 // What was met in the one joined from, if joins made it, is met further along now, at the same keys.
@@ -1052,6 +1053,8 @@ impl<F: File> Db<F> {
                     }
                     None => (Vec::new(), unweighed),
                 };
+                // Held after the two are put together: the key is there before anything settles.
+                met_now = met.clone();
                 boundaries.push(met);
                 boundaries.extend(later.into_iter().flat_map(|(_, met, _)| met));
                 joined_at.push((begins.clone(), boundaries, unweighed));
@@ -1074,6 +1077,10 @@ impl<F: File> Db<F> {
             match (&mut entries[into].1, joined) {
                 (Node::Leaf(rows, read), Node::Leaf(mut more, mut also)) => {
                     Rc::make_mut(rows).append(Rc::make_mut(&mut more));
+                    debug_assert!(
+                        met_now.as_ref().is_none_or(|key| rows.iter().any(|(row, _)| row == key)),
+                        "where the two met is recorded by a key the joined leaf has"
+                    );
                     parts(read, &mut also);
                     read.pages.append(&mut also.pages);
                 }
@@ -1086,6 +1093,13 @@ impl<F: File> Db<F> {
                         first.0 = separator;
                     }
                     Rc::make_mut(under).append(more);
+                    // Where the two met is recorded by a key the joined branch has before anything settles: its first
+                    // written entry's, which the separator is where that entry was the first. A branch's first entry
+                    // keeps the key it was written with, which may be below the separator its parent holds for it.
+                    debug_assert!(
+                        met_now.as_ref().is_none_or(|key| written(under).any(|(entry, _)| entry == key)),
+                        "where the two met is recorded by a key the joined branch has"
+                    );
                     read.pages.append(&mut also.pages);
                     // What was alone under the one may be small beside what is under the other.
                     let ends = last && into + 1 == entries.len();
@@ -1506,6 +1520,8 @@ fn held(node: &Node) -> usize {
 
 /// The key of the first row of a node joined to the one before it, or of its first entry that is written, as the
 /// join gives it: a branch's first entry takes `separator`, the one its parent had for it. None if it holds nothing.
+/// The entry's own key is not that: a branch's first entry keeps the key it was written with, which may be well
+/// below the separator its parent now holds for it.
 fn first_key(node: &Node, separator: &Bytes) -> Option<Bytes> {
     match node {
         Node::Leaf(rows, _) => rows.first().map(|(key, _)| key.clone()),
