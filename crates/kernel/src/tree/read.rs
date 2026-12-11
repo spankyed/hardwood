@@ -830,6 +830,9 @@ impl<F: File> Db<F> {
             self.commits.push(Commit { seq: held, catalog: None, height: 0, space: None });
             return Ok(held);
         };
+        // What this reader, or the one before it, kept at the number may be an earlier page: the root is read from
+        // the file, and summed.
+        self.kept.forget(page);
         let bytes = self.store.page(&mut self.kept, page, None)?;
         let seq = page::Header::read(&bytes)?.stamp;
         let checksum = page::checksum_by(&bytes, |before, input| self.store.file().crc32c(before, input))?;
@@ -859,6 +862,9 @@ impl<F: File> Db<F> {
             self.commits.push(Commit { seq: held, catalog: None, height: 0, space: None });
             return Ok(held);
         };
+        // What this reader, or the one before it, kept at the number may be an earlier page: the root is read from
+        // the file, and summed.
+        self.kept.forget(page);
         let bytes = self.store.page(&mut self.kept, page, None)?;
         let header = page::Header::read(&bytes)?;
         let seq = header.stamp;

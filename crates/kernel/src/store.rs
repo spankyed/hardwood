@@ -161,6 +161,12 @@ impl Kept {
         Kept { pages: BTreeMap::new(), order: VecDeque::new(), keeps }
     }
 
+    /// Keep the page at `number` no longer: what is read at it next is read from the file. It is for a page read
+    /// with no parent to say what it is, a commit's root, where what was kept may be an earlier page at the number.
+    pub fn forget(&mut self, number: PageNumber) {
+        self.pages.remove(&number.get());
+    }
+
     fn keep(&mut self, number: u64, bytes: Rc<[u8]>) {
         if self.pages.insert(number, bytes).is_none() {
             self.order.push_back(number);
@@ -194,6 +200,8 @@ pub struct Store<F: File> {
     poisoned: AtomicBool,
     /// How many pages have been copied out of the file: a read that found the page kept in memory is not one.
     read: AtomicU64,
+    /// The pages a reader of this store kept, left for the next (R7): none while a reader has them.
+    spare: RefCell<Option<Kept>>,
     /// How many pages have been held to their structure: a read that found it held already is not one.
     held: AtomicU64,
     /// Whether the store is kept quiet: [`Store::quiet`].
@@ -328,6 +336,7 @@ impl<F: File> Store<F> {
             reading: false,
             poisoned: AtomicBool::new(false),
             read: AtomicU64::new(0),
+            spare: RefCell::new(None),
             held: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             quiet: Arc::new(AtomicBool::new(false)),
@@ -519,8 +528,11 @@ impl<F: File> Store<F> {
             return Ok(Rc::clone(bytes));
         }
         self.asks()?;
-        let mut bytes = vec![0; self.page_size()];
-        match self.file.copy_out(at, &mut bytes) {
+        // One allocation, and the page copied into it once (R7): the counted slice is made first and filled where
+        // it lies.
+        let mut bytes: Rc<[u8]> = core::iter::repeat_n(0, self.page_size()).collect();
+        let into = Rc::get_mut(&mut bytes).expect("nothing else has it yet");
+        match self.file.copy_out(at, into) {
             // Cut short since the reading store's end was raised: a live reader never reaches a page cut off.
             Err(Fault::PastTheEnd { .. }) if self.reading => {
                 return self.damaged(Error::Damaged { page, why: Malformed::OutOfPage });
@@ -528,7 +540,6 @@ impl<F: File> Store<F> {
             copied => copied?,
         }
         self.read.fetch_add(1, Ordering::Relaxed);
-        let bytes: Rc<[u8]> = bytes.into();
         if expected.is_none_or(|expected| self.belief(number) != expected) {
             if let Err(why) = page::check_by(&bytes, |before, input| self.file.crc32c(before, input)) {
                 return self.damaged(Error::Damaged { page, why });
@@ -553,6 +564,18 @@ impl<F: File> Store<F> {
     #[must_use]
     pub fn pages_read(&self) -> u64 {
         self.read.load(Ordering::Relaxed)
+    }
+
+    /// The pages the last reader of this store kept, for the next to begin with, or none: a reader has them, or
+    /// none has read yet. A page kept is no more than bytes that were once at its number, and is used only where
+    /// it is the child its parent has ([`Store::page`]).
+    pub fn lend_kept(&self) -> Option<Kept> {
+        self.spare.borrow_mut().take()
+    }
+
+    /// Leave `kept` for the next reader of this store.
+    pub fn leave_kept(&self, kept: Kept) {
+        *self.spare.borrow_mut() = Some(kept);
     }
 
     /// How many times a page has been held to its structure since the store was opened
