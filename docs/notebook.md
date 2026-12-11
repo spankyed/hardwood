@@ -187,6 +187,10 @@ whoever writes this up.
   tries in a wait are held apart (`group_sync.rs`); the slow waiter, slow by turns, runs with the clock still, since
   one load fewer as nothing is wanted moved seed 52 onto an earned pass; and a recovery after a session that vouched
   answers a number of the epoch lost Lost at once, before any sync, where the power kept the record (`attached.rs`).
+  And #389's read with the writer closed, at every count of small commits, now reads the vouch: 48 bytes where it
+  read 198, and where no commit followed the load 48 where it read the whole journal, 252,257. The bytes came out as
+  written; the copies did not, three where two were written, since a record is read as its length and then whole,
+  and four bytes more say nothing follows.
 
 - **2026-12-10, the kernel's writer. A check that read the whole journal to say two numbers.** D2's read-only open
   checked, after each read, that its checkpoint was still the newest or the one before, by reading the journal again
