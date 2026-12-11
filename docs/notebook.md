@@ -361,7 +361,10 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   it was. The second needed both: a refusal once the call is made, as a system that wrote and failed answers, and
   the kept pages let go, as a long run lets them go, or the commit again reads the page it kept and not the file.
   The first fix freed the walked pages once the commit was made; the reviewer's check that the space a commit wrote
-  is the one the kernel goes on with refused it at once. What a commit walks now waits under that commit.
+  is the one the kernel goes on with refused it at once. What a commit walks now waits under that commit. W3b's
+  `runs.rs` case had reached a file grown with pages left free only through that release after the commit's pages
+  were placed; it reaches it now by long values, each a run at the end of the file, and still fails with the end
+  taken for the chain.
 - **2026-12-10, the kernel's writer. A lock that a stopped holder kept.** D3b's sync lock made one sync at a time,
   and with it a living process stopped while it held the lock kept every other from durability and from a
   checkpoint. The kernel's tests ran another process between calls only where neither lock was held, so they could
