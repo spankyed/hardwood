@@ -471,9 +471,6 @@ pub struct Hold<S: System> {
     takes_left: Option<u64>,
     /// The count as this take left it, while it holds the lock: what [`Hold::takes_left`] becomes when it lets go.
     takes_took: Option<u64>,
-    /// Whether this take found the count as this process's last left it: nobody has held the lock since, and the data
-    /// file is as long as this process knows (W11).
-    unmoved: bool,
     /// How many times it waited behind another's vouch: [`Hold::vouched_waits`].
     vouched_waits: u64,
     /// Of its looks to vouch, those that found a record wanted, and their tries of the writer lock, taken and
@@ -563,7 +560,6 @@ impl<S: System> Hold<S> {
             vouched: 0,
             takes_left: None,
             takes_took: None,
-            unmoved: false,
             vouched_waits: 0,
             vouch_looks: [0; 3],
             refused: None,
@@ -820,7 +816,6 @@ impl<S: System> Hold<S> {
             vouched: 0,
             takes_left: None,
             takes_took: None,
-            unmoved: false,
             vouched_waits: 0,
             vouch_looks: [0; 3],
             refused: None,
@@ -911,7 +906,6 @@ impl<S: System> Hold<S> {
             vouched: 0,
             takes_left: None,
             takes_took: None,
-            unmoved: false,
             vouched_waits: 0,
             vouch_looks: [0; 3],
             refused: None,
@@ -1594,12 +1588,13 @@ impl<S: System> Hold<S> {
     /// Mark why this process holds the writer lock, which it has just taken, before it looks at anything, and wake
     /// whoever waits for the lock (`LockFile::mark`): asked of the system only where somebody waits.
     fn mark(&mut self, holder: Holder) {
-        // Counted first, before anything changes the file: one that dies after this has moved it (W11).
+        // Counted first, before anything changes the file: one that dies after this has moved it. Where it is not as
+        // this process's last take left it, the store's length is forgotten, and the write measures (W11).
         let found = self.lock.take();
-        self.unmoved = self.takes_left == Some(found);
+        let unmoved = self.takes_left == Some(found);
         self.takes_left = None;
         self.takes_took = Some(found.wrapping_add(1));
-        if !self.unmoved {
+        if !unmoved {
             self.tree.store_mut().forget_length();
         }
         if self.lock.mark(holder) {
@@ -1708,10 +1703,10 @@ impl<S: System> Hold<S> {
             self.epoch = epoch;
         }
         // Another process that had the lock may have cut the file short or grown it since this one last knew how long
-        // it is; where nobody has had it since, the file is as long as this process knows (W11). A build with checks
-        // asks there too, and holds the two equal.
-        match (self.unmoved, self.tree.store().length()) {
-            (true, Some(length)) => {
+        // it is, and its mark forgot the length then; where nobody has had it since, the length the store knows is the
+        // file's (W11). A build with checks asks there too, and holds the two equal.
+        match self.tree.store().length() {
+            Some(length) => {
                 #[cfg(debug_assertions)]
                 assert_eq!(
                     length,
@@ -1720,7 +1715,7 @@ impl<S: System> Hold<S> {
                 );
                 let _ = length;
             }
-            _ => self.tree.store_mut().measure(),
+            None => self.tree.store_mut().measure(),
         }
         if self.lock.state().in_progress {
             self.mend()?;
