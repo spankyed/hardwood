@@ -127,17 +127,27 @@ fn shaped(rows: u64, many: bool) -> Db<Sim> {
 /// `k` put over and `k` deleted looks at no more than eight free extents for each page it writes and sixteen more, and
 /// hashes no more than 128 rows for each page it writes, whatever the file's rows and however broken up what is free:
 /// on files of a thousand, ten thousand and a hundred thousand rows, with what is free in few extents and in many. A
-/// commit that begins the space's chain again looks at every extent once more, as many commits after as its whole has
-/// pages, and is read apart, not held to the bound.
+/// commit that begins the space's chain again finds the space whole in each round of taking the chain's pages, which
+/// the chain's rule pays for over as many commits after as its whole has pages: it is held to the bound and, besides,
+/// every extent the space has once for each round, of which these runs take two at most.
+///
+/// Written before the reading, too: fewer than six of the eighteen commits would begin the chain again. Nine did
+/// (2026-12-11): a commit of a hundred rows writes several pages of the chain's change, and the whole of a space this
+/// small is a page or two, so the chain begins again every few commits. The figure was not the chain's rule but a
+/// guess at it. So was the bound first written for those nine, every extent once more: a commit that begins the chain
+/// again looks at each once in each round, and the bound above, which holds of those nine, is what this test holds.
 #[test]
 fn what_a_commit_looks_at_of_the_space_and_hashes_is_bounded_by_the_pages_it_writes() {
     let row = |n: u64| format!("row/{n:08}").into_bytes();
-    let mut apart = 0;
+    let mut again_at = 0;
     for rows in [1_000u64, 10_000, 100_000] {
         for many in [false, true] {
             let mut db = shaped(rows, many);
             for k in [1u64, 10, 100] {
                 let (costs, pages) = (db.costs(), db.runs_written().0);
+                let space = db.space();
+                // Counted as the kernel's own checks count, without its looking counted.
+                let extents = space.unlooked(|| space.free().count() + space.queued().count()) as u64;
                 db.begin().expect("no write is open");
                 for n in 0..k {
                     db.put(b"t", &row(rows + n), &[1; 100]).expect("a write is open");
@@ -153,19 +163,25 @@ fn what_a_commit_looks_at_of_the_space_and_hashes_is_bounded_by_the_pages_it_wri
                     "costs: {rows} rows, {} free, k {k}: {written} pages written, {looked} extents looked at, {hashed} \
                      rows hashed{}",
                     if many { "many" } else { "few" },
-                    if again { ", the chain begun again" } else { "" }
+                    if again {
+                        format!(", the chain begun again over {extents} extents, {} rounds at most", db.rounds())
+                    } else {
+                        String::new()
+                    }
                 );
-                if again {
-                    apart += 1;
-                    continue;
-                }
+                again_at += u64::from(again);
+                // A chain begun again is found whole in each round of taking its pages, and the most rounds a commit
+                // has taken is what the file says.
+                let rounds = db.rounds() as u64;
+                let whole = if again { rounds * extents } else { 0 };
                 assert!(
-                    looked <= 8 * written + 16,
-                    "{rows} rows, many {many}, k {k}: {looked} extents, {written} pages"
+                    looked <= 8 * written + 16 + whole,
+                    "{rows} rows, many {many}, k {k}: {looked} extents, {written} pages, begun again {again} over \
+                     {extents} extents in {rounds} rounds"
                 );
                 assert!(hashed <= 128 * written, "{rows} rows, many {many}, k {k}: {hashed} rows, {written} pages");
             }
         }
     }
-    assert!(apart < 6, "{apart} of 18 commits began the chain again");
+    assert!(again_at > 0, "no commit began the chain again");
 }

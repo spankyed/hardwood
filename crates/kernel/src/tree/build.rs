@@ -336,14 +336,15 @@ impl<F: File> Db<F> {
             left.dropped.push((*child, level));
             return Ok(());
         }
-        let (spills, children) = match noted.get(&page).filter(|(named, _)| named == child) {
+        let found = noted.get(&page).or_else(|| self.noted_building.get(&page)).filter(|(named, _)| named == child);
+        let (spills, children) = match found.cloned() {
             Some((_, parts)) => {
                 #[cfg(debug_assertions)]
                 {
                     self.left_read.0 += 1;
-                    assert_eq!(&self.parts(child, level)?, parts, "what was noted of page {page} is what it names");
+                    assert_eq!(self.parts(child, level)?, parts, "what was noted of page {page} is what it names");
                 }
-                parts.clone()
+                parts
             }
             None => {
                 #[cfg(debug_assertions)]
@@ -878,7 +879,7 @@ impl<F: File> Db<F> {
             if let Node::Page(under) = &entries[first].1 {
                 let child = under.child;
                 if !self.gives_way_fenced(child, level - 1)? {
-                    Rc::make_mut(entries)[first].1 = self.load(&child, level - 1)?;
+                    Rc::make_mut(entries)[first].1 = self.load_noted(&child, level - 1)?;
                 }
             }
             let anew = first > 0 || fenced_anew;
@@ -888,7 +889,7 @@ impl<F: File> Db<F> {
             && let Node::Page(under) = &entries[first].1
         {
             let child = under.child;
-            Rc::make_mut(entries)[first].1 = self.load(&child, level - 1)?;
+            Rc::make_mut(entries)[first].1 = self.load_noted(&child, level - 1)?;
         }
         if entries.iter().any(|(_, child)| !matches!(child, Node::Page(_))) {
             for (at, (_, child)) in Rc::make_mut(entries).iter_mut().enumerate() {
@@ -958,7 +959,7 @@ impl<F: File> Db<F> {
                 *aside = match &entries[which].1 {
                     Node::Page(child) => {
                         self.neighbours_read += 1;
-                        self.load(child, level - 1)?
+                        self.load_noted(child, level - 1)?
                     }
                     node => node.clone().by_rows(),
                 };

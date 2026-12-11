@@ -859,6 +859,10 @@ pub struct Db<F: File> {
     /// Whether a build's pages are written a page at a time: [`Db::write_by_page`].
     #[cfg(debug_assertions)]
     by_page: bool,
+    /// What a commit noted of the pages of the commit before that it loaded as it built, the catalog's, with the write
+    /// taken out to be built from: found from as the write's own note is (W6). It is kept until the next write begins,
+    /// since a commit refused and made again keeps in memory the catalog it loaded, and loads it no more.
+    noted_building: Noted,
     /// How many pages its builds have written, and in how many runs: [`Db::runs_written`].
     #[cfg(debug_assertions)]
     runs_written: (u64, u64),
@@ -1240,6 +1244,7 @@ impl<F: File> Db<F> {
             wholes: Wholes { on: true, compared: 0, skipped: 0 },
             #[cfg(debug_assertions)]
             by_page: false,
+            noted_building: BTreeMap::new(),
             #[cfg(debug_assertions)]
             runs_written: (0, 0),
             #[cfg(debug_assertions)]
@@ -1497,6 +1502,7 @@ impl<F: File> Db<F> {
         }
         // What an abandoned write left of the space may have given out pages the newest commit reaches.
         assert!(!self.abandoned, "a commit is followed after a write is abandoned and before one is begun");
+        self.noted_building.clear();
         self.write = Some(Write {
             seq,
             trees: BTreeMap::new(),
@@ -1528,6 +1534,7 @@ impl<F: File> Db<F> {
             return Err(Error::WriteOpen);
         }
         self.bound = usize::MAX;
+        self.noted_building.clear();
         self.write = Some(Write {
             seq,
             trees: BTreeMap::new(),
