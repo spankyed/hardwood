@@ -921,6 +921,54 @@ code.
     root's count, the row past its last then asked of a leaf, and of a branch that has no entry it is under.
   - **What is left of a scan's row:** the key and the value copied out, which `scan` answers. R9 and E3 give
     them to a closure where they lie.
+- **R11.** A reader keeps its branches apart from its leaves. Counted for the floor table on #365's head,
+  a get inside a snapshot over a million rows copied 1.78 pages out of the file where its leaf is one (keys
+  drawn at random; 2.06 on keys a fixed stride apart): a reader kept 256 pages in the order they came, and the
+  leaves of a tree wider than that pushed its branches out.
+  - **Written before it was read:** 1.0 pages a get, and a point read inside a snapshot at 1.45 of LMDB's where
+    it was 1.58.
+  - **Read, with as many branches kept as leaves (256):** 1.38 pages a get. **The prediction missed, and why:**
+    that tree has 407 branches over its 27,884 leaves, more than 256, and I had counted its branches as its
+    height and not as its width. A reader's hits among them are then 256 in 407.
+  - **Read, with 1,024 branches kept:** 0.99 pages a get and no branch among them, 2.07 allocations a get where
+    there were 2.92, 4.2 KB where there were 7.5 KB. A get with a snapshot of its own, 1.99 pages where there
+    were 2.78. Beside each other on one loaded machine a get took 1.86 µs where it took 2.23; the figure beside
+    LMDB is taken with the machine quiet and is owed.
+  - **Landed** with the counts in `crates/kernel/tests/held.rs`: 2,000 gets over a tree of more leaves than are
+    kept copy no more than a leaf each, where they copied 2,087 pages; 3,000 over a tree of more branches than
+    leaves are kept the same, where they copied 4,274. In `store.rs`: each kind kept to its own bound, the two
+    bounds to the page, a branch forgotten, a leaf's number used again for a branch, and what is kept cleared.
+    Sixteen mutants planted by hand, each caught.
+  - **What is left over the floor:** a tree of more than 1,024 branches, some 70,000 leaves or 270 MiB, where a
+    get copies a branch for the share not kept. R13 takes the copy away whatever the width.
+- **R12.** A snapshot begun at the commit the reader before it read is that reader's tree, whole. Counted for the
+  floor table on #365's head, a snapshot begun and ended copied its root out of the file and asked the allocator
+  three times (4.9 KiB), and a get with a snapshot of its own asked it 8.07 times where the same get in a snapshot
+  it shares asks 2.07.
+  - **Written before it was read:** a begin with nothing committed since copies no page and allocates nothing; a
+    get with a snapshot of its own asks the allocator what it asks in one it shares, and takes 2.0 µs on the
+    loaded machine where it took 3.4.
+  - **Read:** no page and no allocation at a begin; 2.07 allocations a get either way; a snapshot begun and
+    ended 0.28 µs where it took 1.19; a get with a snapshot of its own **2.42 µs** where it took 3.58, the same
+    minute on the same loaded machine. **The time missed by 0.4 µs, and why:** I had allowed 0.15 µs for a begin
+    and an end with nothing to read, and they are 0.28 alone and 0.45 around a get: the clock read, the slot's
+    words, and a tree moved in and out of where it is left.
+  - **What I had wrong first, found reading the reader's start against it:** that a slot which holds a commit
+    keeps that commit's tree whole. It does not, where the commit after was published between the reader's load
+    of the number and its slot's holding it. The begin now loads the committed number again once its slot holds
+    and takes the tree only if it has not moved (design.md, Where the roots live). No test here can make the
+    order that harms, a reader and a writer each stopped between two words; `reclaim.rs` has the move since
+    #373, with its guard (`Root::AsHeldWhereNewest`, 4.1 million states, nothing reused read) and without
+    (reused pages read in 17 steps).
+  - **Built** on `kernel/begin-at-the-same-commit`, with the counts in `crates/kernel/tests/held.rs` (no page
+    copied at the same commit; a tree of a commit newer than its slot held is not taken; a tree left before a
+    recovery is not taken; a reader's tree knows one commit) and `crates/measure/tests/begins.rs` (the
+    allocator asked nothing). `readers.rs`'s every-order test begins two snapshots at once in each reader, so
+    both ways of beginning are run; alone, a reader that takes the tree left makes too few calls for an order to
+    pass between. And another process commits before each call of a begin in turn: where it commits between the
+    begin's two loads of the number, the slot holds the earlier commit and the snapshot is of the later. Eight
+    mutants planted by hand, each caught, the second load's among them. What the model holds is not that line
+    but that it is enough, and that without it a page is used again under a reader (`reclaim.rs`, #373).
 - **R9.** The door's scan gives each row to a closure, or fills one buffer: plan.md already owes reads by
   closure. This changes the door, so its exemplars change with it.
   - **Written before it was built:** E3's count below, no allocation for a row that lies in its leaf and one for
