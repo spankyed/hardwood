@@ -228,6 +228,43 @@ fn a_branch_is_kept_until_branches_push_it_out_and_a_leaf_until_leaves_do() {
     assert_eq!(kept.numbers(), 4);
 }
 
+/// What is kept and cleared is kept no longer, no page of it and no number, and as many are kept after as before.
+#[test]
+fn what_is_kept_and_cleared_is_read_from_the_file_again_and_as_many_are_kept_after() {
+    let mut store = made();
+    assert_eq!(store.take(6), Ok(number(1)));
+    for page in 1..=3 {
+        store.write(number(page), &branch(page, Seq::new(1, page as u32))).expect("it was given out");
+    }
+    for page in 4..=6 {
+        store.write(number(page), &leaf(page, Seq::new(1, page as u32))).expect("it was given out");
+    }
+    let mut kept = Kept::new(2);
+    let read = |store: &Store<Sim>, kept: &mut Kept, page: u64| {
+        let before = store.file().asked(Call::CopyOut).0;
+        store.page(kept, number(page), None).expect("it was written");
+        store.file().asked(Call::CopyOut).0 - before
+    };
+    for page in [1, 2, 4, 5] {
+        assert_eq!(read(&store, &mut kept, page), 1);
+    }
+    assert_eq!(kept.numbers(), 4);
+    kept.clear();
+    assert_eq!(kept.numbers(), 0);
+    // Each is read from the file again, and the two of each kind read last are kept: no number from before the
+    // clearing is there to be taken for the oldest.
+    for page in [1, 2, 4, 5] {
+        assert_eq!(read(&store, &mut kept, page), 1, "page {page} was kept across the clearing");
+    }
+    for page in [1, 2, 4, 5] {
+        assert_eq!(read(&store, &mut kept, page), 0, "page {page} is kept");
+    }
+    // And two of each are kept, as before.
+    assert_eq!([read(&store, &mut kept, 3), read(&store, &mut kept, 6)], [1, 1]);
+    assert_eq!([read(&store, &mut kept, 1), read(&store, &mut kept, 4)], [1, 1], "the first of each went");
+    assert_eq!(kept.numbers(), 4);
+}
+
 /// What a database keeps is 256 pages that are not branches and 1,024 that are: the page brought in before those is
 /// the one that goes, of each kind.
 #[test]
