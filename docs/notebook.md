@@ -364,6 +364,16 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   the record to that holder, which looks once when it lets go. Nothing loops, and a check holds that no process
   takes the lock to vouch twice in one round. The reviewer also had the model split a commit's append from its
   letting go, give it a recovery that takes the lock, and let a wait give up, which costs freshness only.
+  Read on #366, two more. A hand mutant in which a sync answered by another's does not look passed: in the model the
+  one that raised the number always looks after, and only its death between the two needs the answered look, and
+  the model had no death. It has one now, with a ghost of who is still to look, and the end property allows a commit
+  left unvouched only where what was to be looked at was left to nobody living. Writing that ghost took three runs,
+  each a trace that showed it too generous or too strict: a death excused while another was still to look; a sync
+  that left the record to a hold that then ended by a death, which hands it to nobody and costs freshness only; and
+  a vouch counted as still to look after its look under the lock, its last. And a sync waited out a whole write
+  behind a vouch: now every mark of the word wakes the waiters, and one woken reads it again and leaves the record
+  to any holder but a vouch. The recovery that does not mark, removed, now breaks that sooner than the property that
+  named it before.
 - **2026-12-10, the kernel's writer. A page a refused commit wrote over, that the refusal left dropped.** #354's
   head, with W3c and #361 merged in, failed the reviewer's long run under refusals at one seed: a commit answered
   that its store was poisoned. A trace of the one page said why. A commit walked a page of a subtree dropped whole,

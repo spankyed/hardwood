@@ -25,14 +25,20 @@
 //!   a vouch holds the lock for a look and an append, with no sync and no caller's code, and it does not look again
 //!   once it lets go, so a sync that ends between its look and its letting go is the sync's own to vouch for. Where
 //!   the word says anything else, the record is left to the holder.
+//! - **Read again when woken.** Every mark of the word wakes whoever waits for the lock, and a waiter woken while
+//!   the lock is held reads the word again: it goes on waiting behind a vouch, and leaves the record to any other
+//!   holder. So a sync waits out a vouch's look and append, never a write (the reviewer, on #366).
+//! - **An answered sync looks.** A sync that returns to find what it noted made durable by another's looks, as the
+//!   one that made it durable does. That one looks too, so this look is for its death between the two: then the
+//!   look of the answered sync is the only one there is (the reviewer's hand mutant, on #366).
 //! - **Looked at once after any other hold.** Whoever lets go of the lock having held it for anything but a vouch
 //!   looks once, as a sync that ended does. A commit's record carries the durable number only as of its append, and
 //!   a sync can end between the append and the letting go; a write let go of with nothing committed, and a recovery,
 //!   append nothing.
 //!
 //! Nothing loops. A process looks once for each sync that returns and each hold it lets go of but a vouch's, tries
-//! the lock once for each look that finds a record wanted, and takes the lock to vouch at most once for each of
-//! those: so the reviewer's run, in which one process is left the record by sync after sync of commits made between
+//! the lock once for each look that finds a record wanted, reads the word once for each try that finds it held and
+//! once for each mark while it waits, and takes the lock to vouch at most once for each try: so the reviewer's run, in which one process is left the record by sync after sync of commits made between
 //! its holds, has nowhere to go round. An earlier rule had the holder of a vouch look again once it let go, which
 //! ends only when others stop committing, and one that looked again a counted number of times left a commit durable
 //! and unvouched (`docs/notebook.md`).
@@ -40,12 +46,16 @@
 //! What a sync that finds the word stale does is right either way. The word is written after the lock is taken, so
 //! a try can find the lock held and read what the holder before wrote. If that holder was the last to look, the new
 //! one has not looked yet: it marks, then looks, after the sync's durable number rose, and sees it. A sync that
-//! waits because of a stale word, or waits for a vouch while a write takes the lock first, waits behind a write: it
-//! is slower, not wrong. The wait gives up by the clock, as the sync lock's does (D3b), and giving up costs only
+//! waits because of a stale word, or waits for a vouch while a write takes the lock first, is woken when the write
+//! marks the word, and leaves the record to it: it waits behind a write only between the write's take and its
+//! mark. The wait gives up by the clock, as the sync lock's does (D3b), and giving up costs only
 //! freshness: what a reader takes as synced is never more than is.
 //!
 //! **The model.** Processes each write, committing or letting go of the write with nothing committed, sync what they
-//! committed or not, and recover, which takes the lock and lets go. Taking the lock and marking its word are two
+//! committed or not, and recover, which takes the lock and lets go. A process may die at any step, and the system
+//! lets go of a lock it held, leaving the word as it was marked. A process that dies while it was to look leaves the
+//! record to the next hold, which looks once it lets go: a commit durable may then be left unvouched, which costs
+//! freshness only, and the end property allows it only then, and only where no living process is still to look. Taking the lock and marking its word are two
 //! steps; so are a commit's append and its letting go. A sync notes the commits and records there are, writes back
 //! those records, and raises the durable number to what it noted, or to nothing more if another sync got there
 //! first. Looking, trying, reading the word, waiting, appending and letting go are each a step, as they are in the
@@ -58,7 +68,7 @@
 //! the simulator's lock file, so neither holds it: the kernel orders both sides `SeqCst`, and a mutant that weakens
 //! either is the reviewer's. A crash, and what recovery makes of the records (`journal.rs`: it publishes the durable
 //! number the last record read carries, which a vouching record carries truly, since it is appended after the sync
-//! of every commit it names); the sync lock and who syncs whose commits (`group_sync.rs`); a sync that fails
+//! of every commit it names), though a death, which leaves what is in the file, is in; the sync lock and who syncs whose commits (`group_sync.rs`); a sync that fails
 //! (`failed_sync.rs`, `poison.rs`); epochs and segments.
 
 use crate::explore::{Parted, Whole};
@@ -82,6 +92,11 @@ pub struct Protocol {
     pub waited_for_where_a_vouch_holds: bool,
     /// Whoever lets go of a hold but a vouch's looks once.
     pub looked_at_once_after_any_other_hold: bool,
+    /// A sync that returns to find what it noted made durable by another's looks, as one that made it does.
+    pub an_answered_sync_looks: bool,
+    /// A waiter is woken each time the word is marked, and reads it again: it leaves the record to a holder marked
+    /// for anything but a vouch.
+    pub read_again_when_woken: bool,
 }
 
 impl Protocol {
@@ -95,6 +110,8 @@ impl Protocol {
         marked_by_every_taker: true,
         waited_for_where_a_vouch_holds: true,
         looked_at_once_after_any_other_hold: true,
+        an_answered_sync_looks: true,
+        read_again_when_woken: true,
     };
 }
 
@@ -114,6 +131,8 @@ pub struct Idle {
     pub recoveries: u8,
     /// Whether a wait for the lock may give up, as one by the clock does.
     pub gives_up: bool,
+    /// Processes that die, each at any step, the system letting go of a lock it held.
+    pub deaths: u8,
 }
 
 /// What a record is.
@@ -163,12 +182,14 @@ enum Phase {
     Trying,
     /// Its try found the lock held: it is to read the word.
     Reading,
-    /// It waits for the lock.
-    Waiting,
+    /// It waits for the lock; whether it has read the word as the holder last marked it.
+    Waiting { seen: bool },
     /// It holds the lock to vouch, and is to look under it.
     Vouching,
     /// It looked under the lock and is to let go.
     Letting,
+    /// It died.
+    Dead,
 }
 
 impl Phase {
@@ -222,6 +243,15 @@ pub struct Ghost {
     vouches: [u8; PROCESSES],
     /// A sync returned to find what it noted durable already, by another's.
     answered: bool,
+    /// Who is still to look at the durable number as it will be: a process whose sync returned, until it looks and
+    /// finds nothing wanted, leaves the record to a holder, or looks under the lock it took to vouch; and a holder of
+    /// the lock for anything but a vouch, from its take until it looks.
+    hook: [bool; PROCESSES],
+    /// Since the durable number last rose, what was to be looked at was left to nobody living: a process died while
+    /// it was the last that was to look, or a sync left the record to a hold that had ended by a death.
+    died_on_hook: bool,
+    /// A process died since the durable number last rose.
+    died_since_raised: bool,
 }
 
 /// How much of what [`Idle`] allows has happened.
@@ -229,6 +259,7 @@ pub struct Ghost {
 pub struct Spent {
     aborts: u8,
     recoveries: u8,
+    deaths: u8,
 }
 
 /// Everything that tells one moment from another.
@@ -269,6 +300,8 @@ pub enum Action {
     Vouch(usize),
     /// It lets go of the lock it took to vouch.
     LetGo(usize),
+    /// It dies, and the system lets go of the lock if it held it.
+    Die(usize),
 }
 
 impl Idle {
@@ -337,6 +370,9 @@ impl Parted for Idle {
     fn actions(&self, system: &System, spent: &Spent) -> Vec<Action> {
         let mut actions = Vec::new();
         for (at, process) in system.processes.iter().enumerate() {
+            if process.phase != Phase::Dead && spent.deaths < self.deaths {
+                actions.push(Action::Die(at));
+            }
             match process.phase {
                 Phase::Idle => {
                     if system.holder.is_none() && (system.committed < self.commits || spent.aborts < self.aborts) {
@@ -364,9 +400,11 @@ impl Parted for Idle {
                 Phase::Looking => actions.push(Action::Look(at)),
                 Phase::Trying => actions.push(Action::Try(at)),
                 Phase::Reading => actions.push(Action::Read(at)),
-                Phase::Waiting => {
+                Phase::Waiting { seen } => {
                     if system.holder.is_none() {
                         actions.push(Action::Take(at));
+                    } else if !seen {
+                        actions.push(Action::Read(at));
                     }
                     if self.gives_up {
                         actions.push(Action::GiveUp(at));
@@ -374,6 +412,7 @@ impl Parted for Idle {
                 }
                 Phase::Vouching => actions.push(Action::Vouch(at)),
                 Phase::Letting => actions.push(Action::LetGo(at)),
+                Phase::Dead => {}
             }
         }
         actions
@@ -397,6 +436,13 @@ impl Parted for Idle {
             Action::Mark(at) => {
                 let Phase::Marking { hold, looked } = system.processes[at].phase else { unreachable!() };
                 system.word = Some(hold);
+                if self.protocol.read_again_when_woken {
+                    for process in &mut system.processes {
+                        if let Phase::Waiting { .. } = process.phase {
+                            process.phase = Phase::Waiting { seen: false };
+                        }
+                    }
+                }
                 system.processes[at].phase = match hold {
                     Hold::Write => Phase::Writing,
                     Hold::Other => Phase::Recovering,
@@ -427,8 +473,10 @@ impl Parted for Idle {
                 for record in system.records.iter_mut().take(usize::from(records)) {
                     record.written = true;
                 }
+                let raised = commits > system.durable;
                 system.durable = system.durable.max(commits);
-                system.processes[at].phase = if self.protocol.vouched_once_idle { Phase::Looking } else { Phase::Idle };
+                let looks = self.protocol.vouched_once_idle && (raised || self.protocol.an_answered_sync_looks);
+                system.processes[at].phase = if looks { Phase::Looking } else { Phase::Idle };
             }
             Action::Look(at) => {
                 system.processes[at].phase = if self.wanted(&system) { Phase::Trying } else { Phase::Idle };
@@ -443,7 +491,7 @@ impl Parted for Idle {
             }
             Action::Read(at) => {
                 let waits = self.protocol.waited_for_where_a_vouch_holds && system.word == Some(Hold::Vouch);
-                system.processes[at].phase = if waits { Phase::Waiting } else { Phase::Idle };
+                system.processes[at].phase = if waits { Phase::Waiting { seen: true } } else { Phase::Idle };
             }
             Action::Take(at) => {
                 system.holder = Some(at);
@@ -464,6 +512,12 @@ impl Parted for Idle {
                 system.holder = None;
                 system.processes[at].phase = Phase::Idle;
             }
+            Action::Die(at) => {
+                if system.holder == Some(at) {
+                    system.holder = None;
+                }
+                system.processes[at] = Process { phase: Phase::Dead, wants: false };
+            }
         }
         system
     }
@@ -474,9 +528,35 @@ impl Parted for Idle {
             Action::Synced(at) => {
                 ghost.vouches[at] = 0;
                 ghost.answered |= after.durable == before.durable;
+                if after.durable > before.durable {
+                    ghost.died_on_hook = false;
+                    ghost.died_since_raised = false;
+                }
+                ghost.hook[at] = true;
             }
             Action::Abort(at) | Action::Release(at) => ghost.vouches[at] = 0,
             Action::Try(at) | Action::Take(at) if after.holder == Some(at) => ghost.vouches[at] += 1,
+            _ => {}
+        }
+        match *action {
+            Action::Begin(at) | Action::Recover(at) => ghost.hook[at] = true,
+            Action::Look(at) if after.processes[at].phase == Phase::Idle => ghost.hook[at] = false,
+            Action::Read(at) if after.processes[at].phase == Phase::Idle => {
+                ghost.hook[at] = false;
+                match after.holder {
+                    Some(holder) => ghost.hook[holder] = true,
+                    // The hold its try found has ended. A holder that let go living is to look, and on the hook since
+                    // its take; one that died left it to nobody.
+                    None => ghost.died_on_hook |= ghost.died_since_raised && !ghost.hook.contains(&true),
+                }
+            }
+            // A vouch's look under the lock is its last: it lets go and looks no more.
+            Action::Vouch(at) | Action::GiveUp(at) => ghost.hook[at] = false,
+            Action::Die(at) => {
+                ghost.died_on_hook |= ghost.hook[at] && ghost.hook.iter().filter(|hook| **hook).count() == 1;
+                ghost.died_since_raised = true;
+                ghost.hook[at] = false;
+            }
             _ => {}
         }
         ghost
@@ -487,6 +567,7 @@ impl Parted for Idle {
         match action {
             Action::Abort(_) => spent.aborts += 1,
             Action::Recover(_) => spent.recoveries += 1,
+            Action::Die(_) => spent.deaths += 1,
             _ => {}
         }
         spent
@@ -529,7 +610,7 @@ pub mod holds {
         after: &State,
     ) -> bool {
         let Action::Read(at) = *action else { return true };
-        if after.system.processes[at].phase != Phase::Waiting {
+        if !matches!(after.system.processes[at].phase, Phase::Waiting { .. }) {
             return true;
         }
         let holder = before.system.holder.map(|holder| before.system.processes[holder].phase.hold());
@@ -537,10 +618,46 @@ pub mod holds {
     }
 
     /// Where every process has nothing more to do and every commit is durable, the last record says so: a reader
-    /// takes as synced every record but the last, if it vouches, and reads that one again.
+    /// takes as synced every record but the last, if it vouches, and reads that one again. Or, since the durable
+    /// number last rose, a process died that was to look, and none living is: what it owed is the next hold's, a
+    /// recovery's, and costs freshness only.
     pub fn every_commit_durable_is_vouched_for(state: &State) -> bool {
         let system = &state.system;
-        system.durable < system.committed || system.last_carries() == system.durable
+        system.durable < system.committed
+            || system.last_carries() == system.durable
+            || (state.ghost.died_on_hook && !state.ghost.hook.contains(&true))
+    }
+
+    /// A waiter that read the word as it is waits behind no hold marked for anything but a vouch: it is woken at the
+    /// mark, reads it, and leaves the record to that holder.
+    pub fn no_sync_waits_on_behind_a_marked_write(state: &State) -> bool {
+        let system = &state.system;
+        let behind = system.holder.and_then(|holder| system.processes[holder].phase.hold());
+        !matches!(behind, Some((Hold::Write | Hold::Other, true)))
+            || !system.processes.iter().any(|process| process.phase == Phase::Waiting { seen: true })
+    }
+
+    /// A process died while it was the last that was to look.
+    pub fn a_process_dies_on_the_hook(state: &State) -> bool {
+        state.ghost.died_on_hook
+    }
+
+    /// A sync made every commit durable and died before it looked, and the sync it answered vouched for them all the
+    /// same: what an answered sync's look is for.
+    pub fn an_answered_sync_vouches_for_a_raiser_that_died(state: &State) -> bool {
+        let system = &state.system;
+        state.ghost.answered
+            && system.durable == system.committed
+            && system.durable > 0
+            && system.last_carries() == system.durable
+            && system.records.last().is_some_and(|record| record.kind == Kind::Vouch)
+            && system.processes.iter().any(|process| process.phase == Phase::Dead)
+    }
+
+    /// A process waiting for the lock was woken, and read the word again.
+    pub fn a_waiter_reads_the_word_again(state: &State) -> bool {
+        state.system.processes.iter().any(|process| process.phase == Phase::Waiting { seen: false })
+            && state.system.holder.is_some()
     }
 
     /// A process found the writer lock held when it tried it to vouch.
@@ -551,14 +668,14 @@ pub mod holds {
     /// A process waits for a vouch.
     pub fn a_sync_waits_for_a_vouch(state: &State) -> bool {
         let system = &state.system;
-        system.processes.iter().any(|process| process.phase == Phase::Waiting)
+        system.processes.iter().any(|process| matches!(process.phase, Phase::Waiting { .. }))
             && system.holder.is_some_and(|holder| system.processes[holder].phase.hold() == Some((Hold::Vouch, true)))
     }
 
     /// A process waits while a write holds the lock: slower, not wrong.
     pub fn a_sync_waits_behind_a_write(state: &State) -> bool {
         let system = &state.system;
-        system.processes.iter().any(|process| process.phase == Phase::Waiting)
+        system.processes.iter().any(|process| matches!(process.phase, Phase::Waiting { .. }))
             && system
                 .holder
                 .is_some_and(|holder| matches!(system.processes[holder].phase.hold(), Some((Hold::Write, _))))
@@ -594,7 +711,8 @@ mod tests {
     use super::{Idle, Protocol, holds};
     use crate::explore::{Check, Finding};
 
-    const RUN: Idle = Idle { protocol: Protocol::DESIGN, commits: 3, aborts: 1, recoveries: 1, gives_up: false };
+    const RUN: Idle =
+        Idle { protocol: Protocol::DESIGN, commits: 3, aborts: 1, recoveries: 1, gives_up: false, deaths: 1 };
 
     fn check(model: &Idle) -> Check<'_, Idle> {
         Check::new(model)
@@ -615,6 +733,7 @@ mod tests {
                 "a process takes the lock to vouch once a round at most",
                 holds::a_process_takes_the_lock_to_vouch_once_a_round_at_most,
             )
+            .always("no sync waits on behind a marked write", holds::no_sync_waits_on_behind_a_marked_write)
             .step(
                 "a sync waits only behind a vouch or a hold not marked",
                 holds::a_sync_waits_only_behind_a_vouch_or_a_hold_not_marked,
@@ -645,15 +764,21 @@ mod tests {
             )
             .sometimes("a sync is answered by another", holds::a_sync_is_answered_by_another)
             .sometimes("two vouching records", holds::two_vouching_records)
+            .sometimes("a process dies on the hook", holds::a_process_dies_on_the_hook)
+            .sometimes(
+                "an answered sync vouches for a raiser that died",
+                holds::an_answered_sync_vouches_for_a_raiser_that_died,
+            )
+            .sometimes("a waiter reads the word again", holds::a_waiter_reads_the_word_again)
             .run();
         report.assert_holds();
         eprintln!("idle: design: {} states, depth {}", report.states, report.depth);
     }
 
-    /// One size up.
+    /// One size up, with no death.
     #[test]
     fn an_idle_writer_vouches_for_every_commit_once_at_four_commits_two_aborts_and_two_recoveries() {
-        let model = Idle { commits: 4, aborts: 2, recoveries: 2, ..RUN };
+        let model = Idle { commits: 4, aborts: 2, recoveries: 2, deaths: 0, ..RUN };
         let report = check(&model).run();
         report.assert_holds();
         eprintln!("idle: design at four commits: {} states, depth {}", report.states, report.depth);
@@ -719,10 +844,13 @@ mod tests {
         eprintln!("idle: broken marking after the look, in {steps} steps");
     }
 
+    /// A recovery that does not mark leaves the word a vouch's, and wakes nobody: a sync that read it waits out the
+    /// recovery. That breaks the state property first, which the step property, that a sync waits only behind a vouch
+    /// or a hold not marked, said alone before the waiter read the word again when woken.
     #[test]
     fn a_recovery_that_does_not_mark_has_a_sync_wait_behind_it() {
         let (property, steps) = broken(Protocol { marked_by_every_taker: false, ..Protocol::DESIGN });
-        assert_eq!(property, "a sync waits only behind a vouch or a hold not marked");
+        assert_eq!(property, "no sync waits on behind a marked write");
         eprintln!("idle: broken with a recovery that does not mark, in {steps} steps");
     }
 
@@ -738,5 +866,22 @@ mod tests {
         let (property, steps) = broken(Protocol { looked_at_once_after_any_other_hold: false, ..Protocol::DESIGN });
         assert_eq!(property, "every commit durable is vouched for");
         eprintln!("idle: broken not looking after a hold, in {steps} steps");
+    }
+
+    /// The reviewer's hand mutant on #366: a sync that finds what it noted made durable by another's goes idle. The
+    /// one that made it durable looks, unless it dies first.
+    #[test]
+    fn an_answered_sync_that_does_not_look_leaves_a_commit_unvouched_when_the_one_that_answered_it_dies() {
+        let (property, steps) = broken(Protocol { an_answered_sync_looks: false, ..Protocol::DESIGN });
+        assert_eq!(property, "every commit durable is vouched for");
+        eprintln!("idle: broken with an answered sync that does not look, in {steps} steps");
+    }
+
+    /// The reviewer's rule on #366: without it, a waiter waits out a whole write.
+    #[test]
+    fn a_waiter_that_does_not_read_the_word_again_waits_behind_a_write() {
+        let (property, steps) = broken(Protocol { read_again_when_woken: false, ..Protocol::DESIGN });
+        assert_eq!(property, "no sync waits on behind a marked write");
+        eprintln!("idle: broken without reading the word again, in {steps} steps");
     }
 }
