@@ -200,6 +200,9 @@ struct Following<'a> {
     space: &'a Space,
     /// What changed of the space since it was said, which the space as said is without.
     since: &'a Changed,
+    /// What waits under each commit an entry of the pages read waits under, as the follower's space has it: each
+    /// commit's looked at once.
+    under: BTreeMap<u64, BTreeSet<Extent>>,
     /// The end the follower's own commit said.
     was: u64,
     end: u64,
@@ -213,6 +216,7 @@ impl<'a> Following<'a> {
         Following {
             space,
             since,
+            under: BTreeMap::new(),
             was: said.end,
             end: said.end,
             changed: Changed::default(),
@@ -231,8 +235,10 @@ impl<'a> Following<'a> {
     }
 
     /// Whether `entry` waits, with what the pages read say done.
-    fn waits(&self, entry: (u64, Extent)) -> bool {
-        let said = (self.space.waits(entry) && !self.since.waiting_in.contains(&entry))
+    fn waits(&mut self, entry: (u64, Extent)) -> bool {
+        let space = self.space;
+        let under = self.under.entry(entry.0).or_insert_with(|| space.waiting_under(entry.0).collect());
+        let said = (under.contains(&entry.1) && !self.since.waiting_in.contains(&entry))
             || self.since.waiting_out.contains(&entry);
         self.changed.waiting_in.contains(&entry) || (said && !self.changed.waiting_out.contains(&entry))
     }

@@ -662,8 +662,11 @@ fn what_is_leased_of_what_a_followed_commit_freed_is_held_out() {
     let first = Change { end: 10, free_in: &[(5, 1), (8, 1)], ..Change::default() };
     let leased = |db: &mut Db<Sim>| db.hold_out(&[(2, 2)]).expect("it is held out");
     let then = Change { end: 10, free_in: &[(1, 3)], ..Change::default() };
-    let (adopted, _, _, db) = followed_after_doing(&first, leased, &[then], 2);
+    let (adopted, _, looked, db) = followed_after_doing(&first, leased, &[then], 2);
     assert_eq!(adopted, Ok(()));
+    // Written before it was read: whether (1, 3) was free and the one after it, three with the check that none other
+    // begins where it does; doing it, it and what it joins, three; the lease, and what is free under it, two.
+    assert_eq!(looked, 8, "what changed, its neighbours, and the lease");
     assert_eq!(db.space().told().collect::<Vec<_>>(), [(1, 3), (5, 1), (8, 1)], "free as a commit says it");
     assert_eq!(db.space().free().collect::<Vec<_>>(), [(1, 1), (5, 1), (8, 1)], "and given out, the lease held out");
 }
@@ -703,7 +706,11 @@ fn a_follower_that_stops_at_its_own_commit_does_what_the_pages_after_say_and_ref
     }
     // The end falls under what waits, what was free having gone first.
     let (gone, fallen) = (Change { free_out: &[(8, 1)], ..at_ten }, Change { end: 6, free_out: &[(5, 1)], ..at_ten });
-    assert_eq!(refused_after(followed_after(&first, &[gone, fallen], 3)), (REFUSED, 3), "the end falls under what waits");
+    assert_eq!(
+        refused_after(followed_after(&first, &[gone, fallen], 3)),
+        (REFUSED, 3),
+        "the end falls under what waits"
+    );
     // Where one an earlier page put in begins.
     let (one, other) = (Change { free_in: &[(2, 1)], ..at_ten }, Change { free_in: &[(2, 2)], ..at_ten });
     assert_eq!(refused_after(followed_after(&first, &[one, other], 3)), (REFUSED, 3), "where one that came begins");
@@ -714,7 +721,11 @@ fn a_follower_that_stops_at_its_own_commit_does_what_the_pages_after_say_and_ref
         ("waiting", Change { waiting_in: &[(2, (10, 2))], ..at_twelve }),
     ];
     for (what, change) in refused_by_a_later_end {
-        assert_eq!(refused_after(followed_after(&first, &[change, at_ten], 3)), (REFUSED, 3), "{what} past a later end");
+        assert_eq!(
+            refused_after(followed_after(&first, &[change, at_ten], 3)),
+            (REFUSED, 3),
+            "{what} past a later end"
+        );
     }
     // A commit whose chain is not as long as its pages and the follower's come to.
     assert_eq!(followed_after(&first, &[at_ten], 3).0, REFUSED, "a chain longer than its pages");
@@ -727,7 +738,7 @@ fn following_one_commit(extents: u64) -> (u64, usize, usize) {
     let row = |n: u64| format!("row/{n:07}").into_bytes();
     let mut writer = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
     let mut follower: Option<Db<Sim>> = None;
-    let (mut looked, mut changed) = (0, 0);
+    let (mut looked, mut changed, mut chain) = (0, 0, 0);
     // Four rows of 900 bytes a leaf: a row deleted from every other leaf frees every other leaf's page, once what
     // waits is released.
     let leaves = 2 * extents;
@@ -747,11 +758,20 @@ fn following_one_commit(extents: u64) -> (u64, usize, usize) {
         share(follower, writer.store().file().bytes());
         let before = follower.costs().extents_looked_at;
         assert_eq!(follower.adopt_space(spill), Ok(()), "commit {c}");
-        assert_eq!(followers(follower), writers(&writer), "commit {c}");
+        // Taken before the check below, which reads the follower's space whole.
         looked = follower.costs().extents_looked_at - before;
+        assert_eq!(followers(follower), writers(&writer), "commit {c}");
         let seq = writer.seq(At::Newest).expect("it is there");
         let said = said_changed(&writer, seq);
         changed = said.0.len() + said.1.len() + said.2.len() + said.3.len();
+        // Each commit that adds a page or more to the chain, and does not begin it again, is followed by what it
+        // changed: as the steady commit is, so is the one that releases what the chain begun again left waiting, all
+        // of it under one commit.
+        let now = stamps(&writer).len();
+        if now > chain {
+            assert!(looked <= 8 * changed as u64 + 16, "commit {c}: {looked} looked at, of {changed} changed");
+        }
+        chain = now;
         eprintln!(
             "followed: {extents}: commit {c}: out {} in {} waiting out {} in {}, looked {looked}, chain {:?}",
             said.0.len(),
@@ -777,6 +797,9 @@ fn a_follower_a_commit_behind_looks_at_what_the_commit_changed_however_many_are_
     // extent changed is looked at once whether it was so, and done with its neighbours, its free parts and what waits
     // beside it; nothing it looks at grows with what is free.
     let bound = |changed: usize| 8 * changed as u64 + 16;
-    assert!(few <= bound(few_changed) && many <= bound(many_changed), "{few} of {few_changed}, {many} of {many_changed}");
+    assert!(
+        few <= bound(few_changed) && many <= bound(many_changed),
+        "{few} of {few_changed}, {many} of {many_changed}"
+    );
     assert!(few < 64 && many < 64, "{few} and {many}");
 }

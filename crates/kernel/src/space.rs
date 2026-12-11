@@ -542,10 +542,9 @@ impl Space {
         self.told.range(page..).inspect(|_| self.look(1)).map(|(&first, &pages)| (first, pages))
     }
 
-    /// Whether `extent` waits under `commit`.
-    #[must_use]
-    pub fn waits(&self, (commit, extent): (u64, Extent)) -> bool {
-        self.queued.get(&commit).is_some_and(|under| under.iter().inspect(|_| self.look(1)).any(|&had| had == extent))
+    /// What waits under `commit`, each looked at.
+    pub fn waiting_under(&self, commit: u64) -> impl Iterator<Item = Extent> + '_ {
+        self.queued.get(&commit).into_iter().flatten().inspect(|_| self.look(1)).copied()
     }
 
     /// Have the space be as it was last said, with `changed` done, as a process that follows another's commits reads
@@ -595,22 +594,30 @@ impl Space {
             self.look(self.out.len() as u64);
             self.out.retain(|&extent| !overlap(extent, (first, pages)));
         }
+        // What stops waiting under a commit is taken from what waits under it at once, each of that looked at once:
+        // a release takes all of it, and an entry at a time would look at what waits under it again for each.
+        let mut leaving: BTreeMap<u64, BTreeSet<Extent>> = BTreeMap::new();
         for &(commit, extent) in &changed.waiting_out {
+            leaving.entry(commit).or_default().insert(extent);
+        }
+        for (commit, extents) in leaving {
             let under = self.queued.get_mut(&commit).expect("what stopped waiting waited");
-            let at = under.iter().position(|&had| had == extent).expect("what stopped waiting waited");
-            // Each it passed over, and itself: a field of its own, as `under` holds what waits.
-            #[cfg(debug_assertions)]
-            self.looked.0.set(self.looked.0.get() + at as u64 + 1);
-            under.remove(at);
-            if under.is_empty() {
+            let had = under.len();
+            under.retain(|extent| !extents.contains(extent));
+            assert_eq!(had - under.len(), extents.len(), "what stopped waiting waited");
+            let left = under.is_empty();
+            self.look(had as u64);
+            if left {
                 self.queued.remove(&commit);
             }
             let pages = self.queued_pages.get_mut(&commit).expect("what waited is counted");
-            *pages -= extent.1;
+            *pages -= extents.iter().map(|&(_, pages)| pages).sum::<u64>();
             if *pages == 0 {
                 self.queued_pages.remove(&commit);
             }
-            self.wait((commit, extent), false);
+            for extent in extents {
+                self.wait((commit, extent), false);
+            }
         }
         for &extent in &changed.free_in {
             self.look(1);
