@@ -27,7 +27,10 @@ whoever writes this up.
   each one that only passes a call on among them, asks as before. Written before the run: two asks a commit and
   three where it grows, in a release build, and four still in one with checks, which asks again to hold what it
   was handed. Each came out as written. Two hand mutants: a real grow that asks again fails `counted.rs`, and a
-  store that hands a length one off fails six of `store.rs`'s tests, by the simulation's hold of it.
+  store that hands a length one off fails six of `store.rs`'s tests, by the simulation's hold of it. The reviewer
+  found that it passed `written.rs`, whose file passes `grow` on and not `grow_from`, as fourteen of the tests'
+  files do: so the trait's own `grow_from` holds what it is handed in a build with checks, and the mutant fails
+  `written.rs` too.
 
 - **2026-12-11, the kernel's writer. A wait that synced to a number the durable number was past.** elmdb (issue
   370): `wait_durable` for a commit of an earlier epoch, once the current epoch had a commit and no sync, answered
