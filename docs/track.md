@@ -1013,6 +1013,39 @@ code.
     and `scan` over them, and the door's `get_with` and `scan_with` on `Snap` and `Tx`. Two exemplars read by
     closure: the backup of `restore_while_open.rs`, and the document lengths of `text_index.rs`, four bytes of
     each record. 15 mutants planted by hand, 14 caught; the one left is said in plan.md's row.
+- **R14.** A row of a walk in place. With R8 and R9 a scan turns no page into rows and asks the allocator once,
+  and a row still costs 33 ns where LMDB's cursor steps in 10: the scan beside LMDB read 1.64 times LMDB's
+  against the 1.2 predicted (The floor, the reads timed together). Sampled, a row is the walk's own loop 42%,
+  the cell read 27%, and the key built again from the leaf's prefix and the cell's part 18%.
+  - **Written before it was built:** of a key, a walk copies its leaf's prefix once for the leaf and what the
+    key's cell has after it for the row: in the index beside LMDB, 8 bytes a row where it copied 32. A row by
+    closure 17 ns at the least of rounds, from 33; the scan beside LMDB, which copies each row out on both, 7.0
+    ms from 8.64 against 5.26: 1.33 times. Both times are from changes tried on a copy first, so they are
+    expectations of the piece and not of a guess.
+  - **What was tried, and what it said** (a row by closure, the least of rounds, loaded): the head 33.0 to 33.6
+    ns; the prefix written once a leaf 28.4 to 29.2; with that, the cell read without being held to its limits
+    again 13.8 to 14.1; every check kept and the reader of a cell forced inline 16.0 to 17.8; the reader marked
+    inline and not forced 27.5 to 31.8, which is the head's: the compiler does not inline it for the asking. So
+    what a row paid was a cell of a hundred bytes written to memory by the call and read back, not the checks,
+    and no reader that checks less is needed.
+  - **Built** on `kernel/a-row-of-a-walk`, over R9: `walk_on_page` writes a leaf's prefix once and cuts the key
+    back to it for each row; `Leaf::cell` is inlined where it is called, its checks as they were;
+    `Db::key_bytes_copied` counts what walks copy for their keys.
+  - **Read, the count** (`crates/kernel/tests/in_place.rs`): 4,000 keys of 48 bytes that share 43, walked
+    forward and backward, copy no more than five bytes a row and a key a page read, where they copied 192,000; a
+    walk that gives one row copies its key's 48 bytes whatever its leaf's prefix is; one that gives the row
+    after it too copies 49 to 53 where both lie in one leaf. Six mutants planted by hand, each caught: the
+    prefix written every row, the key not cut back, cut back a byte short, not cleared at a leaf, and each half
+    of the count left out.
+  - **The time, against what was written** (R14 over R11, R12, R8 and R9 merged in a copy never pushed, 200
+    rounds beside LMDB, load 10 to 15): a scan of 100,000 rows copied out **6.95 ms against 5.00**, 1.39 of
+    LMDB's, where 7.0 ms was written and 8.64 was read before; a row by closure **16.5 ns** at the least of
+    rounds, where 17 was written. The time is as written; the ratio is 1.39 and not 1.33 because LMDB read 5.00
+    this time and 5.26 the last.
+  - **What is left of a scan's row.** By closure, 16.5 ns against the cursor's 9.8. Copied out, 69.5 ns against
+    50.0: the walk is 6.8 of that 19.5, and both make the same two copies into the same kind of list, so some 12
+    ns a row is not yet accounted for. It is to be split by samples of the two side by side before anything is
+    changed for it.
 
 ## The checkpoint
 

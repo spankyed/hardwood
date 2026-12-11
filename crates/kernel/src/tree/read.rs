@@ -458,11 +458,16 @@ impl<F: File> Db<F> {
         }
         let leaf = Leaf::open(&bytes)?;
         let within = self.cells_within(&leaf, range)?;
+        // The leaf's prefix is written once, and each key's part after it over the one before (R14).
+        let prefix = leaf.prefix().len();
+        key.clear();
+        key.extend_from_slice(leaf.prefix());
+        self.key_bytes += prefix as u64;
         for nth in 0..within.len() {
             let cell = leaf.cell(if backward { within.end - 1 - nth } else { within.start + nth })?;
-            key.clear();
-            key.extend_from_slice(leaf.prefix());
+            key.truncate(prefix);
             key.extend_from_slice(cell.key.here);
+            self.key_bytes += cell.key.here.len() as u64;
             if let Some(rest) = &cell.key.rest {
                 key.extend(self.spilled(rest)?);
             }

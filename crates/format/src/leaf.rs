@@ -425,6 +425,11 @@ impl<'p> Leaf<'p> {
     /// [`Malformed::Reserved`] if it says what no cell says: a flag there is not, a key that goes on from a cell
     /// not full of it, a value elsewhere that is also here or that a cell could hold, a spill of no bytes or in
     /// the file's first page, a head for a value that is not elsewhere.
+    #[allow(
+        clippy::inline_always,
+        reason = "a walk reads one a row: called, a cell goes through memory, which is half a row's time (R14)"
+    )]
+    #[inline(always)]
     pub fn cell(&self, nth: usize) -> Result<Cell<'p>, Malformed> {
         let page = self.page;
         if nth >= self.len() {
