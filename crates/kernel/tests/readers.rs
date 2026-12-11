@@ -304,11 +304,17 @@ fn every_read_is_of_its_snapshot_whatever_the_order() {
                         break;
                     }
                     let Ok(mut reader) = hold.read() else { continue };
+                    // A second beside it, which has no tree left for it and reads its root from the file, where
+                    // the first is the tree the reader before it left if its slot holds that tree's commit (R12):
+                    // both ways of beginning are run in every order.
+                    let mut beside = hold.read().ok();
                     // A snapshot read more than once, so that commits and the clock pass while it is held and some
                     // are expired: read three times, none were once a second snapshot opened no data file.
-                    for _ in 0..8 {
-                        let read = reader.read(scan);
-                        into.lock().expect("held").push((reader.held(), reader.seq(), read));
+                    for _ in 0..4 {
+                        for reader in core::iter::once(&mut reader).chain(beside.as_mut()) {
+                            let read = reader.read(scan);
+                            into.lock().expect("held").push((reader.held(), reader.seq(), read));
+                        }
                     }
                 }
             }));
@@ -331,7 +337,7 @@ fn every_read_is_of_its_snapshot_whatever_the_order() {
     }
     // Some reads are of a root newer than the number their slot holds, and some readers are expired: at least ten,
     // so that a change that takes a call to the system out of a read shows here as fewer expired, before it shows as
-    // none (23 at 2c6603b).
+    // none (23 at 2c6603b; 136, and 768 of a newer root, with a second snapshot beside each).
     assert!(reads > 0 && given > 0 && expired >= 10, "{reads} reads, {given} of a newer root, {expired} expired");
     eprintln!(
         "readers: {reads} reads of their snapshots, {given} of a root newer than the number held, {expired} expired"
