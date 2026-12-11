@@ -131,9 +131,14 @@ jobs:
   # shards than run at once wait their turn. Mutants are dealt to shards in turn (`--sharding round-robin`), not in
   # runs of the list: on 2026-12-07 shard 29 of 48 was given 71 of the store's mutants in a row, most let stand and
   # each costing every test, about eleven minutes, and ran past its limit with 15 tested.
+  #
+  # At most 24 shards run at once, so that the night leaves the account's other runners to pull requests. On
+  # 2026-12-11, 38 shards held every Linux runner from 03:44, each for up to its limit, and every pull request's
+  # Linux and macOS jobs waited behind them for over three hours, with ten shards more still to come.
   mutants:
     strategy:
       fail-fast: false
+      max-parallel: 24
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47]
     runs-on: ubuntu-latest
