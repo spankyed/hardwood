@@ -118,31 +118,40 @@ fn keys_asked_for_together_are_answered_as_each_alone_is() {
 }
 
 /// Inside a write that has changed rows, keys asked for together are answered as the write has them: of leaves and
-/// branches it holds in memory, and of the pages under them it has not changed.
+/// branches it holds in memory, and of the pages under them it has not changed. A write holds a leaf it changes as
+/// its page's bytes, and as rows where a build that checks itself is told to: both are asked.
 #[test]
 fn keys_asked_for_together_inside_a_write_are_answered_as_the_write_has_them() {
-    let machine = Machine::new();
-    let (mut hold, mut rows) = made(&machine);
-    hold.transact(|db| {
-        for n in [400, 401, 4_220, 4_221, 20_001, ROWS - 2, ROWS + 5, 0] {
-            db.put(b"t", &key(n), &value(n, 9))?;
-            rows.insert(key(n), value(n, 9));
-        }
-        for n in [2, 4_002, 5_908, 20_034] {
-            db.delete(b"t", &key(n))?;
-            rows.remove(&key(n));
-        }
-        db.put(b"empty", b"a", b"row")?;
-        let other: Rows = [(b"a".to_vec(), b"row".to_vec())].into();
+    for by_rows in [false, cfg!(debug_assertions)] {
+        let machine = Machine::new();
+        let (mut hold, mut rows) = made(&machine);
+        hold.transact(|db| {
+            #[cfg(debug_assertions)]
+            db.write_by_rows(by_rows);
+            for n in [400, 401, 4_220, 4_221, 20_001, ROWS - 2, ROWS + 5, 0] {
+                db.put(b"t", &key(n), &value(n, 9))?;
+                rows.insert(key(n), value(n, 9));
+            }
+            for n in [2, 4_002, 5_908, 20_034] {
+                db.delete(b"t", &key(n))?;
+                rows.remove(&key(n));
+            }
+            db.put(b"empty", b"a", b"row")?;
+            let other: Rows = [(b"a".to_vec(), b"row".to_vec())].into();
+            for (name, keys) in lists() {
+                asked(db, At::Writing, b"t", &rows, &keys)
+                    .unwrap_or_else(|error| panic!("{name}, by rows {by_rows}: {error:?}"));
+                asked(db, At::Writing, b"empty", &other, &keys)
+                    .unwrap_or_else(|error| panic!("{name}, by rows {by_rows}: {error:?}"));
+            }
+            #[cfg(debug_assertions)]
+            db.write_by_rows(false);
+            Ok(())
+        })
+        .expect("it is committed");
         for (name, keys) in lists() {
-            asked(db, At::Writing, b"t", &rows, &keys).unwrap_or_else(|error| panic!("{name}: {error:?}"));
-            asked(db, At::Writing, b"empty", &other, &keys).unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            asked(hold.tree(), At::Newest, b"t", &rows, &keys).unwrap_or_else(|error| panic!("{name}: {error:?}"));
         }
-        Ok(())
-    })
-    .expect("it is committed");
-    for (name, keys) in lists() {
-        asked(hold.tree(), At::Newest, b"t", &rows, &keys).unwrap_or_else(|error| panic!("{name}: {error:?}"));
     }
 }
 
