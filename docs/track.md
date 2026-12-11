@@ -1358,7 +1358,7 @@ And by the function the time is in, whatever called it:
   at twice the bound would at best halve the 14.8%.
   **Counted** (the same copy printing each sync and each forced checkpoint, 480 flushes of each reply, loaded,
   which moves no count): the reply appended to forces 124 checkpoints, one in 3.9 flushes, and makes 97
-  segments of 1 MiB, one in 4.9 flushes, 212 KiB of journal a flush. Its 566 syncs of a file are 124 of the data
+  segments of 1 MiB, one in 4.9 flushes, 207 KiB of journal a flush. Its 566 syncs of a file are 124 of the data
   file at 20 ms each, 248 of the journal at a checkpoint and 194 at a segment made, at 4 ms each; and 97 of the
   directory. The reply as the app writes one forces 8 in 480. **It is not the journal that forces them:** 0.8
   MiB of journal lies between two, against a bound of 33 MiB at this shape. It is the pages waiting, the other
