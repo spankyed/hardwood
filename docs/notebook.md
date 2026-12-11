@@ -20,6 +20,20 @@ whoever writes this up.
 
 ## What was found
 
+- **2026-12-11, the kernel's writer. A write opens without measuring the data file.** W11, the last of #388's
+  asks, its model first (`models/room.rs`, #405). The lock file counts the takes of the writer lock, every taker
+  adding one as it marks; one that finds the count as its own last take left it trusts the length its store
+  knows. Written before the run: in a release build no ask a commit, none more where it grows, and one where
+  another's commit came between. The commit test came out as written, the case of another's commit with it. The
+  seal test missed by one a seal in both builds: the next segment's making asks its length (`Journal::make`), since
+  another's failed seal may have made it already, and that ask had been counted among the grows' while a grow of the
+  data file asked one too. Now that a grow asks none it stands apart, so a seal asks two more than a commit, as
+  design.md already said. Not expected: `abandoned.rs`, which stops a commit with a panic before or after each call
+  it makes, failed in a build with checks. A grow that panics once the system has grown the file left the store's
+  length as it was before, and the next grow was handed that. The store now forgets the length before it grows or
+  cuts and sets it once the call returns, so a panic anywhere leaves it unknown. `measured.rs` holds the claim on
+  the simulated system: a writer alone, a commit after another's, after a panic, after an abandoned write.
+
 - **2026-12-11, the kernel's writer. A segment's length is a floor, not a fact.** W10, the journal's ask of its
   segment at every append, from the measurer's count (#388). track.md had it as a length known once a segment is
   opened or readied and kept, held equal to an ask. Checking that nothing changes a segment's length but a making
