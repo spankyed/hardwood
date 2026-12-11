@@ -593,12 +593,18 @@ fn values_that_are_carried_on_answer_as_the_reference_and_account_for_every_page
 #[ignore = "scratch"]
 fn scratch_which_seed() {
     std::panic::set_hook(Box::new(|_| {}));
-    let fails = |n: usize| std::panic::catch_unwind(|| hold(|| Kernel::new(4096), &Drawing::deep(&KINDS), 1..=1, n, lift)).is_err();
-    let (mut lo, mut hi) = (1usize, 100_000usize);
-    assert!(fails(hi));
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        if fails(mid) { hi = mid } else { lo = mid + 1 }
+    for seed in 1..=10u64 {
+        let fails = |n: usize| std::panic::catch_unwind(|| hold(|| Kernel::new(4096), &Drawing::deep(&KINDS), seed..=seed, n, lift)).is_err();
+        if !fails(100_000) {
+            eprintln!("deep seed {seed}: ok");
+            continue;
+        }
+        let (mut lo, mut hi) = (1usize, 100_000usize);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if fails(mid) { hi = mid } else { lo = mid + 1 }
+        }
+        eprintln!("deep seed {seed}: first fails at {lo}");
+        return;
     }
-    eprintln!("seed 1 first fails at {lo} operations");
 }

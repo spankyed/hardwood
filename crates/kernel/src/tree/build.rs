@@ -923,7 +923,11 @@ impl<F: File> Db<F> {
                 matches!(cuts[..], [_, (cut, _, _)] if cut == rows.len())
             }
             [Node::Branch(one, _), Node::Branch(other, _)] => {
-                let keys: Vec<&[u8]> = fenced(one, fences.0).into_iter().chain(fenced(other, fences.1)).collect();
+                // The other's first entry takes the separator, as the join gives it: where that entry holds nothing,
+                // the first of the other's that is written keeps its own key, and is not fenced as it is alone.
+                let theirs = other.iter().enumerate().filter(|(_, (_, child))| !holds_nothing(child));
+                let theirs = theirs.map(|(at, (key, _))| if at == 0 { fences.1.as_slice() } else { key.as_slice() });
+                let keys: Vec<&[u8]> = fenced(one, fences.0).into_iter().chain(theirs).collect();
                 let one = written(one).count();
                 matches!(branch_cuts(keys.len(), |at| keys[at], wide, size, last)[..], [_, (cut, _, _)] if cut == one)
             }
