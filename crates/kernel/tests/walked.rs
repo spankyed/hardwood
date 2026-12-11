@@ -23,7 +23,7 @@ const PAGE: u64 = 4096;
 struct Refuses {
     sim: Sim,
     /// How many writes are made before the one refused, if one is to be, and whether it is refused once it is made.
-    left: Rc<Cell<Option<(u64, bool)>>>,
+    left: Refusal,
     /// The pages each write made covered, a call at a time.
     written: Rc<RefCell<Vec<Vec<u64>>>>,
 }
@@ -73,9 +73,11 @@ impl File for Refuses {
 /// next commit walks pages of it that nothing holds. Beside it is another as large, which each commit after takes rows
 /// from here and there, so that what is free is in pieces, and a page the space chain takes is not always the one past
 /// the commit's run. With the file's refusal and its log.
+/// How many writes are made before the one refused, if one is to be, and whether it is refused once it is made.
+type Refusal = Rc<Cell<Option<(u64, bool)>>>;
 type Written = Rc<RefCell<Vec<Vec<u64>>>>;
 
-fn dropped() -> (Db<Refuses>, Rc<Cell<Option<(u64, bool)>>>, Written) {
+fn dropped() -> (Db<Refuses>, Refusal, Written) {
     let (left, written) = (Rc::new(Cell::new(None)), Rc::new(RefCell::new(Vec::new())));
     let file = Refuses { sim: Sim::new(), left: Rc::clone(&left), written: Rc::clone(&written) };
     let mut db = Db::create(file, PAGE as u32, WHICH).expect("an empty file takes a database");
