@@ -176,6 +176,9 @@ fn drop_as_said(dropped: &mut Vec<(u64, Child, u8)>, page: &space::Space<'_>) ->
     Ok(())
 }
 
+/// What following comes to: the end, what changed of the space, net, and the dropped subtrees.
+type Followed = (u64, Changed, Vec<(u64, Child, u8)>);
+
 /// What the pages of a chain after a follower's own commit come to, read against the space as that commit said it
 /// (W7): what changed, net, the end, and what was dropped. The space the follower has is that, with what changed since
 /// it was said done (`Space::changed`), which is set aside here as `Space::as_said` sets it aside. Each page is held to
@@ -303,7 +306,7 @@ impl<'a> Following<'a> {
     /// and the free ones none touching another. Only what came to be is looked at, and its neighbours, while the end
     /// does not fall: what was there was so at the end before. Where the end falls, as a vacuum's cut has it, every
     /// extent is looked at.
-    fn done(self) -> Result<(u64, Changed, Vec<(u64, Child, u8)>), Malformed> {
+    fn done(self) -> Result<Followed, Malformed> {
         // Each page's own extents are within its own end and begin past the header's page, or it was not read: what
         // is looked at here is what an earlier page put in and a later one's end left out.
         let within = |first: u64, pages: u64| first + pages <= self.end;
@@ -336,7 +339,7 @@ impl<'a> Following<'a> {
 }
 
 /// What the pages read back after a follower's own commit, which said `said`, come to against `space` (W7).
-fn following(said: &Said, space: &Space, back: &Back) -> Result<(u64, Changed, Vec<(u64, Child, u8)>), Error> {
+fn following(said: &Said, space: &Space, back: &Back) -> Result<Followed, Error> {
     let mut following = Following::from(said, space);
     for (_, bytes) in back.read.iter().rev() {
         following.apply(&space::read(bytes)?)?;
