@@ -4,6 +4,8 @@
 
 #![cfg(any(unix, windows))]
 
+use std::alloc::{GlobalAlloc, Layout, System as Heap};
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,6 +21,42 @@ const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
 const ROWS: u32 = 2_000;
 
+/// The allocator, counting what this thread asks of it: each test is a thread of its own.
+struct Asked;
+
+thread_local! {
+    static ASKS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+// SAFETY: every call is the system allocator's, with what it was given; the count is a thread's own cell, which
+// asks the allocator nothing.
+unsafe impl GlobalAlloc for Asked {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = ASKS.try_with(|asks| asks.set((asks.get().0 + 1, asks.get().1 + layout.size() as u64)));
+        // SAFETY: the caller's layout, as it gave it.
+        unsafe { Heap.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        // SAFETY: what `alloc` gave for this layout.
+        unsafe { Heap.dealloc(at, layout) }
+    }
+
+    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        let _ = ASKS.try_with(|asks| asks.set((asks.get().0 + 1, asks.get().1 + size as u64)));
+        // SAFETY: what `alloc` gave for this layout, and the caller's new size.
+        unsafe { Heap.realloc(at, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Asked = Asked;
+
+/// How many times this thread has asked the allocator, and for how many bytes.
+fn asks() -> (u64, u64) {
+    ASKS.with(Cell::get)
+}
+
 /// What has been asked of the system, by every file of one [`Counted`].
 #[derive(Debug, Default)]
 struct Counts {
@@ -27,6 +65,8 @@ struct Counts {
     copies: AtomicU64,
     copied: AtomicU64,
     of_data: AtomicU64,
+    sums: AtomicU64,
+    summed: AtomicU64,
     writes: AtomicU64,
     bytes: AtomicU64,
     to_data: AtomicU64,
@@ -46,6 +86,9 @@ struct Read {
     copies: u64,
     copied: u64,
     of_data: u64,
+    /// Checksums taken, and the bytes they were taken of.
+    sums: u64,
+    summed: u64,
     writes: u64,
     bytes: u64,
     /// Of the bytes written, those to the data file: the rest are the journal's.
@@ -65,6 +108,8 @@ impl Counts {
             copied: self.copied.load(Relaxed),
             of_data: self.of_data.load(Relaxed),
             writes: self.writes.load(Relaxed),
+            sums: self.sums.load(Relaxed),
+            summed: self.summed.load(Relaxed),
             bytes: self.bytes.load(Relaxed),
             to_data: self.to_data.load(Relaxed),
             syncs: self.syncs.load(Relaxed),
@@ -84,6 +129,8 @@ impl Read {
             copied: self.copied - before.copied,
             of_data: self.of_data - before.of_data,
             writes: self.writes - before.writes,
+            sums: self.sums - before.sums,
+            summed: self.summed - before.summed,
             bytes: self.bytes - before.bytes,
             to_data: self.to_data - before.to_data,
             syncs: self.syncs - before.syncs,
@@ -146,6 +193,8 @@ impl File for Tallied {
     }
 
     fn crc32c(&self, before: u32, input: &[u8]) -> u32 {
+        self.counts.sums.fetch_add(1, Relaxed);
+        self.counts.summed.fetch_add(input.len() as u64, Relaxed);
         self.handle.crc32c(before, input)
     }
 
@@ -410,11 +459,25 @@ fn a_large_value_put_whole_is_written_to_the_journal_and_to_the_data_file() {
     let mut hold = Hold::make(system, PAGE, WHICH, LEAST, 1).expect("it is made");
     hold.transact(|db| (0..ROWS).try_for_each(|n| db.put(b"t", &key(n), &[7; 100]).map(|_| ()))).expect("it loads");
     let mut each = Vec::new();
+    let mut work = Vec::new();
     for round in 0..6u8 {
+        let text = vec![round; TEXT];
         let before = counts.read();
-        hold.transact(|db| db.put(b"t", &key(1_000), &vec![round; TEXT]).map(|_| ())).expect("it is committed");
+        let tree = hold.tree();
+        let was = (tree.pages_as_rows(), tree.store().pages_read(), tree.store().structures_held(), asks());
+        hold.transact(|db| db.put(b"t", &key(1_000), &text).map(|_| ())).expect("it is committed");
+        let tree = hold.tree();
+        let (allocations, allocated) = (asks().0 - was.3.0, asks().1 - was.3.1);
+        work.push((
+            tree.pages_as_rows() - was.0,
+            tree.store().pages_read() - was.1,
+            tree.store().structures_held() - was.2,
+            allocations,
+            allocated,
+        ));
         each.push(counts.read().since(before));
     }
+    panic!("{work:?}\n{each:#?}");
     for (round, commit) in each.iter().enumerate() {
         assert_eq!(commit.to_data, 9 * u64::from(PAGE), "commit {round}: {each:#?}");
         assert_eq!(commit.bytes - commit.to_data, TEXT as u64 + 90, "commit {round}: {each:#?}");
