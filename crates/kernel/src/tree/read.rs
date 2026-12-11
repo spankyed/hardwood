@@ -300,8 +300,8 @@ impl<F: File> Db<F> {
     /// is not there; or `with` given back, and nothing read, where the leaf is to be read whole. That is where the
     /// tree does not read by parts, where the leaf is among the pages kept, where it was never summed whole and
     /// held to its structure as its parent has it, where it was the last leaf read by parts, so that a leaf read
-    /// again and again is kept, and where what the page begins with is no longer the child's or a leaf's, which
-    /// the whole read then says.
+    /// again and again is kept, and where what the page begins with is no longer the child's, which the whole read
+    /// then says.
     fn get_in_parts<T, W: FnOnce(&[u8]) -> T>(
         &mut self,
         child: &Child,
@@ -313,7 +313,7 @@ impl<F: File> Db<F> {
         if !self.in_parts || !self.store.structure_held(child.page, expected) {
             return Ok(Err(with));
         }
-        if self.parted == Some(number) || self.store.is_kept(&self.kept, child.page, expected) {
+        if self.parted == Some(number) || self.kept.has(child.page) {
             return Ok(Err(with));
         }
         self.parted = Some(number);
@@ -337,20 +337,20 @@ impl<F: File> Db<F> {
         with: W,
         parts: &mut [u8],
     ) -> Result<Result<Option<T>, W>, Error> {
-        /// What is copied first of a leaf, where its header, its prefix and its slots most often end.
+        /// What is copied first of a leaf, where its header, its prefix and its slots most often end: no page is
+        /// shorter.
         const HEAD: usize = 256;
         /// What is copied of a cell before its lengths are known.
         const LOOK: usize = 64;
         let (page, size) = (child.page, parts.len());
-        let head = HEAD.min(size);
-        self.store.part(page, 0, &mut parts[..head])?;
-        if !Store::<F>::begins_as(&parts[..head], (child.checksum, child.stamp)) {
+        self.store.part(page, 0, &mut parts[..HEAD])?;
+        if !Store::<F>::begins_as(&parts[..HEAD], (child.checksum, child.stamp)) {
             return Ok(Err(with));
         }
-        let Ok(leaf) = Leaf::open(parts) else { return Ok(Err(with)) };
+        let leaf = Leaf::open(parts)?;
         let (len, slots) = (leaf.len(), leaf.head());
-        if slots > head {
-            self.store.part(page, head, &mut parts[head..slots])?;
+        if slots > HEAD {
+            self.store.part(page, HEAD, &mut parts[HEAD..slots])?;
         }
         let found = cells::search(len, |nth| -> Result<Ordering, Error> {
             let begins = Leaf::open(parts)?.begins(nth)?;

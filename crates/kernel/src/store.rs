@@ -161,6 +161,12 @@ impl Kept {
         Kept { pages: BTreeMap::new(), order: VecDeque::new(), keeps }
     }
 
+    /// Whether a page is kept at `number`: the page that was read there, which may have been used again since.
+    #[must_use]
+    pub fn has(&self, number: PageNumber) -> bool {
+        self.pages.contains_key(&number.get())
+    }
+
     fn keep(&mut self, number: u64, bytes: Rc<[u8]>) {
         if self.pages.insert(number, bytes).is_none() {
             self.order.push_back(number);
@@ -498,12 +504,6 @@ impl<F: File> Store<F> {
         let header = page::Header::read(bytes)?;
         let carried = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         Ok(carried == checksum && header.stamp == stamp)
-    }
-
-    /// Whether `kept` has the page `expected` says is at `page`: a read of it copies nothing.
-    #[must_use]
-    pub fn is_kept(&self, kept: &Kept, page: PageNumber, expected: Expected) -> bool {
-        kept.pages.get(&page.get()).is_some_and(|bytes| Store::<F>::is_the_child(bytes, expected) == Ok(true))
     }
 
     /// Whether `head`, the bytes a page begins with, are those of the page `expected` says: its header carries the

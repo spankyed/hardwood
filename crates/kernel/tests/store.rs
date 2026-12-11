@@ -949,3 +949,48 @@ fn a_page_s_structure_is_held_only_of_the_bytes_that_were_summed() {
     store.forget();
     assert!(!store.structure_held(number(1), said(&second)), "held by a store that believes nothing");
 }
+
+/// A part of a page is the page's bytes there, copied without the page being read: no page is counted, and the
+/// bytes are, as a whole page's are when it is read. A page past the end is no page, a reading store answers a
+/// part of a page cut off the file as damage and is not poisoned, and a poisoned store gives no part.
+#[test]
+fn a_part_of_a_page_is_its_bytes_there_and_they_are_counted() {
+    let mut store = made();
+    store.take(3).expect("there is room");
+    for page in 1..=3 {
+        store.write(number(page), &leaf(page, Seq::new(1, 2))).expect("it was given out");
+    }
+    let bytes = leaf(2, Seq::new(1, 2));
+    let (pages, copied) = (store.pages_read(), store.bytes_copied());
+    let (mut first, mut last) = ([0; 40], [0; 24]);
+    store.part(number(2), 0, &mut first).expect("it is a page");
+    store.part(number(2), PAGE - 24, &mut last).expect("it is a page");
+    assert_eq!((first.as_slice(), last.as_slice()), (&bytes[..40], &bytes[PAGE - 24..]));
+    assert_ne!(last, [0; 24], "the leaf's cell lies at the page's end");
+    assert_eq!((store.pages_read() - pages, store.bytes_copied() - copied), (0, 64));
+    assert!(store.page(&mut Kept::new(8), number(2), None).is_ok());
+    assert_eq!((store.pages_read() - pages, store.bytes_copied() - copied), (1, 64 + PAGE as u64));
+    assert_eq!(store.part(number(4), 0, &mut first).err(), Some(Error::NoSuchPage(number(4))));
+
+    let mut reading = Store::reading(store.file().clone()).expect("it is a database");
+    assert!(reading.part(number(3), 8, &mut first).is_ok());
+    reading.file_mut().cut(3 * u64::from(PAGE as u32)).expect("it is cut");
+    let cut = reading.part(number(3), 8, &mut first).err();
+    assert_eq!(cut, Some(Error::Damaged { page: number(3), why: Malformed::OutOfPage }));
+    assert!(!reading.is_poisoned());
+    assert!(reading.part(number(2), 8, &mut first).is_ok());
+
+    let later = leaf(1, Seq::new(1, 3));
+    assert!(store.page(&mut Kept::new(8), number(1), Some(said(&later))).is_err());
+    assert!(store.is_poisoned());
+    assert_eq!(store.part(number(2), 0, &mut first).err(), Some(Error::Poisoned));
+}
+
+/// A part that runs past its page's end is not asked for.
+#[test]
+#[should_panic(expected = "are past a page")]
+fn a_part_past_its_page_s_end_is_not_asked_for() {
+    let mut store = made();
+    store.take(2).expect("there is room");
+    let _ = store.part(number(1), PAGE - 8, &mut [0; 9]);
+}

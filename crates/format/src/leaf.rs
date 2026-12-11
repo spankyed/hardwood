@@ -462,54 +462,20 @@ impl<'p> Leaf<'p> {
     ///
     /// What [`Leaf::cell`] refuses for the cell's place, for the five bytes it begins with and for its key.
     pub fn key(&self, nth: usize) -> Result<Part<'p>, Malformed> {
-        let page = self.page;
-        if nth >= self.len() {
-            return Err(Malformed::OutOfPage);
-        }
-        let begins = usize::from(u16_at(page, PREFIX + self.prefix + 2 * nth));
-        if begins < self.slots_end() {
-            return Err(Malformed::OutOfPage);
-        }
-        let head = page.get(begins..begins + CELL).ok_or(Malformed::OutOfPage)?;
-        let flags = head[0];
-        if flags & !(KEY_SPILLS | VALUE_SPILLS | VALUE_HAS_HEAD) != 0
-            || (flags & VALUE_HAS_HEAD != 0 && flags & VALUE_SPILLS == 0)
-        {
-            return Err(Malformed::Reserved);
-        }
-        let (here, value_here) = (usize::from(u16_at(head, 1)), usize::from(u16_at(head, 3)));
-        let limits = Limits::of(page.len());
-        if here > limits.key || value_here > limits.value {
-            return Err(Malformed::OverLimit);
-        }
-        let mut at = begins + CELL;
-        let bytes = page.get(at..at + here).ok_or(Malformed::OutOfPage)?;
-        at += here;
-        let rest = if flags & KEY_SPILLS == 0 {
-            None
-        } else {
-            let spill = page.get(at..at + Spill::BYTES).and_then(|spill| spill.first_chunk());
-            Some(Spill::read(spill.ok_or(Malformed::OutOfPage)?))
-        };
-        let key = Part { here: bytes, rest };
-        if limits.takes_key(&key) { Ok(key) } else { Err(Malformed::Reserved) }
+        let (_, _, key, _) = self.through_key(nth)?;
+        if Limits::of(self.page.len()).takes_key(&key) { Ok(key) } else { Err(Malformed::Reserved) }
     }
 
-    /// The cell with `nth` cells before it, held to the page.
-    ///
-    /// # Errors
-    ///
-    /// [`Malformed::OutOfPage`] if the leaf has no such cell, or the cell does not lie within the page after the
-    /// slots; [`Malformed::OverLimit`] if it holds more of a key or of a value than a cell may;
-    /// [`Malformed::Reserved`] if it says what no cell says: a flag there is not, a key that goes on from a cell
-    /// not full of it, a value elsewhere that is also here or that a cell could hold, a spill of no bytes or in
-    /// the file's first page, a head for a value that is not elsewhere.
+    /// A cell up to the end of its key, which [`Leaf::key`] and [`Leaf::cell`] both read: its flags, how many
+    /// bytes of its value it says are here, its key, and where in the page what follows its key begins. The slot
+    /// and the five bytes the cell begins with are held to the page and to what a cell may say; the key is not yet
+    /// held to what a key may be.
     #[allow(
         clippy::inline_always,
         reason = "a walk reads one a row: called, a cell goes through memory, which is half a row's time (R14)"
     )]
     #[inline(always)]
-    pub fn cell(&self, nth: usize) -> Result<Cell<'p>, Malformed> {
+    fn through_key(&self, nth: usize) -> Result<(u8, usize, Part<'p>, usize), Malformed> {
         let page = self.page;
         if nth >= self.len() {
             return Err(Malformed::OutOfPage);
@@ -531,25 +497,46 @@ impl<'p> Leaf<'p> {
             return Err(Malformed::OverLimit);
         }
         let mut at = begins + CELL;
-        let mut part = |here: usize, spills: bool| -> Result<Part<'p>, Malformed> {
-            let bytes = page.get(at..at + here).ok_or(Malformed::OutOfPage)?;
-            at += here;
-            let rest = if spills {
-                let spill = page.get(at..at + Spill::BYTES).and_then(|spill| spill.first_chunk());
-                at += Spill::BYTES;
-                Some(Spill::read(spill.ok_or(Malformed::OutOfPage)?))
-            } else {
-                None
-            };
-            Ok(Part { here: bytes, rest })
+        let bytes = page.get(at..at + key_here).ok_or(Malformed::OutOfPage)?;
+        at += key_here;
+        let rest = if flags & KEY_SPILLS == 0 {
+            None
+        } else {
+            let spill = page.get(at..at + Spill::BYTES).and_then(|spill| spill.first_chunk());
+            at += Spill::BYTES;
+            Some(Spill::read(spill.ok_or(Malformed::OutOfPage)?))
         };
-        let key = part(key_here, flags & KEY_SPILLS != 0)?;
-        let mut value = part(value_here, flags & VALUE_SPILLS != 0)?;
-        if let Some(rest) = &mut value.rest {
-            rest.head = flags & VALUE_HAS_HEAD != 0;
-        }
-        let cell = Cell { key, value };
-        if limits.takes(&cell) { Ok(cell) } else { Err(Malformed::Reserved) }
+        Ok((flags, value_here, Part { here: bytes, rest }, at))
+    }
+
+    /// The cell with `nth` cells before it, held to the page.
+    ///
+    /// # Errors
+    ///
+    /// [`Malformed::OutOfPage`] if the leaf has no such cell, or the cell does not lie within the page after the
+    /// slots; [`Malformed::OverLimit`] if it holds more of a key or of a value than a cell may;
+    /// [`Malformed::Reserved`] if it says what no cell says: a flag there is not, a key that goes on from a cell
+    /// not full of it, a value elsewhere that is also here or that a cell could hold, a spill of no bytes or in
+    /// the file's first page, a head for a value that is not elsewhere.
+    #[allow(
+        clippy::inline_always,
+        reason = "a walk reads one a row: called, a cell goes through memory, which is half a row's time (R14)"
+    )]
+    #[inline(always)]
+    pub fn cell(&self, nth: usize) -> Result<Cell<'p>, Malformed> {
+        let page = self.page;
+        let (flags, value_here, key, mut at) = self.through_key(nth)?;
+        let here = page.get(at..at + value_here).ok_or(Malformed::OutOfPage)?;
+        at += value_here;
+        let rest = if flags & VALUE_SPILLS == 0 {
+            None
+        } else {
+            let spill = page.get(at..at + Spill::BYTES).and_then(|spill| spill.first_chunk());
+            let spill = Spill::read(spill.ok_or(Malformed::OutOfPage)?);
+            Some(Spill { head: flags & VALUE_HAS_HEAD != 0, ..spill })
+        };
+        let cell = Cell { key, value: Part { here, rest } };
+        if Limits::of(page.len()).takes(&cell) { Ok(cell) } else { Err(Malformed::Reserved) }
     }
 }
 
@@ -1104,7 +1091,8 @@ mod tests {
     /// ([`Leaf::key`]) is the key its cell has wherever the cell is one, and is refused for no reason its cell is
     /// not refused for. And a cell is read from the bytes its extent says and no others: of a page that has the
     /// leaf's head and the cell's bytes and is filled with something else everywhere else, the cell is the same
-    /// cell, and of one that has the head and the cell's bytes up to its key's end, the key is the same key.
+    /// cell, and of one that has the head and the cell's bytes up to its key's end, the key is the same key; and
+    /// with the last of those bytes changed, neither is.
     #[test]
     fn a_cell_and_its_key_are_read_from_the_bytes_their_extent_says() {
         let (mut cells, mut keys_alone, mut refused) = (0, 0, 0);
@@ -1114,12 +1102,17 @@ mod tests {
                 page[at] = byte;
                 let Ok(leaf) = Leaf::open(&page) else { continue };
                 assert!(leaf.head() <= PAGE);
+                assert_eq!(leaf.begins(leaf.len()), Err(Malformed::OutOfPage));
+                assert_eq!(leaf.key(leaf.len()), Err(Malformed::OutOfPage));
                 for nth in 0..leaf.len() {
                     let (cell, key) = (leaf.cell(nth), leaf.key(nth));
                     match (&cell, &key) {
                         (Ok(cell), key) => assert_eq!(key, &Ok(cell.key), "byte {at} as {byte}, cell {nth}"),
                         (Err(why), Err(of_the_key)) => assert_eq!(why, of_the_key, "byte {at} as {byte}, cell {nth}"),
-                        (Err(_), Ok(_)) => keys_alone += 1,
+                        (Err(_), Ok(key)) => {
+                            assert!(Limits::of(PAGE).takes_key(key), "byte {at} as {byte}, cell {nth}");
+                            keys_alone += 1;
+                        }
                     }
                     let Ok(begins) = leaf.begins(nth) else {
                         assert_eq!((cell, key.err()), (Err(Malformed::OutOfPage), Some(Malformed::OutOfPage)));
@@ -1140,6 +1133,15 @@ mod tests {
                             cells += usize::from(cell.is_ok());
                         } else {
                             assert_eq!(of_parts.key(nth), key, "byte {at} as {byte}, cell {nth}");
+                        }
+                        // And of no fewer: without the last of them, what was read is not read.
+                        parts[end - 1] ^= 0xff;
+                        let of_fewer = Leaf::open(&parts).expect("its head is the leaf's");
+                        if whole && cell.is_ok() && to > super::CELL {
+                            assert_ne!(of_fewer.cell(nth), cell, "byte {at} as {byte}, cell {nth}");
+                        }
+                        if !whole && key.is_ok() && to > super::CELL {
+                            assert_ne!(of_fewer.key(nth), key, "byte {at} as {byte}, cell {nth}");
                         }
                     }
                 }
