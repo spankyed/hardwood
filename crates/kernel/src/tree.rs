@@ -796,7 +796,7 @@ pub struct Db<F: File> {
     in_parts: bool,
     /// The bytes the parts of such a leaf are copied into, each where it lies in its page.
     parts: Bytes,
-    /// The page last read by parts: read again next, it is read whole and kept.
+    /// The leaf last read by parts: read again before another is, it is read whole and kept.
     parted: Option<u64>,
     /// What each handle holds: the commit's place among the commits.
     held: BTreeMap<u64, usize>,

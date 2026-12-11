@@ -299,9 +299,9 @@ impl<F: File> Db<F> {
     /// A get of a leaf by parts (R13), where it may be read so: `with` given the value found, or nothing if the key
     /// is not there; or `with` given back, and nothing read, where the leaf is to be read whole. That is where the
     /// tree does not read by parts, where the leaf is among the pages kept, where it was never summed whole and
-    /// held to its structure as its parent has it, where it was read by parts the last time too, so that a leaf
-    /// read again and again is kept, and where what the page begins with is no longer the child's or a leaf's,
-    /// which the whole read then says.
+    /// held to its structure as its parent has it, where it was the last leaf read by parts, so that a leaf read
+    /// again and again is kept, and where what the page begins with is no longer the child's or a leaf's, which
+    /// the whole read then says.
     fn get_in_parts<T, W: FnOnce(&[u8]) -> T>(
         &mut self,
         child: &Child,
@@ -313,13 +313,10 @@ impl<F: File> Db<F> {
         if !self.in_parts || !self.store.structure_held(child.page, expected) {
             return Ok(Err(with));
         }
-        if self.parted == Some(number) {
-            self.parted = None;
+        if self.parted == Some(number) || self.store.is_kept(&self.kept, child.page, expected) {
             return Ok(Err(with));
         }
-        if self.store.is_kept(&self.kept, child.page, expected) {
-            return Ok(Err(with));
-        }
+        self.parted = Some(number);
         let mut parts = core::mem::take(&mut self.parts);
         parts.resize(self.store.page_size(), 0);
         // Nothing is to be read of what was not copied: where a build checks itself, what was there is not a page's.
@@ -327,9 +324,6 @@ impl<F: File> Db<F> {
         parts.fill(0xd5);
         let answer = self.searched_in_parts(child, key, with, &mut parts);
         self.parts = parts;
-        if matches!(answer, Ok(Ok(_))) {
-            self.parted = Some(number);
-        }
         answer
     }
 
