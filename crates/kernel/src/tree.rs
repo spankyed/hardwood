@@ -769,7 +769,9 @@ pub struct Db<F: File> {
     /// The trees found in one catalog, by name, and that a name is not in it (R6): the catalog's root as its
     /// parent says it, which is what it holds, and what was found under each name asked for. A read finds its tree
     /// here before it searches the catalog again; another catalog's root empties it.
-    found: (Option<(PageNumber, u32, Seq)>, Vec<(Bytes, Option<Tree>)>),
+    found: Found,
+    /// How many times a catalog has been searched for a name.
+    searched: u64,
     /// What each handle holds: the commit's place among the commits.
     held: BTreeMap<u64, usize>,
     /// How many handles have been given.
@@ -1023,6 +1025,9 @@ const WALKS: usize = 64;
 /// How many pages a database keeps in memory.
 const KEEPS: usize = 256;
 
+/// A catalog, by its root as its parent says it, and what was found in it under each name asked for.
+type Found = (Option<(PageNumber, u32, Seq)>, Vec<(Bytes, Option<Tree>)>);
+
 /// How many names a database keeps what it found under in one catalog.
 const FOUND: usize = 16;
 
@@ -1132,6 +1137,7 @@ impl<F: File> Db<F> {
             kept: Kept::new(KEEPS),
             commits: vec![none],
             found: (None, Vec::new()),
+            searched: 0,
             held: BTreeMap::new(),
             handles: 0,
             write: None,
@@ -1198,6 +1204,13 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn runs_written(&self) -> (u64, u64) {
         self.runs_written
+    }
+
+    /// How many times a catalog has been searched for a name: once for each name a read asks of in one catalog, and
+    /// not once a read (R6).
+    #[must_use]
+    pub fn catalog_searches(&self) -> u64 {
+        self.searched
     }
 
     /// Keep no more than `keeps` pages in memory from now on, for a check that wants what is kept to run short. What

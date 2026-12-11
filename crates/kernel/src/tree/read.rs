@@ -405,6 +405,7 @@ impl<F: File> Db<F> {
         if let Some((_, found)) = self.found.1.iter().find(|(name, _)| name.as_slice() == tree) {
             return Ok(found.clone());
         }
+        self.searched += 1;
         let found = match self.get_in(&Node::Page(catalog), commit.height, tree)? {
             None => None,
             Some(bytes) => {

@@ -432,10 +432,13 @@ impl<F: File> Store<F> {
         if believed.len() <= at {
             believed.resize_with(at + 1, || None);
         }
-        // What was held of its structure was held of the bytes believed before, and goes with them.
+        // What was held of its structure was held of the bytes believed before, and goes with them. A page summed
+        // again that carries what it carried is believed as it was: a commit's root is, at every snapshot's begin.
         let run = believed[at].get_or_insert_with(|| Box::new(([NOTHING; RUN], 0)));
-        run.0[number as usize % RUN] = belief;
-        run.1 &= !(1 << (number as usize % RUN));
+        if run.0[number as usize % RUN] != belief {
+            run.0[number as usize % RUN] = belief;
+            run.1 &= !(1 << (number as usize % RUN));
+        }
     }
 
     /// Whether the page is believed as `expected`: summed whole, by this store, when it carried that checksum and
