@@ -910,6 +910,18 @@ code.
     them to a closure where they lie.
 - **R9.** The door's scan gives each row to a closure, or fills one buffer: plan.md already owes reads by
   closure. This changes the door, so its exemplars change with it.
+  - **Written before it was built:** E3's count below, no allocation for a row that lies in its leaf and one for
+    a value in pages of its own; and the floor table's time, a scan under LMDB's by closure.
+  - **Read, the counts** (`crates/measure/tests/walks.rs`): 2,000 gets by closure, half of keys that are there,
+    ask the allocator nothing, where each get that finds a row asked once. A scan of 10,000 rows by closure asks
+    once, for the buffer each key is put together in, where `scan` asks 20,017 times. A value in pages of its
+    own asks once, where it asked twice: the list of its one run is not made. One with a head still asks three
+    times, for its head's page, its runs and itself.
+  - **The time** beside LMDB is owed, quiet, against "under LMDB's".
+  - **Built** on `kernel/reads-by-closure`, over R8: the kernel's `Db::get_with` and `Db::scan_with`, with `get`
+    and `scan` over them, and the door's `get_with` and `scan_with` on `Snap` and `Tx`. Two exemplars read by
+    closure: the backup of `restore_while_open.rs`, and the document lengths of `text_index.rs`, four bytes of
+    each record. 15 mutants planted by hand, 14 caught; the one left is said in plan.md's row.
 
 ## The checkpoint
 
@@ -1243,6 +1255,10 @@ R7 to R9 where they come to this, and by a piece after R9 for what they leave: a
 once, with a scan stopped by what the closure answers. Its count, asserted on the simulated system and in the
 door's exemplars: no allocation for a row that lies in its leaf, and one for a value in pages of its own. The
 copying `get` and `scan` stay, written over these.
+
+Built with R9 (2026-12-11), and its count read as written: none for a row in its leaf, one for a value in pages
+of its own that lies in one run. What it leaves: a value with a head asks three times, and a scan's key is
+put together in a buffer where a leaf with no prefix could lend it as it lies.
 
 ### E4. Many sorted keys in one descent
 
