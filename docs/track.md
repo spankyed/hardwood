@@ -1433,6 +1433,19 @@ And by the function the time is in, whatever called it:
     `elsewhere` and `reached` each walk every cell of a leaf written, each cell opening the leaf again. A count
     held with the buffer of its cells that have anything elsewhere answers a leaf that has none with no walk.
     Written: under 0.5 ms.
+    **Built (2026-12-11, by the measurer).** No state is added: a buffer already holds the values beside it, the
+    long keys with no place and every long key's rest, so `waiting` reads no cell where the first two are
+    empty, `rests_lying` and `kept` none where the third is, and `elsewhere` and `spills` read each cell once
+    from the leaf opened once. Counted by `Db::cells_read`, a count of a build with checks beside
+    `Db::reached_laid`: a commit putting over every twentieth of 4,000 rows read 27,887 cells, and the test,
+    written to at most 4,000 first, failed there; it reads no more than 4,000 now. Read quiet (load 5 to 7),
+    W17 between two of W18: the reply appended to 41.65 ms a flush with W17 and 36.98 and 36.86 with W18, 5.0
+    of LMDB's to 4.5; 4.7 ms gone where 3.7 was written, the allocator's and the copy's share under those walks
+    not having been in the figure. `Buffer::cell` and `Leaf::open` are 121 of the door's 15,403 samples, 0.3 ms where under 0.5 was written,
+    with it in. Mutants, six, against the kernel's whole `all`: `waiting` forgetting the rests with no place,
+    forgetting the values held, no rest lying where it lies, and what lies elsewhere missing the last cell, each
+    failing three or more of `account` and `appends`; and `waiting` walking every leaf and long keys looked for
+    in every leaf, each failing the count's test and no other.
   - **W19. A leaf walked three times when first touched: 3.0 ms.** One walk can believe it, say it is laid and
     say where its lowest cell begins. Written: under 1.2 ms.
   - **W20. The allocator: 2.9 ms.** W13's copies are in it, and a `Vec` of fences and one of pages a leaf.
