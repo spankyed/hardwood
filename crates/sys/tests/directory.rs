@@ -395,6 +395,14 @@ fn a_copy_that_reads_whole_asks_the_system_nothing() {
     assert_eq!(one.copy_out(1 << 16, &mut []), Err(nothing), "nothing, past the end");
     assert_eq!(one.copy_out(4096, &mut []), Ok(()), "nothing, within");
     assert_eq!(one.asked() - asked, 2, "each asked first, the read unable to answer it");
+    // Far past the end and read without asking first, the farthest ending where `pread` reaches: the system
+    // answers it short, and the length is asked for the fault (hardwood-performance, on #408).
+    for at in [1 << 40, i64::MAX as u64 - 4096] {
+        let asked = one.asked();
+        let past = Fault::PastTheEnd { at, len: 4096, file: 1 << 15 };
+        assert_eq!(one.copy_out(at, &mut page), Err(past), "far past the end, at {at}");
+        assert_eq!(one.asked() - asked, 1 + check, "asked once, for the fault, at {at}");
+    }
     for at in [i64::MAX as u64 - 100, u64::MAX - 100] {
         let past = Fault::PastTheEnd { at, len: 4096, file: 1 << 15 };
         assert_eq!(one.copy_out(at, &mut page), Err(past), "past where the system reads, at {at}");

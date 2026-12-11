@@ -128,11 +128,15 @@ impl system::File for Handle {
     /// whatever this open knew of it; one shorter, cut by another process or never so long, reads short, and the
     /// length is asked then for the fault. So the answer is what asking first would have given. That holds of a read
     /// of a byte or more that ends where `pread` can reach: a read of nothing reads nothing wherever it is, and one
-    /// past `i64::MAX` is refused by the system as no length is, so both ask first.
+    /// past `i64::MAX` is refused by the system as no length is, so both ask first. A read across the end faults
+    /// with `into` holding what the file had up to it, where asking first would have left it as it was: what `into`
+    /// holds after a fault is not said.
     ///
     /// A build with checks asks first, which is the definition, and holds what that says, past the end or not, to
     /// what the read answered. Where the two differ it asks again: a length moved between is another process's cut
-    /// or grow, and nothing is held; a length that did not move is a defect.
+    /// or grow, and nothing is held; a length that did not move is a defect. A cut and a grow back to the same
+    /// length between the two asks is held as one too, which no answer of the read's is wrong by: a false alarm of
+    /// the check, the reviewer's, let stand.
     fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
         if let Some(read) = self.mapped(at, into) {
             return read;
