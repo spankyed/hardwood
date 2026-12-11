@@ -441,7 +441,10 @@ fn four_processes_waiting_at_once_for_commits_made_before_are_answered_by_one_sy
     );
     eprintln!("group_sync: {writer_rounds} of {} waiters took the writer lock in their round", 32 * PROCESSES);
     eprintln!("group_sync: {passed} give-ups of the sync lock in all, at most {most_passed} by a waiter");
-    eprintln!("group_sync: a look to vouch was refused the lock at most {} times and waited {}", most_looked.0, most_looked.1);
+    eprintln!(
+        "group_sync: a look to vouch was refused the lock at most {} times and waited {}",
+        most_looked.0, most_looked.1
+    );
 }
 
 /// Every sync of the journal and of the data file, of commits, rounds, checkpoints and closes, in every order a

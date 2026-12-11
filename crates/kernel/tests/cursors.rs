@@ -148,7 +148,11 @@ fn a_cursor_registered_as_a_checkpoint_is_under_way_is_kept_for() {
         // file's sync and carried by the record; one made after is not yet durable.
         let vouched = hold.vouched() - vouched;
         assert_eq!(vouched, u64::from(step == 2), "step {step}");
-        assert_eq!(asked.get(), 5 + vouched, "a checkpoint asks for the writer lock at each of its steps, and to vouch");
+        assert_eq!(
+            asked.get(),
+            5 + vouched,
+            "a checkpoint asks for the writer lock at each of its steps, and to vouch"
+        );
         let changes = hold.changes(early).expect("read");
         assert!(changes.is_some(), "registered at step {step}");
         kept_for += 1;
