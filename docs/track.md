@@ -399,8 +399,12 @@ both then pay the same 45 ns or so for a row's two allocations and copies. Sampl
 own loop 42%, the cell read and held to its limits again 27%, the key built again from the leaf's prefix and the
 cell's part 18% (two copies a row, the prefix's 24 bytes among them), and what is paid a leaf, its copy, its
 bytes zeroed and its place among what is kept, 5%: 0.5 µs a leaf of 243 rows. With no leaf copied at all a row
-is 33 ns, so a scan is bound by the work a row, not by memory. **R14** is that work: the prefix written once a
-leaf, and a row's cell read once and not held again to what the leaf's one pass held it to.
+is 33 ns, so a scan is bound by the work a row, not by memory. **R14** is that work, built on
+`kernel/a-row-of-a-walk`: the prefix written once a leaf, and the reader of a cell inlined into the walk, since
+what a row paid was its cell written to memory by the call and read back, and not the checks, which stay. Read
+with it: a row by closure **16.5 ns** where 17 was written, and the scan copied out **6.95 ms against 5.00,
+1.39 of LMDB's**, where 7.0 ms was written. What is left: by closure 16.5 ns against the cursor's 9.8; copied
+out 69.5 against 50.0, of which the walk is 6.8 and some 12 ns a row is not yet accounted for.
 
 ### Which rows are where
 
@@ -411,7 +415,7 @@ leaf, and a row's cell read once and not held again to what the leaf's one pass 
 - **Under LMDB's with the read pieces not yet merged:** a get with a snapshot of its own (0.89, R11 and R12),
   a count (0.01, R8).
 - **Over LMDB's time, by counts the design can bring down:** a reply flush as the app writes it (10.2), the
-  text put whole (10.3), a step with nothing synced (2.78), a scan (1.64 with R8, from 3.2: R14).
+  text put whole (10.3), a step with nothing synced (2.78), a scan (1.39 with R14, from 3.2).
 - **Over LMDB's at the design's best**, each with its change above: a get inside a snapshot (1.47 with R11), by
   the leaf copied to be searched, which R13's second form closes to LMDB's and no further; a reply flush as the
   app writes it and with the text put whole, by the acts and the record.
@@ -424,7 +428,7 @@ it pushes; the read path's are the measurer's to write.
 1. A reply flush as the app writes it, 5.6 ms over: W5, W6, the length asked before every write, the delete.
 2. The text put whole, the same pieces. The app's own way out is the append, which is under LMDB's now.
 3. A step with nothing synced, 1.06 ms over: the same pieces, and the runs a commit's pages lie in.
-4. A scan, 0.64 times over with R8 and R9 built: R14, a row's work.
+4. A scan, 0.39 times over with R8, R9 and R14 built: the 12 ns a row not accounted for, split first.
 5. A get inside a snapshot, 0.47 over with R11 built: R13's second form, a leaf searched by copies of what the
    search looks at.
 6. A get with a snapshot of its own: under LMDB's with R11 and R12, which are to merge.
