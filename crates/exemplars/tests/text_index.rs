@@ -8,7 +8,7 @@
 //! out from the documents themselves, kept beside in memory.
 
 use std::collections::BTreeMap;
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 
 use hardwood::{Db, Snap};
 use hardwood_exemplars::Place;
@@ -91,11 +91,13 @@ fn answer(snap: &mut Snap<'_>, query: &[&str]) -> Result<Vec<(u64, u64)>, hardwo
         snap.scan(SEGMENTS, &ALL, false, usize::MAX)?.into_iter().map(|(_, name)| name).collect();
     let mut lengths = BTreeMap::new();
     let mut total = 0;
-    for (doc, value) in snap.scan(DOCS, &ALL, false, usize::MAX)? {
+    // A document's length is four bytes of its record, read where the record lies: no record is copied out for it.
+    snap.scan_with(DOCS, &ALL, false, |doc, value| {
         let len = u32::from_le_bytes(value[..4].try_into().expect("a record has its length"));
         lengths.insert(u64::from_be_bytes(doc.try_into().expect("a document is eight bytes")), len);
         total += u64::from(len);
-    }
+        ControlFlow::<()>::Continue(())
+    })?;
     let mut postings = Vec::new();
     for term in query {
         let mut merged: BTreeMap<u64, Vec<u8>> = BTreeMap::new();

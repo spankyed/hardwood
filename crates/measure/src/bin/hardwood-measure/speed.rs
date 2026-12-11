@@ -230,8 +230,13 @@ mod unix {
 
     fn the_rows(db: &Db, [keys, apart]: [&[u64]; 2], into: &mut [Duration; 2]) -> Result<(), String> {
         let read = |snap: &mut hardwood::Snap<'_>, row: u64| -> Result<(), Wrong> {
-            match snap.get(b"rows", &row_key(row))? {
-                Some(value) if value.len() == READ_VALUE => Ok(()),
+            // As LMDB's read: the bytes summed where they lie, given by a closure (E3).
+            let summed = |value: &[u8]| (value.len(), value.iter().map(|byte| u64::from(*byte)).sum::<u64>());
+            match snap.get_with(b"rows", &row_key(row), summed)? {
+                Some((READ_VALUE, sum)) => {
+                    std::hint::black_box(sum);
+                    Ok(())
+                }
                 other => Err(Wrong::Found(format!("row {row} read as {other:?}"))),
             }
         };
@@ -381,8 +386,8 @@ mod unix {
                  round by round. A point read is of a row chosen at random among {READ_KEYS}, each a {READ_VALUE}-byte \
                  value under a 48-byte key whose first 36 bytes every key shares: {BATCH} of them make a round, read \
                  inside one snapshot, and {BATCH} others each with a snapshot of its own, and a round's time is \
-                 divided by {BATCH}. LMDB's read sums the bytes it finds where they lie; the door's copies them out, which is \
-                 what its interface gives. A count and a scan are of a range of {RANGE} keys of an index of \
+                 divided by {BATCH}. LMDB's read sums the bytes it finds where they lie, and so does the door's, which a \
+                 closure is given them for. A count and a scan are of a range of {RANGE} keys of an index of \
                  {READ_KEYS} entries, each an 8-byte value under a 32-byte key whose first 24 bytes every key \
                  shares, from a start chosen at random each round: LMDB's count steps a cursor over every key, as \
                  elmdb counts, and the door's is its own; each scan copies every row out. {READ_ROUNDS} rounds are \

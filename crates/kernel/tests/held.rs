@@ -194,6 +194,9 @@ fn a_root_at_a_number_used_again_is_read_from_the_file_and_not_from_what_was_kep
 /// leaves, each to its own bound (R11): kept together, in the order they were brought in, the leaves of a wide
 /// tree push its branches out and a get copies a branch again, 2.06 pages a get over a million rows where 1.0 is
 /// the leaf.
+///
+/// The reader holds its commit, so a leaf it has held whole and let go is read by parts (R13) and is no page
+/// copied: what says its leaves were let go is the bytes the gets copy, some of a leaf each and none of a branch.
 #[test]
 fn a_get_over_a_tree_wider_than_what_is_kept_copies_its_leaf_and_no_branch() {
     const WIDE: u32 = 40_000;
@@ -212,7 +215,7 @@ fn a_get_over_a_tree_wider_than_what_is_kept_copies_its_leaf_and_no_branch() {
     }
     let mut hold = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
     let mut reader = hold.read().expect("it begins");
-    let (leaves, copied) = reader
+    let (leaves, copied, bytes) = reader
         .read(|tree| {
             // Every key once, in order: every leaf and every branch is read, and believed.
             for n in 0..WIDE {
@@ -220,22 +223,31 @@ fn a_get_over_a_tree_wider_than_what_is_kept_copies_its_leaf_and_no_branch() {
             }
             let leaves = tree.store().pages_read();
             // Then keys far from one another, each in a leaf long since let go.
-            let before = tree.store().pages_read();
+            let before = (tree.store().pages_read(), tree.store().bytes_copied());
             for i in 0..GETS {
                 let n = (i * 7_919 + 13) % WIDE;
                 assert_eq!(tree.get(At::Newest, b"t", &key(n))?, Some(vec![1; 100]));
             }
-            Ok((leaves, tree.store().pages_read() - before))
+            Ok((leaves, tree.store().pages_read() - before.0, tree.store().bytes_copied() - before.1))
         })
         .expect("it reads");
     assert!(leaves > 600, "the tree has more leaves than a reader keeps: {leaves} pages were read to pass over it");
     assert!(copied <= u64::from(GETS), "{GETS} gets copied {copied} pages: more than a leaf each");
-    assert!(copied >= u64::from(GETS) * 3 / 4, "{GETS} gets copied {copied} pages: their leaves were not let go");
+    let page = u64::from(PAGE);
+    assert!(bytes <= u64::from(GETS) * page, "{GETS} gets copied {bytes} bytes: more than a leaf each");
+    assert!(
+        bytes >= u64::from(GETS) * 3 / 4 * 256,
+        "{GETS} gets copied {bytes} bytes, {copied} pages whole: their leaves were not let go"
+    );
+    assert!(copied * 20 <= u64::from(GETS), "{GETS} gets copied {copied} pages whole: a branch among them");
 }
 
 /// A reader keeps more branches than leaves: over a tree of more branches than it keeps leaves, a get still copies
 /// its leaf and no branch. Kept to as many branches as leaves, the same gets copy a branch for every one not
 /// kept, which is what says the tree is that wide: 1.38 pages a get over a million rows, where the leaf is one.
+///
+/// The reader holds its commit, so the leaves are read by parts (R13) and the pages counted here, copied whole, are
+/// the branches: next to none as a database keeps them, and one for every few gets kept to 256.
 #[test]
 fn a_reader_keeps_the_branches_of_a_tree_of_more_branches_than_it_keeps_leaves() {
     const WIDE: u32 = 90_000;
@@ -269,7 +281,7 @@ fn a_reader_keeps_the_branches_of_a_tree_of_more_branches_than_it_keeps_leaves()
         Ok(tree.store().pages_read() - before)
     }
     let as_kept = reader.read(copied).expect("it reads");
-    assert!(as_kept <= u64::from(GETS), "{GETS} gets copied {as_kept} pages: more than a leaf each");
+    assert!(as_kept * 20 <= u64::from(GETS), "{GETS} gets copied {as_kept} pages whole: a branch among them");
     let narrow = reader
         .read(|tree| {
             tree.keep_pages(256);
@@ -277,8 +289,8 @@ fn a_reader_keeps_the_branches_of_a_tree_of_more_branches_than_it_keeps_leaves()
         })
         .expect("it reads");
     assert!(
-        narrow > u64::from(GETS) * 11 / 10,
-        "{GETS} gets copied {narrow} pages keeping 256 branches: the tree has no more branches than that"
+        narrow > u64::from(GETS) / 5,
+        "{GETS} gets copied {narrow} pages whole keeping 256 branches: the tree has no more branches than that"
     );
 }
 
