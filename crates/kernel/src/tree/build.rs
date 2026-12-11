@@ -786,28 +786,23 @@ impl<F: File> Db<F> {
             // hold nothing now.
             let fence = if below.is_empty() { fence } else { separator.as_slice() };
             let last = last && at + 1 == entries.len();
+            let from = below.len();
             if let Node::Page(child) = child {
                 // A page not changed is what it was, put where it goes and into no vector of its own (W14).
                 below.push((fence.to_vec(), *child));
-                if emptied_first {
-                    let from = below.len() - 1;
-                    below[from].1.child.interval = seq;
-                    emptied_first = false;
+            } else {
+                let written = self.write_out(child, fence, seq, layout, last)?;
+                if written.is_empty() {
+                    // It holds nothing and goes: the keys it covered are the entry's before it now, or the next's
+                    // if it was first, and that entry's interval moves, though its page may not be written.
+                    match below.last_mut() {
+                        Some((_, under)) => under.child.interval = seq,
+                        None => emptied_first = true,
+                    }
+                    continue;
                 }
-                continue;
+                below.extend(written);
             }
-            let written = self.write_out(child, fence, seq, layout, last)?;
-            if written.is_empty() {
-                // It holds nothing and goes: the keys it covered are the entry's before it now, or the next's if it
-                // was first, and that entry's interval moves, though its page may not be written.
-                match below.last_mut() {
-                    Some((_, under)) => under.child.interval = seq,
-                    None => emptied_first = true,
-                }
-                continue;
-            }
-            let from = below.len();
-            below.extend(written);
             if emptied_first {
                 below[from].1.child.interval = seq;
                 emptied_first = false;
