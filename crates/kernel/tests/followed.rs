@@ -638,6 +638,8 @@ fn a_follower_holds_the_next_commit_to_the_space_as_its_own_said_it_whatever_it_
     // (7, 2) touches nothing as the commit said it, though it touches (5, 2), which the release made.
     let after = followed(Change { free_out: &[(8, 1)], free_in: &[(7, 2)], ..at_ten });
     assert_eq!(after, (Ok(()), vec![(5, 1), (7, 2)], vec![(0, (6, 1))]));
+    // (6, 1) touches (5, 1), which the release joined into (5, 2).
+    assert_eq!(followed(Change { free_in: &[(6, 1)], ..at_ten }).0, REFUSED, "(6, 1) touches (5, 1)");
     // (7, 1) touches (8, 1); and what waited as the commit said it stops waiting, though the release took it.
     assert_eq!(followed(Change { free_in: &[(7, 1)], ..at_ten }).0, REFUSED, "(7, 1) touches (8, 1)");
     assert_eq!(
