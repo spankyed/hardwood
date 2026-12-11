@@ -20,6 +20,12 @@ whoever writes this up.
 
 ## What was found
 
+- **2026-12-11, the kernel's writer. A length asked before every write.** hardwood-performance, counting system
+  calls in a commit, found 27 asks of the file's length for 24 writes: `Handle::write` asked before each, to refuse
+  one past the end, though the handle already kept a known length for reads through the map. A write within what
+  the open knows now asks nothing; `len()` keeps what it learns. The simulated system still refuses a write past the
+  end, always knowing the length, so the kernel's own mistake is still found there. Two hand mutants, a write that
+  always asks and a `len()` that does not keep what it learns, each fail the new test.
 - **2026-12-08, the measurer. A checksum a byte at a step came to half of a point read, timed by a scratch
   program.** A point read through the door took about 22 µs where LMDB's took about 1; about 11 µs of it was
   CRC32C over a 4 KiB page, one table, a byte at a step, and a point read meets four pages. Eight tables brought a
