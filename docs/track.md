@@ -1440,7 +1440,10 @@ And by the function the time is in, whatever called it:
   - **W21. A page's bytes moved: 2.4 ms against LMDB's 0.7.** `with_placed` copies the page it writes, and a
     load copies it out of the map. Written: under 1.5 ms.
   - **W22. A segment of 1 MiB is made and synced every 4.9 flushes: 1.2 ms.** A larger segment.
-  - **W23. The tree built twice a commit.** Not read; the first thing to read in the 11.7.
+  - **W23. The tree built twice a commit.** `commit_claimed` builds once counting and once writing. The sample
+    has one call of `build` with time in it, 7.6 ms, so what the count costs is not told apart from the write
+    by this reading; it is the first thing to read in the 11.7. The rest of `commit_claimed`: `reached` 1.8 ms
+    (its cells are in W18), the pages put out 1.9, the space's release 0.9.
   Those five written are 8.6 ms of 33.5: 24.9 ms, 3.0 of LMDB's, with the 11.7 not yet gone into.
 - **W16. A row that asks for no sync pays for a checkpoint's three syncs.** 14.8% of the door's time in the
   unsynced reply is under `Hold::checkpoint_if`: the data file synced (8.8%), and two syncs of the journal, one
