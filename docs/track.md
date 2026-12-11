@@ -896,6 +896,13 @@ code.
   bytes. W5 does this for a write; R8 is the rest.
 - **R9.** The door's scan gives each row to a closure, or fills one buffer: plan.md already owes reads by
   closure. This changes the door, so its exemplars change with it.
+- **R11.** A reader keeps its branches apart from its leaves ([The floor](#the-floor)). Counted on #365's head,
+  a get inside a snapshot over a million rows copied 2.06 pages out of the file where its leaf is one: a reader
+  kept 256 pages in the order they came, and the leaves of a tree wider than that pushed its branches out.
+  **Landed** with the count in `crates/kernel/tests/held.rs`: 2,000 gets over a tree of more leaves than are
+  kept copy no more than a leaf each, where they copied 2,087 pages; and in `store.rs`, each kind kept to its
+  own bound, a branch forgotten, and a leaf's number used again for a branch. Written before it was read: 1.0
+  pages a get where it was 2.06, and a point read inside a snapshot at 1.45 of LMDB's where it was 1.58.
 
 ## The checkpoint
 
