@@ -82,6 +82,16 @@ impl<F: File> Db<F> {
         }
     }
 
+    /// What `with` answers of a row's value, given it where it is in memory and not copied, or put together once
+    /// from where it lies.
+    fn value_with<T>(&mut self, value: &Value, with: impl FnOnce(&[u8]) -> T) -> Result<T, Error> {
+        match value {
+            Value::Here(bytes) => Ok(with(bytes)),
+            Value::There(spill) => Ok(with(&self.spilled(spill)?)),
+            Value::Grown(grown) => Ok(with(&self.grown_bytes(grown)?)),
+        }
+    }
+
     /// The summary of a row's value, which is read for it only if the tree keeps one.
     pub(super) fn summary_of(&mut self, layout: Layout, value: &Value) -> Result<Summary, Error> {
         match value {
@@ -242,22 +252,50 @@ impl<F: File> Db<F> {
     }
 
     pub(super) fn get_in(&mut self, node: &Node, level: u8, key: &[u8]) -> Result<Option<Bytes>, Error> {
+        self.get_in_with(node, level, key, <[u8]>::to_vec)
+    }
+
+    /// What `with` answers of what is under `key` in `node`, given it and not copied: none, and `with` not called, if
+    /// the key is not there.
+    fn get_in_with<T>(
+        &mut self,
+        node: &Node,
+        level: u8,
+        key: &[u8],
+        with: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>, Error> {
         match node {
-            Node::Page(child) => self.get_on_page(child, level, key),
-            Node::Leaf(rows, _) => {
-                let found = rows.binary_search_by(|(held, _)| held.as_slice().cmp(key)).ok();
-                found.map(|at| self.value(&rows[at].1)).transpose()
-            }
-            Node::Laid(laid, _) => laid.get(laid.find(key)).map(|value| self.value(&value)).transpose(),
+            Node::Page(child) => self.get_on_page_with(child, level, key, with),
+            Node::Leaf(rows, _) => match rows.binary_search_by(|(held, _)| held.as_slice().cmp(key)) {
+                Ok(at) => self.value_with(&rows[at].1, with).map(Some),
+                Err(_) => Ok(None),
+            },
+            Node::Laid(laid, _) => match laid.get(laid.find(key)) {
+                Some(value) => self.value_with(&value, with).map(Some),
+                None => Ok(None),
+            },
             Node::Branch(entries, _) if entries.is_empty() => Ok(None),
-            Node::Branch(entries, _) => self.get_in(&entries[Self::under(entries, key)].1, level - 1, key),
+            Node::Branch(entries, _) => self.get_in_with(&entries[Self::under(entries, key)].1, level - 1, key, with),
         }
     }
 
     /// What is under `key` in the page `child` and those under it, each searched in its bytes and not turned into rows:
     /// a branch's separators and a leaf's keys compared where they lie, and only the value found copied out. Each page
     /// is first held to what [`Db::load`] holds it to, so that it is refused exactly where turning it into rows is.
+    #[cfg(test)]
     pub(super) fn get_on_page(&mut self, child: &Child, level: u8, key: &[u8]) -> Result<Option<Bytes>, Error> {
+        self.get_on_page_with(child, level, key, <[u8]>::to_vec)
+    }
+
+    /// [`Db::get_on_page`], with the value found given to `with` where it lies in its leaf and not copied out; one that
+    /// lies in pages of its own is put together once, for the call.
+    fn get_on_page_with<T>(
+        &mut self,
+        child: &Child,
+        level: u8,
+        key: &[u8],
+        with: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>, Error> {
         let (mut child, mut level) = (*child, level);
         loop {
             let (bytes, is_leaf) = self.believed(&child, level)?;
@@ -269,8 +307,8 @@ impl<F: File> Db<F> {
                 // Where a value that lies elsewhere lies was held with the leaf.
                 let value = leaf.cell(at)?.value;
                 return match value.rest {
-                    Some(rest) => self.spilled(&rest).map(Some),
-                    None => Ok(Some(value.here.to_vec())),
+                    Some(rest) => Ok(Some(with(&self.spilled(&rest)?))),
+                    None => Ok(Some(with(value.here))),
                 };
             }
             let branch = Branch::open(&bytes)?;
@@ -584,7 +622,12 @@ impl<F: File> Db<F> {
         each: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<bool, Error> {
         match node {
-            Node::Page(child) => self.walk_on_page(child, level, range, backward, each, &mut Vec::new()),
+            Node::Page(child) => {
+                // Where each key is put together: room for a prefix and what a cell holds of a key, asked for once.
+                let limits = Limits::of(self.store.page_size());
+                let mut key = Vec::with_capacity(limits.prefix + limits.key);
+                self.walk_on_page(child, level, range, backward, each, &mut key)
+            }
             Node::Laid(..) => self.walk(&node.clone().by_rows(), level, range, backward, each),
             Node::Leaf(rows, _) => {
                 for nth in 0..rows.len() {
@@ -759,10 +802,27 @@ impl<F: File> Db<F> {
     ///
     /// As [`Db::trees`].
     pub fn get(&mut self, at: At, tree: &[u8], key: &[u8]) -> Result<Option<Bytes>, Error> {
+        self.get_with(at, tree, key, <[u8]>::to_vec)
+    }
+
+    /// What `with` answers of the value under a key, given it where it is and not copied out: none, and `with` not
+    /// called, if the key is not there. A value that lies in its leaf is given as the leaf has it; one that lies in
+    /// pages of its own is put together once, for the call.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::trees`].
+    pub fn get_with<T>(
+        &mut self,
+        at: At,
+        tree: &[u8],
+        key: &[u8],
+        with: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>, Error> {
         self.record(|read| read.key(tree, key));
         self.reading(at, tree, |db, tree| {
             match tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
-                Some((root, height)) => db.get_in(root, height, key),
+                Some((root, height)) => db.get_in_with(root, height, key, with),
                 None => Ok(None),
             }
         })
@@ -782,29 +842,61 @@ impl<F: File> Db<F> {
         backward: bool,
         limit: usize,
     ) -> Result<Vec<(Bytes, Bytes)>, Error> {
+        let mut rows = Vec::new();
+        if limit == 0 {
+            // Nothing is read but that the tree is there.
+            self.reading(at, tree, |_, _| Ok(()))?;
+            return Ok(rows);
+        }
+        self.scan_with(at, tree, range, backward, &mut |key, value| {
+            rows.push((key.to_vec(), value.to_vec()));
+            rows.len() < limit
+        })?;
+        Ok(rows)
+    }
+
+    /// The keys of a range and what is under them, in order from its start or backward from its end, each given to
+    /// `each` where it is and not copied out, until `each` answers that it wants no more. A key is put together where
+    /// the scan keeps one for all its rows, a value that lies in its leaf is given as the leaf has it, and one that
+    /// lies in pages of its own is put together once, for the call.
+    ///
+    /// A read that is tracked records what it passed over: up to the key `each` stopped at, and the whole range if it
+    /// did not stop.
+    ///
+    /// # Errors
+    ///
+    /// As [`Db::trees`].
+    pub fn scan_with(
+        &mut self,
+        at: At,
+        tree: &[u8],
+        range: &Range,
+        backward: bool,
+        each: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), Error> {
+        // The key it stopped at is kept only for a read that is tracked.
+        let (tracked, mut stopped) = (self.tracking.is_some(), None);
         self.reading(at, tree, |db, tree| {
-            let mut rows = Vec::new();
-            let root = tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height)));
-            if let (Some((root, height)), true) = (root, limit > 0) {
+            if let Some((root, height)) = tree.and_then(|tree| tree.root.as_ref().map(|root| (root, tree.height))) {
                 db.walk(root, height, range, backward, &mut |key, value| {
-                    rows.push((key.to_vec(), value.to_vec()));
-                    rows.len() < limit
+                    let more = each(key, value);
+                    if !more && tracked {
+                        stopped = Some(key.to_vec());
+                    }
+                    more
                 })?;
             }
-            Ok(rows)
-        })
-        .inspect(|rows| {
-            // What it passed over: to the last key it read if it stopped there, and the whole range if it did not.
-            if limit == 0 {
-                return;
-            }
-            let read = match (rows.len() < limit, rows.last(), backward) {
-                (false, Some((last, _)), false) => (range.0.clone(), Bound::Included(last.clone())),
-                (false, Some((last, _)), true) => (Bound::Included(last.clone()), range.1.clone()),
-                _ => range.clone(),
+            Ok(())
+        })?;
+        self.record(|ranges| {
+            let read = match (stopped, backward) {
+                (Some(last), false) => (range.0.clone(), Bound::Included(last)),
+                (Some(last), true) => (Bound::Included(last), range.1.clone()),
+                (None, _) => range.clone(),
             };
-            self.record(|ranges| ranges.range(tree, read));
-        })
+            ranges.range(tree, read);
+        });
+        Ok(())
     }
 
     /// How many keys a range holds.
