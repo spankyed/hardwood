@@ -20,6 +20,14 @@ whoever writes this up.
 
 ## What was found
 
+- **2026-12-11, the kernel's writer. The route R12 did not take, still the model's design.** With R12 on master,
+  its reader loads the committed number again once its slot holds and reads a tree it kept only where the number is
+  still its own, and every other reader reads the root word; so the writer's refused give still counts nothing, and
+  the one-line fix to `look_at` the entry below names is not made (the reviewer agreed). `reclaim.rs`'s
+  `Protocol::DESIGN` still counted the slot, so the design the model checked was not the kernel's. It counts nothing
+  now: the design's runs ask every property but that a slot keeps what it holds whole, which it does not keep and
+  its readers do not need, and the run that shows that property broken, and R12's reader without its second load
+  reading reused pages, are runs of the design itself. Counting the slot is the alternative's runs.
 - **2026-12-11, the kernel's writer. A length asked before every write.** hardwood-performance, counting system
   calls in a commit, found 27 asks of the file's length for 24 writes: `Handle::write` asked before each, to refuse
   one past the end, though the handle already kept a known length for reads through the map. A write within what
