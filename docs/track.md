@@ -167,7 +167,7 @@ and is four claims of stage 5. Each is counted on the simulated system and never
 
 | Claim | Says, in short | Closed by |
 | --- | --- | --- |
-| `cost.commit-by-what-it-changed` | A commit's work is bounded by the pages and rows it changed, never by the file, its free extents, what waits, or rows left alone | W1, W2, W3, W5, W6 |
+| `cost.run-by-what-it-changed` | The work of any run of commits is bounded by the pages and rows they changed, never by the file, its free extents, what waits, or rows left alone, and the space's chain whole once. It stands where `cost.commit-by-what-it-changed` stood, withdrawn in W6 (#368): a commit that begins the space's chain again writes the chain whole, so that one commit's work grows with the free extents, and the bound holds over a run | W1, W2, W3, W5, W6; its check is #377 |
 | `cost.page-written-once` | Each page written no more than once at each spill and once at the commit, summed as often as written; a run of pages in one call | W2, W3 |
 | `cost.write-begins-without-a-listing` | No listing of processes unless one attached or went | W4 |
 | `cost.snapshot-opens-nothing` | A snapshot opens no file and maps none | R1, R4 |
@@ -598,7 +598,7 @@ definition.
   are those of what was read, are reached by the simulations that drive the assert.
 - A test of `Space` against a model, drawn at random, that holding out and holding out again never change what
   a commit says is free.
-- `cost.commit-by-what-it-changed`, in part: the same commit in a file with 100 free extents and in one with
+- `cost.run-by-what-it-changed`, in part: the same commit in a file with 100 free extents and in one with
   10,000 looks at the same number of extents. The kernel counts the extents it looks at: that count is owed,
   and is added once the claim is on master.
 - #254's golden page still passes: the bytes did not change.
@@ -687,7 +687,7 @@ a root and a count of none is refused (`catalog::Entry::is_one`).
 node's carried hash equals the sum over its rows; the bytes written are the bytes the old pass wrote.
 
 **What closes it.** `cost.page-written-once`: one sum a page, one call a run, counted by the simulated system.
-`cost.commit-by-what-it-changed`, in part: rows hashed at a commit are no more than rows changed plus the rows of
+`cost.run-by-what-it-changed`, in part: rows hashed at a commit are no more than rows changed plus the rows of
 one part of each leaf cut.
 
 **How it is measured.** The step falls by about 0.9 ms, the cut in the counting pass with it. After W1 to W3 it
@@ -925,7 +925,7 @@ the writer's to cut. That is a scratch program's word and no check in the tree: 
   over with a value longer and shorter, a delete, at the first place, the last and between, a key that goes on
   elsewhere, a value that lies elsewhere, a leaf left empty. And the same as an assert where debug assertions
   are, as step 3 has it, so every simulation holds every leaf it changes in place to the writer.
-- `cost.commit-by-what-it-changed`, the rest: a put into a leaf of 10 rows and into one of 200 copies out the
+- `cost.run-by-what-it-changed`, the rest: a put into a leaf of 10 rows and into one of 200 copies out the
   same pages and hashes the same rows.
 - The reading. A count of allocations is not asked for.
 - The bytes a put moves (the note's count, #330): in a leaf held past a page's size, at most a page, with what
@@ -962,7 +962,7 @@ lifting its rows and appending it is 15.
 stopped using that page. Find what the record's 50 µs is before changing it: `tree.done()` is copied whole
 (`to_vec`), and the ops are built from it.
 
-**What closes it.** `cost.commit-by-what-it-changed`: pages read at a commit do not grow with pages the write
+**What closes it.** `cost.run-by-what-it-changed`: pages read at a commit do not grow with pages the write
 read and left alone. What is noted is held equal to `left()` at every commit, as step 3 has it.
 
 **Traps.** What is noted is the write's, and is taken back with the write: a mark rolled back takes back every
@@ -989,7 +989,7 @@ does what each page it read says to the space it has: `give` and take for what c
 stays as the definition, where debug assertions are: what applying comes to equals what rebuilding comes to,
 compared in memory.
 
-**What closes it.** `cost.commit-by-what-it-changed`, over two processes: a write that follows one commit looks
+**What closes it.** `cost.run-by-what-it-changed`, over two processes: a write that follows one commit looks
 at the same number of extents in a file with 100 free extents and in one with 10,000. `followed.rs` holds what a
 follower comes to.
 
