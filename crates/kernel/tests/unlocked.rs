@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold, Unlocked};
-use hardwood_kernel::journal::LEAST;
+use hardwood_kernel::journal::{LEAST, Place};
 use hardwood_kernel::store;
 use hardwood_kernel::system::{Fault, File, How, Lock, System};
 use hardwood_kernel::tree::{self, At};
@@ -303,5 +303,279 @@ fn an_open_whose_newest_checkpoint_does_not_verify_stands_on_the_one_before_and_
     assert_ne!(newest, before);
     assert_eq!(unlocked.on(), before, "the newest's tree does not verify");
     assert_eq!(read_all(&mut unlocked), Ok(expected(40)), "and every commit past the one before is replayed");
+    assert_eq!(*asked.borrow(), BTreeMap::new());
+}
+
+/// A segment of twice the least, so that a few hundred small commits stay in one and what a writer appends is where
+/// its tail moved.
+const SEGMENT: u64 = 2 * LEAST;
+
+/// Make `k` commits of a row each, the `n`th on, each synced or not, and say how many bytes the journal grew by.
+fn appended<S: System>(hold: &mut Hold<S>, n: &mut u32, k: u32, synced: bool) -> u64 {
+    let from = hold.journal().tail();
+    for _ in 0..k {
+        hold.transact(|db| db.put(b"t", &key(*n), &n.to_le_bytes())).expect("it is committed");
+        *n += 1;
+        if synced {
+            hold.sync().expect("it syncs");
+        }
+    }
+    let to = hold.journal().tail();
+    assert_eq!(from.segment, to.segment, "in one segment");
+    to.at - from.at
+}
+
+/// What a read reads of the journal (D2b): again, what lies from the end of the newest commit a record read names
+/// durable to where the last reading ended, held to the chain hash it had there; and on from there, what was appended
+/// since. A record of W bytes read costs W and the four bytes of the length before the next, and a reading ends on four
+/// more. Written before it was read, with each commit synced before the next is made, so that each record names the
+/// commit before it durable: with nothing appended, each read alike, the last record and eight bytes, under 200 bytes,
+/// where the check before read the journal again from its first segment, as the open did; with k commits appended,
+/// that and those k records and four bytes more for each. With k commits made and not synced, each names durable the
+/// last synced, so every read reads them again, and four bytes for each and four more, until a commit made after a
+/// sync names them durable; and then a read with nothing appended is as before.
+#[test]
+fn a_read_reads_again_what_no_record_vouches_was_synced_and_on_from_where_the_last_ended() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, SEGMENT, 1).expect("it is made");
+    let mut n = 0u32;
+    appended(&mut hold, &mut n, 40, true);
+    assert!(hold.checkpoint().expect("it is taken").is_some());
+    appended(&mut hold, &mut n, 20, true);
+    let (mounted, asked) = Mounted::new(&machine);
+    let mut unlocked = Unlocked::open(mounted, WHICH, SEGMENT).expect("it opens");
+    let opened = unlocked.journal_read();
+    let read = |unlocked: &mut Unlocked<Mounted>| {
+        let before = unlocked.journal_read();
+        unlocked.read(|db| db.get(At::Writing, b"t", &key(7))).expect("it is read");
+        unlocked.journal_read() - before
+    };
+    let idle: Vec<u64> = (0..5).map(|_| read(&mut unlocked)).collect();
+    eprintln!("unlocked: the open read {opened} bytes of the journal; a read with nothing appended {idle:?}");
+    assert!(idle.iter().all(|bytes| *bytes == idle[0]) && idle[0] < 200, "{idle:?}");
+    for k in [1u32, 3, 10] {
+        let base = read(&mut unlocked);
+        // Each commit's record here is as long as the last, so a reading that ended where the last did reads as much.
+        assert_eq!(base, idle[0], "it read on from where the last reading ended");
+        let bytes_appended = appended(&mut hold, &mut n, k, true);
+        let bytes = read(&mut unlocked);
+        eprintln!(
+            "unlocked: {k} commits appended, {bytes_appended} bytes: a read read {bytes}, with nothing appended {base}"
+        );
+        assert_eq!(bytes, base + bytes_appended + 4 * u64::from(k), "{k} commits");
+    }
+    let base = read(&mut unlocked);
+    let unsynced = appended(&mut hold, &mut n, 3, false);
+    assert_eq!(read(&mut unlocked), base + unsynced + 12, "3 commits appended and not synced");
+    let again: Vec<u64> = (0..3).map(|_| read(&mut unlocked)).collect();
+    eprintln!("unlocked: 3 commits not synced, {unsynced} bytes: each read after read {again:?}");
+    assert!(again.iter().all(|bytes| *bytes == unsynced + 16), "{again:?}");
+    hold.sync().expect("it syncs");
+    let vouching = appended(&mut hold, &mut n, 1, true);
+    assert_eq!(read(&mut unlocked), unsynced + vouching + 20, "the three and the commit that names them durable");
+    assert_eq!(read(&mut unlocked), idle[0], "and then as before");
+    assert_eq!(*asked.borrow(), BTreeMap::new());
+}
+
+/// Crafted: a read whose reading on comes to a segment a writer trimmed. Its open read into the first segment, and
+/// the writer then committed values of 100,000 bytes through several more, a segment's worth each ten commits, and
+/// took two checkpoints, trimming the journal below the commit of
+/// the one before the newest, which lies past the segments the open read and the next. The segment the open read is
+/// gone and is read through the descriptor it has; the next, named by its seal, is gone, and the read expired: only
+/// a trim deletes a segment.
+#[test]
+fn a_read_whose_reading_on_comes_to_a_trimmed_segment_expired() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    for n in 0..20u32 {
+        hold.transact(|db| db.put(b"t", &key(n), &[1; 900])).expect("it is committed");
+    }
+    assert!(hold.checkpoint().expect("it is taken").is_some());
+    hold.sync().expect("it syncs");
+    let (mounted, asked) = Mounted::new(&machine);
+    let mut unlocked = Unlocked::open(mounted, WHICH, LEAST).expect("it opens");
+    let read_to = hold.journal().tail().segment;
+    for round in 0..2u32 {
+        for n in 0..30u32 {
+            hold.transact(|db| db.put(b"t", &key(n), &[2 + round as u8; 100_000])).expect("it is committed");
+        }
+        assert!(hold.checkpoint().expect("it is taken").is_some());
+    }
+    hold.sync().expect("it syncs");
+    let segments = machine.process().segments().expect("they are listed");
+    eprintln!("unlocked: the open read to segment {read_to}; the journal keeps {segments:?}");
+    assert!(segments[0] > read_to + 1, "the segment read to and the next are trimmed: {segments:?}");
+    let before = unlocked.journal_read();
+    let read = unlocked.read(|db| db.get(At::Writing, b"t", &key(7)));
+    let bytes = unlocked.journal_read() - before;
+    eprintln!("unlocked: the read read {bytes} bytes of the journal, and was answered {read:?}");
+    assert!(matches!(read, Err(Error::Expired)), "{read:?}");
+    assert!(bytes <= LEAST, "it read on, not again from where the journal is kept: {bytes} bytes");
+    assert_eq!(*asked.borrow(), BTreeMap::new());
+}
+
+/// Crafted: a read whose last record a writer wrote over. A writer commits once past its last sync and the open reads
+/// to that commit; the writer is killed, and the journal loses what it had not synced, as a loss of power leaves it; a
+/// writer that opens then recovers, begins its epoch where the lost commit's record began, and takes two checkpoints.
+/// Where the record that ended the open's reading began, there is a whole record that is another; read on past it, the
+/// journal follows another chain and says nothing more; read again, it has the two checkpoints, and the read expired.
+#[test]
+fn a_read_whose_last_record_was_written_over_reads_the_journal_again() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, SEGMENT, 1).expect("it is made");
+    for n in 0..20u32 {
+        hold.transact(|db| db.put(b"t", &key(n), &n.to_le_bytes())).expect("it is committed");
+    }
+    assert!(hold.checkpoint().expect("it is taken").is_some());
+    for n in 20..22u32 {
+        hold.transact(|db| db.put(b"t", &key(n), &n.to_le_bytes())).expect("it is committed");
+    }
+    hold.sync().expect("it syncs");
+    let synced = machine.bytes(Name::Segment(0)).expect("there is a segment");
+    hold.transact(|db| db.put(b"t", &key(22), &22u32.to_le_bytes())).expect("it is committed");
+    let (mounted, asked) = Mounted::new(&machine);
+    let mut unlocked = Unlocked::open(mounted, WHICH, SEGMENT).expect("it opens");
+    assert_eq!(unlocked.read(|db| db.get(At::Writing, b"t", &key(22))), Ok(Some(22u32.to_le_bytes().to_vec())));
+    machine.kill(hold.system().me());
+    for (lock, of) in machine.held_by_the_dead() {
+        machine.let_go(lock, of);
+    }
+    std::mem::forget(hold);
+    let mut segment = machine.process().segment(0, false).expect("it is there").expect("it is there");
+    segment.write(0, &synced).expect("what was not synced is lost");
+    let mut opener = Hold::open(machine.process(), WHICH, SEGMENT).expect("it recovers");
+    for round in 0..2u32 {
+        for n in 0..5u32 {
+            opener.transact(|db| db.put(b"u", &key(n), &[round as u8; 8])).expect("it is committed");
+        }
+        assert!(opener.checkpoint().expect("it is taken").is_some());
+    }
+    opener.sync().expect("it syncs");
+    let read = unlocked.read(|db| db.get(At::Writing, b"t", &key(7)));
+    assert!(matches!(read, Err(Error::Expired)), "{read:?}");
+    assert_eq!(*asked.borrow(), BTreeMap::new());
+}
+
+/// A writer commits once past its last sync, a value of 2,000 bytes, and an open reads to that commit; the writer is
+/// killed, and the journal loses what it had not synced; a writer that opens recovers, begins its epoch where the lost
+/// commit began, commits a value `less` bytes shorter, and syncs. What it leaves: the open, what the open read, where
+/// its reading ended, and where the recovering writer's tail is.
+fn outlived(less: usize) -> (Machine, Unlocked<Mounted>, Asked, u64, Place, Place) {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, SEGMENT, 1).expect("it is made");
+    let mut n = 0u32;
+    appended(&mut hold, &mut n, 20, false);
+    assert!(hold.checkpoint().expect("it is taken").is_some());
+    appended(&mut hold, &mut n, 2, false);
+    hold.sync().expect("it syncs");
+    let synced = machine.bytes(Name::Segment(0)).expect("there is a segment");
+    hold.transact(|db| db.put(b"t", &key(22), &[22; 2_000])).expect("it is committed");
+    let ended = hold.journal().tail();
+    let (mounted, asked) = Mounted::new(&machine);
+    let unlocked = Unlocked::open(mounted, WHICH, SEGMENT).expect("it opens");
+    let opened = unlocked.journal_read();
+    machine.kill(hold.system().me());
+    for (lock, of) in machine.held_by_the_dead() {
+        machine.let_go(lock, of);
+    }
+    std::mem::forget(hold);
+    let mut segment = machine.process().segment(0, false).expect("it is there").expect("it is there");
+    segment.write(0, &synced).expect("what was not synced is lost");
+    let mut opener = Hold::open(machine.process(), WHICH, SEGMENT).expect("it recovers");
+    opener.transact(|db| db.put(b"t", &key(22), &vec![9; 2_000 - less])).expect("it is committed");
+    opener.sync().expect("it syncs");
+    let tail = opener.journal().tail();
+    (machine, unlocked, asked, opened, ended, tail)
+}
+
+/// Crafted: a read whose reading again comes to where the last ended by other records. As [`outlived`], with the
+/// recovering writer's value as much shorter as its epoch record and what else it wrote are long, taken from the same
+/// commits made with a value no shorter, so that its records end where the open's reading did. Read again from the
+/// place vouched for, the journal comes to that place by another chain, and is read again from the oldest segment
+/// kept: as many bytes as the open read at least. What it says is answered, its checkpoint the newest.
+#[test]
+fn a_read_whose_reading_again_comes_to_its_end_by_other_records_reads_the_journal_again() {
+    let (_, _, _, _, ended, longer) = outlived(0);
+    assert_eq!(longer.segment, ended.segment, "in one segment");
+    let less = usize::try_from(longer.at - ended.at).expect("a record's length");
+    let (_machine, mut unlocked, asked, opened, ended, tail) = outlived(less);
+    assert_eq!(tail, ended, "its records end where the open's reading did");
+    let before = unlocked.journal_read();
+    assert_eq!(unlocked.read(|db| db.get(At::Writing, b"t", &key(7))), Ok(Some(7u32.to_le_bytes().to_vec())));
+    let bytes = unlocked.journal_read() - before;
+    eprintln!("unlocked: {less} bytes shorter; read again, {bytes} bytes, where the open read {opened}");
+    assert!(bytes >= opened, "the journal is read again: {bytes} bytes");
+    assert_eq!(*asked.borrow(), BTreeMap::new());
+}
+
+/// Crafted (the reviewer, on #357): a read whose last record outlives the records before it. A writer syncs, then
+/// commits a transaction long enough to cross into the next segment, and after it one small commit there; the open
+/// reads to the small one. The system writes the next segment back of its own accord, and its write-back of the first
+/// fails, giving up the sectors the long transaction was written to there: they read as the medium has them, zeros.
+/// The writer is killed. A writer that opens recovers where the long transaction began and zeroes what lies past, the
+/// next segment past its header among it, which it syncs only once it appends there; the system's write-back of those
+/// zeros fails as well, after it took two checkpoints in the first segment, and they read as the medium has them: the
+/// small commit as written. The record that ended the open's reading is whole and its chain as read, but the
+/// journal before it is not what the open read, and the read expired.
+#[test]
+fn a_read_whose_last_record_outlived_the_records_before_it_expired() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, SEGMENT, 1).expect("it is made");
+    for n in 0..20u32 {
+        hold.transact(|db| db.put(b"t", &key(n), &n.to_le_bytes())).expect("it is committed");
+    }
+    assert!(hold.checkpoint().expect("it is taken").is_some());
+    hold.sync().expect("it syncs");
+    let long = hold.journal().tail();
+    let mut n = 1_000u32;
+    while hold.journal().tail().segment == 0 {
+        hold.transact(|db| {
+            for _ in 0..300u32 {
+                db.put(b"t", &key(n), &[7; 100])?;
+                n += 1;
+            }
+            Ok(())
+        })
+        .expect("it is committed");
+    }
+    let small = hold.journal().tail();
+    hold.transact(|db| db.put(b"t", &key(22), &22u32.to_le_bytes())).expect("it is committed");
+    assert_eq!((long.segment, small.segment), (0, 1), "the long transactions cross into the next segment");
+    let (mounted, asked) = Mounted::new(&machine);
+    let mut unlocked = Unlocked::open(mounted, WHICH, SEGMENT).expect("it opens");
+    assert_eq!(unlocked.read(|db| db.get(At::Writing, b"t", &key(22))), Ok(Some(22u32.to_le_bytes().to_vec())));
+    // The next segment is written back; the first's write-back fails, and what it gave up reads as the medium has it.
+    let mut process = machine.process();
+    process.segment(1, false).expect("it is there").expect("it is there").sync().expect("it is written back");
+    let sector = 512u64;
+    let mut first = process.segment(0, false).expect("it is there").expect("it is there");
+    let from = long.at.div_ceil(sector) * sector;
+    let len = first.len() - from;
+    first.write(from, &vec![0; usize::try_from(len).expect("small")]).expect("given up");
+    machine.kill(hold.system().me());
+    for (lock, of) in machine.held_by_the_dead() {
+        machine.let_go(lock, of);
+    }
+    std::mem::forget(hold);
+    let medium = machine.bytes(Name::Segment(1)).expect("there is a segment");
+    let mut opener = Hold::open(machine.process(), WHICH, SEGMENT).expect("it recovers");
+    let zeroed = machine.bytes(Name::Segment(1)).expect("there is a segment");
+    let at = usize::try_from(small.at).expect("small");
+    assert!(zeroed[at..at + 64].iter().all(|byte| *byte == 0), "the recovery zeroed the next segment");
+    for round in 0..2u32 {
+        for n in 0..5u32 {
+            opener.transact(|db| db.put(b"u", &key(n), &[round as u8; 8])).expect("it is committed");
+        }
+        assert!(opener.checkpoint().expect("it is taken").is_some());
+    }
+    opener.sync().expect("it syncs");
+    let tail = opener.journal().tail();
+    assert_eq!(tail.segment, 0, "the writer's records all lie in the first segment: {tail:?}");
+    // Its zeros of the next segment, made again as it went, are not synced: it syncs a segment once it appends there.
+    // The system's write-back of them fails, and they read as the medium has them.
+    let mut next = process.segment(1, false).expect("it is there").expect("it is there");
+    next.write(0, &medium).expect("given up");
+    let read = unlocked.read(|db| db.get(At::Writing, b"t", &key(7)));
+    assert!(matches!(read, Err(Error::Expired)), "{read:?}");
     assert_eq!(*asked.borrow(), BTreeMap::new());
 }

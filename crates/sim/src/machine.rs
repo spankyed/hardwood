@@ -37,6 +37,8 @@ pub enum Held {
     Writer,
     /// The recovery lock.
     Recovery,
+    /// The sync lock.
+    Sync,
     /// The own lock of the process of this number.
     Own(u64),
 }
@@ -601,6 +603,7 @@ impl Process {
         match which {
             Lock::Writer => Held::Writer,
             Lock::Recovery => Held::Recovery,
+            Lock::Sync => Held::Sync,
             Lock::Own => Held::Own(self.number),
             Lock::Of(other) => Held::Own(other),
         }

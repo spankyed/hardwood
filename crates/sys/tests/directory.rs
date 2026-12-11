@@ -178,14 +178,18 @@ fn a_forgotten_process_is_not_listed_though_a_writer_keeps_a_view_of_its_slots()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The writer lock and the sync lock are each one holder's at a time, and two opens in one process are two holders
+/// (`os.lock-belongs-to-its-open`).
 #[test]
 fn the_writer_lock_is_one_holder_s_at_a_time() {
     let dir = fresh("writer");
     let (mut one, mut two) = (Directory::open(&dir).expect("there"), Directory::open(&dir).expect("there"));
-    assert_eq!(one.lock(Lock::Writer, How::Exclusive, false), Ok(true));
-    assert_eq!(two.lock(Lock::Writer, How::Exclusive, false), Ok(false));
-    one.unlock(Lock::Writer).expect("let go");
-    assert_eq!(two.lock(Lock::Writer, How::Exclusive, false), Ok(true));
+    for which in [Lock::Writer, Lock::Sync] {
+        assert_eq!(one.lock(which, How::Exclusive, false), Ok(true), "{which:?}");
+        assert_eq!(two.lock(which, How::Exclusive, false), Ok(false), "{which:?}");
+        one.unlock(which).expect("let go");
+        assert_eq!(two.lock(which, How::Exclusive, false), Ok(true), "{which:?}");
+    }
     // The lock file's memory is one for both, and a wake is heard.
     let (a, b) = (one.shared(8).expect("made"), two.shared(8).expect("there"));
     a.store(3, 9);
@@ -499,6 +503,24 @@ fn a_file_that_cannot_be_forgotten_yet_is_left_and_a_directory_refused() {
     with_mode(&dir, 0o555, || assert_eq!(one.forget(0xabc), Ok(())));
     assert!(dir.join("own-0000000000000abc").exists(), "left for the next opener");
     drop(one);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What an opener tidies by the name of a forgotten process's file that could not be removed, and that is a directory,
+/// which no process's file is: on Linux, where removing a directory as a file says so, the open is refused; elsewhere
+/// the system refuses it for permission, as it does a file still kept, and it is left and the open goes on.
+#[test]
+fn a_directory_tidied_by_a_forgotten_file_s_name_is_refused_on_linux_and_left_elsewhere() {
+    let dir = fresh("tidies");
+    std::fs::create_dir_all(dir.join("own-000000000000f00d.gone")).expect("made");
+    let opened = Directory::open(&dir);
+    if cfg!(target_os = "linux") {
+        assert!(opened.is_err(), "a directory is no process's file");
+    } else {
+        assert!(opened.is_ok(), "{:?}", opened.err());
+        assert!(dir.join("own-000000000000f00d.gone").exists(), "left");
+    }
+    drop(opened);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
