@@ -865,10 +865,16 @@ fn a_process_that_joins_before_the_epoch_is_begun_answers_a_number_by_its_own_ep
         if next.lock_file().committed() >= lost {
             continue;
         }
-        // Another session after it, durable, so that the durable number is of a later epoch than the one lost.
+        // Another session after it, durable, so that the durable number is of a later epoch than the one lost. Its sync
+        // finds a write of another process's holding the lock and leaves the record that would vouch for it to that
+        // write, and both end first (D2c): so the recovery publishes durable what the session's last commit carries,
+        // which is of the epoch lost, and nothing believes where that epoch ended.
         next.transact(|db| db.put(TREE, &[2], b"after")).expect("it is committed");
+        let mut writing = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
+        writing.begin().expect("a write is open");
         next.sync().expect("it is synced");
-        drop(next);
+        assert_eq!(next.vouched(), 0, "seed {seed}: left to the write");
+        drop((next, writing));
         machine.restart(seed);
         let mut recovered = Hold::open(machine.process(), WHICH, LEAST).expect("it opens");
         // It joins with the session's own epoch not begun: nothing has written or synced.

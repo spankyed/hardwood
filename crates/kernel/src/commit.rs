@@ -1458,8 +1458,9 @@ impl<S: System> Hold<S> {
             return Err(Error::Tree(tree::Error::WriteOpen));
         }
         self.system.lock(Lock::Writer, How::Exclusive, true)?;
-        self.mark(Holder::Other);
+        // The guard first: a mark that unwinds, as its wake may, lets the lock go.
         let mut locked = Locked { hold: self, unwinding: true };
+        locked.hold.mark(Holder::Other);
         let opened = open(locked.hold);
         locked.unwinding = false;
         drop(locked);
@@ -1560,8 +1561,9 @@ impl<S: System> Hold<S> {
         if !self.system.lock(Lock::Writer, How::Exclusive, wait)? {
             return Ok(None);
         }
-        self.mark(Holder::Other);
+        // The guard first: a mark that unwinds, as its wake may, lets the lock go.
         let mut locked = Locked { hold: self, unwinding: true };
+        locked.hold.mark(Holder::Other);
         let answer = then(locked.hold);
         locked.unwinding = false;
         drop(locked);
@@ -1603,52 +1605,20 @@ impl<S: System> Hold<S> {
     /// It ends: the lock is taken to vouch at most once, the word read once a try, and a try made once at first, once
     /// more as it is first counted among the waiters, and once for each wake while it waits, which the clock bounds.
     fn look_to_vouch(&mut self) {
-        let mut waiting = false;
-        let mut since = None;
-        if self.vouch_wanted() {
-            self.vouch_looks[0] += 1;
+        if !self.vouch_wanted() {
+            return;
         }
-        while self.vouch_wanted() {
-            let wake = self.lock.wake();
-            match self.system.lock(Lock::Writer, How::Exclusive, false) {
-                Ok(true) => {
-                    self.vouch_looks[1] += 1;
-                    let _ = self.vouch();
-                    break;
-                }
-                Ok(false) => self.vouch_looks[2] += 1,
-                Err(_) => break,
-            }
-            if self.lock.holder() != Some(Holder::Vouch) {
-                break;
-            }
-            if !waiting {
-                // Counted before the two words are read again to wait by: a mark after them wakes it, and one
-                // before them is read (`LockFile::mark`). So the try and the reads are made once more first.
-                self.lock.begin_waiting();
-                waiting = true;
-                continue;
-            }
-            let now = self.system.now();
-            if now.saturating_sub(*since.get_or_insert(now)) >= GIVE_UP {
-                break;
-            }
-            self.vouched_waits += 1;
-            if self.system.wait(WAKE, wake, LOOK).is_err() {
-                break;
-            }
-        }
-        if waiting {
-            self.lock.end_waiting();
-        }
+        self.vouch_looks[0] += 1;
+        Looking { hold: self, waiting: false }.look();
     }
 
     /// Under the writer lock, just taken: mark it a vouch's, look again under it, append the record if it is wanted,
     /// and let the lock go without looking again. The record is not synced: what it says is of the commits before
     /// it, which are, and a reader takes it for them and reads it again as any record after them.
     fn vouch(&mut self) -> Result<(), Error> {
-        self.mark(Holder::Vouch);
+        // The guard first: a mark that unwinds, as its wake may, lets the lock go.
         let mut locked = Locked { hold: self, unwinding: true };
+        locked.hold.mark(Holder::Vouch);
         let appended = locked.hold.vouch_under_the_lock();
         locked.unwinding = false;
         drop(locked);
@@ -2908,6 +2878,59 @@ impl<S: System> Drop for Locked<'_, S> {
             self.hold.tree.abandon();
             self.hold.open = None;
             let _ = self.hold.let_go_of_the_writer_lock();
+        }
+    }
+}
+
+/// A look to vouch ([`Hold::look_to_vouch`]): once it is counted among those that wait behind a vouch, it is taken out
+/// of the count however the look ends, as it unwinds too, so that a caller that catches the panic does not leave
+/// every mark after it waking for nobody.
+struct Looking<'h, S: System> {
+    hold: &'h mut Hold<S>,
+    waiting: bool,
+}
+
+impl<S: System> Looking<'_, S> {
+    fn look(&mut self) {
+        let hold = &mut *self.hold;
+        let mut since = None;
+        while hold.vouch_wanted() {
+            let wake = hold.lock.wake();
+            match hold.system.lock(Lock::Writer, How::Exclusive, false) {
+                Ok(true) => {
+                    hold.vouch_looks[1] += 1;
+                    let _ = hold.vouch();
+                    break;
+                }
+                Ok(false) => hold.vouch_looks[2] += 1,
+                Err(_) => break,
+            }
+            if hold.lock.holder() != Some(Holder::Vouch) {
+                break;
+            }
+            if !self.waiting {
+                // Counted before the two words are read again to wait by: a mark after them wakes it, and one
+                // before them is read (`LockFile::mark`). So the try and the reads are made once more first.
+                hold.lock.begin_waiting();
+                self.waiting = true;
+                continue;
+            }
+            let now = hold.system.now();
+            if now.saturating_sub(*since.get_or_insert(now)) >= GIVE_UP {
+                break;
+            }
+            hold.vouched_waits += 1;
+            if hold.system.wait(WAKE, wake, LOOK).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+impl<S: System> Drop for Looking<'_, S> {
+    fn drop(&mut self) {
+        if self.waiting {
+            self.hold.lock.end_waiting();
         }
     }
 }

@@ -66,6 +66,40 @@ struct Log {
     passes: BTreeMap<u64, u64>,
     /// Counts begun again by a rise of the durable number, after a refused try.
     restarts: usize,
+    /// Of each process's waits for durability, its looks to vouch as it counts them (`Hold::vouch_looks`): those that
+    /// found a record wanted, their tries of the writer lock taken and refused, and their waits behind a vouch.
+    looked: BTreeMap<u64, Looked>,
+}
+
+/// A process's looks to vouch, made as it waited for durability (D2c), held apart from the tries of its rounds.
+#[derive(Default, Clone, Copy, Debug)]
+struct Looked {
+    looks: u64,
+    taken: u64,
+    refused: u64,
+    waits: u64,
+}
+
+impl Looked {
+    /// What `hold` has counted of its looks, all its life.
+    fn of<S: System>(hold: &Hold<S>) -> Looked {
+        let (looks, taken, refused) = hold.vouch_looks();
+        Looked { looks, taken, refused, waits: hold.vouched_waits() }
+    }
+
+    fn since(self, before: Looked) -> Looked {
+        Looked {
+            looks: self.looks - before.looks,
+            taken: self.taken - before.taken,
+            refused: self.refused - before.refused,
+            waits: self.waits - before.waits,
+        }
+    }
+
+    fn add(&mut self, more: Looked) {
+        (self.looks, self.taken, self.refused, self.waits) =
+            (self.looks + more.looks, self.taken + more.taken, self.refused + more.refused, self.waits + more.waits);
+    }
 }
 
 /// A process's count toward passing a holder (`durable.one-sync-at-a-time-past-a-stopped-holder`): the clock as it
@@ -512,9 +546,11 @@ fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable()
                                     log.holds
                                 };
                                 begins(&log, me);
+                                let looked = Looked::of(&hold);
                                 let durable = hold.sync().expect("it syncs");
                                 let mut log = log.lock().expect("held");
                                 log.waiting.remove(&me);
+                                log.looked.entry(me).or_default().add(Looked::of(&hold).since(looked));
                                 let rounds = log.rounds.range(began + 1..).map(|(hold, who)| (*hold, *who)).collect();
                                 log.waits.push((me, rounds));
                                 drop(log);
@@ -554,10 +590,25 @@ fn drawn_runs_with_deaths_sync_one_at_a_time_and_lose_nothing_answered_durable()
             assert_eq!((log.blocked, log.writer_under_sync, log.writer_waited), (0, 0, 0), "seed {seed}");
             assert_eq!(log.unwoken, 0, "seed {seed}: a call came between a let go of the sync lock and its wake");
             assert!(log.owed.is_subset(&dead), "seed {seed}: {:?} let the sync lock go and woke nobody", log.owed);
-            // A refused try is followed by a sleep, but the one that finds a holder to pass: that one passes.
-            for (who, &it) in &log.tries {
+            // A refused try is followed by a sleep, but the one that finds a holder to pass: that one passes. The
+            // looks to vouch after a round are held apart (D2c): a look takes the writer lock at most once, and is
+            // refused it at most twice more than it waits, to be counted among the waiters and as it leaves the record
+            // to another or gives up. What is left is the rounds'.
+            for (who, &all) in &log.tries {
                 let past = usize::from(dead.contains(who));
                 let passes = usize::try_from(log.passes.get(who).copied().unwrap_or(0)).expect("a few");
+                let looked = log.looked.get(who).copied().unwrap_or_default();
+                assert!(looked.taken <= looked.looks, "seed {seed}: process {who} took the lock to vouch too often");
+                assert!(
+                    looked.refused <= looked.waits + 2 * looked.looks + past as u64,
+                    "seed {seed}: process {who} spun looking to vouch: {looked:?}"
+                );
+                let as_usize = |n: u64| usize::try_from(n).expect("it is small");
+                let it = Tries {
+                    taken: all.taken - as_usize(looked.taken),
+                    refused: all.refused - as_usize(looked.refused),
+                    sleeps: all.sleeps - as_usize(looked.waits),
+                };
                 assert!(
                     it.refused <= it.sleeps + passes + past,
                     "seed {seed}, still {still}: process {who} spun: {it:?}, {passes} passes"
@@ -705,7 +756,7 @@ fn a_slow_waiter_whose_commit_another_s_round_covered_syncs_nothing_of_its_own()
             }
             covered += usize::from(rounds.first().is_some_and(|(_, holder)| holder != who));
         }
-        assert!(log.syncs.iter().all(|(.., held)| *held), "seed {seed}: synced without the sync lock");
+        assert!(log.syncs.iter().all(|(.., held)| *held), "seed {seed}: synced without the sync lock: {:?}", log.unlocked);
     }
     // That the case is reached: waits of the slow one that another's round answered.
     assert!(covered >= 50, "only {covered} of the slow waiter's waits were answered by another's round");
