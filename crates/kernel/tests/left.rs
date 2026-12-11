@@ -87,3 +87,79 @@ fn a_commit_finds_what_it_stops_using_from_what_its_write_noted_and_reads_no_pag
     eprintln!("left: {noted} pages noted and found from the note, {refusals} commits refused, {rolled_back} marks");
     assert!(noted > 0 && refusals > 0 && rolled_back > 0, "{noted} noted, {refusals} refused, {rolled_back} marks");
 }
+
+/// A database of `rows` rows, its free space in few extents or, by deleting every seventh row and making three hundred
+/// commits of a handful of rows put at random, in many.
+fn shaped(rows: u64, many: bool) -> Db<Sim> {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    let row = |n: u64| format!("row/{n:08}").into_bytes();
+    for chunk in 0..rows.div_ceil(5_000) {
+        db.begin().expect("no write is open");
+        for n in chunk * 5_000..((chunk + 1) * 5_000).min(rows) {
+            db.put(b"t", &row(n), &[n as u8; 100]).expect("a write is open");
+        }
+        db.commit().expect("it is committed");
+    }
+    if many {
+        db.begin().expect("no write is open");
+        (0..rows).step_by(7).for_each(|n| _ = db.delete(b"t", &row(n)).expect("a write is open"));
+        db.commit().expect("it is committed");
+        let mut draw = Draw(rows);
+        for _ in 0..300 {
+            db.begin().expect("no write is open");
+            for _ in 0..5 {
+                let n = draw.below(rows);
+                db.put(b"t", &row(n), &vec![n as u8; 60 + draw.below(120) as usize]).expect("a write is open");
+            }
+            db.commit().expect("it is committed");
+        }
+    }
+    db
+}
+
+/// The figures written before they were read (W6, for `cost.commit-by-what-it-changed`): a commit of `k` rows put new,
+/// `k` put over and `k` deleted looks at no more than eight free extents for each page it writes and sixteen more, and
+/// hashes no more than 128 rows for each page it writes, whatever the file's rows and however broken up what is free:
+/// on files of a thousand, ten thousand and a hundred thousand rows, with what is free in few extents and in many. A
+/// commit that begins the space's chain again looks at every extent once more, as many commits after as its whole has
+/// pages, and is read apart, not held to the bound.
+#[test]
+fn what_a_commit_looks_at_of_the_space_and_hashes_is_bounded_by_the_pages_it_writes() {
+    let row = |n: u64| format!("row/{n:08}").into_bytes();
+    let mut apart = 0;
+    for rows in [1_000u64, 10_000, 100_000] {
+        for many in [false, true] {
+            let mut db = shaped(rows, many);
+            for k in [1u64, 10, 100] {
+                let (costs, pages) = (db.costs(), db.runs_written().0);
+                db.begin().expect("no write is open");
+                for n in 0..k {
+                    db.put(b"t", &row(rows + n), &[1; 100]).expect("a write is open");
+                    db.put(b"t", &row(n * (rows / k / 2).max(1)), &[2; 100]).expect("a write is open");
+                    db.delete(b"t", &row(rows / 2 + n * (rows / k / 2).max(1))).expect("a write is open");
+                }
+                db.commit().expect("it is committed");
+                let (now, written) = (db.costs(), db.runs_written().0 - pages);
+                let (looked, hashed) =
+                    (now.extents_looked_at - costs.extents_looked_at, now.rows_hashed - costs.rows_hashed);
+                let again = now.chains_begun_again > costs.chains_begun_again;
+                eprintln!(
+                    "costs: {rows} rows, {} free, k {k}: {written} pages written, {looked} extents looked at, {hashed} \
+                     rows hashed{}",
+                    if many { "many" } else { "few" },
+                    if again { ", the chain begun again" } else { "" }
+                );
+                if again {
+                    apart += 1;
+                    continue;
+                }
+                assert!(
+                    looked <= 8 * written + 16,
+                    "{rows} rows, many {many}, k {k}: {looked} extents, {written} pages"
+                );
+                assert!(hashed <= 128 * written, "{rows} rows, many {many}, k {k}: {hashed} rows, {written} pages");
+            }
+        }
+    }
+    assert!(apart < 6, "{apart} of 18 commits began the chain again");
+}

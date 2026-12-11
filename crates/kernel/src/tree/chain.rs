@@ -296,6 +296,10 @@ impl<F: File> Db<F> {
         let size = self.store.page_size();
         // The chain is begun again once its pages after its whole are as many as the whole was when it began.
         let again = said.is_none_or(|said| said.chain.len() - said.whole >= said.whole);
+        #[cfg(debug_assertions)]
+        {
+            self.begun_again += u64::from(again);
+        }
         let from = match said {
             Some(said) if !again => Some(said),
             Some(said) => {
@@ -326,7 +330,7 @@ impl<F: File> Db<F> {
             #[cfg(debug_assertions)]
             assert_eq!(
                 diff,
-                Diff::between(from.unwrap_or(&Said::default()), &self.now(), &self.dropped),
+                self.space.unlooked(|| Diff::between(from.unwrap_or(&Said::default()), &self.now(), &self.dropped)),
                 "what the space kept of what changed is what comparing finds"
             );
             let needs = diff.change(end).pages(size);
@@ -393,7 +397,7 @@ impl<F: File> Db<F> {
             whole,
             #[cfg(debug_assertions)]
             lists: {
-                let now = self.now();
+                let now = self.space.unlooked(|| self.now());
                 (now.free, now.waiting)
             },
         };

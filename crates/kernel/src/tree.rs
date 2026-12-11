@@ -528,6 +528,21 @@ struct Write {
     noted: Noted,
 }
 
+/// What a database has cost since it was made or opened, of what the file it writes does not say ([`Db::costs`]).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Costs {
+    /// The rows its commits' builds hashed, writing a leaf: [`Db::rows_lifted`].
+    pub rows_hashed: u64,
+    /// The extents its space looked at, each one an operation read of what is free, held out, said to be free or
+    /// waiting: [`Space::looked`](crate::space::Space::looked).
+    pub extents_looked_at: u64,
+    /// The commits that began the space's chain again, writing all of the space, and looking at every extent it has
+    /// once, as many commits after as the chain's whole has pages (design.md, What a commit says of the space).
+    pub chains_begun_again: u64,
+}
+
 /// What a page names: the rests in pages of their own, each key's then each value's in the order of its cells or its
 /// entries, and its children in order.
 type Parts = (Vec<Spill>, Vec<Child>);
@@ -851,6 +866,9 @@ pub struct Db<F: File> {
     /// of the rest: [`Db::left_read`].
     #[cfg(debug_assertions)]
     left_read: (u64, u64),
+    /// How many of its commits began the space's chain again, writing it whole: [`Db::costs`].
+    #[cfg(debug_assertions)]
+    begun_again: u64,
     /// Whether a write holds a leaf it changes as rows: [`Db::write_by_rows`].
     #[cfg(debug_assertions)]
     by_rows: bool,
@@ -1213,6 +1231,8 @@ impl<F: File> Db<F> {
             #[cfg(debug_assertions)]
             left_read: (0, 0),
             #[cfg(debug_assertions)]
+            begun_again: 0,
+            #[cfg(debug_assertions)]
             by_rows: false,
             #[cfg(debug_assertions)]
             moved: (0, 0),
@@ -1275,6 +1295,15 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn left_read(&self) -> (u64, u64) {
         self.left_read
+    }
+
+    /// What it has cost since it was made or opened, of what the file it writes does not say: for a check that each is
+    /// bounded by what a commit changed (`cost.commit-by-what-it-changed`), in a build with checks.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn costs(&self) -> Costs {
+        Costs { rows_hashed: self.lifted, extents_looked_at: self.space.looked(), chains_begun_again: self.begun_again }
     }
 
     /// Whether a write holds a leaf it changes as rows, as it did before it held one as its page's bytes: for a check
