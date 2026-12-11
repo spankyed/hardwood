@@ -942,8 +942,8 @@ code.
     both ways of beginning are run; alone, a reader that takes the tree left makes too few calls for an order to
     pass between. And another process commits before each call of a begin in turn: where it commits between the
     begin's two loads of the number, the slot holds the earlier commit and the snapshot is of the later. Eight
-    mutants planted by hand, each caught, the second load's among them. What the model owes is not that line
-    but that it is enough, and that without it a page is used again under a reader.
+    mutants planted by hand, each caught, the second load's among them. What the model holds is not that line
+    but that it is enough, and that without it a page is used again under a reader (`reclaim.rs`, #373).
 
 ## The checkpoint
 
