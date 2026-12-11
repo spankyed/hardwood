@@ -31,7 +31,10 @@ whoever writes this up.
   was never reached and is not there. The cost was written as the same at 100 free extents and at 10,000, and under
   32: it was under 32, and not the same (8 and 5), because the commits measured changed different amounts, by where
   what was freed lay. A follow looks at exactly what its commit changed. Of 19 hand mutants, 3 went unseen at first,
-  each a branch for what the follower changed itself or for a lease, and each has a case now.
+  each a branch for what the follower changed itself or for a lease, and each has a case now. The whole kernel's tests
+  then found what the follow file's did not: a write abandoned partway (`abandoned.rs`, `unwinds.rs`) leaves its own
+  changes and what it held out in the space, which applying kept and rebuilding threw away. A follow after one builds
+  the space again.
 - **2026-12-08, the measurer. A checksum a byte at a step came to half of a point read, timed by a scratch
   program.** A point read through the door took about 22 µs where LMDB's took about 1; about 11 µs of it was
   CRC32C over a 4 KiB page, one table, a byte at a step, and a point read meets four pages. Eight tables brought a

@@ -618,9 +618,10 @@ impl<F: File> Db<F> {
     /// comes to is held to what building from what was said comes to, which is the definition.
     pub fn adopt_space(&mut self, spill: Spill) -> Result<(), Error> {
         let end = self.store.end();
-        // A write abandoned partway left what it changed in the space, a mark and what it held out among it, which no
-        // commit said: the space is built again, as it was before W7, and nothing of it is kept.
-        let applies = !self.abandoned && !self.space.is_marked();
+        // A write abandoned partway left what it changed in the space, and what it held out among it, which no commit
+        // said: the space is built again, as it was before W7, and nothing of it is kept. Only an abandoned write
+        // leaves a mark kept, which `Space::follow` refuses.
+        let applies = !self.abandoned;
         let adopted = self.read_chain(spill).and_then(|back| match (back.stopped && applies, self.said.is_some()) {
             (true, true) => self.follow_space(&back),
             _ => self.build_space(back),
