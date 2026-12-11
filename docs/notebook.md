@@ -20,6 +20,41 @@ whoever writes this up.
 
 ## What was found
 
+- **2026-12-11, the kernel's writer. A wait that synced to a number the durable number was past.** elmdb (issue
+  370): `wait_durable` for a commit of an earlier epoch, once the current epoch had a commit and no sync, answered
+  not yet for as long as it waited. The answer for such a number waits on the newer epoch's first commit, which says
+  where the older epoch ended; the wait synced to the number itself, which compares before the durable number, and so
+  synced nothing. `Hold::sync_to` came in D3b's findings without a rule in the model: `epochs.rs` had syncs only of
+  everything. Its caller now has a sync of its own, to its number, and a liveness check fair to no other sync; the
+  rule is a sync for an earlier epoch's number to the newest epoch's first commit, and without it the caller is never
+  answered (11 steps, then its sync syncs nothing for ever). The kernel's test fails on master. Of three hand
+  mutants, a sync to the newest, `<=` for `<`, and the number itself, each fails a test.
+- **2026-12-11, the kernel's writer. A follower's space was not as its commit said it.** W7's note had a follower
+  that stopped at a page of its own commit holding the space as that commit said it, with nothing changed since
+  under the writer lock. The lease tests found otherwise at once: the follower had freed (414, 2) itself, a release
+  outside any write, which no commit had said. Rebuilding had hidden it, since it built from what was said and threw
+  the space away. Applying now sets such changes aside first, and holds each page to the space as said; the debug
+  definition, what rebuilding comes to, is compared at every follow, refusals included. What the format's reader
+  refuses (an extent at page 0, past its page's own end, or out of order) a single page cannot say, so the follow's
+  own end check is reached by a later page's end falling under what an earlier one put in, and its check of page 0
+  was never reached and is not there. The cost was written as the same at 100 free extents and at 10,000, and under
+  32: it was under 32, and not the same (8 and 5), because the commits measured changed different amounts, by where
+  what was freed lay. Of 19 hand mutants, 3 went unseen at first,
+  each a branch for what the follower changed itself or for a lease, and each has a case now. The whole kernel's tests
+  then found what the follow file's did not: a write abandoned partway (`abandoned.rs`, `unwinds.rs`) leaves its own
+  changes and what it held out in the space, which applying kept and rebuilding threw away. A follow after one builds
+  the space again.
+
+  The reviewer then found the cost held by construction: what was counted was raised by the sizes of the changed
+  lists, so it could only equal them, and a follow that walked every free extent before a page read the same 8 and 5.
+  Counted by the space's own look instead, as a commit's are, two things showed. The steady follow at 10,000 free read
+  9,968, all of it the test's own check of the follower's space, taken before the count was read; the follow itself
+  looked at 7. And the follow of a commit that released 64 entries, all waiting under one commit, looked at 2,171:
+  each entry was found by a scan of what waited under its commit, so a release of `k` looked at `k²/2`, and one of
+  ten thousand would look at fifty million. What waits under a commit is now looked at once a follow, by the follow
+  and by the space doing it, and that commit came to 155. Every commit of the run that adds to the chain is held to
+  eight looks for each extent changed and sixteen more, written before the reading, and three small follows to the
+  figure (11, 3 and 1, and 8 and 3 with a lease). Thirteen hand mutants of what is looked at are each caught.
 - **2026-12-11, the kernel's writer. A length asked before every write.** hardwood-performance, counting system
   calls in a commit, found 27 asks of the file's length for 24 writes: `Handle::write` asked before each, to refuse
   one past the end, though the handle already kept a known length for reads through the map. A write within what
