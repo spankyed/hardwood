@@ -1122,9 +1122,9 @@ impl ReadOnly {
 
     /// Read, and answer with what `read` answered and the number of the commit it read.
     ///
-    /// Each `read` ends by checking the journal's checkpoints, once for the whole `read` and not once a get, and as
-    /// built that check reads the journal again from the oldest segment it keeps to its end. A caller with many gets
-    /// makes them in one `read`.
+    /// Each `read` ends by checking the journal's checkpoints, once for the whole `read` and not once a get: it reads
+    /// again what of the journal no record says was synced, up to where its last reading ended, and on from there what
+    /// a writer appended since. With no writer, and the last commit synced, that is one record and eight bytes.
     ///
     /// # Errors
     ///
