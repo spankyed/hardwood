@@ -94,13 +94,94 @@ impl<F: File> Db<F> {
     /// The node a page is, read into memory. A page `level` levels above nothing is a leaf at one and a branch
     /// above that, or it is not the tree's.
     pub(super) fn load(&mut self, child: &Child, level: u8) -> Result<Node, Error> {
+        self.load_as(child, level, false)
+    }
+
+    /// Note what a page of a commit before names, loaded for the write that is open to change (`changing`): what finding what its
+    /// commit stops using would read the page again for (W6). A page of the write's own is not noted.
+    ///
+    /// A commit changes the catalog as it builds, with the write taken out to be built from: what it loads then is
+    /// noted beside the write, for the same commit to find.
+    fn note(&mut self, changing: bool, child: &Child, parts: Parts) {
+        if !changing {
+            return;
+        }
+        match self.write.as_mut() {
+            Some(write) if write.seq != child.stamp => _ = write.noted.insert(child.page.get(), (*child, parts)),
+            Some(_) => {}
+            None => _ = self.noted_building.insert(child.page.get(), (*child, parts)),
+        }
+    }
+
+    /// [`Db::load`], of a node a write is to change: a leaf laid as the writer lays it is held as its page's bytes
+    /// (W5), with the rests of its long keys read and each held to its hash, after just what its rows are held to.
+    pub(super) fn load_as(&mut self, child: &Child, level: u8, changing: bool) -> Result<Node, Error> {
+        self.load_given(child, level, changing, changing)
+    }
+
+    /// [`Db::load`], of a node the write takes in as rows to change them as a whole: a leaf a cut changes, a root's one
+    /// child that it gives way to, a neighbour read aside to be joined. What it names is noted as for any node a write
+    /// changes (W6), and a leaf is not held as its page's bytes.
+    pub(super) fn load_noted(&mut self, child: &Child, level: u8) -> Result<Node, Error> {
+        self.load_given(child, level, false, true)
+    }
+
+    /// The node a page is: a leaf laid as the writer lays it held as its page's bytes if `laid`, and what it names
+    /// noted for the write if `noted`.
+    fn load_given(&mut self, child: &Child, level: u8, laid: bool, noted: bool) -> Result<Node, Error> {
+        let changing = noted;
         let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
         match (page::Header::read(&bytes)?.kind, level) {
+            (Kind::Leaf, 1) if laid && !self.holds_rows() && Leaf::open(&bytes).is_ok_and(|leaf| leaf.laid()) => {
+                let leaf = Leaf::open(&bytes)?;
+                let size = self.store.page_size() as u64;
+                let mut rests: BTreeMap<[u8; 16], Bytes> = BTreeMap::new();
+                let mut spills = Vec::new();
+                for nth in 0..leaf.len() {
+                    let cell = leaf.cell(nth)?;
+                    spills.extend(cell.key.rest.into_iter().chain(cell.value.rest));
+                    if let Some(rest) = cell.value.rest {
+                        self.store.holds(rest.page, if rest.head { size } else { rest.len })?;
+                    }
+                    if let Some(rest) = cell.key.rest.filter(|rest| !rests.contains_key(&rest.hash)) {
+                        let bytes = self.spilled(&rest)?;
+                        rests.insert(rest.hash, bytes);
+                    }
+                    // Keys out of order are a page no writer writes: every key begins with the prefix, so what follows
+                    // it, here and where it goes on, is in the order the keys are.
+                    if nth > 0 {
+                        fn after<'a>(
+                            cell: &Cell<'a>,
+                            rests: &'a BTreeMap<[u8; 16], Bytes>,
+                        ) -> impl Iterator<Item = &'a u8> {
+                            let rest = cell.key.rest.map_or(&[][..], |rest| &rests[&rest.hash][..]);
+                            cell.key.here.iter().chain(rest)
+                        }
+                        if after(&leaf.cell(nth - 1)?, &rests).cmp(after(&cell, &rests)) != Ordering::Less {
+                            return Err(Error::NotTheTree(Malformed::Reserved));
+                        }
+                    }
+                }
+                self.brought += bytes.len() + rests.values().map(Vec::len).sum::<usize>();
+                let laid = Buffer::of(Rc::clone(&bytes), rests);
+                if let Some(write) = self.write.as_mut().filter(|write| write.seq == child.stamp) {
+                    write.loaded.insert(child.page.get(), laid.spills().collect());
+                }
+                self.note(changing, child, (spills, Vec::new()));
+                // What its rows hash to is what its parent says, as the path of rows would sum it from them.
+                Ok(Node::Laid(Laid::one(laid, u128::from_le_bytes(child.hash)), Read::of(child)))
+            }
             (Kind::Leaf, 1) => {
                 let leaf = Leaf::open(&bytes)?;
+                #[cfg(test)]
+                if laid && !self.holds_rows() {
+                    self.changed_as_rows += 1;
+                }
                 let mut rows = Vec::with_capacity(leaf.len());
+                let mut spills = Vec::new();
                 for cell in leaf.cells() {
                     let cell = cell?;
+                    spills.extend(cell.key.rest.into_iter().chain(cell.value.rest));
                     let value = match cell.value.rest {
                         // Asked of the file and not read: a length is what a page says.
                         Some(rest) => {
@@ -125,13 +206,17 @@ impl<F: File> Db<F> {
                     });
                     write.loaded.insert(child.page.get(), there.collect());
                 }
+                self.note(changing, child, (spills, Vec::new()));
                 Ok(Node::Leaf(Rc::new(rows), Read::of(child)))
             }
             (Kind::Branch, 2..) => {
                 let branch = Branch::open(&bytes)?;
                 let mut entries: Vec<(Bytes, Node)> = Vec::with_capacity(branch.len());
+                let (mut spills, mut children) = (Vec::new(), Vec::with_capacity(branch.len()));
                 for entry in branch.entries() {
                     let entry = entry?;
+                    spills.extend(entry.key.rest);
+                    children.push(entry.child);
                     let under = Under::new(entry.child, entry.summary);
                     let separator = self.whole(branch.prefix(), &entry.key)?;
                     // The first is the fence, which a search does not look at; the rest are in order.
@@ -141,6 +226,7 @@ impl<F: File> Db<F> {
                     entries.push((separator, Node::Page(under)));
                 }
                 self.brought += bytes.len();
+                self.note(changing, child, (spills, children));
                 Ok(Node::Branch(Rc::new(entries), Read::of(child)))
             }
             (Kind::Leaf, _) | (Kind::Head | Kind::Space, 2..) => Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
@@ -160,6 +246,7 @@ impl<F: File> Db<F> {
                 let found = rows.binary_search_by(|(held, _)| held.as_slice().cmp(key)).ok();
                 found.map(|at| self.value(&rows[at].1)).transpose()
             }
+            Node::Laid(laid, _) => laid.get(laid.find(key)).map(|value| self.value(&value)).transpose(),
             Node::Branch(entries, _) if entries.is_empty() => Ok(None),
             Node::Branch(entries, _) => self.get_in(&entries[Self::under(entries, key)].1, level - 1, key),
         }
@@ -181,11 +268,9 @@ impl<F: File> Db<F> {
                         self.believe_leaf(&leaf)?;
                         self.store.hold_structure(child.page, expected);
                     }
-                    let (at, found) =
-                        self.search(leaf.len(), |db, nth| db.order(leaf.prefix(), &leaf.cell(nth)?.key, key))?;
-                    if !found {
+                    let Ok(at) = cells::find(&leaf, key, |rest| self.spilled(rest))? else {
                         return Ok(None);
-                    }
+                    };
                     // Where a value that lies elsewhere lies was held with the leaf.
                     let value = leaf.cell(at)?.value;
                     return match value.rest {
@@ -205,10 +290,12 @@ impl<F: File> Db<F> {
                     }
                     // The last entry whose separator is not past the key, and the first if none is: the first's
                     // separator is the branch's fence, and not looked at.
-                    let (past, _) = self.search(branch.len() - 1, |db, nth| {
-                        let order = db.order(branch.prefix(), &branch.entry(nth + 1)?.key, key)?;
-                        Ok(if order == Ordering::Equal { Ordering::Less } else { order })
-                    })?;
+                    let past = cells::search(branch.len() - 1, |nth| {
+                        let order =
+                            cells::order(branch.prefix(), &branch.entry(nth + 1)?.key, key, |rest| self.spilled(rest))?;
+                        Ok::<_, Error>(if order == Ordering::Equal { Ordering::Less } else { order })
+                    })?
+                    .unwrap_or_else(|past| past);
                     child = branch.entry(past)?.child;
                     level -= 1;
                 }
@@ -268,44 +355,6 @@ impl<F: File> Db<F> {
         Ok(Held { here: key.here, whole })
     }
 
-    /// Where among `len` things in order a key goes, by `order` of the one with `nth` before it against the key: the
-    /// number of those before it, and whether one is it.
-    fn search(
-        &mut self,
-        len: usize,
-        mut order: impl FnMut(&mut Self, usize) -> Result<Ordering, Error>,
-    ) -> Result<(usize, bool), Error> {
-        let (mut low, mut high) = (0, len);
-        while low < high {
-            let middle = low + (high - low) / 2;
-            match order(self, middle)? {
-                Ordering::Less => low = middle + 1,
-                Ordering::Greater => high = middle,
-                Ordering::Equal => return Ok((middle, true)),
-            }
-        }
-        Ok((low, false))
-    }
-
-    /// How a key as a page has it, after the page's `prefix`, is ordered against `key`: the bytes past what the cell
-    /// holds are read only if all before them are the key's.
-    fn order(&mut self, prefix: &[u8], part: &Part<'_>, key: &[u8]) -> Result<Ordering, Error> {
-        let mut left = key;
-        for held in [prefix, part.here] {
-            let common = held.len().min(left.len());
-            match held[..common].cmp(&left[..common]) {
-                Ordering::Equal if left.len() < held.len() => return Ok(Ordering::Greater),
-                Ordering::Equal => left = &left[held.len()..],
-                order => return Ok(order),
-            }
-        }
-        match &part.rest {
-            None if left.is_empty() => Ok(Ordering::Equal),
-            None => Ok(Ordering::Less),
-            Some(rest) => Ok(self.spilled(rest)?.as_slice().cmp(left)),
-        }
-    }
-
     /// Every row of `node` that is in `range`, in order or backward, until `each` says to stop. Whether it went
     /// on to the end.
     fn walk(
@@ -321,6 +370,7 @@ impl<F: File> Db<F> {
                 let node = self.load(child, level)?;
                 self.walk(&node, level, range, backward, each)
             }
+            Node::Laid(..) => self.walk(&node.clone().by_rows(), level, range, backward, each),
             Node::Leaf(rows, _) => {
                 for nth in 0..rows.len() {
                     let (key, value) = &rows[if backward { rows.len() - 1 - nth } else { nth }];
@@ -378,6 +428,7 @@ impl<F: File> Db<F> {
             Node::Leaf(rows, _) => {
                 Ok(rows.iter().filter(|(key, _)| after_start(range, key) && before_end(range, key)).count() as u64)
             }
+            Node::Laid(..) => self.count_in(&node.clone().by_rows(), level, range, low, high),
             Node::Branch(entries, _) => {
                 let mut count = 0;
                 for (at, (separator, child)) in entries.iter().enumerate() {
@@ -564,6 +615,7 @@ impl<F: File> Db<F> {
         match node {
             Node::Page(under) => under.count,
             Node::Leaf(rows, _) => rows.len() as u64,
+            Node::Laid(laid, _) => laid.len() as u64,
             Node::Branch(entries, _) => entries.iter().map(|(_, child)| Self::count_of(child)).sum(),
         }
     }
@@ -573,6 +625,7 @@ impl<F: File> Db<F> {
         match node {
             Node::Page(under) => u128::from_le_bytes(under.hash),
             Node::Leaf(rows, _) => rows.iter().fold(0, |hash, (key, value)| hash.wrapping_add(value.lift(key))),
+            Node::Laid(..) => Self::hash_of(&node.clone().by_rows()),
             Node::Branch(entries, _) => {
                 entries.iter().fold(0, |hash, (_, child)| hash.wrapping_add(Self::hash_of(child)))
             }
@@ -589,6 +642,10 @@ impl<F: File> Db<F> {
             }
             Node::Leaf(rows, _) => match usize::try_from(n).ok().and_then(|n| rows.get(n)) {
                 Some((key, value)) => Ok(Some((key.clone(), self.value(value)?))),
+                None => Ok(None),
+            },
+            Node::Laid(laid, _) => match usize::try_from(n).ok().and_then(|n| laid.nth(n)) {
+                Some((key, value)) => Ok(Some((key, self.value(&value)?))),
                 None => Ok(None),
             },
             Node::Branch(entries, _) => {
@@ -623,6 +680,7 @@ impl<F: File> Db<F> {
                 let node = self.load(under, level)?;
                 self.summary_in(&node, level, layout, range, low, high)
             }
+            Node::Laid(..) => self.summary_in(&node.clone().by_rows(), level, layout, range, low, high),
             Node::Leaf(rows, _) => {
                 let within = rows.iter().filter(|(key, _)| after_start(range, key) && before_end(range, key));
                 let mut summary = Summary::NONE;
@@ -830,6 +888,9 @@ impl<F: File> Db<F> {
             self.commits.push(Commit { seq: held, catalog: None, height: 0, space: None });
             return Ok(held);
         };
+        // What this reader, or the one before it, kept at the number may be an earlier page: the root is read from
+        // the file, and summed.
+        self.kept.forget(page);
         let bytes = self.store.page(&mut self.kept, page, None)?;
         let seq = page::Header::read(&bytes)?.stamp;
         let checksum = page::checksum_by(&bytes, |before, input| self.store.file().crc32c(before, input))?;
@@ -859,6 +920,9 @@ impl<F: File> Db<F> {
             self.commits.push(Commit { seq: held, catalog: None, height: 0, space: None });
             return Ok(held);
         };
+        // What this reader, or the one before it, kept at the number may be an earlier page: the root is read from
+        // the file, and summed.
+        self.kept.forget(page);
         let bytes = self.store.page(&mut self.kept, page, None)?;
         let header = page::Header::read(&bytes)?;
         let seq = header.stamp;
