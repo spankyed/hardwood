@@ -3,10 +3,10 @@
 //! it, is made when the page is first searched as its parent has it and not again, however many keys are looked for
 //! in it. A page written again is another page, and is held again.
 
-use hardwood_kernel::commit::Hold;
+use hardwood_kernel::commit::{Error, Hold};
 use hardwood_kernel::journal::LEAST;
 use hardwood_kernel::tree::At;
-use hardwood_sim::machine::{Machine, Process};
+use hardwood_sim::machine::{Machine, Name, Process};
 
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
@@ -141,11 +141,14 @@ fn a_snapshot_begins_with_the_pages_the_one_before_it_kept() {
     };
     let first = read(&mut hold);
     assert!(first >= 3, "{first} pages for a root, a tree's root and a leaf");
+    // Another commit, so that the next snapshot is of another tree: it reads that commit's pages, and of the rest
+    // of the tree it has what the one before it kept.
+    writer.transact(|db| db.put(b"t", &key(7), &[1; 40]).map(|_| ())).expect("it is committed");
     let second = read(&mut hold);
     assert_eq!(
         second,
-        first + 1,
-        "a snapshot after another read {} pages from the file, not its root alone",
+        first + 2,
+        "a snapshot after another read {} pages from the file, not its root and the tree's, which that commit wrote",
         second - first
     );
     // Two readers at once: the second has no pages left for it, and reads its own; nothing is shared between them.
@@ -270,4 +273,107 @@ fn a_reader_keeps_the_branches_of_a_tree_of_more_branches_than_it_keeps_leaves()
         narrow > u64::from(GETS) * 11 / 10,
         "{GETS} gets copied {narrow} pages keeping 256 branches: the tree has no more branches than that"
     );
+}
+
+/// A row looked for in a snapshot of its own: what it is, how many pages the reading store has copied out of the
+/// file by the end of it, and the commit the snapshot was of.
+fn got(hold: &mut Hold<Process>, n: u32) -> (Option<Vec<u8>>, u64, hardwood_format::seq::Seq) {
+    let mut reader = hold.read().expect("it begins");
+    let seq = reader.seq();
+    let (value, pages) =
+        reader.read(|tree| Ok((tree.get(At::Newest, b"t", &key(n))?, tree.store().pages_read()))).expect("it reads");
+    (value, pages, seq)
+}
+
+/// A snapshot begun at the commit the one before it read is that one's tree, whole (R12): no page is copied out
+/// of the file for it, its root least of all. A commit is one tree, and the slot the snapshot holds keeps every
+/// page of it. A snapshot of another commit reads that commit's root from the file, as it always did, and reads
+/// what that commit wrote.
+#[test]
+fn a_snapshot_begun_at_the_commit_the_one_before_it_read_copies_no_page() {
+    let machine = Machine::new();
+    let mut writer = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let row = |writer: &mut Hold<Process>, n: u32, with: u8| {
+        writer.transact(|db| db.put(b"t", &key(n), &[with; 40]).map(|_| ())).expect("it is committed").0
+    };
+    for n in 0..ROWS {
+        row(&mut writer, n, 1);
+    }
+    let mut hold = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+    let (value, first, seq) = got(&mut hold, 1234);
+    assert_eq!(value, Some(vec![1; 40]));
+    for _ in 0..3 {
+        assert_eq!(got(&mut hold, 1234), (Some(vec![1; 40]), first, seq), "the same commit, and no page copied");
+    }
+    // Another commit: the next snapshot is of it, and reads its root and what it wrote.
+    let next = row(&mut writer, 1234, 2);
+    let (value, second, at) = got(&mut hold, 1234);
+    assert_eq!((value, at), (Some(vec![2; 40]), next));
+    assert!(second > first, "the root of another commit is read from the file");
+    assert_eq!(got(&mut hold, 1234), (Some(vec![2; 40]), second, next), "and the one after is that commit's, whole");
+    // Two snapshots at once: the second has no tree left for it and reads its own, and both read right.
+    let mut one = hold.read().expect("it begins");
+    let mut other = hold.read().expect("it begins");
+    let get = |tree: &mut hardwood_kernel::tree::Db<_>| tree.get(At::Newest, b"t", &key(1234));
+    assert_eq!(other.read(get), Ok(Some(vec![2; 40])));
+    assert_eq!(one.read(get), Ok(Some(vec![2; 40])));
+    drop((one, other));
+    assert_eq!(got(&mut hold, 1234).0, Some(vec![2; 40]));
+}
+
+/// A tree is the next snapshot's only where its commit was said committed when it was read. A root is named
+/// before its commit is said, so a snapshot may read the root of a commit newer than the number its slot holds;
+/// the next snapshot, which holds that newer number, reads its root from the file.
+#[test]
+fn a_tree_of_a_commit_newer_than_its_slot_held_is_not_the_next_snapshot_s() {
+    let machine = Machine::new();
+    let mut writer = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let row = |writer: &mut Hold<Process>, with: u8| {
+        writer.transact(|db| db.put(b"t", &key(1), &[with; 40]).map(|_| ())).expect("it is committed").0
+    };
+    let (earlier, later) = (row(&mut writer, 1), row(&mut writer, 2));
+    let mut hold = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+    // As a writer between naming the later commit's root and saying it committed.
+    hold.lock_file().store_committed(earlier);
+    let mut reader = hold.read().expect("it begins");
+    assert_eq!((reader.held(), reader.seq()), (earlier, later));
+    let (value, pages) =
+        reader.read(|tree| Ok((tree.get(At::Newest, b"t", &key(1))?, tree.store().pages_read()))).expect("it reads");
+    assert_eq!(value, Some(vec![2; 40]));
+    drop(reader);
+    hold.lock_file().store_committed(later);
+    let (value, after, seq) = got(&mut hold, 1);
+    assert_eq!((value, seq), (Some(vec![2; 40]), later));
+    assert_eq!(after, pages + 1, "its root is read from the file, and nothing else");
+    assert_eq!(got(&mut hold, 1), (Some(vec![2; 40]), after, later), "and the one after is its tree, whole");
+}
+
+/// A tree left under one session is not a snapshot's under the next: a process that recovers reads through a
+/// store of the session it recovered into, from the file.
+#[test]
+fn a_tree_left_before_a_recovery_is_not_a_snapshot_s_after_it() {
+    let machine = Machine::new();
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    hold.transact(|db| (0..ROWS).try_for_each(|n| db.put(b"t", &key(n), &[1; 40]).map(|_| ())))
+        .expect("it is committed");
+    hold.sync().expect("it is synced");
+    hold.transact(|db| db.put(b"t", &key(1), &[2; 40]).map(|_| ())).expect("it is committed");
+    // Every row read through the reading store, which has then copied many pages; and a tree is left.
+    let mut reader = hold.read().expect("it begins");
+    let before = reader
+        .read(|tree| {
+            for n in 0..ROWS {
+                tree.get(At::Newest, b"t", &key(n))?;
+            }
+            Ok(tree.store().pages_read())
+        })
+        .expect("it reads");
+    drop(reader);
+    assert!(before > 20, "{before} pages were copied for every row");
+    machine.refuse_next_sync(Name::Segment(hold.journal().tail().segment));
+    assert_eq!(hold.sync(), Err(Error::Poisoned));
+    hold.recover().expect("it recovers");
+    let (value, after, _) = got(&mut hold, 1);
+    assert!(value.is_some());
+    assert!(after < before, "{after} pages copied by a store that had copied {before}: it is the one from before");
 }
