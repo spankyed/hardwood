@@ -588,23 +588,3 @@ fn values_that_are_carried_on_answer_as_the_reference_and_account_for_every_page
         }
     }
 }
-
-#[test]
-#[ignore = "scratch"]
-fn scratch_which_seed() {
-    std::panic::set_hook(Box::new(|_| {}));
-    for seed in 1..=10u64 {
-        let fails = |n: usize| std::panic::catch_unwind(|| hold(|| Kernel::new(4096), &Drawing::deep(&KINDS), seed..=seed, n, lift)).is_err();
-        if !fails(100_000) {
-            eprintln!("deep seed {seed}: ok");
-            continue;
-        }
-        let (mut lo, mut hi) = (1usize, 100_000usize);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if fails(mid) { hi = mid } else { lo = mid + 1 }
-        }
-        eprintln!("deep seed {seed}: first fails at {lo}");
-        return;
-    }
-}
