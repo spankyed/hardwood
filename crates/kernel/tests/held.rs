@@ -222,3 +222,52 @@ fn a_get_over_a_tree_wider_than_what_is_kept_copies_its_leaf_and_no_branch() {
     assert!(copied <= u64::from(GETS), "{GETS} gets copied {copied} pages: more than a leaf each");
     assert!(copied >= u64::from(GETS) * 3 / 4, "{GETS} gets copied {copied} pages: their leaves were not let go");
 }
+
+/// A reader keeps more branches than leaves: over a tree of more branches than it keeps leaves, a get still copies
+/// its leaf and no branch. Kept to as many branches as leaves, the same gets copy a branch for every one not
+/// kept, which is what says the tree is that wide: 1.38 pages a get over a million rows, where the leaf is one.
+#[test]
+fn a_reader_keeps_the_branches_of_a_tree_of_more_branches_than_it_keeps_leaves() {
+    const WIDE: u32 = 90_000;
+    const GETS: u32 = 3_000;
+    let machine = Machine::new();
+    let mut writer = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    for chunk in 0..30 {
+        writer
+            .transact(|db| {
+                for n in chunk * (WIDE / 30)..(chunk + 1) * (WIDE / 30) {
+                    db.put(b"t", &key(n), &[1; 900])?;
+                }
+                Ok(())
+            })
+            .expect("it is committed");
+    }
+    let mut hold = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+    let mut reader = hold.read().expect("it begins");
+    fn copied<F: hardwood_kernel::system::File>(
+        tree: &mut hardwood_kernel::tree::Db<F>,
+    ) -> Result<u64, hardwood_kernel::tree::Error> {
+        // Every key once, in order: every branch is read. Then keys far from one another.
+        for n in 0..WIDE {
+            assert!(tree.get(At::Newest, b"t", &key(n))?.is_some());
+        }
+        let before = tree.store().pages_read();
+        for i in 0..GETS {
+            let n = (i * 7_919 + 13) % WIDE;
+            assert!(tree.get(At::Newest, b"t", &key(n))?.is_some());
+        }
+        Ok(tree.store().pages_read() - before)
+    }
+    let as_kept = reader.read(copied).expect("it reads");
+    assert!(as_kept <= u64::from(GETS), "{GETS} gets copied {as_kept} pages: more than a leaf each");
+    let narrow = reader
+        .read(|tree| {
+            tree.keep_pages(256);
+            copied(tree)
+        })
+        .expect("it reads");
+    assert!(
+        narrow > u64::from(GETS) * 11 / 10,
+        "{GETS} gets copied {narrow} pages keeping 256 branches: the tree has no more branches than that"
+    );
+}
