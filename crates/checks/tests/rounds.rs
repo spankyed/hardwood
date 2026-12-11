@@ -4,7 +4,7 @@
 //! for no sync of its own; and a checkpoint's syncs are the checkpoint's. Every call a process makes is counted by its
 //! kind and by the file it is of ([`counted::Counted`]), over drawn commits, in a journal of one segment and of several.
 
-mod counted;
+use crate::counted;
 
 use std::collections::{BTreeMap, BTreeSet};
 

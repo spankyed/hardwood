@@ -1,7 +1,7 @@
 //! The tree over the simulated file, against an ordered map: what is read is what was put, at every commit and
 //! in the write that is open, through leaves and branches that split.
 
-mod chain;
+use crate::chain;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 

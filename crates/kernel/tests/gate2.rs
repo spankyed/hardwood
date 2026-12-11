@@ -1,7 +1,5 @@
 //! Faults the simulations of gate 2 found, each made to happen.
 
-mod hooked;
-
 use std::cell::{Cell, RefCell};
 
 use hardwood_format::journal::Kind;

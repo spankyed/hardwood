@@ -1,6 +1,6 @@
 //! Every page of the file accounted for, by a walk of the file that uses none of the kernel's own reading.
 
-mod chain;
+use crate::chain;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -1202,4 +1202,63 @@ fn a_leaf_of_long_keys_cut_and_joined_keeps_the_rests_whose_prefix_stands() {
     let joined = commit(&mut db, &mut reference, &[], &out, "joined");
     assert_eq!((joined.len(), leaves(&db)), (3, 1));
     assert_eq!(cut.intersection(&joined).count(), 0, "a join writes its rests again");
+}
+
+/// Hold every branch under `(number, checksum)` to its fence: the first key it holds is the separator its parent
+/// has for it, and no key at all under a root.
+fn fenced(file: &[u8], (number, checksum): (PageNumber, u32), level: u8, is_catalog: bool, fence: &[u8], said: &str) {
+    let bytes = page(file, number, checksum);
+    let header = page::Header::read(bytes).expect("it has a header");
+    match (header.kind, level) {
+        (Kind::Leaf, 1) => {
+            if is_catalog {
+                for cell in Leaf::open(bytes).expect("it is a leaf").cells() {
+                    let entry = catalog::Entry::read(cell.expect("it is a cell").value.here).expect("it is an entry");
+                    if let Some((page, checksum, _)) = entry.root {
+                        fenced(file, (page, checksum), entry.height, false, &[], said);
+                    }
+                }
+            }
+        }
+        (Kind::Branch, 2..) => {
+            let branch = Branch::open(bytes).expect("it is a branch");
+            for (nth, entry) in branch.entries().enumerate() {
+                let entry = entry.expect("it is an entry");
+                assert!(entry.key.rest.is_none(), "{said}: a short key lies in its branch");
+                let key = [branch.prefix(), entry.key.here].concat();
+                if nth == 0 {
+                    assert_eq!(key, fence, "{said}: the branch at page {} begins at its fence", number.get());
+                }
+                fenced(file, (entry.child.page, entry.child.checksum), level - 1, is_catalog, &key, said);
+            }
+        }
+        (kind, level) => panic!("page {} is a {kind:?} at level {level}", number.get()),
+    }
+}
+
+/// A branch's first key is its fence, whatever went from under it: where a branch's first child holds nothing and
+/// goes, the child after it, a page not changed, is written under the branch's fence and not under the separator it
+/// had (W14 puts such a page into the branch itself, where it went through a vector of its own).
+#[test]
+fn a_branch_begins_at_its_fence_whatever_went_from_under_it() {
+    let key = |n: u32| format!("k{n:05}").into_bytes();
+    // Every length at the front, one of which is of just the first leaf's rows, and runs within.
+    let front = (1..140).map(|len| (600_u32, 0_u32, len));
+    let within = [(600, 1, 290), (600, 300, 290), (9000, 0, 290), (9000, 2500, 290), (9000, 6000, 75), (9000, 0, 3000)];
+    for (rows, start, len) in front.chain(within) {
+        let said = format!("{rows} rows, {len} deleted from {start}");
+        let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+        db.begin().expect("no write is open");
+        for n in 0..rows {
+            db.put(b"t", &key(n), &[7; 40]).expect("it is put");
+        }
+        db.commit().expect("it is committed");
+        db.begin().expect("no write is open");
+        for n in start..start + len {
+            assert_eq!(db.delete(b"t", &key(n)), Ok(true));
+        }
+        db.commit().expect("it is committed");
+        let root = db.root(At::Newest).expect("it is held").expect("there is a tree");
+        fenced(db.store().file().bytes(), (root.child.page, root.child.checksum), root.height, true, &[], &said);
+    }
 }

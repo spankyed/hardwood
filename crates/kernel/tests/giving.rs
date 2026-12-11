@@ -5,7 +5,7 @@
 //! The simulated file punches a hole and cuts a file short as a crash may leave them (`crates/sim`); the real system's
 //! are checked in `crates/hardwood/tests/giving.rs`.
 
-mod between;
+use crate::between;
 
 use std::cell::RefCell;
 use std::rc::Rc;
