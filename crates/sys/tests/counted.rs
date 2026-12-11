@@ -309,17 +309,21 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
 /// and eight bytes"; and an ask of a length for each copy, since a file read with no map asks before every copy
 /// (`Handle::copy_out`).
 ///
-/// Read, and held here as it is today, which is a defect (2026-12-11, D2b, the kernel writer's): every read reads
-/// the load's record again, some 252 KiB, however many synced commits follow it, each of which adds its own 194
-/// bytes; and with none after it the whole journal, twice that. Record k+1 names commit k durable, so a check
-/// should read again from the end of commit k-1's record: 194 bytes and 8 at every `small` of one or more. The fix
-/// brings [`TODAY`] down to that, and this test's figures with it. The load's record does not cross a segment:
-/// a segment is 1 MiB.
+/// Read: as written wherever a commit follows the load, three copies of 198 bytes, the last record and eight; and
+/// with none after it, where no record vouches for a place, the whole journal, 252,257 bytes in eight copies.
+///
+/// A build with checks reads more, and that is not what a read costs: there `Unlocked::check` reads the whole
+/// journal again at every read, to hold what it read on to it. Counted at the system, as here, that reading is
+/// among the copies, so the figures are held by build. (It was first read in such a build alone and taken for a
+/// defect, 252 KiB a read; the kernel's writer said what it was.)
 #[test]
 fn a_read_that_writes_nothing_ends_by_reading_the_journal_and_asks_its_length_at_each_copy() {
     /// Copies and bytes a read, by how many small commits follow the load.
-    const TODAY: [(u64, u64); 4] = [(16, 504_514), (13, 252_649), (15, 252_843), (17, 253_037)];
-    for (small, today) in TODAY.into_iter().enumerate() {
+    const READ: [(u64, u64); 4] = [(8, 252_257), (3, 198), (3, 198), (3, 198)];
+    /// The same in a build with checks, the whole journal read again among them.
+    const WITH_THE_CHECK: [(u64, u64); 4] = [(16, 504_514), (13, 252_649), (15, 252_843), (17, 253_037)];
+    let figures = if cfg!(debug_assertions) { WITH_THE_CHECK } else { READ };
+    for (small, today) in figures.into_iter().enumerate() {
         let dir = fresh("counted-reading");
         {
             let directory = Directory::open(&dir).expect("it opens");

@@ -804,16 +804,18 @@ Three pieces, in this order, each with the figure #388's test is changed to hold
 
 Writer: the kernel's. The reader's piece of W10: a file read with no map asks its length before every copy
 (`Handle::copy_out`), so a check of the journal asks as many lengths as it makes copies. Read 2026-12-11
-(`crates/sys/tests/counted.rs`): 13 to 17 asks a read through an open that writes nothing.
+(`crates/sys/tests/counted.rs`): three asks a read through an open that writes nothing, one for each copy.
 
-**A defect that count found, the kernel writer's (D2b).** A read through an open that writes nothing ends by
-reading the journal again from the place its records vouch was synced. Over a tree loaded in one commit and
-synced, with k commits of one row after it, each synced before the next, and the writer closed, every read
-copies the load's record again: 252,649 bytes at k of one, 252,843 at two, 253,037 at three, and 504,514 at
-none, the whole journal. Written before the run: three copies of under 300 bytes, design.md's "one record and
-eight bytes". Record k+1 names commit k durable, so the place should be the end of commit k-1's record, and a
-read 194 bytes and 8 at every k of one or more: the place does not move. The test holds today's figures, marked
-as what the fix brings down.
+**What a read through an open that writes nothing copies, read with it** (2026-12-11, #389): over a tree loaded
+in one commit and synced, with one to three commits of one row after it, each synced before the next, and the
+writer closed, a read copies the last record and eight bytes out of the journal, 198 bytes in three copies, and
+nothing out of the data file: as written before the run, and as design.md says. With no commit after the load no
+record vouches for a place, and a read copies the whole journal, 252,257 bytes.
+
+It was first read in a build with checks alone, 252 KiB a read at every case, and sent to the kernel's writer as
+a defect. It is none: in such a build `Unlocked::check` reads the whole journal again at every read, to hold what
+it read on to it, and a count taken at the system has that reading in it. The test holds each build's figures
+apart. A count at the system is taken in a release build, or says what a build with checks adds.
 
 ## The read path
 
