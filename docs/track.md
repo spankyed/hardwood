@@ -1092,6 +1092,29 @@ code.
     the door's 1.5. The door's get goes through the catalog's leaf and three levels where LMDB's goes through
     three pages, and copies a leaf's parts where LMDB compares in the map. It is to be split by samples before
     anything is changed for it. A reader that holds no slot still copies a leaf whole.
+- **R15.** An entry of a branch read where its search is. Sampled with R13 (12 seconds of gets, 1.22 µs at the
+  median), a get by parts is: the search of its two branches a third, `Branch::entry` 19% of the whole by
+  itself; the leaf by parts a third, `Leaf::open` 7% of the whole; keys compared 12%; the pages found among what
+  is kept 16%. `Branch::entry` is called and not inlined, as `Leaf::cell` was before R14, and what it answers,
+  an entry of a separator and a child, goes through memory at every probe of a search.
+  - **Written before it was built:** no count moves: the same bytes are read and the same checks made. A get
+    inside a snapshot **0.93 µs at the least of rounds, from 1.09**, and beside LMDB about 1.35 µs against 1.3,
+    from 1.5. Both are from the change tried on a copy first.
+  - **What was tried, and what it said** (a get by parts, the least of four rounds in turns and the least of
+    their medians, load 9 to 12): the head 1.089 and 1.187 µs; `Branch::entry` forced inline 0.921 to 0.925 and
+    1.025 to 1.089; the leaf opened once a get, where the search opens it some twenty times, 1.209 and 1.340
+    with a helper that answers the kernel's error, and with both changes 0.948 and 1.049 against 0.921 and 1.025
+    for the first alone. So opening the leaf again costs nothing, the samples in it being waits for the bytes
+    just copied, and it is left as it is.
+  - **Built** on `kernel/an-entry-of-a-search`, over R13: `Branch::entry` is inlined where it is called, its
+    checks as they were. No test can hold it, since nothing a test reads moves; what holds a get's counts is
+    R11's, R9's and R13's tests.
+  - **The time, against what was written** (R15 over the six read pieces merged in a copy never pushed, 200
+    rounds beside LMDB, load 7 to 10): a get inside a snapshot **1.3 µs against 1.3, 0.99 of LMDB's: it holds**,
+    where about 1.35 was written and 1.5 was read before; a get with a snapshot of its own 1.5 against 2.3,
+    0.63; a count 11.8 µs against 969; a scan 6.50 ms against 5.20, 1.25, which this does not change. So of
+    `speed.reads-no-slower` three rows hold with the read pieces built, and the scan is what keeps its record
+    from being taken.
 
 ## The checkpoint
 
