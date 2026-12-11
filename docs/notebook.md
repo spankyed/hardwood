@@ -349,6 +349,16 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
   asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
   most it reaches, and each was shown to fail, naming that count, when held just under it.
+- **2026-12-10, the kernel's writer. A count where a range ends the loop, found by D2c's model.** A sync that
+  finds the writer lock held leaves the vouching record to whoever holds it, and that one looks again once it lets
+  go. As first written, a process that took the lock to vouch looked again once. The design run failed in 29
+  steps. A process vouched, looked again and took the lock again with a commit not yet durable; a sync made that
+  commit durable, found the lock held, and left the record to it; and it let go with no look left, so a commit was
+  durable that no record vouched. One process can be left the record by one sync after another, so no count is
+  enough. A process now looks again after every hold, and the loop ends by the durable number's range: nothing
+  commits while it holds the lock, so a round wants the durable number to rise toward a committed number set before
+  the hold, and a process goes round at most once for each commit made durable while it held it. The counted bound
+  is kept in the model as a run that breaks.
 - **2026-12-10, the kernel's writer. A lock that a stopped holder kept.** D3b's sync lock made one sync at a time,
   and with it a living process stopped while it held the lock kept every other from durability and from a
   checkpoint. The kernel's tests ran another process between calls only where neither lock was held, so they could
