@@ -199,6 +199,7 @@ impl<F: File> Db<F> {
                     rows.push((key, value));
                 }
                 self.brought += bytes_of(&rows).max(bytes.len());
+                self.as_rows += 1;
                 if let Some(write) = self.write.as_mut().filter(|write| write.seq == child.stamp) {
                     let there = rows.iter().filter_map(|(_, value)| match value {
                         Value::There(rest) => Some(*rest),
@@ -226,6 +227,7 @@ impl<F: File> Db<F> {
                     entries.push((separator, Node::Page(under)));
                 }
                 self.brought += bytes.len();
+                self.as_rows += 1;
                 self.note(changing, child, (spills, children));
                 Ok(Node::Branch(Rc::new(entries), Read::of(child)))
             }
@@ -258,54 +260,270 @@ impl<F: File> Db<F> {
     pub(super) fn get_on_page(&mut self, child: &Child, level: u8, key: &[u8]) -> Result<Option<Bytes>, Error> {
         let (mut child, mut level) = (*child, level);
         loop {
-            let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
-            match (page::Header::read(&bytes)?.kind, level) {
-                (Kind::Leaf, 1) => {
-                    let leaf = Leaf::open(&bytes)?;
-                    // Held to its structure once for as long as it is believed (R3): the pass is over every cell.
-                    let expected = (child.checksum, child.stamp);
-                    if !self.store.structure_held(child.page, expected) {
-                        self.believe_leaf(&leaf)?;
-                        self.store.hold_structure(child.page, expected);
-                    }
-                    let Ok(at) = cells::find(&leaf, key, |rest| self.spilled(rest))? else {
-                        return Ok(None);
-                    };
-                    // Where a value that lies elsewhere lies was held with the leaf.
-                    let value = leaf.cell(at)?.value;
-                    return match value.rest {
-                        Some(rest) => self.spilled(&rest).map(Some),
-                        None => Ok(Some(value.here.to_vec())),
-                    };
+            let (bytes, is_leaf) = self.believed(&child, level)?;
+            if is_leaf {
+                let leaf = Leaf::open(&bytes)?;
+                let Ok(at) = cells::find(&leaf, key, |rest| self.spilled(rest))? else {
+                    return Ok(None);
+                };
+                // Where a value that lies elsewhere lies was held with the leaf.
+                let value = leaf.cell(at)?.value;
+                return match value.rest {
+                    Some(rest) => self.spilled(&rest).map(Some),
+                    None => Ok(Some(value.here.to_vec())),
+                };
+            }
+            let branch = Branch::open(&bytes)?;
+            if branch.is_empty() {
+                return Ok(None);
+            }
+            // The last entry whose separator is not past the key, and the first if none is: the first's separator
+            // is the branch's fence, and not looked at.
+            let past = cells::below(branch.len() - 1, true, |nth| {
+                cells::order(branch.prefix(), &branch.entry(nth + 1)?.key, key, |rest| self.spilled(rest))
+            })?;
+            child = branch.entry(past)?.child;
+            level -= 1;
+        }
+    }
+
+    /// The bytes of the page `child` is, and whether it is a leaf: a page `level` levels above nothing is a leaf at one
+    /// and a branch above that, or it is not the tree's. It is held to its structure once for as long as it is believed
+    /// (R3): the pass is over every cell or entry, and refuses what turning the page into rows refuses.
+    fn believed(&mut self, child: &Child, level: u8) -> Result<(Rc<[u8]>, bool), Error> {
+        let expected = (child.checksum, child.stamp);
+        let bytes = self.store.page(&mut self.kept, child.page, Some(expected))?;
+        match (page::Header::read(&bytes)?.kind, level) {
+            (Kind::Leaf, 1) => {
+                if !self.store.structure_held(child.page, expected) {
+                    self.believe_leaf(&Leaf::open(&bytes)?)?;
+                    self.store.hold_structure(child.page, expected);
                 }
-                (Kind::Branch, 2..) => {
-                    let branch = Branch::open(&bytes)?;
-                    let expected = (child.checksum, child.stamp);
-                    if !self.store.structure_held(child.page, expected) {
-                        self.believe_branch(&branch)?;
-                        self.store.hold_structure(child.page, expected);
-                    }
-                    if branch.is_empty() {
-                        return Ok(None);
-                    }
-                    // The last entry whose separator is not past the key, and the first if none is: the first's
-                    // separator is the branch's fence, and not looked at.
-                    let past = cells::search(branch.len() - 1, |nth| {
-                        let order =
-                            cells::order(branch.prefix(), &branch.entry(nth + 1)?.key, key, |rest| self.spilled(rest))?;
-                        Ok::<_, Error>(if order == Ordering::Equal { Ordering::Less } else { order })
-                    })?
-                    .unwrap_or_else(|past| past);
-                    child = branch.entry(past)?.child;
-                    level -= 1;
+                Ok((bytes, true))
+            }
+            (Kind::Branch, 2..) => {
+                if !self.store.structure_held(child.page, expected) {
+                    self.believe_branch(&Branch::open(&bytes)?)?;
+                    self.store.hold_structure(child.page, expected);
                 }
-                (Kind::Leaf, _) | (Kind::Head | Kind::Space, 2..) => {
-                    return Err(Error::NotTheTree(Malformed::NotA(Kind::Branch)));
-                }
-                (Kind::Branch | Kind::Head | Kind::Space, _) => {
-                    return Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf)));
+                Ok((bytes, false))
+            }
+            (Kind::Leaf, _) | (Kind::Head | Kind::Space, 2..) => Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
+            (Kind::Branch | Kind::Head | Kind::Space, _) => Err(Error::NotTheTree(Malformed::NotA(Kind::Leaf))),
+        }
+    }
+
+    /// The cells of a leaf whose keys are in `range`. A leaf's keys are in order, so they lie together: each end is
+    /// searched for, and no cell between is looked at.
+    fn cells_within(&mut self, leaf: &Leaf<'_>, range: &Range) -> Result<core::ops::Range<usize>, Error> {
+        let mut below = |key: &[u8], or_at: bool| -> Result<usize, Error> {
+            cells::below(leaf.len(), or_at, |nth| {
+                cells::order(leaf.prefix(), &leaf.cell(nth)?.key, key, |rest| self.spilled(rest))
+            })
+        };
+        let start = match &range.0 {
+            Bound::Unbounded => 0,
+            Bound::Included(start) => below(start, false)?,
+            Bound::Excluded(start) => below(start, true)?,
+        };
+        let end = match &range.1 {
+            Bound::Unbounded => leaf.len(),
+            Bound::Included(end) => below(end, true)?,
+            Bound::Excluded(end) => below(end, false)?,
+        };
+        Ok(start..end)
+    }
+
+    /// The entries of a branch under which a key of `range` may be: each covers from its separator up to but not the
+    /// next one's, the first from wherever the branch does and the last to wherever it does, so they lie together and
+    /// each end is searched for. The first entry's separator is the branch's fence, and not looked at.
+    fn entries_within(&mut self, branch: &Branch<'_>, range: &Range) -> Result<core::ops::Range<usize>, Error> {
+        if branch.is_empty() {
+            return Ok(0..0);
+        }
+        // How many entries after the first have a separator before `key`, or before it or at it.
+        let mut below = |key: &[u8], or_at: bool| -> Result<usize, Error> {
+            cells::below(branch.len() - 1, or_at, |nth| {
+                cells::order(branch.prefix(), &branch.entry(nth + 1)?.key, key, |rest| self.spilled(rest))
+            })
+        };
+        // An entry is all before the range where the next one's separator is not past the range's start.
+        let start = match &range.0 {
+            Bound::Unbounded => 0,
+            Bound::Included(start) | Bound::Excluded(start) => below(start, true)?,
+        };
+        // And all after it where its own separator is past the range's end, or at an end that is left out. The first
+        // covers from no higher than no key, which only an end before every key leaves out.
+        let end = match &range.1 {
+            Bound::Unbounded => branch.len(),
+            Bound::Excluded(end) if end.is_empty() => 0,
+            Bound::Included(end) => 1 + below(end, true)?,
+            Bound::Excluded(end) => 1 + below(end, false)?,
+        };
+        Ok(start..end)
+    }
+
+    /// Whether every key under the entry `nth` of a branch is in `range` at its start, and at its end. `within` are
+    /// the entries a key of the range may be under ([`Db::entries_within`]), of which only the first can begin before
+    /// the range and only the last end after it; `from` and `to` are whether the branch itself begins in the range
+    /// and ends in it, which is what its first entry and its last do.
+    fn covered(
+        &mut self,
+        branch: &Branch<'_>,
+        nth: usize,
+        within: &core::ops::Range<usize>,
+        range: &Range,
+        (from, to): (bool, bool),
+    ) -> Result<(bool, bool), Error> {
+        let mut order = |nth: usize, key: &[u8]| -> Result<Ordering, Error> {
+            cells::order(branch.prefix(), &branch.entry(nth)?.key, key, |rest| self.spilled(rest))
+        };
+        let from = match &range.0 {
+            _ if nth == 0 => from,
+            Bound::Unbounded => true,
+            _ if nth > within.start => true,
+            Bound::Included(start) => order(nth, start)? != Ordering::Less,
+            Bound::Excluded(start) => order(nth, start)? == Ordering::Greater,
+        };
+        let to = match &range.1 {
+            _ if nth + 1 == branch.len() => to,
+            Bound::Unbounded => true,
+            _ if nth + 1 < within.end => true,
+            Bound::Included(end) | Bound::Excluded(end) => order(nth + 1, end)? != Ordering::Greater,
+        };
+        Ok((from, to))
+    }
+
+    /// [`Db::walk`], of the page `child` and those under it, each walked where the store has it and not turned into
+    /// rows (R8): `key` is where each row's key is put together for `each`, and a value is given as it lies in its
+    /// leaf, or read where it lies elsewhere.
+    fn walk_on_page(
+        &mut self,
+        child: &Child,
+        level: u8,
+        range: &Range,
+        backward: bool,
+        each: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+        key: &mut Bytes,
+    ) -> Result<bool, Error> {
+        let (bytes, is_leaf) = self.believed(child, level)?;
+        if !is_leaf {
+            let branch = Branch::open(&bytes)?;
+            let within = self.entries_within(&branch, range)?;
+            for nth in 0..within.len() {
+                let entry = branch.entry(if backward { within.end - 1 - nth } else { within.start + nth })?;
+                if !self.walk_on_page(&entry.child, level - 1, range, backward, each, key)? {
+                    return Ok(false);
                 }
             }
+            return Ok(true);
+        }
+        let leaf = Leaf::open(&bytes)?;
+        let within = self.cells_within(&leaf, range)?;
+        for nth in 0..within.len() {
+            let cell = leaf.cell(if backward { within.end - 1 - nth } else { within.start + nth })?;
+            key.clear();
+            key.extend_from_slice(leaf.prefix());
+            key.extend_from_slice(cell.key.here);
+            if let Some(rest) = &cell.key.rest {
+                key.extend(self.spilled(rest)?);
+            }
+            let more = match cell.value.rest {
+                Some(rest) => each(key, &self.spilled(&rest)?),
+                None => each(key, cell.value.here),
+            };
+            if !more {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// [`Db::count_in`], of the page `child` and those under it, each searched where the store has it (R8). `covered`
+    /// is whether the page's keys begin in the range, and whether they end in it.
+    fn count_on_page(&mut self, child: &Child, level: u8, range: &Range, covered: (bool, bool)) -> Result<u64, Error> {
+        let (bytes, is_leaf) = self.believed(child, level)?;
+        if is_leaf {
+            return Ok(self.cells_within(&Leaf::open(&bytes)?, range)?.len() as u64);
+        }
+        let branch = Branch::open(&bytes)?;
+        let within = self.entries_within(&branch, range)?;
+        let mut count = 0;
+        for nth in within.clone() {
+            let under = branch.entry(nth)?.child;
+            // A page all of whose keys are in the range is counted by what the branch says of it, and not read.
+            count += match self.covered(&branch, nth, &within, range, covered)? {
+                (true, true) => under.count,
+                covered => self.count_on_page(&under, level - 1, range, covered)?,
+            };
+        }
+        Ok(count)
+    }
+
+    /// [`Db::summary_in`], of the page `child` and those under it, as [`Db::count_on_page`] counts them.
+    fn summary_on_page(
+        &mut self,
+        child: &Child,
+        level: u8,
+        layout: Layout,
+        range: &Range,
+        covered: (bool, bool),
+    ) -> Result<Summary, Error> {
+        let (bytes, is_leaf) = self.believed(child, level)?;
+        let mut summary = Summary::NONE;
+        if is_leaf {
+            let leaf = Leaf::open(&bytes)?;
+            for nth in self.cells_within(&leaf, range)? {
+                let value = leaf.cell(nth)?.value;
+                // A summary is asked only of a tree that keeps one, so a value that lies elsewhere is read for it.
+                summary = summary.with(match value.rest {
+                    None => Summary::of(layout, value.here),
+                    Some(rest) => Summary::of(layout, &self.spilled(&rest)?),
+                });
+            }
+            return Ok(summary);
+        }
+        let branch = Branch::open(&bytes)?;
+        let within = self.entries_within(&branch, range)?;
+        for nth in within.clone() {
+            let entry = branch.entry(nth)?;
+            summary = summary.with(match self.covered(&branch, nth, &within, range, covered)? {
+                (true, true) => Summary::read(layout, &Under::new(entry.child, entry.summary).summary),
+                covered => self.summary_on_page(&entry.child, level - 1, layout, range, covered)?,
+            });
+        }
+        Ok(summary)
+    }
+
+    /// [`Db::select_in`], of the page `child` and those under it, each read where the store has it (R8): a branch's
+    /// entries are passed over by the count each has, and only the row found is copied out.
+    fn select_on_page(&mut self, child: &Child, level: u8, mut n: u64) -> Result<Option<(Bytes, Bytes)>, Error> {
+        let (mut child, mut level) = (*child, level);
+        loop {
+            let (bytes, is_leaf) = self.believed(&child, level)?;
+            if is_leaf {
+                let leaf = Leaf::open(&bytes)?;
+                let Some(nth) = usize::try_from(n).ok().filter(|nth| *nth < leaf.len()) else { return Ok(None) };
+                let cell = leaf.cell(nth)?;
+                let key = self.whole(leaf.prefix(), &cell.key)?;
+                let value = match cell.value.rest {
+                    Some(rest) => self.spilled(&rest)?,
+                    None => cell.value.here.to_vec(),
+                };
+                return Ok(Some((key, value)));
+            }
+            let mut under = None;
+            for entry in Branch::open(&bytes)?.entries() {
+                let entry = entry?.child;
+                if n < entry.count {
+                    under = Some(entry);
+                    break;
+                }
+                n -= entry.count;
+            }
+            let Some(under) = under else { return Ok(None) };
+            child = under;
+            level -= 1;
         }
     }
 
@@ -366,10 +584,7 @@ impl<F: File> Db<F> {
         each: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<bool, Error> {
         match node {
-            Node::Page(child) => {
-                let node = self.load(child, level)?;
-                self.walk(&node, level, range, backward, each)
-            }
+            Node::Page(child) => self.walk_on_page(child, level, range, backward, each, &mut Vec::new()),
             Node::Laid(..) => self.walk(&node.clone().by_rows(), level, range, backward, each),
             Node::Leaf(rows, _) => {
                 for nth in 0..rows.len() {
@@ -421,10 +636,7 @@ impl<F: File> Db<F> {
         let all = covers(range, low, high);
         match node {
             Node::Page(child) if all => Ok(child.count),
-            Node::Page(child) => {
-                let node = self.load(child, level)?;
-                self.count_in(&node, level, range, low, high)
-            }
+            Node::Page(child) => self.count_on_page(child, level, range, covered(range, low, high)),
             Node::Leaf(rows, _) => {
                 Ok(rows.iter().filter(|(key, _)| after_start(range, key) && before_end(range, key)).count() as u64)
             }
@@ -636,10 +848,7 @@ impl<F: File> Db<F> {
     fn select_in(&mut self, node: &Node, level: u8, mut n: u64) -> Result<Option<(Bytes, Bytes)>, Error> {
         match node {
             Node::Page(under) if n >= under.count => Ok(None),
-            Node::Page(under) => {
-                let node = self.load(under, level)?;
-                self.select_in(&node, level, n)
-            }
+            Node::Page(under) => self.select_on_page(under, level, n),
             Node::Leaf(rows, _) => match usize::try_from(n).ok().and_then(|n| rows.get(n)) {
                 Some((key, value)) => Ok(Some((key.clone(), self.value(value)?))),
                 None => Ok(None),
@@ -676,10 +885,7 @@ impl<F: File> Db<F> {
         let all = covers(range, low, high);
         match node {
             Node::Page(under) if all => Ok(Summary::read(layout, &under.summary)),
-            Node::Page(under) => {
-                let node = self.load(under, level)?;
-                self.summary_in(&node, level, layout, range, low, high)
-            }
+            Node::Page(under) => self.summary_on_page(under, level, layout, range, covered(range, low, high)),
             Node::Laid(..) => self.summary_in(&node.clone().by_rows(), level, layout, range, low, high),
             Node::Leaf(rows, _) => {
                 let within = rows.iter().filter(|(key, _)| after_start(range, key) && before_end(range, key));

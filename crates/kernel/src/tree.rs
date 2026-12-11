@@ -822,6 +822,8 @@ pub struct Db<F: File> {
     found: Found,
     /// How many times a catalog has been searched for a name.
     searched: u64,
+    /// How many pages have been turned into rows or entries in memory.
+    as_rows: u64,
     /// What each handle holds: the commit's place among the commits.
     held: BTreeMap<u64, usize>,
     /// How many handles have been given.
@@ -1163,13 +1165,17 @@ fn before_end(range: &Range, key: &[u8]) -> bool {
 
 /// Whether every key from `low` up to but not `high` is in `range`: `high` of `None` is no upper end.
 fn covers(range: &Range, low: &[u8], high: Option<&[u8]>) -> bool {
-    let from = after_start(range, low);
+    covered(range, low, high) == (true, true)
+}
+
+/// Whether the keys from `low` up to but not `high` begin in `range`, and whether they end in it.
+fn covered(range: &Range, low: &[u8], high: Option<&[u8]>) -> (bool, bool) {
     let to = match (&range.1, high) {
         (Bound::Unbounded, _) => true,
         (_, None) => false,
         (Bound::Included(end) | Bound::Excluded(end), Some(high)) => high <= end.as_slice(),
     };
-    from && to
+    (after_start(range, low), to)
 }
 
 /// Whether no key from `low` up to but not `high` is in `range`.
@@ -1245,6 +1251,7 @@ impl<F: File> Db<F> {
             commits: vec![none],
             found: (None, Vec::new()),
             searched: 0,
+            as_rows: 0,
             held: BTreeMap::new(),
             handles: 0,
             write: None,
@@ -1433,6 +1440,14 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn catalog_searches(&self) -> u64 {
         self.searched
+    }
+
+    /// How many pages have been turned into rows or entries in memory since it was made or opened: what a write does
+    /// to a branch it changes under, and no read does, which walks a page where the store has it (R8). A leaf a write
+    /// holds as its page's bytes is not counted.
+    #[must_use]
+    pub fn pages_as_rows(&self) -> u64 {
+        self.as_rows
     }
 
     /// Of what [`Db::runs_written`] counts, the space chain's, since it was made or opened: the commits that wrote a
