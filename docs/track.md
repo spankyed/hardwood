@@ -896,6 +896,26 @@ code.
   bytes. W5 does this for a write; R8 is the rest.
 - **R9.** The door's scan gives each row to a closure, or fills one buffer: plan.md already owes reads by
   closure. This changes the door, so its exemplars change with it.
+- **R11.** A reader keeps its branches apart from its leaves. Counted for the floor table on #365's head,
+  a get inside a snapshot over a million rows copied 1.78 pages out of the file where its leaf is one (keys
+  drawn at random; 2.06 on keys a fixed stride apart): a reader kept 256 pages in the order they came, and the
+  leaves of a tree wider than that pushed its branches out.
+  - **Written before it was read:** 1.0 pages a get, and a point read inside a snapshot at 1.45 of LMDB's where
+    it was 1.58.
+  - **Read, with as many branches kept as leaves (256):** 1.38 pages a get. **The prediction missed, and why:**
+    that tree has 407 branches over its 27,884 leaves, more than 256, and I had counted its branches as its
+    height and not as its width. A reader's hits among them are then 256 in 407.
+  - **Read, with 1,024 branches kept:** 0.99 pages a get and no branch among them, 2.07 allocations a get where
+    there were 2.92, 4.2 KB where there were 7.5 KB. A get with a snapshot of its own, 1.99 pages where there
+    were 2.78. Beside each other on one loaded machine a get took 1.86 µs where it took 2.23; the figure beside
+    LMDB is taken with the machine quiet and is owed.
+  - **Landed** with the counts in `crates/kernel/tests/held.rs`: 2,000 gets over a tree of more leaves than are
+    kept copy no more than a leaf each, where they copied 2,087 pages; 3,000 over a tree of more branches than
+    leaves are kept the same, where they copied 4,274. In `store.rs`: each kind kept to its own bound, the two
+    bounds to the page, a branch forgotten, a leaf's number used again for a branch, and what is kept cleared.
+    Sixteen mutants planted by hand, each caught.
+  - **What is left over the floor:** a tree of more than 1,024 branches, some 70,000 leaves or 270 MiB, where a
+    get copies a branch for the share not kept. R13 takes the copy away whatever the width.
 
 ## The checkpoint
 
