@@ -349,6 +349,22 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
   asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
   most it reaches, and each was shown to fail, naming that count, when held just under it.
+- **2026-12-10, the kernel's writer. A page a refused commit wrote over, that the refusal left dropped.** #354's
+  head, with W3c and #361 merged in, failed the reviewer's long run under refusals at one seed: a commit answered
+  that its store was poisoned. A trace of the one page said why. A commit walked a page of a subtree dropped whole,
+  queued it under the commit that dropped it, and freed it at once, since nothing held that one; its space chain
+  then took it and wrote it; the write was refused after that, and the refusal put what was dropped back as it was,
+  the page among it. The commit again read it, found the chain's page, and took it for damage. The defect was on
+  master; the merge only moved which call a seed refuses. Two crafted tests hold it now (`walked.rs`): no commit
+  writes a page that was not free, waiting or past the end as it began, and a commit refused at each call of each
+  commit after a drop, before or once the call is made, with what the store kept let go, reads what was dropped as
+  it was. The second needed both: a refusal once the call is made, as a system that wrote and failed answers, and
+  the kept pages let go, as a long run lets them go, or the commit again reads the page it kept and not the file.
+  The first fix freed the walked pages once the commit was made; the reviewer's check that the space a commit wrote
+  is the one the kernel goes on with refused it at once. What a commit walks now waits under that commit. W3b's
+  `runs.rs` case had reached a file grown with pages left free only through that release after the commit's pages
+  were placed; it reaches it now by long values, each a run at the end of the file, and still fails with the end
+  taken for the chain.
 - **2026-12-10, the kernel's writer. A lock that a stopped holder kept.** D3b's sync lock made one sync at a time,
   and with it a living process stopped while it held the lock kept every other from durability and from a
   checkpoint. The kernel's tests ran another process between calls only where neither lock was held, so they could
