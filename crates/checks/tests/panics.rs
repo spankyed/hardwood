@@ -296,9 +296,15 @@ fn run(n: u64) -> (bool, usize) {
             Ok(Ok(())) => Made::Yes,
             Ok(Err(_)) => Made::No,
             Err(payload) => {
-                // Only the panic this test makes is looked for: any other is the kernel's or the system's own, and fails.
+                // Only the panic this test makes is looked for: any other is the kernel's or the system's, and
+                // fails, as one a step before left behind does.
                 let said = payload.downcast_ref::<String>().map(String::as_str).unwrap_or("a panic without a message");
-                assert!(said.starts_with("at call "), "{at}: a panic this test did not make: {said} (the planted one came in step {at_call}: {panicked})");
+                let before = if panicked {
+                    format!("the planted one came in step {at_call}")
+                } else {
+                    "none came before".into()
+                };
+                assert!(said.starts_with("at call "), "{at}: a panic this test did not make: {said} ({before})");
                 panicked = true;
                 at_call = step;
                 // A write held open that a panic came inside is let go of, as a caller that catches it does: the
