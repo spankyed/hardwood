@@ -26,6 +26,19 @@ whoever writes this up.
   the open knows now asks nothing; `len()` keeps what it learns. The simulated system still refuses a write past the
   end, always knowing the length, so the kernel's own mistake is still found there. Two hand mutants, a write that
   always asks and a `len()` that does not keep what it learns, each fail the new test.
+- **2026-12-11, the kernel's writer. A swap the model made one step, and a reader it did not have.**
+  hardwood-performance, building R12, a reader that begins from the tree the reader before it left where its slot
+  holds that very commit, found that a slot holding a number does not keep that commit whole. A writer that finds
+  a slot pending swaps it for given the newest; the reader's own swap may go first, with a number it loaded before
+  the commit just made; and the writer, refused, counted nothing, on the word that the reader held no older than
+  the newest. The next commit may then reuse what the held one had. `reclaim.rs` could not show it: its writer
+  read a slot and gave it in one step. It loads, then gives, now, as `readers::look_at` does, and its five runs say
+  what was found. Today's readers, which read the root word once their slot holds a number, read nothing reused,
+  but a slot does not keep what it holds (17 steps). A reader of a tree it kept, at what its slot holds, reads
+  reused pages (17 steps). Loading the committed number again once the slot holds, and reading the kept tree only
+  if it is still that number, is sound; so is a writer that counts what a refused give finds the slot holding,
+  with or without that second load. The second is the kernel's to take: one line of `look_at`, and the comment
+  there, which was wrong, made true. design.md says what today's readers rest on, and that R12 changes it.
 - **2026-12-08, the measurer. A checksum a byte at a step came to half of a point read, timed by a scratch
   program.** A point read through the door took about 22 µs where LMDB's took about 1; about 11 µs of it was
   CRC32C over a 4 KiB page, one table, a byte at a step, and a point read meets four pages. Eight tables brought a
@@ -102,6 +115,18 @@ whoever writes this up.
   Found reading W5's change of a leaf, where such a row is one no buffer can lay. A put now links only a value
   longer than a cell holds, as `Hold::sealed` already asked, and the rest is refused at the commit as too large
   (`long.rs`, at 4,096- and 8,192-byte pages, each side of where a cell ends).
+- **2026-12-10, the kernel's writer. With long keys, the greedy cut is not monotone in the prefix.** W5 had a
+  buffer that fits a page be one page at the commit. With keys that go on elsewhere it is not: a long key's cell is
+  its prefix-free head and a spill, so a shorter prefix does not lengthen it, while the stored prefix costs bytes.
+  Rows a page holds under the prefix all of them share were cut by `leaf_cuts` where the first of them share a longer
+  one, and the debug check that a buffer is one page fired on a run of `by_rows.rs` with long keys. The commit's cuts
+  decide now: a buffer they make more than one page is written through them, its rests kept where they begin where
+  they began. A buffer with no long key is one page under any cut, as a longer prefix only shortens its cells, so
+  only one with a long key pays for the cuts.
+- **2026-12-10, the kernel's writer. A row no leaf holds: a short value linked.** A value short enough for a cell is
+  linked when no record holds it beside a long key, so a `Value::There` shorter than a cell's limit is a row a
+  buffer cannot lay. Reached by a drawn put in `laid.rs`'s property test, it panicked as "unreachable" in the change;
+  the change goes as rows there, as it did before W5.
 
 - **2026-12-10, the kernel's writer. A check that read the whole journal to say two numbers.** D2's read-only open
   checked, after each read, that its checkpoint was still the newest or the one before, by reading the journal again
@@ -355,6 +380,31 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
   asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
   most it reaches, and each was shown to fail, naming that count, when held just under it.
+- **2026-12-10, the kernel's writer. A loop that ended only when others stopped, found by D2c's model and its
+  review.** A sync that finds the writer lock held leaves the vouching record to whoever holds it. As first written,
+  a process that took the lock to vouch looked again once it let go, once. The design run failed in 29 steps: a sync
+  that ended during its second hold left the record to it, and it had no look left. Looking again after every hold
+  passed the run, and I called the loop bounded by the durable number's range. The reviewer, on #366, showed it was
+  not: a process that commits between another's holds, and whose sync finds it holding, buys it one more round,
+  without end, and a model with three commits cannot show that. The reviewer's bound, that a holder looks again only
+  if nothing was committed since its round began, broke in the model in 22 steps: the record was left to the very
+  holder told not to look. Any rule in which the sync never waits and only the holder looks again goes round, since
+  the holder's own gap between its look and its letting go is where the next sync lands. So the rule changed. Every
+  taker of the lock writes in a word of the lock file why it holds it, before its look; a sync that reads that a
+  vouch holds waits for the lock, which a vouch holds for a look and an append; one that reads anything else leaves
+  the record to that holder, which looks once when it lets go. Nothing loops, and a check holds that no process
+  takes the lock to vouch twice in one round. The reviewer also had the model split a commit's append from its
+  letting go, give it a recovery that takes the lock, and let a wait give up, which costs freshness only.
+  Read on #366, two more. A hand mutant in which a sync answered by another's does not look passed: in the model the
+  one that raised the number always looks after, and only its death between the two needs the answered look, and
+  the model had no death. It has one now, with a ghost of who is still to look, and the end property allows a commit
+  left unvouched only where what was to be looked at was left to nobody living. Writing that ghost took three runs,
+  each a trace that showed it too generous or too strict: a death excused while another was still to look; a sync
+  that left the record to a hold that then ended by a death, which hands it to nobody and costs freshness only; and
+  a vouch counted as still to look after its look under the lock, its last. And a sync waited out a whole write
+  behind a vouch: now every mark of the word wakes the waiters, and one woken reads it again and leaves the record
+  to any holder but a vouch. The recovery that does not mark, removed, now breaks that sooner than the property that
+  named it before.
 - **2026-12-10, the kernel's writer. A page a refused commit wrote over, that the refusal left dropped.** #354's
   head, with W3c and #361 merged in, failed the reviewer's long run under refusals at one seed: a commit answered
   that its store was poisoned. A trace of the one page said why. A commit walked a page of a subtree dropped whole,
@@ -392,6 +442,12 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   one directory: there a link is a node of its own, whose lock nobody holds, so the second opener found the first
   gone, forgot it and recovered under it. No test of hardwood's could have found it: on its systems a link and a
   rename are alike, and the plant that puts the link back stands here. It is elmdb's job that holds it (#318).
+
+- **2026-12-10, the kernel's writer. A stand-in told by its page.** Counting places every page at page 1, and a
+  long key's rest can really lie at page 1 in a small file. A stand-in told by its page was taken for a placed rest,
+  and a count left the rest unwritten: `account.rs` found pages freed and reached. Stand-ins are told by which keys
+  wait (`placing`), never by a page. The same run found the count's list of kept rests was not carried to the write
+  that frees, so a rest kept was freed; the count's plan now carries it.
 
 ## What review changed
 

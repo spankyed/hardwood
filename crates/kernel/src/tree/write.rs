@@ -6,10 +6,10 @@ use super::*;
 
 impl<F: File> Db<F> {
     /// A node of `level` levels that holds nothing.
-    fn nothing(level: u8) -> Node {
+    fn nothing(&self, level: u8) -> Node {
         match level {
-            0 | 1 => Node::Leaf(Rc::default(), Read::default()),
-            _ => Node::Branch(Rc::new(vec![(Vec::new(), Self::nothing(level - 1))]), Read::default()),
+            0 | 1 => self.empty_leaf(),
+            _ => Node::Branch(Rc::new(vec![(Vec::new(), self.nothing(level - 1))]), Read::default()),
         }
     }
 
@@ -33,15 +33,47 @@ impl<F: File> Db<F> {
         with: impl FnOnce(&mut Self, Option<&Value>) -> Result<Option<Value>, Error>,
     ) -> Result<bool, Error> {
         if let Node::Page(child) = node {
-            *node = self.load(child, level)?;
+            *node = self.load_as(child, level, true)?;
         }
         match node {
             Node::Page(_) => unreachable!("it was read into memory"),
+            Node::Laid(laid, read) => {
+                let place = laid.find(key);
+                let was = laid.get(place);
+                let value = with(self, was.as_ref())?;
+                // What is shared with a mark is copied where it is changed: a page, by its count of references. A
+                // buffer cut in two is a page more in memory, which is brought as what is read is, so that what the
+                // write holds is weighed as often as it grows.
+                let held = laid.bytes();
+                let made = laid.change(key, place, value.as_ref());
+                self.brought += laid.bytes().saturating_sub(held);
+                if let Some(moved) = made {
+                    self.moved(moved);
+                } else {
+                    let mut rows = laid.rows();
+                    self.moved(rows.len() * size_of::<Row>());
+                    match (laid.index(place), value) {
+                        (Ok(at), Some(value)) => rows[at].1 = value,
+                        (Ok(at), None) => drop(rows.remove(at)),
+                        (Err(at), Some(value)) => rows.insert(at, (key.to_vec(), value)),
+                        (Err(_), None) => {}
+                    }
+                    *node = Node::Leaf(Rc::new(rows), read.clone());
+                }
+                Ok(place.found())
+            }
             Node::Leaf(rows, _) => {
                 let found = rows.binary_search_by(|(held, _)| held.as_slice().cmp(key));
                 let value = with(self, found.ok().map(|at| &rows[at].1))?;
                 // What is shared with a mark is copied here, the first time it is changed after the mark.
                 let rows = Rc::make_mut(rows);
+                let after = match found {
+                    Ok(at) => rows.len() - at - 1,
+                    Err(at) => rows.len() - at,
+                };
+                if found.is_ok() != value.is_some() {
+                    self.moved(after * size_of::<Row>());
+                }
                 match (found, value) {
                     (Ok(at), Some(value)) => rows[at].1 = value,
                     (Ok(at), None) => drop(rows.remove(at)),
@@ -54,7 +86,7 @@ impl<F: File> Db<F> {
                 let entries = Rc::make_mut(entries);
                 if entries.is_empty() {
                     // Everything under it was cut out. What is put goes into a way down made for it.
-                    entries.push((Vec::new(), Self::nothing(level - 1)));
+                    entries.push((Vec::new(), self.nothing(level - 1)));
                 }
                 let at = Self::under(entries, key);
                 self.change_with(&mut entries[at].1, level - 1, key, with)
@@ -162,8 +194,12 @@ impl<F: File> Db<F> {
         if let Node::Page(child) = node {
             *node = self.load(child, level)?;
         }
+        // A cut changes a leaf's rows as a whole.
+        if let Node::Laid(..) = node {
+            *node = node.clone().by_rows();
+        }
         match node {
-            Node::Page(_) => unreachable!("it was read into memory"),
+            Node::Page(_) | Node::Laid(..) => unreachable!("it was read into memory, as rows"),
             Node::Leaf(rows, _) => {
                 let before = rows.len();
                 let rows = Rc::make_mut(rows);
@@ -190,7 +226,7 @@ impl<F: File> Db<F> {
                             let seq = self.making();
                             match entries.get_mut(neighbour) {
                                 Some((_, Node::Page(under))) => under.child.interval = seq,
-                                Some((_, Node::Leaf(_, read) | Node::Branch(_, read))) => {
+                                Some((_, Node::Leaf(_, read) | Node::Laid(_, read) | Node::Branch(_, read))) => {
                                     read.interval = None;
                                     // A join's keys came to its last part if it is the one before, or to its first
                                     // if it is the one after: the others cover what they covered.
@@ -559,7 +595,10 @@ impl<F: File> Db<F> {
                 return Err(Error::ValueLacksField);
             }
             let height = held.height.max(1);
-            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Read::default()));
+            let mut root = match held.root.take() {
+                Some(root) => root,
+                None => db.empty_leaf(),
+            };
             // Nothing is changed until the leaf is reached, and a page read on the way is the page it was.
             let was = db.change(&mut root, height, key, Some(Value::Here(value.to_vec())));
             (held.root, held.height) = (Some(root), height);
@@ -600,7 +639,10 @@ impl<F: File> Db<F> {
     fn append_one(&mut self, tree: &[u8], key: &[u8], bytes: &[u8]) -> Result<bool, Error> {
         let was = self.changing(tree, true, |db, held| {
             let (height, layout) = (held.height.max(1), held.layout);
-            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Read::default()));
+            let mut root = match held.root.take() {
+                Some(root) => root,
+                None => db.empty_leaf(),
+            };
             let was = db.change_with(&mut root, height, key, |db, was| {
                 let value = db.grown(was, bytes)?;
                 if takes(layout, value.len()) { Ok(Some(value)) } else { Err(Error::ValueLacksField) }
@@ -741,7 +783,10 @@ impl<F: File> Db<F> {
                 return Err(Error::ValueLacksField);
             }
             let height = held.height.max(1);
-            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Read::default()));
+            let mut root = match held.root.take() {
+                Some(root) => root,
+                None => db.empty_leaf(),
+            };
             let was = db.change(&mut root, height, key, Some(Value::There(value)));
             (held.root, held.height) = (Some(root), height);
             was
@@ -809,7 +854,10 @@ impl<F: File> Db<F> {
         value[4..].copy_from_slice(&self.making().epoch().to_be_bytes());
         self.changing(EPOCHS, true, |db, held| {
             let height = held.height.max(1);
-            let mut root = held.root.take().unwrap_or(Node::Leaf(Rc::default(), Read::default()));
+            let mut root = match held.root.take() {
+                Some(root) => root,
+                None => db.empty_leaf(),
+            };
             let was = db.change(&mut root, height, &epoch.to_be_bytes(), Some(Value::Here(value.to_vec())));
             (held.root, held.height) = (Some(root), height);
             was

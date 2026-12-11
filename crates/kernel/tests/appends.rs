@@ -425,10 +425,22 @@ fn what_is_appended_counts_toward_the_bound() {
 }
 
 /// A few bytes appended to a value of many runs are what a write holds of it in memory, with where its runs lie: a page's
-/// worth at most, however many pages the value is.
+/// worth at most, however many pages the value is. Beside it the write holds its leaf: some bytes of a row where it
+/// holds it as rows, and a page where it holds it as its page's bytes (W5).
 #[test]
 fn a_few_bytes_appended_to_a_value_of_many_runs_hold_little_in_memory() {
+    #[cfg(debug_assertions)]
+    {
+        a_few_bytes_appended_hold_little(true, 1);
+    }
+    a_few_bytes_appended_hold_little(false, 2);
+}
+
+fn a_few_bytes_appended_hold_little(by_rows: bool, held: usize) {
     let mut db = made();
+    #[cfg(debug_assertions)]
+    db.write_by_rows(by_rows);
+    let _ = by_rows;
     let mut value = bytes(0, 256 * PAGE);
     commit(&mut db, |db| db.put(b"t", b"v", &value).map(|_| ()).expect("a write is open"));
     // Each a whole number of pages and less than half the one before: none is merged, and the value ends a page.
@@ -440,7 +452,7 @@ fn a_few_bytes_appended_to_a_value_of_many_runs_hold_little_in_memory() {
     assert_eq!(head(&db, &value).1.len(), 5);
     db.begin().expect("no write is open");
     assert!(append(&mut db, b"v", b"x"));
-    assert_eq!(db.held_pages(), 1);
+    assert_eq!(db.held_pages(), held, "by rows {by_rows}");
     db.commit().expect("it is committed");
     value.push(b'x');
     assert_eq!(db.get(At::Newest, b"t", b"v").expect("it is read"), Some(value));
