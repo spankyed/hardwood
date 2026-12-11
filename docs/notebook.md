@@ -20,6 +20,18 @@ whoever writes this up.
 
 ## What was found
 
+- **2026-12-11, the kernel's writer. A follower's space was not as its commit said it.** W7's note had a follower
+  that stopped at a page of its own commit holding the space as that commit said it, with nothing changed since
+  under the writer lock. The lease tests found otherwise at once: the follower had freed (414, 2) itself, a release
+  outside any write, which no commit had said. Rebuilding had hidden it, since it built from what was said and threw
+  the space away. Applying now sets such changes aside first, and holds each page to the space as said; the debug
+  definition, what rebuilding comes to, is compared at every follow, refusals included. What the format's reader
+  refuses (an extent at page 0, past its page's own end, or out of order) a single page cannot say, so the follow's
+  own end check is reached by a later page's end falling under what an earlier one put in, and its check of page 0
+  was never reached and is not there. The cost was written as the same at 100 free extents and at 10,000, and under
+  32: it was under 32, and not the same (8 and 5), because the commits measured changed different amounts, by where
+  what was freed lay. A follow looks at exactly what its commit changed. Of 19 hand mutants, 3 went unseen at first,
+  each a branch for what the follower changed itself or for a lease, and each has a case now.
 - **2026-12-08, the measurer. A checksum a byte at a step came to half of a point read, timed by a scratch
   program.** A point read through the door took about 22 µs where LMDB's took about 1; about 11 µs of it was
   CRC32C over a 4 KiB page, one table, a byte at a step, and a point read meets four pages. Eight tables brought a
