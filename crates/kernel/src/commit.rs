@@ -1627,7 +1627,7 @@ impl<S: System> Hold<S> {
     fn vouch(&mut self) -> Result<(), Error> {
         self.mark(Holder::Vouch);
         let mut locked = Locked { hold: self, unwinding: true };
-        let appended = locked.hold.vouched();
+        let appended = locked.hold.vouch_under_the_lock();
         locked.unwinding = false;
         drop(locked);
         self.let_go_of_the_writer_lock()?;
@@ -1635,7 +1635,7 @@ impl<S: System> Hold<S> {
     }
 
     /// The look and the append of a vouch, under the lock.
-    fn vouched(&mut self) -> Result<(), Error> {
+    fn vouch_under_the_lock(&mut self) -> Result<(), Error> {
         if !self.vouch_wanted() {
             return Ok(());
         }
