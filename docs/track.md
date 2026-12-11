@@ -1563,6 +1563,13 @@ look and its closure. Of LMDB's gets the list is 0.08 for neighbours and 0.69 fo
 own way to read keys in order, a cursor set to each, has not been timed here, and is what the list is to be read
 beside before it is called under LMDB's.
 
+**LMDB's cursor set to each key, written before it is timed.** One cursor, `MDB_SET` for each key in order, is
+LMDB's own way to read sorted keys. A set looks first at the leaf the cursor is on: the key against its first
+key and its last, and a search of the leaf if it is between, some ten comparisons of a leaf of three hundred
+rows; a key not in that leaf is searched for from the root, as a get is. Written: 150 keys one after another
+**50 ns a key**, so the list at 23 ns is about half of it at the least of rounds and at it at the median; 450
+keys spread over the tree what its gets take, some 1,050 ns a key, the list 0.7 of it.
+
 **What is left.** A leaf that several keys of a list are in is read whole and kept, an allocation and a page
 copied a leaf; R16's bytes would take that away for a reader that holds its commit. A branch is searched for
 each run's first key from its first entry. `cost.keys-in-one-descent` is declared and its check is its
