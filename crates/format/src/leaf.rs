@@ -386,6 +386,24 @@ impl<'p> Leaf<'p> {
         Ok(self.lies()? - self.slots_end())
     }
 
+    /// Where the lowest cell begins, of a leaf whose cells lie as [`Leaf::whole`] holds them to: the last cell's
+    /// slot says it, each cell lying against the one before it, and the end of the page if it has none. No cell
+    /// is looked at. It is the caller's to know that the cells lie so: of any other leaf it is a number and no more.
+    #[must_use]
+    pub fn low(&self) -> usize {
+        match self.len() {
+            0 => self.page.len(),
+            cells => usize::from(u16_at(self.page, PREFIX + self.prefix + 2 * (cells - 1))),
+        }
+    }
+
+    /// [`Leaf::room`] of a leaf the caller holds laid ([`Leaf::laid`]), with no look at a cell (W15).
+    #[must_use]
+    pub fn room_held(&self) -> usize {
+        debug_assert_eq!(self.room(), Ok(self.low() - self.slots_end()), "a leaf held laid lies as the writer lays it");
+        self.low() - self.slots_end()
+    }
+
     fn slots_end(&self) -> usize {
         PREFIX + self.prefix + 2 * usize::from(self.header.entries)
     }
@@ -610,6 +628,18 @@ impl<'p> Changing<'p> {
         }
         let (prefix, cells) = (leaf.prefix, leaf.len());
         let low = leaf.lies().ok()?;
+        Some(Changing { page, prefix, cells, low, moved: 0 })
+    }
+
+    /// `page`, to be changed where it lies, which the caller holds to be a leaf laid as the writer lays it: one
+    /// [`Leaf::laid`] answered for, changed since by nothing but a `Changing`, which leaves it laid. No cell is
+    /// looked at (W15), where [`Changing::new`] walks every one of them twice; a build with checks walks them still
+    /// and stops at a page that is not laid. None if it is no leaf.
+    #[must_use]
+    pub fn held(page: &'p mut [u8]) -> Option<Changing<'p>> {
+        let leaf = Leaf::open(page).ok()?;
+        debug_assert!(leaf.laid(), "a leaf held laid is laid as the writer lays it");
+        let (prefix, cells, low) = (leaf.prefix, leaf.len(), leaf.low());
         Some(Changing { page, prefix, cells, low, moved: 0 })
     }
 

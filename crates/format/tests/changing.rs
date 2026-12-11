@@ -166,7 +166,19 @@ fn a_leaf_changed_where_it_lies_is_the_writer_s_bytes_for_its_cells() {
             let before = page.clone();
             let mut after = rows.clone();
             let kind = if rows.is_empty() { 0 } else { drawn.below(3) };
-            let mut changing = Changing::new(&mut page).expect("a page the writer laid is laid as it lays one");
+            // A leaf held laid is taken with no look at a cell (W15), and is the one the look gives: as many cells,
+            // as much room, and where the lowest begins. Every other seed changes it so taken.
+            let (looked, mut held) = (before.clone(), before.clone());
+            let leaf = Leaf::open(&looked).expect("it is a leaf");
+            let taken = Changing::held(&mut held).expect("it is a leaf");
+            assert_eq!(Ok(taken.room()), leaf.room(), "seed {seed}: the room of a leaf held laid");
+            assert_eq!(leaf.room_held(), taken.room(), "seed {seed}");
+            assert_eq!(taken.len(), leaf.len(), "seed {seed}");
+            let mut changing = if seed % 2 == 0 {
+                Changing::held(&mut page).expect("a page the writer laid is a leaf")
+            } else {
+                Changing::new(&mut page).expect("a page the writer laid is laid as it lays one")
+            };
             let (outcome, nth) = match kind {
                 0 => {
                     let key = key(&mut drawn, &stem, limits);

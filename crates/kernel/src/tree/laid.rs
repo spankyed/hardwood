@@ -253,7 +253,7 @@ impl Buffer {
     ) -> (Vec<u8>, u32, Vec<Row>) {
         let mut page = self.page.to_vec();
         let mut rows: Vec<Row> = (0..self.len()).map(|nth| (self.key(nth), self.value(nth))).collect();
-        let mut changing = Changing::new(&mut page).expect("it is laid");
+        let mut changing = Changing::held(&mut page).expect("it is laid");
         for &(nth, spill) in keys {
             changing.place_key(nth, spill).expect("a stand-in is a key's rest elsewhere");
         }
@@ -312,7 +312,7 @@ impl Buffer {
     fn weight(&self) -> usize {
         match self.len() {
             0 => 0,
-            _ => self.page.len() - self.leaf().room().expect("it is laid"),
+            _ => self.page.len() - self.leaf().room_held(),
         }
     }
 
@@ -364,7 +364,7 @@ impl Buffer {
                 };
                 let cell = Cell { key: key_part, value };
                 // Changed where it lies, copied only where a mark shares it: a change refused writes nothing first.
-                let mut changing = Changing::new(Rc::make_mut(&mut self.page))
+                let mut changing = Changing::held(Rc::make_mut(&mut self.page))
                     .expect("a leaf held laid is laid as the writer lays it");
                 let tried = match at {
                     Ok(nth) => changing.put_over(nth, &cell),
@@ -374,7 +374,7 @@ impl Buffer {
                 tried.map(|()| moved)
             }
             (Ok(nth), None) => {
-                let mut changing = Changing::new(Rc::make_mut(&mut self.page)).expect("it is laid");
+                let mut changing = Changing::held(Rc::make_mut(&mut self.page)).expect("it is laid");
                 let tried = changing.delete(nth);
                 let moved = changing.moved();
                 tried.map(|()| moved)
@@ -419,7 +419,7 @@ impl Buffer {
     /// Its page as the commit writes it: its bytes, under the commit's stamp, summed by `sum`. And the checksum.
     pub(super) fn written(&self, stamp: Seq, sum: impl Fn(u32, &[u8]) -> u32) -> (Vec<u8>, u32) {
         let mut page = self.page.to_vec();
-        let checksum = Changing::new(&mut page).expect("it is laid").finish_by(stamp, sum);
+        let checksum = Changing::held(&mut page).expect("it is laid").finish_by(stamp, sum);
         (page, checksum)
     }
 }
