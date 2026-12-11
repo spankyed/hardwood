@@ -26,6 +26,9 @@
 //! | 52 | which of the 64 entries are leased, a bit each |
 //! | 53 ..= 244 | the entries, three words each: whose, its extent's first page, and how many pages |
 //! | 245 | the membership word: added to by one by a process that makes a block of reader slots, before any slot in it is marked, and by one that forgets another's own lock file; set nowhere else, so it only grows |
+//! | 246 | why the writer lock is held, marked by whoever takes it before it looks at anything: 1 to vouch, 2 for anything else, zero before anybody has; never cleared, so it says why the last taker took it |
+//! | 247 | the durable sequence number the newest record the copy in use ends at carries, stored after the switch that publishes it: a value older than the record's only has a vouch appended that was not wanted |
+//! | 248 | how many processes wait behind a vouch: added to by one before it reads the wake word and the holder word to wait by them, taken from once it stops; a taker of the writer lock that marks it wakes them only while this is not zero, and one left raised by a waiter that died costs a wake at each mark and nothing else |
 //!
 //! A copy of the writer's words, from its first:
 //!
@@ -59,7 +62,7 @@ use crate::space::Extent;
 use crate::system::Shared;
 
 /// What word 0 holds once the memory is laid out: `hwlock`, then the layout's version in the last two bytes.
-pub const LAYOUT: u64 = u64::from_le_bytes(*b"hwlock\x04\x00");
+pub const LAYOUT: u64 = u64::from_le_bytes(*b"hwlock\x05\x00");
 
 const DATABASE: usize = 1;
 const GENERATION: usize = 3;
@@ -84,6 +87,12 @@ const ENTRIES: usize = 53;
 pub const LEASES: usize = 64;
 /// The membership word.
 const MEMBERS: usize = ENTRIES + 3 * LEASES;
+/// Why the writer lock is held: [`Holder`].
+const HOLDER: usize = MEMBERS + 1;
+/// What the newest record published carries of the durable number.
+const CARRIED: usize = MEMBERS + 2;
+/// How many wait behind a vouch.
+const WAITING: usize = MEMBERS + 3;
 /// How many of a place's word's bits are how far into its segment it is.
 const AT_BITS: u32 = 40;
 
@@ -121,6 +130,15 @@ pub struct State {
     pub in_progress: bool,
 }
 
+/// Why the writer lock is held, as its taker marks it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Holder {
+    /// To append a vouching record: a look and an append, with no sync and no caller's code.
+    Vouch = 1,
+    /// For anything else: a write, a sync's round, a checkpoint, a recovery.
+    Other = 2,
+}
+
 /// The writer's words: what a commit leaves for the next writer, and readers do not read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Words {
@@ -147,7 +165,7 @@ pub struct LockFile<S: Shared> {
 
 impl<S: Shared> LockFile<S> {
     /// How many words it is.
-    pub const WORDS: usize = MEMBERS + 1;
+    pub const WORDS: usize = WAITING + 1;
 
     /// The memory a system handed out for [`LockFile::WORDS`] words.
     ///
@@ -512,6 +530,55 @@ impl<S: Shared> LockFile<S> {
     pub fn store_epoch(&self, epoch: u32, synced: bool) {
         assert!(epoch > 0, "epoch 0 is no session's");
         self.shared.store(EPOCH, u64::from(epoch) + if synced { SYNCED } else { 0 });
+    }
+
+    /// Mark why this process holds the writer lock, as it takes it and before it looks at anything, and bump the wake
+    /// word: one that waits behind a vouch reads the word again, and leaves the record to any other holder
+    /// (`docs/track.md`, D2c). Stored before the durable number is loaded, as a sync stores the durable number
+    /// before it loads this: the memory is sequentially consistent ([`Shared`]). Whether anybody waits, whom the
+    /// marker is to wake: a waiter is counted before it reads the two words it waits by, and the count is loaded
+    /// after both are stored, so either the marker sees the waiter or the waiter sees the mark.
+    #[must_use]
+    pub fn mark(&self, holder: Holder) -> bool {
+        self.shared.store(HOLDER, holder as u64);
+        self.bump_wake();
+        self.shared.load(WAITING) != 0
+    }
+
+    /// Count this process among those that wait behind a vouch, before it reads the words it waits by
+    /// ([`LockFile::mark`]).
+    pub fn begin_waiting(&self) {
+        self.shared.add(WAITING, 1);
+    }
+
+    /// Count this process no longer among those that wait behind a vouch.
+    pub fn end_waiting(&self) {
+        self.shared.add(WAITING, u64::MAX);
+    }
+
+    /// How many processes wait behind a vouch, as [`LockFile::mark`] loads it.
+    #[must_use]
+    pub fn waiting(&self) -> u64 {
+        self.shared.load(WAITING)
+    }
+
+    /// Why the last to take the writer lock took it: none if nobody has since the memory was laid out.
+    pub fn holder(&self) -> Option<Holder> {
+        match self.shared.load(HOLDER) {
+            1 => Some(Holder::Vouch),
+            2 => Some(Holder::Other),
+            _ => None,
+        }
+    }
+
+    /// The durable number the newest record published carries.
+    pub fn carried(&self) -> Seq {
+        Seq::from_bytes(self.shared.load(CARRIED).to_le_bytes())
+    }
+
+    /// Store the durable number the newest record published carries, after the switch that publishes it.
+    pub fn store_carried(&self, seq: Seq) {
+        self.shared.store(CARRIED, u64::from_le_bytes(seq.to_bytes()));
     }
 
     /// The wake word.

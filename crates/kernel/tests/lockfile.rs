@@ -9,7 +9,7 @@ use hardwood_format::branch::Child;
 use hardwood_format::leaf::Spill;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::journal::Place;
-use hardwood_kernel::lockfile::{Generation, LAYOUT, LockFile, State, WAKE, Words};
+use hardwood_kernel::lockfile::{Generation, Holder, LAYOUT, LockFile, State, WAKE, Words};
 use hardwood_kernel::system::{Shared, System};
 use hardwood_sim::machine::Machine;
 
@@ -25,7 +25,7 @@ struct Recorded {
 
 impl Recorded {
     fn new() -> Recorded {
-        Recorded { words: RefCell::new(vec![0; 246]), stores: RefCell::new(Vec::new()), between: RefCell::new(None) }
+        Recorded { words: RefCell::new(vec![0; 249]), stores: RefCell::new(Vec::new()), between: RefCell::new(None) }
     }
 }
 
@@ -116,7 +116,7 @@ fn memory_is_laid_out_zero_but_for_the_database_and_the_layout_which_is_stored_l
     let lock = LockFile::new(Recorded::new());
     assert!(!lock.is_laid_out_for(WHICH));
     // Whatever it held before a restart.
-    for word in 0..246 {
+    for word in 0..249 {
         lock.shared().store(word, 0x5A5A_5A5A_5A5A_5A5A ^ word as u64);
     }
     lock.shared().stores.borrow_mut().clear();
@@ -124,7 +124,7 @@ fn memory_is_laid_out_zero_but_for_the_database_and_the_layout_which_is_stored_l
     assert!(lock.is_laid_out_for(WHICH));
     assert!(!lock.is_laid_out_for(*b"another database"));
     let words = all(&lock);
-    assert_eq!(words[0], u64::from_le_bytes(*b"hwlock\x04\x00"));
+    assert_eq!(words[0], u64::from_le_bytes(*b"hwlock\x05\x00"));
     assert_eq!(words[0], LAYOUT);
     assert_eq!((words[1], words[2]), (u64::from_le_bytes(*b"a databa"), u64::from_le_bytes(*b"se's own")));
     assert!(words[3..].iter().all(|word| *word == 0));
@@ -132,8 +132,8 @@ fn memory_is_laid_out_zero_but_for_the_database_and_the_layout_which_is_stored_l
     // The layout word is cleared first and stored last, so memory laid out part-way is not taken as laid out.
     let stores = lock.shared().stores.borrow();
     assert_eq!((stores.first(), stores.last()), (Some(&0), Some(&0)));
-    // Word 0 cleared, the 245 others zeroed, the database's two, and the layout.
-    assert_eq!(stores.len(), 1 + 245 + 2 + 1);
+    // Word 0 cleared, the 248 others zeroed, the database's two, and the layout.
+    assert_eq!(stores.len(), 1 + 248 + 2 + 1);
 }
 
 #[test]
@@ -399,7 +399,7 @@ fn a_lease_is_three_words_and_then_its_bit() {
     assert_eq!(changed(&lock, |lock| assert_eq!(lock.lease(4, (1, 1)), None)), [0; 0]);
     assert_eq!(lock.leases().count(), 64);
     assert_eq!(lock.leases().last(), Some((63, 5, (163, 1))));
-    assert_eq!(all(&lock).len(), 53 + 3 * 64 + 1, "the entries, and the membership word after them");
+    assert_eq!(all(&lock).len(), 53 + 3 * 64 + 1 + 3, "the entries, the membership word, and D2c's three after them");
 }
 
 #[test]
@@ -413,4 +413,27 @@ fn the_membership_word_is_the_last_and_only_grows_by_one() {
     lock.shared().store(245, u64::MAX);
     lock.join_members();
     assert_eq!(lock.members(), 0);
+}
+
+/// Why the writer lock is held is word 246, and a mark of it bumps the wake word too; what the newest record carries is
+/// word 247; how many wait behind a vouch is word 248, and a mark says to wake them only while it is not zero.
+#[test]
+fn the_holder_what_was_carried_and_the_waiters_are_a_word_each() {
+    let lock = laid_out();
+    assert_eq!((lock.holder(), lock.carried(), lock.waiting()), (None, Seq::NONE, 0));
+    assert_eq!(changed(&lock, |lock| assert!(!lock.mark(Holder::Vouch), "nobody waits")), [WAKE, 246]);
+    assert_eq!((all(&lock)[246], lock.holder()), (1, Some(Holder::Vouch)));
+    assert_eq!(changed(&lock, |lock| assert!(!lock.mark(Holder::Other))), [WAKE, 246]);
+    assert_eq!((all(&lock)[246], lock.holder()), (2, Some(Holder::Other)));
+    assert_eq!(changed(&lock, |lock| lock.store_carried(Seq::new(3, 9))), [247]);
+    assert_eq!(lock.carried(), Seq::new(3, 9));
+    assert_eq!(changed(&lock, LockFile::begin_waiting), [248]);
+    lock.begin_waiting();
+    assert_eq!(lock.waiting(), 2);
+    assert!(lock.mark(Holder::Other), "two wait");
+    lock.end_waiting();
+    assert!(lock.mark(Holder::Vouch), "one waits");
+    assert_eq!(changed(&lock, LockFile::end_waiting), [248]);
+    assert!(!lock.mark(Holder::Other), "nobody waits");
+    assert_eq!(lock.waiting(), 0);
 }

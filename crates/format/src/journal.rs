@@ -181,6 +181,10 @@ pub enum Kind {
         /// The next segment's number.
         next: u64,
     },
+    /// What its header says is durable is: appended by a writer gone idle once every commit was durable and no record
+    /// yet said so, after the sync that made them so and not synced by it, so that a reader that writes nothing
+    /// takes the commits before it as synced (`docs/track.md`, D2c). It carries nothing but its header.
+    Vouch,
 }
 
 impl Kind {
@@ -191,6 +195,7 @@ impl Kind {
             Kind::Checkpoint { .. } => 3,
             Kind::Epoch { .. } => 4,
             Kind::Seal { .. } => 5,
+            Kind::Vouch => 6,
         }
     }
 
@@ -202,6 +207,7 @@ impl Kind {
             Kind::Checkpoint { .. } => CHECKPOINT,
             Kind::Epoch { .. } => 16,
             Kind::Seal { .. } => 8,
+            Kind::Vouch => 0,
         }
     }
 
@@ -212,7 +218,7 @@ impl Kind {
 
     fn write(&self, into: &mut [u8]) {
         match *self {
-            Kind::Part => {}
+            Kind::Part | Kind::Vouch => {}
             Kind::Commit { seq, content } => {
                 into[..8].copy_from_slice(&seq.to_bytes());
                 into[8..24].copy_from_slice(&content);
@@ -278,6 +284,7 @@ impl Kind {
                 Kind::Epoch { stands_on: seq(0), before: seq(8) }
             }
             5 => Kind::Seal { next: u64_at(need(8)?, 0) },
+            6 => Kind::Vouch,
             other => return Err(Malformed::RecordKind(other)),
         };
         let fixed = kind.fixed();
@@ -721,7 +728,7 @@ impl<'r> Record<'r> {
             Kind::Commit { seq, .. } => seq.epoch() == u32_at(bytes, 12),
             Kind::Checkpoint { seq, before, .. } => older(before, seq),
             Kind::Epoch { stands_on, before } => stands_on.epoch() < u32_at(bytes, 12) && older(before, stands_on),
-            Kind::Part | Kind::Seal { .. } => true,
+            Kind::Part | Kind::Seal { .. } | Kind::Vouch => true,
         };
         if !numbered {
             return Err(Malformed::Reserved);
@@ -1149,7 +1156,7 @@ mod tests {
 
     #[test]
     fn the_bytes_of_a_checkpoint_an_epoch_and_a_seal() {
-        let kinds: [(Kind, u8, &[u8]); 4] = [
+        let kinds: [(Kind, u8, &[u8]); 5] = [
             (
                 Kind::Checkpoint {
                     seq: Seq::new(1, 2),
@@ -1189,6 +1196,8 @@ mod tests {
                 &[2, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0],
             ),
             (Kind::Seal { next: 0x0102 }, 5, &[2, 1, 0, 0, 0, 0, 0, 0]),
+            // A vouch carries its header alone: the durable number is in it.
+            (Kind::Vouch, 6, &[]),
         ];
         for (kind, tag, bytes) in kinds {
             let mut into = [0x5A; 160];
@@ -1297,7 +1306,7 @@ mod tests {
         };
         assert_eq!(changed(&|_| ()), Ok(()));
         assert_eq!(changed(&|record| record[8] = 0), Err(Malformed::RecordKind(0)));
-        assert_eq!(changed(&|record| record[8] = 6), Err(Malformed::RecordKind(6)));
+        assert_eq!(changed(&|record| record[8] = 7), Err(Malformed::RecordKind(7)));
         for at in 9..12 {
             assert_eq!(changed(&|record| record[at] = 1), Err(Malformed::Reserved), "byte {at}");
         }
