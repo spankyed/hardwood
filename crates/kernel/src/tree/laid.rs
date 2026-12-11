@@ -191,18 +191,24 @@ impl Buffer {
     /// Its long keys whose rests lie where they lie, by key: where the rest begins in the key, and its spill.
     pub(super) fn kept(&self) -> BTreeMap<Bytes, (usize, Spill)> {
         let ends = self.leaf().prefix().len() + Limits::of(self.page.len()).key;
-        let long = (0..self.len()).filter_map(|nth| self.cell(nth).key.rest.map(|spill| (nth, spill)));
+        let long = (0..self.long_keyed()).filter_map(|nth| self.cell(nth).key.rest.map(|spill| (nth, spill)));
         long.filter(|(nth, _)| !self.rest_waits(*nth)).map(|(nth, spill)| (self.key(nth), (ends, spill))).collect()
     }
 
     /// The rests of its long keys that lie where they lie.
     pub(super) fn rests_lying(&self) -> impl Iterator<Item = Spill> + '_ {
-        (0..self.len()).filter(|nth| !self.rest_waits(*nth)).filter_map(|nth| self.cell(nth).key.rest)
+        (0..self.long_keyed()).filter(|nth| !self.rest_waits(*nth)).filter_map(|nth| self.cell(nth).key.rest)
     }
 
     /// Whether a key of it goes on elsewhere.
     pub(super) fn has_long_keys(&self) -> bool {
         !self.rests.is_empty()
+    }
+
+    /// How many of its cells to look through for a key that goes on elsewhere: none where it holds no rest, every
+    /// long key's rest being held ([`Buffer::names_what_it_holds`]), and so no cell is read (W18).
+    fn long_keyed(&self) -> usize {
+        if self.has_long_keys() { self.len() } else { 0 }
     }
 
     /// Whether the `nth` cell's key goes on elsewhere with a stand-in for where.
@@ -258,8 +264,12 @@ impl Buffer {
 
     /// The cells whose spills stand in, for a key's rest or a value held beside it, in order: each with the rest, if
     /// its key's stands in, and the value, if its value's does.
+    ///
+    /// A cell stands in only for a value held beside the leaf or a rest with no place yet, so where it holds neither
+    /// no cell is read (W18).
     pub(super) fn waiting(&self) -> impl Iterator<Item = (usize, Option<&[u8]>, Option<&Value>)> + '_ {
-        (0..self.len()).filter_map(|nth| {
+        let cells = if self.held.is_empty() && self.placing.is_empty() { 0 } else { self.len() };
+        (0..cells).filter_map(|nth| {
             let rest =
                 self.cell(nth).key.rest.filter(|_| self.rest_waits(nth)).map(|spill| &self.rests[&spill.hash][..]);
             let value = self.held(nth);
@@ -337,13 +347,25 @@ impl Buffer {
 
     /// Its values that are not in its cells, as a row holds each, in order: where one lies, or one held beside the
     /// stand-in its cell has. The rows it holds have these values and no others but in their cells.
+    ///
+    /// Each cell is read once, from the leaf opened once, and again only where its value does lie elsewhere (W18).
     pub(super) fn elsewhere(&self) -> impl Iterator<Item = Value> + '_ {
-        (0..self.len()).filter(|nth| self.cell(*nth).value.rest.is_some()).map(|nth| self.value(nth))
+        self.lying().map(|(nth, _)| self.value(nth))
     }
 
     /// What of its values lies in pages of its own: no stand-in.
     pub(super) fn spills(&self) -> impl Iterator<Item = Spill> + '_ {
-        (0..self.len()).filter(|nth| self.held(*nth).is_none()).filter_map(|nth| self.cell(nth).value.rest)
+        self.lying().filter(|(nth, _)| self.held(*nth).is_none()).map(|(_, spill)| spill)
+    }
+
+    /// Its cells whose values are not in them, each with the spill it has: every cell read once, the leaf opened
+    /// once for all of them.
+    fn lying(&self) -> impl Iterator<Item = (usize, Spill)> + '_ {
+        let leaf = self.leaf();
+        (0..leaf.len()).filter_map(move |nth| {
+            self.reads.one();
+            leaf.cell(nth).expect("its cells are cells").value.rest.map(|spill| (nth, spill))
+        })
     }
 
     /// How many bytes of a page it takes, as [`weight`] has a leaf of rows take: all of it but the room between its
