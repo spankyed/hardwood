@@ -1039,6 +1039,41 @@ code.
     list dropped, 53 ns a row at the least and 56 at the median, where the copies alone are 35 and 38: beside
     LMDB about **5.7 ms against 5.2, 1.1 of LMDB's**, from 6.50. Both are from the changes tried on a copy
     first.
+  - **Built** on `kernel/a-walk-s-leaf-in-the-reader-s-bytes`, over R15. `Db::walk_in_parts` is tried at a leaf
+    by a tree told to read leaves in parts, where the leaf is held to its structure and is not kept: the page
+    is copied whole into the bytes a get by parts uses, what it begins with is held to its parent as there, and
+    the leaf is walked from them. Unlike a get's, a walk's leaf read so is read so again the next time: nothing
+    is kept for a walk. `walk_leaf` gives a row that lies whole in its leaf to the closure as it is, and
+    `row_elsewhere`, which is not inlined, reads a key or a value that goes on in pages of its own.
+    design.md's Reads and a Decisions row say it.
+  - **Read, the count.** `crates/kernel/tests/by_parts.rs`: a tree of 676 pages walked a second time by a
+    reader that holds its commit reads 8 pages to be kept, then none, where it read 676, and copies each leaf it
+    does not keep whole and once; a first walk reads every page whole, to be summed and held; a get's leaf kept
+    before a walk of every leaf is kept after it; a walk stopped after three rows is given no fourth and copies
+    one leaf or two; the hold's own tree walks as it did; a leaf's page replaced, or a cell that says it goes
+    past the page, is refused to a walk as to a get. `crates/measure/tests/walks.rs`: a walk of 100,000 rows,
+    some four hundred leaves where a reader keeps 256, asks the allocator once where it asked once a leaf, and
+    1,000 gets from leaf to leaf of that tree ask for nothing. 14 mutants planted by hand, each caught, the
+    last by a case added for it: each of the three gates left out, the header not held or the leaf passed
+    over, the reader's bytes not put back or not made a page long, no leaf walked so, a walk stopped going on,
+    and five of the row given as it is and of the one that goes on elsewhere.
+  - **The time, against what was written** (R16 over the seven read pieces merged in a copy never pushed, load
+    6 to 10). A row by closure **10.8 ns at the least of rounds**, 11.1 at the median, where 10.7 was written
+    and 14.2 was read before. Beside LMDB, 200 rounds: a scan copied out **6.16 ms against 5.22, 1.18 of
+    LMDB's**, where 5.7 ms was written and 6.50 was read before; a get inside a snapshot 1.4 µs against 1.4
+    (0.98), with its own snapshot 1.6 against 2.4 (0.65), a count 13.2 µs against 987.
+  - **Why the scan's time missed.** The row by closure is as written. The scan copied out was written from the
+    door timed alone, 56 ns a row at the median, and set against LMDB's time in the measuring program, where
+    the two take turns and each reads some 5 ns a row more than alone. Timed in one program in turns, the least
+    of rounds and the median: the door 53.5 and 56.4 ns a row, LMDB 44.8 and 47.7. So the door is 8.7 ns a row
+    over LMDB's in both places, and the error was setting a time taken alone beside one taken in turns.
+  - **What is left of a scan's row**, from the two timed in one program: 8.7 ns copied out, of which the walk
+    is 2.2 (10.8 against the cursor's 8.6 there). Of the other 6.5, which is the same two copies and the same
+    list on both: 3.3 is read on the copies alone, where a key copied right after its last eight bytes were
+    written waits for that write, and a key copied where it has lain does not; the door writes each key's end
+    into the bytes the key is given from, and LMDB gives a key where it lies in the map. Some 3 ns is not
+    found. What would take the 3.3 away is a scan that builds each row's key from the leaf's prefix and the
+    cell's part, and never from bytes it has just written: R17.
 
 ## The checkpoint
 
