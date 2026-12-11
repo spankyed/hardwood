@@ -1074,6 +1074,20 @@ code.
     into the bytes the key is given from, and LMDB gives a key where it lies in the map. Some 3 ns is not
     found. What would take the 3.3 away is a scan that builds each row's key from the leaf's prefix and the
     cell's part, and never from bytes it has just written: R17.
+- **R17.** A cell that lies whole in its leaf read as its key's part and its value. The 3.3 ns R16's record
+  laid to a key copied after a write was wrong: timed again with the write as the compiler makes it for a
+  length known, the copies alone read the same with it and without, and the 3.3 was the cost of the call that
+  copies eight bytes, which the walk already pays. What the door's scan paid over LMDB's was found in the
+  walk's own instructions, sampled while the scan copies rows out: 14 ns a row where a row by closure is 10.8
+  in all, at the place where the cell `Leaf::cell` answers is put together. A cell is two parts, each with
+  what it has here and where the rest lies if it goes on elsewhere, a hundred bytes, and R16's walk still
+  builds it on the stack every row to hand it to the reader of a row that goes on elsewhere, reading back with
+  loads wider than the writes that made it, which wait.
+  - **Written before it was built:** no count moves: the same bytes of a leaf are read and the same checks
+    made. A row by closure **6.7 ns at the least of rounds, from 10.8**, where LMDB's cursor steps in 8.6 in
+    the same program; a scan copied out 43.4 ns a row at the least and 48.2 at the median, where LMDB's reads
+    45.8 and 50.7 in turns with it: beside LMDB in the measuring program **about 5.2 ms against 5.2**, from
+    6.16. All from the change tried on a copy first, both timed in one program in turns this time.
 
 ## The checkpoint
 
