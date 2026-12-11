@@ -451,6 +451,28 @@ on the stack every row and read back with loads wider than the writes that made 
 copies rows out, that place was 14 ns a row. R17 reads a row that lies whole as its key's part and its value and
 puts no cell together.
 
+**E4, keys asked for together in one descent, built and read.** On `kernel/keys-in-one-descent`, over R17:
+`snap.get_many_with(tree, keys, |nth, value| ..)` answers keys given in order by going down the tree once. A
+row LMDB has no like of but as many gets, which is what it is read beside; a cursor set to each key in turn has
+not been timed. A tree of a million rows, load 15 to 40, each of the three given keys of its own every round,
+the least of rounds and the median, a key:
+
+| Row | Before, as many gets | Predicted | Read | Of a get | Of LMDB's gets |
+| --- | --- | --- | --- | --- | --- |
+| Pages gone into, the keys of one leaf | 3 a key | 3 for them all | **3** | | LMDB searches 3 a key |
+| Cells looked at, the 37 keys of one leaf of the test's tree | 165 | 1 a key | **1 a key**, and two more for the leaf's one long key | | |
+| Cells looked at, keys not there between them | as many as a search | 1 a key | 2 or 3 a key: **missed** | | |
+| 450 keys spread over the tree | 918 ns, 1,010 at the median | 0.8 of a get | **740 ns**, 845 | **0.81** | 0.69 |
+| 150 keys one after another, each searched for in its leaf | 452 ns, 500 | under 0.2 of a get | 126 ns, 150: **missed** | 0.28 | 0.43 |
+| 150 keys one after another, each looked for from where the last was | 126 ns | 45 ns | **23 ns**, 40 | **0.05** | 0.08 |
+
+**Why the neighbours missed first.** A key under a page with others was searched for in its leaf from the
+leaf's first cell, eight looks of 243 and each a cell read and held to its limits; a get of it does the same
+looks, so going down once took away the two pages above and no more. Looked for from where the last key was, a
+key that is the next cell costs one look. **Why keys that are not there missed:** the cell such a key would have
+been at is before the key after it, which goes one cell on, so the look at it is followed by one two on and one
+between.
+
 ### Which rows are where
 
 - **At the floor, with a count test holding it:** none yet on master. #369 brings a get to its leaf alone, and
@@ -459,6 +481,9 @@ puts no cell together.
   alone (0.51) and from four processes (0.20), a count (0.09), a reply by append (0.18 of LMDB's flush).
 - **Under LMDB's with the read pieces not yet merged:** a get with a snapshot of its own (0.64, from 1.47), a
   count (0.01, R8), a scan (0.95 with R17, from 3.2): each with its counts at the design's best and asserted.
+- **A row LMDB has no like of, under as many of its gets:** keys asked for together (E4), 0.69 of LMDB's gets for
+  keys spread over a tree and 0.08 for keys one after another, its pages gone into and its cells looked at
+  asserted. Not merged.
 - **At LMDB's with the read pieces not yet merged, and no margin:** a get inside a snapshot, 0.99, 0.98, 1.00
   and 1.06 in four runs, from 1.58. Its count is at the design's best with R13, 396 bytes of its leaf copied
   where the leaf is not kept. `speed.reads-no-slower` holds or does not by the run on this row alone.
