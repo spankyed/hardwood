@@ -1134,9 +1134,10 @@ impl<F: File> Db<F> {
         write.spilled.iter().filter(|page| !live.contains(page)).for_each(|page| self.space.give((*page, 1)));
         unnamed(write, size).into_iter().for_each(|extent| self.space.give(extent));
         self.dropped.extend(dropped.into_iter().map(|(child, level)| (number, child, level)));
-        // What is read of what was dropped waits under the commit that dropped it, which may be one nothing holds.
+        // What is read of what was dropped waits under the commit that dropped it, which may be one nothing holds. It is
+        // freed once this commit is made, and not before: what was dropped is still dropped if this commit is refused,
+        // to be read again by the next, and a page of it this commit took and wrote over would be read as damage.
         self.walk_dropped();
-        self.reclaim_before(newest);
         #[cfg(debug_assertions)]
         let (its, after) = (runs_of(pages.keys()), pages.keys().next_back().map(|page| page + 1));
         let written = self.write_space(write.seq, number, &mut pages).and_then(|(spill, said)| {
@@ -1169,6 +1170,8 @@ impl<F: File> Db<F> {
             }
         };
         self.commits.push(Commit { seq: write.seq, catalog, height, space: Some(written) });
+        // What it read of what was dropped and nothing holds is free now, for the next commit to take.
+        self.reclaim_before(newest);
         Ok(self.newest())
     }
 
