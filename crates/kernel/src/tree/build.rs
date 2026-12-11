@@ -350,6 +350,9 @@ impl<F: File> Db<F> {
             left.dropped.push((*child, level));
             return Ok(());
         }
+        // A guard, which no case reaches: within a write a page number of the commit before names one version, the
+        // write's own pages are not noted, and what was noted building is cleared where a write begins. Matched on the
+        // whole child all the same, so that a note can never stand for another version of its page.
         let found = noted.get(&page).or_else(|| self.noted_building.get(&page)).filter(|(named, _)| named == child);
         let (spills, children) = match found.cloned() {
             Some((_, parts)) => {

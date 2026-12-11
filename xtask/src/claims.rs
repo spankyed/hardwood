@@ -541,8 +541,9 @@ const CLAIMS: &[Claim] = &[
          written, the sums taken, the rows hashed and the free extents looked at are each bounded by the pages and \
          the rows its commits changed, a tree dropped or a range deleted changing every row in it, with the tree's \
          height where a path is walked, and the space's chain whole once, whatever the file's size, the free extents it holds, the pages that wait and the rows left alone. A \
-         commit's own are so bounded, the chain whole aside, but for one that begins the space's chain again, which \
-         writes it whole and finds it whole in each of a few rounds.",
+         commit's own are so bounded, the chain whole aside, but for what it frees of what commits before it stopped \
+         using, and for one that begins the space's chain again, which writes it whole and finds it whole in each of a \
+         few rounds.",
         &[by(5, Sim)],
     ),
     claim(
