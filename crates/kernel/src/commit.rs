@@ -2005,8 +2005,13 @@ impl<S: System> Hold<S> {
         // that one's store, and what it kept is dropped with it.
         let before = self.left.borrow_mut().take().filter(|left| left.attached == self.attached);
         let db = match before {
-            // The tree of the very commit this slot holds: it is this snapshot's, whole, and nothing is read for it.
-            Some(Left { of: Some(of), db, .. }) if of == held => Ok((db, held)),
+            // The tree of the very commit this slot holds, where that is still the committed number now that the
+            // slot holds it: it is this snapshot's, whole, and nothing is read for it. The number is looked at again
+            // because a slot does not keep the commit it holds whole by holding it: a commit published between the
+            // reader's load of the number and its slot's holding it was looked for by no writer, and the next may
+            // use again what that one freed. With the number unchanged once the slot holds it, every commit after
+            // is published after, and its writer's look finds the slot.
+            Some(Left { of: Some(of), db, .. }) if of == held && self.lock.committed() == held => Ok((db, held)),
             // A tree of another commit: its pages are kept, and this commit's root is read from the file.
             Some(Left { mut db, .. }) => db.follow_root_to_read(held, root).map(|seq| (db, seq)),
             None => {
