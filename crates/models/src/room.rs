@@ -28,7 +28,7 @@
 
 use crate::explore::{Parted, Whole};
 
-/// The rules, one field each. [`Protocol::DESIGN`] is both.
+/// The rules, one field each. [`Protocol::DESIGN`] is all three.
 #[derive(Clone, Copy, Debug)]
 pub struct Protocol {
     /// A taker that finds the count of takes moved since its own asks the system the length.
@@ -36,12 +36,18 @@ pub struct Protocol {
     /// A taker stores its take in the count as it looks at it, before it changes the length. Without it, it looks
     /// and asks as the rule says, and stores the count only before it lets the lock go.
     pub marks_before_it_changes_the_length: bool,
+    /// The lock file is laid out again, its words zero, only where nobody lives (design.md, Group sync; #400). Without
+    /// it, it may be laid out where any process is dead.
+    pub laid_out_only_where_nobody_lives: bool,
 }
 
 impl Protocol {
-    /// Both.
-    pub const DESIGN: Protocol =
-        Protocol { asks_where_another_took_the_lock: true, marks_before_it_changes_the_length: true };
+    /// All three.
+    pub const DESIGN: Protocol = Protocol {
+        asks_where_another_took_the_lock: true,
+        marks_before_it_changes_the_length: true,
+        laid_out_only_where_nobody_lives: true,
+    };
 }
 
 /// How many processes there are.
@@ -142,7 +148,7 @@ pub enum Action {
     Die(usize),
     /// A process starts in a dead one's place.
     Start(usize),
-    /// Nobody lives, and the lock file is laid out again.
+    /// The lock file is laid out again: where nobody lives, by the rule.
     LayOut,
 }
 
@@ -198,7 +204,10 @@ impl Parted for Room {
                 actions.push(Action::Die(at));
             }
         }
-        if system.processes.iter().all(|process| !process.alive) && system.count != 0 {
+        let nobody = system.processes.iter().all(|process| !process.alive);
+        let somebody_dead = system.processes.iter().any(|process| !process.alive);
+        let may = if self.protocol.laid_out_only_where_nobody_lives { nobody } else { somebody_dead };
+        if may && system.count != 0 {
             actions.push(Action::LayOut);
         }
         actions
@@ -345,6 +354,20 @@ mod tests {
         let Finding::Broken { property, trace } = &report.finding else { panic!("{report}") };
         eprintln!(
             "room: broken without asking, {property}, in {} steps\n{}",
+            trace.steps.len(),
+            trace.steps.iter().map(|(action, _)| format!("{action:?}")).collect::<Vec<_>>().join(", ")
+        );
+    }
+
+    /// A lay-out while a process lives sets the count back to a number its own take left there, and the count says
+    /// nobody has taken the lock since though another has.
+    #[test]
+    fn a_lay_out_while_a_process_lives_is_taken_for_nobody_having_held_the_lock() {
+        let protocol = Protocol { laid_out_only_where_nobody_lives: false, ..Protocol::DESIGN };
+        let report = safety(&Room { protocol, ..RUN }).run();
+        let Finding::Broken { property, trace } = &report.finding else { panic!("{report}") };
+        eprintln!(
+            "room: broken laying out while one lives, {property}, in {} steps\n{}",
             trace.steps.len(),
             trace.steps.iter().map(|(action, _)| format!("{action:?}")).collect::<Vec<_>>().join(", ")
         );
