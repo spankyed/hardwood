@@ -37,7 +37,13 @@ whoever writes this up.
   never comes; weighing those places made the join where the cut was only where the two meet, and wrote the page
   before again as it was. `what_joins_made_of_the_second_of_two_is_not_weighed` built it by hand: two leaves of the
   tree written where one was, red first, and one after. The two others, which keep a place at a node's start or end
-  among where its pages begin, change only what the assert after the joining holds, which holds.
+  among where its pages begin, change only what the assert after the joining holds, which holds. And the reviewer, on #391,
+  found where parts met kept as places, counted in rows or written entries: settling what a join of branches puts
+  side by side may join an entry to the one before it and take it away, and a place counted after it is then
+  another entry's, which the weighing of the next join and the check after the joining read. They are kept by the
+  key of the row or entry after each now, found when weighed; a key settling took away is gone, its two sides one.
+  `a_tree_that_only_shrinks_is_no_larger_than_by_the_old_rule` meets it, and now says so. No decision is known to
+  have gone wrong by the places; looking for the newest entry first takes away a search over all of them per join.
 - **2026-12-11, the kernel's writer. A follower's space was not as its commit said it.** W7's note had a follower
   that stopped at a page of its own commit holding the space as that commit said it, with nothing changed since
   under the writer lock. The lease tests found otherwise at once: the follower had freed (414, 2) itself, a release

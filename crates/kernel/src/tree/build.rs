@@ -965,11 +965,18 @@ impl<F: File> Db<F> {
                 self.settle(child, level - 1, wide, last && at + 1 == count)?;
             }
         }
-        // Each node made by joins, by where it begins, and where what was joined into it met, in rows or written
-        // entries from its start: weighed by each join after, and looked at once the joining is done.
+        // Each node made by joins, by where it begins, and where what was joined into it met, each by the key of the
+        // row or written entry after it, or none at its end: weighed by each join after, and looked at once the joining
+        // is done. By keys and not by places, since settling what a join of branches put side by side may join an entry
+        // to the one before it and take it away (the reviewer, on #391): a place counted after it would then be another
+        // entry's, and a key that went had its two sides joined, which met nowhere any longer.
         // Whether its first part was passed over weighing nothing, a page unread or a node that held nothing, or small
         // with its join left alone, is kept with it.
-        let mut joined_at: Vec<(Bytes, Vec<usize>, bool)> = Vec::new();
+        let mut joined_at: Vec<(Bytes, Vec<Option<Bytes>>, bool)> = Vec::new();
+        // The newest is the one asked for nearly always, so it is looked at first.
+        let find = |joined_at: &[(Bytes, Vec<Option<Bytes>>, bool)], key: &Bytes| {
+            joined_at.iter().rposition(|(begins, ..)| begins == key)
+        };
         // The small nodes whose join was left alone, in a build with checks.
         let mut left_alone: Vec<Bytes> = Vec::new();
         let mut at = 0;
@@ -997,9 +1004,9 @@ impl<F: File> Db<F> {
             // Where what the first was made of met, if joins made it, and where the two meet: the pages read are given
             // back only by a cut at all of them. What joins made of the second is not weighed: the second is small, so
             // what follows where the two meet is one page of the cut, and a cut at where its parts met never comes.
-            let into_met = joined_at.iter().find(|(begins, ..)| begins == fences.0).map(|(_, met, _)| met.as_slice());
+            let into_met = find(&joined_at, fences.0).map(|at| places(&both[0], &joined_at[at].1)).unwrap_or_default();
             let before = held(&both[0]);
-            let met = pages_met(into_met.unwrap_or_default().iter().copied().chain([before]), before + held(&both[1]));
+            let met = pages_met(into_met.into_iter().chain([before]), before + held(&both[1]));
             // Two that end the tree are cut filling the first, and are two only where the first is small: then
             // the even cut and the filling one both cut past where they meet, or neither cuts, so which the two
             // are weighed by does not change whether they are joined.
@@ -1026,9 +1033,9 @@ impl<F: File> Db<F> {
             let begins = entries[into].0.clone();
             // Kept in every build: whether the next join gives back the pages read is weighed by it.
             {
-                let met = held(&entries[into].1);
-                // What was met in the one joined from, if joins made it, is met further along now.
-                let later = joined_at.iter().position(|(key, ..)| *key == separator).map(|at| joined_at.remove(at));
+                let met = first_key(&joined, &separator);
+                // What was met in the one joined from, if joins made it, is met further along now, at the same keys.
+                let later = find(&joined_at, &separator).map(|at| joined_at.remove(at));
                 // Joins go from the first entry on, so one made by joins is joined to the one before only if its
                 // first part was passed over weighing nothing, or small with its join left alone: one small would
                 // otherwise have been joined to the one before first, and one in memory and not small would have
@@ -1038,7 +1045,7 @@ impl<F: File> Db<F> {
                     "what joins made is joined to the one before only when its first part was passed over unweighed or \
                      left alone"
                 );
-                let (mut boundaries, unweighed) = match joined_at.iter().position(|(key, ..)| *key == begins) {
+                let (mut boundaries, unweighed) = match find(&joined_at, &begins) {
                     Some(at) => {
                         let (_, boundaries, first) = joined_at.remove(at);
                         (boundaries, first)
@@ -1046,7 +1053,7 @@ impl<F: File> Db<F> {
                     None => (Vec::new(), unweighed),
                 };
                 boundaries.push(met);
-                boundaries.extend(later.into_iter().flat_map(|(_, met, _)| met).map(|at| met + at));
+                boundaries.extend(later.into_iter().flat_map(|(_, met, _)| met));
                 joined_at.push((begins.clone(), boundaries, unweighed));
             }
             // The two together cover keys neither covered alone, and with them whatever the other's interval said of
@@ -1097,7 +1104,9 @@ impl<F: File> Db<F> {
         for (begins, met, _) in &joined_at {
             let Some(at) = entries.iter().position(|(key, _)| key == begins) else { continue };
             let ends = last && at + 1 == entries.len();
-            let pages = pages_met(met.iter().copied(), held(&entries[at].1));
+            let places = places(&entries[at].1, met);
+            self.met_settled_away += (met.len() - places.len()) as u64;
+            let pages = pages_met(places.into_iter(), held(&entries[at].1));
             let cut_back =
                 !pages.is_empty() && self.cut_at(&entries[at].1, begins, wide, ends).is_some_and(|cut| cut == pages);
             self.joins_of_more += u64::from(met.len() > 1);
@@ -1493,6 +1502,46 @@ fn held(node: &Node) -> usize {
         Node::Branch(under, _) => written(under).count(),
         Node::Page(_) => 0,
     }
+}
+
+/// The key of the first row of a node joined to the one before it, or of its first entry that is written, as the
+/// join gives it: a branch's first entry takes `separator`, the one its parent had for it. None if it holds nothing.
+fn first_key(node: &Node, separator: &Bytes) -> Option<Bytes> {
+    match node {
+        Node::Leaf(rows, _) => rows.first().map(|(key, _)| key.clone()),
+        Node::Laid(laid, _) => laid.keys().into_iter().next(),
+        Node::Branch(entries, _) => match entries.first() {
+            Some((_, child)) if !holds_nothing(child) => Some(separator.clone()),
+            _ => written(entries).next().map(|(key, _)| key.clone()),
+        },
+        Node::Page(_) => None,
+    }
+}
+
+/// Where in a node in memory each of `keys` is, in rows or written entries from its start, as [`held`] counts them:
+/// none is its end. A key the node no longer has is left out: an entry settling joined to the one before it.
+fn places(node: &Node, keys: &[Option<Bytes>]) -> Vec<usize> {
+    let laid = match node {
+        Node::Laid(laid, _) => laid.keys(),
+        _ => Vec::new(),
+    };
+    let have: Vec<&[u8]> = match node {
+        Node::Leaf(rows, _) => rows.iter().map(|(key, _)| key.as_slice()).collect(),
+        Node::Laid(..) => laid.iter().map(Vec::as_slice).collect(),
+        Node::Branch(entries, _) => written(entries).map(|(key, _)| key.as_slice()).collect(),
+        Node::Page(_) => Vec::new(),
+    };
+    let found = keys.iter().filter_map(|key| match key {
+        None => Some(have.len()),
+        Some(key) => have.binary_search(&key.as_slice()).ok(),
+    });
+    let found: Vec<usize> = found.collect();
+    // Only a join of branches settles what it put side by side, so only a branch loses a key.
+    debug_assert!(
+        matches!(node, Node::Branch(..)) || found.len() == keys.len(),
+        "a leaf joins made lost a row where its parts met"
+    );
+    found
 }
 
 /// Where the pages read of a node joins made began, after the first, of the places what was joined into it met, the

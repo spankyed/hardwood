@@ -345,8 +345,13 @@ fn a_tree_is_no_larger_than_by_the_old_rule() {
 /// A tree that only shrinks: every second key of one of 30,000 rows deleted, a hundred to a commit. Its height and
 /// its pages, against the old rule's, are said, and held to no higher and at most two pages in a hundred more: what
 /// is left alone is two pages that are already as full as the cut makes them.
+///
+/// Here settling what a join of branches put side by side joins an entry to the one before it where the two met, at
+/// least once: what joins made says where its parts met by keys, so the one taken away is gone from them, and a place
+/// counted after it is not read as another entry's (the reviewer, on #391, found the places kept by count).
 #[test]
 fn a_tree_that_only_shrinks_is_no_larger_than_by_the_old_rule() {
+    let mut settled_away = 0;
     for key_len in [16, 64] {
         let mut dbs = [false, true].map(|as_before| made(30_000, SHARING_ONE(key_len), as_before));
         for from in (0..30_000).step_by(200) {
@@ -369,7 +374,9 @@ fn a_tree_that_only_shrinks_is_no_larger_than_by_the_old_rule() {
         );
         assert!(now.len() <= before.len(), "keys of {key_len}: higher than by the old rule");
         assert!(pages(&now) * 100 <= pages(&before) * 102, "keys of {key_len}: more pages than by the old rule");
+        settled_away += dbs[0].met_settled_away();
     }
+    assert!(settled_away > 0, "a place where joins met is settled away: the case is met");
 }
 
 /// A join of a page emptied and a small one after it, then of the two to the page before, which was not read: the
