@@ -292,6 +292,12 @@ fn a_range_with_one_end_is_counted_from_one_page_at_each_level() {
     };
     // What a read of nothing under the root reads: the catalog, and the root.
     let (_, least) = read(db, &(Bound::Unbounded, Bound::Excluded(Vec::new())), false);
+    // The row past the last is none by what the catalog says of the tree, and the root is not read for it.
+    db.forget();
+    let before = db.store().pages_read();
+    assert_eq!(db.select(At::Newest, b"t", keys.len() as u64).expect("it is selected"), None);
+    let pages = db.store().pages_read() - before;
+    assert_eq!(pages + 1, least, "{pages} pages read for the row past the last, {least} for a range of nothing");
     // The bounds a range from which on, and a range up to which, was counted without a leaf: where a leaf begins.
     let (mut most, mut whole, mut from, mut up_to) = (0, 0, Vec::new(), Vec::new());
     for (nth, bound) in every_bound().into_iter().enumerate() {
