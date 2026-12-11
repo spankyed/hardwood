@@ -74,13 +74,32 @@ pub struct Handle {
     known: AtomicU64,
     /// Whether a sync puts what was written on the medium: not in a directory opened without ([`Directory::without_sync`]).
     syncs: bool,
+    /// How many times it has asked the system the file's length, in a build with checks: [`Handle::asked`].
+    #[cfg(debug_assertions)]
+    asked: AtomicU64,
 }
 
 impl Handle {
     fn of(file: File, map: bool, syncs: bool) -> Handle {
         let map = if map { mapped::Mapped::of(&file) } else { None };
         let known = AtomicU64::new(file.metadata().map_or(0, |metadata| metadata.len()));
-        Handle { file, map, known, syncs }
+        Handle {
+            file,
+            map,
+            known,
+            syncs,
+            #[cfg(debug_assertions)]
+            asked: AtomicU64::new(0),
+        }
+    }
+
+    /// How many times it has asked the system how long the file is since it was opened: a write within what it knows
+    /// asks nothing.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn asked(&self) -> u64 {
+        self.asked.load(Ordering::Relaxed)
     }
 
     /// The bytes at `at` read through the map, if it covers them: answered as `pread` answers, but that a read past
@@ -93,7 +112,6 @@ impl Handle {
         }
         // Past what was last seen, or a fault: the length asked again, and the read answered by it.
         let file = system::File::len(self);
-        self.known.store(file, Ordering::Release);
         if let Some(past) = Fault::past_the_end(at, into.len(), file) {
             return Some(Err(past));
         }
@@ -102,8 +120,13 @@ impl Handle {
 }
 
 impl system::File for Handle {
+    /// Asked of the system, and kept as what this open knows.
     fn len(&self) -> u64 {
-        self.file.metadata().map_or(0, |metadata| metadata.len())
+        #[cfg(debug_assertions)]
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        let len = self.file.metadata().map_or(0, |metadata| metadata.len());
+        self.known.store(len, Ordering::Release);
+        len
     }
 
     /// By the processor's own instruction where it has one ([`crc32c`]).
@@ -129,8 +152,11 @@ impl system::File for Handle {
         }
     }
 
+    /// Within what this open knows of the length, without asking it ([`system::File::write`]); past it, asked again,
+    /// since another open may have grown the file.
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
-        if let Some(past) = Fault::past_the_end(at, bytes.len(), self.len()) {
+        let within = at.checked_add(bytes.len() as u64).is_some_and(|end| end <= self.known.load(Ordering::Acquire));
+        if !within && let Some(past) = Fault::past_the_end(at, bytes.len(), self.len()) {
             return Err(past);
         }
         os::write_at(&self.file, bytes, at).map_err(|error| fault(&error))
