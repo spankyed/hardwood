@@ -194,6 +194,8 @@ pub struct Store<F: File> {
     poisoned: AtomicBool,
     /// How many pages have been copied out of the file: a read that found the page kept in memory is not one.
     read: AtomicU64,
+    /// How many bytes have been copied out of the file, in whole pages and in parts of them.
+    bytes: AtomicU64,
     /// How many pages have been held to their structure: a read that found it held already is not one.
     held: AtomicU64,
     /// Whether the store is kept quiet: [`Store::quiet`].
@@ -328,6 +330,7 @@ impl<F: File> Store<F> {
             reading: false,
             poisoned: AtomicBool::new(false),
             read: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
             held: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             quiet: Arc::new(AtomicBool::new(false)),
@@ -528,6 +531,7 @@ impl<F: File> Store<F> {
             copied => copied?,
         }
         self.read.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let bytes: Rc<[u8]> = bytes.into();
         if expected.is_none_or(|expected| self.belief(number) != expected) {
             if let Err(why) = page::check_by(&bytes, |before, input| self.file.crc32c(before, input)) {
@@ -553,6 +557,13 @@ impl<F: File> Store<F> {
     #[must_use]
     pub fn pages_read(&self) -> u64 {
         self.read.load(Ordering::Relaxed)
+    }
+
+    /// How many bytes have been copied out of the file since the store was opened, in whole pages
+    /// ([`Store::page`]) and in parts of them ([`Store::part`]): what a read brings into memory to answer.
+    #[must_use]
+    pub fn bytes_copied(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
     }
 
     /// How many times a page has been held to its structure since the store was opened
