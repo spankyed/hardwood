@@ -1326,7 +1326,7 @@ The door's time in the reply appended to, sampled for 40 seconds (23,684 samples
 | --- | --- | --- |
 | The commit | 63% | |
 | of which the tree's build and write | 40% | `Builder::commit`: every changed leaf written out and its branches |
-| of which `File::sync_all` | **17%** | Real syncs, in a row that asks for none: 9% under `checkpoint`, the rest under paths of under 3% each |
+| of which `File::sync_all` | **17%** | Real syncs, in a row that asks for none: 14.8% under `Hold::checkpoint_if`, in three syncs, and 2.1% making a journal segment |
 | The puts | 24% | `Db::put`, `change_with` |
 | The gets | 11% | Most of it the value copied out for the caller |
 
@@ -1334,7 +1334,7 @@ And by the function the time is in, whatever called it:
 
 | Function | Of the door's time | Called from |
 | --- | --- | --- |
-| `fcntl` under `File::sync_all` | 17% | A checkpoint's sync of the data file, and others |
+| `fcntl` under `File::sync_all` | 17% | By caller, of 3,992 samples: `Store::sync` under `checkpoint_if` 2,091 (8.8%), the data file; `Hold::synced` under `checkpoint_if` 949 (4.0%); `Journal::sync` under `checkpoint_if`'s `under_the_sync_lock` 461 (1.9%); `journal::make` under `Journal::ready` 491 (2.1%), a new segment's sync and its directory's |
 | `Leaf::lies` | **12%** | `Changing::new`, twice a change: once inside `Leaf::laid` and once for where the last cell begins; and `Leaf::room` under `Buffer::weight` |
 | `Buffer::cell` with the `Leaf::open` under it | 6% | `write_out`, and the walks of a laid leaf's cells |
 | `pwrite` | 2% | The pages out |
@@ -1348,16 +1348,22 @@ And by the function the time is in, whatever called it:
   which keeps it laid, so the walk can be made once a leaf and where the lowest cell begins kept beside it.
   **Written before it is built:** `Leaf::lies` from 12% of the door's time in this row to under 1%; a flush of
   the reply appended to 62 ms to under 56, at this shape, with nothing else changed.
-- **W16. A row that asks for no sync pays for syncs.** 17% of the door's time in the unsynced reply is
-  `F_FULLFSYNC`. The door syncs the data file at a checkpoint whether or not anyone waits for a commit, where
-  LMDB opened `MDB_NOSYNC` never syncs. That the door does it is the design: one meaning of durable, and a journal
-  cut only behind a synced data file. What is not decided is how often: how much journal a checkpoint waits for.
-  This reading has no count of checkpoints a flush; that count is the next thing read, and with it what a
-  checkpoint at twice the journal would cost in journal kept. On a virtual machine whose disk is its host's to
-  flush the share is not this one, and the runner's rows carry it.
+- **W16. A row that asks for no sync pays for a checkpoint's three syncs.** 14.8% of the door's time in the
+  unsynced reply is under `Hold::checkpoint_if`: the data file synced (8.8%), and two syncs of the journal, one
+  by `Hold::synced` (4.0%) and one by `Journal::sync` under the sync lock (1.9%). The door syncs at a checkpoint
+  whether or not anyone waits for a commit, where LMDB opened `MDB_NOSYNC` never syncs. That the door does it is
+  the design: one meaning of durable, and a journal cut only behind a synced data file. What is not decided is
+  how often, how much journal a checkpoint waits for (the larger of `BACKPRESSURE` and a quarter of the data
+  file, `Hold::wants_checkpoint`), and whether a checkpoint needs both of its syncs of the journal. This reading
+  has no count of checkpoints a flush; that count is the next thing read. A checkpoint at twice the journal
+  would at best halve the 14.8%. On a virtual machine whose disk is its host's to flush the share is not this
+  one, and the runner's rows carry it.
+- **The other 2.1% of syncs is a journal segment made** (`journal::make` under `Journal::ready`): the new
+  segment synced, and its directory. A reply appended to fills segments quickly, its text and its index values
+  being journaled at every flush. It has no piece yet: how large a segment is decides how often.
 
-In the order, both go ahead of W13 and W14 for the reply rows: W15 is 12% and code alone; W16 is 17% and a
-decision of the design before it is code.
+In the order, both go ahead of W13 and W14 for the reply rows: W16 is 14.8% and a decision of the design before
+it is code; W15 is 12% and code alone, so it is built first.
 
 ### W14. A branch written again gathers its children once
 
