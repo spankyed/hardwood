@@ -32,8 +32,9 @@ use std::ops::Bound;
 use std::rc::Rc;
 
 use hardwood_checks::Drawn;
+use hardwood_format::page;
 use hardwood_kernel::system::{Fault, File};
-use hardwood_kernel::tree::Db;
+use hardwood_kernel::tree::{Costs, Db};
 use hardwood_sim::Sim;
 
 const WHICH: [u8; 16] = *b"by what changed!";
@@ -45,6 +46,8 @@ const COMMITS: u64 = 120;
 struct Asked {
     written: u64,
     summed: u64,
+    /// Of the pages written, the space chain's: those of kind `Space`.
+    chain: u64,
 }
 
 /// The data file, what it is asked counted.
@@ -72,7 +75,12 @@ impl File for Counted {
     }
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
         if at.is_multiple_of(PAGE as u64) && bytes.len().is_multiple_of(PAGE) {
-            self.asked.borrow_mut().written += (bytes.len() / PAGE) as u64;
+            let mut asked = self.asked.borrow_mut();
+            asked.written += (bytes.len() / PAGE) as u64;
+            asked.chain += bytes
+                .chunks(PAGE)
+                .filter(|page| page::Header::read(page).is_ok_and(|header| header.kind == page::Kind::Space))
+                .count() as u64;
         }
         self.sim.write(at, bytes)
     }
@@ -189,7 +197,8 @@ fn ran(rows: u64, many: bool) -> Cost {
     let before = (*asked.borrow(), db.costs());
     let mut changed = 0;
     let mut fresh = rows;
-    for step in run() {
+    let mut at_commit = before;
+    for (commit, step) in run().into_iter().enumerate() {
         db.begin().expect("no write is open");
         match step {
             Step::Rows { k, at } => {
@@ -231,6 +240,9 @@ fn ran(rows: u64, many: bool) -> Cost {
             }
         }
         db.commit().expect("it is committed");
+        let (now, costs) = (*asked.borrow(), db.costs());
+        each(&at_commit, (now, costs), db.chain_rounds(), &format!("{rows} rows, many {many}, commit {commit}"));
+        at_commit = (now, costs);
     }
     let (now, costs) = (*asked.borrow(), db.costs());
     Cost {
@@ -242,6 +254,29 @@ fn ran(rows: u64, many: bool) -> Cost {
         released: costs.extents_released - before.1.extents_released,
         walked: costs.extents_walked - before.1.extents_walked,
     }
+}
+
+/// What each commit is held to, written before the second reading, from the chain's rule (`chain.rs`, `ROUNDS`) and
+/// not from the first: a commit that does not begin the space's chain again looks at no more than eight free extents
+/// for each page it writes and sixteen more, and five for each extent it makes free of what commits before it stopped
+/// using; one that begins it again looks besides at what the chain pages it writes can say, 256 extents a page, in
+/// each round of taking them. The rounds are no more than `3 + ⌈log₁₁₇ p⌉` for a first round of `p` pages.
+fn each(before: &(Asked, Costs), after: (Asked, Costs), rounds: (u64, u64), at: &str) {
+    let ((was, costs), (now, then)) = (before, after);
+    let written = now.written - was.written;
+    let chain = now.chain - was.chain;
+    let looked = then.extents_looked_at - costs.extents_looked_at;
+    let released = then.extents_released - costs.extents_released;
+    let again = then.chains_begun_again > costs.chains_begun_again;
+    let (rounds, first) = rounds;
+    let log = (0..).find(|e| 117_u64.pow(*e) >= first.max(1)).expect("a power of the base is past it");
+    assert!(rounds <= 3 + u64::from(log), "{at}: {rounds} rounds, the first taking {first} pages");
+    let whole = if again { rounds * 256 * chain } else { 0 };
+    assert!(
+        looked <= 8 * written + 16 + 5 * released + whole,
+        "{at}: {looked} extents looked at, {written} pages written, {chain} of them the chain's, {released} made free, \
+         begun again {again}"
+    );
 }
 
 /// What the figures hold each run to.
