@@ -203,6 +203,8 @@ What elmdb has asked for is [What elmdb asks](#what-elmdb-asks): each of its req
 closed, landed or refused with why, before hardwood is called landed, and none of them holds W1 to W3. elmdb's
 cutover to hardwood is elmdb's, in its repository, and is not waited for here (the owner, 2026-12-09).
 
+D2c, the idle writer's vouching record, goes after W6 (the kernel's writer, its model first).
+
 D1, the wait that gives up, touches nothing W1 to W6 touch. It goes where the kernel's writer is waiting on a
 review or a run, and no later than after W6.
 
@@ -977,6 +979,43 @@ read-only in fact, in its repository.
 there, which is why the reader is safe only on the newest checkpoint or the one before. The open checks (device,
 inode, size) still hold. A reading store (R1) is already never written; the directory and the lock file are what
 is left.
+
+### D2c. A writer that goes idle vouches for what it synced
+
+**Whose:** the kernel's writer (its model before its code: a record is appended under the writer lock by a
+sync). The measurer takes the reading again.
+
+**What is wrong.** D2b made a read-only read's check read only what is new, and what no record yet vouches was
+synced. A writer that has synced and has nothing more to write leaves its durable number in the lock file, which
+a read-only open cannot see, and appends no record that carries it: so every read through `ReadOnly` reads again
+the whole tail since the last record that vouched, for as long as that writer lives.
+
+**The reading** (the measurer, 2026-12-10, on master at eb8bb89; `read_only_get`, an example of
+`hardwood-measure`; a real machine, load 9 on 10 cores, unrecorded). A get, one `read` a get, 2,000 of them,
+after commits of one 500-byte put, the last waited durable. The journal keeps 1 to 2 MiB whatever was written.
+
+| Commits | Through `Db` | `ReadOnly`, writer closed | `ReadOnly`, writer open and idle | `ReadOnly`, the gets in one read |
+|---|---|---|---|---|
+| 100 | 2.4 to 4.0 µs | 3.8 µs | 393 µs | 0.3 µs |
+| 2,000 | 2.9 µs | 3.9 µs | 7,342 µs | 0.6 to 3.6 µs |
+| 30,000 | 3.0 µs | 4.1 µs | 2,685 µs | 0.5 to 1.7 µs |
+| 120,000 | 3.2 µs | 4.3 µs | 264 µs | 0.5 µs |
+
+With the writer closed D2b holds: a microsecond over `Db`, flat in the journal. With it open and idle a get is
+0.26 to 7.3 ms, by where the last vouching record happened to lie.
+
+**What is done.** The writer vouches when it goes idle: a sync that finds nothing committed after what it made
+durable appends a record that carries the durable number.
+
+**What closes it.** The model, then the count D2b asserts on `Sim`, with a writer open and idle: from the first
+read after the vouching record, a read asks for one record and eight bytes. Written before it is read, by the
+kernel's writer: a get with a writer open and idle costs what a closed writer's does. The measurer reads the
+table again and the third column comes to the second.
+
+**Traps.** The record is an append, and so wants a sync of its own before it vouches for itself: what it says is
+of the commits before it, which are synced, and a reader must not take it for more. A writer that commits
+steadily never goes idle and already vouches by its next record. Many processes each going idle must not each
+append one.
 
 ### D3. The durable path, counted and timed
 
