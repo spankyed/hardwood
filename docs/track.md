@@ -1358,10 +1358,21 @@ And by the function the time is in, whatever called it:
   | | Before | Written | Read |
   | --- | --- | --- | --- |
   | `Leaf::lies`, samples of the door's | 2,850 (12%) | Under 1% | 251 (1.1%): the look at read, which stays |
-  | A flush of the reply appended to | 62.3 ms, 6.0 of LMDB's | Under 56 ms | 59.5 ms, 5.7 of LMDB's, loaded: **not read quiet yet** |
+  | A flush of the reply appended to | 62.3 ms, 6.0 of LMDB's | Under 56 ms | 59.5 ms, 5.7 of LMDB's, loaded |
 
-  The time is owed a quiet reading before it is called a miss: LMDB's flush read 10.4 ms in both, at three to
-  six times the load. Mutants, four, each caught in both builds by
+  **Read again quiet** (load 3 to 14 on 10 cores), master and this piece in the one sitting, each twice, 480
+  flushes a reading, the copy printing a line a commit in both:
+
+  | A flush, quiet | Master | With W15 |
+  | --- | --- | --- |
+  | The reply appended to | 55.2 and 54.1 ms, 6.3 and 6.6 of LMDB's | 49.5 and 49.7 ms, 6.0 and 5.8 |
+  | The reply as the app writes one | 3.64 and 3.47 ms, 7.1 and 7.1 | 3.13 and 3.27 ms, 6.5 and 6.5 |
+
+  So the piece takes 5 ms of a flush, 9%, where 12% was written, and the figure written is met: under 56 ms.
+  The 62.3 ms it was written against was that sitting's; master reads 55 in this one, which is why the piece is
+  held to master beside it and not to that. The part of the 12% not found is `Leaf::lies` under the look at read,
+  which stays, 1.1%, and what is left is inside what two readings differ by.
+  Mutants, four, each caught in both builds by
   `a_leaf_changed_where_it_lies_is_the_writer_s_bytes_for_its_cells`, which takes every other seed's leaf through
   `Changing::held` and holds its room and its count to what the look gives: the first cell's slot for the last's,
   an empty leaf's low as nothing, `room_held` without the slots, `held` taking the end of the page.
