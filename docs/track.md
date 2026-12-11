@@ -848,6 +848,41 @@ What the count does not say: that the bytes are where the time is. LMDB at 16 Ki
 and its path, more bytes than this. The floor's count of the same row has the door turning pages into rows and
 calling for pages several times a page written, which W5 and W6 began on.
 
+### W13. A put copies its value once
+
+Writer: the kernel's. Bookkeeping: what is written to the file and to the journal is byte for byte as before,
+held by the sim's log of writes against the build before it. It is the piece for the gate's open row, the text
+put whole, which W5 and W6 did not move.
+
+**Where the copies are** (2026-12-11, the measurer's: every ask of 3,000 bytes or more in one put of the
+18,800-byte text, each with the stack that made it, in a release build with symbols). The value is copied whole
+six times, and a seventh as its pages are gathered:
+
+1. `tree/write.rs`, `put`: `Value::Here(value.to_vec())`, handed to the change.
+2. `tree/laid.rs`, `try_change`: cloned into the leaf's held rows.
+3. `tree/write.rs`, `put`: `Done::Put { .. value: value.to_vec() }`.
+4. `commit.rs`, `write`: the list of what was done cloned whole, each `Done` with its value.
+5. `tree/build.rs`, `reached`: cloned as the values that lie elsewhere are collected (`Laid::value`).
+6. `tree/laid.rs`, `with_placed`: cloned as the leaf's rows are collected (`Laid::value` again).
+7. `tree/build.rs`, `put_out`: the run's pages gathered into one buffer that grows by doubling, five asks to 32 KiB.
+
+And a page's size: five from `out_bytes`, a page made for each of the value's five; three from `Store::page`,
+the three pages copied out of the file; three from `try_change`, a leaf's page cloned to be changed; two from
+`with_placed`; and one or two each from `write_branches`, `write_space_after` and `write_below`. The record's
+encoding asks for nothing of that size.
+
+**The piece.**
+
+- A value in memory is shared and not owned: `Value::Here`, `Done::Put` and a leaf's held rows hold one `Rc` of
+  the bytes the put copied. Copies 2 to 6 become a count raised.
+- A run of pages a value spills to is laid straight into one buffer of its exact length: no page made for each,
+  and no gathering by doubling.
+
+**Written before it is built**, for a put of the 18,800-byte text, a release build: asks of 16 KiB or more, 9 to
+2, the put's one copy and the run's buffer; asks of a page's size from `out_bytes`, 5 to 0; all asks, some 500 to
+under 100; bytes asked for, some 350,000 to under 80,000. The record's encoding stays a copy, and the entry says
+so. `crates/sys/tests/counted.rs` holds today's figures and is changed to hold these.
+
 ## The read path
 
 After #251 a point read in a snapshot is about 9.6 µs (LMDB 1.1), a snapshot around each read 87 µs (LMDB 2.1), a
