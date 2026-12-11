@@ -435,10 +435,9 @@ impl<F: File> Db<F> {
             let leaf = Leaf::open(&bytes)?;
             for nth in self.cells_within(&leaf, range)? {
                 let value = leaf.cell(nth)?.value;
+                // A summary is asked only of a tree that keeps one, so a value that lies elsewhere is read for it.
                 summary = summary.with(match value.rest {
                     None => Summary::of(layout, value.here),
-                    // A value that lies elsewhere is read for its summary only if the tree keeps one.
-                    Some(_) if layout.summary() == 0 => Summary::NONE,
                     Some(rest) => Summary::of(layout, &self.spilled(&rest)?),
                 });
             }

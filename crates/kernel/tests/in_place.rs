@@ -215,17 +215,9 @@ fn a_range_bounded_at_any_separator_is_counted_and_summed_as_its_rows_are() {
     for value in rows.values() {
         sums.push(sums[sums.len() - 1].wrapping_add(field(value, 0)));
     }
-    let mut bounds: Vec<Vec<u8>> = Vec::new();
-    for n in 0..6_000 {
-        let key = key(n);
-        bounds.extend((0..=key.len().min(12)).map(|len| key[..len].to_vec()));
-        bounds.push(key);
-    }
-    bounds.sort();
-    bounds.dedup();
     let db = reader.tree();
     let before = db.pages_as_rows();
-    for (nth, bound) in bounds.iter().enumerate() {
+    for (nth, bound) in every_bound().iter().enumerate() {
         let below = keys.partition_point(|key| *key < bound);
         let through = keys.partition_point(|key| *key <= bound);
         let said = String::from_utf8_lossy(&bound[..bound.len().min(16)]).into_owned();
@@ -250,6 +242,77 @@ fn a_range_bounded_at_any_separator_is_counted_and_summed_as_its_rows_are() {
         }
     }
     assert_eq!(db.pages_as_rows(), before, "a page was turned into rows");
+}
+
+/// The keys [`a_range_bounded_at_any_separator_is_counted_and_summed_as_its_rows_are`] bounds its ranges by.
+fn every_bound() -> Vec<Vec<u8>> {
+    let mut bounds: Vec<Vec<u8>> = Vec::new();
+    for n in 0..6_000 {
+        let key = key(n);
+        bounds.extend((0..=key.len().min(12)).map(|len| key[..len].to_vec()));
+        bounds.push(key);
+    }
+    bounds.sort();
+    bounds.dedup();
+    bounds
+}
+
+/// A range with one end, wherever that end is, is counted from one page at each level: the pages its end is in. At a
+/// separator too, where the entry before ends and is not gone into, and the entry at it begins and is counted whole
+/// or gone into alone. And a range of one key is one page at each level.
+#[test]
+fn a_range_with_one_end_is_counted_from_one_page_at_each_level() {
+    let machine = Machine::new();
+    let (_writer, rows) = made(&machine);
+    let mut reader = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+    reader.catch_up().expect("it follows");
+    let db = reader.tree();
+    let keys: Vec<&Vec<u8>> = rows.keys().collect();
+    // How many keys a range holds, and how many pages are read to count it, or for its least and greatest, with
+    // nothing kept.
+    let read = |db: &mut Db<_>, range: &Range, summed: bool| {
+        db.forget();
+        let before = db.store().pages_read();
+        let count = db.count(At::Newest, b"t", range).expect("it is counted");
+        if summed {
+            db.forget();
+            let before = db.store().pages_read();
+            db.least_and_greatest(At::Newest, b"t", range).expect("it is asked");
+            return (count, db.store().pages_read() - before);
+        }
+        (count, db.store().pages_read() - before)
+    };
+    // What a read of nothing under the root reads: the catalog, and the root.
+    let (_, least) = read(db, &(Bound::Unbounded, Bound::Excluded(Vec::new())), false);
+    let (mut most, mut whole) = (0, 0);
+    for bound in every_bound() {
+        let below = keys.partition_point(|key| **key < bound) as u64;
+        let through = keys.partition_point(|key| **key <= bound) as u64;
+        let all = keys.len() as u64;
+        for (range, held) in [
+            ((Bound::Included(bound.clone()), Bound::Unbounded), all - below),
+            ((Bound::Excluded(bound.clone()), Bound::Unbounded), all - through),
+            ((Bound::Unbounded, Bound::Included(bound.clone())), through),
+            ((Bound::Unbounded, Bound::Excluded(bound.clone())), below),
+            ((Bound::Included(bound.clone()), Bound::Included(bound.clone())), through - below),
+        ] {
+            let (count, pages) = read(db, &range, false);
+            assert_eq!(count, held);
+            // Under the root, a branch and a leaf: the tree is of three levels.
+            let said = String::from_utf8_lossy(&bound[..bound.len().min(16)]).into_owned();
+            assert!(pages <= least + 2, "{pages} pages, {least} for nothing, for a range bounded at {said:?}");
+            most = most.max(pages);
+            // A long value in the leaf at the end is not read to be counted, and the least and the greatest are
+            // asked of the same pages where no row of the leaf at the end is in the range.
+            if count == 0 || pages < least + 2 {
+                let (_, pages) = read(db, &range, true);
+                assert!(pages <= least + 2, "{pages} pages for the ends of a range bounded at {said:?}");
+                whole += u64::from(pages < least + 2);
+            }
+        }
+    }
+    assert_eq!(most, least + 2, "no range read a branch and a leaf: the tree is not of three levels");
+    assert!(whole > 100, "{whole} ranges ended where a page begins, and read no leaf");
 }
 
 /// A page all of whose keys are in the range is counted and summed by what its parent says of it, and not read: a
