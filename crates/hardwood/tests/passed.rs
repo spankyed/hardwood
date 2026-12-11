@@ -5,6 +5,12 @@
 //!
 //! The holder is this test binary run again, told by its environment which directory's lock to hold: a process of
 //! its own, since a lock is held by a process, and no signal is sent to anything.
+//!
+//! The holder opens the directory with `Directory::open` and takes nothing but the sync lock. Its own file keeps the
+//! name it is made under, `own-<number>.new`, which only its own lock's first taking changes and which no process's
+//! list of the others reads: the parent's `Db` does not see it as a process there, attached or gone. Its open tidies
+//! gone processes' files, and leaves the parent's, whose lock the parent holds. Nothing in the test depends on the
+//! holder being seen, only on its holding the sync lock.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
