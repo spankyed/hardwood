@@ -508,7 +508,7 @@ fn a_large_value_put_whole_is_written_to_the_journal_and_to_the_data_file() {
         assert_eq!((as_rows, copied, held), (1, 3, 1), "put {round}: {work:?}");
         // A build with checks asks about twice as often, for its checks.
         let (asks, bytes) =
-            if cfg!(debug_assertions) { (900..=1_100, 500_000..=620_000) } else { (450..=560, 300_000..=420_000) };
+            if cfg!(debug_assertions) { (780..=920, 500_000..=620_000) } else { (350..=430, 300_000..=420_000) };
         assert!(asks.contains(&allocations), "put {round}: {work:?}");
         assert!(bytes.contains(&allocated), "put {round}: {work:?}");
     }
@@ -544,8 +544,9 @@ fn edge_keys(from: u64, to: u64) -> [Vec<u8>; 2] {
 /// and copies 9 out of the file. A flush that folds writes 15 or 16 pages and its text and 5,003 bytes to the
 /// journal, and asks about 4,000 times for about a million bytes.
 ///
-/// What holds the asks is what the pieces that follow bring down (`docs/track.md`, W14), as the put's are held
-/// above.
+/// With W14, a branch gathering its children once, a flush that does not fold asks about 1,170 times for about
+/// 360,000 bytes, nine times what it writes, and one that folds about 3,520 times for about 820,000. What holds the
+/// asks is what the pieces that follow bring down (`docs/track.md`, W14), as the put's are held above.
 #[test]
 fn a_reply_flush_as_the_app_writes_it_asks_for_twelve_times_what_it_writes() {
     const MESSAGE: u64 = 10_000;
@@ -626,10 +627,10 @@ fn a_reply_flush_as_the_app_writes_it_asks_for_twelve_times_what_it_writes() {
         // A build with checks asks more than twice as often, for its checks.
         let checked = cfg!(debug_assertions);
         let (often, bytes) = match (folds, checked) {
-            (false, false) => (1_400..=1_700, 470_000..=560_000),
-            (false, true) => (3_100..=3_900, 940_000..=1_070_000),
-            (true, false) => (3_900..=4_200, 950_000..=1_100_000),
-            (true, true) => (7_400..=7_800, 1_750_000..=1_950_000),
+            (false, false) => (1_050..=1_300, 330_000..=430_000),
+            (false, true) => (2_600..=3_400, 750_000..=880_000),
+            (true, false) => (3_400..=3_650, 780_000..=860_000),
+            (true, true) => (6_600..=7_000, 1_480_000..=1_620_000),
         };
         if folds {
             assert!((15..=16).contains(&pages), "flush {flush}: {each:#?}");
