@@ -44,6 +44,12 @@ whoever writes this up.
   key of the row or entry after each now, found when weighed; a key settling took away is gone, its two sides one.
   `a_tree_that_only_shrinks_is_no_larger_than_by_the_old_rule` meets it, and now says so. No decision is known to
   have gone wrong by the places; looking for the newest entry first takes away a search over all of them per join.
+  The reviewer's plant that recorded a joined branch's own first key, not its parent's separator, survived the join
+  tests, and I took it for equivalent: a fence, I said, is the separator its parent holds for it. An assert of that
+  failed in eight tests, the deep tree's first (a fence of key/25 under a separator of key/18846): a branch's first
+  entry keeps the key it was written with. With the plant the place's key is not in the joined branch, and drops as
+  if settling took it. A check after the join, before anything settles, that the key is there now fails it in
+  three files.
 - **2026-12-11, the kernel's writer. A follower's space was not as its commit said it.** W7's note had a follower
   that stopped at a page of its own commit holding the space as that commit said it, with nothing changed since
   under the writer lock. The lease tests found otherwise at once: the follower had freed (414, 2) itself, a release
