@@ -542,6 +542,19 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   misses its slot before that load reuses only what is older than the root it reads, and an add moved to just
   after the swap broke no assertion that is about a snapshot. An add moved past the load of the root does, and that
   is the plant the tests hold. The kernel keeps the add before the mark, as the model has it.
+- **2026-12-11, the kernel's writer. What W6's note missed, and two figures written before the reading.** W6 has a
+  write note what each page of the commit before names as it loads it to change, so that its commit finds what it
+  stops using without reading the page again. `left.rs` counts the pages read again that were not noted, and found
+  three ways in. A commit changes the catalog as it builds, with the write taken out, so the catalog's leaf was
+  loaded with nowhere to note it. A cut, a root giving way and neighbours read aside to be joined loaded through the
+  path that does not note. And once the catalog was noted beside the write, the note was cleared as each try of a
+  commit began, while a commit refused and made again keeps the catalog in memory and loads it no more, so every try
+  after the first read it again. The note is now kept until the next write begins. Two figures were written before
+  the reading and were wrong. Fewer than six of eighteen commits would begin the space's chain again: nine did,
+  since a commit of a hundred rows writes several pages of the chain's change and the whole of a small space is a
+  page or two. And such a commit would look at every extent once more: it looks once in each round of taking the
+  chain's pages, two in these runs. The test holds the bound that was read, the per-page figure and every extent
+  once a round, and says what was guessed.
 - **2026-12-10, the kernel's writer. A run's length, written before it was read.** W3 writes a commit's pages one
   call a run. Before the reading, the figure written was a run of at least 8 pages over the sim's drive of 80
   commits. It was 7.9: 12,201 pages in 1,545 runs, 3,513 writes against 14,169 a page at a time. How long a run
