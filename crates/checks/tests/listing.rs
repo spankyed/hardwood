@@ -5,7 +5,7 @@
 //!
 //! Every call a process makes of the simulated machine is counted by its name ([`counted::Counted`]).
 
-mod counted;
+use crate::counted;
 
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::Hold;

@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+# The integration tests are one binary, tests/all.rs: see there.
+autotests = false
 
 [dependencies]
 hardwood-format = { path = "../format" }
@@ -19,3 +21,11 @@ hardwood-measure = { path = "../measure" }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[[test]]
+name = "load_held"
+path = "tests/load_held.rs"

@@ -1,7 +1,5 @@
 //! What a checkpoint's trim keeps of the journal for the feed's cursors, to the segment.
 
-mod hooked;
-
 use std::cell::Cell;
 
 use hardwood_format::journal::Kind;

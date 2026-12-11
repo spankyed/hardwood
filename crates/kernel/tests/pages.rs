@@ -1,7 +1,7 @@
 //! A checkpoint rests on no page of the data file whose write-back failed and was told to nobody who took it: it
 //! writes again what it does not vouch for.
 
-mod between;
+use crate::between;
 
 use std::cell::RefCell;
 use std::rc::Rc;

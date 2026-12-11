@@ -17,7 +17,7 @@
 //!   (`durable.answered-by-its-epoch`);
 //! - no number is given twice (`sequence.never-reissued`).
 
-mod watched;
+use crate::watched;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
