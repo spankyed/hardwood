@@ -127,6 +127,35 @@ fn pages_are_given_in_runs_from_the_end_and_read_as_they_were_written() {
     assert_eq!(store.file().len(), 2 * GROWS_BY * PAGE as u64);
 }
 
+/// A page forgotten is forgotten whole: its number goes out of the order it was kept in as it goes out of what is
+/// kept. A reader's pages are lent from one snapshot to the next (R7), and each begin forgets the root and reads it
+/// again, so a number left in the order would be one more at every begin for as long as the process reads, and
+/// would later push out the page then kept at it.
+#[test]
+fn a_page_forgotten_leaves_nothing_of_itself_in_the_order_it_was_kept_in() {
+    let mut store = made();
+    assert_eq!(store.take(5), Ok(number(1)));
+    for page in 1..6 {
+        store.write(number(page), &leaf(page, Seq::new(1, page as u32))).expect("it was given out");
+    }
+    let mut kept = Kept::new(4);
+    // A thousand begins: the root forgotten and read again at each.
+    for _ in 0..1_000 {
+        kept.forget(number(1));
+        store.page(&mut kept, number(1), None).expect("it was written");
+    }
+    assert_eq!(kept.numbers(), 1, "as many numbers are in the order as pages are kept");
+    // Four more fill what is kept and push the first out, which is read again and kept: the oldest is then the
+    // second, and it goes. The first, kept last, is not read from the file again.
+    for page in [2, 3, 4, 5, 1] {
+        store.page(&mut kept, number(page), None).expect("it was written");
+    }
+    let copies = store.file().asked(Call::CopyOut).0;
+    store.page(&mut kept, number(1), None).expect("it was written");
+    assert_eq!(store.file().asked(Call::CopyOut).0, copies, "the page kept last is still kept");
+    assert_eq!(kept.numbers(), 4);
+}
+
 /// Pages one after another written in one call read as each was written alone, and the call asks the system once. A
 /// run that is not a whole number of pages, or one that is none, is refused, and so is one that reaches a page not
 /// given out, or the file's first: nothing of it is written.
