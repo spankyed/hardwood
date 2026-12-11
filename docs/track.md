@@ -914,9 +914,11 @@ code.
     every kind of end, keys that go on elsewhere and values that lie elsewhere, forward, backward and limited;
     every row selected by its place and every key got; every key, every key between two and every beginning of
     each as a start and as an end, which is every separator; the pages read at each; and all of it inside a
-    write that has changed some leaves. `crates/measure/tests/walks.rs` holds the allocator's counts. 44 mutants
-    planted by hand, 43 caught. The one left is the answer of none for a row past a leaf's last, which only a
-    leaf of fewer rows than its parent says reaches, and no writer writes one.
+    write that has changed some leaves. `crates/measure/tests/walks.rs` holds the allocator's counts. 45 mutants
+    planted by hand, each caught. One was left at first, the answer of none for a row past a leaf's last, which
+    only a leaf of fewer rows than its parent says reaches and no writer writes. It is reached by an operation
+    written by hand (the kernel's writer, reading #372): a tree built aside and planted with one added to its
+    root's count, the row past its last then asked of a leaf, and of a branch that has no entry it is under.
   - **What is left of a scan's row:** the key and the value copied out, which `scan` answers. R9 and E3 give
     them to a closure where they lie.
 - **R9.** The door's scan gives each row to a closure, or fills one buffer: plan.md already owes reads by
