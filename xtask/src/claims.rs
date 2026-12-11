@@ -518,12 +518,32 @@ const CLAIMS: &[Claim] = &[
     ),
     // What each operation may cost: counted, at the system and by the kernel's own counts, and never timed. A reading
     // says how fast a machine was; these say what a cost may grow with.
+    Claim {
+        id: "cost.commit-by-what-it-changed",
+        says: "What a commit does is bounded by what it changed and never by the file: the pages it writes, the sums \
+               it takes, the rows it hashes and the free extents it looks at are each bounded by the pages and the rows \
+               it changed, with the tree's height where a path is walked, whatever the file's size, the free extents it \
+               holds, the pages that wait and the rows it left alone.",
+        needs: &[by(5, Sim)],
+        standing: Standing::Withdrawn(
+            "A commit that begins the space's chain again writes the chain whole, every extent the space holds, and \
+             finds it whole in each round of taking its pages: so what that one commit writes and looks at grows with \
+             the free extents (W6's `left.rs`, nine of eighteen commits on files of a thousand to a hundred thousand \
+             rows; the reviewer, on W6). The chain begins again only once the pages of change it was said in since are \
+             as many as its whole, so the cost is paid for over the commits before, and that is what is claimed \
+             instead: `cost.run-by-what-it-changed`.",
+        ),
+        only: None,
+    },
     claim(
-        "cost.commit-by-what-it-changed",
-        "What a commit does is bounded by what it changed and never by the file: the pages it writes, the sums it \
-         takes, the rows it hashes and the free extents it looks at are each bounded by the pages and the rows it \
-         changed, with the tree's height where a path is walked, whatever the file's size, the free extents it \
-         holds, the pages that wait and the rows it left alone.",
+        "cost.run-by-what-it-changed",
+        "What a run of commits does is bounded by what they changed and never by the file: over any run, the pages \
+         written, the sums taken, the rows hashed and the free extents looked at are each bounded by the pages and \
+         the rows its commits changed, a tree dropped or a range deleted changing every row in it, with the tree's \
+         height where a path is walked, and the space's chain whole once, whatever the file's size, the free extents it holds, the pages that wait and the rows left alone. A \
+         commit's own are so bounded, the chain whole aside, but for what it frees of what commits before it stopped \
+         using, and for one that begins the space's chain again, which writes it whole and finds it whole in each of a \
+         few rounds.",
         &[by(5, Sim)],
     ),
     claim(

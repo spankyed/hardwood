@@ -1181,3 +1181,19 @@ fn a_closure_is_given_what_a_get_and_a_scan_answer() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Two openers that commit and wait by turns, neither ever stopped while it holds the sync lock, give up on it
+/// nowhere: the count a reading sums is none. Where it is more than none, a holder stopped, which the kernel's own
+/// checks of the give-up reach (`crates/kernel/tests/group_sync.rs`).
+#[test]
+fn openers_that_are_never_stopped_give_up_on_the_sync_lock_nowhere() {
+    let dir = fresh("passed");
+    let (one, two) = (Db::open(&dir).expect("it opens"), Db::open(&dir).expect("it joins"));
+    for n in 0..20u8 {
+        let db = if n % 2 == 0 { &one } else { &two };
+        let (_, commit) = db.write(|tx| tx.put(b"t", &[n], b"v")).expect("it is committed");
+        assert_eq!(db.wait_durable(commit.seq), Ok(Durability::Durable));
+    }
+    assert_eq!((one.sync_lock_passed(), two.sync_lock_passed()), (0, 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

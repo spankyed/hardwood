@@ -189,7 +189,7 @@ impl<F: File> Db<F> {
 
     /// What a page has under it: where its keys and values lie that lie in pages of their own, and its children. Of a
     /// value with a head, the head says where its runs are, and is read when they are asked for ([`Db::extents`]).
-    pub(super) fn parts(&mut self, child: &Child, level: u8) -> Result<(Vec<Spill>, Vec<Child>), Error> {
+    pub(super) fn parts(&mut self, child: &Child, level: u8) -> Result<Parts, Error> {
         let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
         let (mut spills, mut children) = (Vec::new(), Vec::new());
         match (page::Header::read(&bytes)?.kind, level) {
@@ -255,32 +255,59 @@ impl<F: File> Db<F> {
                 }
             }
             Node::Page(child) => drop(had.kept.insert(child.page.get())),
-            // The rests of its long keys left where they lie are carried on as the count of the commit said.
-            Node::Laid(..) => self.reached(&node.clone().by_rows(), level, seq, had, live)?,
+            // The rests of its long keys left where they lie are carried on as the count of the commit said. Its values
+            // that lie elsewhere are read from its cells, and no row is made of it (W6): the rows it would make have
+            // those values and others only in their cells, which reach nothing. A build with checks makes the rows,
+            // and holds the values found to theirs.
+            Node::Laid(laid, from) => {
+                had.read.extend(from.pages.iter().map(|page| page.get()));
+                let elsewhere: Vec<Value> = laid.elsewhere().collect();
+                #[cfg(debug_assertions)]
+                {
+                    self.reached_laid += 1;
+                    let rows: Vec<Value> = laid.rows().into_iter().map(|(_, value)| value).collect();
+                    let lying = |values: &[Value]| -> alloc::string::String {
+                        alloc::format!(
+                            "{:?}",
+                            values.iter().filter(|value| !matches!(value, Value::Here(_))).collect::<Vec<_>>()
+                        )
+                    };
+                    assert_eq!(lying(&elsewhere), lying(&rows), "a leaf's values that lie elsewhere are its rows'");
+                }
+                for value in &elsewhere {
+                    self.reach_value(value, had, live)?;
+                }
+            }
             Node::Leaf(rows, from) => {
                 had.read.extend(from.pages.iter().map(|page| page.get()));
                 for (_, value) in rows.iter() {
-                    match value {
-                        Value::Here(_) => {}
-                        // A head the write did not spill is of a commit before, and so is every run it lists: none of
-                        // them is the write's to keep, and the head is not read for them.
-                        Value::There(spill) if spill.head && !had.spilled.contains(&spill.page.get()) => {
-                            had.carried.insert(spill.page.get());
-                        }
-                        Value::There(spill) => self.carry(spill, had, live)?,
-                        Value::Grown(grown) => {
-                            for run in &grown.kept {
-                                live.extend(run.page.get()..run.page.get() + run.pages);
-                                Self::keep(had, (run.page.get(), run.pages));
-                            }
-                        }
-                    }
+                    self.reach_value(value, had, live)?;
                 }
             }
             Node::Branch(entries, from) => {
                 had.read.extend(from.pages.iter().map(|page| page.get()));
                 for (_, child) in entries.iter() {
                     self.reached(child, level - 1, seq, had, live)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A value a write's trees reach: as it lies, if it lies in pages of its own, or as it was appended to.
+    fn reach_value(&mut self, value: &Value, had: &mut Had, live: &mut BTreeSet<u64>) -> Result<(), Error> {
+        match value {
+            Value::Here(_) => {}
+            // A head the write did not spill is of a commit before, and so is every run it lists: none of them is the
+            // write's to keep, and the head is not read for them.
+            Value::There(spill) if spill.head && !had.spilled.contains(&spill.page.get()) => {
+                had.carried.insert(spill.page.get());
+            }
+            Value::There(spill) => self.carry(spill, had, live)?,
+            Value::Grown(grown) => {
+                for run in &grown.kept {
+                    live.extend(run.page.get()..run.page.get() + run.pages);
+                    Self::keep(had, (run.page.get(), run.pages));
                 }
             }
         }
@@ -311,7 +338,10 @@ impl<F: File> Db<F> {
     /// used, with all under it. A page the write read into memory is written again somewhere else, so it is no
     /// longer used, nor what it spilled but for a value carried on, and each of its children is asked the same. And a page the write
     /// neither has nor read went with everything under it: it is `dropped`, and nothing of it is read here.
-    fn leaves(&mut self, child: &Child, level: u8, had: &Had, left: &mut Left) -> Result<(), Error> {
+    ///
+    /// What a page names is what the write noted of it as it loaded it, where it noted that page as `child` names it;
+    /// the page is read for it otherwise. In a build with checks the page is read either way, and the two held equal.
+    fn leaves(&mut self, child: &Child, level: u8, had: &Had, noted: &Noted, left: &mut Left) -> Result<(), Error> {
         let page = child.page.get();
         if had.kept.contains(&page) {
             return Ok(());
@@ -320,7 +350,27 @@ impl<F: File> Db<F> {
             left.dropped.push((*child, level));
             return Ok(());
         }
-        let (spills, children) = self.parts(child, level)?;
+        // A guard, which no case reaches: within a write a page number of the commit before names one version, the
+        // write's own pages are not noted, and what was noted building is cleared where a write begins. Matched on the
+        // whole child all the same, so that a note can never stand for another version of its page.
+        let found = noted.get(&page).or_else(|| self.noted_building.get(&page)).filter(|(named, _)| named == child);
+        let (spills, children) = match found.cloned() {
+            Some((_, parts)) => {
+                #[cfg(debug_assertions)]
+                {
+                    self.left_read.0 += 1;
+                    assert_eq!(self.parts(child, level)?, parts, "what was noted of page {page} is what it names");
+                }
+                parts
+            }
+            None => {
+                #[cfg(debug_assertions)]
+                {
+                    self.left_read.1 += 1;
+                }
+                self.parts(child, level)?
+            }
+        };
         left.freed.push((page, 1));
         for spill in spills.iter().filter(|spill| !had.carried.contains(&spill.page.get())) {
             // Of a value appended to, the runs it keeps stay, and of the last of them, all but the page it copied.
@@ -332,7 +382,7 @@ impl<F: File> Db<F> {
             }
         }
         for child in &children {
-            self.leaves(child, level - 1, had, left)?;
+            self.leaves(child, level - 1, had, noted, left)?;
         }
         Ok(())
     }
@@ -360,16 +410,16 @@ impl<F: File> Db<F> {
         // A tree's pages are under one name in the commit before, whatever name the write has them under now.
         for name in write.trees.keys() {
             if let Some(Tree { root: Some(Node::Page(root)), height, .. }) = self.committed(before, name)? {
-                self.leaves(&root, height, &had, &mut left)?;
+                self.leaves(&root, height, &had, &write.noted, &mut left)?;
             }
         }
         if let Some(root) = before.catalog {
-            self.leaves(&root, before.height, &had, &mut left)?;
+            self.leaves(&root, before.height, &had, &write.noted, &mut left)?;
         }
         // A tree planted is had as a tree of the commit before is: what the write no longer reaches of it is left.
         for done in &write.done {
             if let Done::Plant { planted, .. } = done {
-                self.leaves(&planted.root, planted.height, &had, &mut left)?;
+                self.leaves(&planted.root, planted.height, &had, &write.noted, &mut left)?;
             }
         }
         Ok(left)
@@ -395,6 +445,10 @@ impl<F: File> Db<F> {
                 break;
             };
             self.space.queue(number, (child.page.get(), 1));
+            #[cfg(debug_assertions)]
+            {
+                self.walked += 1 + extents.iter().map(|runs| runs.len() as u64).sum::<u64>();
+            }
             extents.into_iter().flatten().for_each(|run| self.space.queue(number, run));
             self.dropped.extend(children.into_iter().map(|child| (commit, child, level - 1)));
         }
@@ -851,7 +905,7 @@ impl<F: File> Db<F> {
             if let Node::Page(under) = &entries[first].1 {
                 let child = under.child;
                 if !self.gives_way_fenced(child, level - 1)? {
-                    Rc::make_mut(entries)[first].1 = self.load(&child, level - 1)?;
+                    Rc::make_mut(entries)[first].1 = self.load_noted(&child, level - 1)?;
                 }
             }
             let anew = first > 0 || fenced_anew;
@@ -861,7 +915,7 @@ impl<F: File> Db<F> {
             && let Node::Page(under) = &entries[first].1
         {
             let child = under.child;
-            Rc::make_mut(entries)[first].1 = self.load(&child, level - 1)?;
+            Rc::make_mut(entries)[first].1 = self.load_noted(&child, level - 1)?;
         }
         if entries.iter().any(|(_, child)| !matches!(child, Node::Page(_))) {
             for (at, (_, child)) in Rc::make_mut(entries).iter_mut().enumerate() {
@@ -931,7 +985,7 @@ impl<F: File> Db<F> {
                 *aside = match &entries[which].1 {
                     Node::Page(child) => {
                         self.neighbours_read += 1;
-                        self.load(child, level - 1)?
+                        self.load_noted(child, level - 1)?
                     }
                     node => node.clone().by_rows(),
                 };

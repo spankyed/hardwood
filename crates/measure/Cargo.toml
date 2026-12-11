@@ -35,3 +35,7 @@ lmdb-master-sys = "0.2.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 lmdb-master-sys = { version = "0.2.6", features = ["posix-sem"] }
+
+# On Windows too, so that the kernel is held to LMDB on every system the gate runs on (`tree.matches-lmdb`).
+[target.'cfg(windows)'.dependencies]
+lmdb-master-sys = "0.2.6"
