@@ -850,6 +850,9 @@ pub struct Db<F: File> {
     /// In the crate's own tests, how many leaves a write that holds leaves as bytes has loaded to change as rows.
     #[cfg(test)]
     changed_as_rows: u64,
+    /// Of what its commits have written, the chain's: [`Db::chain_written`].
+    #[cfg(debug_assertions)]
+    chain_written: (u64, u64, u64, u64),
 }
 
 /// What a build with debug assertions held the count of each commit's pages from its cuts to: the count of every
@@ -1200,6 +1203,8 @@ impl<F: File> Db<F> {
             lay_otherwise: false,
             #[cfg(test)]
             changed_as_rows: 0,
+            #[cfg(debug_assertions)]
+            chain_written: (0, 0, 0, 0),
         }
     }
 
@@ -1299,6 +1304,16 @@ impl<F: File> Db<F> {
                 Node::Laid(Laid::one(buffer, 0), Read::default())
             }
         }
+    }
+
+    /// Of what [`Db::runs_written`] counts, the space chain's, since it was made or opened: the commits that wrote a
+    /// chain, those of them whose chain lay whole from the page past the last the commit wrote on (W3b), the
+    /// chain's pages, and the runs they added to the commit's own, which are the calls the chain cost.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn chain_written(&self) -> (u64, u64, u64, u64) {
+        self.chain_written
     }
 
     /// Keep no more than `keeps` pages in memory from now on, for a check that wants what is kept to run short. What

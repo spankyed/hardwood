@@ -1495,7 +1495,7 @@ impl Db {
                 Ok(answer) => return Ok(answer),
                 Err(other) => return Err(other),
             }
-            let synced = self.inner.hold.borrow_mut().sync();
+            let synced = self.inner.hold.borrow_mut().sync_to(seq);
             if let Err(refused) = synced {
                 self.mend(&refused)?;
             }

@@ -1,12 +1,14 @@
-//! A commit stopped by a panic at any call it makes, the write then abandoned: the space is had again from what the
+//! A commit stopped by a panic before or after any call it makes, the write then abandoned: the space is had again from what the
 //! newest commit says, the next commit is made on it, and what that one says of the space is what one that read it
 //! fresh has.
 //!
 //! The next commit is numbered as the stopped one was, as a hold numbers it from the lock file's words. Stopped after
 //! it wrote a page of its chain, the file has a chain page stamped with that number which no commit names. The next
 //! commit's chain is read back past it: a chain is read from what names it, and a follow stops only at the page that
-//! is the one it has, by page, checksum and stamp together, never at another of the same stamp. The stops at calls
-//! after the stopped commit wrote a chain page are what reach that, and the test counts them.
+//! is the one it has, by page, checksum and stamp together, never at another of the same stamp. The stops after the
+//! stopped commit wrote a chain page are what reach that, and the test counts them. A commit writes its chain's pages
+//! in the call that writes its runs (W3b), the last it makes when the chain lies past them, so a stop after a call
+//! is what reaches it there: a panic once the file has the pages, before anything names the commit.
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -28,18 +30,18 @@ struct Stops {
     sim: Sim,
     /// How many calls are made before the one that panics.
     left: Cell<u64>,
+    /// Whether that one panics once it is made, and not before.
+    after: Cell<bool>,
 }
 
 impl Stops {
-    fn call(&self) {
-        match self.left.get() {
-            NEVER => {}
-            0 => {
-                self.left.set(NEVER);
-                panic!("stopped at a call");
-            }
-            left => self.left.set(left - 1),
-        }
+    fn new(sim: Sim) -> Stops {
+        Stops { sim, left: Cell::new(NEVER), after: Cell::new(false) }
+    }
+
+    /// A call, stopped before it is made or once it is.
+    fn call<T>(&self, made: impl FnOnce() -> T) -> T {
+        call((&self.left, &self.after), made)
     }
 }
 
@@ -49,34 +51,58 @@ impl File for Stops {
     }
 
     fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
-        self.call();
-        self.sim.copy_out(at, into)
+        self.call(|| self.sim.copy_out(at, into))
     }
 
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
-        self.call();
-        self.sim.write(at, bytes)
+        let sim = &mut self.sim;
+        let left = (&self.left, &self.after);
+        call(left, || sim.write(at, bytes))
     }
 
     fn grow(&mut self, len: u64) -> Result<(), Fault> {
-        self.call();
-        self.sim.grow(len)
+        let sim = &mut self.sim;
+        let left = (&self.left, &self.after);
+        call(left, || sim.grow(len))
     }
 
     fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
-        self.call();
-        self.sim.punch(at, len)
+        let sim = &mut self.sim;
+        let left = (&self.left, &self.after);
+        call(left, || sim.punch(at, len))
     }
 
     fn cut(&mut self, len: u64) -> Result<(), Fault> {
-        self.call();
-        self.sim.cut(len)
+        let sim = &mut self.sim;
+        let left = (&self.left, &self.after);
+        call(left, || sim.cut(len))
     }
 
     fn sync(&mut self) -> Result<(), Fault> {
-        self.call();
-        self.sim.sync()
+        let sim = &mut self.sim;
+        let left = (&self.left, &self.after);
+        call(left, || sim.sync())
     }
+}
+
+/// A call, stopped before it is made or once it is: by the counts alone, for a file borrowed to be changed.
+fn call<T>((left, after): (&Cell<u64>, &Cell<bool>), made: impl FnOnce() -> T) -> T {
+    let stops = |left: &Cell<u64>| match left.get() {
+        NEVER => {}
+        0 => {
+            left.set(NEVER);
+            panic!("stopped at a call");
+        }
+        n => left.set(n - 1),
+    };
+    if !after.get() {
+        stops(left);
+    }
+    let made = made();
+    if after.get() {
+        stops(left);
+    }
+    made
 }
 
 /// Everything a commit says of the space: the end, the free extents, what waits, and what was dropped and not yet
@@ -144,9 +170,10 @@ fn stopped_work(db: &mut Db<Stops>) {
 #[test]
 fn a_commit_stopped_at_any_call_and_abandoned_leaves_a_space_the_next_commit_says_rightly() {
     let (mut stopped, mut after_a_chain_page) = (0, 0);
+    let when = |after: bool| if after { "after" } else { "before" };
     // The commits before the one stopped are made once, and each stop begins from a copy of the file they leave,
     // their newest followed, as another process's write would begin.
-    let mut made = Db::create(Stops { sim: Sim::new(), left: Cell::new(NEVER) }, PAGE, WHICH).expect("it is made");
+    let mut made = Db::create(Stops::new(Sim::new()), PAGE, WHICH).expect("it is made");
     for c in 0..3 {
         made.begin().expect("no write is open");
         before(&mut made, c);
@@ -158,36 +185,41 @@ fn a_commit_stopped_at_any_call_and_abandoned_leaves_a_space_the_next_commit_say
     made.begin().expect("no write is open");
     let seq = made.seq(At::Writing).expect("a write is open");
     let file = made.store().file().sim.bytes().to_vec();
-    for at in 0.. {
-        let mut sim = Sim::new();
-        sim.grow(file.len() as u64).expect("it grows");
-        sim.write(0, &file).expect("it is written");
-        let mut db = Db::open(Stops { sim, left: Cell::new(NEVER) }).expect("it opens");
-        db.follow(followed, root, space).expect("it follows");
-        db.begin_as(seq).expect("no write is open");
-        stopped_work(&mut db);
-        db.store().file().left.set(at);
-        let committed = catch_unwind(AssertUnwindSafe(|| db.commit()));
-        db.store().file().left.set(NEVER);
-        if let Ok(committed) = committed {
-            // Every call the commit makes has been stopped at.
-            committed.expect("it is committed");
-            break;
+    for after in [false, true] {
+        for at in 0.. {
+            let mut sim = Sim::new();
+            sim.grow(file.len() as u64).expect("it grows");
+            sim.write(0, &file).expect("it is written");
+            let mut db = Db::open(Stops::new(sim)).expect("it opens");
+            db.follow(followed, root, space).expect("it follows");
+            db.begin_as(seq).expect("no write is open");
+            stopped_work(&mut db);
+            db.store().file().after.set(after);
+            db.store().file().left.set(at);
+            let committed = catch_unwind(AssertUnwindSafe(|| db.commit()));
+            db.store().file().left.set(NEVER);
+            if let Ok(committed) = committed {
+                // Every call the commit makes has been stopped at.
+                committed.expect("it is committed");
+                break;
+            }
+            stopped += 1;
+            // A chain page the stopped commit wrote, stamped with its number.
+            let bytes = db.store().file().sim.bytes();
+            let chained = bytes.chunks(PAGE as usize).any(|page| space::read(page).is_ok_and(|read| read.stamp == seq));
+            after_a_chain_page += usize::from(chained);
+            db.abandon();
+            db.follow(followed, root, space).expect("it follows");
+            assert_eq!(writers(&db), fresh(&db), "stopped {} call {at}: followed", when(after));
+            db.begin_as(seq).expect("no write is open");
+            stopped_work(&mut db);
+            db.commit().unwrap_or_else(|refused| panic!("stopped {} call {at}: {refused:?}", when(after)));
+            assert_eq!(writers(&db), fresh(&db), "stopped {} call {at}: the commit after", when(after));
+            assert_eq!(db.verify(Seq::NONE), Ok(()), "stopped {} call {at}", when(after));
         }
-        stopped += 1;
-        // A chain page the stopped commit wrote, stamped with its number.
-        let bytes = db.store().file().sim.bytes();
-        let chained = bytes.chunks(PAGE as usize).any(|page| space::read(page).is_ok_and(|read| read.stamp == seq));
-        after_a_chain_page += usize::from(chained);
-        db.abandon();
-        db.follow(followed, root, space).expect("it follows");
-        assert_eq!(writers(&db), fresh(&db), "stopped at call {at}: followed");
-        db.begin_as(seq).expect("no write is open");
-        stopped_work(&mut db);
-        db.commit().unwrap_or_else(|refused| panic!("stopped at call {at}: {refused:?}"));
-        assert_eq!(writers(&db), fresh(&db), "stopped at call {at}: the commit after");
-        assert_eq!(db.verify(Seq::NONE), Ok(()), "stopped at call {at}");
     }
-    assert!(stopped > 10 && after_a_chain_page > 0, "{stopped} calls, {after_a_chain_page} after a chain page");
-    eprintln!("abandoned: a commit stopped at each of {stopped} calls, {after_a_chain_page} after a chain page");
+    assert!(stopped > 10 && after_a_chain_page > 0, "{stopped} stops, {after_a_chain_page} after a chain page");
+    eprintln!(
+        "abandoned: a commit stopped {stopped} times, before and after each call, {after_a_chain_page} after a chain page"
+    );
 }

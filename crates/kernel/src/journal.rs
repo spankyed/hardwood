@@ -640,6 +640,12 @@ impl<F: File> Journal<F> {
         Ok(())
     }
 
+    /// Whether this process zeroed what it has not synced since: what [`Journal::sync_zeros`] syncs.
+    #[must_use]
+    pub fn has_zeros_unsynced(&self) -> bool {
+        !self.zeroed.is_empty()
+    }
+
     /// Put on the medium what this process zeroed and has not synced since: as it closes, so that a clean close
     /// leaves zeros past the tail whatever comes after it.
     ///

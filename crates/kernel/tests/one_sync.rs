@@ -195,11 +195,14 @@ fn syncs(asked: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
     asked.iter().filter(|(call, _)| call.starts_with("sync ")).map(|(call, n)| (call.clone(), *n)).collect()
 }
 
-/// Of what a round asked for, the syncs and the calls that change a file or the directory: what the claim is of.
+/// Of what a round asked for, the syncs and the calls that change a file or the directory: what the claim is of. A
+/// wake, which a round asks as it lets the sync lock go, changes no file.
 fn syncs_and_changes(asked: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
     asked
         .iter()
-        .filter(|(call, _)| !call.starts_with("read ") && !call.starts_with("lock ") && !call.starts_with("unlock "))
+        .filter(|(call, _)| {
+            !call.starts_with("read ") && !call.starts_with("lock ") && !call.starts_with("unlock ") && *call != "wake"
+        })
         .map(|(call, n)| (call.clone(), *n))
         .collect()
 }
