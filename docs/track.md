@@ -301,6 +301,56 @@ What is over LMDB's at the design's best, and the change that would close it (pl
   pages and a meta page. The record is what makes one sync enough, which is where the durable rows win. Nothing
   to change: the rows with nothing synced pay it, about 100 µs of a step.
 
+### A step's commit on W6's head
+
+The same counters on #368's head `36fbccb` (W6 over W5), the same trace, 2026-12-11, loaded (12 to 33 on 10 cores).
+The counts are set beside master's. The times are this run's and are for their shares: the load was not the load
+of master's run, so a time here is not set beside a time there.
+
+| A commit of | Pages turned into rows | `Store::page` calls, and copies | `left()`: found as noted, read again | Put out, in calls | fstat |
+| --- | --- | --- | --- | --- | --- |
+| A step, master | 48 (28 leaves, 20 branches) | 173, 52 | 0, 46 | 47 in 23 | 27 |
+| A step, W6 | **21.9** (1.3 leaves, 20.5 branches) | **128**, 52.7 | **46.2, 0** | 47.4 in 21.4 | 25.5 |
+| A reply flush, master | 123 (73 leaves, 50 branches) | 410, 224 | 0, 120 | 125 in 31 | 35 |
+| A reply flush, W6 | **51.9** (2.4 leaves, 49.5 branches) | **290**, 124.3 | **118.9, 0** | 124.2 in 32.9 | 37.0 |
+
+W5 holds: 26.5 of a step's 27.9 leaves are taken as their page's bytes. W6 holds: no page is read again for
+`left()`. A page is now copied out of the file once in a commit, 52.7 copies for a step and 124.3 for a flush,
+where a flush copied 224.
+
+**The step's tree commit, 899 µs of the write's 1,819, by part:**
+
+| Part | A step, µs | A page of the commit, µs | A reply flush, µs | What it does, in counts |
+| --- | --- | --- | --- | --- |
+| The pass that writes | 409 | 8.6 | 1,285 | 47.4 pages laid out and summed; 20.5 branches built from entries |
+| The counting build | 157 | 3.3 | 483 | Every node of the commit built once more, to count the pages it needs |
+| The calls that write (`put_out`) | 119 | 2.5 | 278 | 22.4 pwrite of 198 KiB, an fstat before each |
+| `left()` | 117 | 2.5 | 528 | 46.2 pages found from their notes, none read; 71 µs of it is `reached` and `pages_of` |
+| The join | 32 | | 191 | 0.3 pages loaded for it |
+| The chain's pages (`write_space`) | 17 | | 58 | |
+| The runs taken | 16 | | 19 | 21.4 runs |
+| Given, queued, walked | 7 | | 16 | |
+| `reclaim_before` | 0.3 | | 107 | 84 in a durable step |
+| Not under a timer | 24 | | 87 | |
+| **The whole** | **899** | **19.0** | **3,053** | 24.6 µs a page of a flush |
+
+Outside the tree's commit, a step's write appends its record in 105 µs and a flush's in 308. Inside the write
+and before the commit, loaded, a get is 2.5 µs, a put 6.6 and a delete 11.6.
+
+What the split says is left, largest first, each sent to the kernel's writer:
+
+- **The pass that writes is 45% of a step's commit and 42% of a flush's**, 8.6 to 10.3 µs a page where a page
+  laid out from bytes it already has and summed once is under a microsecond. Every changed branch is still
+  turned into entries and written from them: 20.5 a step, 49.5 a flush. The count to hold it to is pages turned
+  into rows a commit, 21.9 and 51.9, and its floor is none.
+- **Every node is built twice**, once to count: 157 µs a step, 483 a flush. Its floor is once.
+- **`left()` reads nothing and still takes 117 µs a step and 528 a flush**, 2.5 to 4.4 µs for a page it finds
+  from a note. Two thirds is `reached` and `pages_of`. Its floor is a lookup a page.
+- **`Store::page` is called 2.7 times for each page a step touches**, 128 for 47, with one copy each. Its floor
+  is the pages touched.
+- **An fstat before every write**, 25.5 a step. Its floor is none.
+- **A delete costs 1.8 puts and 4.6 gets.**
+
 ### Which rows are where
 
 - **At the floor, with a count test holding it:** none yet on master. #369 brings a get to its leaf alone, and
