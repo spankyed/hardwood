@@ -591,7 +591,9 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
   neighbour, so a commit that touches such a half reads a page beside its path, which the store most often
   holds already. Saving it would take the page saying it is a settled half (a change to the format), or
   smallness weighed at a prefix the parent gives (which changes shapes). Neither is taken until the step's
-  reading says what the read costs.
+  reading says what the read costs. Since 2026-12-11 a join is weighed against every page what it joins was read
+  as, where joins made either, and not the last two alone, and the separator falls on the entry the join gives it;
+  a group of one page is never left alone (the night's long test found both, `docs/notebook.md`).
 - **No bytes of a file reach the tree yet.** `file.any-bytes-safe` is held for the format's readers and the
   store (`hardwood_checks::bytes`, and the target in `fuzz/`). A `Db` reads a page only if its checksum is what
   its parent says, up to a root the kernel holds in memory, so nothing a fuzzer writes reaches a load, a

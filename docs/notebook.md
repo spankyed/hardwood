@@ -20,6 +20,18 @@ whoever writes this up.
 
 ## What was found
 
+- **2026-12-11, the kernel's writer. W8's assert fired in the night's long test.** `the_kernel_answers_as_the_reference_on_deep_trees_at_length`
+  failed at master on "a join wrote again the pages it read", at seeds 1, 4 and 10 of ten deep trees. Two things
+  were wrong with the decision, both in what it weighed and not in the assert. Two branches were weighed with the
+  second's first *written* entry under the separator, where the join gives the separator to its first entry: they
+  differ where this write emptied that entry, and the pair cut back was joined. And a join was weighed only as two
+  pages, where the node it joined into may itself have been made by joins: a leaf of six rows, then two, then two,
+  each join seen as not cutting back where the last two met, was cut at six and eight, the three pages it was read
+  as. The decision now weighs every place its parts met, which joins keep in every build and not only in one with
+  checks. That turned up a third thing: a part that held nothing is no page, and a join of it reads and writes
+  nothing more, so such a join is always made, or what is small beside it stops there (`account.rs` caught that,
+  at a page of 187 bytes). The old rule's count of joins cut back now counts one more in `joined.rs`: the page
+  before an emptied one and a small one, read and written as it was.
 - **2026-12-08, the measurer. A checksum a byte at a step came to half of a point read, timed by a scratch
   program.** A point read through the door took about 22 µs where LMDB's took about 1; about 11 µs of it was
   CRC32C over a 4 KiB page, one table, a byte at a step, and a point read meets four pages. Eight tables brought a
