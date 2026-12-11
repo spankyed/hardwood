@@ -946,7 +946,15 @@ code.
     after it too copies 49 to 53 where both lie in one leaf. Six mutants planted by hand, each caught: the
     prefix written every row, the key not cut back, cut back a byte short, not cleared at a leaf, and each half
     of the count left out.
-  - **The time** beside LMDB is owed: the machine's disk filled as it was to be taken.
+  - **The time, against what was written** (R14 over R11, R12, R8 and R9 merged in a copy never pushed, 200
+    rounds beside LMDB, load 10 to 15): a scan of 100,000 rows copied out **6.95 ms against 5.00**, 1.39 of
+    LMDB's, where 7.0 ms was written and 8.64 was read before; a row by closure **16.5 ns** at the least of
+    rounds, where 17 was written. The time is as written; the ratio is 1.39 and not 1.33 because LMDB read 5.00
+    this time and 5.26 the last.
+  - **What is left of a scan's row.** By closure, 16.5 ns against the cursor's 9.8. Copied out, 69.5 ns against
+    50.0: the walk is 6.8 of that 19.5, and both make the same two copies into the same kind of list, so some 12
+    ns a row is not yet accounted for. It is to be split by samples of the two side by side before anything is
+    changed for it.
 
 ## The checkpoint
 
