@@ -533,6 +533,11 @@ impl<F: File> Db<F> {
         each: &mut dyn FnMut(&[u8], &[u8]) -> bool,
         key: &mut Bytes,
     ) -> Result<bool, Error> {
+        if level == 1
+            && let Some(more) = self.walk_in_parts(child, range, backward, each, key)?
+        {
+            return Ok(more);
+        }
         let (bytes, is_leaf) = self.believed(child, level)?;
         if !is_leaf {
             let branch = Branch::open(&bytes)?;
@@ -545,8 +550,48 @@ impl<F: File> Db<F> {
             }
             return Ok(true);
         }
-        let leaf = Leaf::open(&bytes)?;
-        let within = self.cells_within(&leaf, range)?;
+        self.walk_leaf(&Leaf::open(&bytes)?, range, backward, each, key)
+    }
+
+    /// [`Db::walk_on_page`], of a leaf this tree has held whole and does not keep, read into bytes the tree has
+    /// and not kept (R16): a walk of more leaves than are kept asks the allocator for no page and pushes out
+    /// nothing that is kept. None, and nothing given, where the leaf is not read so, as [`Db::get_in_parts`]
+    /// says, but that a leaf walked again is read so again: the walk then reads the page whole.
+    fn walk_in_parts(
+        &mut self,
+        child: &Child,
+        range: &Range,
+        backward: bool,
+        each: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+        key: &mut Bytes,
+    ) -> Result<Option<bool>, Error> {
+        let expected = (child.checksum, child.stamp);
+        if !self.in_parts || !self.store.structure_held(child.page, expected) || self.kept.has(child.page) {
+            return Ok(None);
+        }
+        let mut parts = core::mem::take(&mut self.parts);
+        parts.resize(self.store.page_size(), 0);
+        let walked = self.store.part(child.page, 0, &mut parts).map_err(Error::from).and_then(|()| {
+            // What the page begins with is held to its parent, as a get by parts holds it.
+            if !Store::<F>::begins_as(&parts, expected) {
+                return Ok(None);
+            }
+            self.walk_leaf(&Leaf::open(&parts)?, range, backward, each, key).map(Some)
+        });
+        self.parts = parts;
+        walked
+    }
+
+    /// The rows of a leaf that are within a range, given to `each` in order: whether it asked for more.
+    fn walk_leaf(
+        &mut self,
+        leaf: &Leaf<'_>,
+        range: &Range,
+        backward: bool,
+        each: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+        key: &mut Bytes,
+    ) -> Result<bool, Error> {
+        let within = self.cells_within(leaf, range)?;
         // The leaf's prefix is written once, and each key's part after it over the one before (R14).
         let prefix = leaf.prefix().len();
         key.clear();
@@ -557,18 +602,38 @@ impl<F: File> Db<F> {
             key.truncate(prefix);
             key.extend_from_slice(cell.key.here);
             self.key_bytes += cell.key.here.len() as u64;
-            if let Some(rest) = &cell.key.rest {
-                key.extend(self.spilled(rest)?);
-            }
-            let more = match cell.value.rest {
-                Some(rest) => each(key, &self.spilled(&rest)?),
-                None => each(key, cell.value.here),
+            // A row that lies whole in its leaf, as most do, is given as it is. One that goes on elsewhere is
+            // read apart, so that no cell is written to memory to be handed there (R16).
+            let more = if cell.key.rest.is_none() && cell.value.rest.is_none() {
+                each(key, cell.value.here)
+            } else {
+                self.row_elsewhere(cell.key.rest, cell.value, key, each)?
             };
             if !more {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// A row of a walk whose key or value goes on in pages of its own, given to `each` whole: whether it asked
+    /// for more. `key` has what the row's cell has of its key.
+    #[cold]
+    #[inline(never)]
+    fn row_elsewhere(
+        &mut self,
+        key_rest: Option<Spill>,
+        value: Part<'_>,
+        key: &mut Bytes,
+        each: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<bool, Error> {
+        if let Some(rest) = &key_rest {
+            key.extend(self.spilled(rest)?);
+        }
+        Ok(match value.rest {
+            Some(rest) => each(key, &self.spilled(&rest)?),
+            None => each(key, value.here),
+        })
     }
 
     /// [`Db::count_in`], of the page `child` and those under it, each searched where the store has it (R8). `covered`

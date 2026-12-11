@@ -192,3 +192,63 @@ fn a_row_given_to_a_closure_where_it_lies_asks_the_allocator_for_nothing() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A walk of more leaves than a reader keeps asks the allocator for no page (R16): the leaves were held whole by a
+/// walk before, and each is read into bytes the reader has. So a scan by closure asks once, whatever its leaves
+/// are, where it asked once a leaf, and a get of a row of such a tree by closure asks for nothing.
+#[test]
+fn a_walk_of_more_leaves_than_are_kept_asks_the_allocator_for_no_page() {
+    const WIDE: u64 = 100_000;
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("walks-wide");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("the directory is made");
+    let db = Db::open(&dir).expect("it opens");
+    db.write(|tx| (0..WIDE).try_for_each(|n| tx.put(b"index", &key(n), &n.to_be_bytes()).map(|_| ())))
+        .expect("it commits");
+    let walk = |snap: &mut hardwood::Snap<'_>, reverse: bool| {
+        let mut rows = 0;
+        let asked = asked(|| {
+            snap.scan_with(b"index", &(Bound::Unbounded, Bound::Unbounded), reverse, |key, value| {
+                assert_eq!(key[24..], *value);
+                rows += 1;
+                ControlFlow::<()>::Continue(())
+            })
+            .map(|_| ())
+        });
+        assert_eq!(rows, WIDE);
+        asked
+    };
+    db.read(|snap| {
+        // Every leaf read whole once, summed and held: a page asked for each, some four hundred.
+        let first = walk(snap, false);
+        assert!(first > 300, "{first} asks by the walk that first reads {WIDE} rows' leaves");
+        // The bytes a leaf is read into are asked for once, by the first walk that reads one so, and the branches
+        // the first walk's leaves pushed out of what is kept are read again, a page each.
+        let second = walk(snap, false);
+        assert!(second <= 16, "a walk of leaves held asked the allocator {second} times");
+        for reverse in [false, true] {
+            assert_eq!(walk(snap, reverse), 1, "a walk of leaves held, backward: {reverse}");
+        }
+        // Gets from leaf to leaf, each by parts: once the branches over them are kept, nothing is asked for.
+        let mut gets = || {
+            let mut sum = 0;
+            let got = asked(|| {
+                (0..1_000).try_for_each(|n| {
+                    let row = (n * 7_919 + 13) % WIDE;
+                    let found = snap.get_with(b"index", &key(row), |value| sum += u64::from(value[7]))?;
+                    assert!(found.is_some(), "row {row}");
+                    Ok(())
+                })
+            });
+            (got, sum)
+        };
+        let (first, sum) = gets();
+        assert!(first <= 16, "1,000 gets by closure asked the allocator {first} times");
+        assert_eq!(gets(), (0, sum), "1,000 gets by closure, again");
+        assert_eq!(sum, (0..1_000).map(|n| ((n * 7_919 + 13) % WIDE) % 256).sum::<u64>());
+        Ok::<(), Error>(())
+    })
+    .expect("it reads");
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
