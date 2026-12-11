@@ -20,6 +20,19 @@ whoever writes this up.
 
 ## What was found
 
+- **2026-12-11, the kernel's writer. A swap the model made one step, and a reader it did not have.**
+  hardwood-performance, building R12, a reader that begins from the tree the reader before it left where its slot
+  holds that very commit, found that a slot holding a number does not keep that commit whole. A writer that finds
+  a slot pending swaps it for given the newest; the reader's own swap may go first, with a number it loaded before
+  the commit just made; and the writer, refused, counted nothing, on the word that the reader held no older than
+  the newest. The next commit may then reuse what the held one had. `reclaim.rs` could not show it: its writer
+  read a slot and gave it in one step. It loads, then gives, now, as `readers::look_at` does, and its five runs say
+  what was found. Today's readers, which read the root word once their slot holds a number, read nothing reused,
+  but a slot does not keep what it holds (17 steps). A reader of a tree it kept, at what its slot holds, reads
+  reused pages (17 steps). Loading the committed number again once the slot holds, and reading the kept tree only
+  if it is still that number, is sound; so is a writer that counts what a refused give finds the slot holding,
+  with or without that second load. The second is the kernel's to take: one line of `look_at`, and the comment
+  there, which was wrong, made true. design.md says what today's readers rest on, and that R12 changes it.
 - **2026-12-08, the measurer. A checksum a byte at a step came to half of a point read, timed by a scratch
   program.** A point read through the door took about 22 µs where LMDB's took about 1; about 11 µs of it was
   CRC32C over a 4 KiB page, one table, a byte at a step, and a point read meets four pages. Eight tables brought a
