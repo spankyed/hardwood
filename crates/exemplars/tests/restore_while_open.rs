@@ -10,7 +10,7 @@
 
 mod helper;
 
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 
 use hardwood::{Db, Ranges, Seq};
 use hardwood_exemplars::Place;
@@ -49,12 +49,14 @@ fn planted(db: &Db, rows: &[(Vec<u8>, Vec<u8>)]) -> Seq {
 fn backed_up(db: &Db) -> (Vec<u8>, Seq) {
     db.read_kept(|snap| {
         let mut bytes = Vec::new();
-        for (key, value) in snap.scan(DATA, &ALL, false, usize::MAX)? {
+        // Each row is written from where it lies: nothing is copied but into the backup.
+        snap.scan_with(DATA, &ALL, false, |key, value| {
             for part in [key, value] {
                 bytes.extend_from_slice(&(part.len() as u32).to_le_bytes());
-                bytes.extend_from_slice(&part);
+                bytes.extend_from_slice(part);
             }
-        }
+            ControlFlow::<()>::Continue(())
+        })?;
         Ok::<_, hardwood::Error>(bytes)
     })
     .expect("it is backed up")
