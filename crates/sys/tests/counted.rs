@@ -351,7 +351,7 @@ fn a_commit_that_seals_asks_the_old_segment_once_and_the_one_after_it_asks_as_an
     let mut each = Vec::new();
     for round in 0..40u32 {
         let (before, had) = (counts.read(), segments(&dir));
-        hold.transact(|db| db.put(b"t", &key(round), &[round as u8; 6_000]).map(|_| ())).expect("it is committed");
+        hold.transact(|db| db.put(b"t", &key(round), &[round as u8; 100_000]).map(|_| ())).expect("it is committed");
         each.push((segments(&dir) - had, counts.read().since(before)));
     }
     let sealed = each.iter().filter(|(sealed, _)| *sealed > 0).count();
