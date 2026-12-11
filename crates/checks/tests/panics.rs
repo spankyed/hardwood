@@ -295,7 +295,10 @@ fn run(n: u64) -> (bool, usize) {
         let mut made = match &answered {
             Ok(Ok(())) => Made::Yes,
             Ok(Err(_)) => Made::No,
-            Err(_) => {
+            Err(payload) => {
+                // Only the panic this test makes is looked for: any other is the kernel's or the system's own, and fails.
+                let said = payload.downcast_ref::<String>().map(String::as_str).unwrap_or("a panic without a message");
+                assert!(said.starts_with("at call "), "{at}: a panic this test did not make: {said} (the planted one came in step {at_call}: {panicked})");
                 panicked = true;
                 at_call = step;
                 // A write held open that a panic came inside is let go of, as a caller that catches it does: the
