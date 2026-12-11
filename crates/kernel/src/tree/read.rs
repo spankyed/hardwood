@@ -861,7 +861,9 @@ impl<F: File> Db<F> {
         } else if self.abandoned {
             // No commit has said anything of the space: nothing is given out but the header's page.
             own(&mut self.store)?.given_out(1)?;
-            self.space = Space::new();
+            let mut space = Space::new();
+            space.counted_as(&self.space);
+            self.space = space;
             self.dropped.clear();
             self.said = None;
         }
@@ -916,6 +918,8 @@ impl<F: File> Db<F> {
         if self.write.is_some() {
             return Err(Error::WriteOpen);
         }
+        // A tree a reader before left is of that reader's commit: this one's takes its place.
+        self.commits.truncate(1);
         let Some((page, height)) = root else {
             self.commits.push(Commit { seq: held, catalog: None, height: 0, space: None });
             return Ok(held);
