@@ -1354,9 +1354,19 @@ And by the function the time is in, whatever called it:
   whether or not anyone waits for a commit, where LMDB opened `MDB_NOSYNC` never syncs. That the door does it is
   the design: one meaning of durable, and a journal cut only behind a synced data file. What is not decided is
   how often, how much journal a checkpoint waits for (the larger of `BACKPRESSURE` and a quarter of the data
-  file, `Hold::wants_checkpoint`), and whether a checkpoint needs both of its syncs of the journal. This reading
-  has no count of checkpoints a flush; that count is the next thing read. A checkpoint at twice the journal
-  would at best halve the 14.8%. On a virtual machine whose disk is its host's to flush the share is not this
+  file, `Hold::wants_checkpoint`), and whether a checkpoint needs both of its syncs of the journal. A checkpoint
+  at twice the bound would at best halve the 14.8%.
+  **Counted** (the same copy printing each sync and each forced checkpoint, 480 flushes of each reply, loaded,
+  which moves no count): the reply appended to forces 124 checkpoints, one in 3.9 flushes, and makes 97
+  segments of 1 MiB, one in 4.9 flushes, 212 KiB of journal a flush. Its 566 syncs of a file are 124 of the data
+  file at 20 ms each, 248 of the journal at a checkpoint and 194 at a segment made, at 4 ms each; and 97 of the
+  directory. The reply as the app writes one forces 8 in 480. **It is not the journal that forces them:** 0.8
+  MiB of journal lies between two, against a bound of 33 MiB at this shape. It is the pages waiting, the other
+  half of the rule: a flush leaves some 2,300 pages of 4 KiB to be given out again, 9 MiB, and four flushes pass
+  a quarter of a data file of 134 MiB. So the share is this shape's: at the whole shape the file is ten times
+  this and a flush frees the same, one checkpoint in some 35 flushes where this reads one in 3.9, and what a
+  checkpoint costs there is the runner's to say. What W16 decides is then whether pages waiting should force a
+  checkpoint at a quarter of the file where the file is small, and the journal's second sync. On a virtual machine whose disk is its host's to flush the share is not this
   one, and the runner's rows carry it.
 - **The other 2.1% of syncs is a journal segment made** (`journal::make` under `Journal::ready`): the new
   segment synced, and its directory. A reply appended to fills segments quickly, its text and its index values
