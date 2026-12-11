@@ -822,6 +822,8 @@ pub struct Db<F: File> {
     found: Found,
     /// How many times a catalog has been searched for a name.
     searched: u64,
+    /// How many pages have been turned into rows or entries in memory.
+    as_rows: u64,
     /// What each handle holds: the commit's place among the commits.
     held: BTreeMap<u64, usize>,
     /// How many handles have been given.
@@ -1132,9 +1134,6 @@ const FULL: Error = Error::Store(store::Error::System(crate::system::Fault::Full
 /// How many pages of dropped subtrees a commit reads, to put them and what is under them in the queue.
 const WALKS: usize = 64;
 
-/// How many pages a database keeps in memory.
-const KEEPS: usize = 256;
-
 /// A catalog, by its root as its parent says it, and what was found in it under each name asked for.
 type Found = (Option<(PageNumber, u32, Seq)>, Vec<(Bytes, Option<Tree>)>);
 
@@ -1166,13 +1165,17 @@ fn before_end(range: &Range, key: &[u8]) -> bool {
 
 /// Whether every key from `low` up to but not `high` is in `range`: `high` of `None` is no upper end.
 fn covers(range: &Range, low: &[u8], high: Option<&[u8]>) -> bool {
-    let from = after_start(range, low);
+    covered(range, low, high) == (true, true)
+}
+
+/// Whether the keys from `low` up to but not `high` begin in `range`, and whether they end in it.
+fn covered(range: &Range, low: &[u8], high: Option<&[u8]>) -> (bool, bool) {
     let to = match (&range.1, high) {
         (Bound::Unbounded, _) => true,
         (_, None) => false,
         (Bound::Included(end) | Bound::Excluded(end), Some(high)) => high <= end.as_slice(),
     };
-    from && to
+    (after_start(range, low), to)
 }
 
 /// Whether no key from `low` up to but not `high` is in `range`.
@@ -1237,29 +1240,18 @@ impl<F: File> Db<F> {
     /// a write begun on it panics at its first change of the store.
     #[must_use]
     pub fn shared(store: Rc<Store<F>>) -> Db<F> {
-        // It begins with the pages the store's last reader kept, if no reader has them (R7).
-        let kept = store.lend_kept();
-        let mut db = Db::over(Access::Shared(store));
-        if let Some(kept) = kept {
-            db.kept = kept;
-        }
-        db
-    }
-
-    /// End a tree that was only read: the pages it kept are left with its store for the next reader.
-    pub fn leave(self) {
-        let Db { store, kept, .. } = self;
-        store.leave_kept(kept);
+        Db::over(Access::Shared(store))
     }
 
     fn over(store: Access<F>) -> Db<F> {
         let none = Commit { seq: Seq::NONE, catalog: None, height: 0, space: None };
         Db {
             store,
-            kept: Kept::new(KEEPS),
+            kept: Kept::default(),
             commits: vec![none],
             found: (None, Vec::new()),
             searched: 0,
+            as_rows: 0,
             held: BTreeMap::new(),
             handles: 0,
             write: None,
@@ -1450,6 +1442,14 @@ impl<F: File> Db<F> {
         self.searched
     }
 
+    /// How many pages have been turned into rows or entries in memory since it was made or opened: what a write does
+    /// to a branch it changes under, and no read does, which walks a page where the store has it (R8). A leaf a write
+    /// holds as its page's bytes is not counted.
+    #[must_use]
+    pub fn pages_as_rows(&self) -> u64 {
+        self.as_rows
+    }
+
     /// Of what [`Db::runs_written`] counts, the space chain's, since it was made or opened: the commits that wrote a
     /// chain, those of them whose chain lay whole from the page past the last the commit wrote on (W3b), the
     /// chain's pages, and the runs they added to the commit's own, which are the calls the chain cost.
@@ -1469,8 +1469,8 @@ impl<F: File> Db<F> {
         self.chain_rounds
     }
 
-    /// Keep no more than `keeps` pages in memory from now on, for a check that wants what is kept to run short. What
-    /// is kept now is forgotten.
+    /// Keep no more than `keeps` branches in memory from now on and `keeps` pages that are not, for a check that
+    /// wants what is kept to run short. What is kept now is forgotten.
     #[doc(hidden)]
     pub fn keep_pages(&mut self, keeps: usize) {
         self.kept = Kept::new(keeps);
@@ -1489,7 +1489,7 @@ impl<F: File> Db<F> {
     /// file and holds each to its checksum, as a database just opened would. What a write has changed is the
     /// write's and is not forgotten. It is for a check: when a database can be opened again, this goes.
     pub fn forget(&mut self) {
-        self.kept = Kept::new(KEEPS);
+        self.kept.clear();
         self.store.forget();
         self.found = (None, Vec::new());
     }
