@@ -658,8 +658,8 @@ impl<F: File> Db<F> {
     /// Build the space from nothing, or from what the process's own commit said, by the pages read back.
     fn build_space(&mut self, back: Back) -> Result<(), Error> {
         let Read { said, free, waiting } = self.built(&back)?;
-        self.followed += (free.len() + waiting.len()) as u64;
         let mut space = Space::new();
+        space.counted_as(&self.space);
         free.iter().for_each(|extent| space.give(*extent));
         waiting.iter().for_each(|(commit, extent)| space.queue(*commit, *extent));
         space.said();
@@ -705,24 +705,21 @@ impl<F: File> Db<F> {
         let followed = following(said, &self.space, back);
         // The definition: what building from what was said comes to.
         #[cfg(debug_assertions)]
-        let built = self.built(back);
+        let built = self.space.unlooked(|| self.built(back));
         #[cfg(debug_assertions)]
         assert_eq!(followed.is_ok(), built.is_ok(), "following refuses what building refuses: {followed:?}");
         let (end, changed, dropped) = followed?;
         let mut chain = said.chain.clone();
         chain.extend(back.read.iter().rev().map(|(this, _)| *this));
         let whole = said.whole;
-        self.followed +=
-            (changed.free_out.len() + changed.free_in.len() + changed.waiting_out.len() + changed.waiting_in.len())
-                as u64;
         own(&mut self.store)?.given_out(end)?;
         self.space.follow(&changed);
         #[cfg(debug_assertions)]
         let lists = {
             let built = built.expect("it was built");
-            let mut waiting: Vec<(u64, Extent)> = self.space.queued().collect();
+            let mut waiting: Vec<(u64, Extent)> = self.space.unlooked(|| self.space.queued().collect());
             waiting.sort_unstable();
-            let told: Vec<Extent> = self.space.told().collect();
+            let told: Vec<Extent> = self.space.unlooked(|| self.space.told().collect());
             assert!(
                 told == built.free && waiting == built.waiting,
                 "what following does is what building from what was said comes to"

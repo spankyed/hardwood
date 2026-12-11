@@ -836,8 +836,6 @@ pub struct Db<F: File> {
     dropped: Vec<(u64, Child, u8)>,
     /// What the newest commit this process has the space of said of it, and the chain it said it in.
     said: Option<chain::Said>,
-    /// How many extents following other processes' commits has looked at: [`Db::followed`].
-    followed: u64,
     /// Where the commit being made is putting its pages.
     plan: Plan,
     /// How many times a read of what was dropped was put off.
@@ -1267,7 +1265,6 @@ impl<F: File> Db<F> {
             write: None,
             space: Space::new(),
             dropped: Vec::new(),
-            followed: 0,
             said: None,
             plan: Plan::default(),
             put_off: 0,
@@ -1506,15 +1503,6 @@ impl<F: File> Db<F> {
     pub fn root(&self, at: At) -> Result<Option<Root>, Error> {
         let commit = self.commit_at(at)?;
         Ok(commit.catalog.map(|under| Root { child: under.child, height: commit.height }))
-    }
-
-    /// How many extents, free or waiting, following other processes' commits has looked at since this was made: what
-    /// changed, where it stopped at a commit of its own (W7), and all of it where it read a chain whole. For a count to
-    /// hold; not part of the door.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn followed(&self) -> u64 {
-        self.followed
     }
 
     /// Which pages are free and which wait to be, for a check to hold to what the file has.

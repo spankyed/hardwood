@@ -581,6 +581,12 @@ fn followed_after(first: &Change<'_>, then: &[Change<'_>], pages: u64) -> (Resul
     (adopted, read, looked)
 }
 
+/// Of a follow refused, what it answered and how many pages it read: what it looked at before it found what it
+/// refused is not a cost a commit has.
+fn refused_after((adopted, read, _): (Result<(), Error>, usize, u64)) -> (Result<(), Error>, usize) {
+    (adopted, read)
+}
+
 /// As [`followed_after`], with `between` done to the database after it adopted the first page and before it follows:
 /// and the database.
 fn followed_after_doing(
@@ -609,9 +615,9 @@ fn followed_after_doing(
         newest = bytes;
     }
     between(&mut db);
-    let (read, looked) = (db.store().file().asked(Call::CopyOut).0, db.followed());
+    let (read, looked) = (db.store().file().asked(Call::CopyOut).0, db.costs().extents_looked_at);
     let adopted = db.adopt_space(spill(3 + then.len() as u64, pages, &newest));
-    let (read, looked) = (db.store().file().asked(Call::CopyOut).0 - read, db.followed() - looked);
+    let (read, looked) = (db.store().file().asked(Call::CopyOut).0 - read, db.costs().extents_looked_at - looked);
     (adopted, read, looked, db)
 }
 
@@ -671,12 +677,15 @@ fn a_follower_that_stops_at_its_own_commit_does_what_the_pages_after_say_and_ref
     let at_ten = Change { end: 10, ..Change::default() };
     // Done: what waited at (6, 1) released, joined to (5, 1) as (5, 2).
     let done = Change { free_out: &[(5, 1)], free_in: &[(5, 2)], waiting_out: &[(1, (6, 1))], ..at_ten };
-    assert_eq!(then(done), (Ok(()), 2, 3), "an extent out, one in, an entry out");
-    // The end falls, and everything is within it.
-    assert_eq!(then(Change { end: 9, ..Change::default() }), (Ok(()), 2, 0));
-    // An extent that comes and goes again over two pages is no change.
+    // Looked at, written before it was read: in following, whether each was so, one each, and the extent that came
+    // to be's neighbour on either side, the one before it being the one that went and so passed, two; in doing it,
+    // the one that went and its free part, two, the entry, one, and the one that came and what it joins, three.
+    assert_eq!(then(done), (Ok(()), 2, 11), "an extent out, one in, an entry out");
+    // The end falls, and everything is within it: every extent as said is looked at, two free and one waiting.
+    assert_eq!(then(Change { end: 9, ..Change::default() }), (Ok(()), 2, 3));
+    // An extent that comes and goes again over two pages is no change: whether it was free, looked at once.
     let (came, went) = (Change { free_in: &[(2, 1)], ..at_ten }, Change { free_out: &[(2, 1)], ..at_ten });
-    assert_eq!(followed_after(&first, &[came, went], 3), (Ok(()), 3, 0));
+    assert_eq!(followed_after(&first, &[came, went], 3), (Ok(()), 3, 1));
     let refused = [
         ("what is not free goes", Change { free_out: &[(5, 2)], ..at_ten }),
         ("what is free comes", Change { free_in: &[(8, 1)], ..at_ten }),
@@ -690,14 +699,14 @@ fn a_follower_that_stops_at_its_own_commit_does_what_the_pages_after_say_and_ref
         ("the end falls under what is free", Change { end: 8, ..Change::default() }),
     ];
     for (what, change) in refused {
-        assert_eq!(then(change), (REFUSED, 2, 0), "{what}");
+        assert_eq!(refused_after(then(change)), (REFUSED, 2), "{what}");
     }
     // The end falls under what waits, what was free having gone first.
     let (gone, fallen) = (Change { free_out: &[(8, 1)], ..at_ten }, Change { end: 6, free_out: &[(5, 1)], ..at_ten });
-    assert_eq!(followed_after(&first, &[gone, fallen], 3), (REFUSED, 3, 0), "the end falls under what waits");
+    assert_eq!(refused_after(followed_after(&first, &[gone, fallen], 3)), (REFUSED, 3), "the end falls under what waits");
     // Where one an earlier page put in begins.
     let (one, other) = (Change { free_in: &[(2, 1)], ..at_ten }, Change { free_in: &[(2, 2)], ..at_ten });
-    assert_eq!(followed_after(&first, &[one, other], 3), (REFUSED, 3, 0), "where one that came begins");
+    assert_eq!(refused_after(followed_after(&first, &[one, other], 3)), (REFUSED, 3), "where one that came begins");
     // What a page put in, a later page's end leaves out.
     let at_twelve = Change { end: 12, ..Change::default() };
     let refused_by_a_later_end = [
@@ -705,7 +714,7 @@ fn a_follower_that_stops_at_its_own_commit_does_what_the_pages_after_say_and_ref
         ("waiting", Change { waiting_in: &[(2, (10, 2))], ..at_twelve }),
     ];
     for (what, change) in refused_by_a_later_end {
-        assert_eq!(followed_after(&first, &[change, at_ten], 3), (REFUSED, 3, 0), "{what} past a later end");
+        assert_eq!(refused_after(followed_after(&first, &[change, at_ten], 3)), (REFUSED, 3), "{what} past a later end");
     }
     // A commit whose chain is not as long as its pages and the follower's come to.
     assert_eq!(followed_after(&first, &[at_ten], 3).0, REFUSED, "a chain longer than its pages");
@@ -736,10 +745,10 @@ fn following_one_commit(extents: u64) -> (u64, usize, usize) {
         let follower =
             follower.get_or_insert_with(|| Db::open(file_of(writer.store().file().bytes())).expect("it opens"));
         share(follower, writer.store().file().bytes());
-        let before = follower.followed();
+        let before = follower.costs().extents_looked_at;
         assert_eq!(follower.adopt_space(spill), Ok(()), "commit {c}");
         assert_eq!(followers(follower), writers(&writer), "commit {c}");
-        looked = follower.followed() - before;
+        looked = follower.costs().extents_looked_at - before;
         let seq = writer.seq(At::Newest).expect("it is there");
         let said = said_changed(&writer, seq);
         changed = said.0.len() + said.1.len() + said.2.len() + said.3.len();
@@ -755,17 +764,19 @@ fn following_one_commit(extents: u64) -> (u64, usize, usize) {
     (looked, changed, writer.space().free().count())
 }
 
-/// A follower a commit behind looks at what that commit changed of the space, and not at what is free: as many
-/// extents as the commit's pages say changed, in a file with a hundred free and in one with ten thousand (W7,
-/// `cost.commit-by-what-it-changed` over two processes).
+/// A follower a commit behind looks at what that commit changed of the space, and not at what is free: a few extents
+/// for each the commit's pages say changed, in a file with a hundred free and in one with ten thousand (W7,
+/// `cost.run-by-what-it-changed` over two processes). Counted by the space's own look, as a commit's are.
 #[test]
 fn a_follower_a_commit_behind_looks_at_what_the_commit_changed_however_many_are_free() {
     let (few, few_changed, few_free) = following_one_commit(100);
     let (many, many_changed, many_free) = following_one_commit(10_000);
     eprintln!("followed: {few} extents looked at with {few_free} free, {many} with {many_free}");
     assert!(few_free >= 90 && many_free >= 9_000, "{few_free} and {many_free} free");
-    // Written before it was read: under 32 in both, a handful of pages taken, queued and released. That they would be
-    // the same was written too, and was wrong: 8 and 5, as the commit's pages differ by where what was freed lies.
-    assert_eq!((few as usize, many as usize), (few_changed, many_changed), "what the commit changed, and no more");
-    assert!(few < 32 && many < 32, "{few} and {many}");
+    // Written before it was read: at most eight for each extent changed and sixteen more, and under 64 in both. Each
+    // extent changed is looked at once whether it was so, and done with its neighbours, its free parts and what waits
+    // beside it; nothing it looks at grows with what is free.
+    let bound = |changed: usize| 8 * changed as u64 + 16;
+    assert!(few <= bound(few_changed) && many <= bound(many_changed), "{few} of {few_changed}, {many} of {many_changed}");
+    assert!(few < 64 && many < 64, "{few} and {many}");
 }

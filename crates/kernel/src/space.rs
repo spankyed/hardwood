@@ -145,6 +145,12 @@ impl Space {
         self.released.0.get()
     }
 
+    /// Carry on the counts of what `before` looked at, as a space built in its place.
+    pub fn counted_as(&mut self, before: &Space) {
+        self.looked = before.looked.clone();
+        self.released = before.released.clone();
+    }
+
     /// What `check` answers, what it looks at not counted: a check's reading of the space is not an operation's.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
@@ -522,23 +528,24 @@ impl Space {
     /// Whether `extent` is free as a commit says it, whole: an extent of [`Space::told`].
     #[must_use]
     pub fn is_told(&self, (first, pages): Extent) -> bool {
+        self.look(1);
         self.told.get(&first) == Some(&pages)
     }
 
     /// The extents free as a commit says it that begin before `page`, the nearest first.
     pub fn told_before(&self, page: u64) -> impl Iterator<Item = Extent> + '_ {
-        self.told.range(..page).rev().map(|(&first, &pages)| (first, pages))
+        self.told.range(..page).rev().inspect(|_| self.look(1)).map(|(&first, &pages)| (first, pages))
     }
 
     /// The extents free as a commit says it that begin at `page` or after, the nearest first.
     pub fn told_from(&self, page: u64) -> impl Iterator<Item = Extent> + '_ {
-        self.told.range(page..).map(|(&first, &pages)| (first, pages))
+        self.told.range(page..).inspect(|_| self.look(1)).map(|(&first, &pages)| (first, pages))
     }
 
     /// Whether `extent` waits under `commit`.
     #[must_use]
     pub fn waits(&self, (commit, extent): (u64, Extent)) -> bool {
-        self.queued.get(&commit).is_some_and(|under| under.contains(&extent))
+        self.queued.get(&commit).is_some_and(|under| under.iter().inspect(|_| self.look(1)).any(|&had| had == extent))
     }
 
     /// Have the space be as it was last said, with `changed` done, as a process that follows another's commits reads
@@ -570,19 +577,30 @@ impl Space {
     /// Do what `changed` says, held to it as [`Space::follow`] says.
     fn change(&mut self, changed: &Changed) {
         for &(first, pages) in &changed.free_out {
-            debug_assert!(self.is_told((first, pages)), "{first}..{} was free as a commit says it", first + pages);
+            #[cfg(debug_assertions)]
+            debug_assert!(
+                self.unlooked(|| self.is_told((first, pages))),
+                "{first}..{} was free as a commit says it",
+                first + pages
+            );
+            self.look(1);
             self.tell((first, pages), false);
             // Its pages are free, or held out, and every extent of either that has one lies within it: none touches
             // another extent free as a commit says it.
             let free: Vec<Extent> = self.free.range(first..first + pages).map(|(&at, &held)| (at, held)).collect();
+            self.look(free.len() as u64);
             for (at, held) in free {
                 self.remove(at, held);
             }
+            self.look(self.out.len() as u64);
             self.out.retain(|&extent| !overlap(extent, (first, pages)));
         }
         for &(commit, extent) in &changed.waiting_out {
             let under = self.queued.get_mut(&commit).expect("what stopped waiting waited");
             let at = under.iter().position(|&had| had == extent).expect("what stopped waiting waited");
+            // Each it passed over, and itself: a field of its own, as `under` holds what waits.
+            #[cfg(debug_assertions)]
+            self.looked.0.set(self.looked.0.get() + at as u64 + 1);
             under.remove(at);
             if under.is_empty() {
                 self.queued.remove(&commit);
@@ -595,6 +613,7 @@ impl Space {
             self.wait((commit, extent), false);
         }
         for &extent in &changed.free_in {
+            self.look(1);
             self.tell(extent, true);
             self.join(extent);
             self.hold_out_of(extent);
@@ -606,6 +625,7 @@ impl Space {
 
     /// Hold out what is leased of `extent`, which is free: what [`Space::hold_out`] does, for it alone.
     fn hold_out_of(&mut self, (first, pages): Extent) {
+        self.look(self.leased.len() as u64);
         for (at, held) in self.leased.clone() {
             let (from, to) = (first.max(at), (first + pages).min(at + held));
             if from >= to {
@@ -618,6 +638,7 @@ impl Space {
                 .take_while(|&(&at, &held)| at + held > from)
                 .map(|(&at, &held)| (at, held))
                 .collect();
+            self.look(over.len() as u64);
             for (at, held) in over {
                 self.remove(at, held);
                 let (from, to) = (from.max(at), to.min(at + held));
