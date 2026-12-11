@@ -6,10 +6,11 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
+use hardwood_format::journal::Op;
 use hardwood_kernel::commit::Hold;
 use hardwood_kernel::journal::LEAST;
 use hardwood_kernel::system::System;
-use hardwood_kernel::tree::{At, Db, Field, Layout, Range};
+use hardwood_kernel::tree::{At, Db, Done, Field, Layout, Range};
 use hardwood_sim::machine::{Machine, Process};
 
 const WHICH: [u8; 16] = *b"a database's own";
@@ -372,5 +373,38 @@ fn a_count_and_a_sum_read_the_pages_a_range_s_ends_are_in_and_no_page_between() 
             "{read} pages read for {held} rows, summed {summed}"
         );
         assert!(read >= 4, "{read} pages read: the tree is not of three levels, or an end's pages were not read");
+    }
+}
+
+/// A tree whose root says it holds a row more than its pages do: planted so by an operation written by hand, the
+/// root of a tree built aside with one added to its count, which nothing holds to the pages under it. The row past
+/// the last is then asked of a page that does not have it, a leaf where the tree is one leaf and a branch where it
+/// is more, and the answer is none, as it is of a list of the rows. Every row that is there is answered.
+#[test]
+fn a_row_past_the_last_of_a_tree_whose_root_counts_one_more_is_none() {
+    for rows in [5_u32, 2_000] {
+        let machine = Machine::new();
+        let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        let mut loading = hold.begin_load(Layout::default()).expect("the layout is sound");
+        for n in 0..rows {
+            hold.load(&mut loading, &key(n), &value(n, 1)).expect("it is loaded");
+        }
+        let planted = hold.loaded(&mut loading).expect("it is sealed").expect("it has rows");
+        assert_eq!(planted.count(), u64::from(rows));
+        let done = Done::Plant { tree: b"t".to_vec(), planted };
+        let Op::Plant { tree, root, extents } = done.op() else { panic!("a plant is carried as one") };
+        let more = Op::Plant { tree, root: hardwood_format::catalog::Entry { count: root.count + 1, ..root }, extents };
+        hold.transact(|db| db.apply(&more)).expect("it is planted");
+        let db = hold.tree();
+        let turned = db.pages_as_rows();
+        let mut listed: Vec<Vec<u8>> = (0..rows).map(key).collect();
+        listed.sort();
+        for (n, key) in listed.iter().enumerate() {
+            let found = db.select(At::Newest, b"t", n as u64).expect("it is read");
+            assert_eq!(found.map(|(key, _)| key).as_ref(), Some(key), "{rows} rows, the row with {n} before it");
+        }
+        assert_eq!(db.select(At::Newest, b"t", u64::from(rows)), Ok(None), "{rows} rows, the row the root counts");
+        assert_eq!(db.select(At::Newest, b"t", u64::from(rows) + 1), Ok(None), "{rows} rows, past what it counts");
+        assert_eq!(db.pages_as_rows(), turned, "{rows} rows: read in their pages");
     }
 }
