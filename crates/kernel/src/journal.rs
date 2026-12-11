@@ -206,6 +206,11 @@ pub struct Journal<F: File> {
     /// The segment this process last made ready. Made ready, a segment stays so: it is deleted only once the
     /// tail is past it, and the tail never goes back into a segment it has left but by a reading of it.
     ready: Option<u64>,
+    /// For each segment, a length it has at least: what this process made it, or last asked of it (W10). Nothing
+    /// cuts a segment: it is made, or made again, as long as it was or as the maker's size, whichever is longer, and
+    /// a write within it does not move its end. So what one process learned of a segment's length holds for it from
+    /// then on, as a floor; another process with a longer size may have made it longer since.
+    least: BTreeMap<u64, u64>,
     /// Each segment written since it was last synced.
     unsynced: BTreeSet<u64>,
     /// For each segment this process has a descriptor of, the newest commit whose record may have been written
@@ -240,15 +245,17 @@ impl<F: File> fmt::Debug for Journal<F> {
 }
 
 /// Make a segment, or make again one whose making may have been cut short: as long as `size`, its header
-/// written and synced, and its creation synced into the directory. What it holds past its header is dead.
-fn make<S: System>(system: &mut S, database: Database, number: u64, size: u64) -> Result<S::File, Error> {
+/// written and synced, and its creation synced into the directory. What it holds past its header is dead. Its
+/// length is what it is made: never shorter than it was.
+fn make<S: System>(system: &mut S, database: Database, number: u64, size: u64) -> Result<(S::File, u64), Error> {
     let mut file = system.segment(number, true)?.ok_or(Error::Missing(number))?;
-    let len = file.len().max(size);
-    file.grow(len)?;
+    let was = file.len();
+    let len = was.max(size);
+    file.grow_from(was, len)?;
     file.write(0, &Segment { database, number }.to_bytes())?;
     file.sync()?;
     system.sync_directory()?;
-    Ok(file)
+    Ok((file, len))
 }
 
 /// Whether a segment has a record, whole or not: its header was whole once, since nothing is written into one whose making
@@ -287,9 +294,10 @@ impl<F: File> Journal<F> {
     /// What the system refused.
     pub fn make<S: System<File = F>>(system: &mut S, database: Database, size: u64) -> Result<Journal<F>, Error> {
         assert!(size >= LEAST, "a segment of {size} bytes has no room for the largest record and a seal");
-        let file = make(system, database, 0, size)?;
+        let (file, len) = make(system, database, 0, size)?;
         let mut journal = Journal::new(database, size);
         journal.segments.insert(0, Some(file));
+        journal.least.insert(0, len);
         // Made by this process, before any record was written into it.
         journal.opened_after.insert(0, Seq::NONE);
         Ok(journal)
@@ -408,6 +416,7 @@ impl<F: File> Journal<F> {
             tail: Place::head(0),
             chain: None,
             ready: None,
+            least: BTreeMap::new(),
             unsynced: BTreeSet::new(),
             opened_after: BTreeMap::new(),
             opening: NOTHING,
@@ -488,8 +497,9 @@ impl<F: File> Journal<F> {
     pub fn ready<S: System<File = F>>(&mut self, system: &mut S) -> Result<(), Error> {
         let next = self.tail.segment + 1;
         if self.ready != Some(next) {
-            let file = make(system, self.database, next, self.size)?;
+            let (file, len) = make(system, self.database, next, self.size)?;
             self.segments.insert(next, Some(file));
+            self.least.insert(next, len);
             // Made by this process, before any record was written into it.
             self.opened_after.insert(next, Seq::NONE);
             self.ready = Some(next);
@@ -517,8 +527,7 @@ impl<F: File> Journal<F> {
             return Err(Error::NotASeal);
         }
         let len = self.build(kind, epoch, durable, ops)?;
-        let room = self.file(system, self.tail.segment)?.len();
-        if self.tail.at + len + SEAL > room {
+        if !self.has_room(system, self.tail.segment, self.tail.at + len + SEAL)? {
             let next = self.tail.segment + 1;
             if self.ready != Some(next) {
                 self.ready(system)?;
@@ -532,6 +541,27 @@ impl<F: File> Journal<F> {
         let (tail, chain) = self.write(len)?;
         self.at(tail, Some(chain));
         Ok(place)
+    }
+
+    /// Whether a segment reaches `end`: by the length this process knows it has at least, and asked only where that
+    /// does not reach it, since another process may have made it longer (W10). Asked every time, which is the
+    /// definition, in a build with checks, where the length known is held to be no more than the length asked.
+    fn has_room<S: System<File = F>>(&mut self, system: &mut S, number: u64, end: u64) -> Result<bool, Error> {
+        let known = self.least.get(&number).copied();
+        let file = self.file(system, number)?;
+        if cfg!(debug_assertions) {
+            let asked = file.len();
+            assert!(
+                known.is_none_or(|known| known <= asked),
+                "segment {number} is {asked} bytes, shorter than the {known:?} it was known to have"
+            );
+        }
+        if known.is_some_and(|known| end <= known) {
+            return Ok(true);
+        }
+        let asked = file.len();
+        self.least.insert(number, asked);
+        Ok(end <= asked)
     }
 
     /// Put a record together in the buffer, following the record before the tail, and say how long it is.
@@ -780,6 +810,7 @@ impl<F: File> Journal<F> {
         let numbers = system.segments()?;
         for number in numbers.into_iter().filter(|number| *number < below) {
             self.segments.remove(&number);
+            self.least.remove(&number);
             self.unsynced.remove(&number);
             self.zeroed.remove(&number);
             self.opened_after.remove(&number);

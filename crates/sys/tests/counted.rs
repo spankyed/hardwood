@@ -25,6 +25,10 @@ const ROWS: u32 = 2_000;
 /// is handed (W9). A build with checks asks once more, to hold what it was handed equal to the length.
 const GROW_ASKS: u64 = if cfg!(debug_assertions) { 2 } else { 1 };
 
+/// What a commit asks of a length where it grows nothing: the data file's, as a write opens. A build with checks
+/// asks the journal's segment too, to hold to it the length the journal keeps (W10).
+const COMMIT_ASKS: u64 = if cfg!(debug_assertions) { 2 } else { 1 };
+
 /// The allocator, counting what this thread asks of it: each test is a thread of its own.
 struct Asked;
 
@@ -366,7 +370,7 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
     assert_eq!(hold.tree().get(At::Newest, b"t", &key(1_000)), Ok(Some(vec![5; 100])));
     for (round, commit) in each.iter().enumerate() {
         assert_eq!((commit.cuts, commit.punches), (0, 0), "commit {round}: {each:#?}");
-        assert_eq!(commit.asked - commit.copying, 2 + GROW_ASKS * commit.grows, "commit {round}: {each:#?}");
+        assert_eq!(commit.asked - commit.copying, COMMIT_ASKS + GROW_ASKS * commit.grows, "commit {round}: {each:#?}");
         assert!(commit.copying <= commit.copies, "commit {round}: {each:#?}");
         #[cfg(not(windows))]
         assert_eq!(commit.copying, 0, "commit {round}: {each:#?}");
@@ -385,7 +389,7 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
         assert!(commit.bytes >= 50 * u64::from(PAGE), "a wide commit {round} wrote little: {wide:#?}");
         assert!(commit.writes <= 4, "a wide commit {round}: {wide:#?}");
         assert_eq!((commit.cuts, commit.punches), (0, 0), "a wide commit {round}: {wide:#?}");
-        assert_eq!(commit.asked - commit.copying, 2 + GROW_ASKS * commit.grows, "a wide commit {round}: {wide:#?}");
+        assert_eq!(commit.asked - commit.copying, COMMIT_ASKS + GROW_ASKS * commit.grows, "a wide commit {round}: {wide:#?}");
         assert!(commit.copying <= commit.copies, "a wide commit {round}: {wide:#?}");
         #[cfg(not(windows))]
         assert_eq!(commit.copying, 0, "a wide commit {round}: {wide:#?}");
