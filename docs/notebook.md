@@ -349,16 +349,21 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
   asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
   most it reaches, and each was shown to fail, naming that count, when held just under it.
-- **2026-12-10, the kernel's writer. A count where a range ends the loop, found by D2c's model.** A sync that
-  finds the writer lock held leaves the vouching record to whoever holds it, and that one looks again once it lets
-  go. As first written, a process that took the lock to vouch looked again once. The design run failed in 29
-  steps. A process vouched, looked again and took the lock again with a commit not yet durable; a sync made that
-  commit durable, found the lock held, and left the record to it; and it let go with no look left, so a commit was
-  durable that no record vouched. One process can be left the record by one sync after another, so no count is
-  enough. A process now looks again after every hold, and the loop ends by the durable number's range: nothing
-  commits while it holds the lock, so a round wants the durable number to rise toward a committed number set before
-  the hold, and a process goes round at most once for each commit made durable while it held it. The counted bound
-  is kept in the model as a run that breaks.
+- **2026-12-10, the kernel's writer. A loop that ended only when others stopped, found by D2c's model and its
+  review.** A sync that finds the writer lock held leaves the vouching record to whoever holds it. As first written,
+  a process that took the lock to vouch looked again once it let go, once. The design run failed in 29 steps: a sync
+  that ended during its second hold left the record to it, and it had no look left. Looking again after every hold
+  passed the run, and I called the loop bounded by the durable number's range. The reviewer, on #366, showed it was
+  not: a process that commits between another's holds, and whose sync finds it holding, buys it one more round,
+  without end, and a model with three commits cannot show that. The reviewer's bound, that a holder looks again only
+  if nothing was committed since its round began, broke in the model in 22 steps: the record was left to the very
+  holder told not to look. Any rule in which the sync never waits and only the holder looks again goes round, since
+  the holder's own gap between its look and its letting go is where the next sync lands. So the rule changed. Every
+  taker of the lock writes in a word of the lock file why it holds it, before its look; a sync that reads that a
+  vouch holds waits for the lock, which a vouch holds for a look and an append; one that reads anything else leaves
+  the record to that holder, which looks once when it lets go. Nothing loops, and a check holds that no process
+  takes the lock to vouch twice in one round. The reviewer also had the model split a commit's append from its
+  letting go, give it a recovery that takes the lock, and let a wait give up, which costs freshness only.
 - **2026-12-10, the kernel's writer. A lock that a stopped holder kept.** D3b's sync lock made one sync at a time,
   and with it a living process stopped while it held the lock kept every other from durability and from a
   checkpoint. The kernel's tests ran another process between calls only where neither lock was held, so they could
