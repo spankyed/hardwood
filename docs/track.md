@@ -236,13 +236,12 @@ What is over the design's best, and what closes it:
 What is over LMDB's at the design's best, and the change that would close it (plan.md, Open questions):
 
 - **A leaf copied to be searched.** design.md has a page whose structure a read walks copied out of the map
-  whole. LMDB searches it where it lies. The reading is done (plan.md, Open questions): the map's guard is one
+  whole. LMDB searches it where it lies. The reading is done (plan.md, Open questions, and the table of what was
+  tried, below): the copy is 0.29 µs of a get's 1.69, and without it a get is at LMDB's. The map's guard is one
   copy, and a search can be made of copies of what it touches, so the rule that nothing holds a reference into
-  the map stands. **R13**, in two pieces: a leaf that is not kept is copied into one buffer the reader has and
-  asks the allocator nothing; then a believed leaf is searched by copying its slots and the cells it looks at,
-  under a kilobyte for four. Count: allocations a get, 1 for its value and none by closure; bytes copied a get.
-  It rests on `cost.page-written-once` and on a held commit's pages not being given out, which is the rule of
-  design.md's Free space.
+  the map stands. **R13**: a believed leaf is searched by copying its slots and the cells the search looks at,
+  under a kilobyte for four. Count: bytes copied out of the map a get. It rests on `cost.page-written-once` and
+  on a held commit's pages not being given out, which is the rule of design.md's Free space.
 
 ### Writes
 
@@ -362,17 +361,60 @@ What the split says is left, largest first, each sent to the kernel's writer:
 - **An fstat before every write**, 25.5 a step. Its floor is none.
 - **A delete costs 1.8 puts and 4.6 gets.**
 
+### The reads timed with R11, R12, R8 and R9 together
+
+The four read pieces merged in a copy never pushed, `speed-reads` beside LMDB, 200 rounds, 2026-12-11, the machine
+at a load of 10 on 10 cores. No record is written: two rows do not hold.
+
+| Row | Before | Predicted | Read | Of LMDB's |
+| --- | --- | --- | --- | --- |
+| A get inside one snapshot | 2.2 µs against 1.4 | about 1.3 | **2.1 µs against 1.4**; 2.0 against 1.3 where the value is copied out | 1.47; 1.54 |
+| A get with a snapshot of its own | 3.6 µs against 2.4 | 2.0 (R12) | **2.1 µs against 2.4** | **0.89: it holds** |
+| A count of 100,000 | 0.09 of LMDB's | less | **11.2 µs against 1.01 ms** | **0.01** |
+| A scan of 100,000, each row copied out | 3.2 times LMDB's | 1.2 times | **8.64 ms against 5.26** | 1.64 |
+
+**Why a get inside a snapshot missed.** The prediction priced the leaf's copy alone and took the rest of a get
+for LMDB's. Sampled, a get of 1.87 µs is: the leaf copied out of the map 0.39 µs; the entries of two branches
+read by the search 0.33; the page looked for among what is kept, four times, 0.17; keys compared 0.16; the page
+kept and the one before it pushed out 0.10; the new page's bytes zeroed before the copy 0.07; the leaf's cells
+read 0.09. Three changes were then tried on a copy, each timed against the head right after it, to learn which
+of those are work and which are waits for memory the samples land on:
+
+| Tried | A get | What it says |
+| --- | --- | --- |
+| The head | 1.69 µs | |
+| The readers of a cell and of an entry inlined | 1.67 | Nothing: they wait for memory |
+| A kept page found by its number's place in a table, and a page read into the bytes of the one it pushes out | 1.76 | Nothing: nor is the map of what is kept the cost, nor the allocation |
+| Every leaf kept, so that none is copied and each is searched where it lies | **1.40** | **0.29 µs is the leaf's copy**, over what a search of the leaf where it lies costs |
+
+So a get is bound by memory: the door brings a leaf's 64 lines in to copy them, and LMDB waits for the seven or
+so lines its search of a leaf four times the size looks at, one after another. A leaf searched where it lies
+would put the door's get at LMDB's, 1.40 µs against 1.35 to 1.4. That is R13's second form and not its first:
+the first form, a page read into bytes the reader already has, is the second row of the table and buys no time,
+so it is not built for time. It stays the count it is (a get asks the allocator for its value alone).
+
+**Why a scan missed.** The prediction took a walk in place for LMDB's cursor step once no rows were built. It is
+not: a row of a walk in place costs 34 ns against the cursor's 10 (LMDB's count is 100,000 steps in 1.01 ms), and
+both then pay the same 45 ns or so for a row's two allocations and copies. Sampled, a row's 34 ns is the walk's
+own loop 42%, the cell read and held to its limits again 27%, the key built again from the leaf's prefix and the
+cell's part 18% (two copies a row, the prefix's 24 bytes among them), and what is paid a leaf, its copy, its
+bytes zeroed and its place among what is kept, 5%: 0.5 µs a leaf of 243 rows. With no leaf copied at all a row
+is 33 ns, so a scan is bound by the work a row, not by memory. **R14** is that work: the prefix written once a
+leaf, and a row's cell read once and not held again to what the leaf's one pass held it to.
+
 ### Which rows are where
 
 - **At the floor, with a count test holding it:** none yet on master. #369 brings a get to its leaf alone, and
   R12 a begin to nothing copied and nothing allocated, each with its counts asserted.
 - **Under LMDB's time already, and over the design's best in counts:** a durable step (0.82), a durable commit
   alone (0.51) and from four processes (0.20), a count (0.09), a reply by append (0.18 of LMDB's flush).
+- **Under LMDB's with the read pieces not yet merged:** a get with a snapshot of its own (0.89, R11 and R12),
+  a count (0.01, R8).
 - **Over LMDB's time, by counts the design can bring down:** a reply flush as the app writes it (10.2), the
-  text put whole (10.3), a step with nothing synced (2.78), a scan (3.2), a get with a snapshot of its own
-  (1.47), a get inside one (1.58).
-- **Over LMDB's at the design's best**, each with its change above: a get, by the leaf copied to be searched; a
-  reply flush as the app writes it and with the text put whole, by the acts and the record.
+  text put whole (10.3), a step with nothing synced (2.78), a scan (1.64 with R8, from 3.2: R14).
+- **Over LMDB's at the design's best**, each with its change above: a get inside a snapshot (1.47 with R11), by
+  the leaf copied to be searched, which R13's second form closes to LMDB's and no further; a reply flush as the
+  app writes it and with the text put whole, by the acts and the record.
 
 ### The order from here
 
@@ -382,9 +424,10 @@ it pushes; the read path's are the measurer's to write.
 1. A reply flush as the app writes it, 5.6 ms over: W5, W6, the length asked before every write, the delete.
 2. The text put whole, the same pieces. The app's own way out is the append, which is under LMDB's now.
 3. A step with nothing synced, 1.06 ms over: the same pieces, and the runs a commit's pages lie in.
-4. A scan, 2.2 times over: R8, then R9 with E3.
-5. A get with a snapshot of its own: R11, R12.
-6. A get inside a snapshot: R11, then R13.
+4. A scan, 0.64 times over with R8 and R9 built: R14, a row's work.
+5. A get inside a snapshot, 0.47 over with R11 built: R13's second form, a leaf searched by copies of what the
+   search looks at.
+6. A get with a snapshot of its own: under LMDB's with R11 and R12, which are to merge.
 7. A `ReadOnly` read: D2c, D2b.
 8. The durable rows, which are under LMDB's: a sync carries 2.5 commits of four where it could carry four.
 

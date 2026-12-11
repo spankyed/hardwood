@@ -500,8 +500,10 @@ Not claims yet: each needs a decision before it can be one.
   holds the copy to what its parent says, as now. It touches `reader.believes-what-it-summed`: a page searched in
   parts was summed whole when it was first believed, and its header is read again each time and held to what its
   parent says, so a page used again is seen; it changes under a search otherwise only by rot or by a writer that
-  breaks `cost.page-written-once`. The first form is R13's first piece; the second is decided by what the first
-  leaves of a get over LMDB's.
+  breaks `cost.page-written-once`. Read on 2026-12-11 (track.md, The reads timed with R11, R12, R8 and R9
+  together): the first form buys no time, 1.76 µs a get against 1.69, since a get waits for memory and not for
+  the allocator; with no leaf copied a get is 1.40 µs, at LMDB's. So the second form is the one to build, and
+  what is open is only whether its reader over parts of a leaf can be held to the one over a whole page.
 - Whether a page is larger than 4 KiB for a database of apack's shape ([track.md](track.md), E2 and The floor). A
   reply flush touches 120 pages of 4 KiB where LMDB touches 81 of 16 KiB: half again as many pages and a third
   of the bytes. What a page costs whatever its size is paid more often, and what it costs by the byte less. It
