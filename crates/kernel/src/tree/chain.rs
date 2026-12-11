@@ -30,10 +30,14 @@ use crate::space::{Extent, Space};
 use crate::system::File;
 
 /// How many rounds of taking pages a commit's chain is given to find as many as its change needs. A round takes what
-/// the change then needs. A page taken from what is free changes one free extent at most, said as one gone and one
-/// come, 32 bytes, and one from the end of the file changes the end alone; a page of 4 KiB or more says over a hundred
-/// such, so each round needs at most a hundredth as many more pages as the one before took, and any change is found in
-/// a handful of rounds.
+/// the change then needs. A page taken from what is free is taken from the head of an extent (`Space::take`,
+/// `Space::take_head`), so it changes that extent alone and never splits one: said as one gone and one come, 32 bytes.
+/// One from the end of the file changes the end alone. So the pages a round takes add at most 32 bytes each to the
+/// change, a 128th of a 4 KiB page: the next round needs at most a 128th as many more pages, rounded up. Rounding up
+/// alone never reaches none; what ends it is slack. A round that takes a page leaves nearly all of it unfilled, and the
+/// next round's few bytes fit there, so that round takes none and the change is found. A commit whose first round takes
+/// `p` pages is found in at most `2 + ⌈log₁₂₈ p⌉` rounds (`crates/kernel/tests/left.rs`), three for a chain of up to 128
+/// pages; the bound here only makes sure no change to how either ends keeps a commit from ending.
 pub(super) const ROUNDS: usize = 64;
 
 /// What a commit said of the file's space, and the chain it said it in. What it said is free and waits is what the
@@ -337,7 +341,15 @@ impl<F: File> Db<F> {
             if taken.len() >= needs {
                 found = Some((end, diff));
                 self.rounds = self.rounds.max(round);
+                #[cfg(debug_assertions)]
+                {
+                    self.chain_rounds.0 = round as u64;
+                }
                 break;
+            }
+            #[cfg(debug_assertions)]
+            if round == 1 {
+                self.chain_rounds.1 = needs as u64;
             }
             for _ in taken.len()..needs {
                 // The page past the last the commit writes, or past the chain's last, where a free extent begins there:

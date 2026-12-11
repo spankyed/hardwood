@@ -123,19 +123,83 @@ fn shaped(rows: u64, many: bool) -> Db<Sim> {
     db
 }
 
+/// How many extents a page of the space's chain says at most: a change says each in sixteen bytes.
+const EXTENTS_A_CHAIN_PAGE: u64 = 4096 / 16;
+
+/// What a commit cost of the space and of hashing, and what it wrote.
+struct Cost {
+    looked: u64,
+    hashed: u64,
+    written: u64,
+    chain: u64,
+    again: bool,
+    /// The extents the space has after the commit, counted unlooked.
+    extents: u64,
+    /// The rounds of taking the chain's pages, and the pages the first took.
+    rounds: (u64, u64),
+}
+
+/// Make one commit with `ops`, and say what it cost.
+fn costed(db: &mut Db<Sim>, ops: impl FnOnce(&mut Db<Sim>)) -> Cost {
+    let (costs, pages, chain) = (db.costs(), db.runs_written().0, db.chain_written().2);
+    db.begin().expect("no write is open");
+    ops(db);
+    db.commit().expect("it is committed");
+    let now = db.costs();
+    let space = db.space();
+    Cost {
+        looked: now.extents_looked_at - costs.extents_looked_at,
+        hashed: now.rows_hashed - costs.rows_hashed,
+        written: db.runs_written().0 - pages,
+        chain: db.chain_written().2 - chain,
+        again: now.chains_begun_again > costs.chains_begun_again,
+        // Counted as the kernel's own checks count, without its looking counted.
+        extents: space.unlooked(|| space.free().count() + space.queued().count()) as u64,
+        rounds: db.chain_rounds(),
+    }
+}
+
+/// The bound every commit is held to. It looks at no more than eight free extents for each page it writes and sixteen
+/// more. One that begins the space's chain again finds the space whole in each round of taking the chain's pages,
+/// and writes all of it: so it looks besides at no more extents, each round, than the chain pages it writes say,
+/// which a page's size bounds. Rounds are bounded too, by what the first round took (`chain.rs`, `ROUNDS`): no more
+/// than `2 + ⌈log₁₂₈ p⌉` for `p` pages.
+fn held(cost: &Cost, at: &str) {
+    let (rounds, first) = cost.rounds;
+    let log = (0..).find(|e| 128u64.pow(*e) >= first.max(1)).expect("a power of 128 is past it");
+    assert!(rounds <= 2 + u64::from(log), "{at}: {rounds} rounds, the first taking {first} pages");
+    let whole = if cost.again {
+        assert!(
+            cost.extents <= EXTENTS_A_CHAIN_PAGE * cost.chain,
+            "{at}: {} extents said in {} chain pages",
+            cost.extents,
+            cost.chain
+        );
+        rounds * EXTENTS_A_CHAIN_PAGE * cost.chain
+    } else {
+        0
+    };
+    assert!(
+        cost.looked <= 8 * cost.written + 16 + whole,
+        "{at}: {} extents looked at, {} pages written, {} of them the chain's, begun again {}",
+        cost.looked,
+        cost.written,
+        cost.chain,
+        cost.again
+    );
+    assert!(cost.hashed <= 128 * cost.written, "{at}: {} rows hashed, {} pages written", cost.hashed, cost.written);
+}
+
 /// The figures written before they were read (W6, for `cost.commit-by-what-it-changed`): a commit of `k` rows put new,
-/// `k` put over and `k` deleted looks at no more than eight free extents for each page it writes and sixteen more, and
-/// hashes no more than 128 rows for each page it writes, whatever the file's rows and however broken up what is free:
-/// on files of a thousand, ten thousand and a hundred thousand rows, with what is free in few extents and in many. A
-/// commit that begins the space's chain again finds the space whole in each round of taking the chain's pages, which
-/// the chain's rule pays for over as many commits after as its whole has pages: it is held to the bound and, besides,
-/// every extent the space has once for each round, of which these runs take two at most.
+/// `k` put over and `k` deleted is held to [`held`], and hashes no more than 128 rows for each page it writes,
+/// whatever the file's rows and however broken up what is free: on files of a thousand, ten thousand and a hundred
+/// thousand rows, with what is free in few extents and in many.
 ///
-/// Written before the reading, too: fewer than six of the eighteen commits would begin the chain again. Nine did
-/// (2026-12-11): a commit of a hundred rows writes several pages of the chain's change, and the whole of a space this
-/// small is a page or two, so the chain begins again every few commits. The figure was not the chain's rule but a
-/// guess at it. So was the bound first written for those nine, every extent once more: a commit that begins the chain
-/// again looks at each once in each round, and the bound above, which holds of those nine, is what this test holds.
+/// Written before the first reading, and wrong (2026-12-11): fewer than six of the eighteen commits would begin the
+/// chain again, and such a commit would look at every extent once more, read apart from the bound. Nine began again,
+/// since a commit of a hundred rows writes several pages of the chain's change and the whole of a space this small is
+/// a page or two; and such a commit looks at every extent once in each round of taking the chain's pages, two in those
+/// runs. The bound in [`held`] was written after, from the chain's rule, and is the figure for every reading since.
 #[test]
 fn what_a_commit_looks_at_of_the_space_and_hashes_is_bounded_by_the_pages_it_writes() {
     let row = |n: u64| format!("row/{n:08}").into_bytes();
@@ -144,44 +208,82 @@ fn what_a_commit_looks_at_of_the_space_and_hashes_is_bounded_by_the_pages_it_wri
         for many in [false, true] {
             let mut db = shaped(rows, many);
             for k in [1u64, 10, 100] {
-                let (costs, pages) = (db.costs(), db.runs_written().0);
-                let space = db.space();
-                // Counted as the kernel's own checks count, without its looking counted.
-                let extents = space.unlooked(|| space.free().count() + space.queued().count()) as u64;
-                db.begin().expect("no write is open");
-                for n in 0..k {
-                    db.put(b"t", &row(rows + n), &[1; 100]).expect("a write is open");
-                    db.put(b"t", &row(n * (rows / k / 2).max(1)), &[2; 100]).expect("a write is open");
-                    db.delete(b"t", &row(rows / 2 + n * (rows / k / 2).max(1))).expect("a write is open");
-                }
-                db.commit().expect("it is committed");
-                let (now, written) = (db.costs(), db.runs_written().0 - pages);
-                let (looked, hashed) =
-                    (now.extents_looked_at - costs.extents_looked_at, now.rows_hashed - costs.rows_hashed);
-                let again = now.chains_begun_again > costs.chains_begun_again;
+                let cost = costed(&mut db, |db| {
+                    for n in 0..k {
+                        db.put(b"t", &row(rows + n), &[1; 100]).expect("a write is open");
+                        db.put(b"t", &row(n * (rows / k / 2).max(1)), &[2; 100]).expect("a write is open");
+                        db.delete(b"t", &row(rows / 2 + n * (rows / k / 2).max(1))).expect("a write is open");
+                    }
+                });
                 eprintln!(
-                    "costs: {rows} rows, {} free, k {k}: {written} pages written, {looked} extents looked at, {hashed} \
-                     rows hashed{}",
+                    "costs: {rows} rows, {} free, k {k}: {} pages written, {} extents looked at, {} rows hashed{}",
                     if many { "many" } else { "few" },
-                    if again {
-                        format!(", the chain begun again over {extents} extents, {} rounds at most", db.rounds())
+                    cost.written,
+                    cost.looked,
+                    cost.hashed,
+                    if cost.again {
+                        format!(", the chain begun again in {} pages over {} extents", cost.chain, cost.extents)
                     } else {
                         String::new()
                     }
                 );
-                again_at += u64::from(again);
-                // A chain begun again is found whole in each round of taking its pages, and the most rounds a commit
-                // has taken is what the file says.
-                let rounds = db.rounds() as u64;
-                let whole = if again { rounds * extents } else { 0 };
-                assert!(
-                    looked <= 8 * written + 16 + whole,
-                    "{rows} rows, many {many}, k {k}: {looked} extents, {written} pages, begun again {again} over \
-                     {extents} extents in {rounds} rounds"
-                );
-                assert!(hashed <= 128 * written, "{rows} rows, many {many}, k {k}: {hashed} rows, {written} pages");
+                again_at += u64::from(cost.again);
+                held(&cost, &format!("{rows} rows, many {many}, k {k}"));
             }
         }
     }
     assert!(again_at > 0, "no commit began the chain again");
+}
+
+/// A thousand commits of ten rows put new, ten put over and ten deleted, on a hundred thousand rows with what is free
+/// in many extents: whether what a chain begun again costs is paid for, over a run, by the pages the commits write.
+///
+/// Written before it was read (2026-12-11): every commit is held to [`held`]. The chain begins again no more often
+/// than the pages of change it wrote in all over the least whole a beginning wrote, and once more; so the pages its
+/// beginnings wrote in all are no more than the pages of change and the largest whole once. And over the run, the
+/// extents looked at are no more than eight for each page written, sixteen for each commit, and three times the
+/// extents the space had at each beginning.
+#[test]
+fn over_a_thousand_commits_what_beginning_the_chain_again_costs_is_paid_for_by_the_pages_written() {
+    let row = |n: u64| format!("row/{n:08}").into_bytes();
+    let rows = 100_000u64;
+    let mut db = shaped(rows, true);
+    let mut draw = Draw(7);
+    let (mut looked, mut written, mut changes, mut beginnings, mut least, mut at_beginnings) =
+        (0u64, 0u64, 0u64, 0u64, u64::MAX, 0u64);
+    let (mut wholes, mut largest) = (0u64, 0u64);
+    let commits = 1_000u64;
+    for commit in 0..commits {
+        let cost = costed(&mut db, |db| {
+            for n in 0..10 {
+                db.put(b"t", &row(rows + commit * 10 + n), &[1; 100]).expect("a write is open");
+                db.put(b"t", &row(draw.below(rows)), &[2; 100]).expect("a write is open");
+                db.delete(b"t", &row(draw.below(rows))).expect("a write is open");
+            }
+        });
+        held(&cost, &format!("commit {commit}"));
+        looked += cost.looked;
+        written += cost.written;
+        if cost.again {
+            beginnings += 1;
+            least = least.min(cost.chain);
+            largest = largest.max(cost.chain);
+            wholes += cost.chain;
+            at_beginnings += cost.extents;
+        } else {
+            changes += cost.chain;
+        }
+    }
+    eprintln!(
+        "a thousand commits: {beginnings} began the chain again, {wholes} pages in all, the least whole {least} and \
+         the largest {largest}; {changes} pages of change; {looked} extents looked at, {written} pages written, \
+         {at_beginnings} extents at the beginnings"
+    );
+    assert!(beginnings > 0, "no commit began the chain again");
+    assert!(beginnings <= changes / least + 1, "{beginnings} beginnings, {changes} pages of change, the least whole {least}");
+    assert!(wholes <= changes + largest, "{wholes} pages of the chain whole, {changes} of change, the largest whole {largest}");
+    assert!(
+        looked <= 8 * written + 16 * commits + 3 * at_beginnings,
+        "{looked} extents looked at, {written} pages written, {at_beginnings} extents at the beginnings"
+    );
 }

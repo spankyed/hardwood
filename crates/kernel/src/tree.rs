@@ -866,6 +866,10 @@ pub struct Db<F: File> {
     /// How many pages its builds have written, and in how many runs: [`Db::runs_written`].
     #[cfg(debug_assertions)]
     runs_written: (u64, u64),
+    /// Of the last commit's space chain, the rounds of taking its pages and the pages the first round took:
+    /// [`Db::chain_rounds`].
+    #[cfg(debug_assertions)]
+    chain_rounds: (u64, u64),
     /// How many pages finding what its commits stop using has read, of those the write that made each had loaded and
     /// of the rest: [`Db::left_read`].
     #[cfg(debug_assertions)]
@@ -1248,6 +1252,8 @@ impl<F: File> Db<F> {
             #[cfg(debug_assertions)]
             runs_written: (0, 0),
             #[cfg(debug_assertions)]
+            chain_rounds: (0, 0),
+            #[cfg(debug_assertions)]
             left_read: (0, 0),
             #[cfg(debug_assertions)]
             reached_laid: 0,
@@ -1402,6 +1408,15 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn chain_written(&self) -> (u64, u64, u64, u64) {
         self.chain_written
+    }
+
+    /// Of the last commit's space chain, how many rounds of taking its pages it took, and how many the first round
+    /// took (`chain.rs`, `ROUNDS`).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn chain_rounds(&self) -> (u64, u64) {
+        self.chain_rounds
     }
 
     /// Keep no more than `keeps` pages in memory from now on, for a check that wants what is kept to run short. What
