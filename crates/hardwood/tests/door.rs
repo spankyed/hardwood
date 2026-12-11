@@ -1096,6 +1096,57 @@ reads!(hardwood::Tx<'_>);
 /// A value and a row given to a closure are what a get and a scan answer, on a snapshot and inside a write, which
 /// sees what it wrote: forward and in reverse, between the bounds given, until the closure breaks, which is what the
 /// scan then answers. A key that is not there, and a tree that is not, give the closure nothing.
+/// Keys asked for together, in order, are each answered as a get of it answers, through a snapshot and through a
+/// write that has changed rows: those that are there, those that are not, a value in pages of its own. Keys out of
+/// order are refused with none answered, a tree that is not there holds none of them, and the kernel's own trees
+/// are not read.
+#[test]
+fn keys_asked_for_together_are_answered_as_a_get_of_each() {
+    let dir = fresh("many-keys");
+    let db = Db::open(&dir).expect("it opens");
+    let key = |n: u32| format!("k{n:03}").into_bytes();
+    // Every seventh value lies in pages of its own.
+    let value = |n: u32, with: u8| vec![with; if n.is_multiple_of(7) { 5_000 } else { 30 }];
+    db.write(|tx| (0..200).step_by(2).try_for_each(|n| tx.put(b"t", &key(n), &value(n, 1)).map(|_| ())))
+        .expect("it commits");
+    let keys: Vec<Vec<u8>> = (0..200).map(key).collect();
+    db.read(|snap| {
+        let mut answers = Vec::new();
+        snap.get_many_with(b"t", &keys, |nth, value| answers.push((nth, value.map(<[u8]>::to_vec))))?;
+        assert_eq!(answers.len(), keys.len());
+        for (nth, key) in keys.iter().enumerate() {
+            assert_eq!(answers[nth], (nth, snap.get(b"t", key)?), "key {nth}");
+            assert_eq!(answers[nth].1.is_some(), nth % 2 == 0, "key {nth}");
+        }
+        let mut none = 0;
+        snap.get_many_with(b"none", &keys, |_, value| none += usize::from(value.is_none()))?;
+        assert_eq!(none, keys.len());
+        assert!(matches!(snap.get_many_with(b"\0cursors", &keys, |_, _| ()), Err(Error::Reserved)));
+        let refused = snap.get_many_with(b"t", &[key(2), key(1)], |nth, _| panic!("key {nth} answered"));
+        assert!(matches!(refused, Err(Error::OutOfOrder)), "{refused:?}");
+        Ok::<(), Error>(())
+    })
+    .expect("it reads");
+    db.write(|tx| {
+        tx.put(b"t", &key(21), &value(21, 2))?;
+        tx.put(b"t", &key(28), &value(28, 2))?;
+        tx.delete(b"t", &key(30))?;
+        let mut answers = Vec::new();
+        tx.get_many_with(b"t", &keys, |nth, value| answers.push((nth, value.map(<[u8]>::to_vec))))?;
+        assert_eq!(answers.len(), keys.len());
+        for (nth, key) in keys.iter().enumerate() {
+            assert_eq!(answers[nth], (nth, tx.get(b"t", key)?), "key {nth} inside the write");
+        }
+        assert_eq!((&answers[21].1, &answers[28].1, &answers[30].1), (&Some(value(21, 2)), &Some(value(28, 2)), &None));
+        let refused = tx.get_many_with(b"t", &[key(2), key(1)], |nth, _| panic!("key {nth} answered"));
+        assert!(matches!(refused, Err(Error::OutOfOrder)), "{refused:?}");
+        Ok::<(), Error>(())
+    })
+    .expect("it commits");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_closure_is_given_what_a_get_and_a_scan_answer() {
     let dir = fresh("by-closure");

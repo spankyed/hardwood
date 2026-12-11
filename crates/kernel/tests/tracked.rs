@@ -631,6 +631,42 @@ fn a_scan_a_closure_stops_recorded_up_to_the_key_it_stopped_at() {
     }
 }
 
+/// Keys asked for together recorded each key asked for, there or not, and no key between them; and keys refused for
+/// their order recorded no key.
+#[test]
+fn keys_asked_for_together_recorded_each_key_and_none_between() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    db.begin().expect("no write is open");
+    for key in [b"a", b"c", b"e", b"g"] {
+        db.put(b"t", key, key).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    let put = |key: &[u8]| {
+        let mut dirtied = Ranges::new();
+        dirtied.key(b"t", key);
+        dirtied
+    };
+    db.track();
+    let mut answers = Vec::new();
+    db.get_many_with(At::Newest, b"t", &[b"a", b"d", b"g"], &mut |nth, value| {
+        answers.push((nth, value.map(<[u8]>::to_vec)));
+    })
+    .expect("they are got");
+    assert_eq!(answers, [(0, Some(b"a".to_vec())), (1, None), (2, Some(b"g".to_vec()))]);
+    let read = db.tracked().expect("tracked");
+    for key in [b"a", b"d", b"g"] {
+        assert!(read.meets(&put(key)), "a key asked for, {read:?}");
+    }
+    for key in [b"b", b"c", b"e", b"h"] {
+        assert!(!read.meets(&put(key)), "a key not asked for, {read:?}");
+    }
+    db.track();
+    let refused = db.get_many_with(At::Newest, b"t", &[b"g", b"a"], &mut |nth, _| panic!("key {nth} answered"));
+    assert_eq!(refused, Err(Error::OutOfOrder));
+    let read = db.tracked().expect("tracked");
+    assert!(!read.meets(&put(b"a")) && !read.meets(&put(b"g")), "{read:?}");
+}
+
 /// A range that ends at a key, or begins at it, has changed when that key alone changed: wherever the key lies
 /// among the branches, the first of a leaf and so a separator included. One that ends just before it may not have.
 #[test]

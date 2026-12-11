@@ -150,7 +150,8 @@ pub enum Error {
     ValueLacksField,
     /// The tree would be more than 255 levels.
     TooDeep,
-    /// A key put into a tree being built aside is not past the key put before it.
+    /// A key put into a tree being built aside is not past the key put before it, or a key of those asked for
+    /// together ([`Db::get_many_with`]) is before the one given before it.
     OutOfOrder,
     /// A tree being built aside is to write this many pages one after another, and what it is filling has fewer left:
     /// it is to be given more ([`Load::give`]) and asked again.
