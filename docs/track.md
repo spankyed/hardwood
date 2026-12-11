@@ -1024,6 +1024,21 @@ code.
     0.63; a count 11.8 µs against 969; a scan 6.50 ms against 5.20, 1.25, which this does not change. So of
     `speed.reads-no-slower` three rows hold with the read pieces built, and the scan is what keeps its record
     from being taken.
+- **R16.** A walk's leaf in the reader's bytes, and a row that lies whole given as it is. With R14 a row of a
+  scan by closure is 14.2 ns at the least of rounds against the 9.8 of LMDB's cursor, and a scan copied out
+  1.25 of LMDB's. Sampled and read in the machine's own instructions, a row is: the cell written whole to the
+  stack every row, because the walk hands a reference to what a key has elsewhere to the reader of it, which
+  almost no row has; and, a leaf, a page asked of the allocator, zeroed, copied into, put among what is kept
+  and another pushed out and freed, some 2 ns a row by closure and more where the scan's own rows are being
+  allocated between, the new page being memory not yet touched.
+  - **Written before it was built:** a walk by a reader that holds its commit, of a leaf it has held whole and
+    does not keep, reads no page to be kept and asks the allocator for none, where it read one a leaf: the
+    leaf's bytes are copied once, into bytes the reader has. What the reader keeps is what it kept before the
+    walk, where a walk of more leaves than are kept pushed every one out. A row by closure **10.7 ns** at the
+    least of rounds, from 14.2: 12.1 with the row given as it is alone. A scan copied out, timed without its
+    list dropped, 53 ns a row at the least and 56 at the median, where the copies alone are 35 and 38: beside
+    LMDB about **5.7 ms against 5.2, 1.1 of LMDB's**, from 6.50. Both are from the changes tried on a copy
+    first.
 
 ## The checkpoint
 

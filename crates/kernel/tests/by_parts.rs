@@ -201,3 +201,58 @@ fn a_leaf_that_changed_since_it_was_believed_is_refused_as_a_whole_read_refuses_
         }
     }
 }
+
+/// Every row of the first tree walked, forward or backward, each held to the rows: what the walk cost.
+fn walked(tree: &mut Db<<Process as System>::File>, rows: &Rows, backward: bool) -> Result<Cost, tree::Error> {
+    let (pages, bytes) = (tree.store().pages_read(), tree.store().bytes_copied());
+    let mut expected: Box<dyn Iterator<Item = (&Vec<u8>, &Vec<u8>)>> =
+        if backward { Box::new(rows.iter().rev()) } else { Box::new(rows.iter()) };
+    let mut given = 0;
+    let all = (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+    tree.scan_with(At::Newest, b"t", &all, backward, &mut |key, value| {
+        let row = expected.next().expect("no row is given past the last");
+        assert_eq!((key, value), (row.0.as_slice(), row.1.as_slice()), "row {given}, backward: {backward}");
+        given += 1;
+        true
+    })?;
+    assert_eq!(given, rows.len());
+    Ok((tree.store().pages_read() - pages, tree.store().bytes_copied() - bytes))
+}
+
+/// A walk by a reader that holds its commit reads a leaf it has held whole and does not keep into bytes the reader
+/// has, and keeps none: no page is read to be kept where one was for every leaf, a leaf's bytes are copied once,
+/// and a leaf that was kept before the walk is kept after it, where the walk's leaves pushed it out. A walk of
+/// leaves not yet held reads each whole, as a get does.
+#[test]
+fn a_walk_reads_a_leaf_held_and_not_kept_into_the_reader_s_bytes_and_keeps_none() {
+    let machine = Machine::new();
+    let (mut hold, [rows, _]) = made(&machine);
+    let mut reader = hold.read().expect("it begins");
+    let page = u64::from(PAGE);
+    let (first, _) = reader.read(|tree| walked(tree, &rows, false)).expect("it reads");
+    assert!(first > 600, "the tree is of {first} pages, more than twice what a reader keeps");
+    for backward in [false, true] {
+        let (pages, bytes) = reader.read(|tree| walked(tree, &rows, backward)).expect("it reads");
+        eprintln!("WALK backward {backward}: pages {pages} bytes {bytes} first {first}");
+        assert!(pages < first / 4, "{pages} pages read to be kept by a walk of leaves held, of {first}");
+        assert!(bytes < (first + first / 4) * page, "{bytes} bytes copied by a walk of {first} pages");
+    }
+    // A leaf kept before a walk is kept after it.
+    let costs = reader
+        .read(|tree| {
+            let mut costs = Vec::new();
+            for walk in [false, false, true, false] {
+                let before = (tree.store().pages_read(), tree.store().bytes_copied());
+                if walk {
+                    walked(tree, &rows, false)?;
+                } else {
+                    assert_eq!(tree.get(At::Newest, b"t", &key(2))?.as_ref(), rows.get(&key(2)));
+                    costs.push((tree.store().pages_read() - before.0, tree.store().bytes_copied() - before.1));
+                }
+            }
+            Ok(costs)
+        })
+        .expect("it reads");
+    assert_eq!(costs[1].0, 1, "the second get reads the leaf whole and keeps it: {costs:?}");
+    assert_eq!(costs[2], (0, 0), "and it is kept after a walk of every leaf: {costs:?}");
+}
