@@ -276,7 +276,9 @@ fn a_walk_reads_a_leaf_held_and_not_kept_into_the_reader_s_bytes_and_keeps_none(
             Ok((given, tree.store().pages_read() - before.0, tree.store().bytes_copied() - before.1))
         })
         .expect("it reads");
-    assert_eq!(stopped, (3, 0, page), "rows given, pages read to be kept, bytes copied");
+    // The leaf the range starts in, and the one before it where the start is the first key of its leaf.
+    assert_eq!((stopped.0, stopped.1), (3, 0), "rows given, and pages read to be kept");
+    assert!(stopped.2 == page || stopped.2 == 2 * page, "{} bytes copied by a walk of three rows", stopped.2);
     // A leaf kept before a walk is kept after it.
     let costs = reader
         .read(|tree| {
