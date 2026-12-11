@@ -241,32 +241,59 @@ impl<F: File> Db<F> {
                 }
             }
             Node::Page(child) => drop(had.kept.insert(child.page.get())),
-            // The rests of its long keys left where they lie are carried on as the count of the commit said.
-            Node::Laid(..) => self.reached(&node.clone().by_rows(), level, seq, had, live)?,
+            // The rests of its long keys left where they lie are carried on as the count of the commit said. Its values
+            // that lie elsewhere are read from its cells, and no row is made of it (W6): the rows it would make have
+            // those values and others only in their cells, which reach nothing. A build with checks makes the rows,
+            // and holds the values found to theirs.
+            Node::Laid(laid, from) => {
+                had.read.extend(from.pages.iter().map(|page| page.get()));
+                let elsewhere: Vec<Value> = laid.elsewhere().collect();
+                #[cfg(debug_assertions)]
+                {
+                    self.reached_laid += 1;
+                    let rows: Vec<Value> = laid.rows().into_iter().map(|(_, value)| value).collect();
+                    let lying = |values: &[Value]| -> alloc::string::String {
+                        alloc::format!(
+                            "{:?}",
+                            values.iter().filter(|value| !matches!(value, Value::Here(_))).collect::<Vec<_>>()
+                        )
+                    };
+                    assert_eq!(lying(&elsewhere), lying(&rows), "a leaf's values that lie elsewhere are its rows'");
+                }
+                for value in &elsewhere {
+                    self.reach_value(value, had, live)?;
+                }
+            }
             Node::Leaf(rows, from) => {
                 had.read.extend(from.pages.iter().map(|page| page.get()));
                 for (_, value) in rows.iter() {
-                    match value {
-                        Value::Here(_) => {}
-                        // A head the write did not spill is of a commit before, and so is every run it lists: none of
-                        // them is the write's to keep, and the head is not read for them.
-                        Value::There(spill) if spill.head && !had.spilled.contains(&spill.page.get()) => {
-                            had.carried.insert(spill.page.get());
-                        }
-                        Value::There(spill) => self.carry(spill, had, live)?,
-                        Value::Grown(grown) => {
-                            for run in &grown.kept {
-                                live.extend(run.page.get()..run.page.get() + run.pages);
-                                Self::keep(had, (run.page.get(), run.pages));
-                            }
-                        }
-                    }
+                    self.reach_value(value, had, live)?;
                 }
             }
             Node::Branch(entries, from) => {
                 had.read.extend(from.pages.iter().map(|page| page.get()));
                 for (_, child) in entries.iter() {
                     self.reached(child, level - 1, seq, had, live)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A value a write's trees reach: as it lies, if it lies in pages of its own, or as it was appended to.
+    fn reach_value(&mut self, value: &Value, had: &mut Had, live: &mut BTreeSet<u64>) -> Result<(), Error> {
+        match value {
+            Value::Here(_) => {}
+            // A head the write did not spill is of a commit before, and so is every run it lists: none of them is the
+            // write's to keep, and the head is not read for them.
+            Value::There(spill) if spill.head && !had.spilled.contains(&spill.page.get()) => {
+                had.carried.insert(spill.page.get());
+            }
+            Value::There(spill) => self.carry(spill, had, live)?,
+            Value::Grown(grown) => {
+                for run in &grown.kept {
+                    live.extend(run.page.get()..run.page.get() + run.pages);
+                    Self::keep(had, (run.page.get(), run.pages));
                 }
             }
         }

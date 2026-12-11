@@ -28,12 +28,13 @@ fn refused(error: &Error) -> bool {
 
 /// The figure written before it was read (W6): at every commit, finding what it stops using reads no page again for
 /// what the page names but those the write loaded to change and noted, which a build with checks reads to hold the
-/// note to the page. So the second of [`Db::left_read`] does not move, whatever the commit did: puts, puts over and
+/// note to the page; and makes no row of a leaf held as bytes to find what values it reaches, reading them from its
+/// cells, which a build with checks holds to the rows it would have made. So the second of [`Db::left_read`] does not move, whatever the commit did: puts, puts over and
 /// deletes, values in pages of their own, a write that spills what it has in memory every few operations, a mark set
 /// and rolled back, and a commit the system refused, committed again with what the write noted the first time.
 #[test]
 fn a_commit_finds_what_it_stops_using_from_what_its_write_noted_and_reads_no_page_again_for_it() {
-    let (mut noted, mut refusals, mut rolled_back) = (0, 0, 0);
+    let (mut noted, mut refusals, mut rolled_back, mut laid) = (0, 0, 0, 0);
     for seed in 1..=6u64 {
         let refusing = Refusing { seed, write: 40, ..Refusing::default() };
         let made = (0..TRIES).find_map(|_| match Db::create(Sim::refusing(refusing), 4096, WHICH) {
@@ -83,9 +84,14 @@ fn a_commit_finds_what_it_stops_using_from_what_its_write_noted_and_reads_no_pag
             );
             noted += after.0 - before.0;
         }
+        laid += db.reached_laid();
     }
-    eprintln!("left: {noted} pages noted and found from the note, {refusals} commits refused, {rolled_back} marks");
-    assert!(noted > 0 && refusals > 0 && rolled_back > 0, "{noted} noted, {refusals} refused, {rolled_back} marks");
+    eprintln!(
+        "left: {noted} pages noted and found from the note, {laid} leaves held as bytes reached from their cells, \
+         {refusals} commits refused, {rolled_back} marks"
+    );
+    assert!(noted > 0 && laid > 0, "{noted} noted, {laid} leaves held as bytes reached");
+    assert!(refusals > 0 && rolled_back > 0, "{refusals} refused, {rolled_back} marks");
 }
 
 /// A database of `rows` rows, its free space in few extents or, by deleting every seventh row and making three hundred

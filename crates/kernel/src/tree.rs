@@ -866,6 +866,9 @@ pub struct Db<F: File> {
     /// of the rest: [`Db::left_read`].
     #[cfg(debug_assertions)]
     left_read: (u64, u64),
+    /// How many leaves held as bytes a commit's finding of what it stops using reached: [`Db::reached_laid`].
+    #[cfg(debug_assertions)]
+    reached_laid: u64,
     /// How many of its commits began the space's chain again, writing it whole: [`Db::costs`].
     #[cfg(debug_assertions)]
     begun_again: u64,
@@ -1011,22 +1014,33 @@ fn in_memory(node: &Node, page: usize) -> usize {
 
 /// What the values of the leaves in memory under `node` hold of pages of their own, as far as a leaf says it: the first
 /// page of each that lies in them, or its head, and every page of the runs one appended to keeps.
+fn value_held(value: &Value, held: &mut BTreeSet<u64>) {
+    match value {
+        Value::Here(_) => {}
+        Value::There(rest) => drop(held.insert(rest.page.get())),
+        Value::Grown(grown) => {
+            held.extend(grown.kept.iter().flat_map(|run| run.page.get()..run.page.get() + run.pages))
+        }
+    }
+}
+
 fn values_held(node: &Node, held: &mut BTreeSet<u64>) {
     match node {
         Node::Page(_) => {}
-        Node::Leaf(rows, _) => {
-            for (_, value) in rows.iter() {
-                match value {
-                    Value::Here(_) => {}
-                    Value::There(rest) => drop(held.insert(rest.page.get())),
-                    Value::Grown(grown) => {
-                        held.extend(grown.kept.iter().flat_map(|run| run.page.get()..run.page.get() + run.pages));
-                    }
-                }
+        Node::Leaf(rows, _) => rows.iter().for_each(|(_, value)| value_held(value, held)),
+        // Its values held beside it, appended to, keep runs of pages as a row's do. They are read from its cells, and
+        // no row is made of it (W6); a build with checks makes the rows and holds what was found to theirs.
+        Node::Laid(laid, _) => {
+            #[cfg(debug_assertions)]
+            let before = held.clone();
+            laid.elsewhere().for_each(|value| value_held(&value, held));
+            #[cfg(debug_assertions)]
+            {
+                let mut rows = before;
+                values_held(&node.clone().by_rows(), &mut rows);
+                assert_eq!(*held, rows, "a leaf's values held elsewhere are its rows'");
             }
         }
-        // Its values held beside it, appended to, keep runs of pages as a row's do.
-        Node::Laid(..) => values_held(&node.clone().by_rows(), held),
         Node::Branch(entries, _) => entries.iter().for_each(|(_, child)| values_held(child, held)),
     }
 }
@@ -1231,6 +1245,8 @@ impl<F: File> Db<F> {
             #[cfg(debug_assertions)]
             left_read: (0, 0),
             #[cfg(debug_assertions)]
+            reached_laid: 0,
+            #[cfg(debug_assertions)]
             begun_again: 0,
             #[cfg(debug_assertions)]
             by_rows: false,
@@ -1295,6 +1311,15 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn left_read(&self) -> (u64, u64) {
         self.left_read
+    }
+
+    /// How many leaves held as bytes a commit, finding what it stops using, reached through the write's trees: each
+    /// read for the values that lie in pages of their own from its cells, with no row made of it (W6).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reached_laid(&self) -> u64 {
+        self.reached_laid
     }
 
     /// What it has cost since it was made or opened, of what the file it writes does not say: for a check that each is
