@@ -156,14 +156,31 @@ pub struct Kept {
     order: VecDeque<u64>,
     /// The numbers of the branches kept, in the order they were brought in.
     above: VecDeque<u64>,
+    /// How many pages that are not branches are kept, and how many branches.
     keeps: usize,
+    above_keeps: usize,
+}
+
+/// How many pages that are not branches a database keeps in memory.
+pub const KEEPS: usize = 256;
+
+/// How many branches a database keeps in memory, 4 MiB of pages of 4 KiB. A branch is over some seventy pages, so
+/// these are the branches of a tree of some 70,000 leaves, and under a tree no wider a read copies its leaf out of
+/// the file and no branch. Under a wider one it copies a branch for the share of them not kept.
+pub const KEEPS_ABOVE: usize = 1024;
+
+impl Default for Kept {
+    /// What a database keeps: [`KEEPS`] pages that are not branches, and [`KEEPS_ABOVE`] that are.
+    fn default() -> Kept {
+        Kept { above_keeps: KEEPS_ABOVE, ..Kept::new(KEEPS) }
+    }
 }
 
 impl Kept {
     /// Room for `keeps` branches, and for `keeps` pages that are not.
     #[must_use]
     pub fn new(keeps: usize) -> Kept {
-        Kept { pages: BTreeMap::new(), order: VecDeque::new(), above: VecDeque::new(), keeps }
+        Kept { pages: BTreeMap::new(), order: VecDeque::new(), above: VecDeque::new(), keeps, above_keeps: keeps }
     }
 
     /// Keep the page at `number` no longer: what is read at it next is read from the file. It is for a page read
@@ -197,9 +214,9 @@ impl Kept {
                 order.remove(at);
             }
         }
-        let order = if branch { &mut self.above } else { &mut self.order };
+        let (order, keeps) = if branch { (&mut self.above, self.above_keeps) } else { (&mut self.order, self.keeps) };
         order.push_back(number);
-        while order.len() > self.keeps {
+        while order.len() > keeps {
             match order.pop_front() {
                 Some(oldest) => self.pages.remove(&oldest),
                 None => break,

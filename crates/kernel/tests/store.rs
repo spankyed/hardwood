@@ -228,6 +228,40 @@ fn a_branch_is_kept_until_branches_push_it_out_and_a_leaf_until_leaves_do() {
     assert_eq!(kept.numbers(), 4);
 }
 
+/// What a database keeps is 256 pages that are not branches and 1,024 that are: the page brought in before those is
+/// the one that goes, of each kind.
+#[test]
+fn a_database_keeps_256_leaves_and_1_024_branches() {
+    let mut store = made();
+    let (branches, leaves) = (1..=1_025_u64, 1_026..=1_282_u64);
+    assert_eq!(store.take(1_282), Ok(number(1)));
+    for page in branches.clone() {
+        store.write(number(page), &branch(page, Seq::new(1, page as u32))).expect("it was given out");
+    }
+    for page in leaves.clone() {
+        store.write(number(page), &leaf(page, Seq::new(1, page as u32))).expect("it was given out");
+    }
+    let mut kept = Kept::default();
+    let read = |store: &Store<Sim>, kept: &mut Kept, page: u64| {
+        let before = store.file().asked(Call::CopyOut).0;
+        store.page(kept, number(page), None).expect("it was written");
+        store.file().asked(Call::CopyOut).0 - before
+    };
+    // All but the last of each kind: every one is kept.
+    for page in branches.clone().take(1_024).chain(leaves.clone().take(256)) {
+        assert_eq!(read(&store, &mut kept, page), 1);
+    }
+    assert_eq!(kept.numbers(), 1_024 + 256);
+    for page in branches.clone().take(1_024).chain(leaves.clone().take(256)) {
+        assert_eq!(read(&store, &mut kept, page), 0, "page {page} is kept");
+    }
+    // One more of each: the first of each goes, and the second does not.
+    assert_eq!([read(&store, &mut kept, 1_025), read(&store, &mut kept, 1_282)], [1, 1]);
+    assert_eq!(kept.numbers(), 1_024 + 256);
+    assert_eq!([read(&store, &mut kept, 2), read(&store, &mut kept, 1_027)], [0, 0], "the second of each is kept");
+    assert_eq!([read(&store, &mut kept, 1), read(&store, &mut kept, 1_026)], [1, 1], "the first of each went");
+}
+
 /// Pages one after another written in one call read as each was written alone, and the call asks the system once. A
 /// run that is not a whole number of pages, or one that is none, is refused, and so is one that reaches a page not
 /// given out, or the file's first: nothing of it is written.
