@@ -424,10 +424,6 @@ fn run(ops: &str, as_before: bool) -> u64 {
                 db.put(b"t0", key.as_bytes(), &vec![7; bytes.parse().expect("a length")]).map(|_| ())
             }
             ["delete", key] => db.delete(b"t0", key.as_bytes()).map(|_| ()),
-            ["putx", key, hex] => {
-                let value: Vec<u8> = (0..hex.len()).step_by(2).map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap()).collect();
-                db.put(b"t0", key.as_bytes(), &value).map(|_| ())
-            }
             _ => panic!("no such operation: {line}"),
         };
     }
@@ -454,14 +450,4 @@ fn a_join_of_three_is_weighed_against_every_page_it_was_read_as() {
     let ops = include_str!("joined/seed-4.txt");
     assert!(run(ops, true) > 0, "the old rule cuts a join back: the case is met");
     assert_eq!(run(ops, false), 0);
-}
-
-#[test]
-fn scratch_hex() {
-    for seed in [1, 4] {
-        let ops = std::fs::read_to_string(format!("{}/seed-{seed}-hex.txt", env!("SHRUNK_OUT"))).unwrap();
-        let old = std::panic::catch_unwind(|| run(&ops, true));
-        let new = std::panic::catch_unwind(|| run(&ops, false));
-        eprintln!("seed {seed}: old {:?} new {}", old.ok(), if new.is_ok() { "ok" } else { "PANIC" });
-    }
 }
