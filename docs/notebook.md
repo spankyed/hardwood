@@ -20,6 +20,15 @@ whoever writes this up.
 
 ## What was found
 
+- **2026-12-11, the kernel's writer. The sync lock had the writer lock's defect, older than it.** The reviewer
+  made `panics.rs` fail on any panic it did not plant, which it had caught as its own: on master it failed at
+  step 5, the sim refusing a process that asked for the sync lock it already held, after a panic planted in step
+  4's sync. `sync_lock` loaded the durable number once it held the lock and before any guard was made, and a sync
+  without the writer lock looked at what it noted between taking the lock and running under its guard. Both are
+  under the guard now. Each half undone fails the reviewer's test: the guard left unarmed at call 465, a look
+  before the guard at call 466. It is the shape D2c's panic in the mark had, found there by the same test before
+  it was made to fail on panics not its own.
+
 - **2026-12-11, the kernel's writer. W8's assert fired in the night's long test.** `the_kernel_answers_as_the_reference_on_deep_trees_at_length`
   failed at master on "a join wrote again the pages it read", at seeds 1, 4 and 10 of ten deep trees. Two things
   were wrong with the decision, both in what it weighed and not in the assert. Two branches were weighed with the
