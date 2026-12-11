@@ -99,7 +99,7 @@ fn row(n: u64) -> Vec<u8> {
 
 /// The height a path to a row of a file of `rows` rows has at most, as the figures say it.
 fn height(rows: u64) -> u64 {
-    1 + (0..).find(|e| 16_u64.pow(*e) >= rows.max(1)).expect("a power of sixteen is past it")
+    1 + u64::from((0..).find(|e| 16_u64.pow(*e) >= rows.max(1)).expect("a power of sixteen is past it"))
 }
 
 /// A database of `rows` rows in table `t`, the rows this check knows are there, and what is free in few extents or,
@@ -284,7 +284,17 @@ fn a_run_of_commits_costs_what_it_changed_whatever_the_file() {
     }
     for rows in sizes {
         let (few, many) = (of(rows, false), of(rows, true));
-        assert!(many.written * 2 <= few.written * 3, "{rows} rows: written {} with many, {} with few", many.written, few.written);
-        assert!(many.summed * 2 <= few.summed * 3, "{rows} rows: summed {} with many, {} with few", many.summed, few.summed);
+        assert!(
+            many.written * 2 <= few.written * 3,
+            "{rows} rows: written {} with many, {} with few",
+            many.written,
+            few.written
+        );
+        assert!(
+            many.summed * 2 <= few.summed * 3,
+            "{rows} rows: summed {} with many, {} with few",
+            many.summed,
+            few.summed
+        );
     }
 }
