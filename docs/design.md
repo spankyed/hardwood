@@ -352,6 +352,7 @@ A retained root is a named, durable pin on one snapshot, and it reports how many
   - A free extent is punched again at each checkpoint while it stays free: a hole punched in a hole costs the call and nothing else.
 - An incremental vacuum moves a few pages per commit from the file's tail into holes, then truncates. Copy-on-write makes a move an ordinary write.
 - The data file is read through a map on Linux and macOS and written with `pwrite`, so a hole is punched under a live mapping. That is documented for Linux only; on macOS it is held by `os.punch-hole-under-map.macos`, and on Windows, which reads with `pread`, by `os.punch-hole-under-map.windows` before its map is used. The vacuum works without it.
+- **A write asks the system nothing within the length an open knows.** An open knows the file's length by its own growing and cutting and by the length it last asked, which a writer asks as it takes the lock (the store's measure, a journal append's room); another open cuts the file only under that lock. So a write within it is a `pwrite` alone, and one past it asks the length once and is refused if it is past that too. Before, every write, grow and cut asked: 27 length asks for 24 writes in a commit, as hardwood-performance counted.
 
 **Savepoints**
 
