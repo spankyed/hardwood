@@ -15,6 +15,8 @@
 //!   the height of a path to it, bounded by `1 + ⌈log₁₆ n⌉` for a file of `n` rows (a branch holds far more than
 //!   sixteen children, and a leaf far more than one row).
 //! - **Pages written** are no more than `2·U`.
+//! - **Sums taken** are no fewer than the pages written with a sum, so that a sum this does not count fails here
+//!   and not silently below (added on review, 2026-12-11).
 //! - **Sums taken**, of pages written and of pages read, are no more than `3·U` and two for each extent walked.
 //! - **Rows hashed** are no more than 128 for each page written.
 //! - **Extents looked at** are no more than eight for each page written and sixteen for each commit, five for each
@@ -56,6 +58,8 @@ struct Asked {
     summed: u64,
     /// Of the pages written, the space chain's: those of kind `Space`.
     chain: u64,
+    /// Of the pages written, those that carry a sum: a value's own pages carry none.
+    sealed: u64,
 }
 
 /// The data file, what it is asked counted.
@@ -89,6 +93,7 @@ impl File for Counted {
                 .chunks(PAGE)
                 .filter(|page| page::Header::read(page).is_ok_and(|header| header.kind == page::Kind::Space))
                 .count() as u64;
+            asked.sealed += bytes.chunks(PAGE).filter(|page| page::check(page).is_ok()).count() as u64;
         }
         self.sim.write(at, bytes)
     }
@@ -190,6 +195,10 @@ struct Cost {
     looked: u64,
     released: u64,
     walked: u64,
+    /// Pages written that carry a sum.
+    sealed: u64,
+    /// The most chain pages a commit that began the chain again wrote: the chain whole.
+    whole: u64,
 }
 
 /// The row `at` thousandths of the way through what is there, or the first past it.
@@ -206,6 +215,7 @@ fn ran(rows: u64, many: bool) -> Cost {
     let mut changed = 0;
     let mut fresh = rows;
     let mut at_commit = before;
+    let mut whole = 0;
     let mut held = None;
     for (commit, step) in run().into_iter().enumerate() {
         // A snapshot held across forty commits, twice, so that what they stop using waits, and is made free at once
@@ -258,6 +268,9 @@ fn ran(rows: u64, many: bool) -> Cost {
         db.commit().expect("it is committed");
         let (now, costs) = (*asked.borrow(), db.costs());
         each(&at_commit, (now, costs), db.chain_rounds(), &format!("{rows} rows, many {many}, commit {commit}"));
+        if costs.chains_begun_again > at_commit.1.chains_begun_again {
+            whole = whole.max(now.chain - at_commit.0.chain);
+        }
         at_commit = (now, costs);
     }
     let (now, costs) = (*asked.borrow(), db.costs());
@@ -269,6 +282,8 @@ fn ran(rows: u64, many: bool) -> Cost {
         looked: costs.extents_looked_at - before.1.extents_looked_at,
         released: costs.extents_released - before.1.extents_released,
         walked: costs.extents_walked - before.1.extents_walked,
+        sealed: now.sealed - before.0.sealed,
+        whole,
     }
 }
 
@@ -297,7 +312,10 @@ fn each(before: &(Asked, Costs), after: (Asked, Costs), rounds: (u64, u64), at: 
 
 /// What the figures hold each run to.
 fn held(cost: &Cost, at: &str) {
-    let Cost { changed, written, summed, hashed, looked, released, walked } = *cost;
+    let Cost { changed, written, summed, hashed, looked, released, walked, sealed, whole } = *cost;
+    // The sums are counted where the file is asked for them, so a sum taken otherwise than this counts would count
+    // nothing, and every bound on them would pass: every page written with a sum is summed (the reviewer, on #377).
+    assert!(sealed > 0 && summed >= sealed, "{at}: {summed} sums for {sealed} pages written with a sum");
     assert!(written <= 2 * changed, "{at}: {written} pages written for {changed} changed");
     assert!(summed <= 3 * changed + 2 * walked, "{at}: {summed} sums for {changed} changed, {walked} walked");
     assert!(hashed <= 128 * written, "{at}: {hashed} rows hashed for {written} pages written");
@@ -305,7 +323,10 @@ fn held(cost: &Cost, at: &str) {
         looked <= 8 * written + 16 * COMMITS + 5 * released + 3 * 256 * written,
         "{at}: {looked} extents looked at for {written} pages written, {released} made free"
     );
-    assert!(released <= 2 * written + walked + 256, "{at}: {released} made free, {written} written, {walked} walked");
+    assert!(
+        released <= 2 * written + walked + 256 * whole,
+        "{at}: {released} made free, {written} written, {walked} walked, the chain whole in {whole} pages"
+    );
 }
 
 /// One run of commits on files of a thousand, ten thousand and a hundred thousand rows, with what is free in few
