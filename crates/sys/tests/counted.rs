@@ -403,6 +403,26 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
     }
     let grown: u64 = each.iter().chain(&wide).map(|commit| commit.grows).sum();
     assert!(grown > 0, "no commit grew the file: the asks of a grow were not met");
+    // Opened again, a process knows nothing of the segment it appends to: its first commit asks its length, and keeps
+    // what it was answered (W10), so every commit after asks as one that made its segment. The first does more than
+    // that, what an open leaves to its first write, and is not counted here.
+    drop(hold);
+    let directory = Directory::open(&dir).expect("it is there").without_sync();
+    let mut hold =
+        Hold::open(Counted { directory, counts: Arc::clone(&counts) }, WHICH, LEAST).expect("it is opened again");
+    let mut opened = Vec::new();
+    for round in 0..3u8 {
+        let before = counts.read();
+        hold.transact(|db| db.put(b"t", &key(1_001), &[round; 100]).map(|_| ())).expect("it is committed");
+        opened.push(counts.read().since(before));
+    }
+    for (round, commit) in opened.iter().enumerate().skip(1) {
+        assert_eq!(
+            commit.asked - commit.copying,
+            COMMIT_ASKS + GROW_ASKS * commit.grows,
+            "commit {round} opened again: {opened:#?}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
