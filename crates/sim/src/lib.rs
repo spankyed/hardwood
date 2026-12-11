@@ -546,6 +546,13 @@ impl File for Sim {
         self.did(Asked::Grow { len }, may)
     }
 
+    /// [`File::grow`], with `was` held to the length: one that is not is a defect of the caller's, which a system
+    /// that takes it for the length would grow from (W9).
+    fn grow_from(&mut self, was: u64, len: u64) -> Result<(), Fault> {
+        assert_eq!(was, self.len(), "grown from a length the file does not have, to {len}");
+        self.grow(len)
+    }
+
     fn sync(&mut self) -> Result<(), Fault> {
         let may = self.may(Call::Sync, None, Fault::Io(EIO));
         match (may, self.syncing) {

@@ -710,10 +710,12 @@ impl<F: File> Store<F> {
         if end <= self.room {
             return Ok(());
         }
-        let mut room = self.room.max(self.file.len() / self.page_size() as u64);
+        // Asked once: the grow is handed what was asked (W9), the lock held between.
+        let was = self.file.len();
+        let mut room = self.room.max(was / self.page_size() as u64);
         if end > room {
             room = end.div_ceil(GROWS_BY) * GROWS_BY;
-            self.file.grow(room * self.page_size() as u64)?;
+            self.file.grow_from(was, room * self.page_size() as u64)?;
         }
         self.room = room;
         Ok(())
