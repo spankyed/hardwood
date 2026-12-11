@@ -416,6 +416,85 @@ impl<'p> Leaf<'p> {
         (0..self.len()).map(|nth| self.cell(nth))
     }
 
+    /// How many of the page's first bytes hold its header, its prefix and its slots: all that is read of a leaf
+    /// before a cell of it is.
+    #[must_use]
+    pub fn head(&self) -> usize {
+        self.slots_end()
+    }
+
+    /// Where in the page the cell with `nth` cells before it begins, as its slot says.
+    ///
+    /// # Errors
+    ///
+    /// [`Malformed::OutOfPage`] if the leaf has no such cell, or the slot points into the slots or to where the
+    /// five bytes a cell begins with do not lie within the page.
+    pub fn begins(&self, nth: usize) -> Result<usize, Malformed> {
+        if nth >= self.len() {
+            return Err(Malformed::OutOfPage);
+        }
+        let begins = usize::from(u16_at(self.page, PREFIX + self.prefix + 2 * nth));
+        if begins < self.slots_end() || begins + CELL > self.page.len() {
+            return Err(Malformed::OutOfPage);
+        }
+        Ok(begins)
+    }
+
+    /// How many bytes the cell that begins at `begins` takes up to the end of its key, and up to its own end, as
+    /// the five bytes it begins with say: [`Leaf::key`] reads no byte of the page past the first of the two but
+    /// the header, the prefix and the slots, and [`Leaf::cell`] none past the second. Neither is held to the page
+    /// here, nor to what a cell may be: those two hold them.
+    ///
+    /// # Errors
+    ///
+    /// [`Malformed::OutOfPage`] if the five bytes do not lie within the page.
+    pub fn extent(&self, begins: usize) -> Result<(usize, usize), Malformed> {
+        let head = self.page.get(begins..begins + CELL).ok_or(Malformed::OutOfPage)?;
+        let spill = |flag: u8| if head[0] & flag == 0 { 0 } else { Spill::BYTES };
+        let key = CELL + usize::from(u16_at(head, 1)) + spill(KEY_SPILLS);
+        Ok((key, key + usize::from(u16_at(head, 3)) + spill(VALUE_SPILLS)))
+    }
+
+    /// The key of the cell with `nth` cells before it, as [`Leaf::cell`] gives it, with nothing of the cell read
+    /// past its key: what a search looks at ([`Leaf::extent`]).
+    ///
+    /// # Errors
+    ///
+    /// What [`Leaf::cell`] refuses for the cell's place, for the five bytes it begins with and for its key.
+    pub fn key(&self, nth: usize) -> Result<Part<'p>, Malformed> {
+        let page = self.page;
+        if nth >= self.len() {
+            return Err(Malformed::OutOfPage);
+        }
+        let begins = usize::from(u16_at(page, PREFIX + self.prefix + 2 * nth));
+        if begins < self.slots_end() {
+            return Err(Malformed::OutOfPage);
+        }
+        let head = page.get(begins..begins + CELL).ok_or(Malformed::OutOfPage)?;
+        let flags = head[0];
+        if flags & !(KEY_SPILLS | VALUE_SPILLS | VALUE_HAS_HEAD) != 0
+            || (flags & VALUE_HAS_HEAD != 0 && flags & VALUE_SPILLS == 0)
+        {
+            return Err(Malformed::Reserved);
+        }
+        let (here, value_here) = (usize::from(u16_at(head, 1)), usize::from(u16_at(head, 3)));
+        let limits = Limits::of(page.len());
+        if here > limits.key || value_here > limits.value {
+            return Err(Malformed::OverLimit);
+        }
+        let mut at = begins + CELL;
+        let bytes = page.get(at..at + here).ok_or(Malformed::OutOfPage)?;
+        at += here;
+        let rest = if flags & KEY_SPILLS == 0 {
+            None
+        } else {
+            let spill = page.get(at..at + Spill::BYTES).and_then(|spill| spill.first_chunk());
+            Some(Spill::read(spill.ok_or(Malformed::OutOfPage)?))
+        };
+        let key = Part { here: bytes, rest };
+        if limits.takes_key(&key) { Ok(key) } else { Err(Malformed::Reserved) }
+    }
+
     /// The cell with `nth` cells before it, held to the page.
     ///
     /// # Errors
@@ -1019,5 +1098,56 @@ mod tests {
             }
         }
         assert!(cells > 10_000 && refused > 1000, "{cells} cells and {refused} refused");
+    }
+
+    /// Every byte of the leaf made every value it can be, and each cell asked for three ways. Its key alone
+    /// ([`Leaf::key`]) is the key its cell has wherever the cell is one, and is refused for no reason its cell is
+    /// not refused for. And a cell is read from the bytes its extent says and no others: of a page that has the
+    /// leaf's head and the cell's bytes and is filled with something else everywhere else, the cell is the same
+    /// cell, and of one that has the head and the cell's bytes up to its key's end, the key is the same key.
+    #[test]
+    fn a_cell_and_its_key_are_read_from_the_bytes_their_extent_says() {
+        let (mut cells, mut keys_alone, mut refused) = (0, 0, 0);
+        for at in 0..PAGE {
+            for byte in 0..=255u8 {
+                let mut page = golden();
+                page[at] = byte;
+                let Ok(leaf) = Leaf::open(&page) else { continue };
+                assert!(leaf.head() <= PAGE);
+                for nth in 0..leaf.len() {
+                    let (cell, key) = (leaf.cell(nth), leaf.key(nth));
+                    match (&cell, &key) {
+                        (Ok(cell), key) => assert_eq!(key, &Ok(cell.key), "byte {at} as {byte}, cell {nth}"),
+                        (Err(why), Err(of_the_key)) => assert_eq!(why, of_the_key, "byte {at} as {byte}, cell {nth}"),
+                        (Err(_), Ok(_)) => keys_alone += 1,
+                    }
+                    let Ok(begins) = leaf.begins(nth) else {
+                        assert_eq!((cell, key.err()), (Err(Malformed::OutOfPage), Some(Malformed::OutOfPage)));
+                        refused += 1;
+                        continue;
+                    };
+                    assert!(begins >= leaf.head() && begins + super::CELL <= PAGE);
+                    let (to_key, to_end) = leaf.extent(begins).expect("the five bytes lie within the page");
+                    assert!(super::CELL <= to_key && to_key <= to_end);
+                    for (to, whole) in [(to_key, false), (to_end, true)] {
+                        let mut parts = [0x5a ^ byte; PAGE];
+                        parts[..leaf.head()].copy_from_slice(&page[..leaf.head()]);
+                        let end = (begins + to).min(PAGE);
+                        parts[begins..end].copy_from_slice(&page[begins..end]);
+                        let of_parts = Leaf::open(&parts).expect("its head is the leaf's");
+                        if whole {
+                            assert_eq!(of_parts.cell(nth), cell, "byte {at} as {byte}, cell {nth}");
+                            cells += usize::from(cell.is_ok());
+                        } else {
+                            assert_eq!(of_parts.key(nth), key, "byte {at} as {byte}, cell {nth}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            cells > 10_000 && keys_alone > 100 && refused > 100,
+            "{cells} cells, {keys_alone} keys, {refused} refused"
+        );
     }
 }
