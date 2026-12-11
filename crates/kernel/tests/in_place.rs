@@ -284,19 +284,30 @@ fn a_range_with_one_end_is_counted_from_one_page_at_each_level() {
     };
     // What a read of nothing under the root reads: the catalog, and the root.
     let (_, least) = read(db, &(Bound::Unbounded, Bound::Excluded(Vec::new())), false);
-    let (mut most, mut whole) = (0, 0);
-    for bound in every_bound() {
+    // The bounds a range from which on, and a range up to which, was counted without a leaf: where a leaf begins.
+    let (mut most, mut whole, mut from, mut up_to) = (0, 0, Vec::new(), Vec::new());
+    for (nth, bound) in every_bound().into_iter().enumerate() {
         let below = keys.partition_point(|key| **key < bound) as u64;
         let through = keys.partition_point(|key| **key <= bound) as u64;
         let all = keys.len() as u64;
-        for (range, held) in [
+        for (kind, (range, held)) in [
             ((Bound::Included(bound.clone()), Bound::Unbounded), all - below),
             ((Bound::Excluded(bound.clone()), Bound::Unbounded), all - through),
             ((Bound::Unbounded, Bound::Included(bound.clone())), through),
             ((Bound::Unbounded, Bound::Excluded(bound.clone())), below),
             ((Bound::Included(bound.clone()), Bound::Included(bound.clone())), through - below),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let (count, pages) = read(db, &range, false);
+            match kind {
+                0 if pages < least + 2 => from.push(nth),
+                3 if pages < least + 2 => up_to.push(nth),
+                // A key that is there is in a leaf, which is read to find it there.
+                1 | 2 | 4 if through > below => assert_eq!(pages, least + 2, "kind {kind}"),
+                _ => {}
+            }
             assert_eq!(count, held);
             // Under the root, a branch and a leaf: the tree is of three levels.
             let said = String::from_utf8_lossy(&bound[..bound.len().min(16)]).into_owned();
@@ -313,6 +324,9 @@ fn a_range_with_one_end_is_counted_from_one_page_at_each_level() {
     }
     assert_eq!(most, least + 2, "no range read a branch and a leaf: the tree is not of three levels");
     assert!(whole > 100, "{whole} ranges ended where a page begins, and read no leaf");
+    // Where a leaf begins, what is before it is counted without it and what is from it on without the leaf before.
+    assert!(from.len() > 100, "{} ranges began where a leaf does, and read no leaf", from.len());
+    assert_eq!(from, up_to, "a range from where a leaf begins, and one up to there, did not both read no leaf");
 }
 
 /// A page all of whose keys are in the range is counted and summed by what its parent says of it, and not read: a
