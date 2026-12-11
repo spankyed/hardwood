@@ -65,6 +65,10 @@ pub struct Protocol {
     pub root: Root,
     /// The writer stores a commit's root before its number, and not after.
     pub root_before_committed: bool,
+    /// A writer that finds a slot pending, and whose swap of it for given is then refused, counts what the slot holds
+    /// by then. Without it, it counts nothing, as one that finds that the reader holds what it loaded, no older than
+    /// the newest commit; and a reader may have loaded a number the commit before has passed since.
+    pub refused_give_counts_the_slot: bool,
 }
 
 /// When a reader loads the root it reads from, which is published in one word of its own.
@@ -78,6 +82,10 @@ pub enum Root {
     /// With the committed number, as the one load: what it reads is then what was newest when it loaded, which a
     /// writer that gives it a snapshot puts behind what its slot holds.
     WithTheNumber,
+    /// From a tree of the number its slot holds that it has from before, a snapshot ended (R12), where the committed
+    /// number, loaded again once its slot holds, is still that number; and otherwise, once its slot holds a number,
+    /// as [`Root::AfterHolding`]. Read at what it holds without the second load, it is [`Root::AsHeld`].
+    AsHeldWhereNewest,
 }
 
 impl Protocol {
@@ -94,6 +102,7 @@ impl Protocol {
         given_is_taken_by_a_swap: true,
         root: Root::AfterHolding,
         root_before_committed: true,
+        refused_give_counts_the_slot: true,
     };
 }
 
@@ -171,6 +180,9 @@ enum Reader {
     Stored(u8),
     /// Its slot holds this number, and it has not yet loaded the root it is to read from.
     Holds(u8),
+    /// Its slot holds this number, it has a tree of it from before, and it is to load the committed number again
+    /// ([`Root::AsHeldWhereNewest`]).
+    Kept(u8),
     /// Has a snapshot, and no read under way: the commit whose root it loaded.
     Open(u8),
     /// Has read bytes of its snapshot, and has not yet checked its slot. Whether they were still that snapshot's
@@ -189,6 +201,12 @@ enum Writer {
     },
     /// Is looking at the holders, a slot at a time: the oldest it has found so far, and the slot it looks at next.
     Looking {
+        oldest: u8,
+        next: usize,
+        doomed: u8,
+    },
+    /// Has found the slot it looks at pending, and is to swap it for given the newest commit.
+    Giving {
         oldest: u8,
         next: usize,
         doomed: u8,
@@ -232,6 +250,8 @@ pub enum Action {
     Take(usize),
     /// It loads the published root, which is the tree it reads.
     Root(usize),
+    /// It loads the committed number again, with a tree from before of the number its slot holds.
+    Again(usize),
     /// It stores it in its slot.
     Store(usize),
     /// It checks the committed sequence number again.
@@ -248,8 +268,10 @@ pub enum Action {
     Expire(usize),
     /// The writer begins to look at the holders: the checkpoint and the retained root.
     Look,
-    /// It looks at the next reader's slot.
+    /// It looks at the next reader's slot: it loads it.
     See(usize),
+    /// It swaps the slot it found pending for given the newest commit, and counts what the slot is if refused.
+    Give(usize),
     /// The writer reuses what no holder it saw can read.
     Reuse,
     /// The writer commits: it makes the first of its two stores, the root or the number.
@@ -312,6 +334,16 @@ impl Reclaiming {
             Root::AsHeld => Reader::Open(held),
             Root::AfterHolding => Reader::Holds(held),
             Root::WithTheNumber => Reader::Open(root),
+            Root::AsHeldWhereNewest => Reader::Kept(held),
+        }
+    }
+
+    /// Where a writer goes once it has looked at slot `next`.
+    fn after(&self, oldest: u8, next: usize, doomed: u8) -> Writer {
+        if next + 1 == self.readers {
+            Writer::Looked { oldest, doomed }
+        } else {
+            Writer::Looking { oldest, next: next + 1, doomed }
         }
     }
 
@@ -334,7 +366,8 @@ impl Reclaiming {
         let counted = self.protocol.readers_hold && doomed & (1 << reader) == 0;
         match (slot, self.protocol.start) {
             (Slot::Holding(snapshot) | Slot::Given(snapshot), _) if counted => (slot, oldest.min(snapshot)),
-            (Slot::Pending, Start::Pending(Found::Given)) => (Slot::Given(system.committed), oldest),
+            // Loaded pending, it is given in a step of its own ([`Action::Give`]).
+            (Slot::Pending, Start::Pending(Found::Given)) => (slot, oldest),
             (Slot::Pending, Start::Pending(Found::AtTheLookBefore)) if counted => (slot, oldest.min(system.before)),
             _ => (slot, oldest),
         }
@@ -374,6 +407,7 @@ impl Parted for Reclaiming {
                 Reader::Chose(..) => actions.push(Action::Swap(reader)),
                 Reader::Saw(..) => actions.push(Action::Take(reader)),
                 Reader::Holds(_) => actions.push(Action::Root(reader)),
+                Reader::Kept(_) => actions.push(Action::Again(reader)),
                 Reader::Loaded(_) => actions.push(Action::Store(reader)),
                 Reader::Stored(_) => actions.push(Action::Recheck(reader)),
                 Reader::Open(_) if self.protocol.slot_checked_after_reading => {
@@ -410,6 +444,7 @@ impl Parted for Reclaiming {
                 actions.push(Action::Look);
             }
             Writer::Looking { next, .. } => actions.push(Action::See(next)),
+            Writer::Giving { next, .. } => actions.push(Action::Give(next)),
             Writer::Looked { .. } => actions.push(Action::Reuse),
             Writer::Reused { .. } => {
                 actions.push(Action::Commit(Retain::Leave));
@@ -492,6 +527,11 @@ impl Parted for Reclaiming {
                 let Reader::Holds(_) = system.readers[reader] else { wrong(&system) };
                 system.readers[reader] = Reader::Open(system.root);
             }
+            Action::Again(reader) => {
+                let Reader::Kept(held) = system.readers[reader] else { wrong(&system) };
+                system.readers[reader] =
+                    if system.committed == held { Reader::Open(held) } else { Reader::Holds(held) };
+            }
             Action::Read(reader) => {
                 system.readers[reader] = match system.readers[reader] {
                     Reader::Open(snapshot) => Reader::HasRead(snapshot),
@@ -537,13 +577,28 @@ impl Parted for Reclaiming {
             }
             Action::See(reader) => {
                 let Writer::Looking { oldest, next, doomed } = system.writer else { wrong(&system) };
+                let pending = system.slots[reader] == Slot::Pending;
                 let (slot, oldest) = self.sees(&system, reader, oldest, doomed);
                 system.slots[reader] = slot;
-                system.writer = if next + 1 == self.readers {
-                    Writer::Looked { oldest, doomed }
+                system.writer = if pending && self.protocol.start == Start::Pending(Found::Given) {
+                    Writer::Giving { oldest, next, doomed }
                 } else {
-                    Writer::Looking { oldest, next: next + 1, doomed }
+                    self.after(oldest, next, doomed)
                 };
+            }
+            Action::Give(reader) => {
+                let Writer::Giving { oldest, next, doomed } = system.writer else { wrong(&system) };
+                let counted = self.protocol.readers_hold && doomed & (1 << reader) == 0;
+                let oldest = match system.slots[reader] {
+                    Slot::Pending => {
+                        system.slots[reader] = Slot::Given(system.committed);
+                        oldest
+                    }
+                    // Refused: the reader's own swap went first.
+                    Slot::Holding(held) if counted && self.protocol.refused_give_counts_the_slot => oldest.min(held),
+                    _ => oldest,
+                };
+                system.writer = self.after(oldest, next, doomed);
             }
             Action::Reuse => {
                 let Writer::Looked { oldest, doomed } = system.writer else { wrong(&system) };
@@ -607,6 +662,8 @@ impl Parted for Reclaiming {
             | Action::Swap(_)
             | Action::Take(_)
             | Action::Root(_)
+            | Action::Again(_)
+            | Action::Give(_)
             | Action::Publish
             | Action::See(_)
             | Action::Store(_)
@@ -666,6 +723,7 @@ impl Parted for Reclaiming {
                     near(root);
                 }
                 Reader::Holds(snapshot)
+                | Reader::Kept(snapshot)
                 | Reader::Loaded(snapshot)
                 | Reader::Stored(snapshot)
                 | Reader::Open(snapshot)
@@ -674,7 +732,9 @@ impl Parted for Reclaiming {
                 Reader::Idle | Reader::Pended => {}
             }
         }
-        if let Writer::Looking { oldest, .. } | Writer::Looked { oldest, .. } = &mut system.writer {
+        if let Writer::Looking { oldest, .. } | Writer::Giving { oldest, .. } | Writer::Looked { oldest, .. } =
+            &mut system.writer
+        {
             near(oldest);
         }
         state
@@ -691,6 +751,7 @@ impl Action {
             | Action::Swap(reader)
             | Action::Take(reader)
             | Action::Root(reader)
+            | Action::Again(reader)
             | Action::Store(reader)
             | Action::Recheck(reader)
             | Action::Read(reader)
@@ -702,6 +763,7 @@ impl Action {
             | Action::Expire(_)
             | Action::Look
             | Action::See(_)
+            | Action::Give(_)
             | Action::Reuse
             | Action::Commit(_)
             | Action::Publish
@@ -718,6 +780,7 @@ impl Action {
                 | Action::Expire(_)
                 | Action::Look
                 | Action::See(_)
+                | Action::Give(_)
                 | Action::Reuse
                 | Action::Commit(_)
                 | Action::Publish
@@ -739,7 +802,10 @@ pub mod holds {
 
     /// The first reader has a snapshot.
     pub fn the_first_reader_has_started(state: &State) -> bool {
-        matches!(state.system.readers[0], Reader::Holds(_) | Reader::Open(_) | Reader::HasRead(_) | Reader::Checked(_))
+        matches!(
+            state.system.readers[0],
+            Reader::Holds(_) | Reader::Kept(_) | Reader::Open(_) | Reader::HasRead(_) | Reader::Checked(_)
+        )
     }
 
     /// The first reader has been stopped for a lease's time with a snapshot it was given and has not seen.
@@ -793,6 +859,31 @@ pub mod holds {
             }
             _ => true,
         })
+    }
+
+    /// A slot that holds a number, its reader past its start, keeps that commit whole: what R12's reader, which reads
+    /// a tree of the number its slot holds, kept from before, needs (`docs/track.md`).
+    pub fn a_slot_keeps_what_it_holds_whole(state: &State) -> bool {
+        state.system.readers.iter().zip(&state.system.slots).all(|(reader, slot)| match (reader, slot) {
+            (
+                Reader::Holds(_) | Reader::Kept(_) | Reader::Open(_) | Reader::HasRead(_) | Reader::Checked(_),
+                Slot::Holding(held),
+            ) => *held >= state.system.reused_before,
+            _ => true,
+        })
+    }
+
+    /// A reader with a tree from before holds a number the committed number has passed: loading it again, it reads
+    /// the published root instead.
+    pub fn a_reader_with_a_tree_kept_finds_the_number_passed(state: &State) -> bool {
+        state.system.readers.iter().any(|reader| matches!(reader, Reader::Kept(held) if *held < state.system.committed))
+    }
+
+    /// A writer's swap of a slot it found pending was refused: the reader's own went first.
+    pub fn a_writers_give_is_refused(state: &State) -> bool {
+        let system = &state.system;
+        let Writer::Giving { next, .. } = system.writer else { return false };
+        matches!(system.slots[next], Slot::Holding(held) if held < system.committed)
     }
 
     /// The newest durable checkpoint can be read, which is what recovery starts from.
@@ -911,6 +1002,12 @@ mod tests {
             .always("the committed snapshot is held", holds::the_committed_snapshot_is_held)
     }
 
+    /// As [`check`], and a slot keeps what it holds whole, which the design keeps and a reader that reads at what its
+    /// slot holds needs.
+    fn check_slots(model: &Reclaiming) -> Check<'_, Reclaiming> {
+        check(model).always("a slot keeps what it holds whole", holds::a_slot_keeps_what_it_holds_whole)
+    }
+
     /// The one property a run without a rule is asked about, and whether it broke.
     fn breaks(model: &Reclaiming, property: &'static str, holds: fn(&State) -> bool) -> bool {
         let report: Report<Reclaiming> = Check::new(model).may_end(holds::at_rest).always(property, holds).run();
@@ -934,7 +1031,7 @@ mod tests {
 
     /// The run, with what shows each holder and each race was reached.
     fn held(name: &str, model: &Reclaiming) {
-        let report = check(model)
+        let report = check_slots(model)
             .limit(30_000_000)
             .sometimes("pages are reused under a reader", holds::pages_are_reused_under_a_reader)
             .sometimes("a reader holds pages back", holds::a_reader_holds_pages_back)
@@ -953,6 +1050,80 @@ mod tests {
                 "a reader reads a commit newer than it holds",
                 holds::a_reader_reads_a_commit_newer_than_it_holds,
             )
+            .sometimes("a writer's give is refused", holds::a_writers_give_is_refused)
+            .run();
+        report.assert_holds();
+        eprintln!("reclaim: {name}: {} states, depth {}", report.states, report.depth);
+    }
+
+    /// The kernel as it was before R12 (hardwood-performance, on R12): a writer whose give is refused counts nothing.
+    fn refused_counts_nothing(model: Reclaiming) -> Reclaiming {
+        Reclaiming { protocol: Protocol { refused_give_counts_the_slot: false, ..model.protocol }, ..model }
+    }
+
+    fn reading(root: super::Root, model: Reclaiming) -> Reclaiming {
+        Reclaiming { protocol: Protocol { root, ..model.protocol }, ..model }
+    }
+
+    /// Counting nothing for a slot whose give was refused, a writer reuses what the commit after the number the
+    /// reader loaded freed: that commit's pages, while the slot holds it. A reader of the published root reads the
+    /// newer commit and is not harmed, which is the kernel before R12; but the slot does not keep what it holds.
+    #[test]
+    fn a_refused_give_that_counts_nothing_leaves_a_slot_that_does_not_keep_what_it_holds() {
+        let model = refused_counts_nothing(RUN);
+        assert!(breaks(&model, "a slot keeps what it holds whole", holds::a_slot_keeps_what_it_holds_whole));
+        let report = check(&model)
+            .limit(30_000_000)
+            .sometimes("a writer's give is refused", holds::a_writers_give_is_refused)
+            .run();
+        report.assert_holds();
+        eprintln!("reclaim: a refused give counting nothing, read at the root: {} states", report.states);
+    }
+
+    /// And a reader that reads a tree of what its slot holds, kept from before, reads pages reused under it there:
+    /// R12 without its second load of the committed number.
+    #[test]
+    fn a_reader_of_a_tree_it_kept_reads_reused_pages_where_a_refused_give_counts_nothing() {
+        let model = reading(super::Root::AsHeld, refused_counts_nothing(RUN));
+        assert!(breaks(&model, "a reader holds its snapshot", holds::a_reader_holds_its_snapshot));
+    }
+
+    /// With the second load, R12's (d), what it reads is whole, the refused give counting nothing.
+    #[test]
+    fn a_reader_of_a_tree_it_kept_that_finds_the_committed_number_still_its_own_reads_nothing_reused() {
+        let model = reading(super::Root::AsHeldWhereNewest, refused_counts_nothing(RUN));
+        let report = check(&model)
+            .limit(30_000_000)
+            .sometimes("a writer's give is refused", holds::a_writers_give_is_refused)
+            .sometimes(
+                "a reader with a tree kept finds the number passed",
+                holds::a_reader_with_a_tree_kept_finds_the_number_passed,
+            )
+            .run();
+        report.assert_holds();
+        eprintln!("reclaim: a kept tree read where the number is still its own: {} states", report.states);
+    }
+
+    /// With the refused give counting the slot, a reader may read a tree it kept at what its slot holds, with no
+    /// second load.
+    #[test]
+    fn where_a_refused_give_counts_the_slot_a_reader_reads_a_tree_it_kept_at_what_it_holds() {
+        kept("a kept tree, read at what the slot holds", &reading(super::Root::AsHeld, RUN));
+    }
+
+    /// And with both.
+    #[test]
+    fn where_a_refused_give_counts_the_slot_a_reader_with_a_tree_kept_may_load_the_number_again() {
+        kept("a kept tree, the number loaded again", &reading(super::Root::AsHeldWhereNewest, RUN));
+    }
+
+    /// A run of a reader that reads a tree it kept: every property, and the race reached.
+    fn kept(name: &str, model: &Reclaiming) {
+        let report = check_slots(model)
+            .limit(30_000_000)
+            .sometimes("pages are reused under a reader", holds::pages_are_reused_under_a_reader)
+            .sometimes("a writer's give is refused", holds::a_writers_give_is_refused)
+            .sometimes("a reader is refused", holds::a_reader_is_refused)
             .run();
         report.assert_holds();
         eprintln!("reclaim: {name}: {} states, depth {}", report.states, report.depth);
