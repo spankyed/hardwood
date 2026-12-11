@@ -452,11 +452,12 @@ fn a_read_that_writes_nothing_ends_by_reading_the_journal_and_asks_its_length_at
 ///
 /// And the work of a put, for the kernel's writer, who asked for the split before a piece. Written before the run:
 /// two pages turned into rows, the branch the write changes under and the catalog's leaf; no page copied out of the
-/// file; 60 asks of the allocator or fewer. Read: one page turned into rows; three pages copied out of the file,
-/// 12,288 bytes, every put; and some 1,030 asks of the allocator for some 570,000 bytes, thirty times the value.
-/// By size, in one put: 12 asks of 16 to 32 KiB, 220,768 bytes, the value copied a dozen times; 36 of a page's
-/// size, 151,456 bytes, four for each page written; 242 of some 100 bytes and 424 of under 16, a leaf's rows and
-/// keys made several times over. The allocator's figures move by a few a put, so they are held to a range.
+/// file; 60 asks of the allocator or fewer. Read, in a release build: one page turned into rows; three pages copied
+/// out of the file, 12,288 bytes, every put; and some 500 asks of the allocator for some 350,000 bytes, nineteen
+/// times the value. By size, in one put: 8 asks of 16 to 32 KiB, 145,568 bytes, the value copied seven or eight
+/// times, and one of 32 KiB; 19 of a page's size, 81,744 bytes, two for each page written; 124 of 128 to 255 bytes,
+/// 66 of 64 to 127 and 214 of under 16. The allocator's figures move by a few a put, so they are held to a range;
+/// a build with checks asks twice as often, some 1,030 times for 570,000 bytes, and is held to its own.
 #[test]
 fn a_large_value_put_whole_is_written_to_the_journal_and_to_the_data_file() {
     const TEXT: usize = 18_800;
@@ -488,8 +489,11 @@ fn a_large_value_put_whole_is_written_to_the_journal_and_to_the_data_file() {
     // The work of a put, held as it is today: what the pieces that follow bring down.
     for (round, (as_rows, copied, held, allocations, allocated)) in work.iter().copied().enumerate() {
         assert_eq!((as_rows, copied, held), (1, 3, 1), "put {round}: {work:?}");
-        assert!((900..=1_100).contains(&allocations), "put {round}: {work:?}");
-        assert!((500_000..=620_000).contains(&allocated), "put {round}: {work:?}");
+        // A build with checks asks about twice as often, for its checks.
+        let (asks, bytes) =
+            if cfg!(debug_assertions) { (900..=1_100, 500_000..=620_000) } else { (450..=560, 300_000..=420_000) };
+        assert!(asks.contains(&allocations), "put {round}: {work:?}");
+        assert!(bytes.contains(&allocated), "put {round}: {work:?}");
     }
     for (round, commit) in each.iter().enumerate() {
         assert_eq!(commit.to_data, 9 * u64::from(PAGE), "commit {round}: {each:#?}");

@@ -834,10 +834,11 @@ fewer. Read, every put the same but the allocator's by a few:
 
 - one page turned into rows, and one held to its structure;
 - three pages copied out of the file, 12,288 bytes, where none was written: which three is not yet said;
-- some 1,030 asks of the allocator, for some 570,000 bytes: thirty times the value. By size, in one put: 12 asks
-  of 16 to 32 KiB, 220,768 bytes, the value copied a dozen times; 36 of a page's size, 151,456 bytes, four for
-  each page written; 242 of some 100 bytes and 424 of under 16, which is a leaf's rows and keys made several
-  times over;
+- some 500 asks of the allocator, for some 350,000 bytes: nineteen times the value. By size, in one put: 8 asks
+  of 16 to 32 KiB, 145,568 bytes, the value copied seven or eight times, and one more of 32 KiB; 19 of a page's
+  size, 81,744 bytes, two for each page written; 124 of 128 to 255 bytes, 66 of 64 to 127 and 214 of under 16,
+  rows and keys. (A release build's. A build with checks asks twice as often, 1,030 times for 570,000 bytes,
+  which was read first and is not what a put costs.)
 - 21 checksums of 28,672 bytes through the file's own sum.
 
 So what a put of a large value costs over LMDB's is not bytes written but copies: of the value, of each page it
