@@ -3,7 +3,8 @@
 
 #![cfg(any(unix, windows))]
 
-use std::ops::Bound;
+use std::collections::BTreeMap;
+use std::ops::{Bound, ControlFlow};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -1055,6 +1056,128 @@ fn an_open_says_what_it_restored_and_nothing_after_a_clean_close() {
     drop(db);
     let db = Db::open(&dir).expect("it opens");
     assert_eq!(db.restored(), None, "after a clean close, once more");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The reads a snapshot and a write both have, for a check that asks the same of each.
+trait Reads {
+    fn value_with(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, Error>;
+    fn rows(&mut self, range: &Between, reverse: bool) -> Result<Vec<hardwood::Row>, Error>;
+    fn rows_with(&mut self, range: &Between, reverse: bool, each: &mut Each<'_>) -> Result<Option<usize>, Error>;
+}
+
+type Between = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+type Each<'a> = dyn FnMut(&[u8], &[u8]) -> ControlFlow<usize> + 'a;
+
+macro_rules! reads {
+    ($of:ty) => {
+        impl Reads for $of {
+            fn value_with(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+                self.get_with(b"t", key, <[u8]>::to_vec)
+            }
+            fn rows(&mut self, range: &Between, reverse: bool) -> Result<Vec<hardwood::Row>, Error> {
+                self.scan(b"t", range, reverse, usize::MAX)
+            }
+            fn rows_with(
+                &mut self,
+                range: &Between,
+                reverse: bool,
+                each: &mut Each<'_>,
+            ) -> Result<Option<usize>, Error> {
+                self.scan_with(b"t", range, reverse, each)
+            }
+        }
+    };
+}
+reads!(hardwood::Snap<'_>);
+reads!(hardwood::Tx<'_>);
+
+/// A value and a row given to a closure are what a get and a scan answer, on a snapshot and inside a write, which
+/// sees what it wrote: forward and in reverse, between the bounds given, until the closure breaks, which is what the
+/// scan then answers. A key that is not there, and a tree that is not, give the closure nothing.
+#[test]
+fn a_closure_is_given_what_a_get_and_a_scan_answer() {
+    let dir = fresh("by-closure");
+    let db = Db::open(&dir).expect("it opens");
+    let key = |n: u32| format!("k{n:03}").into_bytes();
+    // Every seventh value lies in pages of its own.
+    let value = |n: u32, with: u8| vec![with; if n.is_multiple_of(7) { 5_000 } else { 30 }];
+    db.write(|tx| (0..200).try_for_each(|n| tx.put(b"t", &key(n), &value(n, 1)).map(|_| ()))).expect("it commits");
+    let some = (Bound::Excluded(key(20)), Bound::Included(key(60)));
+    // Held to the rows there are, which the copying scan is also held to: it is written over the one by closure.
+    fn checked(reads: &mut impl Reads, some: &Between, held: &BTreeMap<Vec<u8>, Vec<u8>>) -> Result<(), Error> {
+        for n in 0..=200 {
+            let key = format!("k{n:03}").into_bytes();
+            assert_eq!(reads.value_with(&key)?.as_ref(), held.get(&key), "row {n}");
+        }
+        for reverse in [false, true] {
+            let mut rows: Vec<hardwood::Row> = held
+                .range::<Vec<u8>, _>((some.0.as_ref(), some.1.as_ref()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if reverse {
+                rows.reverse();
+            }
+            assert!(reads.rows(some, reverse)? == rows, "reverse {reverse}: the rows a scan answers");
+            assert_eq!(rows.len(), 40);
+            let mut given = Vec::new();
+            let broke = reads.rows_with(some, reverse, &mut |key, value| {
+                given.push((key.to_vec(), value.to_vec()));
+                ControlFlow::Continue(())
+            })?;
+            assert!(
+                broke.is_none() && given == rows,
+                "reverse {reverse}: {} rows given of {}",
+                given.len(),
+                rows.len()
+            );
+            // Broken at its tenth row, it answers what it broke with and is given no eleventh.
+            let mut given = 0;
+            let broke = reads.rows_with(some, reverse, &mut |key, _| {
+                given += 1;
+                if key == rows[9].0.as_slice() { ControlFlow::Break(given) } else { ControlFlow::Continue(()) }
+            })?;
+            assert_eq!((broke, given), (Some(10), 10), "reverse {reverse}");
+        }
+        Ok(())
+    }
+    let mut held: BTreeMap<Vec<u8>, Vec<u8>> = (0..200).map(|n| (key(n), value(n, 1))).collect();
+    db.read(|snap| {
+        checked(snap, &some, &held)?;
+        // A tree that is not there holds nothing, and the kernel's own are not read.
+        assert_eq!(snap.get_with(b"none", &key(1), |_| ())?, None);
+        assert_eq!(snap.scan_with(b"none", &some, false, |_, _| ControlFlow::Break(()))?, None);
+        assert!(matches!(snap.get_with(b"\0cursors", &key(1), |_| ()), Err(Error::Reserved)));
+        assert!(matches!(
+            snap.scan_with(b"\0cursors", &some, false, |_, _| ControlFlow::Break(())),
+            Err(Error::Reserved)
+        ));
+        Ok::<(), Error>(())
+    })
+    .expect("it reads");
+    db.write(|tx| {
+        // What the write put, put over and deleted is what its reads are given.
+        tx.put(b"t", &key(21), &value(21, 2))?;
+        tx.put(b"t", &key(28), &value(28, 2))?;
+        tx.delete(b"t", &key(30))?;
+        tx.put(b"t", b"k030a", b"between")?;
+        held.insert(key(21), value(21, 2));
+        held.insert(key(28), value(28, 2));
+        held.remove(&key(30));
+        held.insert(b"k030a".to_vec(), b"between".to_vec());
+        checked(tx, &some, &held)?;
+        assert_eq!(tx.get_with(b"t", &key(21), |value| value.to_vec())?, Some(value(21, 2)));
+        assert_eq!(tx.get_with(b"t", &key(28), |value| (value.len(), value[0]))?, Some((5_000, 2)));
+        assert_eq!(tx.get_with(b"t", &key(30), |_| ())?, None);
+        assert_eq!(tx.get_with(b"none", &key(1), |_| ())?, None);
+        assert!(matches!(
+            tx.scan_with(b"\0cursors", &some, false, |_, _| ControlFlow::Break(())),
+            Err(Error::Reserved)
+        ));
+        Ok::<(), Error>(())
+    })
+    .expect("it commits");
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

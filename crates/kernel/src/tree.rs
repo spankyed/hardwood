@@ -1853,9 +1853,18 @@ impl<F: File> Db<F> {
         let len = usize::try_from(spill.len).map_err(|_| Malformed::OverLimit)?;
         // A length is what a page says, and memory is not taken on a page's word: the bytes are in the file or
         // they are not.
-        let (runs, _) = self.lying(spill)?;
-        let mut bytes = vec![0; len];
-        self.read_runs(&runs, &mut bytes)?;
+        let mut bytes;
+        if spill.head {
+            let (runs, _) = self.lying(spill)?;
+            bytes = vec![0; len];
+            self.read_runs(&runs, &mut bytes)?;
+        } else {
+            // One run, which its cell names: nothing is asked for but the bytes (as [`Db::lying`] says where it lies).
+            let size = self.store.page_size() as u64;
+            self.store.holds(spill.page, spill.len)?;
+            bytes = vec![0; len];
+            self.read_runs(&[Run { page: spill.page, pages: spill.len.div_ceil(size) }], &mut bytes)?;
+        }
         if Blake3::of(&bytes) == spill.hash { Ok(bytes) } else { Err(Error::NotTheTree(Malformed::Reserved)) }
     }
 }
