@@ -25,6 +25,23 @@ pub(super) fn search<E>(
     Ok(Err(low))
 }
 
+/// Of `len` keys in order, how many come before a key, or before it or at it with `or_at`: each is ordered against
+/// that key by `order`. It is where the key would go among them, searched for as [`search`] does.
+pub(super) fn below<E>(
+    len: usize,
+    or_at: bool,
+    mut order: impl FnMut(usize) -> Result<Ordering, E>,
+) -> Result<usize, E> {
+    let found = search(len, |nth| {
+        Ok(match order(nth)? {
+            Ordering::Equal if or_at => Ordering::Less,
+            Ordering::Equal => Ordering::Greater,
+            order => order,
+        })
+    })?;
+    Ok(found.unwrap_or_else(|at| at))
+}
+
 /// How a key as a page has it, after the page's `prefix`, is ordered against `key`. Its rest, if it goes on elsewhere,
 /// is asked of `rest` only if all before it is the key's.
 pub(super) fn order<E, R: AsRef<[u8]>>(
