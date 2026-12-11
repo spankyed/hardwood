@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use hardwood_kernel::system::{Fault, File};
-use hardwood_kernel::tree::Db;
+use hardwood_kernel::tree::{At, Db};
 use hardwood_sim::Sim;
 
 const WHICH: [u8; 16] = *b"a database's own";
@@ -114,8 +114,8 @@ fn one_row(
 
 /// The figure written before it was read: a commit that walks what was dropped writes no page that was not free,
 /// waiting, or past the end of the file as it began, at every commit until all that was dropped is read. What waits
-/// and nothing holds it frees as it begins; what it walks of what was dropped waits under the commit that dropped it,
-/// and is free once the commit is made.
+/// and nothing holds it frees as it begins; what it walks of what was dropped waits under it, as what it stopped
+/// using does, so that with nothing held all that waits after a commit waits under it.
 #[test]
 fn a_commit_writes_no_page_it_walked_and_freed() {
     let (mut db, _, written) = dropped();
@@ -135,6 +135,10 @@ fn a_commit_writes_no_page_it_walked_and_freed() {
         let over: Vec<u64> =
             calls.iter().flatten().filter(|page| **page < end && !may.contains(page)).copied().collect();
         assert_eq!(over, Vec::<u64>::new(), "commit {n} wrote pages that were not free or waiting as it began");
+        // Nothing is held: what waits is what the newest commit stopped using or walked, for the next to free.
+        let newest = u64::from_le_bytes(db.seq(At::Newest).expect("it is there").to_bytes());
+        let older: Vec<_> = db.space().queued().filter(|(commit, _)| *commit != newest).collect();
+        assert_eq!(older, [], "commit {n}: what waits under a commit nothing holds but the newest");
         walked += 1;
     }
     assert!(walked >= 2, "what was dropped was walked over {walked} commits");
