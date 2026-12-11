@@ -970,6 +970,70 @@ fn a_number_held_through_recoveries_is_answered_by_one_sync_with_nothing_committ
     assert!(lost > 100 && kept > 100 && syncs > 50, "{lost} lost, {kept} kept, {syncs} syncs");
 }
 
+/// Sessions one after another, ended by the power going, and then a commit of the session's own, not synced. Every
+/// number held of an epoch before is then asked as the door's `wait_durable` asks it: the answer, and where it is not
+/// yet, the asker's own sync to that number, and the answer again. With nobody else syncing, the first sync to the
+/// number answers it, durable or lost: what answers a number of an epoch before is the commit that begins the epoch
+/// after (`Hold::durable`), and a sync to the number syncs to that commit, though the durable number is past the
+/// number asked of. The asker is the process that recovered, which committed, or one that joined, which did not.
+fn answered_by_its_own_sync(seed: u64, asked: &mut [u64; 3]) {
+    let mut drawn = Drawn::new(seed);
+    let machine = Machine::new();
+    let mut held: Vec<(Seq, u16)> = Vec::new();
+    let mut key = 0_u16;
+    let mut hold = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    for _ in 0..1 + drawn.below(3) {
+        for _ in 0..1 + drawn.below(4) {
+            key += 1;
+            let (seq, _) = hold.transact(|db| db.put(TREE, &key.to_be_bytes(), b"v")).expect("it is committed");
+            held.push((seq, key));
+            if drawn.once_in(3) {
+                hold.sync().expect("it is synced");
+            }
+        }
+        drop(hold);
+        machine.restart(drawn.number());
+        hold = Hold::open(machine.process(), WHICH, LEAST).expect("it recovers");
+        hold.catch_up().expect("it follows");
+    }
+    // A commit of this session's own, not synced: the epoch begun, and its commit not durable.
+    key += 1;
+    let (newest, _) = hold.transact(|db| db.put(TREE, &key.to_be_bytes(), b"v")).expect("it is committed");
+    let rows = rows_of(&mut hold);
+    let mut joined = drawn.once_in(2).then(|| Hold::open(machine.process(), WHICH, LEAST).expect("it joins"));
+    let asker = joined.as_mut().unwrap_or(&mut hold);
+    for &(seq, key) in &held {
+        assert!(seq.epoch() < newest.epoch(), "seed {seed}: {seq:?} is of an epoch before {newest:?}");
+        let mut answer = asker.durable(seq).expect("it is answered");
+        if answer == Durability::NotYet {
+            asker.sync_to(seq).expect("it is synced");
+            asked[2] += 1;
+            answer = asker.durable(seq).expect("it is answered");
+        }
+        assert_ne!(
+            answer,
+            Durability::NotYet,
+            "seed {seed}: {seq:?} not answered after its own sync, {newest:?} committed"
+        );
+        let there = rows.contains_key(key.to_be_bytes().as_slice());
+        assert_eq!(answer == Durability::Durable, there, "seed {seed}: {seq:?} answered {answer:?}");
+        asked[usize::from(there)] += 1;
+    }
+}
+
+/// A number held through recoveries is answered by its asker's own sync to it, durable or lost, where the session has
+/// committed since and synced nothing.
+// holds: durable.answered-by-a-sync
+#[test]
+fn a_number_of_an_epoch_before_is_answered_by_the_askers_own_sync_after_a_commit_not_synced() {
+    let mut asked = [0; 3];
+    for seed in 0..400 {
+        answered_by_its_own_sync(seed, &mut asked);
+    }
+    let [lost, kept, syncs] = asked;
+    assert!(lost > 100 && kept > 100 && syncs > 50, "{lost} lost, {kept} kept, {syncs} syncs");
+}
+
 // ---- What a process vouches for.
 
 /// A process that writes across segments, and one that follows it as it goes, each sync what they vouch for, and

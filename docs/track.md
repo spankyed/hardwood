@@ -154,7 +154,7 @@ until a whole nightly run started by hand is named. Stage 5 still needs two clai
 | Claim | Stands | What is between it and held |
 | --- | --- | --- |
 | `speed.durable-commit-faster` | Held by its record: 0.45 of LMDB's time alone, 0.38 from four processes | Nothing |
-| `speed.reads-no-slower` | Not held. On the runner after #256 (run 48259124922): a point read in a snapshot 6.31 times LMDB's, a snapshot around each read 22.8 times, a scan of 100,000 rows 3.35 times; a count holds | [The read path](#the-read-path), R1 to R9 |
+| `speed.reads-no-slower` | **Held by its record** (2026-12-11, `records/speed.reads-no-slower.md`): on the runner at master `e33edcf`, R7 to R17 merged (run 48827772442, load 0.58 on 3 cores), at the median a point read in a snapshot 0.89 of LMDB's, a snapshot around each read 0.56, a count 0.02, a scan of 100,000 rows 0.94. On the runner after #256 they were 6.31, 22.8 and 3.35 times LMDB's, and at `4562723`, before R9 to R17, a point read was 1.5 times and a scan 1.77 (run 48825788202) | [The read path](#the-read-path), R1 to R18 |
 | `speed.step-and-reply` | Not held. A step with nothing synced is 11 to 13 times LMDB's, and a commit of one row 47 to 63 times | [The write path](#the-write-path), W1 to W6. It is the tightest of the three: [The step's budget](#the-steps-budget) |
 
 What is open and what is running are not kept here: `gh pr list` and the runs are the record of those. This file
