@@ -116,6 +116,8 @@ Every piece below is worked the same way. Do the steps in order and do not skip 
    something wrong is a defect, fixed first or the merge reverted.
    - **Four open at the most.** Nobody opens a pull request while four of their own are open: finish, merge or
      close one first. A pull request that waits on another piece is not opened until that piece is in.
+     The one exception: a fix for a defect that stops another repository from taking hardwood (issue 337, the
+     link on musl, was the first) opens whatever the count, and is read ahead of what waits.
    - **A throwaway is closed the day its run is read**, with the run's number in what it was for.
    - **A pull request that conflicts is the writer's next thing**, before new work: a conflict left a day is
      three merges later.
@@ -489,6 +491,29 @@ W3 leaves.
 to its runs alone, wherever the page past the last run's end was free, and the test says how often that was.
 The bytes of the file after the commit are the same as before the piece but for where the chain's pages lie.
 
+### W3c. A commit's long values in its runs
+
+*Bookkeeping.* Writer: the kernel's. After W3b.
+
+**What is wrong.** `Db::spill` (`tree/build.rs`) writes a value too long for a cell at once, by
+`write_spilled`, a call a value. `place` has put its pages among the commit's runs already, so values that lie
+side by side, and a value beside a run of tree pages, each go out by a call of their own. The reviewer's
+`written.rs` found it on master (checks/page-written-once): seed 0, commit 0 writes pages 1 to 2, then 3,
+then 4 to 5, in three calls. elmdb's rows past a quarter of a page are such values, so it is a call for each
+such row a commit writes.
+
+**What to do.** The value's pages go into the commit's map of pages, the last padded with zeros, and
+`put_out` writes them with the tree's. The store's write of a run sums and believes only the pages that
+carry a sum: a value's pages carry none, and are held by the hash in the cell that names them.
+
+**What closes it.** `cost.page-written-once`'s "pages that lie one after another in one call", over values
+too. Its count, written before it is read: the calls a commit makes are the runs it counted, values
+included, which is `runs.rs`'s figure with long values in the workload.
+
+**Asked of it, by the measurer.** A value put and put over in one write, and one put and deleted, write no
+page of the first; a spill writes a value's pages as a commit does, and a value read back after a spill is
+the store's; and the pad is zeros in the file, by a read of the last page's bytes past the value's end.
+
 ### W4. A write that begins without listing the directory
 
 *Protocol.* Writer: the kernel's, the model first. After W3, or beside it.
@@ -578,6 +603,18 @@ the writer's to cut. That is a scratch program's word and no check in the tree: 
 - `cost.commit-by-what-it-changed`, the rest: a put into a leaf of 10 rows and into one of 200 copies out the
   same pages and hashes the same rows.
 - The reading. A count of allocations is not asked for.
+- The bytes a put moves (the note's count, #330): in a leaf held past a page's size, at most a page, with what
+  a halving copies counted in it; the most one put moved and the total, at 1,000 and 10,000 rows of 130 bytes
+  put in no order, beside the same on the path of rows, whose Vec's growth is counted the same way, and beside
+  it the bytes that path copies into each row as it is made.
+- What a big scattered write writes (asked by the kernel's writer, 2026-12-10). A run's buffers, halved in
+  memory, sit near seven tenths full where rows were packed, and the write's bound counts a run as its pages:
+  so a write of scattered keys comes to the bound sooner and spills more often. A count on the simulated
+  system, by bytes and by rows (`Db::write_by_rows`): a write of scattered rows several times the bound, and
+  for each the spills made, the pages written, and the pages written more than once in the commit. Written
+  before it is read: spills up by about four tenths, pages written in the file no more than a tenth up. If
+  pages written twice rise by more than the spills do, the bound weighs a run by its bytes and not its
+  buffers, or a run is packed before it is spilled, and which is decided by the count.
 
 **How it is measured.** The step falls by about 0.6 ms, to about 0.35 ms with W4 and W6.
 
@@ -808,8 +845,22 @@ code.
 - **R3.** `Store::page` holds a page to its structure (`Leaf::whole`'s pass over every cell) where it sums it,
   and never again while it is believed. Whatever R1 settles a store remembers of a page, that its structure was
   checked is remembered the same way.
+  **Landed** with the count in `crates/kernel/tests/held.rs`: 2,000 keys looked for hold each page once, looked
+  for again none, and one row put over holds the pages written again. Read on a real machine, loaded, unrecorded:
+  a point read inside one snapshot 2.5 µs against LMDB's 1.4, 1.75 of it, where it was 7.1 against 1.4, 5.15;
+  with a snapshot around it 5.3 against 2.4, 2.20, where it was 9.9 against 2.4, 4.16. That is 4.6 µs off a
+  point read, where 3 to 4 was written. The scan (3.22) and the count (0.09) do not go this way and are as
+  they were.
 - **R4.** The process keeps its slots' map and the lock file's words open; a snapshot is a slot marked, the
   number loaded, the root loaded. Closed by `cost.snapshot-opens-nothing`.
+  **Landed** (#336, 5be76a9), with the count in `crates/checks/tests/snapshots.rs`: a snapshot after the first
+  asks the system for nothing. Read on the runner at 5be76a9 (run 48558166106, the load 0.71 as it began): a point read
+  with a snapshot begun and ended around it is 12.8 µs against LMDB's 3.1, 4.06 of it, where it was 37.8 against
+  2.5, 15 of it, at da7e5f1. On a real machine, loaded, in one sitting: 120.1 µs against 2.8 before (42.6) and
+  9.9 against 2.4 after (4.16). So a snapshot's begin and end is about 3 µs, where it was 30 on the runner and
+  110 on the machine. Inside one snapshot the read is unchanged, 9.1 µs against 1.7 (5.32), and so are the scan
+  (3.18) and the count (0.07): the read itself is now nearly all of what is left, which is R3 and R7, and of the
+  snapshot R5 and R6.
 - **R5.** A snapshot's begin sums the catalog's root once and reads the tree it needs from the root's bytes.
 - **R6.** A snapshot keeps each tree's root once it has found it.
 - **R7.** `Store::page` copies a page out into a vector and then into a counted slice: one allocation and one
@@ -950,6 +1001,25 @@ Nothing holds how many syncs that is. The kernel's tests count a sync in one pla
    Written before it is read: alone, one `F_FULLFSYNC` and the commit's write, 3 to 4 ms, by
    `os.barrier-fsync-cost.macos`; from 4, the same a round, since one sync answers all that waited. The run is
    short, bounded, and the others are told before it starts. It is read again after W5 and W6.
+
+   **Read, 2026-12-10, at f7a3670** (an M1 Pro, loaded: 10.7 on 10 cores, so the times are indicative and the
+   ratios are what stand). Alone: 4.07 ms on the door against LMDB's 8.97, 0.45 of it, as written. From 4 at
+   once: 16.03 ms against 30.96, and 236 commits a second between the four against 124. **What was written
+   for 4 is wrong, and it is a finding.** 236 a second is one commit every 4.2 ms: a sync a commit, one after
+   another, and each of the four waits for the other three. `Hold::sync` syncs outside the writer lock, so
+   commits are made while a sync runs, but a process whose commit a sync in flight does not cover starts a
+   sync of its own, and the drive takes them in turn. One sync at a time, and the next for everything
+   committed since, would answer each commit in under two syncs and the four at about four times the rate.
+   That is across processes, which (1)'s counts in one process do not show. It is put to (1) as a count of its
+   own: 4 processes each committing and waiting, syncs made against commits answered.
+
+   **Read four times that day, and the record is the last.** The machine was never quiet (the system's storage
+   scan and index, then the others' checks), and the reading did not move with it: alone 4.07, 3.97, 3.97 and
+   3.96 ms at loads of 10.7, 19.8, 11.8 and 5.2 against LMDB's 8.97, 8.04, 7.99 and 7.99; from 4 at once
+   16.03, 15.99, 12.97 and 14.01 ms against 30.96, 33.09, 31.99 and 31.99, and 236, 228, 293 and 277 commits a
+   second against 124, 116, 123 and 124. So it is the disk's reading: alone it is settled at 4 ms, half of
+   LMDB's, and from 4 it is 13 to 16 ms and a sync a commit each time. The code read is f7a3670's; the
+   record's commit is this branch's, which changes no code.
 3. **The durable number, read.** The lock file keeps it in one word, and the door answers only whether one
    commit is durable (`Db::durable(seq)`). elmdb's worker gets the number today by asking of the newest commit
    after its round, which is enough. A read of the word itself is built when elmdb files it, and is then a row
@@ -973,6 +1043,42 @@ the full sync as few and as small as it can be: one a round (1), inside space al
 when an answer is held. [not-building.md](not-building.md) has what would bring a weaker level back. A reading
 to go with (2): how many syncs a second a real consumer asks for, since a drive flushed hundreds of times a
 second is the cost a wait of 3 ms does not show.
+
+### D3b. One sync at a time across processes
+
+*Protocol.* Writer: the kernel's, the model first. After D1 and the model are on master; its code is on
+`kernel/group-sync`.
+
+**What is wrong.** design.md said a sync lock guards group sync, and none was built. A process that waits for
+its commit to be durable syncs for itself, and one a sync in flight does not cover starts its own: from four
+processes that is a sync a commit, each waiting for the other three (D3 (2): 13 to 16 ms a commit and 228 to
+293 commits a second between the four, where one alone is 4 ms).
+
+**What to do.** The rules of `crates/models/src/group_sync.rs` (`durable.one-sync-at-a-time`), each a plant
+that breaks the model when it is taken out:
+
+1. A sync is begun only under a sync lock, the system's and the open's, let go as its holder dies.
+2. The lock is tried and never waited for in a call, with a look at the durable number between tries.
+3. Under the lock the durable number is looked at again, and nothing is synced if it has come to the commit.
+4. A sync notes every commit made as it begins, whoever made it.
+5. The durable number is raised once the sync has returned.
+6. The writer lock comes before the sync lock and never after.
+7. A checkpoint's syncs are under the sync lock, and its sync of the data file is nobody's waiter.
+
+**Read by the measurer, and what is still asked** (#332, on the model at debc023):
+
+- A. The process that lets the sync lock go to append again takes the writer lock: tried, as the model has it,
+  and not waited for in a call, or a waiter whose commit another's sync made durable sits behind every writer.
+- B. What a waiter does between tries is the wake word, bumped after the lock is let go, and a waiter woken
+  looks before it tries. A sleep between tries is lost at every handoff.
+- The checkpoint as the kernel has it, the data file synced with the writer lock let go, is read when the
+  model that has it is pushed.
+
+**What closes it.** The model on master with A in it. A count on the simulated system: four opens each
+committing and waiting, syncs made against commits answered, with two opens in one process among them and a
+checkpoint in the run. And the reading of D3 (2) again, with the time a commit waits and the longest wait
+beside the rate. Written before it is read: under two syncs a commit, 8 ms, and about four times the rate
+from four, 1,000 commits a second.
 
 ## What elmdb asks
 
@@ -1149,3 +1255,6 @@ R1 and R4 are what make one cheap. What it has asked for here is [What elmdb ask
 ## Landed
 
 - R2, the checksum eight bytes at a step: #251.
+- R1, a read that takes no ownership of the store: #270.
+- W3, one cut, one checksum a page and one write a run: #322.
+- W4, a write that begins without listing the directory: #324.

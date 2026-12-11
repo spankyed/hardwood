@@ -186,8 +186,8 @@ impl<S: System> System for Watched<S> {
         told(&self.by, Call::Unlock(which), || self.inner.unlock(which))
     }
 
-    fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
-        told(&self.by, Call::Other, || self.inner.wait(word, while_it_holds))
+    fn wait(&self, word: usize, while_it_holds: u64, at_most: u64) -> Result<(), Fault> {
+        told(&self.by, Call::Other, || self.inner.wait(word, while_it_holds, at_most))
     }
 
     fn wake(&self, word: usize) -> Result<(), Fault> {

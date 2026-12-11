@@ -119,8 +119,8 @@ impl System for Looking {
         self.process.unlock(which)
     }
 
-    fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
-        self.process.wait(word, while_it_holds)
+    fn wait(&self, word: usize, while_it_holds: u64, at_most: u64) -> Result<(), Fault> {
+        self.process.wait(word, while_it_holds, at_most)
     }
 
     fn wake(&self, word: usize) -> Result<(), Fault> {

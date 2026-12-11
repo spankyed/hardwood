@@ -232,9 +232,9 @@ impl<S: System> System for Dying<S> {
         self.inner.unlock(which)
     }
 
-    fn wait(&self, word: usize, while_it_holds: u64) -> Result<(), Fault> {
+    fn wait(&self, word: usize, while_it_holds: u64, at_most: u64) -> Result<(), Fault> {
         self.calls.call();
-        self.inner.wait(word, while_it_holds)
+        self.inner.wait(word, while_it_holds, at_most)
     }
 
     fn wake(&self, word: usize) -> Result<(), Fault> {

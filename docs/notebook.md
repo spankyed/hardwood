@@ -89,6 +89,14 @@ whoever writes this up.
   writer that lists while the process is gone has no name for it at all. What names change is that no run of
   the model passes by a look the kernel would not make.
 
+- **2026-12-10, the kernel's writer. A short value linked beside a key no record holds.** `Db::put` linked any value
+  whose put no record holds, whatever its length. With a key of nearly a record and a value of 100 bytes, a link
+  fits a record where the put does not, so the value was linked; but a cell names pages only for a value longer than
+  a cell holds, and the commit was refused by the leaf's writer as a tree no page may hold (`NotTheTree(OverLimit)`).
+  Found reading W5's change of a leaf, where such a row is one no buffer can lay. A put now links only a value
+  longer than a cell holds, as `Hold::sealed` already asked, and the rest is refused at the commit as too large
+  (`long.rs`, at 4,096- and 8,192-byte pages, each side of where a cell ends).
+
 ## What a check caught
 
 For the kernel's writer and the reviewer to fill from their own work: a defect a model found before the code
@@ -316,6 +324,15 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   committing until what was dropped is read, putting until a segment rolls or a checkpoint is due, walking a chain,
   asking again while refused, reading on to the newest. Each is now held to a count written beside it with the
   most it reaches, and each was shown to fail, naming that count, when held just under it.
+- **2026-12-10, the kernel's writer. A lock that a stopped holder kept.** D3b's sync lock made one sync at a time,
+  and with it a living process stopped while it held the lock kept every other from durability and from a
+  checkpoint. The kernel's tests ran another process between calls only where neither lock was held, so they could
+  not see it; the reviewer's attached.rs stops a checkpointer at each of its calls, and found it on Linux
+  (hardwood-performance's read of #350). Before D3b nothing a process held outside the writer lock kept anyone. A
+  waiter now gives up on the lock, not on durability, after a second of the clock with the durable number unmoved,
+  and syncs as every process did before. The model came first, with a holder stopped for ever and a raise and its
+  store as two steps, since a give-up makes two raisers. The claim that said one sync at a time was withdrawn, not
+  rewritten: with a give-up it is false, and what is claimed is what a give-up costs.
 - **2026-12-10, the kernel's writer. Two places a build reads back what it laid out.** W3 keeps each page a build
   lays out until the build is done and then writes each run in one call. The kernel's own tests found the two
   places where something is read from the file before then: a load, which wrote each leaf as it went, and a root
@@ -540,3 +557,108 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   every five minutes.
 - **2026-12-08, the reviewer. The disk.** It went to 4 GiB free, from build directories and one run of the
   growth bug, and was freed to 49. Build directories now live in a scratch place and are deleted after.
+- **2026-12-10, the kernel's writer. A count that held already, written down so that it goes on holding.** That a
+  round of waiting for durability syncs the journal once however many commits it covers was the design's and
+  true, and nothing held it. The figure was written before it was read, one sync of the one segment and nothing
+  else that syncs or changes a file, and it was what was read at 1, 10 and 100 commits. Two plants, a sync at each
+  commit and a sync for each commit a round covers, each fail it.
+- **2026-12-10, the kernel's writer. A fix that nothing reached.** W4 renamed a forgotten process's file out of the
+  listing where Windows refused to remove it while a writer kept a view of its slots. The throwaway that took the
+  rename out was green on Windows: NTFS there removes a file another process maps, its name at once, and the
+  forget test held a view the whole time. So the rename answered a refusal no run made. It stays, for a file system
+  that refuses, and is now reached by a refusal made on purpose: a read-only attribute. The first try at that was
+  wrong twice. `std::fs::remove_file` ignores the attribute on this toolchain, so the test's own setup, which asked
+  std's remove to be refused, failed before the forget was called; and the plant was read red by that same failure,
+  so it said nothing of the rename (the reviewer, reading af291c3). The forget and the tidy now remove through sys's
+  own remove, std's but keeping the attribute, and the test says the refusal by what follows the forget, not by
+  asking std. A plant is read red only at an assertion after the call it plants in.
+- **2026-12-10, the kernel's writer. A branch two days old, brought across.** D1 was written on 2026-12-08 and never
+  built: its commit sat on a branch of a clone, not on the remote, where track.md's name for it found nothing. Two
+  test systems written since on master had the wait without its time, which the compiler would have said; what it
+  would not have said is that the old commit's tests left two of track.md's three things unasked, a wake lost to the
+  time and a thread that ends on a close. A wait's time is a bound, not a deadline: each system's wait is told at
+  most its tenth of a second, and the time is looked at again on the system's clock each time it comes back.
+- **2026-12-10, the kernel's writer. Two lines a real clock never tells apart.** Planting on each comparison of D1's
+  times left two standing. The door made a wait again when the kernel came back before the door's time was up, which
+  the kernel's whole milliseconds allow by up to one; the system's sleep always ran past that, so no run reached the
+  second wait, and twenty-four waits a part of a millisecond past the tenth all passed without it. A wait that cannot
+  be reached is not held by the clock that would reach it. The door now gives the kernel one millisecond more, which an
+  argument shows enough and a test of the function that computes it pins, and makes the wait once. The other was a
+  system wait given none answering before it slept: the kernel answers a wait whose time is up without one, so no call
+  asks it, and the line is gone with the contract saying so. The argument for the one millisecond took the clock to be
+  exact to it, and Windows' tick count is not: it moves at the timer's interrupt, about every 15.6 ms, and the CI's
+  Windows answered a wait told 102.192 ms after 100.285. The twenty-four waits found it where no run on this machine
+  could. Windows now reads the same clock precisely.
+- **2026-12-10, the kernel's writer. A sentence of the design that nothing built.** design.md had said since the
+  beginning that one sync runs at a time, guarded by a sync lock, and the kernel has no sync lock: the measurer's
+  reading of four processes, a sync a commit in turn, is what showed it. D3's claim, a round syncs once, was true
+  and said nothing across processes. D3b's model was written before any code. Its first run broke its own rule:
+  a holder that dies with its sync in the drive has its lock let go, and the next holder's sync goes in behind the
+  dead one's. Whether a process can die in the middle of a sync is the system's, and the model does not assume it
+  cannot: it allows one more sync in flight and one more short of a waiter for each such death, and reaches it.
+- **2026-12-10, the kernel's writer. What the model left out was what the kernel has.** D3b's first model had no
+  writer lock, no checkpoint and a waiter that could be answered while it waited for the lock in a call. The
+  measurer read it against the kernel and found each: a thread whose write is open syncs holding the writer lock, a
+  holder of the sync lock that must append again needs the writer lock, so the two could be waited for in both
+  orders; a checkpoint's syncs were nobody's in the model; and a process blocked in a lock call sees nothing. The
+  reviewer found the two counts looser than the design, a death early in a run allowing every later waiter a
+  second short sync. All of it went into the model before a line of the code: 4.5 million states, and a plant for
+  each rule, one of them stuck.
+- **2026-12-10, the kernel's writer. Where the model's shape and the kernel's part.** Writing D3b's code showed the
+  model's checkpoint holding the writer lock throughout, which the kernel's does not, so the model took the kernel's
+  shape before the code went on. The first plants left four sites standing, each a sync made outside the lock where
+  no test reached it: a look under the lock, a recovery's sync, an epoch's begin, and a close's zeros. Each is now
+  reached on purpose: a hook in the waiter's call for the lock runs another's sync and a commit, a refused sync
+  poisons a session another recovers, and a refused commit of several records leaves a part to zero. The reviewer
+  asked that a waiter's loop, bounded by the model's leads-to and not by a count, show a spin as a number. The figure
+  written first, two tries and one sleep, was wrong: the simulator's sleep ends at any change of the machine, as a
+  real one may end for nothing, so what is bounded is a refused try by a sleep, and the sleeps are reported.
+- **2026-12-10, the kernel's writer. Four findings from the one reading the code was not written for.** Reading D3b's
+  code at 0e01aa3, hardwood-performance found what no test had been written to see. First, the writer lock was
+  tried with a sleep between tries, but the commit's publish woke the word while the writer lock was still held, and
+  its let go woke nobody: a waiter behind a writer slept out its bound (the reviewer's Sim mark found the same, at
+  seed 46). Second, a wait was for the newest commit as it began, so a sync that covered the waiter's own commit
+  did not answer it. Third, a checkpoint's sync of its record noted nothing, so commits made while the data file
+  synced waited behind the record's sync and then synced again. Fourth, the hidden-process tests did not say they
+  ever ran the other process. Each rule went into the model first, where the record's noting taken out is shown to
+  cover no waiter over 7.6 million states, and the design holds over 11.3 million. A plant of each was killed. One
+  test written last, that commits made during a sync are answered by the next one sync, is the only one that kills
+  a durable number raised to what was committed as the sync returned, a lie about durability that the seven tests
+  before it let stand.
+- **2026-12-10, the kernel's writer. A call that compiled everywhere and linked nowhere it was not tried.** The rename
+  that never replaces named the C library's `renameat2`, which glibc exports and musl does not, so every build for a
+  `*-linux-musl` target failed to link, and elmdb, which ships two, could pin no hardwood after it (issue 337). A check
+  of the code passes on such a target, since the declaration is there; only a link finds the symbol missing. It is now
+  the system call itself on every Linux, one path whatever the C library, with its flags given as the kernel's
+  unsigned int. That a musl build links is held by CI linking one, not by this once.
+- **2026-12-10, the kernel's writer. A file split, shown to change nothing.** `tree.rs` had grown to
+  6,198 lines, with every path of the kernel in one `impl`. It was split by a script that moved each method whole
+  into a module for its path, and changed no line in it but the word that lets the other modules call it. That it
+  changed nothing was shown by comparing every line before with every line after, as two multisets: what differed
+  was the modules' headers, `pub(super)`, and three signatures the formatter wrapped once the word made them
+  longer. The split then turned up one function used only where debug assertions are, which no build had warned
+  of because nothing lints a release build.
+- **2026-12-10, the kernel's writer. A second recovery that writes to memory.** D2's open replays the journal past
+  its checkpoint into a write held only in memory, so that a database on a mount that is read-only answers every
+  commit the journal holds, where a recovery replays into the file. The two read the journal by one function, so
+  they find the same checkpoint, and the open was held over the simulated machine through a mount that refuses
+  and counts every change: an open and its reads asked for none. Its first run found the write held in memory
+  overflowing the product that decides when to count what it holds, the bound being made the largest number so
+  that it never spills. Each of the model's three checks after a read, by the checkpoints, always damage and
+  always expiry, fails a test of its own when put in place of the one built.
+  of because nothing lints a release build. A mutant
+  that #322's run left standing in the cut, letting a key whose rest is just what a cell holds go on at the first
+  narrowing of the prefix rather than the second, survived a test of four small rows, since they fit in a page
+  however the 30 bytes of the key's spill are counted. It is killed by the same rows with the page filled and the
+  last value taken a byte at a time across where it ends.
+- **2026-12-10, the kernel's writer. A test that had stopped reaching what it was for.** W3b writes a commit's chain
+  pages in the call that writes its runs, and its first run broke no check of what a stop leaves: it broke the
+  check that a stop had come after a chain page. A stop before a call can never come after the last call, and the
+  chain was now in it, so the test was made to stop after each call as well, which is where a panic once the file
+  has the pages, before anything names the commit, lies. The placement's first test asserted only that a chain
+  past the commit's last cost no call; three plants of where it is taken passed it, since it never said how often
+  that was or reached the end of the file with pages free elsewhere. A crafted history, two trees grown among each
+  other and one dropped, reaches both, and each plant fails it. Taking the end of the file there was
+  wrong all the same: master's test of a tree written over and over found the file grown by two thirds over four
+  thousand commits, and the crafted history had asserted the wrong thing of it. The end is now taken only when
+  nothing is free, and with that the one step in a thousand whose own pages took a fifth run is gone.

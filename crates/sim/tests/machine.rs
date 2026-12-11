@@ -224,10 +224,20 @@ fn a_wait_returns_once_the_word_has_changed_or_been_woken() {
     let mut process = machine.process();
     let words = process.shared(2).expect("made");
     words.store(0, 3);
-    assert_eq!(process.wait(0, 5), Ok(()), "it holds something else: no sleep");
+    assert_eq!(process.wait(0, 5, u64::MAX), Ok(()), "it holds something else: no sleep");
     let before = process.now();
     machine.advance(30_000);
     assert_eq!(process.now(), before + 30_000);
+}
+
+/// A wait given a time is ready once the clock has passed it, the word as it was and nothing woken.
+#[test]
+fn a_wait_given_a_time_returns_once_the_clock_has_passed_it() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let words = process.shared(1).expect("made");
+    words.store(0, 1);
+    assert_eq!(process.wait(0, 1, 0), Ok(()), "given no time, no sleep");
 }
 
 #[test]
@@ -237,7 +247,7 @@ fn a_wait_that_nothing_could_end_is_a_finding() {
     let mut process = machine.process();
     let words = process.shared(1).expect("made");
     words.store(0, 1);
-    let _ = process.wait(0, 1);
+    let _ = process.wait(0, 1, u64::MAX);
 }
 
 /// Every descriptor is still held to the contract of a file.
@@ -438,4 +448,58 @@ fn a_cut_or_a_punch_outlasts_a_restart_only_once_synced() {
         assert_eq!(bytes[..512], [0; 512], "seed {seed}: a punch synced");
     }
     assert!(long && short && punched && whole, "{long} {short} {punched} {whole}");
+}
+
+/// A process alone that waits on a word with a bound sleeps until the clock comes to the bound, as on a real system,
+/// and goes on: the clock is moved there and no further.
+#[test]
+fn a_wait_with_nothing_else_running_ends_by_its_bound() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let words = process.shared(1).expect("made");
+    for bound in [1, 100, 30_000] {
+        let before = process.now();
+        process.wait(0, words.load(0), bound).expect("waited");
+        assert_eq!(process.now(), before + bound, "bound {bound}");
+    }
+}
+
+/// A process that waits again and again, each wait ended by its bound and nothing else moving between them, is a loop
+/// that sleeps for ever: found once the clock has gone an hour past where the first began, and not before.
+#[test]
+fn waits_that_each_end_by_their_bound_with_nothing_moved_are_found_after_an_hour() {
+    let machine = Machine::new();
+    // Another holds the writer lock and is stopped for ever.
+    let mut stalled = machine.process();
+    assert_eq!(stalled.lock(Lock::Writer, How::Exclusive, false), Ok(true));
+    let mut process = machine.process();
+    let words = process.shared(1).expect("made");
+    let started = process.now();
+    let mut waits = 0_u64;
+    let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        loop {
+            // A try of a lock another holds, refused, between the sleeps: nothing moves.
+            assert_eq!(process.lock(Lock::Writer, How::Shared, false), Ok(false));
+            process.wait(0, words.load(0), 100).expect("waited");
+            waits += 1;
+        }
+    }))
+    .expect_err("it is found");
+    let said = found.downcast_ref::<String>().expect("said");
+    assert!(said.contains("a wait that loops for ever"), "{said}");
+    assert_eq!(waits, 36_000, "found at the hour, and not before");
+    assert_eq!(process.now() - started, 3_600_000);
+}
+
+/// Waits between which something moves, a word stored, are not a loop that sleeps for ever, however long they go on.
+#[test]
+fn waits_between_which_something_moves_go_on_past_an_hour() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let words = process.shared(2).expect("made");
+    for n in 0..50_000 {
+        words.store(1, n);
+        process.wait(0, words.load(0), 100).expect("waited");
+    }
+    assert!(process.now() >= 5_000_000);
 }
