@@ -11,6 +11,9 @@
 //! byte as the map has it, until no more can come.
 //! `hardwood-probe nothing` does nothing and ends: a child for a probe that only needs one to be started.
 //! `hardwood-probe peek <file> <offset> <len>` prints, as hex, what a view of the file holds there (Windows).
+//! `hardwood-probe order <dir> <rounds>` maps the lock file of the database in `dir`, plays the second side of the
+//! store-buffering probe for so many rounds (`hardwood_probes::ordered`), and prints what each of its loads found, a
+//! line each.
 
 use std::fs::File;
 use std::io::{BufRead as _, Write as _};
@@ -27,11 +30,15 @@ fn main() -> ExitCode {
         ["linger"] => linger(),
         ["map", path] => map(path),
         ["nothing"] => Ok(()),
+        ["order", dir, rounds] => match rounds.parse() {
+            Ok(rounds) => order(dir, rounds),
+            Err(_) => Err("the rounds are a number".into()),
+        },
         ["peek", path, offset, len] => match (offset.parse(), len.parse()) {
             (Ok(offset), Ok(len)) => peek(path, offset, len),
             _ => Err("the offset and the length are numbers".into()),
         },
-        _ => Err("hardwood-probe hold <file> | share <file> | hold-with-child <file> [--inherited] | linger | map <file> | nothing | peek <file> <offset> <len>".into()),
+        _ => Err("hardwood-probe hold <file> | share <file> | hold-with-child <file> [--inherited] | linger | map <file> | nothing | order <dir> <rounds> | peek <file> <offset> <len>".into()),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -131,6 +138,19 @@ fn map(path: &str) -> Result<(), String> {
         say(&first().to_string())?;
     }
     Ok(())
+}
+
+fn order(dir: &str, rounds: u64) -> Result<(), String> {
+    use hardwood_kernel::system::System as _;
+    let mut directory =
+        hardwood_sys::Directory::open(std::path::Path::new(dir)).map_err(|error| format!("{dir}: {error}"))?;
+    let words = directory.shared(8).map_err(|fault| format!("{dir}: {fault:?}"))?;
+    let seen = hardwood_probes::ordered::side(&words, 4, 3, rounds);
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for value in seen {
+        writeln!(out, "{value}").map_err(|error| error.to_string())?;
+    }
+    out.flush().map_err(|error| error.to_string())
 }
 
 fn linger() -> Result<(), String> {

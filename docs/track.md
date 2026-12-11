@@ -154,7 +154,7 @@ until a whole nightly run started by hand is named. Stage 5 still needs two clai
 | Claim | Stands | What is between it and held |
 | --- | --- | --- |
 | `speed.durable-commit-faster` | Held by its record: 0.45 of LMDB's time alone, 0.38 from four processes | Nothing |
-| `speed.reads-no-slower` | Not held. On the runner after #256 (run 48259124922): a point read in a snapshot 6.31 times LMDB's, a snapshot around each read 22.8 times, a scan of 100,000 rows 3.35 times; a count holds | [The read path](#the-read-path), R1 to R9 |
+| `speed.reads-no-slower` | **Held by its record** (2026-12-11, `records/speed.reads-no-slower.md`): on the runner at master `e33edcf`, R7 to R17 merged (run 48827772442, load 0.58 on 3 cores), at the median a point read in a snapshot 0.89 of LMDB's, a snapshot around each read 0.56, a count 0.02, a scan of 100,000 rows 0.94. On the runner after #256 they were 6.31, 22.8 and 3.35 times LMDB's, and at `4562723`, before R9 to R17, a point read was 1.5 times and a scan 1.77 (run 48825788202) | [The read path](#the-read-path), R1 to R18 |
 | `speed.step-and-reply` | Not held. A step with nothing synced is 11 to 13 times LMDB's, and a commit of one row 47 to 63 times | [The write path](#the-write-path), W1 to W6. It is the tightest of the three: [The step's budget](#the-steps-budget) |
 
 What is open and what is running are not kept here: `gh pr list` and the runs are the record of those. This file
@@ -167,7 +167,7 @@ and is four claims of stage 5. Each is counted on the simulated system and never
 
 | Claim | Says, in short | Closed by |
 | --- | --- | --- |
-| `cost.commit-by-what-it-changed` | A commit's work is bounded by the pages and rows it changed, never by the file, its free extents, what waits, or rows left alone | W1, W2, W3, W5, W6 |
+| `cost.run-by-what-it-changed` | The work of any run of commits is bounded by the pages and rows they changed, never by the file, its free extents, what waits, or rows left alone, and the space's chain whole once. It stands where `cost.commit-by-what-it-changed` stood, withdrawn in W6 (#368): a commit that begins the space's chain again writes the chain whole, so that one commit's work grows with the free extents, and the bound holds over a run | W1, W2, W3, W5, W6; its check is #377 |
 | `cost.page-written-once` | Each page written no more than once at each spill and once at the commit, summed as often as written; a run of pages in one call | W2, W3 |
 | `cost.write-begins-without-a-listing` | No listing of processes unless one attached or went | W4 |
 | `cost.snapshot-opens-nothing` | A snapshot opens no file and maps none | R1, R4 |
@@ -185,6 +185,374 @@ directory of few files and of many), and what was counted is compared. Two kinds
 - **What the kernel did**, counted by the kernel beside `Store::pages_read`: pages copied out, pages summed, rows
   hashed, free extents looked at. The kernel's writer adds each count in the piece that needs it, as a plain
   number that is read and never acted on.
+
+## The floor
+
+The floor of an operation is the least work the design can do for it, written as counts: pages read, pages
+copied, pages turned into rows, pages written, sums taken, allocations, calls to the system. An operation is at
+its floor when a test asserts those counts and its time beside LMDB follows from them. Every piece of the write
+path and the read path from here is judged by the count it moves in this table, and by the time second.
+
+**Where the counts are from.** Counters added to a copy of the kernel, the system layer and `crates/measure`,
+never pushed: every `Store::page` call and every copy out of the file, every page turned into rows
+(`Db::load`), every page `left()` reads again, every page placed and put out and the calls it went in, every
+call the system layer makes by kind, the allocator, and beside it what each LMDB transaction freed, read from
+its free database. Writes on master `33b5a49`, reads on #365's head `a82c76a`, 2026-12-11, on a real machine
+under load (20 to 80 on 10 cores). Counts do not move with load; the times in this section were taken loaded and
+are for their shares, and the times beside LMDB are the last taken in one sitting with it. A read's keys are
+drawn at random over a million rows.
+
+### Reads
+
+LMDB's pages are 16 KiB here and its tree of 1,000,000 rows is 3 levels; the door's are 4 KiB and its tree is 3
+levels under the catalog's root.
+
+| Operation | LMDB | The door today | The design's best | Time: today, and at the floor |
+| --- | --- | --- | --- | --- |
+| A get inside one snapshot | 3 pages searched in the map; nothing copied, allocated or summed; no call | 4 `Store::page` calls; **1.78 pages copied** out of the map (7.3 KiB); 2.92 allocations (each copy, the value); no sum, no call | 4 calls; 1 page copied, the leaf, where it is not kept; 2 allocations | 2.2 µs against 1.4 (1.58). At the design's best about 1.3; **above LMDB's** |
+| A get with a snapshot of its own | The same, and one allocation for the transaction | 6 calls; **2.78 pages copied**, the root at every begin; **8.96 allocations** (13 KiB); one read of the clock | 4 calls; 1 page copied; 2 allocations; nothing read or allocated to begin where nothing was committed since the last begin | 3.6 µs against 2.4 (1.47). About 1.2; **above LMDB's** |
+| A snapshot begun and ended | One allocation; the reader's slot written | **1 page copied; 3 allocations** (4.9 KiB); one read of the clock | Nothing copied or allocated where nothing was committed; the reader's slot written; one read of the clock | 1.2 µs loaded today, 0.3 at the floor |
+| A scan, a row of 100,000 | A cursor's step; the harness copies the key and the value out, 2 allocations | **4.03 allocations** (289 bytes): each leaf turned into rows, then each row copied out | 2 allocations through `scan` as it is; none through a closure | 3.2 times LMDB's. About 1.2 as it is, under 1 by closure |
+| A count of 100,000 | 100,000 steps of a cursor over some hundreds of leaves | 8 pages copied, **6 turned into rows, 1,173 allocations** | 8 pages copied, none turned into rows, no allocation | 0.09 of LMDB's already; less at the floor |
+| A get through `ReadOnly`, a read each, no writer | No such thing | As a get inside a snapshot, and **3 fstat and 3 pread** a read, the check of the journal. Where the writer closed with no record saying its last commit was synced, **8 fstat, 8 pread and the whole segment read again, 1 MiB allocated**, every read | One call or none: D2b's cheaper check | 5.3 µs loaded, 2.1 inside one read; 52 µs after such a close |
+
+What is over the design's best, and what closes it:
+
+- **A branch copied at four gets in five.** A reader keeps 256 pages, the one read longest ago going first, so
+  the leaves of a tree wider than that push its branches out, and a get copies a branch again. Branches kept
+  apart from leaves: **R11**, #369. Count: gets over a tree wider than what is kept copy no branch.
+- **The root copied at every begin, and six allocations around a get with its own snapshot.** R7 forgets the
+  root before a begin reads it, since nothing says what the page at its number is. The commit's number says it:
+  a begin whose slot holds the commit the reader before it read takes that reader's tree whole. **R12**, built
+  on `kernel/begin-at-the-same-commit` and not asked for reading until `reclaim.rs` holds its rule. Counts: a
+  begin with nothing committed since copies no page and asks the allocator nothing.
+- **The journal read again from its start at every `ReadOnly` read**, after a writer that closed with its last
+  commit's sync said by no record. **D2c** (#366 is its model) is the record; D2b is the three calls that are
+  left.
+- **Rows built by a scan, a count and a rank.** **R8**, after W5's `cells.rs`. Count: `Db::load` is not called
+  under a snapshot.
+- **A row copied twice by a scan.** **R9**, with E3's read by closure. Count: allocations a row.
+
+What is over LMDB's at the design's best, and the change that would close it (plan.md, Open questions):
+
+- **A leaf copied to be searched.** design.md has a page whose structure a read walks copied out of the map
+  whole. LMDB searches it where it lies. The reading is done (plan.md, Open questions, and the table of what was
+  tried, below): the copy is 0.29 µs of a get's 1.69, and without it a get is at LMDB's. The map's guard is one
+  copy, and a search can be made of copies of what it touches, so the rule that nothing holds a reference into
+  the map stands. **R13**: a believed leaf is searched by copying its slots and the cells the search looks at,
+  under a kilobyte for four. Count: bytes copied out of the map a get. It rests on `cost.page-written-once` and
+  on a held commit's pages not being given out, which is the rule of design.md's Free space. Built and read
+  (R13, below): 396 bytes a get, and a get at 1.13 of LMDB's from 1.45.
+
+### Writes
+
+What elmdb asks of a store for one commit of the trace, and what each store does for it. The acts are the same
+on both. LMDB's pages are 16 KiB and the door's 4 KiB, so the door touches more pages for the same keys.
+
+| Operation | What is asked | LMDB | The door today | The design's best | Time: today, and at the floor |
+| --- | --- | --- | --- | --- | --- |
+| A step, nothing synced | 50 gets, 32 puts, 10 packs at zstd level 1, in 40 units, over 7 trees | 31 pages of 16 KiB copied, changed where the copy lies and written again (0.5 MiB); none turned into rows; no sum; its meta page | **48 pages turned into rows** (28 leaves, 20 branches); **173 `Store::page` calls**, 52 of them copies; each node built twice, once to count; 46 pages placed, 47 put out **in 23 calls**; **27 fstat**; 24 pwrite (197 KiB); a lock, an unlock, a wake | 46 pages copied once each, changed where they lie, summed once; none turned into rows; 46 `Store::page` calls; built once; put out in as many calls as the free space has runs for them; no fstat | 1.66 ms against 0.60 (2.78). About 0.5 ms: at LMDB's |
+| A step, durable | The same, and durable | The same, and two syncs | The same, 51 pages in 17 calls, and one sync | The same, and one sync | 8.4 ms against 10.3 (0.82) |
+| A reply flush as the app writes it | 192 gets, 128 puts, 43 deletes, 5 walks, over 7 trees | 81 pages copied, changed and written again (1.3 MiB) | **123 pages turned into rows** (73 leaves, 50 branches); **410 `Store::page` calls**, 224 copies; 120 placed, 125 put out in 31 calls; 35 fstat; 32 pwrite (513 KiB) | 120 pages copied once, changed where they lie, summed once; 120 calls | 6.25 ms against 0.61 (10.2). About 0.9 ms: **above LMDB's**, by the acts and the record |
+| A reply flush, the text put whole | 3,500 gets, 3,000 puts, 500 deletes: the text's indexes | 1,300 pages copied, changed and written again (20 MiB) | **2,370 pages turned into rows**; 7,060 calls, 4,690 copies; 2,400 put out in 610 calls | 2,340 pages copied once | 121 ms against 11.8 (10.3). About 15 ms: **above LMDB's**, by the acts |
+| A reply flush by append | One append, one tree | No such thing: a get and a put of the whole | **4 leaves turned into rows**; 18 calls; 6.1 pages put out in 3.2 calls; 7 fstat | 2 leaves and the value's last page copied; 5 pages put out in 2 calls | 113 µs loaded, 90 of it the commit; LMDB's flush as the app writes it is 0.61 ms (0.18). About 40 µs |
+| A durable commit, alone | One put | A write, the data file synced, a slot written and synced: 2 syncs | 1.15 syncs, 5.8 pwrite, **10.7 fstat**, 2.5 locks | 1 sync, 2 pwrite, 1 lock | 4.06 ms against 7.95 (0.51) |
+| A durable commit, four processes | One put each | Each its own 2 syncs, one at a time | 0.34 to 0.44 syncs a commit: a sync carries 2.5 commits; no process gives up on the sync lock | 0.25 syncs a commit: one sync carries all four | 6.1 ms against 29.9 (0.20), 586 commits a second against 132, loaded |
+
+**Where a commit's time goes today.** A reply flush as the app writes it, by share of `Db::commit` (the step
+agrees but for the calls that write, which moved between phases and are to be timed quiet):
+
+| Part | Share | For a page of the commit, loaded |
+| --- | --- | --- |
+| The pass that writes: every node cut, laid out and summed | 42% | 11 µs |
+| `left()`: what the commit stops using, each old page read again | 22% | 6 µs |
+| The counting build | 11% | 3 µs |
+| The calls that write (`put_out`) | 8% | 2 µs |
+| `reclaim_before` | 4% | |
+| The join | 3% | |
+| The chain's pages, the runs taken | 3% | |
+
+So a page of a commit costs the door about 27 µs loaded, against a floor of a copy, a change and a sum, about
+2 µs; LMDB's flush is 7.5 µs for each of its pages, four times the size. Inside the write and before the commit,
+a get costs 3.3 µs, a put 4 µs and a delete 14 µs, loaded: the 363 acts of a flush are 1.7 ms of its 6.25, and
+at a get's floor they are about 0.5.
+
+What is over the design's best, and what closes it. Each is a finding sent to the kernel's writer with its count:
+
+- **Every page a commit touches is turned into rows and built again from them, twice.** W5 keeps a changed leaf
+  as bytes; the count to hold it to is pages turned into rows a commit, 48 for a step, and its floor is none.
+- **A page is read 3.6 times in a commit.** The load, `left()`'s `parts`, and the reads between. W6 for
+  `left()`; the count is `Store::page` calls a commit, 173 for a step, and its floor is the pages touched.
+- **A length asked before every write.** `Handle::write` asks the file's length, an fstat, and so do `grow` and
+  `cut`. The store knows the end it gave out. Floor: none.
+- **A delete costs three and a half puts.** Not split yet.
+- **A commit's pages lie in 23 runs.** One call a run is `cost.page-written-once`; how many runs is W3a's.
+- **`reclaim_before` costs 130 to 170 µs a commit** in the durable and reply phases and under a microsecond in
+  the first. Not split yet.
+- **An append turns four leaves into rows** to change one cell and a catalog entry.
+
+What is over LMDB's at the design's best, and the change that would close it (plan.md, Open questions):
+
+- **More pages for the same keys, and fewer bytes.** A reply flush touches 120 of the door's 4 KiB pages
+  (0.47 MiB) where it touches 81 of LMDB's 16 KiB (1.3 MiB); a step 46 (0.18 MiB) against 31 (0.5 MiB). What a
+  page costs whatever its size, a `Store::page` call, a header, a sum begun, a place in the free space, is paid
+  half again as often, and what it costs by the byte a third as much. E2 reads what a larger page buys.
+- **The acts of a write.** A get inside a write is a get of the read path with the write's own pages before it,
+  and its floor is that row's, 1.3 µs against LMDB's 1.0 or so: R13 is what closes it, there and here.
+- **A record and a page for every change.** The door writes a commit's pages and its record; LMDB writes its
+  pages and a meta page. The record is what makes one sync enough, which is where the durable rows win. Nothing
+  to change: the rows with nothing synced pay it, about 100 µs of a step.
+
+### A step's commit on W6's head
+
+The same counters on #368's head `36fbccb` (W6 over W5), the same trace, 2026-12-11, loaded (12 to 33 on 10 cores).
+The counts are set beside master's. The times are this run's and are for their shares: the load was not the load
+of master's run, so a time here is not set beside a time there.
+
+| A commit of | Pages turned into rows | `Store::page` calls, and copies | `left()`: found as noted, read again | Put out, in calls | fstat |
+| --- | --- | --- | --- | --- | --- |
+| A step, master | 48 (28 leaves, 20 branches) | 173, 52 | 0, 46 | 47 in 23 | 27 |
+| A step, W6 | **21.9** (1.3 leaves, 20.5 branches) | **128**, 52.7 | **46.2, 0** | 47.4 in 21.4 | 25.5 |
+| A reply flush, master | 123 (73 leaves, 50 branches) | 410, 224 | 0, 120 | 125 in 31 | 35 |
+| A reply flush, W6 | **51.9** (2.4 leaves, 49.5 branches) | **290**, 124.3 | **118.9, 0** | 124.2 in 32.9 | 37.0 |
+| A flush with the text put whole, master | 2,370 | 7,060, 4,690 | 0, 2,340 | 2,400 in 610 | 610 |
+| A flush with the text put whole, W6 | **1,106** (21.6 leaves, 1,084.7 branches) | **4,721**, 2,374 | **2,323.7, 0** | 2,388 in 599 | 604 |
+| A flush by append, master | 4 leaves | 18, 2 | 0, 2 | 6.1 in 3.2 | 7 |
+| A flush by append, W6 | **1** leaf | 16, 2 | **2, 0** | 6.4 in 3.4 | 7.4 |
+
+W5 holds: 26.5 of a step's 27.9 leaves are taken as their page's bytes. W6 holds: no page is read again for
+`left()`. A page is now copied out of the file once in a commit, 52.7 copies for a step and 124.3 for a flush,
+where a flush copied 224.
+
+**The step's tree commit, 899 µs of the write's 1,819, by part:**
+
+| Part | A step, µs | A page of the commit, µs | A reply flush, µs | What it does, in counts |
+| --- | --- | --- | --- | --- |
+| The pass that writes | 409 | 8.6 | 1,285 | 47.4 pages laid out and summed; 20.5 branches built from entries |
+| The counting build | 157 | 3.3 | 483 | Every node of the commit built once more, to count the pages it needs |
+| The calls that write (`put_out`) | 119 | 2.5 | 278 | 22.4 pwrite of 198 KiB, an fstat before each |
+| `left()` | 117 | 2.5 | 528 | 46.2 pages found from their notes, none read; 71 µs of it is `reached` and `pages_of` |
+| The join | 32 | | 191 | 0.3 pages loaded for it |
+| The chain's pages (`write_space`) | 17 | | 58 | |
+| The runs taken | 16 | | 19 | 21.4 runs |
+| Given, queued, walked | 7 | | 16 | |
+| `reclaim_before` | 0.3 | | 107 | 84 in a durable step |
+| Not under a timer | 24 | | 87 | |
+| **The whole** | **899** | **19.0** | **3,053** | 24.6 µs a page of a flush |
+
+A flush with the text put whole is the same shares at twenty times the pages: 64 ms of tree commit, the pass
+that writes 28.0 of it, `left()` 11.7, the counting build 10.3, the calls that write 4.9, the join 3.7. A flush
+by append is 128 µs under this load, 109 of it the tree's commit: the chain's pages 32, the calls that write 21,
+`reclaim_before` 20, the pass that writes 15; a reply of 240 such flushes is 31.5 ms at the median.
+
+Outside the tree's commit, a step's write appends its record in 105 µs and a flush's in 308. Inside the write
+and before the commit, loaded, a get is 2.5 µs, a put 6.6 and a delete 11.6.
+
+What the split says is left, largest first, each sent to the kernel's writer:
+
+- **The pass that writes is 45% of a step's commit and 42% of a flush's**, 8.6 to 10.3 µs a page where a page
+  laid out from bytes it already has and summed once is under a microsecond. Every changed branch is still
+  turned into entries and written from them: 20.5 a step, 49.5 a flush. The count to hold it to is pages turned
+  into rows a commit, 21.9 and 51.9, and its floor is none.
+- **Every node is built twice**, once to count: 157 µs a step, 483 a flush. Its floor is once.
+- **`left()` reads nothing and still takes 117 µs a step and 528 a flush**, 2.5 to 4.4 µs for a page it finds
+  from a note. Two thirds is `reached` and `pages_of`. Its floor is a lookup a page.
+- **`Store::page` is called 2.7 times for each page a step touches**, 128 for 47, with one copy each. Its floor
+  is the pages touched.
+- **An fstat before every write**, 25.5 a step. Its floor is none.
+- **A delete costs 1.8 puts and 4.6 gets.**
+
+### The reads timed with R11, R12, R8 and R9 together
+
+The four read pieces merged in a copy never pushed, `speed-reads` beside LMDB, 200 rounds, 2026-12-11, the machine
+at a load of 10 on 10 cores. No record is written: two rows do not hold.
+
+| Row | Before | Predicted | Read | Of LMDB's |
+| --- | --- | --- | --- | --- |
+| A get inside one snapshot | 2.2 µs against 1.4 | about 1.3 | **2.1 µs against 1.4**; 2.0 against 1.3 where the value is copied out | 1.47; 1.54 |
+| A get with a snapshot of its own | 3.6 µs against 2.4 | 2.0 (R12) | **2.1 µs against 2.4** | **0.89: it holds** |
+| A count of 100,000 | 0.09 of LMDB's | less | **11.2 µs against 1.01 ms** | **0.01** |
+| A scan of 100,000, each row copied out | 3.2 times LMDB's | 1.2 times | **8.64 ms against 5.26** | 1.64 |
+
+**Why a get inside a snapshot missed.** The prediction priced the leaf's copy alone and took the rest of a get
+for LMDB's. Sampled, a get of 1.87 µs is: the leaf copied out of the map 0.39 µs; the entries of two branches
+read by the search 0.33; the page looked for among what is kept, four times, 0.17; keys compared 0.16; the page
+kept and the one before it pushed out 0.10; the new page's bytes zeroed before the copy 0.07; the leaf's cells
+read 0.09. Three changes were then tried on a copy, each timed against the head right after it, to learn which
+of those are work and which are waits for memory the samples land on:
+
+| Tried | A get | What it says |
+| --- | --- | --- |
+| The head | 1.69 µs | |
+| The readers of a cell and of an entry inlined | 1.67 | Nothing: they wait for memory |
+| A kept page found by its number's place in a table, and a page read into the bytes of the one it pushes out | 1.76 | Nothing: nor is the map of what is kept the cost, nor the allocation |
+| Every leaf kept, so that none is copied and each is searched where it lies | **1.40** | **0.29 µs is the leaf's copy**, over what a search of the leaf where it lies costs |
+
+So a get is bound by memory: the door brings a leaf's 64 lines in to copy them, and LMDB waits for the seven or
+so lines its search of a leaf four times the size looks at, one after another. A leaf searched where it lies
+would put the door's get at LMDB's, 1.40 µs against 1.35 to 1.4. That is R13's second form and not its first:
+the first form, a page read into bytes the reader already has, is the second row of the table and buys no time,
+so it is not built for time. It stays the count it is (a get asks the allocator for its value alone).
+
+**Why a scan missed.** The prediction took a walk in place for LMDB's cursor step once no rows were built. It is
+not: a row of a walk in place costs 34 ns against the cursor's 10 (LMDB's count is 100,000 steps in 1.01 ms), and
+both then pay the same 45 ns or so for a row's two allocations and copies. Sampled, a row's 34 ns is the walk's
+own loop 42%, the cell read and held to its limits again 27%, the key built again from the leaf's prefix and the
+cell's part 18% (two copies a row, the prefix's 24 bytes among them), and what is paid a leaf, its copy, its
+bytes zeroed and its place among what is kept, 5%: 0.5 µs a leaf of 243 rows. With no leaf copied at all a row
+is 33 ns, so a scan is bound by the work a row, not by memory. **R14** is that work, built on
+`kernel/a-row-of-a-walk`: the prefix written once a leaf, and the reader of a cell inlined into the walk, since
+what a row paid was its cell written to memory by the call and read back, and not the checks, which stay. Read
+with it: a row by closure **16.5 ns** where 17 was written, and the scan copied out **6.95 ms against 5.00,
+1.39 of LMDB's**, where 7.0 ms was written. What is left: by closure 16.5 ns against the cursor's 9.8; copied
+out 69.5 against 50.0, of which the walk is 6.8 and some 12 ns a row is not yet accounted for.
+
+**R13, the leaf read by parts, built and read.** On `kernel/a-leaf-searched-by-parts`, over R14: a get by a
+reader that holds its commit, of a leaf it has held whole and no longer keeps, copies the leaf's first 256 bytes,
+64 at each cell its search looks at and the cell found. The six read pieces merged in a copy never pushed, load 9
+to 12:
+
+| Row | Before | Predicted | Read | Of LMDB's |
+| --- | --- | --- | --- | --- |
+| Bytes copied out of the file by a get | 4,096 | under 700 | **396** where a leaf has some thirty rows; 1,235 where it has three hundred | LMDB copies none |
+| A get inside one snapshot, R13 off and on in one sitting | 1.36 µs at the least of rounds, 1.59 at the mean | 1.50 at the mean | **1.07 at the least, 1.29 at the mean** | |
+| A get inside one snapshot, beside LMDB | 1.9 µs against 1.3 | | **1.5 µs against 1.3** | 1.13, from 1.45 |
+| A get with a snapshot of its own | 2.0 µs against 2.3 | | **1.7 µs against 2.3** | **0.72: it holds** |
+| A scan of 100,000, each row copied out | 6.95 ms against 5.00 | no change | 6.54 ms against 5.22 | 1.25 |
+| A count of 100,000 | 10.6 µs against 975 µs | no change | 11.7 µs against 977 µs | 0.01 |
+
+The time did better than was written: the whole of the 0.29 µs the leaf's copy cost came off, where a third of it
+was expected to stay as the cost of seven copies over one. The copies of parts do not show in the time. A get is
+still 0.2 µs over LMDB's: it goes through the catalog's leaf and three levels where LMDB's goes through three
+pages, and copies a leaf's parts where LMDB compares in the map. It is to be split by samples before anything is
+changed for it. The scan's ratio moved with LMDB's own time and the load, not with R13, which changes no walk.
+
+**R15, R16 and R17, built and read.** Each on a branch of its own over the one before, their records under the
+read path. The reads beside LMDB are 200 rounds with every read piece merged in a copy never pushed, load 6 to
+12; a row is from the door and LMDB timed in one program in turns, at the least of rounds.
+
+| Piece | Row | Before | Predicted | Read | Of LMDB's |
+| --- | --- | --- | --- | --- | --- |
+| R15, a branch's entry read where its search is | A get inside one snapshot | 1.5 µs against 1.3 | 1.35 µs | **1.3 µs against 1.3** | **0.99** |
+| R16, a walk's leaf in the reader's bytes | Pages asked of the allocator by a walk of some 400 leaves | one a leaf | one a walk | **1** | LMDB asks for none |
+| R16 | A row of a scan by closure | 14.2 ns | 10.7 ns | **10.8 ns** | the cursor's step is 8.6 |
+| R16 | A scan of 100,000, each row copied out | 6.50 ms against 5.20 | 5.7 ms | 6.16 ms against 5.22: **missed** | 1.18 |
+| R17, a cell that lies whole read as two parts | A row of a scan by closure | 10.8 ns | 6.7 ns | **6.7 ns** | the cursor's step is 8.8 |
+| R17 | A scan of 100,000, each row copied out | 6.16 ms against 5.22 | 5.2 ms against 5.2 | **5.07 ms against 5.31**, and 6.90 against 7.03 in a louder run | **0.95**, and 0.98 |
+| R17 | A get inside one snapshot | 1.4 µs against 1.4 | no change | 1.4 µs against 1.4, and 2.0 against 1.9 in the louder run | 1.00, and 1.06 |
+
+**Why R16's scan missed.** Its row by closure is as written. The scan copied out was written from the door
+timed alone and set beside LMDB's time from the measuring program, where the two take turns and each reads some
+5 ns a row more than alone. R16's record then laid 3.3 ns a row of what was left to a key copied right after its
+end is written, from the copies timed alone. That was not what the scan paid over LMDB's: R17's walk still
+writes each key's end before the copy, and the copies of a row cost the door 38.1 ns and LMDB 38.6. What it paid
+was in the walk: the cell `Leaf::cell` answers, two parts and where each goes on, a hundred bytes, put together
+on the stack every row and read back with loads wider than the writes that made it. Sampled while the scan
+copies rows out, that place was 14 ns a row. R17 reads a row that lies whole as its key's part and its value and
+puts no cell together.
+
+**E4, keys asked for together in one descent, built and read.** On `kernel/keys-in-one-descent`, over R17:
+`snap.get_many_with(tree, keys, |nth, value| ..)` answers keys given in order by going down the tree once. A
+row LMDB has no like of but as many gets, which is what it is read beside; a cursor set to each key in turn has
+not been timed. A tree of a million rows, load 15 to 40, each of the three given keys of its own every round,
+the least of rounds and the median, a key:
+
+| Row | Before, as many gets | Predicted | Read | Of a get | Of LMDB's gets |
+| --- | --- | --- | --- | --- | --- |
+| Pages gone into, the keys of one leaf | 3 a key | 3 for them all | **3** | | LMDB searches 3 a key |
+| Cells looked at, the 37 keys of one leaf of the test's tree | 165 | 1 a key | **1 a key**, and two more for the leaf's one long key | | |
+| Cells looked at, keys not there between them | as many as a search | 1 a key | 2 or 3 a key: **missed** | | |
+| 450 keys spread over the tree | 918 ns, 1,010 at the median | 0.8 of a get | **740 ns**, 845 | **0.81** | 0.69 |
+| 150 keys one after another, each searched for in its leaf | 452 ns, 500 | under 0.2 of a get | 126 ns, 150: **missed** | 0.28 | 0.43 |
+| 150 keys one after another, each looked for from where the last was | 126 ns | 45 ns | **23 ns**, 40 | **0.05** | 0.08 |
+
+**Why the neighbours missed first.** A key under a page with others was searched for in its leaf from the
+leaf's first cell, eight looks of 243 and each a cell read and held to its limits; a get of it does the same
+looks, so going down once took away the two pages above and no more. Looked for from where the last key was, a
+key that is the next cell costs one look. **Why keys that are not there missed:** the cell such a key would have
+been at is before the key after it, which goes one cell on, so the look at it is followed by one two on and one
+between.
+
+### The write rows on master with W5 and W6, read on a runner
+
+The measuring program's step and reply rows do not end on a desk under other work: 57 minutes without ending,
+its two databases at 2.5 GiB. They were read on a hosted runner instead (2026-12-11, the `readings` workflow,
+run 48781440127, master `f5e47ff`, macOS on 3 cores, started loaded). The run ends red, since
+`speed.step-and-reply` does not hold. At the median, the door against LMDB:
+
+| Row | The door | LMDB | Of LMDB's | Before W5 and W6, on a desk |
+| --- | --- | --- | --- | --- |
+| A step, nothing synced | 7.35 ms | 3.06 ms | **2.40** | 2.78 |
+| A step, durable | 4.82 ms | 6.50 ms | 0.74 | 0.82 |
+| A reply as the app writes it, nothing synced | 3.28 s | 398 ms | **8.2** | 10.2 |
+| The same, durable at every flush | 3.81 s | 5.48 s | 0.70 | |
+| A reply with the text put whole, nothing synced | 54.3 s | 5.01 s | **10.8** | 10.3 |
+| The same, durable | 62.3 s | 78.3 s | 0.80 | |
+
+Another machine than the figures before, so it is the ratios that are read beside each other. W5 and W6 moved
+the step and the reply as written a little, and the text put whole not at all. What that row pays is counted
+under the write path: a put of the 18,800-byte text asks the allocator some 500 times for some 350,000 bytes and
+copies the value whole six times (W13, #389).
+
+### Which rows are where
+
+- **At the floor, with a count test holding it:** none yet on master. #369 brings a get to its leaf alone, and
+  R12 a begin to nothing copied and nothing allocated, each with its counts asserted.
+- **Under LMDB's time already, and over the design's best in counts:** a durable step (0.82), a durable commit
+  alone (0.51) and from four processes (0.20), a count (0.09), a reply by append (0.18 of LMDB's flush).
+- **Under LMDB's with the read pieces not yet merged:** a get with a snapshot of its own (0.64, from 1.47), a
+  count (0.01, R8), a scan (0.95 with R17, from 3.2): each with its counts at the design's best and asserted.
+- **A row LMDB has no like of, under as many of its gets:** keys asked for together (E4), 0.69 of LMDB's gets for
+  keys spread over a tree and 0.08 for keys one after another, its pages gone into and its cells looked at
+  asserted. Not merged.
+- **At LMDB's with the read pieces not yet merged, and no margin:** a get inside a snapshot, 0.99, 0.98, 1.00
+  and 1.06 in four runs, from 1.58. Its count is at the design's best with R13, 396 bytes of its leaf copied
+  where the leaf is not kept. `speed.reads-no-slower` holds or does not by the run on this row alone.
+- **Over LMDB's time, by counts the design can bring down:** the text put whole (10.8 on master with W5 and W6,
+  on a runner), a reply flush as the app writes it (8.2), a step with nothing synced (2.40). The three keep
+  `speed.step-and-reply` from holding.
+- **Over LMDB's at the design's best**, each with its change above: a reply flush as the app writes it and with
+  the text put whole, by the acts and the record.
+
+### The read rows on master with the read pieces merged, read on a runner
+
+2026-12-11. `speed.reads-no-slower` holds and its record is taken (#396): the `readings` workflow on a hosted
+runner at master `e33edcf`, which has R7 to R17, load 0.58 on 3 cores (run 48827772442). Two more runs of it
+stand beside: master before R9 to R17 (`4562723`, run 48825788202) and the chain with E4 and R18 (`c3f1efe`,
+run 48825801774). Each is the door against LMDB at the median, in one program in turns.
+
+| Row | Before R9 to R17 | Master, R7 to R17 | With E4 and R18 |
+| --- | --- | --- | --- |
+| A point read inside one snapshot | 2.1 µs against 1.4 (1.5): does not hold | 1.6 µs against 1.8 (0.89) | 1.3 µs against 1.4 (0.93) |
+| A point read with a snapshot of its own | 2.1 µs against 2.5 (0.84) | 1.7 µs against 3.1 (0.56) | 1.4 µs against 2.5 (0.56) |
+| A count over 100,000 keys | 8.2 µs against 1.05 ms (0.01) | 17.5 µs against 1.15 ms (0.02) | 11.6 µs against 1.03 ms (0.01) |
+| A scan of 100,000 rows | 7.50 ms against 4.23 (1.77): does not hold | 4.37 ms against 4.66 (0.94) | 3.92 ms against 4.21 (0.93) |
+
+Each run is on a virtual machine of its own, so a column's ratios are read and its times are not set against
+another column's. R18's margin is not read from these: 0.93 with it against 0.89 without is inside what a runner
+moves. On the desk, loaded (8 to 14 on 10 cores), the program at master `dbb4ac6` and at #392's head in turns,
+four rounds each: a point read inside a snapshot is under LMDB's in three rounds of four with R18 and two of
+four without, at the tenth of a microsecond the program prints, which is too coarse to put a figure on it;
+R18's own timing stays its evidence. Every other row holds in all eight.
+
+### The order from here
+
+Largest time over LMDB's first. The write path's are findings for the kernel's writer, timed again on each head
+it pushes; the read path's are the measurer's to write.
+
+1. A reply flush as the app writes it, 5.6 ms over: W5, W6, the length asked before every write, the delete.
+2. The text put whole, the same pieces, and its value copied once where it is copied six times (W13). The
+   app's own way out is the append, which is under LMDB's now.
+3. A step with nothing synced, 1.06 ms over: the same pieces, and the runs a commit's pages lie in.
+4. A get inside a snapshot, under LMDB's by a tenth: what it pays that LMDB does not is finding its three
+   kept pages, a sixth of it by R15's sample, and the leaf's parts copied. R18 finds them in a table, 5% of
+   a get at the least of rounds (#392).
+5. The read pieces merged: R7, R11, R12, R8, R9 with E3, R14, R13, R15, R16, R17 and E4 are, and R18 is open
+   (#392). Every read row is at its floor on master.
+6. A scan and a get with a snapshot of its own: under LMDB's. Nothing to build.
+7. A `ReadOnly` read: where a commit follows the load it copies the last record and eight bytes of the journal,
+   198 bytes in three copies, each of which asks the segment's length (W12, #389); D2c takes the record away.
+8. The durable rows, which are under LMDB's: a sync carries 2.5 commits of four where it could carry four.
 
 ## The order
 
@@ -275,7 +643,7 @@ definition.
   are those of what was read, are reached by the simulations that drive the assert.
 - A test of `Space` against a model, drawn at random, that holding out and holding out again never change what
   a commit says is free.
-- `cost.commit-by-what-it-changed`, in part: the same commit in a file with 100 free extents and in one with
+- `cost.run-by-what-it-changed`, in part: the same commit in a file with 100 free extents and in one with
   10,000 looks at the same number of extents. The kernel counts the extents it looks at: that count is owed,
   and is added once the claim is on master.
 - #254's golden page still passes: the bytes did not change.
@@ -364,7 +732,7 @@ a root and a count of none is refused (`catalog::Entry::is_one`).
 node's carried hash equals the sum over its rows; the bytes written are the bytes the old pass wrote.
 
 **What closes it.** `cost.page-written-once`: one sum a page, one call a run, counted by the simulated system.
-`cost.commit-by-what-it-changed`, in part: rows hashed at a commit are no more than rows changed plus the rows of
+`cost.run-by-what-it-changed`, in part: rows hashed at a commit are no more than rows changed plus the rows of
 one part of each leaf cut.
 
 **How it is measured.** The step falls by about 0.9 ms, the cut in the counting pass with it. After W1 to W3 it
@@ -602,7 +970,7 @@ the writer's to cut. That is a scratch program's word and no check in the tree: 
   over with a value longer and shorter, a delete, at the first place, the last and between, a key that goes on
   elsewhere, a value that lies elsewhere, a leaf left empty. And the same as an assert where debug assertions
   are, as step 3 has it, so every simulation holds every leaf it changes in place to the writer.
-- `cost.commit-by-what-it-changed`, the rest: a put into a leaf of 10 rows and into one of 200 copies out the
+- `cost.run-by-what-it-changed`, the rest: a put into a leaf of 10 rows and into one of 200 copies out the
   same pages and hashes the same rows.
 - The reading. A count of allocations is not asked for.
 - The bytes a put moves (the note's count, #330): in a leaf held past a page's size, at most a page, with what
@@ -639,7 +1007,7 @@ lifting its rows and appending it is 15.
 stopped using that page. Find what the record's 50 µs is before changing it: `tree.done()` is copied whole
 (`to_vec`), and the ops are built from it.
 
-**What closes it.** `cost.commit-by-what-it-changed`: pages read at a commit do not grow with pages the write
+**What closes it.** `cost.run-by-what-it-changed`: pages read at a commit do not grow with pages the write
 read and left alone. What is noted is held equal to `left()` at every commit, as step 3 has it.
 
 **Traps.** What is noted is the write's, and is taken back with the write: a mark rolled back takes back every
@@ -666,7 +1034,7 @@ does what each page it read says to the space it has: `give` and take for what c
 stays as the definition, where debug assertions are: what applying comes to equals what rebuilding comes to,
 compared in memory.
 
-**What closes it.** `cost.commit-by-what-it-changed`, over two processes: a write that follows one commit looks
+**What closes it.** `cost.run-by-what-it-changed`, over two processes: a write that follows one commit looks
 at the same number of extents in a file with 100 free extents and in one with 10,000. `followed.rs` holds what a
 follower comes to.
 
@@ -1341,6 +1709,25 @@ code.
     LMDB's in four runs: it is at LMDB's and has no margin, so `speed.reads-no-slower` holds or does not by
     the run. What a get still pays that LMDB does not, from R15's sample: finding its three kept pages, a
     sixth of it, and the leaf's parts copied where LMDB compares in the map.
+- **R18.** A reader's kept pages are found in a table, not an ordered map. A get looks for three or four kept
+  pages, and `Kept` found each by going down a `BTreeMap` of 256 to 1,280 numbers: by R15's sample 16% of a get
+  inside a snapshot, which is at LMDB's with no margin (0.98 to 1.06 by the run), the one read row that holds or
+  fails `speed.reads-no-slower` by the run.
+  - **No count moves**, as with R15: the same pages are kept, copied and let go. What holds it is the table held
+    to an ordered map over 80,000 puts, gets and takings-out drawn at random, among them numbers put again, and
+    numbers whose slots crowd (`store.rs`, `a_table_of_pages_answers_what_an_ordered_map_answers`): after each,
+    the answer is the map's, the count is the map's and half the slots are free.
+  - **The time was read before the piece was written, not written before it**: a first cut of the table in a
+    copy never pushed, beside the map in turns, four rounds under load 37 (2026-12-11). A get inside a snapshot
+    976 ns against 1,015 at the least of rounds, 1,098 against 1,188 at the median: 4% to 8%, where a look that
+    cost nothing would give 16%. Read again quieter (load 5 to 7, six rounds in turns, the same two programs):
+    866 to 880 ns against 909 to 924 at the least of rounds, every round under; 975 to 1,036 against 1,044 to
+    1,094 at the median, but for one round of the table's at 1,177. **5% at the least and 6% at the median.** It
+    is owed beside LMDB in the measuring program, over the read pieces merged.
+  - **Built** on `kernel/kept-pages-by-table`, over E4: open addressing, a number's slot its bits mixed, half the
+    slots free, and what follows a number taken out moved back into its place. 11 mutants planted by hand, each
+    caught; one of them, a table that grows only when full, did not end until the half-free rule was held at
+    every step and not every 257th.
 
 ## The checkpoint
 
