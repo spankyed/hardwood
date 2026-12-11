@@ -280,10 +280,6 @@ impl Drop for Quieted {
 /// The store a tree reads through: its own, which a write goes through too, or one its hold's readers share,
 /// which is only read.
 #[derive(Debug)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "a tree has one for its life, and a store behind a box is a pointer followed at every page read"
-)]
 pub enum Access<F: File> {
     /// The tree's own.
     Own(Store<F>),
