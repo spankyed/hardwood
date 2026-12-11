@@ -1,6 +1,6 @@
 //! Every page of the file accounted for, by a walk of the file that uses none of the kernel's own reading.
 
-mod chain;
+use crate::chain;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;

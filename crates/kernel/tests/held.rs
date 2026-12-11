@@ -3,7 +3,7 @@
 //! it, is made when the page is first searched as its parent has it and not again, however many keys are looked for
 //! in it. A page written again is another page, and is held again.
 
-mod between;
+use crate::between;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

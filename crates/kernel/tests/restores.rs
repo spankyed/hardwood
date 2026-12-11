@@ -4,7 +4,7 @@
 //! while it held its turn, ending the session before its record; and a dead writer's plant mended with what it names
 //! held out.
 
-mod chain;
+use crate::chain;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 

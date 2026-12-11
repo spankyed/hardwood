@@ -1,7 +1,7 @@
 //! Extents leased in the lock file: what is leased is given to nothing, whatever is committed, mended or recovered
 //! meanwhile, and what nobody linked is free once its lease ends.
 
-mod between;
+use crate::between;
 
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};

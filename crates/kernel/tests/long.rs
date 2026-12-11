@@ -4,7 +4,7 @@
 //! another's while it held its turn, ending the session before its record; a dead writer's link mended with what it
 //! names held out; and bytes appended a record's worth at a time.
 
-mod chain;
+use crate::chain;
 
 use std::ops::Bound;
 
