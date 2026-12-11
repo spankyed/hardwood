@@ -49,7 +49,7 @@ use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 #[cfg(debug_assertions)]
 use alloc::sync::Arc;
@@ -146,12 +146,111 @@ type Run = ([Belief; RUN], u64);
 /// How many pages the file grows by when it has no room.
 pub const GROWS_BY: u64 = 64;
 
+/// Pages by their number, each found in a look or two: slots twice as many as the pages or more, a number's own
+/// slot its bits mixed, and the next free one after it where its own is taken. A get looks for three or four pages
+/// and an ordered map goes down a tree for each (R18).
+///
+/// A number taken out leaves no hole a look would stop at: what follows it and would not be found past the hole is
+/// moved back into it.
+#[derive(Debug, Default)]
+struct Table {
+    slots: Vec<Option<(u64, Rc<[u8]>)>>,
+    len: usize,
+}
+
+impl Table {
+    /// The slot `number` is looked for at first. The slots are a power of two.
+    #[inline]
+    fn home(&self, number: u64) -> usize {
+        (number.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize & (self.slots.len() - 1)
+    }
+
+    /// Where `number` is, if it is here.
+    #[inline]
+    fn at(&self, number: u64) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut at = self.home(number);
+        loop {
+            match &self.slots[at] {
+                None => return None,
+                Some((kept, _)) if *kept == number => return Some(at),
+                Some(_) => at = (at + 1) & mask,
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, number: u64) -> Option<&Rc<[u8]>> {
+        self.at(number).and_then(|at| self.slots[at].as_ref()).map(|(_, bytes)| bytes)
+    }
+
+    fn has(&self, number: u64) -> bool {
+        self.at(number).is_some()
+    }
+
+    /// Put `bytes` at `number`, and say what was there.
+    fn insert(&mut self, number: u64, bytes: Rc<[u8]>) -> Option<Rc<[u8]>> {
+        if let Some(at) = self.at(number) {
+            return self.slots[at].replace((number, bytes)).map(|(_, had)| had);
+        }
+        if (self.len + 1) * 2 > self.slots.len() {
+            let old = core::mem::take(&mut self.slots);
+            self.slots = (0..(old.len() * 2).max(16)).map(|_| None).collect();
+            for (number, bytes) in old.into_iter().flatten() {
+                self.place(number, bytes);
+            }
+        }
+        self.place(number, bytes);
+        self.len += 1;
+        None
+    }
+
+    /// Put a number that is not here in the first free slot from its own: there is one, the slots being half free.
+    fn place(&mut self, number: u64, bytes: Rc<[u8]>) {
+        let mask = self.slots.len() - 1;
+        let mut at = self.home(number);
+        while self.slots[at].is_some() {
+            at = (at + 1) & mask;
+        }
+        self.slots[at] = Some((number, bytes));
+    }
+
+    /// Take out what is at `number`, and say what it was.
+    fn remove(&mut self, number: u64) -> Option<Rc<[u8]>> {
+        let at = self.at(number)?;
+        let (_, bytes) = self.slots[at].take()?;
+        self.len -= 1;
+        let mask = self.slots.len() - 1;
+        // A slot after the hole is moved back into it unless its own slot lies between the two: then a look for it
+        // never comes to the hole.
+        let (mut hole, mut next) = (at, (at + 1) & mask);
+        while let Some((kept, _)) = &self.slots[next] {
+            let home = self.home(*kept);
+            if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
+                self.slots[hole] = self.slots[next].take();
+                hole = next;
+            }
+            next = (next + 1) & mask;
+        }
+        Some(bytes)
+    }
+
+    /// Take out every page: the slots stay.
+    fn clear(&mut self) {
+        self.slots.iter_mut().for_each(|slot| *slot = None);
+        self.len = 0;
+    }
+}
+
 /// The pages a reader has read, which are its own: so many leaves and so many branches, each kept apart from the
 /// other, and of each the one brought in longest ago going first. Kept together, the leaves of a tree wider than
 /// what is kept would push out the branches over them, and a read would copy a branch again at every leaf (R11).
 #[derive(Debug)]
 pub struct Kept {
-    pages: BTreeMap<u64, Rc<[u8]>>,
+    pages: Table,
     /// The numbers of the pages kept that are not branches, in the order they were brought in.
     order: VecDeque<u64>,
     /// The numbers of the branches kept, in the order they were brought in.
@@ -180,13 +279,13 @@ impl Kept {
     /// Room for `keeps` branches, and for `keeps` pages that are not.
     #[must_use]
     pub fn new(keeps: usize) -> Kept {
-        Kept { pages: BTreeMap::new(), order: VecDeque::new(), above: VecDeque::new(), keeps, above_keeps: keeps }
+        Kept { pages: Table::default(), order: VecDeque::new(), above: VecDeque::new(), keeps, above_keeps: keeps }
     }
 
     /// Whether a page is kept at `number`: the page that was read there, which may have been used again since.
     #[must_use]
     pub fn has(&self, number: PageNumber) -> bool {
-        self.pages.contains_key(&number.get())
+        self.pages.has(number.get())
     }
 
     /// Keep the page at `number` no longer: what is read at it next is read from the file. It is for a page read
@@ -196,7 +295,7 @@ impl Kept {
     /// forgets the root and keeps it again: a number left in the order would be one more at every begin, and
     /// would later be taken for the oldest and push out the page then kept at it.
     pub fn forget(&mut self, number: PageNumber) {
-        if let Some(bytes) = self.pages.remove(&number.get()) {
+        if let Some(bytes) = self.pages.remove(number.get()) {
             let order = if is_a_branch(&bytes) { &mut self.above } else { &mut self.order };
             if let Some(at) = order.iter().rposition(|kept| *kept == number.get()) {
                 order.remove(at);
@@ -231,7 +330,7 @@ impl Kept {
         order.push_back(number);
         while order.len() > keeps {
             match order.pop_front() {
-                Some(oldest) => self.pages.remove(&oldest),
+                Some(oldest) => self.pages.remove(oldest),
                 None => break,
             };
         }
@@ -622,7 +721,7 @@ impl<F: File> Store<F> {
         let number = page.get();
         // A page kept that is not the child is an earlier page of this number, which has been used again since it
         // was kept: what is kept of it is replaced by what is read now.
-        if let Some(bytes) = kept.pages.get(&number)
+        if let Some(bytes) = kept.pages.get(number)
             && expected.is_none_or(|expected| Store::<F>::is_the_child(bytes, expected) == Ok(true))
         {
             return Ok(Rc::clone(bytes));
@@ -903,5 +1002,60 @@ impl<F: File> Store<F> {
         self.acts();
         self.live()?;
         Ok(self.file.sync()?)
+    }
+}
+
+#[cfg(test)]
+mod table {
+    use alloc::collections::BTreeMap;
+    use alloc::rc::Rc;
+    use alloc::vec::Vec;
+
+    use super::Table;
+
+    /// A page that says what it is: the number it was put at and which put it was.
+    fn page(number: u64, put: u64) -> Rc<[u8]> {
+        [number.to_le_bytes(), put.to_le_bytes()].concat().into()
+    }
+
+    /// The table is held to an ordered map over puts, gets and takings-out drawn at random, of numbers few enough
+    /// to be put again and taken out again, and of numbers whose own slots are one slot: after every one, each
+    /// answers what the map answers, and every number the map has is found with the page last put at it.
+    #[test]
+    fn a_table_of_pages_answers_what_an_ordered_map_answers() {
+        for (seed, numbers, crowded) in [(1u64, 40u64, false), (2, 700, false), (3, 3_000, false), (4, 300, true)] {
+            let (mut table, mut map) = (Table::default(), BTreeMap::new());
+            let mut state = seed;
+            let mut draw = || {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                state >> 33
+            };
+            for put in 0..20_000u64 {
+                // Crowded: numbers a multiple of 2^24 apart share their low bits after the mix's shift only in
+                // part, and a run of them fills slots one after another.
+                let number = if crowded { (draw() % numbers) << 24 } else { draw() % numbers };
+                match draw() % 5 {
+                    0 | 1 => assert_eq!(table.insert(number, page(number, put)), map.insert(number, page(number, put))),
+                    2 => assert_eq!(table.remove(number), map.remove(&number), "{number} taken out at {put}"),
+                    3 => assert_eq!(table.get(number), map.get(&number), "{number} looked for at {put}"),
+                    _ => assert_eq!(table.has(number), map.contains_key(&number)),
+                }
+                assert_eq!(table.len, map.len());
+                assert!(table.len * 2 <= table.slots.len(), "half the slots are free, at {put}");
+                if put % 257 == 0 {
+                    for (number, bytes) in &map {
+                        assert_eq!(table.get(*number), Some(bytes), "{number} is kept, at {put}");
+                    }
+                    let held: Vec<u64> = table.slots.iter().flatten().map(|(number, _)| *number).collect();
+                    assert_eq!(held.len(), map.len(), "no number is in two slots");
+                    assert!(table.slots.is_empty() || table.slots.len().is_power_of_two());
+                }
+            }
+            assert!(map.len() > 10, "the case kept few pages");
+            table.clear();
+            assert!(map.keys().all(|number| !table.has(*number)) && table.len == 0);
+            assert_eq!(table.insert(7, page(7, 0)), None);
+            assert_eq!(table.get(7), Some(&page(7, 0)));
+        }
     }
 }
