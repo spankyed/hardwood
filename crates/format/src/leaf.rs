@@ -465,7 +465,12 @@ impl<'p> Leaf<'p> {
             rest.head = flags & VALUE_HAS_HEAD != 0;
         }
         let cell = Cell { key, value };
-        if limits.takes(&cell) { Ok(cell) } else { Err(Malformed::Reserved) }
+        // A cell with nothing elsewhere was held to the limits by its two lengths, above: only one that goes on
+        // elsewhere has more to be held to.
+        if flags & (KEY_SPILLS | VALUE_SPILLS) != 0 && !limits.takes(&cell) {
+            return Err(Malformed::Reserved);
+        }
+        Ok(cell)
     }
 }
 
