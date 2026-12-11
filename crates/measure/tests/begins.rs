@@ -64,7 +64,7 @@ fn a_snapshot_begun_at_the_commit_the_one_before_it_read_allocates_nothing() {
     db.write(|tx| (0..ROWS).try_for_each(|n| tx.put(b"rows", &key(n), &[7; 100]).map(|_| ()))).expect("it commits");
     let every =
         |db: &Db| db.read(|snap| (0..ROWS).try_for_each(|n| snap.get(b"rows", &key(n)).map(|_| ()))).map(|_| ());
-    for commit in 0..2 {
+    for commit in 0..2_u8 {
         // Every row once, so that every page is kept; and its snapshot leaves its tree.
         every(&db).expect("it reads");
         let begun = asked(|| (0..READS).try_for_each(|_| db.read(|_| Ok::<(), Error>(())).map(|_| ())));
@@ -77,7 +77,11 @@ fn a_snapshot_begun_at_the_commit_the_one_before_it_read_allocates_nothing() {
         });
         assert!(shared >= u64::from(READS), "a row read asks for its value: {shared} for {READS}");
         assert_eq!(own, shared, "{READS} rows, each in a snapshot of its own, and in one they share");
-        db.write(|tx| tx.put(b"rows", &key(3), &[8; 100]).map(|_| ())).expect("it commits");
+        // A commit, and the snapshot after it is of it: the tree left is of the commit before, and is not taken.
+        let with = 8 + commit;
+        db.write(|tx| tx.put(b"rows", &key(3), &[with; 100]).map(|_| ())).expect("it commits");
+        let (got, _) = db.read(|snap| snap.get(b"rows", &key(3))).expect("it reads");
+        assert_eq!(got, Some(vec![with; 100]));
     }
     drop(db);
     let _ = fs::remove_dir_all(&dir);
