@@ -258,8 +258,6 @@ pub struct Store<F: File> {
     poisoned: AtomicBool,
     /// How many pages have been copied out of the file: a read that found the page kept in memory is not one.
     read: AtomicU64,
-    /// The pages a reader of this store kept, left for the next (R7): none while a reader has them.
-    spare: RefCell<Option<Kept>>,
     /// How many pages have been held to their structure: a read that found it held already is not one.
     held: AtomicU64,
     /// Whether the store is kept quiet: [`Store::quiet`].
@@ -394,7 +392,6 @@ impl<F: File> Store<F> {
             reading: false,
             poisoned: AtomicBool::new(false),
             read: AtomicU64::new(0),
-            spare: RefCell::new(None),
             held: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             quiet: Arc::new(AtomicBool::new(false)),
@@ -622,18 +619,6 @@ impl<F: File> Store<F> {
     #[must_use]
     pub fn pages_read(&self) -> u64 {
         self.read.load(Ordering::Relaxed)
-    }
-
-    /// The pages the last reader of this store kept, for the next to begin with, or none: a reader has them, or
-    /// none has read yet. A page kept is no more than bytes that were once at its number, and is used only where
-    /// it is the child its parent has ([`Store::page`]).
-    pub fn lend_kept(&self) -> Option<Kept> {
-        self.spare.borrow_mut().take()
-    }
-
-    /// Leave `kept` for the next reader of this store.
-    pub fn leave_kept(&self, kept: Kept) {
-        *self.spare.borrow_mut() = Some(kept);
     }
 
     /// How many times a page has been held to its structure since the store was opened

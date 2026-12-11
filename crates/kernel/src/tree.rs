@@ -1127,19 +1127,7 @@ impl<F: File> Db<F> {
     /// a write begun on it panics at its first change of the store.
     #[must_use]
     pub fn shared(store: Rc<Store<F>>) -> Db<F> {
-        // It begins with the pages the store's last reader kept, if no reader has them (R7).
-        let kept = store.lend_kept();
-        let mut db = Db::over(Access::Shared(store));
-        if let Some(kept) = kept {
-            db.kept = kept;
-        }
-        db
-    }
-
-    /// End a tree that was only read: the pages it kept are left with its store for the next reader.
-    pub fn leave(self) {
-        let Db { store, kept, .. } = self;
-        store.leave_kept(kept);
+        Db::over(Access::Shared(store))
     }
 
     fn over(store: Access<F>) -> Db<F> {

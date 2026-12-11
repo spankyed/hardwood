@@ -82,12 +82,13 @@ fn a_snapshot_reads_the_root_where_it_lies_and_finds_each_tree_once() {
     let (held, read) =
         first.read(|tree| Ok((tree.store().structures_held(), tree.store().pages_read()))).expect("it reads");
     assert_eq!(held, 1, "the root is held to its structure as a snapshot begins");
-    drop(first);
-    // Begun again, the root is read and summed, since nothing names its checksum, and held to nothing again.
+    // Another begun beside it has no tree left for it, and reads the root: summed, since nothing names its
+    // checksum, and held to nothing again.
     let mut second = hold.read().expect("it begins");
     let (again, read_again) =
         second.read(|tree| Ok((tree.store().structures_held(), tree.store().pages_read()))).expect("it reads");
     assert_eq!((again, read_again), (held, read + 1), "a root believed was held again, or not read once");
+    drop(first);
     // Each name is searched for once, however many reads are under it, there or not.
     let searched = second
         .read(|tree| {
@@ -115,8 +116,8 @@ fn a_snapshot_reads_the_root_where_it_lies_and_finds_each_tree_once() {
     assert_eq!(writer.tree().get(At::Newest, b"u", b"one"), Ok(None));
 }
 
-/// A reader begins with the pages the reader before it kept (R7): a snapshot that reads what the one before read
-/// copies only the commit's root out of the file, which nothing names and is read every time.
+/// A reader begins with the pages the reader before it kept (R7): a snapshot of a later commit that reads what the
+/// one before read copies only what that commit wrote out of the file, its root first, which nothing names.
 #[test]
 fn a_snapshot_begins_with_the_pages_the_one_before_it_kept() {
     let machine = Machine::new();
@@ -280,8 +281,12 @@ fn a_reader_keeps_the_branches_of_a_tree_of_more_branches_than_it_keeps_leaves()
 fn got(hold: &mut Hold<Process>, n: u32) -> (Option<Vec<u8>>, u64, hardwood_format::seq::Seq) {
     let mut reader = hold.read().expect("it begins");
     let seq = reader.seq();
-    let (value, pages) =
-        reader.read(|tree| Ok((tree.get(At::Newest, b"t", &key(n))?, tree.store().pages_read()))).expect("it reads");
+    let (value, pages) = reader
+        .read(|tree| {
+            assert_eq!(tree.newest(), 1, "a reader's tree knows its own commit and no other");
+            Ok((tree.get(At::Newest, b"t", &key(n))?, tree.store().pages_read()))
+        })
+        .expect("it reads");
     (value, pages, seq)
 }
 
