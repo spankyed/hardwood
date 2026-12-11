@@ -473,6 +473,27 @@ key that is the next cell costs one look. **Why keys that are not there missed:*
 been at is before the key after it, which goes one cell on, so the look at it is followed by one two on and one
 between.
 
+### The write rows on master with W5 and W6, read on a runner
+
+The measuring program's step and reply rows do not end on a desk under other work: 57 minutes without ending,
+its two databases at 2.5 GiB. They were read on a hosted runner instead (2026-12-11, the `readings` workflow,
+run 48781440127, master `f5e47ff`, macOS on 3 cores, started loaded). The run ends red, since
+`speed.step-and-reply` does not hold. At the median, the door against LMDB:
+
+| Row | The door | LMDB | Of LMDB's | Before W5 and W6, on a desk |
+| --- | --- | --- | --- | --- |
+| A step, nothing synced | 7.35 ms | 3.06 ms | **2.40** | 2.78 |
+| A step, durable | 4.82 ms | 6.50 ms | 0.74 | 0.82 |
+| A reply as the app writes it, nothing synced | 3.28 s | 398 ms | **8.2** | 10.2 |
+| The same, durable at every flush | 3.81 s | 5.48 s | 0.70 | |
+| A reply with the text put whole, nothing synced | 54.3 s | 5.01 s | **10.8** | 10.3 |
+| The same, durable | 62.3 s | 78.3 s | 0.80 | |
+
+Another machine than the figures before, so it is the ratios that are read beside each other. W5 and W6 moved
+the step and the reply as written a little, and the text put whole not at all. What that row pays is counted
+under the write path: a put of the 18,800-byte text asks the allocator some 500 times for some 350,000 bytes and
+copies the value whole six times (W13, #389).
+
 ### Which rows are where
 
 - **At the floor, with a count test holding it:** none yet on master. #369 brings a get to its leaf alone, and
@@ -487,8 +508,9 @@ between.
 - **At LMDB's with the read pieces not yet merged, and no margin:** a get inside a snapshot, 0.99, 0.98, 1.00
   and 1.06 in four runs, from 1.58. Its count is at the design's best with R13, 396 bytes of its leaf copied
   where the leaf is not kept. `speed.reads-no-slower` holds or does not by the run on this row alone.
-- **Over LMDB's time, by counts the design can bring down:** a reply flush as the app writes it (10.2), the
-  text put whole (10.3), a step with nothing synced (2.78).
+- **Over LMDB's time, by counts the design can bring down:** the text put whole (10.8 on master with W5 and W6,
+  on a runner), a reply flush as the app writes it (8.2), a step with nothing synced (2.40). The three keep
+  `speed.step-and-reply` from holding.
 - **Over LMDB's at the design's best**, each with its change above: a reply flush as the app writes it and with
   the text put whole, by the acts and the record.
 
@@ -498,15 +520,18 @@ Largest time over LMDB's first. The write path's are findings for the kernel's w
 it pushes; the read path's are the measurer's to write.
 
 1. A reply flush as the app writes it, 5.6 ms over: W5, W6, the length asked before every write, the delete.
-2. The text put whole, the same pieces. The app's own way out is the append, which is under LMDB's now.
+2. The text put whole, the same pieces, and its value copied once where it is copied six times (W13). The
+   app's own way out is the append, which is under LMDB's now.
 3. A step with nothing synced, 1.06 ms over: the same pieces, and the runs a commit's pages lie in.
 4. A get inside a snapshot, at LMDB's with no margin: what it pays that LMDB does not is finding its three
-   kept pages, a sixth of it by R15's sample, and the leaf's parts copied. A margin for the gate's record is the
-   next read piece.
-5. The read pieces merged: R7, R11, R12, R8, R9 with E3, R14, R13, R15, R16, R17, in that order, one read at a
-   time. No read row is at its floor on master until they are.
+   kept pages, a sixth of it by R15's sample, and the leaf's parts copied. R18 finds them in a table, 5% of
+   a get at the least of rounds (#392).
+5. The read pieces merged. R7, R11, R12 and R8 are; R9 with E3, R14, R13, R15, R16, R17, E4 and R18 are open
+   as a chain, #381 to #387 and #392, each over the one before. No read row is at its floor on master until
+   they are.
 6. A scan and a get with a snapshot of its own: under LMDB's with those pieces. Nothing to build.
-7. A `ReadOnly` read: D2c, D2b.
+7. A `ReadOnly` read: where a commit follows the load it copies the last record and eight bytes of the journal,
+   198 bytes in three copies, each of which asks the segment's length (W12, #389); D2c takes the record away.
 8. The durable rows, which are under LMDB's: a sync carries 2.5 commits of four where it could carry four.
 
 ## The order
