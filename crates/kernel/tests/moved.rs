@@ -64,7 +64,7 @@ fn a_put_into_a_leaf_held_as_bytes_moves_at_most_a_page() {
 
 /// A put into a leaf of 10 rows and into one of 200, each then committed: by bytes, the commit hashes no row of either
 /// leaf, the leaf's hash carried and moved by the put, and the put moves no more than a page; by rows, the commit hashes
-/// every row of the leaf, so 190 more for the larger (W5; `cost.commit-by-what-it-changed`). Expected before it was
+/// every row of the leaf, so 190 more for the larger (W5; `cost.run-by-what-it-changed`). Expected before it was
 /// read: by bytes the same count of rows hashed for both, and by rows the larger's count 190 above the smaller's.
 #[test]
 fn a_put_into_a_leaf_of_10_rows_and_into_one_of_200_hashes_the_same_rows() {

@@ -192,7 +192,7 @@ impl<F: File> Db<F> {
         high: Option<&[u8]>,
     ) -> Result<u64, Error> {
         if let Node::Page(child) = node {
-            *node = self.load(child, level)?;
+            *node = self.load_noted(child, level)?;
         }
         // A cut changes a leaf's rows as a whole.
         if let Node::Laid(..) = node {
