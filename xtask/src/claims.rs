@@ -409,6 +409,15 @@ const CLAIMS: &[Claim] = &[
          damage, any other that it expired, and nothing is poisoned of the store its hold's readers share.",
         &[by(5, Model), by(5, Sim)],
     ),
+    // D2c (#393): a vouch is appended, and a waiter behind one woken, only because neither of two processes that each
+    // store one word and then load the other's can miss both stores.
+    claim(
+        "sys.shared-words-ordered",
+        "The lock file's words are sequentially consistent between processes on Linux, macOS and Windows: no load \
+         passes a store made before it. On x86 a store weakened to release is told from it, and on ARM a store and \
+         a load weakened together.",
+        &[by(5, Os)],
+    ),
     claim(
         "death.leaves-nothing",
         "A process killed at any step of commit, checkpoint or recovery, with others waiting, leaves nothing a person \
