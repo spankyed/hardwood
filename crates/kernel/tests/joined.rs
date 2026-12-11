@@ -131,6 +131,8 @@ fn path(db: &Db<Sim>) -> usize {
 struct Wrote {
     branch: bool,
     small: bool,
+    /// Whether it is the catalog's, which every commit writes.
+    catalog: bool,
 }
 
 /// What a commit of `write` wrote of the tree.
@@ -167,7 +169,7 @@ fn tree_pages(db: &mut Db<Sim>, write: impl FnOnce(&mut Db<Sim>)) -> Vec<Wrote> 
                 _ => continue,
             };
             let small = number != root && number != catalog && used < PAGE / 2;
-            wrote.push(Wrote { branch: kind == Ok(Kind::Branch), small });
+            wrote.push(Wrote { branch: kind == Ok(Kind::Branch), small, catalog: number == catalog });
         }
     }
     wrote
@@ -450,4 +452,44 @@ fn a_join_of_three_is_weighed_against_every_page_it_was_read_as() {
     let ops = include_str!("joined/seed-4.txt");
     assert!(run(ops, true) > 0, "the old rule cuts a join back: the case is met");
     assert_eq!(run(ops, false), 0);
+}
+
+/// What joins made of the second of two is not weighed: it is small, so the two are cut at most once, and a cut
+/// where they meet gives back the page before as it was read, whatever the second was made of. A page of 30 rows
+/// and one of a value of 1,000 bytes, then one left small beside it, its join left alone, then a third cut small and
+/// joined to it: the 28 rows the two make are small and the cut of all of it is where they meet. Weighed against
+/// where the second's parts met as well, the join was made and the page before written again as it was. Written
+/// before it was read: one leaf written by the last commit, and its shape as before it but for the third.
+#[test]
+fn what_joins_made_of_the_second_of_two_is_not_weighed() {
+    let key = |n: u64| (0x1000 + n).to_be_bytes();
+    let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+    db.begin().expect("it begins");
+    db.create_tree(TREE, hardwood_kernel::tree::Layout::default()).expect("the tree is made");
+    for n in 0..400 {
+        db.put(TREE, &key(n), &[7; 55]).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    assert_eq!(shape(&db)[0], [64, 64, 64, 64, 64, 64, 16], "rows put in order fill their leaves");
+    db.begin().expect("it begins");
+    for n in 64 + 30..127 {
+        db.delete(TREE, &key(n)).expect("it is deleted");
+    }
+    db.put(TREE, &key(127), &[7; 1000]).expect("it is put");
+    db.commit().expect("it is committed");
+    assert_eq!(shape(&db)[0], [64, 31, 64, 64, 64, 64, 16], "30 rows and a long one");
+    db.begin().expect("it begins");
+    for n in 128 + 20..192 {
+        db.delete(TREE, &key(n)).expect("it is deleted");
+    }
+    db.commit().expect("it is committed");
+    assert_eq!(shape(&db)[0], [64, 31, 20, 64, 64, 64, 16], "the 20 rows' join is left alone");
+    let wrote = tree_pages(&mut db, |db| {
+        for n in 192 + 8..256 {
+            db.delete(TREE, &key(n)).expect("it is deleted");
+        }
+    });
+    assert_eq!(shape(&db)[0], [64, 31, 28, 64, 64, 16], "the 8 rows joined to the 20");
+    let leaves = wrote.iter().filter(|wrote| !wrote.branch && !wrote.catalog).count();
+    assert_eq!(leaves, 1, "the page before is not written again");
 }

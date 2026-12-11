@@ -31,7 +31,13 @@ whoever writes this up.
   checks. That turned up a third thing: a part that held nothing is no page, and a join of it reads and writes
   nothing more, so such a join is always made, or what is small beside it stops there (`account.rs` caught that,
   at a page of 187 bytes). The old rule's count of joins cut back now counts one more in `joined.rs`: the page
-  before an emptied one and a small one, read and written as it was.
+  before an emptied one and a small one, read and written as it was. Of four mutants then missed by `joined.rs`
+  and caught by none of the kernel's tests, one said a rule was weighed that need not be: what joins made of the
+  second of two. The second is small, so all of it lies in one page of their cut, and a cut where its parts met
+  never comes; weighing those places made the join where the cut was only where the two meet, and wrote the page
+  before again as it was. `what_joins_made_of_the_second_of_two_is_not_weighed` built it by hand: two leaves of the
+  tree written where one was, red first, and one after. The two others, which keep a place at a node's start or end
+  among where its pages begin, change only what the assert after the joining holds, which holds.
 - **2026-12-11, the kernel's writer. A swap the model made one step, and a reader it did not have.**
   hardwood-performance, building R12, a reader that begins from the tree the reader before it left where its slot
   holds that very commit, found that a slot holding a number does not keep that commit whole. A writer that finds

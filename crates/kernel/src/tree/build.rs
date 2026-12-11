@@ -994,16 +994,12 @@ impl<F: File> Db<F> {
             }
             let joined_last = last && from + 1 == entries.len();
             let fences = (&entries[into].0, &entries[from].0);
-            // Where what the two were made of met, if joins made either: the pages read are given back only by a cut
-            // at all of them, not at where the two meet alone.
-            let met_in =
-                |key: &Bytes| joined_at.iter().find(|(begins, ..)| begins == key).map(|(_, met, _)| met.as_slice());
-            let (into_met, from_met, before) = (met_in(fences.0), met_in(fences.1), held(&both[0]));
-            let met = into_met.unwrap_or_default().iter().copied().chain([before]);
-            let met = pages_met(
-                met.chain(from_met.unwrap_or_default().iter().map(|at| before + at)),
-                before + held(&both[1]),
-            );
+            // Where what the first was made of met, if joins made it, and where the two meet: the pages read are given
+            // back only by a cut at all of them. What joins made of the second is not weighed: the second is small, so
+            // what follows where the two meet is one page of the cut, and a cut at where its parts met never comes.
+            let into_met = joined_at.iter().find(|(begins, ..)| begins == fences.0).map(|(_, met, _)| met.as_slice());
+            let before = held(&both[0]);
+            let met = pages_met(into_met.unwrap_or_default().iter().copied().chain([before]), before + held(&both[1]));
             // Two that end the tree are cut filling the first, and are two only where the first is small: then
             // the even cut and the filling one both cut past where they meet, or neither cuts, so which the two
             // are weighed by does not change whether they are joined.
