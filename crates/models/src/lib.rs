@@ -51,6 +51,7 @@ pub mod progress;
 pub mod publish;
 pub mod read_only;
 pub mod reclaim;
+pub mod room;
 pub mod session;
 pub mod shared_store;
 pub mod space_log;
