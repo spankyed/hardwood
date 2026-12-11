@@ -146,19 +146,24 @@ type Run = ([Belief; RUN], u64);
 /// How many pages the file grows by when it has no room.
 pub const GROWS_BY: u64 = 64;
 
-/// The pages a reader has read, which are its own: so many of them, the one brought in longest ago going first.
+/// The pages a reader has read, which are its own: so many leaves and so many branches, each kept apart from the
+/// other, and of each the one brought in longest ago going first. Kept together, the leaves of a tree wider than
+/// what is kept would push out the branches over them, and a read would copy a branch again at every leaf (R11).
 #[derive(Debug)]
 pub struct Kept {
     pages: BTreeMap<u64, Rc<[u8]>>,
+    /// The numbers of the pages kept that are not branches, in the order they were brought in.
     order: VecDeque<u64>,
+    /// The numbers of the branches kept, in the order they were brought in.
+    above: VecDeque<u64>,
     keeps: usize,
 }
 
 impl Kept {
-    /// Room for `keeps` pages.
+    /// Room for `keeps` branches, and for `keeps` pages that are not.
     #[must_use]
     pub fn new(keeps: usize) -> Kept {
-        Kept { pages: BTreeMap::new(), order: VecDeque::new(), keeps }
+        Kept { pages: BTreeMap::new(), order: VecDeque::new(), above: VecDeque::new(), keeps }
     }
 
     /// Keep the page at `number` no longer: what is read at it next is read from the file. It is for a page read
@@ -168,30 +173,45 @@ impl Kept {
     /// forgets the root and keeps it again: a number left in the order would be one more at every begin, and
     /// would later be taken for the oldest and push out the page then kept at it.
     pub fn forget(&mut self, number: PageNumber) {
-        if self.pages.remove(&number.get()).is_some()
-            && let Some(at) = self.order.iter().rposition(|kept| *kept == number.get())
-        {
-            self.order.remove(at);
+        if let Some(bytes) = self.pages.remove(&number.get()) {
+            let order = if is_a_branch(&bytes) { &mut self.above } else { &mut self.order };
+            if let Some(at) = order.iter().rposition(|kept| *kept == number.get()) {
+                order.remove(at);
+            }
         }
     }
 
-    /// How many page numbers are in the order the pages were brought in: as many as the pages kept.
+    /// How many page numbers are in the orders the pages were brought in: as many as the pages kept.
     #[must_use]
     pub fn numbers(&self) -> usize {
-        self.order.len()
+        self.order.len() + self.above.len()
     }
 
     fn keep(&mut self, number: u64, bytes: Rc<[u8]>) {
-        if self.pages.insert(number, bytes).is_none() {
-            self.order.push_back(number);
+        let branch = is_a_branch(&bytes);
+        // A page kept at the number before is an earlier page, replaced: its number leaves the order it was in,
+        // which is the other one if the number was a leaf's and is a branch's now.
+        if let Some(earlier) = self.pages.insert(number, bytes) {
+            let order = if is_a_branch(&earlier) { &mut self.above } else { &mut self.order };
+            if let Some(at) = order.iter().rposition(|kept| *kept == number) {
+                order.remove(at);
+            }
         }
-        while self.pages.len() > self.keeps {
-            match self.order.pop_front() {
+        let order = if branch { &mut self.above } else { &mut self.order };
+        order.push_back(number);
+        while order.len() > self.keeps {
+            match order.pop_front() {
                 Some(oldest) => self.pages.remove(&oldest),
                 None => break,
             };
         }
     }
+}
+
+/// Whether a page's header says it is a branch. Anything else, a page with no header a reader can make out
+/// among it, is kept with the leaves.
+fn is_a_branch(bytes: &[u8]) -> bool {
+    page::Header::read(bytes).is_ok_and(|header| header.kind == page::Kind::Branch)
 }
 
 /// The data file as numbered pages.
