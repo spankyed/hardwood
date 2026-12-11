@@ -179,6 +179,9 @@ pub enum Refused {
     NotACell,
     /// The prefix is longer than a prefix may be.
     PrefixTooLong,
+    /// A change made where the leaf lies would leave a prefix other than the one the writer gives its cells: the
+    /// leaf is to be laid again by the writer.
+    PrefixChanges,
 }
 
 /// A leaf being written into a page.
@@ -233,25 +236,7 @@ impl<'p> Writer<'p> {
             return Err(Refused::Full);
         }
         let begins = self.low - (cell.bytes() - 2);
-        let mut at = begins;
-        let flags = if cell.key.rest.is_some() { KEY_SPILLS } else { 0 }
-            | match cell.value.rest {
-                Some(Spill { head: true, .. }) => VALUE_SPILLS | VALUE_HAS_HEAD,
-                Some(_) => VALUE_SPILLS,
-                None => 0,
-            };
-        self.page[at] = flags;
-        self.page[at + 1..at + 3].copy_from_slice(&(cell.key.here.len() as u16).to_le_bytes());
-        self.page[at + 3..at + 5].copy_from_slice(&(cell.value.here.len() as u16).to_le_bytes());
-        at += CELL;
-        for part in [&cell.key, &cell.value] {
-            self.page[at..at + part.here.len()].copy_from_slice(part.here);
-            at += part.here.len();
-            if let Some(rest) = &part.rest {
-                rest.write(&mut self.page[at..at + Spill::BYTES]);
-                at += Spill::BYTES;
-            }
-        }
+        lay(self.page, begins, cell);
         let slot = PREFIX + self.prefix + 2 * self.cells;
         self.page[slot..slot + 2].copy_from_slice(&(begins as u16).to_le_bytes());
         (self.low, self.cells) = (begins, self.cells + 1);
@@ -270,6 +255,39 @@ impl<'p> Writer<'p> {
         header.write(self.page).expect("a page that held a leaf's prefix holds a header");
         page::seal_by(self.page, sum).expect("and so can be sealed")
     }
+}
+
+/// Write `cell`'s bytes into `page` from `at`: its flags, its lengths, and its parts.
+fn lay(page: &mut [u8], mut at: usize, cell: &Cell<'_>) {
+    let flags = if cell.key.rest.is_some() { KEY_SPILLS } else { 0 }
+        | match cell.value.rest {
+            Some(Spill { head: true, .. }) => VALUE_SPILLS | VALUE_HAS_HEAD,
+            Some(_) => VALUE_SPILLS,
+            None => 0,
+        };
+    page[at] = flags;
+    page[at + 1..at + 3].copy_from_slice(&(cell.key.here.len() as u16).to_le_bytes());
+    page[at + 3..at + 5].copy_from_slice(&(cell.value.here.len() as u16).to_le_bytes());
+    at += CELL;
+    for part in [&cell.key, &cell.value] {
+        page[at..at + part.here.len()].copy_from_slice(part.here);
+        at += part.here.len();
+        if let Some(rest) = &part.rest {
+            rest.write(&mut page[at..at + Spill::BYTES]);
+            at += Spill::BYTES;
+        }
+    }
+}
+
+/// The prefix the writer is given for a leaf whose first key and last, after a prefix of `prefix` bytes, have
+/// these parts here: the longest the two share, up to what a prefix may be; of one key, all of it up to that; and
+/// of none, nothing. The first [`Limits::prefix`] bytes of any key lie in its leaf, its prefix and what its cell has
+/// here, so this is the prefix of the whole keys.
+fn prefix_of(prefix: usize, ends: Option<(&[u8], &[u8])>, limits: Limits) -> usize {
+    ends.map_or(0, |(first, last)| {
+        let shared = first.iter().zip(last).take_while(|(one, other)| one == other).count();
+        (prefix + shared).min(limits.prefix)
+    })
 }
 
 /// A leaf, read from a page.
@@ -318,21 +336,51 @@ impl<'p> Leaf<'p> {
     pub fn whole(page: &'p [u8]) -> Result<Leaf<'p>, Malformed> {
         page::check(page)?;
         let leaf = Leaf::open(page)?;
-        // As the writer lays them: the first against the end of the page, each of the rest against the one
-        // before it, and nothing but zeros between the slots and the last. So no two lie over each other, none
-        // is said twice, and a page has one way to be written.
-        let mut above = page.len();
-        for nth in 0..leaf.len() {
-            let begins = usize::from(u16_at(page, PREFIX + leaf.prefix + 2 * nth));
-            if begins + leaf.cell(nth)?.bytes() - 2 != above {
+        leaf.lies()?;
+        Ok(leaf)
+    }
+
+    /// Whether its cells lie as the writer lays them: the first against the end of the page, each of the rest
+    /// against the one before it, and nothing but zeros between the slots and the last. So no two lie over each
+    /// other, none is said twice, and a page has one way to be written. Gives where the last begins.
+    fn lies(&self) -> Result<usize, Malformed> {
+        let mut above = self.page.len();
+        for nth in 0..self.len() {
+            let begins = usize::from(u16_at(self.page, PREFIX + self.prefix + 2 * nth));
+            if begins + self.cell(nth)?.bytes() - 2 != above {
                 return Err(Malformed::Reserved);
             }
             above = begins;
         }
-        if page[leaf.slots_end()..above].iter().any(|byte| *byte != 0) {
+        if self.page[self.slots_end()..above].iter().any(|byte| *byte != 0) {
             return Err(Malformed::Reserved);
         }
-        Ok(leaf)
+        Ok(above)
+    }
+
+    /// Whether it is laid as the writer lays it, so that a change made where it lies ([`Changing`]) leaves the
+    /// bytes the writer lays for the cells it then has: every cell one, lying as [`Leaf::whole`] holds them to, and
+    /// its prefix the one the writer is given for its keys, the longest its first and its last share up to what a
+    /// prefix may be. The checksum is not looked at. One look at each cell's lengths, and at the bytes between the
+    /// slots and the cells.
+    #[must_use]
+    pub fn laid(&self) -> bool {
+        let ends = match (self.cell(0), self.len().checked_sub(1).map(|last| self.cell(last))) {
+            (Ok(first), Some(Ok(last))) => Some((first.key.here, last.key.here)),
+            (Err(_), None) => None,
+            _ => return false,
+        };
+        self.lies().is_ok() && prefix_of(self.prefix, ends, Limits::of(self.page.len())) == self.prefix
+    }
+
+    /// How many bytes lie between its slots and its lowest cell, of a leaf whose cells lie as [`Leaf::whole`] holds
+    /// them to: what a cell and its slot may take. One look at each cell's lengths.
+    ///
+    /// # Errors
+    ///
+    /// What [`Leaf::whole`] refuses of where its cells lie.
+    pub fn room(&self) -> Result<usize, Malformed> {
+        Ok(self.lies()? - self.slots_end())
     }
 
     fn slots_end(&self) -> usize {
@@ -418,6 +466,275 @@ impl<'p> Leaf<'p> {
         }
         let cell = Cell { key, value };
         if limits.takes(&cell) { Ok(cell) } else { Err(Malformed::Reserved) }
+    }
+}
+
+/// A leaf laid as the writer lays it ([`Leaf::laid`]), changed where it lies so that it stays so: after each
+/// change its bytes are those [`Writer`] lays for the cells it then has, under the same prefix, but for its header's
+/// stamp and checksum, which [`Changing::finish`] writes. A change asks nothing of any cell but those it moves.
+pub struct Changing<'p> {
+    page: &'p mut [u8],
+    prefix: usize,
+    cells: usize,
+    /// Where the lowest cell begins.
+    low: usize,
+    /// How many bytes of the cells and slots it had its changes have moved.
+    moved: usize,
+}
+
+impl<'p> Changing<'p> {
+    /// `page`, to be changed where it lies, if it is a leaf laid as the writer lays it; or none.
+    #[must_use]
+    pub fn new(page: &'p mut [u8]) -> Option<Changing<'p>> {
+        let leaf = Leaf::open(page).ok()?;
+        if !leaf.laid() {
+            return None;
+        }
+        let (prefix, cells) = (leaf.prefix, leaf.len());
+        let low = leaf.lies().ok()?;
+        Some(Changing { page, prefix, cells, low, moved: 0 })
+    }
+
+    /// The leaf it is now. Its header's count is kept as cells are put and taken out.
+    #[must_use]
+    pub fn leaf(&self) -> Leaf<'_> {
+        Leaf::open(self.page).expect("it was a leaf and is kept one")
+    }
+
+    /// How many cells it has.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.cells
+    }
+
+    /// Whether it has none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cells == 0
+    }
+
+    /// How many bytes are left for cells and their slots.
+    #[must_use]
+    pub fn room(&self) -> usize {
+        self.low - (PREFIX + self.prefix + 2 * self.cells)
+    }
+
+    /// How many bytes of the cells and slots it had its changes have moved: a put the cells after its place and the
+    /// slots from it, a put over the cells after it and the slots after it, a delete the same. What a cell is put is
+    /// written, not moved, and is not among them.
+    #[must_use]
+    pub fn moved(&self) -> usize {
+        self.moved
+    }
+
+    fn slot(&self, nth: usize) -> usize {
+        PREFIX + self.prefix + 2 * nth
+    }
+
+    fn begins(&self, nth: usize) -> usize {
+        usize::from(u16_at(self.page, self.slot(nth)))
+    }
+
+    /// Where the cell before the `nth` begins, which is where the `nth` ends: the end of the page for the first.
+    fn above(&self, nth: usize) -> usize {
+        if nth == 0 { self.page.len() } else { self.begins(nth - 1) }
+    }
+
+    fn set_slot(&mut self, nth: usize, begins: usize) {
+        let at = self.slot(nth);
+        self.page[at..at + 2].copy_from_slice(&(begins as u16).to_le_bytes());
+    }
+
+    fn set_count(&mut self) {
+        self.page[2..4].copy_from_slice(&(self.cells as u16).to_le_bytes());
+    }
+
+    /// What the cell `nth` has of its key here, or `key` for the one at `at` if it is that one.
+    fn key_at<'k>(&'k self, nth: usize, at: usize, key: &'k [u8]) -> &'k [u8] {
+        if nth == at { key } else { self.leaf_cell(nth).key.here }
+    }
+
+    fn leaf_cell(&self, nth: usize) -> Cell<'_> {
+        self.leaf().cell(nth).expect("its cells are cells")
+    }
+
+    /// Whether the cells it would have, the `nth` first and last given by these keys, keep its prefix.
+    fn keeps_the_prefix(&self, ends: Option<(&[u8], &[u8])>) -> bool {
+        prefix_of(self.prefix, ends, Limits::of(self.page.len())) == self.prefix
+    }
+
+    /// Put `cell` where the `nth` is, before the cells from there on: its key is to lie between theirs and those
+    /// before, and to begin with the leaf's prefix, which its part here comes after. That is the caller's to see to.
+    /// The cells after it move down by its length, and their slots after its own.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused::NotACell`] if it is not one a leaf of this page may hold, [`Refused::PrefixChanges`] if the leaf
+    /// would then have another prefix, and [`Refused::Full`] if there is no room. The leaf is then as it was.
+    pub fn put(&mut self, nth: usize, cell: &Cell<'_>) -> Result<(), Refused> {
+        assert!(nth <= self.cells, "a place in the leaf or just after it");
+        if !Limits::of(self.page.len()).takes(cell) {
+            return Err(Refused::NotACell);
+        }
+        let first = if nth == 0 { cell.key.here } else { self.leaf_cell(0).key.here };
+        let last = if nth == self.cells { cell.key.here } else { self.leaf_cell(self.cells - 1).key.here };
+        if !self.keeps_the_prefix(Some((first, last))) {
+            return Err(Refused::PrefixChanges);
+        }
+        if cell.bytes() > self.room() || self.cells == usize::from(u16::MAX) {
+            return Err(Refused::Full);
+        }
+        let (len, above) = (cell.bytes() - 2, self.above(nth));
+        self.moved += (above - self.low) + 2 * (self.cells - nth);
+        self.page.copy_within(self.low..above, self.low - len);
+        lay(self.page, above - len, cell);
+        self.page.copy_within(self.slot(nth)..self.slot(self.cells), self.slot(nth) + 2);
+        self.cells += 1;
+        self.set_slot(nth, above - len);
+        for after in nth + 1..self.cells {
+            let begins = self.begins(after) - len;
+            self.set_slot(after, begins);
+        }
+        self.low -= len;
+        self.set_count();
+        Ok(())
+    }
+
+    /// Put `cell` over the `nth`, whose key it is to have. The cells after it move by the difference of the two.
+    ///
+    /// # Errors
+    ///
+    /// As [`Changing::put`].
+    pub fn put_over(&mut self, nth: usize, cell: &Cell<'_>) -> Result<(), Refused> {
+        assert!(nth < self.cells, "a cell of the leaf");
+        if !Limits::of(self.page.len()).takes(cell) {
+            return Err(Refused::NotACell);
+        }
+        let last = self.cells - 1;
+        let ends = (self.key_at(0, nth, cell.key.here), self.key_at(last, nth, cell.key.here));
+        if !self.keeps_the_prefix(Some(ends)) {
+            return Err(Refused::PrefixChanges);
+        }
+        let (was, len, above) = (self.leaf_cell(nth).bytes() - 2, cell.bytes() - 2, self.above(nth));
+        if len > was && len - was > self.room() {
+            return Err(Refused::Full);
+        }
+        // The cells after it, from the lowest to where it begins, move by the difference.
+        let (from, to) = (self.low, above - was);
+        self.moved += (to - from) + 2 * (self.cells - nth - 1);
+        let low = self.low + was - len;
+        self.page.copy_within(from..to, low);
+        if low > from {
+            self.page[from..low].fill(0);
+        }
+        lay(self.page, above - len, cell);
+        self.set_slot(nth, above - len);
+        for after in nth + 1..self.cells {
+            let begins = self.begins(after) + was - len;
+            self.set_slot(after, begins);
+        }
+        self.low = low;
+        Ok(())
+    }
+
+    /// Take the `nth` out. The cells after it move up by its length, its slot is taken out, and what they leave is
+    /// written to zeros.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused::PrefixChanges`] if the leaf would then have another prefix. It is then as it was.
+    pub fn delete(&mut self, nth: usize) -> Result<(), Refused> {
+        assert!(nth < self.cells, "a cell of the leaf");
+        let ends = match self.cells {
+            1 => None,
+            _ => {
+                let first = self.leaf_cell(usize::from(nth == 0)).key.here;
+                let last = self.leaf_cell(self.cells - 1 - usize::from(nth == self.cells - 1)).key.here;
+                Some((first, last))
+            }
+        };
+        if !self.keeps_the_prefix(ends) {
+            return Err(Refused::PrefixChanges);
+        }
+        let (len, above) = (self.leaf_cell(nth).bytes() - 2, self.above(nth));
+        let begins = above - len;
+        self.moved += (begins - self.low) + 2 * (self.cells - nth - 1);
+        self.page.copy_within(self.low..begins, self.low + len);
+        self.page[self.low..self.low + len].fill(0);
+        self.page.copy_within(self.slot(nth + 1)..self.slot(self.cells), self.slot(nth));
+        self.cells -= 1;
+        let end = self.slot(self.cells);
+        self.page[end..end + 2].fill(0);
+        for after in nth..self.cells {
+            let begins = self.begins(after) + len;
+            self.set_slot(after, begins);
+        }
+        self.low += len;
+        self.set_count();
+        Ok(())
+    }
+
+    /// Say where the `nth` cell's value lies: `rest`, over what the cell has for it now, which is to be a value that
+    /// lies elsewhere. The cell is of one length whatever a spill says, so nothing else of the leaf changes; and its
+    /// flag for a head is `rest`'s.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused::NotACell`] if the cell's value does not lie elsewhere, or `rest` is not one a cell may hold for it.
+    /// The leaf is then as it was.
+    pub fn place_value(&mut self, nth: usize, rest: Spill) -> Result<(), Refused> {
+        assert!(nth < self.cells, "a cell of the leaf");
+        let cell = self.leaf_cell(nth);
+        let limits = Limits::of(self.page.len());
+        if !limits.takes(&Cell { key: cell.key, value: Part { here: &[], rest: Some(rest) } })
+            || cell.value.rest.is_none()
+        {
+            return Err(Refused::NotACell);
+        }
+        let (begins, len) = (self.begins(nth), cell.bytes() - 2);
+        let at = begins + len - Spill::BYTES;
+        rest.write(&mut self.page[at..at + Spill::BYTES]);
+        if rest.head {
+            self.page[begins] |= VALUE_HAS_HEAD;
+        } else {
+            self.page[begins] &= !VALUE_HAS_HEAD;
+        }
+        Ok(())
+    }
+
+    /// Say where the rest of the `nth` cell's key lies: `rest`, over what the cell has for it now, which is to be a key
+    /// that goes on elsewhere. The spill lies right after the bytes of the key the cell holds, and is of one length
+    /// whatever it says, so nothing else of the leaf changes.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused::NotACell`] if the cell's key does not go on elsewhere, or `rest` is not one a cell may hold for it: a
+    /// key's rest has no head, and is not in the file's first page. The leaf is then as it was.
+    pub fn place_key(&mut self, nth: usize, rest: Spill) -> Result<(), Refused> {
+        assert!(nth < self.cells, "a cell of the leaf");
+        let cell = self.leaf_cell(nth);
+        let limits = Limits::of(self.page.len());
+        let here = cell.key.here.len();
+        if cell.key.rest.is_none()
+            || !limits.takes(&Cell { key: Part { here: cell.key.here, rest: Some(rest) }, ..cell })
+        {
+            return Err(Refused::NotACell);
+        }
+        let at = self.begins(nth) + CELL + here;
+        rest.write(&mut self.page[at..at + Spill::BYTES]);
+        Ok(())
+    }
+
+    /// Give the page its header, under `stamp`, and its checksum taken by `sum`, as [`Writer::finish_by`] does.
+    pub fn finish_by(self, stamp: Seq, sum: impl Fn(u32, &[u8]) -> u32) -> u32 {
+        let header = page::Header { kind: Kind::Leaf, entries: self.cells as u16, stamp };
+        header.write(self.page).expect("a leaf holds a header");
+        page::seal_by(self.page, sum).expect("and so can be sealed")
+    }
+
+    /// [`Changing::finish_by`], by the format's sum.
+    pub fn finish(self, stamp: Seq) -> u32 {
+        self.finish_by(stamp, crate::hash::crc32c)
     }
 }
 
