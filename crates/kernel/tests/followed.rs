@@ -577,6 +577,18 @@ fn a_change_said_in_many_pages_of_the_chain_finds_its_pages_in_a_few_rounds() {
 /// each naming the one before, in a commit said to be `pages` pages of chain: whether it was refused, how many pages
 /// it read, and how many extents following looked at. Having the first page's commit, it stops at it (W7).
 fn followed_after(first: &Change<'_>, then: &[Change<'_>], pages: u64) -> (Result<(), Error>, usize, u64) {
+    let (adopted, read, looked, _) = followed_after_doing(first, |_| {}, then, pages);
+    (adopted, read, looked)
+}
+
+/// As [`followed_after`], with `between` done to the database after it adopted the first page and before it follows:
+/// and the database.
+fn followed_after_doing(
+    first: &Change<'_>,
+    between: impl FnOnce(&mut Db<Sim>),
+    then: &[Change<'_>],
+    pages: u64,
+) -> (Result<(), Error>, usize, u64, Db<Sim>) {
     let mut db = Db::create(Sim::new(), PAGE, WHICH).expect("an empty file takes a database");
     let spill = |at: u64, len: u64, bytes: &[u8]| Spill {
         len: len * u64::from(PAGE),
@@ -596,9 +608,54 @@ fn followed_after(first: &Change<'_>, then: &[Change<'_>], pages: u64) -> (Resul
         before = Before { page: PageNumber::new(at).expect("not zero"), checksum, stamp };
         newest = bytes;
     }
+    between(&mut db);
     let (read, looked) = (db.store().file().asked(Call::CopyOut).0, db.followed());
     let adopted = db.adopt_space(spill(3 + then.len() as u64, pages, &newest));
-    (adopted, db.store().file().asked(Call::CopyOut).0 - read, db.followed() - looked)
+    let (read, looked) = (db.store().file().asked(Call::CopyOut).0 - read, db.followed() - looked);
+    (adopted, read, looked, db)
+}
+
+/// What a follower changed of its space since its commit said it, a release of what waited, is set aside: what the
+/// next commit's pages say is held to the space as that commit said it, and done to it.
+#[test]
+fn a_follower_holds_the_next_commit_to_the_space_as_its_own_said_it_whatever_it_changed_since() {
+    let first = Change { end: 10, free_in: &[(5, 1), (8, 1)], waiting_in: &[(0, (6, 1))], ..Change::default() };
+    let at_ten = Change { end: 10, ..Change::default() };
+    // A release joins what waited at (6, 1) to (5, 1), as (5, 2), which no commit has said: what waits under commit 0
+    // is before every commit a database made with nothing holds.
+    let released = |db: &mut Db<Sim>| {
+        let handle = db.hold();
+        db.let_go(handle).expect("it is held");
+        let free: Vec<_> = db.space().told().collect();
+        assert_eq!(free, [(5, 2), (8, 1)], "what waited is released");
+    };
+    let followed = |then: Change<'_>| {
+        let (adopted, _, _, db) = followed_after_doing(&first, released, &[then], 2);
+        (adopted, db.space().told().collect::<Vec<_>>(), db.space().queued().collect::<Vec<_>>())
+    };
+    // (5, 1) was free as the commit said it, and goes: what the release did is undone with it.
+    assert_eq!(followed(Change { free_out: &[(5, 1)], ..at_ten }), (Ok(()), vec![(8, 1)], vec![(0, (6, 1))]));
+    // (7, 2) touches nothing as the commit said it, though it touches (5, 2), which the release made.
+    let after = followed(Change { free_out: &[(8, 1)], free_in: &[(7, 2)], ..at_ten });
+    assert_eq!(after, (Ok(()), vec![(5, 1), (7, 2)], vec![(0, (6, 1))]));
+    // (7, 1) touches (8, 1); and what waited as the commit said it stops waiting, though the release took it.
+    assert_eq!(followed(Change { free_in: &[(7, 1)], ..at_ten }).0, REFUSED, "(7, 1) touches (8, 1)");
+    assert_eq!(
+        followed(Change { waiting_out: &[(0, (6, 1))], free_out: &[(8, 1)], free_in: &[(3, 1)], ..at_ten }).0,
+        Ok(())
+    );
+}
+
+/// What is leased of an extent that a followed commit says came to be free is held out, and given to nothing.
+#[test]
+fn what_is_leased_of_what_a_followed_commit_freed_is_held_out() {
+    let first = Change { end: 10, free_in: &[(5, 1), (8, 1)], ..Change::default() };
+    let leased = |db: &mut Db<Sim>| db.hold_out(&[(2, 2)]).expect("it is held out");
+    let then = Change { end: 10, free_in: &[(1, 3)], ..Change::default() };
+    let (adopted, _, _, db) = followed_after_doing(&first, leased, &[then], 2);
+    assert_eq!(adopted, Ok(()));
+    assert_eq!(db.space().told().collect::<Vec<_>>(), [(1, 3), (5, 1), (8, 1)], "free as a commit says it");
+    assert_eq!(db.space().free().collect::<Vec<_>>(), [(1, 1), (5, 1), (8, 1)], "and given out, the lease held out");
 }
 
 /// What a follower that has a commit's space does to it with the next commit's pages, and each thing it refuses,
