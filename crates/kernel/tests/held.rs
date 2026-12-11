@@ -114,3 +114,67 @@ fn a_snapshot_reads_the_root_where_it_lies_and_finds_each_tree_once() {
     writer.transact(|db| db.drop_tree(b"u").map(|_| ())).expect("it is committed");
     assert_eq!(writer.tree().get(At::Newest, b"u", b"one"), Ok(None));
 }
+
+/// A reader begins with the pages the reader before it kept (R7): a snapshot that reads what the one before read
+/// copies only the commit's root out of the file, which nothing names and is read every time.
+#[test]
+fn a_snapshot_begins_with_the_pages_the_one_before_it_kept() {
+    let machine = Machine::new();
+    let mut writer = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    writer
+        .transact(|db| {
+            for n in 0..ROWS {
+                db.put(b"t", &key(n), &[1; 40])?;
+            }
+            Ok(())
+        })
+        .expect("it is committed");
+    let mut hold = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+    let read = |hold: &mut Hold<Process>| {
+        let mut reader = hold.read().expect("it begins");
+        reader
+            .read(|tree| {
+                assert_eq!(tree.get(At::Newest, b"t", &key(1234))?, Some(vec![1; 40]));
+                Ok(tree.store().pages_read())
+            })
+            .expect("it reads")
+    };
+    let first = read(&mut hold);
+    assert!(first >= 3, "{first} pages for a root, a tree's root and a leaf");
+    let second = read(&mut hold);
+    assert_eq!(
+        second,
+        first + 1,
+        "a snapshot after another read {} pages from the file, not its root alone",
+        second - first
+    );
+    // Two readers at once: the second has no pages left for it, and reads its own; nothing is shared between them.
+    let mut one = hold.read().expect("it begins");
+    let mut other = hold.read().expect("it begins");
+    let get = |tree: &mut hardwood_kernel::tree::Db<_>| tree.get(At::Newest, b"t", &key(1234));
+    assert_eq!(one.read(get), Ok(Some(vec![1; 40])));
+    assert_eq!(other.read(get), Ok(Some(vec![1; 40])));
+}
+
+/// A commit's root is read from the file at every begin, whatever was kept at its number: a number is used again, and
+/// the page kept there is then an earlier commit's root, whole and summed, which nothing but the file tells from the
+/// newest. Commits are made until a root lies at a number an earlier root a reader kept lay at.
+#[test]
+fn a_root_at_a_number_used_again_is_read_from_the_file_and_not_from_what_was_kept() {
+    let machine = Machine::new();
+    let mut writer = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    let mut hold = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+    let mut kept_at = std::collections::BTreeSet::new();
+    let mut again = 0;
+    for n in 0..400u32 {
+        writer.transact(|db| db.put(b"t", b"k", &n.to_le_bytes()).map(|_| ())).expect("it is committed");
+        if n % 8 == 7 {
+            writer.checkpoint().expect("a checkpoint");
+        }
+        let root = writer.tree().root(At::Newest).expect("it is read").expect("there is a tree").child.page;
+        again += u32::from(!kept_at.insert(root));
+        let mut reader = hold.read().expect("it begins");
+        assert_eq!(reader.read(|tree| tree.get(At::Newest, b"t", b"k")), Ok(Some(n.to_le_bytes().to_vec())), "at {n}");
+    }
+    assert!(again > 0, "no root lay at a number an earlier root lay at: the case was not met");
+}

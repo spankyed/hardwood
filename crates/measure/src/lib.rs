@@ -16,7 +16,6 @@ pub mod door;
 pub mod elmdb_v2;
 pub mod heap;
 pub mod layout;
-#[cfg(unix)]
 pub mod lmdb;
 pub mod record;
 pub mod timing;
