@@ -322,6 +322,38 @@ fn a_punch_or_a_cut_to_the_end_is_done_and_one_past_it_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A write within the length an open knows asks the system nothing (hardwood-performance's count: a length asked
+/// before every write, 27 for 24 writes a step). Past it, the length is asked again, and a write within what another
+/// open grew the file to is done; one past what another cut it to, once the length is asked, as the writer asks it
+/// under the lock, is refused.
+#[test]
+fn a_write_within_the_length_an_open_knows_asks_the_system_nothing() {
+    use hardwood_kernel::system::{Fault, File as _};
+    let dir = fresh("known");
+    let mut directory = Directory::open(&dir).expect("there");
+    let mut data = directory.data().expect("it opens");
+    data.grow(1 << 16).expect("it grows");
+    let asked = data.asked();
+    for at in (0..1 << 16).step_by(4096) {
+        assert_eq!(data.write(at, &[7; 4096]), Ok(()));
+    }
+    assert_eq!(data.asked(), asked, "sixteen writes within what it knows");
+    assert_eq!(data.write(1 << 16, &[7; 4096]), Err(Fault::PastTheEnd { at: 1 << 16, len: 4096, file: 1 << 16 }));
+    assert_eq!(data.asked(), asked + 1, "one past it asks once");
+    let mut other = Directory::open(&dir).expect("there").data().expect("it opens");
+    other.grow(1 << 17).expect("it grows");
+    assert_eq!(data.write(1 << 16, &[8; 4096]), Ok(()), "within what the other grew it to");
+    assert_eq!(data.asked(), asked + 2);
+    assert_eq!(data.write(1 << 16, &[9; 4096]), Ok(()));
+    assert_eq!(data.asked(), asked + 2, "and known from then");
+    other.cut(1 << 15).expect("it cuts");
+    assert_eq!(data.len(), 1 << 15, "asked, as the writer asks it under the lock");
+    assert_eq!(data.write(1 << 15, &[7; 4096]), Err(Fault::PastTheEnd { at: 1 << 15, len: 4096, file: 1 << 15 }));
+    assert_eq!(data.len(), 1 << 15, "and nothing written");
+    drop((data, other, directory));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What is not there is answered as nothing, and not as an error: a segment not made, deleting one, another
 /// process's own file, whose lock is then free, and forgetting it.
 #[test]
