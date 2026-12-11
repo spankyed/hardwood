@@ -354,6 +354,55 @@ fn a_write_within_the_length_an_open_knows_asks_the_system_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A copy out of a file no map covers, a journal's segment, asks the system nothing where it reads whole (W12): the
+/// read answers whether the file is long enough. Within what the open knew, and past it into what another open grew
+/// the file to, it reads whole and asks nothing; past what another cut it to, it reads short and is answered past
+/// the end, the length asked then, once. A read of nothing, and one that ends past where the system reads, ask first
+/// as before: the read could not answer them. A build with checks asks first at every copy, the definition, so
+/// there each copy asks once more.
+#[test]
+fn a_copy_that_reads_whole_asks_the_system_nothing() {
+    use hardwood_kernel::system::{Fault, File as _};
+    let check = u64::from(cfg!(debug_assertions));
+    let dir = fresh("copies");
+    let mut directory = Directory::open(&dir).expect("there");
+    let mut made = directory.segment(1, true).expect("it is made").expect("it is there");
+    made.grow(1 << 16).expect("it grows");
+    made.write(0, &[7; 1 << 16]).expect("it is written");
+    let one = directory.segment(1, false).expect("it opens").expect("it is there");
+    let asked = one.asked();
+    let mut page = [0; 4096];
+    for at in (0..1 << 16).step_by(4096) {
+        assert_eq!(one.copy_out(at, &mut page), Ok(()));
+        assert_eq!(page, [7; 4096]);
+    }
+    assert_eq!(one.asked() - asked, 16 * check, "sixteen copies within what it knew");
+    made.grow(1 << 17).expect("it grows");
+    made.write(1 << 16, &[8; 4096]).expect("it is written");
+    let asked = one.asked();
+    assert_eq!(one.copy_out(1 << 16, &mut page), Ok(()), "within what the other grew it to");
+    assert_eq!((page, one.asked() - asked), ([8; 4096], check));
+    made.cut(1 << 15).expect("it cuts");
+    let asked = one.asked();
+    let past = Fault::PastTheEnd { at: 1 << 15, len: 4096, file: 1 << 15 };
+    assert_eq!(one.copy_out(1 << 15, &mut page), Err(past), "past what the other cut it to");
+    assert_eq!(one.asked() - asked, 1 + check, "asked once, for the fault");
+    let across = (1 << 15) - 100;
+    let past = Fault::PastTheEnd { at: across, len: 4096, file: 1 << 15 };
+    assert_eq!(one.copy_out(across, &mut page), Err(past), "across the end");
+    let asked = one.asked();
+    let nothing = Fault::PastTheEnd { at: 1 << 16, len: 0, file: 1 << 15 };
+    assert_eq!(one.copy_out(1 << 16, &mut []), Err(nothing), "nothing, past the end");
+    assert_eq!(one.copy_out(4096, &mut []), Ok(()), "nothing, within");
+    assert_eq!(one.asked() - asked, 2, "each asked first, the read unable to answer it");
+    for at in [i64::MAX as u64 - 100, u64::MAX - 100] {
+        let past = Fault::PastTheEnd { at, len: 4096, file: 1 << 15 };
+        assert_eq!(one.copy_out(at, &mut page), Err(past), "past where the system reads, at {at}");
+    }
+    drop((one, made, directory));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What is not there is answered as nothing, and not as an error: a segment not made, deleting one, another
 /// process's own file, whose lock is then free, and forgetting it.
 #[test]

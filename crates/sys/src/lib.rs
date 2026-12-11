@@ -93,21 +93,6 @@ impl Handle {
         self.asked.load(Ordering::Relaxed)
     }
 
-    /// The bytes at `at` read with `pread`: the length asked first unless the read lies `within` what this open knows.
-    fn read_within(&self, at: u64, into: &mut [u8], within: bool) -> Result<(), Fault> {
-        if !within && let Some(past) = Fault::past_the_end(at, into.len(), system::File::len(self)) {
-            return Err(past);
-        }
-        match os::read_at(&self.file, into, at) {
-            Ok(()) => Ok(()),
-            // Shortened by another process since the length was known: as past the end then.
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                Err(Fault::PastTheEnd { at, len: into.len() as u64, file: system::File::len(self) })
-            }
-            Err(error) => Err(fault(&error)),
-        }
-    }
-
     /// The bytes at `at` read through the map, if it covers them: answered as `pread` answers, but that a read past
     /// the end the system's last page holds reads zeros there, as a map of it does.
     fn mapped(&self, at: u64, into: &mut [u8]) -> Option<Result<(), Fault>> {
@@ -139,28 +124,48 @@ impl system::File for Handle {
         crc32c::crc32c(before, input)
     }
 
-    /// Within what this open knows of the length, read without asking it (W12): a file shortened since answers the
-    /// read short, and is asked then, so the answer is what asking first would have given. Past it, asked first, since
-    /// another open may have grown the file. A build with checks asks first wherever it reads, which is the
-    /// definition, and holds whether that says past the end to what the read answered.
+    /// Read without asking the length (W12): the read answers it. A file as long as the read needs reads whole,
+    /// whatever this open knew of it; one shorter, cut by another process or never so long, reads short, and the
+    /// length is asked then for the fault. So the answer is what asking first would have given. That holds of a read
+    /// of a byte or more that ends where `pread` can reach: a read of nothing reads nothing wherever it is, and one
+    /// past `i64::MAX` is refused by the system as no length is, so both ask first.
+    ///
+    /// A build with checks asks first, which is the definition, and holds what that says, past the end or not, to
+    /// what the read answered. Where the two differ it asks again: a length moved between is another process's cut
+    /// or grow, and nothing is held; a length that did not move is a defect.
     fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
         if let Some(read) = self.mapped(at, into) {
             return read;
         }
-        // What it knows is taken before the check asks, which would make it what the file is now.
-        let within = at.checked_add(into.len() as u64).is_some_and(|end| end <= self.known.load(Ordering::Acquire));
-        let checked = cfg!(debug_assertions).then(|| Fault::past_the_end(at, into.len(), self.len()).is_some());
-        let answer = self.read_within(at, into, within);
-        if let Some(past) = checked
+        let plain = !into.is_empty() && at.checked_add(into.len() as u64).is_some_and(|end| end <= i64::MAX as u64);
+        let first = (cfg!(debug_assertions) || !plain).then(|| system::File::len(self));
+        if let Some(file) = first
+            && !plain
+            && let Some(past) = Fault::past_the_end(at, into.len(), file)
+        {
+            return Err(past);
+        }
+        let answer = match os::read_at(&self.file, into, at) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                Err(Fault::PastTheEnd { at, len: into.len() as u64, file: system::File::len(self) })
+            }
+            Err(error) => Err(fault(&error)),
+        };
+        if let Some(file) = first
             && matches!(answer, Ok(()) | Err(Fault::PastTheEnd { .. }))
         {
-            assert_eq!(
-                past,
-                matches!(answer, Err(Fault::PastTheEnd { .. })),
-                "a copy of {} bytes at {at} answered {answer:?}, where asking first said {}",
-                into.len(),
-                if past { "past the end" } else { "within" },
-            );
+            let past = Fault::past_the_end(at, into.len(), file).is_some();
+            if past != matches!(answer, Err(Fault::PastTheEnd { .. })) {
+                let now = system::File::len(self);
+                assert_ne!(
+                    now,
+                    file,
+                    "a copy of {} bytes at {at} answered {answer:?}, where asking first said {} of a file of {file} bytes",
+                    into.len(),
+                    if past { "past the end" } else { "within" },
+                );
+            }
         }
         answer
     }
