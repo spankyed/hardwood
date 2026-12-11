@@ -263,6 +263,20 @@ fn a_walk_reads_a_leaf_held_and_not_kept_into_the_reader_s_bytes_and_keeps_none(
         assert!(in_parts >= (first - 300) * page, "{in_parts} bytes copied by a walk of {first} pages");
         assert!(in_parts <= (first - 200) * page, "{in_parts} bytes copied: a leaf that is kept is not copied");
     }
+    // A walk stopped in a leaf read so is given no row after, of that leaf or of the next.
+    let stopped = reader
+        .read(|tree| {
+            let before = (tree.store().pages_read(), tree.store().bytes_copied());
+            let from = (std::ops::Bound::Included(key(20_000)), std::ops::Bound::Unbounded);
+            let mut given = 0;
+            tree.scan_with(At::Newest, b"t", &from, false, &mut |_, _| {
+                given += 1;
+                given < 3
+            })?;
+            Ok((given, tree.store().pages_read() - before.0, tree.store().bytes_copied() - before.1))
+        })
+        .expect("it reads");
+    assert_eq!(stopped, (3, 0, page), "rows given, pages read to be kept, bytes copied");
     // A leaf kept before a walk is kept after it.
     let costs = reader
         .read(|tree| {
