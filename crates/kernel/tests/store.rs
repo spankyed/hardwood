@@ -156,6 +156,76 @@ fn a_page_forgotten_leaves_nothing_of_itself_in_the_order_it_was_kept_in() {
     assert_eq!(kept.numbers(), 4);
 }
 
+/// A branch of one entry, whole, that says which page it was made for.
+fn branch(number: u64, stamp: Seq) -> Vec<u8> {
+    let mut bytes = vec![0; PAGE];
+    let mut writer = hardwood_format::branch::Writer::new(&mut bytes, stamp, b"page ", 0).expect("a page has room");
+    let child = hardwood_format::branch::Child {
+        page: self::number(number + 100),
+        checksum: 0,
+        stamp,
+        interval: stamp,
+        count: 1,
+        hash: [0; 16],
+    };
+    writer.push(&hardwood_format::branch::Entry { key: Part::whole(b""), child, summary: &[] }).expect("it has room");
+    writer.finish();
+    bytes
+}
+
+/// Branches and leaves are kept apart, each to its own bound: a branch is pushed out by a branch and never by a
+/// leaf, and a leaf by a leaf and never by a branch. A branch forgotten leaves no number of itself, and neither
+/// does a leaf whose number is used again for a branch.
+#[test]
+fn a_branch_is_kept_until_branches_push_it_out_and_a_leaf_until_leaves_do() {
+    let mut store = made();
+    assert_eq!(store.take(12), Ok(number(1)));
+    let stamp = |page: u64| Seq::new(1, page as u32);
+    for page in 1..=3 {
+        store.write(number(page), &branch(page, stamp(page))).expect("it was given out");
+    }
+    for page in 4..=12 {
+        store.write(number(page), &leaf(page, stamp(page))).expect("it was given out");
+    }
+    let mut kept = Kept::new(2);
+    let copies = |store: &Store<Sim>| store.file().asked(Call::CopyOut).0;
+    let read = |store: &Store<Sim>, kept: &mut Kept, page: u64| {
+        let before = copies(store);
+        store.page(kept, number(page), None).expect("it was written");
+        copies(store) - before
+    };
+    // Two branches, then leaves past the bound: the branches are still kept.
+    assert_eq!([read(&store, &mut kept, 1), read(&store, &mut kept, 2)], [1, 1]);
+    for page in 4..=9 {
+        assert_eq!(read(&store, &mut kept, page), 1);
+    }
+    assert_eq!([read(&store, &mut kept, 1), read(&store, &mut kept, 2)], [0, 0], "no leaf pushed a branch out");
+    assert_eq!([read(&store, &mut kept, 8), read(&store, &mut kept, 9)], [0, 0], "the last two leaves are kept");
+    assert_eq!(read(&store, &mut kept, 7), 1, "and the one before them is not");
+    assert_eq!(kept.numbers(), 4);
+    // A third branch pushes the first out, and no leaf.
+    assert_eq!(read(&store, &mut kept, 3), 1);
+    assert_eq!(read(&store, &mut kept, 1), 1, "the oldest branch went");
+    assert_eq!([read(&store, &mut kept, 9), read(&store, &mut kept, 7)], [0, 0], "no branch pushed a leaf out");
+    assert_eq!(kept.numbers(), 4);
+    // A branch forgotten a thousand times leaves no number of itself.
+    for _ in 0..1_000 {
+        kept.forget(number(1));
+        assert_eq!(read(&store, &mut kept, 1), 1);
+    }
+    assert_eq!(kept.numbers(), 4);
+    // A leaf's number used again for a branch: the page kept is replaced, and its number is a branch's now. Two
+    // leaves after it leave it kept, where a leaf's number would have gone.
+    let (was, is) = (leaf(9, stamp(9)), branch(9, Seq::new(2, 1)));
+    assert_eq!(*store.page(&mut kept, number(9), Some(said(&was))).expect("it is the child"), *was);
+    store.write(number(9), &is).expect("it was given out");
+    assert_eq!(*store.page(&mut kept, number(9), Some(said(&is))).expect("it is the child now"), *is);
+    assert_eq!(kept.numbers(), 3, "the leaf's number went, and the branch's pushed the oldest branch out");
+    assert_eq!([read(&store, &mut kept, 10), read(&store, &mut kept, 11), read(&store, &mut kept, 12)], [1, 1, 1]);
+    assert_eq!(read(&store, &mut kept, 9), 0, "a branch at a number that was a leaf's is kept as a branch");
+    assert_eq!(kept.numbers(), 4);
+}
+
 /// Pages one after another written in one call read as each was written alone, and the call asks the system once. A
 /// run that is not a whole number of pages, or one that is none, is refused, and so is one that reaches a page not
 /// given out, or the file's first: nothing of it is written.
