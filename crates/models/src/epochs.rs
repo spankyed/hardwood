@@ -632,6 +632,7 @@ mod tests {
 
     /// A caller that waits for its number by its own syncs, and nobody else syncs, is answered, an earlier epoch's
     /// number included, and every answer is right.
+    // holds: durable.answered-by-a-sync
     #[test]
     fn a_number_held_is_answered_by_the_callers_own_syncs() {
         let report = waited(&RUN).run();
