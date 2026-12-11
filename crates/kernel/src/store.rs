@@ -173,13 +173,16 @@ impl Table {
         }
         let mask = self.slots.len() - 1;
         let mut at = self.home(number);
-        loop {
+        // No more looks than there are slots: half are free, so a look ends at a free one long before, and a table
+        // that were full would be looked through once and no more.
+        for _ in 0..self.slots.len() {
             match &self.slots[at] {
                 None => return None,
                 Some((kept, _)) if *kept == number => return Some(at),
                 Some(_) => at = (at + 1) & mask,
             }
         }
+        None
     }
 
     #[inline]
@@ -212,10 +215,14 @@ impl Table {
     fn place(&mut self, number: u64, bytes: Rc<[u8]>) {
         let mask = self.slots.len() - 1;
         let mut at = self.home(number);
-        while self.slots[at].is_some() {
+        for _ in 0..self.slots.len() {
+            if self.slots[at].is_none() {
+                self.slots[at] = Some((number, bytes));
+                return;
+            }
             at = (at + 1) & mask;
         }
-        self.slots[at] = Some((number, bytes));
+        debug_assert!(false, "a table with no free slot: {} pages in {} slots", self.len, self.slots.len());
     }
 
     /// Take out what is at `number`, and say what it was.
@@ -227,7 +234,8 @@ impl Table {
         // A slot after the hole is moved back into it unless its own slot lies between the two: then a look for it
         // never comes to the hole.
         let (mut hole, mut next) = (at, (at + 1) & mask);
-        while let Some((kept, _)) = &self.slots[next] {
+        for _ in 0..self.slots.len() {
+            let Some((kept, _)) = &self.slots[next] else { return Some(bytes) };
             let home = self.home(*kept);
             if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
                 self.slots[hole] = self.slots[next].take();
@@ -235,6 +243,7 @@ impl Table {
             }
             next = (next + 1) & mask;
         }
+        debug_assert!(false, "a table with no free slot: {} pages in {} slots", self.len, self.slots.len());
         Some(bytes)
     }
 
