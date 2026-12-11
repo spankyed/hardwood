@@ -71,6 +71,15 @@ whoever writes this up.
   files do: so the trait's own `grow_from` holds what it is handed in a build with checks, and the mutant fails
   `written.rs` too.
 
+- **2026-12-11, the kernel's writer. The sync lock had the writer lock's defect, older than it.** The reviewer
+  made `panics.rs` fail on any panic it did not plant, which it had caught as its own: on master it failed at
+  step 5, the sim refusing a process that asked for the sync lock it already held, after a panic planted in step
+  4's sync. `sync_lock` loaded the durable number once it held the lock and before any guard was made, and a sync
+  without the writer lock looked at what it noted between taking the lock and running under its guard. Both are
+  under the guard now. Each half undone fails the reviewer's test: the guard left unarmed at call 465, a look
+  before the guard at call 466. It is the shape D2c's panic in the mark had, found there by the same test before
+  it was made to fail on panics not its own.
+
 - **2026-12-11, the kernel's writer. The route R12 did not take, still the model's design.** With R12 on master,
   its reader loads the committed number again once its slot holds and reads a tree it kept only where the number is
   still its own, and every other reader reads the root word; so the writer's refused give still counts nothing, and
