@@ -3056,6 +3056,9 @@ impl<S: System> Reader<S> {
 
 impl<S: System> Drop for Reader<S> {
     fn drop(&mut self) {
+        if let Some(db) = self.db.take() {
+            db.leave();
+        }
         self.slots.store(2 * self.at, readers::Slot::Empty.word());
     }
 }

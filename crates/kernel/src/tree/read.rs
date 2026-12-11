@@ -107,17 +107,49 @@ impl<F: File> Db<F> {
         self.load_as(child, level, false)
     }
 
+    /// Note what a page of a commit before names, loaded for the write that is open to change (`changing`): what finding what its
+    /// commit stops using would read the page again for (W6). A page of the write's own is not noted.
+    ///
+    /// A commit changes the catalog as it builds, with the write taken out to be built from: what it loads then is
+    /// noted beside the write, for the same commit to find.
+    fn note(&mut self, changing: bool, child: &Child, parts: Parts) {
+        if !changing {
+            return;
+        }
+        match self.write.as_mut() {
+            Some(write) if write.seq != child.stamp => _ = write.noted.insert(child.page.get(), (*child, parts)),
+            Some(_) => {}
+            None => _ = self.noted_building.insert(child.page.get(), (*child, parts)),
+        }
+    }
+
     /// [`Db::load`], of a node a write is to change: a leaf laid as the writer lays it is held as its page's bytes
     /// (W5), with the rests of its long keys read and each held to its hash, after just what its rows are held to.
     pub(super) fn load_as(&mut self, child: &Child, level: u8, changing: bool) -> Result<Node, Error> {
+        self.load_given(child, level, changing, changing)
+    }
+
+    /// [`Db::load`], of a node the write takes in as rows to change them as a whole: a leaf a cut changes, a root's one
+    /// child that it gives way to, a neighbour read aside to be joined. What it names is noted as for any node a write
+    /// changes (W6), and a leaf is not held as its page's bytes.
+    pub(super) fn load_noted(&mut self, child: &Child, level: u8) -> Result<Node, Error> {
+        self.load_given(child, level, false, true)
+    }
+
+    /// The node a page is: a leaf laid as the writer lays it held as its page's bytes if `laid`, and what it names
+    /// noted for the write if `noted`.
+    fn load_given(&mut self, child: &Child, level: u8, laid: bool, noted: bool) -> Result<Node, Error> {
+        let changing = noted;
         let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
         match (page::Header::read(&bytes)?.kind, level) {
-            (Kind::Leaf, 1) if changing && !self.holds_rows() && Leaf::open(&bytes).is_ok_and(|leaf| leaf.laid()) => {
+            (Kind::Leaf, 1) if laid && !self.holds_rows() && Leaf::open(&bytes).is_ok_and(|leaf| leaf.laid()) => {
                 let leaf = Leaf::open(&bytes)?;
                 let size = self.store.page_size() as u64;
                 let mut rests: BTreeMap<[u8; 16], Bytes> = BTreeMap::new();
+                let mut spills = Vec::new();
                 for nth in 0..leaf.len() {
                     let cell = leaf.cell(nth)?;
+                    spills.extend(cell.key.rest.into_iter().chain(cell.value.rest));
                     if let Some(rest) = cell.value.rest {
                         self.store.holds(rest.page, if rest.head { size } else { rest.len })?;
                     }
@@ -145,18 +177,21 @@ impl<F: File> Db<F> {
                 if let Some(write) = self.write.as_mut().filter(|write| write.seq == child.stamp) {
                     write.loaded.insert(child.page.get(), laid.spills().collect());
                 }
+                self.note(changing, child, (spills, Vec::new()));
                 // What its rows hash to is what its parent says, as the path of rows would sum it from them.
                 Ok(Node::Laid(Laid::one(laid, u128::from_le_bytes(child.hash)), Read::of(child)))
             }
             (Kind::Leaf, 1) => {
                 let leaf = Leaf::open(&bytes)?;
                 #[cfg(test)]
-                if changing && !self.holds_rows() {
+                if laid && !self.holds_rows() {
                     self.changed_as_rows += 1;
                 }
                 let mut rows = Vec::with_capacity(leaf.len());
+                let mut spills = Vec::new();
                 for cell in leaf.cells() {
                     let cell = cell?;
+                    spills.extend(cell.key.rest.into_iter().chain(cell.value.rest));
                     let value = match cell.value.rest {
                         // Asked of the file and not read: a length is what a page says.
                         Some(rest) => {
@@ -182,13 +217,17 @@ impl<F: File> Db<F> {
                     });
                     write.loaded.insert(child.page.get(), there.collect());
                 }
+                self.note(changing, child, (spills, Vec::new()));
                 Ok(Node::Leaf(Rc::new(rows), Read::of(child)))
             }
             (Kind::Branch, 2..) => {
                 let branch = Branch::open(&bytes)?;
                 let mut entries: Vec<(Bytes, Node)> = Vec::with_capacity(branch.len());
+                let (mut spills, mut children) = (Vec::new(), Vec::with_capacity(branch.len()));
                 for entry in branch.entries() {
                     let entry = entry?;
+                    spills.extend(entry.key.rest);
+                    children.push(entry.child);
                     let under = Under::new(entry.child, entry.summary);
                     let separator = self.whole(branch.prefix(), &entry.key)?;
                     // The first is the fence, which a search does not look at; the rest are in order.
@@ -199,6 +238,7 @@ impl<F: File> Db<F> {
                 }
                 self.brought += bytes.len();
                 self.as_rows += 1;
+                self.note(changing, child, (spills, children));
                 Ok(Node::Branch(Rc::new(entries), Read::of(child)))
             }
             (Kind::Leaf, _) | (Kind::Head | Kind::Space, 2..) => Err(Error::NotTheTree(Malformed::NotA(Kind::Branch))),
@@ -1305,6 +1345,9 @@ impl<F: File> Db<F> {
             self.commits.push(Commit { seq: held, catalog: None, height: 0, space: None });
             return Ok(held);
         };
+        // What this reader, or the one before it, kept at the number may be an earlier page: the root is read from
+        // the file, and summed.
+        self.kept.forget(page);
         let bytes = self.store.page(&mut self.kept, page, None)?;
         let seq = page::Header::read(&bytes)?.stamp;
         let checksum = page::checksum_by(&bytes, |before, input| self.store.file().crc32c(before, input))?;
@@ -1334,6 +1377,9 @@ impl<F: File> Db<F> {
             self.commits.push(Commit { seq: held, catalog: None, height: 0, space: None });
             return Ok(held);
         };
+        // What this reader, or the one before it, kept at the number may be an earlier page: the root is read from
+        // the file, and summed.
+        self.kept.forget(page);
         let bytes = self.store.page(&mut self.kept, page, None)?;
         let header = page::Header::read(&bytes)?;
         let seq = header.stamp;
