@@ -1258,7 +1258,8 @@ so. `crates/sys/tests/counted.rs` holds today's figures and is changed to hold t
 flush `Trace::streamed_reply_as_the_app_writes_it` makes, by hand, over 20,000 rows, as many links and 200 texts.
 A flush that does not fold reads the message and puts three keys: a segment of 78 bytes and the two keys of its
 link. **Written before the run:** 8 to 10 pages to the data file and about 400 bytes to the journal. **Read:** 10
-pages and 300 bytes, as written. What was not written and is the finding is what it asks of the allocator, in a
+pages, as written, and 300 bytes where about 400 were written: 183 of them are the three keys and the
+segment, and 117 the record's own. What was not written and is the finding is what it asks of the allocator, in a
 release build:
 
 | A flush | To the data file | To the journal | Pages into rows | Pages copied | Asks | Bytes asked |

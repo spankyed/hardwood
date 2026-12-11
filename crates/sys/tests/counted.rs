@@ -521,8 +521,8 @@ fn edge_keys(from: u64, to: u64) -> [Vec<u8>; 2] {
 /// 20,000 rows, as many links and 200 texts.
 ///
 /// Written before the run, for a flush that does not fold: 8 to 10 pages to the data file, a leaf and its branches
-/// in each of two trees, the catalog and the space kept; about 400 bytes to the journal. Read: 10 pages and 300
-/// bytes, as written. What was not written and is the finding: to write those 40,960 bytes a flush asks the
+/// in each of two trees, the catalog and the space kept; about 400 bytes to the journal. Read: 10 pages, as
+/// written, and 300 bytes where about 400 were. What was not written and is the finding: to write those 40,960 bytes a flush asks the
 /// allocator about 1,500 times for about 500,000 bytes, twelve times what it writes. It turns 5 pages into rows
 /// and copies 9 out of the file. A flush that folds writes 15 or 16 pages and its text and 5,003 bytes to the
 /// journal, and asks about 4,000 times for about a million bytes.
