@@ -109,6 +109,18 @@ whoever writes this up.
   Found reading W5's change of a leaf, where such a row is one no buffer can lay. A put now links only a value
   longer than a cell holds, as `Hold::sealed` already asked, and the rest is refused at the commit as too large
   (`long.rs`, at 4,096- and 8,192-byte pages, each side of where a cell ends).
+- **2026-12-10, the kernel's writer. With long keys, the greedy cut is not monotone in the prefix.** W5 had a
+  buffer that fits a page be one page at the commit. With keys that go on elsewhere it is not: a long key's cell is
+  its prefix-free head and a spill, so a shorter prefix does not lengthen it, while the stored prefix costs bytes.
+  Rows a page holds under the prefix all of them share were cut by `leaf_cuts` where the first of them share a longer
+  one, and the debug check that a buffer is one page fired on a run of `by_rows.rs` with long keys. The commit's cuts
+  decide now: a buffer they make more than one page is written through them, its rests kept where they begin where
+  they began. A buffer with no long key is one page under any cut, as a longer prefix only shortens its cells, so
+  only one with a long key pays for the cuts.
+- **2026-12-10, the kernel's writer. A row no leaf holds: a short value linked.** A value short enough for a cell is
+  linked when no record holds it beside a long key, so a `Value::There` shorter than a cell's limit is a row a
+  buffer cannot lay. Reached by a drawn put in `laid.rs`'s property test, it panicked as "unreachable" in the change;
+  the change goes as rows there, as it did before W5.
 
 - **2026-12-10, the kernel's writer. A check that read the whole journal to say two numbers.** D2's read-only open
   checked, after each read, that its checkpoint was still the newest or the one before, by reading the journal again
@@ -399,6 +411,12 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   one directory: there a link is a node of its own, whose lock nobody holds, so the second opener found the first
   gone, forgot it and recovered under it. No test of hardwood's could have found it: on its systems a link and a
   rename are alike, and the plant that puts the link back stands here. It is elmdb's job that holds it (#318).
+
+- **2026-12-10, the kernel's writer. A stand-in told by its page.** Counting places every page at page 1, and a
+  long key's rest can really lie at page 1 in a small file. A stand-in told by its page was taken for a placed rest,
+  and a count left the rest unwritten: `account.rs` found pages freed and reached. Stand-ins are told by which keys
+  wait (`placing`), never by a page. The same run found the count's list of kept rests was not carried to the write
+  that frees, so a rest kept was freed; the count's plan now carries it.
 
 ## What review changed
 
