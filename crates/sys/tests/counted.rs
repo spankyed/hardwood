@@ -333,12 +333,15 @@ fn key(n: u32) -> Vec<u8> {
     format!("key-{n:08}").into_bytes()
 }
 
-/// A commit asks two files their length, whatever it writes (#380): the data file once as its write opens
+/// A commit asked two files their length, whatever it writes (#380): the data file once as its write opens
 /// (`Store::measure`), and the journal once as its record is appended. No write of it asks, each being within what
 /// its open knows. Where it grows the data file it asked twice more, once by the store that finds no room and once
 /// by the file that grows; since W9 the grow is handed what the store asked, and it asks once more ([`GROW_ASKS`]).
 /// Written before W9's run: two asks a commit, three where it grows, in a release build; and as before in a build
-/// with checks, whose grow asks again to hold what it was handed. None here cuts a file or punches a hole.
+/// with checks, whose grow asks again to hold what it was handed. Since W10 the journal keeps what it knows of a
+/// segment's length and asks only where a record does not fit by it ([`COMMIT_ASKS`]). Written before W10's run:
+/// one ask a commit and two where it grows, in a release build, and in a build with checks two and four, its
+/// journal asking every time to hold the length it keeps. None here cuts a file or punches a hole.
 ///
 /// A copy out of a file asks where no map covers what it reads. A commit's few reads are covered on Linux and
 /// macOS and ask nothing; on Windows they are not, and each asks once: 5 asks a commit where 2 are read elsewhere
@@ -389,7 +392,11 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
         assert!(commit.bytes >= 50 * u64::from(PAGE), "a wide commit {round} wrote little: {wide:#?}");
         assert!(commit.writes <= 4, "a wide commit {round}: {wide:#?}");
         assert_eq!((commit.cuts, commit.punches), (0, 0), "a wide commit {round}: {wide:#?}");
-        assert_eq!(commit.asked - commit.copying, COMMIT_ASKS + GROW_ASKS * commit.grows, "a wide commit {round}: {wide:#?}");
+        assert_eq!(
+            commit.asked - commit.copying,
+            COMMIT_ASKS + GROW_ASKS * commit.grows,
+            "a wide commit {round}: {wide:#?}"
+        );
         assert!(commit.copying <= commit.copies, "a wide commit {round}: {wide:#?}");
         #[cfg(not(windows))]
         assert_eq!(commit.copying, 0, "a wide commit {round}: {wide:#?}");
