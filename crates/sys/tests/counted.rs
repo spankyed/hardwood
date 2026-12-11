@@ -1,0 +1,315 @@
+//! What a commit asks of the real system, counted: a system that hands every call to a [`Directory`] and counts the
+//! writes, the bytes, the syncs, the grows, the cuts and the holes punched, and how many times a file was asked its
+//! length ([`Handle::asked`]). The figures were written before the run that first read them.
+
+#![cfg(any(unix, windows))]
+
+use std::cmp::Ordering;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use hardwood_kernel::commit::Hold;
+use hardwood_kernel::journal::LEAST;
+use hardwood_kernel::system::{Fault, File, How, Lock, System};
+use hardwood_kernel::tree::At;
+use hardwood_sys::{Directory, Handle};
+
+const WHICH: [u8; 16] = *b"a database's own";
+const PAGE: u32 = 4096;
+const ROWS: u32 = 2_000;
+
+/// What has been asked of the system, by every file of one [`Counted`].
+#[derive(Debug, Default)]
+struct Counts {
+    asked: AtomicU64,
+    copying: AtomicU64,
+    copies: AtomicU64,
+    writes: AtomicU64,
+    bytes: AtomicU64,
+    syncs: AtomicU64,
+    grows: AtomicU64,
+    cuts: AtomicU64,
+    punches: AtomicU64,
+}
+
+/// The counts as they stand: asks of the length, those of them a copy made, copies out of a file, writes, bytes written, syncs, grows, cuts, holes punched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Read {
+    asked: u64,
+    /// Of the asks, those a copy out of a file made.
+    copying: u64,
+    copies: u64,
+    writes: u64,
+    bytes: u64,
+    syncs: u64,
+    grows: u64,
+    cuts: u64,
+    punches: u64,
+}
+
+impl Counts {
+    fn read(&self) -> Read {
+        Read {
+            asked: self.asked.load(Relaxed),
+            copying: self.copying.load(Relaxed),
+            copies: self.copies.load(Relaxed),
+            writes: self.writes.load(Relaxed),
+            bytes: self.bytes.load(Relaxed),
+            syncs: self.syncs.load(Relaxed),
+            grows: self.grows.load(Relaxed),
+            cuts: self.cuts.load(Relaxed),
+            punches: self.punches.load(Relaxed),
+        }
+    }
+}
+
+impl Read {
+    fn since(self, before: Read) -> Read {
+        Read {
+            asked: self.asked - before.asked,
+            copying: self.copying - before.copying,
+            copies: self.copies - before.copies,
+            writes: self.writes - before.writes,
+            bytes: self.bytes - before.bytes,
+            syncs: self.syncs - before.syncs,
+            grows: self.grows - before.grows,
+            cuts: self.cuts - before.cuts,
+            punches: self.punches - before.punches,
+        }
+    }
+}
+
+/// A file of a [`Counted`]: every call is its handle's, and what the handle asked the system in it is added up.
+#[derive(Debug)]
+struct Tallied {
+    handle: Handle,
+    counts: Arc<Counts>,
+}
+
+impl Tallied {
+    /// Do `call` on the handle, and add the asks of the length it made.
+    fn asking<T>(&self, call: impl FnOnce(&Handle) -> T) -> T {
+        let before = self.handle.asked();
+        let answer = call(&self.handle);
+        self.counts.asked.fetch_add(self.handle.asked() - before, Relaxed);
+        answer
+    }
+
+    /// Do `call`, which reads the file, and add the asks it made to those of a copy as well.
+    fn copying<T>(&self, call: impl FnOnce(&Handle) -> T) -> T {
+        let before = self.handle.asked();
+        let answer = self.asking(call);
+        self.counts.copying.fetch_add(self.handle.asked() - before, Relaxed);
+        answer
+    }
+
+    fn asking_mut<T>(&mut self, call: impl FnOnce(&mut Handle) -> T) -> T {
+        let before = self.handle.asked();
+        let answer = call(&mut self.handle);
+        self.counts.asked.fetch_add(self.handle.asked() - before, Relaxed);
+        answer
+    }
+}
+
+impl File for Tallied {
+    fn len(&self) -> u64 {
+        self.asking(File::len)
+    }
+
+    fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
+        self.counts.copies.fetch_add(1, Relaxed);
+        self.copying(|handle| handle.copy_out(at, into))
+    }
+
+    fn compare(&self, at: u64, len: usize, with: &[u8]) -> Result<Ordering, Fault> {
+        self.counts.copies.fetch_add(1, Relaxed);
+        self.copying(|handle| handle.compare(at, len, with))
+    }
+
+    fn crc32c(&self, before: u32, input: &[u8]) -> u32 {
+        self.handle.crc32c(before, input)
+    }
+
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Fault> {
+        self.counts.writes.fetch_add(1, Relaxed);
+        self.counts.bytes.fetch_add(bytes.len() as u64, Relaxed);
+        self.asking_mut(|handle| handle.write(at, bytes))
+    }
+
+    fn grow(&mut self, len: u64) -> Result<(), Fault> {
+        self.counts.grows.fetch_add(1, Relaxed);
+        self.asking_mut(|handle| handle.grow(len))
+    }
+
+    fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
+        self.counts.punches.fetch_add(1, Relaxed);
+        self.asking_mut(|handle| handle.punch(at, len))
+    }
+
+    fn cut(&mut self, len: u64) -> Result<(), Fault> {
+        self.counts.cuts.fetch_add(1, Relaxed);
+        self.asking_mut(|handle| handle.cut(len))
+    }
+
+    fn sync(&mut self) -> Result<(), Fault> {
+        self.counts.syncs.fetch_add(1, Relaxed);
+        self.asking_mut(File::sync)
+    }
+
+    fn syncs(&self) -> bool {
+        self.handle.syncs()
+    }
+}
+
+/// A directory whose files count what is asked of them.
+#[derive(Debug)]
+struct Counted {
+    directory: Directory,
+    counts: Arc<Counts>,
+}
+
+impl Counted {
+    fn tallied(&self, handle: Handle) -> Tallied {
+        Tallied { handle, counts: Arc::clone(&self.counts) }
+    }
+}
+
+impl System for Counted {
+    type File = Tallied;
+    type Shared = <Directory as System>::Shared;
+
+    fn data(&mut self) -> Result<Tallied, Fault> {
+        self.directory.data().map(|handle| self.tallied(handle))
+    }
+
+    fn segments(&self) -> Result<Vec<u64>, Fault> {
+        self.directory.segments()
+    }
+
+    fn segment(&mut self, number: u64, make: bool) -> Result<Option<Tallied>, Fault> {
+        Ok(self.directory.segment(number, make)?.map(|handle| self.tallied(handle)))
+    }
+
+    fn delete_segment(&mut self, number: u64) -> Result<(), Fault> {
+        self.directory.delete_segment(number)
+    }
+
+    fn sync_directory(&mut self) -> Result<(), Fault> {
+        self.directory.sync_directory()
+    }
+
+    fn shared(&mut self, words: usize) -> Result<Self::Shared, Fault> {
+        self.directory.shared(words)
+    }
+
+    fn slots(&mut self, of: u64, block: u32, words: usize) -> Result<Option<Self::Shared>, Fault> {
+        self.directory.slots(of, block, words)
+    }
+
+    fn me(&self) -> u64 {
+        self.directory.me()
+    }
+
+    fn others(&self) -> Result<Vec<u64>, Fault> {
+        self.directory.others()
+    }
+
+    fn forget(&mut self, other: u64) -> Result<(), Fault> {
+        self.directory.forget(other)
+    }
+
+    fn lock(&mut self, which: Lock, how: How, wait: bool) -> Result<bool, Fault> {
+        self.directory.lock(which, how, wait)
+    }
+
+    fn unlock(&mut self, which: Lock) -> Result<(), Fault> {
+        self.directory.unlock(which)
+    }
+
+    fn wait(&self, word: usize, while_it_holds: u64, at_most: u64) -> Result<(), Fault> {
+        self.directory.wait(word, while_it_holds, at_most)
+    }
+
+    fn wake(&self, word: usize) -> Result<(), Fault> {
+        self.directory.wake(word)
+    }
+
+    fn now(&self) -> u64 {
+        self.directory.now()
+    }
+}
+
+fn fresh(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("hardwood-sys-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn key(n: u32) -> Vec<u8> {
+    format!("key-{n:08}").into_bytes()
+}
+
+/// A commit asks two files their length, whatever it writes (#380): the data file once as its write opens
+/// (`Store::measure`), and the journal once as its record is appended. No write of it asks, each being within what
+/// its open knows. Where it grows the data file it asks twice more, once by the store that finds no room and once
+/// by the file that grows. None here cuts a file or punches a hole.
+///
+/// A copy out of a file asks where no map covers what it reads. A commit's few reads are covered on Linux and
+/// macOS and ask nothing; on Windows they are not, and each asks once: 5 asks a commit where 2 are read elsewhere
+/// (run 48786777224). So the asks a copy made are counted apart: none where the map covers, and no more than one a
+/// copy anywhere.
+///
+/// Written before the run, for a commit that changes one row of a tree of 2,000: no ask; no grow, cut or punch; one
+/// write to the journal; and the data file's changed pages, the row's leaf, its tree's root, the catalog's leaf and
+/// one page of the space kept, in four writes or fewer of 16 KiB together; no sync, in a directory opened without
+/// one. Read: two asks, the two above, which the figure had left out; two or three writes of 16,574 bytes, four
+/// pages and a record of 190; the rest as written.
+///
+/// And a commit that changes every fifth row asks the same two. Written before the run: ten writes or more. Read:
+/// three or four, of 288,032 bytes: 70 pages that lie one after another go out in one.
+#[test]
+fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_it_writes() {
+    let dir = fresh("counted");
+    let counts = Arc::new(Counts::default());
+    let directory = Directory::open(&dir).expect("it is there").without_sync();
+    let system = Counted { directory, counts: Arc::clone(&counts) };
+    let mut hold = Hold::make(system, PAGE, WHICH, LEAST, 1).expect("it is made");
+    hold.transact(|db| (0..ROWS).try_for_each(|n| db.put(b"t", &key(n), &[7; 100]).map(|_| ()))).expect("it loads");
+    let mut each = Vec::new();
+    for round in 0..6u8 {
+        let before = counts.read();
+        hold.transact(|db| db.put(b"t", &key(1_000), &[round; 100]).map(|_| ())).expect("it is committed");
+        each.push(counts.read().since(before));
+    }
+    assert_eq!(hold.tree().get(At::Newest, b"t", &key(1_000)), Ok(Some(vec![5; 100])));
+    for (round, commit) in each.iter().enumerate() {
+        assert_eq!((commit.cuts, commit.punches), (0, 0), "commit {round}: {each:#?}");
+        assert_eq!(commit.asked - commit.copying, 2 + 2 * commit.grows, "commit {round}: {each:#?}");
+        assert!(commit.copying <= commit.copies, "commit {round}: {each:#?}");
+        #[cfg(not(windows))]
+        assert_eq!(commit.copying, 0, "commit {round}: {each:#?}");
+        assert_eq!(commit.syncs, 0, "commit {round}: {each:#?}");
+        assert!((2..=3).contains(&commit.writes), "commit {round}: {each:#?}");
+        assert_eq!(commit.bytes, 4 * u64::from(PAGE) + 190, "commit {round}: {each:#?}");
+    }
+    let mut wide = Vec::new();
+    for round in 0..3u8 {
+        let before = counts.read();
+        hold.transact(|db| (0..ROWS).step_by(5).try_for_each(|n| db.put(b"t", &key(n), &[round; 100]).map(|_| ())))
+            .expect("it is committed");
+        wide.push(counts.read().since(before));
+    }
+    for (round, commit) in wide.iter().enumerate() {
+        assert!(commit.bytes >= 50 * u64::from(PAGE), "a wide commit {round} wrote little: {wide:#?}");
+        assert!(commit.writes <= 4, "a wide commit {round}: {wide:#?}");
+        assert_eq!((commit.cuts, commit.punches), (0, 0), "a wide commit {round}: {wide:#?}");
+        assert_eq!(commit.asked - commit.copying, 2 + 2 * commit.grows, "a wide commit {round}: {wide:#?}");
+        assert!(commit.copying <= commit.copies, "a wide commit {round}: {wide:#?}");
+        #[cfg(not(windows))]
+        assert_eq!(commit.copying, 0, "a wide commit {round}: {wide:#?}");
+    }
+    let grown: u64 = each.iter().chain(&wide).map(|commit| commit.grows).sum();
+    assert!(grown > 0, "no commit grew the file: the asks of a grow were not met");
+    let _ = std::fs::remove_dir_all(&dir);
+}

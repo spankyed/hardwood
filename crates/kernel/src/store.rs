@@ -183,6 +183,12 @@ impl Kept {
         Kept { pages: BTreeMap::new(), order: VecDeque::new(), above: VecDeque::new(), keeps, above_keeps: keeps }
     }
 
+    /// Whether a page is kept at `number`: the page that was read there, which may have been used again since.
+    #[must_use]
+    pub fn has(&self, number: PageNumber) -> bool {
+        self.pages.contains_key(&number.get())
+    }
+
     /// Keep the page at `number` no longer: what is read at it next is read from the file. It is for a page read
     /// with no parent to say what it is, a commit's root, where what was kept may be an earlier page at the number.
     ///
@@ -258,6 +264,8 @@ pub struct Store<F: File> {
     poisoned: AtomicBool,
     /// How many pages have been copied out of the file: a read that found the page kept in memory is not one.
     read: AtomicU64,
+    /// How many bytes have been copied out of the file, in whole pages and in parts of them.
+    bytes: AtomicU64,
     /// How many pages have been held to their structure: a read that found it held already is not one.
     held: AtomicU64,
     /// Whether the store is kept quiet: [`Store::quiet`].
@@ -392,6 +400,7 @@ impl<F: File> Store<F> {
             reading: false,
             poisoned: AtomicBool::new(false),
             read: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
             held: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             quiet: Arc::new(AtomicBool::new(false)),
@@ -561,6 +570,42 @@ impl<F: File> Store<F> {
         Ok(carried == checksum && header.stamp == stamp)
     }
 
+    /// Whether `head`, the bytes a page begins with, are those of the page `expected` says: its header carries the
+    /// checksum and the stamp its parent has for it.
+    #[must_use]
+    pub fn begins_as(head: &[u8], expected: Expected) -> bool {
+        Store::<F>::is_the_child(head, expected) == Ok(true)
+    }
+
+    /// Bytes of the page at `page`, from `from` bytes into it and as many as `into` is long, copied out of the
+    /// file: a part of a page, for a read that looks at parts of one and does not copy it whole (R13). Nothing is
+    /// summed, believed or kept, and the bytes are held to nothing: it is for a page whose structure is held
+    /// ([`Store::structure_held`]) and whose header, read this way first, is still the child's
+    /// ([`Store::begins_as`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchPage`]; [`Error::System`]; and [`Error::Damaged`] where a reading store finds the file no
+    /// longer holds the page.
+    ///
+    /// # Panics
+    ///
+    /// If the part does not lie within a page.
+    pub fn part(&self, page: PageNumber, from: usize, into: &mut [u8]) -> Result<(), Error> {
+        self.live()?;
+        let at = self.within(page, 1)?;
+        assert!(from + into.len() <= self.page_size(), "{} bytes from {from} are past a page", into.len());
+        self.asks()?;
+        match self.file.copy_out(at + from as u64, into) {
+            Err(Fault::PastTheEnd { .. }) if self.reading => {
+                return self.damaged(Error::Damaged { page, why: Malformed::OutOfPage });
+            }
+            copied => copied?,
+        }
+        self.bytes.fetch_add(into.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// The bytes of a page, held to what its parent says of it if `expected` is given. `kept` is the reader's
     /// own: the page is taken from it if it is there and is the child, and put into it if it was read. A page read
     /// from the file is summed unless `expected` is what was summed whole there before.
@@ -595,6 +640,7 @@ impl<F: File> Store<F> {
             copied => copied?,
         }
         self.read.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         if expected.is_none_or(|expected| self.belief(number) != expected) {
             if let Err(why) = page::check_by(&bytes, |before, input| self.file.crc32c(before, input)) {
                 return self.damaged(Error::Damaged { page, why });
@@ -619,6 +665,13 @@ impl<F: File> Store<F> {
     #[must_use]
     pub fn pages_read(&self) -> u64 {
         self.read.load(Ordering::Relaxed)
+    }
+
+    /// How many bytes have been copied out of the file since the store was opened, in whole pages
+    /// ([`Store::page`]) and in parts of them ([`Store::part`]): what a read brings into memory to answer.
+    #[must_use]
+    pub fn bytes_copied(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
     }
 
     /// How many times a page has been held to its structure since the store was opened

@@ -581,6 +581,92 @@ fn a_scan_that_stops_early_recorded_only_what_it_passed_over() {
     assert!(read.meets(&put(b"h")), "{read:?}");
 }
 
+/// A scan its closure stops recorded what it passed over, up to the key it was stopped at; one it does not stop
+/// recorded its whole range; and a value given to a closure recorded its key, found or not, the closure called for
+/// one that is there and not for one that is not.
+#[test]
+fn a_scan_a_closure_stops_recorded_up_to_the_key_it_stopped_at() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    db.begin().expect("no write is open");
+    for key in [b"a", b"c", b"e", b"g"] {
+        db.put(b"t", key, key).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    let put = |key: &[u8]| {
+        let mut dirtied = Ranges::new();
+        dirtied.key(b"t", key);
+        dirtied
+    };
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    for (backward, second, among, past) in [(false, b"c", b"b", b"d"), (true, b"e", b"f", b"d")] {
+        db.track();
+        let mut given = Vec::new();
+        db.scan_with(At::Newest, b"t", &all, backward, &mut |key, value| {
+            assert_eq!(key, value);
+            given.push(key.to_vec());
+            key != second
+        })
+        .expect("it is scanned");
+        assert_eq!(given.len(), 2, "backward {backward}: given {given:?}, and none after it stopped");
+        let read = db.tracked().expect("tracked");
+        assert!(read.meets(&put(among)), "backward {backward}: a key among what it read");
+        assert!(read.meets(&put(second)), "backward {backward}: the key it stopped at");
+        assert!(!read.meets(&put(past)), "backward {backward}: a key past the one it stopped at, {read:?}");
+        // Not stopped, it read the whole range.
+        db.track();
+        db.scan_with(At::Newest, b"t", &all, backward, &mut |_, _| true).expect("it is scanned");
+        let read = db.tracked().expect("tracked");
+        assert!(read.meets(&put(b"h")) && read.meets(&put(b"0")), "backward {backward}: {read:?}");
+    }
+    for (key, there) in [(b"c", true), (b"d", false)] {
+        db.track();
+        let mut called = 0;
+        let got = db.get_with(At::Newest, b"t", key, |value| {
+            called += 1;
+            value.to_vec()
+        });
+        assert_eq!((got, called), (Ok(there.then(|| key.to_vec())), u8::from(there)));
+        let read = db.tracked().expect("tracked");
+        assert!(read.meets(&put(key)) && !read.meets(&put(b"e")), "{read:?}");
+    }
+}
+
+/// Keys asked for together recorded each key asked for, there or not, and no key between them; and keys refused for
+/// their order recorded no key.
+#[test]
+fn keys_asked_for_together_recorded_each_key_and_none_between() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    db.begin().expect("no write is open");
+    for key in [b"a", b"c", b"e", b"g"] {
+        db.put(b"t", key, key).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    let put = |key: &[u8]| {
+        let mut dirtied = Ranges::new();
+        dirtied.key(b"t", key);
+        dirtied
+    };
+    db.track();
+    let mut answers = Vec::new();
+    db.get_many_with(At::Newest, b"t", &[b"a", b"d", b"g"], &mut |nth, value| {
+        answers.push((nth, value.map(<[u8]>::to_vec)));
+    })
+    .expect("they are got");
+    assert_eq!(answers, [(0, Some(b"a".to_vec())), (1, None), (2, Some(b"g".to_vec()))]);
+    let read = db.tracked().expect("tracked");
+    for key in [b"a", b"d", b"g"] {
+        assert!(read.meets(&put(key)), "a key asked for, {read:?}");
+    }
+    for key in [b"b", b"c", b"e", b"h"] {
+        assert!(!read.meets(&put(key)), "a key not asked for, {read:?}");
+    }
+    db.track();
+    let refused = db.get_many_with(At::Newest, b"t", &[b"g", b"a"], &mut |nth, _| panic!("key {nth} answered"));
+    assert_eq!(refused, Err(Error::OutOfOrder));
+    let read = db.tracked().expect("tracked");
+    assert!(!read.meets(&put(b"a")) && !read.meets(&put(b"g")), "{read:?}");
+}
+
 /// A range that ends at a key, or begins at it, has changed when that key alone changed: wherever the key lies
 /// among the branches, the first of a leaf and so a separator included. One that ends just before it may not have.
 #[test]
