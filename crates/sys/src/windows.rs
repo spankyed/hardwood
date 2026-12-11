@@ -276,11 +276,18 @@ pub(crate) fn unmap(at: *mut c_void, _: usize) {
     unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at }) };
 }
 
+/// How long a wait sleeps at most, in milliseconds, whatever it was given: it comes back after a while whatever
+/// happens, since a wake can be lost and the numbers are the truth.
+const A_WHILE: u64 = 100;
+
 /// Milliseconds since the system started, rounded down, never set back, and counting while it is suspended: a wait
 /// for a commit given a time that spans a suspend answers none as soon as the machine wakes past its time. The
 /// interrupt time, read precisely, in hundreds of nanoseconds: the tick count is the same clock read at the timer's
 /// interrupt, up to a tick of about 15.6 ms behind, so that a wait read from it ran out up to a tick before its time
 /// (`a_wait_past_the_system_s_tenth_of_a_second_answers_none_no_sooner_than_it_was_told`, on the CI's Windows).
+/// Both count from the system's start and count while it is suspended, so a process that reads the tick count, of an
+/// older build, and one that reads this, on one lock file, agree to within a tick: a lease is read across processes
+/// that may not be of one build.
 pub(crate) fn now() -> u64 {
     let mut hundreds = 0;
     // SAFETY: the call writes the count to the one `u64` it is given, which lives for the call.
@@ -378,7 +385,7 @@ impl Waker {
         }
         // A wait comes back after a while whatever happens, since a wake can be lost: the numbers are the truth.
         // SAFETY: the handle is open until `self` drops.
-        unsafe { WaitForSingleObject(event, at_most.min(100) as u32) };
+        unsafe { WaitForSingleObject(event, at_most.min(A_WHILE) as u32) };
         Ok(())
     }
 

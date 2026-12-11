@@ -4,7 +4,7 @@
 mod between;
 mod chain;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use hardwood_format::journal::Kind;
@@ -19,6 +19,35 @@ use hardwood_sim::schedule::{self, Deaths, Ended, Part};
 
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
+
+thread_local! {
+    /// How many times another process ran between a process's calls, in the test this thread runs.
+    static RAN: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Whether neither the writer lock nor the sync lock is held: another process run between a process's calls runs
+/// only then, since what it would wait for the paused one to let go of, nothing would. Each time it is, it is counted.
+fn free(other: &mut Hold<Process>) -> bool {
+    let free = [Lock::Writer, Lock::Sync].into_iter().all(|which| {
+        let taken = other.system().lock(which, How::Exclusive, false).expect("it is asked");
+        if taken {
+            other.system().unlock(which).expect("it is let go");
+        }
+        taken
+    });
+    if free {
+        RAN.set(RAN.get() + 1);
+    }
+    free
+}
+
+/// That another process ran between calls in the test this thread runs, said and asserted: that a lock was held at
+/// every call would leave the test asking nothing, unseen.
+fn ran_between(test: &str) {
+    let ran = RAN.take();
+    eprintln!("hidden: {test}: another process ran between calls {ran} times");
+    assert!(ran > 0, "{test}: another process ran at no call");
+}
 
 fn put(hold: &mut Hold<Process>, n: u8, with: u8) -> Seq {
     hold.transact(|db| db.put(b"t", &[n], &[with; 900]).map(|_| ())).expect("it is committed").0
@@ -171,7 +200,7 @@ fn checkpoints_never_published_hide_none_that_were() {
 /// expired one does from there publishes no checkpoint: nothing has held its pages since.
 #[test]
 fn a_process_a_recovery_expired_publishes_no_checkpoint() {
-    let (mut expired, mut whole) = (0, 0);
+    let (mut expired, mut whole, mut after) = (0, 0, 0);
     for call in 0.. {
         let machine = Machine::new();
         machine.sync_as(Syncing::AsLinux);
@@ -194,10 +223,9 @@ fn a_process_a_recovery_expired_publishes_no_checkpoint() {
             call,
             move || {
                 let mut by = by.borrow_mut();
-                if !by.system().lock(Lock::Writer, How::Exclusive, false).expect("it is asked") {
+                if !free(&mut by) {
                     return;
                 }
-                by.system().unlock(Lock::Writer).expect("it is let go");
                 let segment = by.journal().tail().segment;
                 on.refuse_next_sync(Name::Segment(segment));
                 if by.transact(|db| db.put(b"t", &[50], b"more").map(|_| ())).is_err() || by.sync().is_ok() {
@@ -209,10 +237,23 @@ fn a_process_a_recovery_expired_publishes_no_checkpoint() {
             || answered = Some(hold.checkpoint()),
         );
         if let Some(stood) = *stood.borrow() {
-            assert!(matches!(answered, Some(Err(Error::Expired | Error::Poisoned))), "call {call}: {answered:?}");
+            // A recovery made at a call after the checkpoint was published, the wake as its writer lock is let go,
+            // found it published: it was not the expired one's.
+            match answered {
+                Some(Ok(Some(seq))) => {
+                    assert_eq!(stood.0, seq, "call {call}: published after the recovery");
+                    after += 1;
+                }
+                _ => {
+                    assert!(
+                        matches!(answered, Some(Err(Error::Expired | Error::Poisoned))),
+                        "call {call}: {answered:?}"
+                    );
+                    expired += 1;
+                }
+            }
             let now = other.borrow().lock_file().checkpoints();
             assert_eq!(now, stood, "call {call}: answered {answered:?}");
-            expired += 1;
         }
         whole += u32::from(matches!(answered, Some(Ok(Some(_)))));
         if !more {
@@ -220,6 +261,8 @@ fn a_process_a_recovery_expired_publishes_no_checkpoint() {
         }
     }
     assert!(expired > 10 && whole > 0, "{expired} expired, {whole} whole");
+    eprintln!("hidden: {expired} checkpoints expired by a recovery, {after} recovered after it was published");
+    ran_between("a_process_a_recovery_expired_publishes_no_checkpoint");
 }
 
 /// The journal's records that are no commit's: each checkpoint's commit, and what each epoch stands on.
@@ -394,10 +437,9 @@ fn a_checkpoint_an_epoch_was_begun_across_is_not_published() {
             me,
             call,
             move || {
-                if !other.system().lock(Lock::Writer, How::Exclusive, false).expect("it is asked") {
+                if !free(&mut other) {
                     return;
                 }
-                other.system().unlock(Lock::Writer).expect("it is let go");
                 let ended = other.lock_file().committed();
                 other.begin_epoch(2, Some((ended.epoch(), ended.place()))).expect("it is begun");
             },
@@ -418,6 +460,7 @@ fn a_checkpoint_an_epoch_was_begun_across_is_not_published() {
         }
     }
     assert!(refused > 0 && published > 0, "{refused} refused, {published} published");
+    ran_between("a_checkpoint_an_epoch_was_begun_across_is_not_published");
 }
 
 /// A checkpoint whose record was refused its sync has its pages written over, all but what was stamped since the one
@@ -603,8 +646,7 @@ fn a_checkpoint_whose_commit_is_trimmed_is_none() {
             me,
             call,
             move || {
-                if other.system().lock(Lock::Writer, How::Exclusive, false).expect("it is asked") {
-                    other.system().unlock(Lock::Writer).expect("it is let go");
+                if free(&mut other) {
                     past_the_first_segment(&on, &mut other);
                 }
             },
@@ -632,6 +674,7 @@ fn a_checkpoint_whose_commit_is_trimmed_is_none() {
         none += 1;
     }
     assert!(none > 3, "{none}");
+    ran_between("a_checkpoint_whose_commit_is_trimmed_is_none");
 }
 
 /// What an open replays after the newest is laid out in what the one before it does not hold: both are whole after.
@@ -705,10 +748,9 @@ fn a_checkpoint_a_newer_is_published_across_is_not_published() {
             me,
             call,
             move || {
-                if !other.system().lock(Lock::Writer, How::Exclusive, false).expect("it is asked") {
+                if !free(&mut other) {
                     return;
                 }
-                other.system().unlock(Lock::Writer).expect("it is let go");
                 put(&mut other, 20, 2);
                 other.checkpoint().expect("a checkpoint").expect("there is something newer");
                 *noted.borrow_mut() = Some(other.lock_file().checkpoints());
@@ -731,6 +773,7 @@ fn a_checkpoint_a_newer_is_published_across_is_not_published() {
         }
     }
     assert!(newer > 10 && own > 0, "{newer} newer, {own} its own");
+    ran_between("a_checkpoint_a_newer_is_published_across_is_not_published");
 }
 
 /// The first checkpoint there is, with commits made between any two of its calls, and with another's that notes a newer
@@ -756,10 +799,9 @@ fn the_first_checkpoint_s_pages_are_held_as_it_is_taken() {
                 me,
                 call,
                 move || {
-                    if !other.system().lock(Lock::Writer, How::Exclusive, false).expect("it is asked") {
+                    if !free(&mut other) {
                         return;
                     }
-                    other.system().unlock(Lock::Writer).expect("it is let go");
                     if another {
                         put(&mut other, 0, 2);
                         other.sync().expect("it is synced");
@@ -796,6 +838,7 @@ fn the_first_checkpoint_s_pages_are_held_as_it_is_taken() {
         }
         assert!(across > 3, "another {another}: {across}");
     }
+    ran_between("the_first_checkpoint_s_pages_are_held_as_it_is_taken");
 }
 
 /// A checkpointer dies before it publishes, and the next is the first published: an open does not take the other, which

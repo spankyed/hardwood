@@ -469,6 +469,10 @@ pub enum Lock {
     Writer,
     /// The recovery lock: held by an opener while it asks whether anyone is there, and while it recovers.
     Recovery,
+    /// The sync lock: held by the one process that syncs the journal, or a checkpoint's data file, at a time. It is
+    /// only ever tried, without waiting, and it is taken under the writer lock or with none, never before it
+    /// (`docs/design.md`, Group sync).
+    Sync,
     /// This process's own lock, which it holds exclusively for as long as it has the database open.
     Own,
     /// The own lock of the process of this number. It is only ever tried, shared and without waiting, to ask

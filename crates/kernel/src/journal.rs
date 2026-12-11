@@ -221,6 +221,8 @@ pub struct Journal<F: File> {
     zeroed: BTreeSet<u64>,
     /// Where a record is put together before it is written.
     buffer: Vec<u8>,
+    /// How many bytes its readings have copied out of its segments.
+    copied: u64,
 }
 
 /// Opened after every commit there could be: a descriptor that vouches for nothing.
@@ -413,6 +415,7 @@ impl<F: File> Journal<F> {
             furthest: Place::head(0),
             zeroed: BTreeSet::new(),
             buffer: vec![0; Record::MOST],
+            copied: 0,
         }
     }
 
@@ -439,6 +442,19 @@ impl<F: File> Journal<F> {
     #[must_use]
     pub fn chain(&self) -> Option<Hash128> {
         self.chain
+    }
+
+    /// How many bytes its readings have copied out of its segments.
+    #[must_use]
+    pub fn copied(&self) -> u64 {
+        self.copied
+    }
+
+    /// Whether this process has a descriptor of a segment: one it read, made or opened. A segment a seal names that it
+    /// has none of and that is not there was deleted, since a seal names one made ready before it is appended.
+    #[must_use]
+    pub fn holds(&self, number: u64) -> bool {
+        matches!(self.segments.get(&number), Some(Some(_)))
     }
 
     /// Put the tail where it is: where a reading ended, or where another process left it.
@@ -640,6 +656,12 @@ impl<F: File> Journal<F> {
         Ok(())
     }
 
+    /// Whether this process zeroed what it has not synced since: what [`Journal::sync_zeros`] syncs.
+    #[must_use]
+    pub fn has_zeros_unsynced(&self) -> bool {
+        !self.zeroed.is_empty()
+    }
+
     /// Put on the medium what this process zeroed and has not synced since: as it closes, so that a clean close
     /// leaves zeros past the tail whatever comes after it.
     ///
@@ -827,7 +849,10 @@ impl<F: File> Reading<'_, F> {
         let file = journal.segments.get(&segment).and_then(Option::as_ref).expect("it was just opened");
         let mut head = [0; 4];
         let len = match file.copy_out(at, &mut head) {
-            Ok(()) => u32::from_le_bytes(head) as usize,
+            Ok(()) => {
+                journal.copied += head.len() as u64;
+                u32::from_le_bytes(head) as usize
+            }
             Err(Fault::PastTheEnd { .. }) => return Ok(None),
             Err(fault) => return Err(Error::System(fault)),
         };
@@ -835,7 +860,7 @@ impl<F: File> Reading<'_, F> {
             return Ok(None);
         }
         match file.copy_out(at, &mut journal.buffer[..len]) {
-            Ok(()) => {}
+            Ok(()) => journal.copied += len as u64,
             Err(Fault::PastTheEnd { .. }) => return Ok(None),
             Err(fault) => return Err(Error::System(fault)),
         }

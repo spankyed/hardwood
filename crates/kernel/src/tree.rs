@@ -824,6 +824,9 @@ pub struct Db<F: File> {
     /// How many pages its builds have written, and in how many runs: [`Db::runs_written`].
     #[cfg(debug_assertions)]
     runs_written: (u64, u64),
+    /// Of what its commits have written, the chain's: [`Db::chain_written`].
+    #[cfg(debug_assertions)]
+    chain_written: (u64, u64, u64, u64),
 }
 
 /// What a build with debug assertions held the count of each commit's pages from its cuts to: the count of every
@@ -1163,6 +1166,8 @@ impl<F: File> Db<F> {
             by_page: false,
             #[cfg(debug_assertions)]
             runs_written: (0, 0),
+            #[cfg(debug_assertions)]
+            chain_written: (0, 0, 0, 0),
         }
     }
 
@@ -1211,6 +1216,16 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn catalog_searches(&self) -> u64 {
         self.searched
+    }
+
+    /// Of what [`Db::runs_written`] counts, the space chain's, since it was made or opened: the commits that wrote a
+    /// chain, those of them whose chain lay whole from the page past the last the commit wrote on (W3b), the
+    /// chain's pages, and the runs they added to the commit's own, which are the calls the chain cost.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn chain_written(&self) -> (u64, u64, u64, u64) {
+        self.chain_written
     }
 
     /// Keep no more than `keeps` pages in memory from now on, for a check that wants what is kept to run short. What
