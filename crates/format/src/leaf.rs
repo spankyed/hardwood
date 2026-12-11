@@ -1174,7 +1174,11 @@ mod tests {
                             assert_eq!(why, here, "byte {at} as {byte}, cell {nth}");
                             refused += 1;
                         }
-                        (Err(_), Ok(None)) => refused_whole += 1,
+                        // Refused whole for what lies past the five bytes it begins with: those were held here.
+                        (Err(why), Ok(None)) => {
+                            assert_ne!(why, Malformed::OverLimit, "byte {at} as {byte}, cell {nth}");
+                            refused_whole += 1;
+                        }
                         (cell, here) => {
                             panic!("byte {at} as {byte}, cell {nth}: {cell:?} whole, {here:?} of what it has here")
                         }
