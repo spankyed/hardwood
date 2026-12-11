@@ -1452,6 +1452,15 @@ And by the function the time is in, whatever called it:
     Written: under 1.5 ms.
   - **W21. A page's bytes moved: 2.4 ms against LMDB's 0.7.** `with_placed` copies the page it writes, and a
     load copies it out of the map. Written: under 1.5 ms.
+    **Where, with W18 in** (15,403 samples of the door's): the allocator with the zeroing it asks for is 1,860,
+    12%, 4.5 ms, and moves 1,055, 2.5 ms. By what they are under: `write_below` and `write_out` 441 of the
+    allocator's and 192 of the moves, a `Vec` and a copied fence a child and the page copied to be stamped;
+    `put_out` 168 and 111, and a `realloc` moving 143 more, the pages of a run gathered into one buffer that
+    grows as it is filled; a page read to be believed 147, a buffer zeroed and then copied into; a put 148, the
+    key and the value copied (W13); `Laid::change` 59 and 121. So a leaf rewritten is copied out of the map,
+    copied where a mark or the store shares it, copied to be stamped and copied into its run: four times its
+    bytes, where LMDB copies a page once. A page's size asked of the allocator and given back takes its slow
+    path, which reads the clock (`mach_absolute_time`, 175 samples).
   - **W22. A segment of 1 MiB is made and synced every 4.9 flushes: 1.2 ms.** A larger segment.
   - **W23. The tree built twice a commit: 1.0 ms.** `commit_claimed` builds once counting and once writing.
     Read with W18 in, the counting build given a frame of its own in the copy: 401 of the door's 14,605 samples,
