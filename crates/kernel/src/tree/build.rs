@@ -635,14 +635,14 @@ impl<F: File> Db<F> {
             }
             return Ok(vec![(fence.to_vec(), Self::counted(self.place(1)?, seq))]);
         }
-        let (page, checksum, placed_rows) = if self.plan.counting {
+        let (page, checksum) = if self.plan.counting {
             buffer.with_placed(&keys, &placed, seq, hardwood_format::hash::crc32c)
         } else {
             let file = self.store.file();
             buffer.with_placed(&keys, &placed, seq, |before, input| file.crc32c(before, input))
         };
         if cfg!(debug_assertions) {
-            let rows = placed_rows;
+            let rows = buffer.rows_placed(&placed);
             let cuts = leaf_cuts(rows.len(), |at| &rows[at], size, last);
             assert_eq!(cuts, [(0, rows.len(), buffer.leaf().prefix().len())], "a leaf held as bytes is a page of rows");
             // Each long key's rest is where it was placed or where it lay, of its length and hash: none stands in.

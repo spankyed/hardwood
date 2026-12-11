@@ -242,27 +242,34 @@ impl Buffer {
     }
 
     /// Its page as the commit writes it with its keys' rests placed at `keys` and its values at `values`, by cell,
-    /// each spill written over its stand-in, under the commit's stamp and summed by `sum`: the page, its checksum, and
-    /// the rows it then holds.
+    /// each spill written over its stand-in, under the commit's stamp and summed by `sum`: the page and its checksum.
+    /// No row is made of it (W17): the rows it then holds are [`Buffer::rows_placed`], which a check may ask for.
     pub(super) fn with_placed(
         &self,
         keys: &[(usize, Spill)],
         values: &[(usize, Spill)],
         stamp: Seq,
         sum: impl Fn(u32, &[u8]) -> u32,
-    ) -> (Vec<u8>, u32, Vec<Row>) {
+    ) -> (Vec<u8>, u32) {
         let mut page = self.page.to_vec();
-        let mut rows: Vec<Row> = (0..self.len()).map(|nth| (self.key(nth), self.value(nth))).collect();
         let mut changing = Changing::held(&mut page).expect("it is laid");
         for &(nth, spill) in keys {
             changing.place_key(nth, spill).expect("a stand-in is a key's rest elsewhere");
         }
         for &(nth, spill) in values {
             changing.place_value(nth, spill).expect("a stand-in is a cell's value elsewhere");
-            rows[nth].1 = Value::There(spill);
         }
         let checksum = changing.finish_by(stamp, sum);
-        (page, checksum, rows)
+        (page, checksum)
+    }
+
+    /// The rows the page of [`Buffer::with_placed`] holds: its own, with each value placed where `values` says.
+    pub(super) fn rows_placed(&self, values: &[(usize, Spill)]) -> Vec<Row> {
+        let mut rows: Vec<Row> = (0..self.len()).map(|nth| (self.key(nth), self.value(nth))).collect();
+        for &(nth, spill) in values {
+            rows[nth].1 = Value::There(spill);
+        }
+        rows
     }
 
     pub(super) fn leaf(&self) -> Leaf<'_> {
