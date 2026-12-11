@@ -826,6 +826,12 @@ pub struct Db<F: File> {
     as_rows: u64,
     /// How many bytes walks have copied to make the keys they gave.
     key_bytes: u64,
+    /// Whether a get reads a leaf that is believed and not kept by parts ([`Db::read_leaves_in_parts`]).
+    in_parts: bool,
+    /// The bytes the parts of such a leaf are copied into, each where it lies in its page.
+    parts: Bytes,
+    /// The leaf last read by parts: read again before another is, it is read whole and kept.
+    parted: Option<u64>,
     /// What each handle holds: the commit's place among the commits.
     held: BTreeMap<u64, usize>,
     /// How many handles have been given.
@@ -1245,6 +1251,15 @@ impl<F: File> Db<F> {
         Db::over(Access::Shared(store))
     }
 
+    /// Have a get read a leaf by parts where it may (R13): one that was summed whole and held to its structure
+    /// before and is not among the pages kept is not copied whole again, but its header, its prefix and its slots,
+    /// then the cells its search looks at, then the cell found. It is for a reader whose slot holds the commit it
+    /// reads, so that no page of it is given out again while it reads: a page read in parts is copied at several
+    /// moments, and one that changed between them would be read as neither what it was nor what it became.
+    pub fn read_leaves_in_parts(&mut self) {
+        self.in_parts = true;
+    }
+
     fn over(store: Access<F>) -> Db<F> {
         let none = Commit { seq: Seq::NONE, catalog: None, height: 0, space: None };
         Db {
@@ -1255,6 +1270,9 @@ impl<F: File> Db<F> {
             searched: 0,
             as_rows: 0,
             key_bytes: 0,
+            in_parts: false,
+            parts: Vec::new(),
+            parted: None,
             held: BTreeMap::new(),
             handles: 0,
             write: None,

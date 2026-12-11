@@ -297,9 +297,17 @@ impl<F: File> Db<F> {
         with: impl FnOnce(&[u8]) -> T,
     ) -> Result<Option<T>, Error> {
         let (mut child, mut level) = (*child, level);
+        let mut with = Some(with);
         loop {
+            if level == 1 {
+                match self.get_in_parts(&child, key, with.take().expect("it is given once"))? {
+                    Ok(answer) => return Ok(answer),
+                    Err(given_back) => with = Some(given_back),
+                }
+            }
             let (bytes, is_leaf) = self.believed(&child, level)?;
             if is_leaf {
+                let with = with.take().expect("it is given once");
                 let leaf = Leaf::open(&bytes)?;
                 let Ok(at) = cells::find(&leaf, key, |rest| self.spilled(rest))? else {
                     return Ok(None);
@@ -328,6 +336,87 @@ impl<F: File> Db<F> {
     /// The bytes of the page `child` is, and whether it is a leaf: a page `level` levels above nothing is a leaf at one
     /// and a branch above that, or it is not the tree's. It is held to its structure once for as long as it is believed
     /// (R3): the pass is over every cell or entry, and refuses what turning the page into rows refuses.
+    /// A get of a leaf by parts (R13), where it may be read so: `with` given the value found, or nothing if the key
+    /// is not there; or `with` given back, and nothing read, where the leaf is to be read whole. That is where the
+    /// tree does not read by parts, where the leaf is among the pages kept, where it was never summed whole and
+    /// held to its structure as its parent has it, where it was the last leaf read by parts, so that a leaf read
+    /// again and again is kept, and where what the page begins with is no longer the child's, which the whole read
+    /// then says.
+    fn get_in_parts<T, W: FnOnce(&[u8]) -> T>(
+        &mut self,
+        child: &Child,
+        key: &[u8],
+        with: W,
+    ) -> Result<Result<Option<T>, W>, Error> {
+        let expected = (child.checksum, child.stamp);
+        let number = child.page.get();
+        if !self.in_parts || !self.store.structure_held(child.page, expected) {
+            return Ok(Err(with));
+        }
+        if self.parted == Some(number) || self.kept.has(child.page) {
+            return Ok(Err(with));
+        }
+        self.parted = Some(number);
+        let mut parts = core::mem::take(&mut self.parts);
+        parts.resize(self.store.page_size(), 0);
+        // Nothing is to be read of what was not copied: where a build checks itself, what was there is not a page's.
+        #[cfg(debug_assertions)]
+        parts.fill(0xd5);
+        let answer = self.searched_in_parts(child, key, with, &mut parts);
+        self.parts = parts;
+        answer
+    }
+
+    /// [`Db::get_in_parts`] of a leaf that may be read so, its parts copied into `parts`, each where it lies in its
+    /// page: the leaf's header, prefix and slots; of each cell the search looks at, its first bytes and then its
+    /// key's if they go further; and the cell found.
+    fn searched_in_parts<T, W: FnOnce(&[u8]) -> T>(
+        &mut self,
+        child: &Child,
+        key: &[u8],
+        with: W,
+        parts: &mut [u8],
+    ) -> Result<Result<Option<T>, W>, Error> {
+        /// What is copied first of a leaf, where its header, its prefix and its slots most often end: no page is
+        /// shorter.
+        const HEAD: usize = 256;
+        /// What is copied of a cell before its lengths are known.
+        const LOOK: usize = 64;
+        let (page, size) = (child.page, parts.len());
+        self.store.part(page, 0, &mut parts[..HEAD])?;
+        if !Store::<F>::begins_as(&parts[..HEAD], (child.checksum, child.stamp)) {
+            return Ok(Err(with));
+        }
+        let leaf = Leaf::open(parts)?;
+        let (len, slots) = (leaf.len(), leaf.head());
+        if slots > HEAD {
+            self.store.part(page, HEAD, &mut parts[HEAD..slots])?;
+        }
+        let found = cells::search(len, |nth| -> Result<Ordering, Error> {
+            let begins = Leaf::open(parts)?.begins(nth)?;
+            let look = begins + LOOK.min(size - begins);
+            self.store.part(page, begins, &mut parts[begins..look])?;
+            let (to_key, _) = Leaf::open(parts)?.extent(begins)?;
+            let end = (begins + to_key).min(size);
+            if end > look {
+                self.store.part(page, look, &mut parts[look..end])?;
+            }
+            let leaf = Leaf::open(parts)?;
+            cells::order(leaf.prefix(), &leaf.key(nth)?, key, |rest| self.spilled(rest))
+        })?;
+        let Ok(at) = found else { return Ok(Ok(None)) };
+        let begins = Leaf::open(parts)?.begins(at)?;
+        let (_, to_end) = Leaf::open(parts)?.extent(begins)?;
+        let end = (begins + to_end).min(size);
+        self.store.part(page, begins, &mut parts[begins..end])?;
+        // Where a value that lies elsewhere lies was held with the leaf.
+        let value = Leaf::open(parts)?.cell(at)?.value;
+        match value.rest {
+            Some(rest) => Ok(Ok(Some(with(&self.spilled(&rest)?)))),
+            None => Ok(Ok(Some(with(value.here)))),
+        }
+    }
+
     fn believed(&mut self, child: &Child, level: u8) -> Result<(Rc<[u8]>, bool), Error> {
         let expected = (child.checksum, child.stamp);
         let bytes = self.store.page(&mut self.kept, child.page, Some(expected))?;

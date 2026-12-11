@@ -2022,7 +2022,12 @@ impl<S: System> Hold<S> {
                 if let Ok(store) = &store {
                     self.reading = Some((self.attached, Rc::clone(store)));
                 }
-                store.map(Db::shared).and_then(|mut db| db.follow_root_to_read(held, root).map(|seq| (db, seq)))
+                // The reader's slot holds the commit it reads, so it may read a leaf by parts (R13). A tree a reader
+                // left was told so when it was made here.
+                store.map(Db::shared).and_then(|mut db| {
+                    db.read_leaves_in_parts();
+                    db.follow_root_to_read(held, root).map(|seq| (db, seq))
+                })
             }
         };
         match db {
