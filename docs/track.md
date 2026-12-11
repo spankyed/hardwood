@@ -1631,6 +1631,20 @@ rows; a key not in that leaf is searched for from the root, as a get is. Written
 **50 ns a key**, so the list at 23 ns is about half of it at the least of rounds and at it at the median; 450
 keys spread over the tree what its gets take, some 1,050 ns a key, the list 0.7 of it.
 
+**Read** (2026-12-11, three sittings of twelve seconds each, load 9 to 27 on 10 cores, the four timed in turns in
+one program; each the least of rounds, a key):
+
+| | The list | The door's gets | LMDB's gets | LMDB's cursor set to each | The list of the cursor |
+| --- | --- | --- | --- | --- | --- |
+| 150 keys one after another | 22 ns | 434 to 442 | 260 to 286 | 125 to 132 | **0.17** |
+| 450 keys spread over the tree | 683 to 753 | 851 to 930 | 924 to 1,042 | 897 to 1,001 | **0.75** |
+
+The cursor's neighbours missed: 50 ns was written and 125 to 132 read. A set to the next key is not ten
+comparisons of the leaf it is on: it is a third to a half of a get from the root. The list is a sixth of it at
+the least of rounds and a quarter at the median (38 to 41 against 152 to 156). Spread keys are as written: the
+cursor takes what LMDB's gets take, less some 3%, and the list is three quarters of it. So the list is under
+LMDB's own way to read sorted keys, on both.
+
 **What is left.** A leaf that several keys of a list are in is read whole and kept, an allocation and a page
 copied a leaf; R16's bytes would take that away for a reader that holds its commit. A branch is searched for
 each run's first key from its first entry. `cost.keys-in-one-descent` is declared and its check is its
