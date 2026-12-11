@@ -147,7 +147,8 @@ fn a_tree_not_told_to_reads_no_leaf_by_parts() {
     }
     let (pages, bytes) = walked(hold.tree(), &rows, false).expect("it reads");
     assert_eq!(bytes, pages * u64::from(PAGE), "a walk");
-    assert!(pages > 600);
+    // Every leaf but the 256 the gets left kept: the branches over them are kept apart (R11) and not copied again.
+    assert!(pages > 500, "a walk copied {pages} pages");
 }
 
 /// The page number of the one leaf of the data file that has `key`, and where in that page the key's cell begins.
