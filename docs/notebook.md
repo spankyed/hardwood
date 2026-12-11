@@ -30,11 +30,22 @@ whoever writes this up.
   own end check is reached by a later page's end falling under what an earlier one put in, and its check of page 0
   was never reached and is not there. The cost was written as the same at 100 free extents and at 10,000, and under
   32: it was under 32, and not the same (8 and 5), because the commits measured changed different amounts, by where
-  what was freed lay. A follow looks at exactly what its commit changed. Of 19 hand mutants, 3 went unseen at first,
+  what was freed lay. Of 19 hand mutants, 3 went unseen at first,
   each a branch for what the follower changed itself or for a lease, and each has a case now. The whole kernel's tests
   then found what the follow file's did not: a write abandoned partway (`abandoned.rs`, `unwinds.rs`) leaves its own
   changes and what it held out in the space, which applying kept and rebuilding threw away. A follow after one builds
   the space again.
+
+  The reviewer then found the cost held by construction: what was counted was raised by the sizes of the changed
+  lists, so it could only equal them, and a follow that walked every free extent before a page read the same 8 and 5.
+  Counted by the space's own look instead, as a commit's are, two things showed. The steady follow at 10,000 free read
+  9,968, all of it the test's own check of the follower's space, taken before the count was read; the follow itself
+  looked at 7. And the follow of a commit that released 64 entries, all waiting under one commit, looked at 2,171:
+  each entry was found by a scan of what waited under its commit, so a release of `k` looked at `k²/2`, and one of
+  ten thousand would look at fifty million. What waits under a commit is now looked at once a follow, by the follow
+  and by the space doing it, and that commit came to 155. Every commit of the run that adds to the chain is held to
+  eight looks for each extent changed and sixteen more, written before the reading, and three small follows to the
+  figure (11, 3 and 1, and 8 and 3 with a lease). Thirteen hand mutants of what is looked at are each caught.
 - **2026-12-11, the kernel's writer. A swap the model made one step, and a reader it did not have.**
   hardwood-performance, building R12, a reader that begins from the tree the reader before it left where its slot
   holds that very commit, found that a slot holding a number does not keep that commit whole. A writer that finds
