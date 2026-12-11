@@ -745,8 +745,8 @@ impl Snap<'_> {
     /// order, with how many keys come before it in `keys` and what is under it where it lies, as
     /// [`Snap::get_with`] gives it, or none if the key is not there. A key given twice is answered twice.
     ///
-    /// The tree is gone down once for all of them: a page that several of the keys are under is searched once,
-    /// and a leaf from where the key before was found. It answers what a [`Snap::get_with`] of each key answers.
+    /// The tree is gone down once for all of them: a page that several of the keys are under is gone into once.
+    /// It answers what a [`Snap::get_with`] of each key answers.
     ///
     /// # Errors
     ///

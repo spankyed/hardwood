@@ -138,6 +138,13 @@ fn keys_asked_for_together_inside_a_write_are_answered_as_the_write_has_them() {
             }
             db.put(b"empty", b"a", b"row")?;
             let other: Rows = [(b"a".to_vec(), b"row".to_vec())].into();
+            // Under a branch the write holds in memory, keys of pages it has not changed go into each of those
+            // once: forty neighbours lie in two leaves or three, far from any row changed.
+            let neighbours = keys((30_000..30_080).step_by(2));
+            let before = db.pages_searched();
+            asked(db, At::Writing, b"t", &rows, &neighbours)?;
+            let into = db.pages_searched() - before;
+            assert!((1..=4).contains(&into), "{into} pages gone into for forty neighbours, by rows {by_rows}");
             for (name, keys) in lists() {
                 asked(db, At::Writing, b"t", &rows, &keys)
                     .unwrap_or_else(|error| panic!("{name}, by rows {by_rows}: {error:?}"));

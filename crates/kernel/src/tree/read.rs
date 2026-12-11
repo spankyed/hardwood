@@ -960,7 +960,7 @@ impl<F: File> Db<F> {
     /// if the key is not there. A key given twice is answered twice.
     ///
     /// The tree is gone down once for them all (E4): each page on the keys' paths is gone into once, however many
-    /// of the keys are under it, and a key is looked for in a leaf from where the key before it was.
+    /// of the keys are under it.
     ///
     /// # Errors
     ///
@@ -1045,7 +1045,7 @@ impl<F: File> Db<F> {
     /// [`Db::many_in`] of the page `child` and those under it, each searched in its bytes as a get searches it
     /// ([`Db::get_on_page_with`]). One key is got as a get gets it, its leaf by parts where it may be. Several are
     /// looked for in the page read whole: a branch gives each of its children the keys under it, and a leaf's
-    /// cells are searched for each key from where the key before it was or would be.
+    /// cells are searched for each key.
     fn many_on_page<K: AsRef<[u8]>>(
         &mut self,
         child: &Child,
@@ -1064,26 +1064,16 @@ impl<F: File> Db<F> {
         let (bytes, is_leaf) = self.believed(child, level)?;
         if is_leaf {
             let leaf = Leaf::open(&bytes)?;
-            // The cells before this one are before every key left.
-            let mut from = 0;
             for (nth, key) in keys.iter().enumerate() {
-                let found = cells::search(leaf.len() - from, |at| {
-                    cells::order(leaf.prefix(), &leaf.cell(from + at)?.key, key.as_ref(), |rest| self.spilled(rest))
-                })?;
-                match found {
-                    Ok(at) => {
-                        from += at;
-                        // Where a value that lies elsewhere lies was held with the leaf.
-                        let value = leaf.cell(from)?.value;
-                        match value.rest {
-                            Some(rest) => each(first + nth, Some(&self.spilled(&rest)?)),
-                            None => each(first + nth, Some(value.here)),
-                        }
-                    }
-                    Err(at) => {
-                        from += at;
-                        each(first + nth, None);
-                    }
+                let Ok(at) = cells::find(&leaf, key.as_ref(), |rest| self.spilled(rest))? else {
+                    each(first + nth, None);
+                    continue;
+                };
+                // Where a value that lies elsewhere lies was held with the leaf.
+                let value = leaf.cell(at)?.value;
+                match value.rest {
+                    Some(rest) => each(first + nth, Some(&self.spilled(&rest)?)),
+                    None => each(first + nth, Some(value.here)),
                 }
             }
             return Ok(());
@@ -1093,15 +1083,13 @@ impl<F: File> Db<F> {
             (0..keys.len()).for_each(|nth| each(first + nth, None));
             return Ok(());
         }
-        // The entries before `at` are before every key left, and `from` keys are answered.
-        let (mut from, mut at) = (0, 0);
+        let mut from = 0;
         while from < keys.len() {
-            // The last entry whose separator is not past the key, and the first of those left if none is.
+            // The last entry whose separator is not past the key, and the first if none is, as a get finds it.
             let key = keys[from].as_ref();
-            let under = at
-                + cells::below(branch.len() - 1 - at, true, |nth| {
-                    cells::order(branch.prefix(), &branch.entry(at + nth + 1)?.key, key, |rest| self.spilled(rest))
-                })?;
+            let under = cells::below(branch.len() - 1, true, |nth| {
+                cells::order(branch.prefix(), &branch.entry(nth + 1)?.key, key, |rest| self.spilled(rest))
+            })?;
             // The keys under it: those before the next entry's separator, the first of which this one is.
             let run = if under + 1 < branch.len() {
                 let next = branch.entry(under + 1)?.key;
@@ -1115,7 +1103,6 @@ impl<F: File> Db<F> {
             let under_it = branch.entry(under)?.child;
             self.many_on_page(&under_it, level - 1, &keys[from..from + run], first + from, each)?;
             from += run;
-            at = under;
         }
         Ok(())
     }
