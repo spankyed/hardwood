@@ -167,6 +167,12 @@ impl Kept {
         self.pages.remove(&number.get());
     }
 
+    /// How many page numbers are in the order the pages were brought in: as many as the pages kept.
+    #[must_use]
+    pub fn numbers(&self) -> usize {
+        self.order.len()
+    }
+
     fn keep(&mut self, number: u64, bytes: Rc<[u8]>) {
         if self.pages.insert(number, bytes).is_none() {
             self.order.push_back(number);
