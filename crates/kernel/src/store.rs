@@ -500,6 +500,48 @@ impl<F: File> Store<F> {
         Ok(carried == checksum && header.stamp == stamp)
     }
 
+    /// Whether `kept` has the page `expected` says is at `page`: a read of it copies nothing.
+    #[must_use]
+    pub fn is_kept(&self, kept: &Kept, page: PageNumber, expected: Expected) -> bool {
+        kept.pages.get(&page.get()).is_some_and(|bytes| Store::<F>::is_the_child(bytes, expected) == Ok(true))
+    }
+
+    /// Whether `head`, the bytes a page begins with, are those of the page `expected` says: its header carries the
+    /// checksum and the stamp its parent has for it.
+    #[must_use]
+    pub fn begins_as(head: &[u8], expected: Expected) -> bool {
+        Store::<F>::is_the_child(head, expected) == Ok(true)
+    }
+
+    /// Bytes of the page at `page`, from `from` bytes into it and as many as `into` is long, copied out of the
+    /// file: a part of a page, for a read that looks at parts of one and does not copy it whole (R13). Nothing is
+    /// summed, believed or kept, and the bytes are held to nothing: it is for a page whose structure is held
+    /// ([`Store::structure_held`]) and whose header, read this way first, is still the child's
+    /// ([`Store::begins_as`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchPage`]; [`Error::System`]; and [`Error::Damaged`] where a reading store finds the file no
+    /// longer holds the page.
+    ///
+    /// # Panics
+    ///
+    /// If the part does not lie within a page.
+    pub fn part(&self, page: PageNumber, from: usize, into: &mut [u8]) -> Result<(), Error> {
+        self.live()?;
+        let at = self.within(page, 1)?;
+        assert!(from + into.len() <= self.page_size(), "{} bytes from {from} are past a page", into.len());
+        self.asks()?;
+        match self.file.copy_out(at + from as u64, into) {
+            Err(Fault::PastTheEnd { .. }) if self.reading => {
+                return self.damaged(Error::Damaged { page, why: Malformed::OutOfPage });
+            }
+            copied => copied?,
+        }
+        self.bytes.fetch_add(into.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// The bytes of a page, held to what its parent says of it if `expected` is given. `kept` is the reader's
     /// own: the page is taken from it if it is there and is the child, and put into it if it was read. A page read
     /// from the file is summed unless `expected` is what was summed whole there before.
