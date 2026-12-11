@@ -734,6 +734,9 @@ impl Snap<'_> {
     /// Nothing is copied out for a value that lies in its leaf; one that lies in pages of its own is put together
     /// once, for the call.
     ///
+    /// What `with` saw counts only where the read answers `Ok`: a reader whose read is then answered
+    /// [`Error::Expired`] may have been given bytes that are no value of its snapshot's.
+    ///
     /// # Errors
     ///
     /// As [`Snap::get`].
@@ -746,7 +749,8 @@ impl Snap<'_> {
     /// [`Snap::get_with`] gives it, or none if the key is not there. A key given twice is answered twice.
     ///
     /// The tree is gone down once for all of them: a page that several of the keys are under is gone into once.
-    /// It answers what a [`Snap::get_with`] of each key answers.
+    /// It answers what a [`Snap::get_with`] of each key answers, and what `each` saw counts only where the read
+    /// answers `Ok`, as there.
     ///
     /// # Errors
     ///
@@ -765,6 +769,9 @@ impl Snap<'_> {
     /// is under it, until `each` breaks or there are no more: what it broke with, or none. The bytes are the row's
     /// for the length of the call and no longer. Nothing is copied out for a row that lies in its leaf; a value
     /// that lies in pages of its own is put together once, for the call.
+    ///
+    /// What `each` saw counts only where the read answers `Ok`: a reader whose read is then answered
+    /// [`Error::Expired`] may have been given bytes that are no row of its snapshot's.
     ///
     /// # Errors
     ///

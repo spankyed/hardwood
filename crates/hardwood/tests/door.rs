@@ -1093,9 +1093,6 @@ macro_rules! reads {
 reads!(hardwood::Snap<'_>);
 reads!(hardwood::Tx<'_>);
 
-/// A value and a row given to a closure are what a get and a scan answer, on a snapshot and inside a write, which
-/// sees what it wrote: forward and in reverse, between the bounds given, until the closure breaks, which is what the
-/// scan then answers. A key that is not there, and a tree that is not, give the closure nothing.
 /// Keys asked for together, in order, are each answered as a get of it answers, through a snapshot and through a
 /// write that has changed rows: those that are there, those that are not, a value in pages of its own. Keys out of
 /// order are refused with none answered, a tree that is not there holds none of them, and the kernel's own trees
@@ -1147,6 +1144,9 @@ fn keys_asked_for_together_are_answered_as_a_get_of_each() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A value and a row given to a closure are what a get and a scan answer, on a snapshot and inside a write, which
+/// sees what it wrote: forward and in reverse, between the bounds given, until the closure breaks, which is what the
+/// scan then answers. A key that is not there, and a tree that is not, give the closure nothing.
 #[test]
 fn a_closure_is_given_what_a_get_and_a_scan_answer() {
     let dir = fresh("by-closure");
