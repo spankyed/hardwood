@@ -67,6 +67,10 @@ pub struct Protocol {
     /// began a history that was lost whole, and the number's epoch is not in it. Without this only an epoch commit
     /// that says where an epoch ended answers lost, and after a history lost whole the number is never answered.
     pub lost_once_a_later_epoch_is_durable: bool,
+    /// The caller's own sync, a wait for its number, syncs for a number of an epoch before the newest commit's to that
+    /// epoch's first commit, which is its epoch commit: what answers the number. Without this it syncs to the number,
+    /// which is already durable where its epoch's end is not yet believed, and syncs nothing (issue 370).
+    pub a_wait_for_an_earlier_epoch_syncs_to_the_newest_epochs_first: bool,
 }
 
 impl Protocol {
@@ -78,6 +82,7 @@ impl Protocol {
         answered_in_the_session_it_knew: true,
         sync_begins_a_pending_epoch: true,
         lost_once_a_later_epoch_is_durable: true,
+        a_wait_for_an_earlier_epoch_syncs_to_the_newest_epochs_first: true,
     };
 }
 
@@ -228,6 +233,9 @@ pub enum Action {
     /// A sync writes every commit, and publishes the newest durable; first, in a session whose epoch commit is yet to
     /// be appended, it appends it.
     Sync,
+    /// The caller waits for its number to be durable, as the door's `wait_durable` does, by a sync to it: nothing if
+    /// the durable number is not before what it syncs to and no epoch commit is to be appended, and otherwise a sync.
+    SyncTo,
     /// A sync fails: of the unsynced commits, the oldest `written` reached the disk, the next `readable` are
     /// marked clean and readable from the cache, and the rest are gone.
     Fails {
@@ -254,6 +262,23 @@ impl Epochs {
     /// A sync now appends the session's epoch commit first.
     fn begins_at_a_sync(&self, system: &System) -> bool {
         self.protocol.sync_begins_a_pending_epoch && system.epoch_pending
+    }
+
+    /// What the caller's own sync syncs to for `held`: the number, or the newest commit if it is past it, as the
+    /// kernel's `Hold::sync_to` does; or, for a number of an epoch before the newest commit's, under the rule, that
+    /// epoch's first commit.
+    fn syncs_to(&self, system: &System, held: Seq) -> Seq {
+        let newest = system.newest().expect("a number is held, so there is a commit");
+        match self.protocol.a_wait_for_an_earlier_epoch_syncs_to_the_newest_epochs_first && held.epoch < newest.epoch {
+            true => Seq { epoch: newest.epoch, place: 1 },
+            false => held.min(newest),
+        }
+    }
+
+    /// The caller's own sync syncs nothing: what it syncs to is durable, compared as the kernel compares numbers, and
+    /// no epoch commit is to be appended.
+    fn syncs_nothing(&self, system: &System, held: Seq) -> bool {
+        !self.begins_at_a_sync(system) && system.durable.is_some_and(|durable| durable >= self.syncs_to(system, held))
     }
 
     /// The caller is expired, and attaches again rather than be answered.
@@ -325,6 +350,9 @@ impl Parted for Epochs {
             }
             if unsynced > 0 || self.begins_at_a_sync(system) {
                 actions.push(Action::Sync);
+                if system.held.is_some() {
+                    actions.push(Action::SyncTo);
+                }
             }
             if unsynced > 0 && spent.failures < self.failures {
                 for written in 0..unsynced {
@@ -357,7 +385,8 @@ impl Parted for Epochs {
                 }
                 system.commit(None);
             }
-            Action::Sync => {
+            Action::SyncTo if self.syncs_nothing(&system, system.held.expect("a number is held")) => {}
+            Action::Sync | Action::SyncTo => {
                 if self.begins_at_a_sync(&system) {
                     system.epoch_commit();
                 }
@@ -438,7 +467,8 @@ impl Parted for Epochs {
                 ghost.answered_durable_through_a_recovery |= ghost.held_through_a_recovery && answer == Answer::Durable;
                 ghost.answered_lost_through_a_recovery |= ghost.held_through_a_recovery && answer == Answer::Lost;
             }
-            Action::Sync => {
+            Action::SyncTo if self.syncs_nothing(before, before.held.expect("a number is held")) => {}
+            Action::Sync | Action::SyncTo => {
                 ghost.a_sync_began_the_epoch |=
                     self.begins_at_a_sync(before) && before.held.is_some_and(|held| held.epoch < after.epoch);
             }
@@ -541,6 +571,19 @@ mod tests {
             .leads_to("a number held is answered", holds::a_number_is_held, holds::no_number_is_held)
     }
 
+    /// [`answered`], with no sync but the caller's own: a caller that waits for its number, as the door's
+    /// `wait_durable` does, where nobody else syncs.
+    fn waited(model: &Epochs) -> Check<'_, Epochs> {
+        Check::new(model)
+            .limit(20_000_000)
+            .may_end(|_| true)
+            .fair(|action| matches!(action, Action::SyncTo))
+            .fair(|action| matches!(action, Action::Recovers))
+            .fair(|action| matches!(action, Action::CatchesUp))
+            .fair(|action| matches!(action, Action::Asks))
+            .leads_to("a number held is answered", holds::a_number_is_held, holds::no_number_is_held)
+    }
+
     fn without(rule: fn(&mut Protocol)) -> Epochs {
         let mut protocol = Protocol::DESIGN;
         rule(&mut protocol);
@@ -585,6 +628,34 @@ mod tests {
         let report = answered(&RUN).sometimes("a sync begins the epoch", holds::a_sync_begins_the_epoch).run();
         report.assert_holds();
         eprintln!("epochs: answered: {} states, depth {}", report.states, report.depth);
+    }
+
+    /// A caller that waits for its number by its own syncs, and nobody else syncs, is answered, an earlier epoch's
+    /// number included, and every answer is right.
+    #[test]
+    fn a_number_held_is_answered_by_the_callers_own_syncs() {
+        let report = waited(&RUN).run();
+        report.assert_holds();
+        eprintln!("epochs: waited: {} states, depth {}", report.states, report.depth);
+    }
+
+    /// A wait that syncs to an earlier epoch's number finds it durable, by the comparison, where the commit that says
+    /// where its epoch ended is not: it syncs nothing, and the number is never answered (issue 370).
+    #[test]
+    fn a_wait_that_syncs_to_an_earlier_epochs_number_syncs_nothing_and_is_never_answered() {
+        let model = without(|rules| rules.a_wait_for_an_earlier_epoch_syncs_to_the_newest_epochs_first = false);
+        let report = waited(&model).run();
+        match &report.finding {
+            Finding::Never { property, trace, round } => {
+                eprintln!("epochs: never: {property}, in {} steps, then for ever:", trace.steps.len());
+                for (action, _) in &trace.steps {
+                    eprintln!("epochs:   {action:?}");
+                }
+                eprintln!("epochs:   for ever: {round:?}");
+                assert_eq!(*property, "a number held is answered");
+            }
+            _ => panic!("{report}"),
+        }
     }
 
     /// Left to the session's first write, the epoch commit that says where the epoch before ended never comes while
