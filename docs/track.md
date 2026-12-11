@@ -1072,8 +1072,10 @@ code.
     list on both: 3.3 is read on the copies alone, where a key copied right after its last eight bytes were
     written waits for that write, and a key copied where it has lain does not; the door writes each key's end
     into the bytes the key is given from, and LMDB gives a key where it lies in the map. Some 3 ns is not
-    found. What would take the 3.3 away is a scan that builds each row's key from the leaf's prefix and the
-    cell's part, and never from bytes it has just written: R17.
+    found. **Corrected the same day, by the piece after:** that 3.3 ns is not what the scan pays over LMDB's.
+    The walk that reads a cell as two parts still writes each key's end right before the key is copied, and
+    its copies of a row cost the door what they cost LMDB. What the scan paid was in the walk, the cell put
+    together on the stack every row and read back: R17, whose record has the readings.
 
 ## The checkpoint
 
