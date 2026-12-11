@@ -782,6 +782,12 @@ pub struct Db<F: File> {
     store: Access<F>,
     kept: Kept,
     commits: Vec<Commit>,
+    /// The trees found in one catalog, by name, and that a name is not in it (R6): the catalog's root as its
+    /// parent says it, which is what it holds, and what was found under each name asked for. A read finds its tree
+    /// here before it searches the catalog again; another catalog's root empties it.
+    found: Found,
+    /// How many times a catalog has been searched for a name.
+    searched: u64,
     /// What each handle holds: the commit's place among the commits.
     held: BTreeMap<u64, usize>,
     /// How many handles have been given.
@@ -1063,6 +1069,12 @@ const WALKS: usize = 64;
 /// How many pages a database keeps in memory.
 const KEEPS: usize = 256;
 
+/// A catalog, by its root as its parent says it, and what was found in it under each name asked for.
+type Found = (Option<(PageNumber, u32, Seq)>, Vec<(Bytes, Option<Tree>)>);
+
+/// How many names a database keeps what it found under in one catalog.
+const FOUND: usize = 16;
+
 /// The first commit's epoch. Sessions and their epochs arrive with the journal.
 const EPOCH: u32 = 1;
 
@@ -1168,6 +1180,8 @@ impl<F: File> Db<F> {
             store,
             kept: Kept::new(KEEPS),
             commits: vec![none],
+            found: (None, Vec::new()),
+            searched: 0,
             held: BTreeMap::new(),
             handles: 0,
             write: None,
@@ -1306,6 +1320,13 @@ impl<F: File> Db<F> {
         }
     }
 
+    /// How many times a catalog has been searched for a name: once for each name a read asks of in one catalog, and
+    /// not once a read (R6).
+    #[must_use]
+    pub fn catalog_searches(&self) -> u64 {
+        self.searched
+    }
+
     /// Of what [`Db::runs_written`] counts, the space chain's, since it was made or opened: the commits that wrote a
     /// chain, those of them whose chain lay whole from the page past the last the commit wrote on (W3b), the
     /// chain's pages, and the runs they added to the commit's own, which are the calls the chain cost.
@@ -1338,6 +1359,7 @@ impl<F: File> Db<F> {
     pub fn forget(&mut self) {
         self.kept = Kept::new(KEEPS);
         self.store.forget();
+        self.found = (None, Vec::new());
     }
 
     /// Where the commit a read at `at` is of begins, or nothing if the commit has no tree. The open write has no

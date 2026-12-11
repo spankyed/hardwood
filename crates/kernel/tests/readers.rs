@@ -57,9 +57,15 @@ fn a_reader_reads_its_snapshot_whole_whatever_is_committed_after_it() {
     let first = rewrite(&mut hold, 1);
     let mut reader = hold.read().expect("it starts");
     assert_eq!((reader.held(), reader.seq()), (first, first));
-    // The root it follows is the root as its parent would say it, found from the root word and the page alone.
-    let root = hold.tree().root(At::Newest);
-    assert_eq!(reader.read(|db| db.root(At::Newest)), Ok(root.expect("it is read")));
+    // The root it follows is the root as its parent would say it, found from the root word and the page alone: its
+    // page, its checksum, its stamp and how many levels are under it. How many trees it names and their entries' hash
+    // are of every row under it, and a reader does not turn the root into rows to have them (R5).
+    let root = hold.tree().root(At::Newest).expect("it is read").expect("there is a tree");
+    let read = reader.read(|db| db.root(At::Newest)).expect("it is read").expect("there is a tree");
+    let said =
+        |root: &hardwood_kernel::tree::Root| (root.child.page, root.child.checksum, root.child.stamp, root.height);
+    assert_eq!(said(&read), said(&root));
+    assert_eq!((read.child.count, read.child.hash), (0, [0; 16]));
     for n in 2..12 {
         rewrite(&mut hold, n);
         assert_eq!(reader.read(scan), Ok(rows_of(1)), "after commit {n}");
