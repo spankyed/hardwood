@@ -1365,6 +1365,28 @@ And by the function the time is in, whatever called it:
   `a_leaf_changed_where_it_lies_is_the_writer_s_bytes_for_its_cells`, which takes every other seed's leaf through
   `Changing::held` and holds its room and its count to what the look gives: the first cell's slot for the last's,
   an empty leaf's low as nothing, `room_held` without the slots, `held` taking the end of the page.
+- **W17. A laid leaf written makes a row of every cell, which only a check reads.** Found in the sample taken
+  with W15 in (21,738 samples of the door's, loaded): `Buffer::with_placed` made `(key, value)` of every cell of
+  every laid leaf a commit writes, two asks a cell, and `write_laid` read them only inside
+  `if cfg!(debug_assertions)`. `Buffer::key` and `Buffer::value` were 2,493 samples together, 11.5%, with the
+  allocator's share on top. The writer's: `crates/kernel/src/tree/laid.rs` and `build.rs`.
+  **Written before it was built:** the ordinary reply flush of the count test from 1,107 asks to under 850 and
+  from 360,000 bytes to under 340,000, in release; `Buffer::key` and `Buffer::value` from 11.5% of the door's
+  samples to under 2%; a flush of the reply appended to from 59.5 ms to under 54 at a tenth of the shape.
+  **Built (2026-12-11, by the measurer).** `with_placed` returns the page and its sum, and `rows_placed` makes
+  the rows where a check asks. The count test was given the written figure first and failed at 1,107 asks.
+
+  | Release | Before | Written | Read |
+  | --- | --- | --- | --- |
+  | An ordinary reply flush, asks | 1,107 | Under 850 | 806 to 829 |
+  | An ordinary reply flush, bytes asked | 323,000 to 400,000 as the text grows | Under 340,000 | 322,838 to 377,110: **a miss at the long end** |
+  | A flush that folds, asks | About 3,500 | Not written | 2,951 to 2,960 |
+  | A large value put whole, asks | About 390 | Not written | 301 to 314 |
+
+  The bytes miss because the figure written was the first flushes' and the text asked for grows by 234 bytes a
+  flush; the rows were 30,000 bytes a flush of it, which is what went. A build with checks asks as it did.
+  Mutants, two, each failing the reply flush's count and the large value's in both builds: `with_placed` making
+  the rows again, and `write_laid` asking for them outside the check. The time and the sample are not read yet.
 - **W16. A row that asks for no sync pays for a checkpoint's three syncs.** 14.8% of the door's time in the
   unsynced reply is under `Hold::checkpoint_if`: the data file synced (8.8%), and two syncs of the journal, one
   by `Hold::synced` (4.0%) and one by `Journal::sync` under the sync lock (1.9%). The door syncs at a checkpoint
