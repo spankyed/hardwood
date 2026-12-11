@@ -1147,9 +1147,6 @@ const FULL: Error = Error::Store(store::Error::System(crate::system::Fault::Full
 /// How many pages of dropped subtrees a commit reads, to put them and what is under them in the queue.
 const WALKS: usize = 64;
 
-/// How many pages a database keeps in memory.
-const KEEPS: usize = 256;
-
 /// A catalog, by its root as its parent says it, and what was found in it under each name asked for.
 type Found = (Option<(PageNumber, u32, Seq)>, Vec<(Bytes, Option<Tree>)>);
 
@@ -1256,19 +1253,7 @@ impl<F: File> Db<F> {
     /// a write begun on it panics at its first change of the store.
     #[must_use]
     pub fn shared(store: Rc<Store<F>>) -> Db<F> {
-        // It begins with the pages the store's last reader kept, if no reader has them (R7).
-        let kept = store.lend_kept();
-        let mut db = Db::over(Access::Shared(store));
-        if let Some(kept) = kept {
-            db.kept = kept;
-        }
-        db
-    }
-
-    /// End a tree that was only read: the pages it kept are left with its store for the next reader.
-    pub fn leave(self) {
-        let Db { store, kept, .. } = self;
-        store.leave_kept(kept);
+        Db::over(Access::Shared(store))
     }
 
     /// Have a get read a leaf by parts where it may (R13): one that was summed whole and held to its structure
@@ -1284,7 +1269,7 @@ impl<F: File> Db<F> {
         let none = Commit { seq: Seq::NONE, catalog: None, height: 0, space: None };
         Db {
             store,
-            kept: Kept::new(KEEPS),
+            kept: Kept::default(),
             commits: vec![none],
             found: (None, Vec::new()),
             searched: 0,
@@ -1536,8 +1521,8 @@ impl<F: File> Db<F> {
         self.chain_rounds
     }
 
-    /// Keep no more than `keeps` pages in memory from now on, for a check that wants what is kept to run short. What
-    /// is kept now is forgotten.
+    /// Keep no more than `keeps` branches in memory from now on and `keeps` pages that are not, for a check that
+    /// wants what is kept to run short. What is kept now is forgotten.
     #[doc(hidden)]
     pub fn keep_pages(&mut self, keeps: usize) {
         self.kept = Kept::new(keeps);
@@ -1556,7 +1541,7 @@ impl<F: File> Db<F> {
     /// file and holds each to its checksum, as a database just opened would. What a write has changed is the
     /// write's and is not forgotten. It is for a check: when a database can be opened again, this goes.
     pub fn forget(&mut self) {
-        self.kept = Kept::new(KEEPS);
+        self.kept.clear();
         self.store.forget();
         self.found = (None, Vec::new());
     }
