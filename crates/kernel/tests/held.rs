@@ -60,3 +60,57 @@ fn a_page_is_held_to_its_structure_once_however_many_keys_are_looked_for_in_it()
     let (fourth, _) = looked(&mut reader, 2);
     assert_eq!(fourth, third);
 }
+
+/// A snapshot's begin reads the catalog's root where it lies (R5): the page is held to its structure by the begin,
+/// once for as long as the store believes it, and not turned into rows at each. And a snapshot searches the catalog
+/// once for each name it reads under, not once a read (R6): a name that is not there is found not to be once, too.
+#[test]
+fn a_snapshot_reads_the_root_where_it_lies_and_finds_each_tree_once() {
+    let machine = Machine::new();
+    let mut writer = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    writer
+        .transact(|db| {
+            for n in 0..ROWS {
+                db.put(b"t", &key(n), &[1; 40])?;
+            }
+            db.put(b"u", b"one", b"1").map(|_| ())
+        })
+        .expect("it is committed");
+    let mut hold = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+    // A begin with no read after it: the root was held to its structure by the begin.
+    let mut first = hold.read().expect("it begins");
+    let (held, read) =
+        first.read(|tree| Ok((tree.store().structures_held(), tree.store().pages_read()))).expect("it reads");
+    assert_eq!(held, 1, "the root is held to its structure as a snapshot begins");
+    drop(first);
+    // Begun again, the root is read and summed, since nothing names its checksum, and held to nothing again.
+    let mut second = hold.read().expect("it begins");
+    let (again, read_again) =
+        second.read(|tree| Ok((tree.store().structures_held(), tree.store().pages_read()))).expect("it reads");
+    assert_eq!((again, read_again), (held, read + 1), "a root believed was held again, or not read once");
+    // Each name is searched for once, however many reads are under it, there or not.
+    let searched = second
+        .read(|tree| {
+            for n in 0..50 {
+                assert_eq!(tree.get(At::Newest, b"t", &key(n))?, Some(vec![1; 40]));
+                assert_eq!(tree.get(At::Newest, b"u", b"one")?, Some(b"1".to_vec()));
+                assert_eq!(tree.get(At::Newest, b"none", b"one")?, None);
+            }
+            Ok(tree.catalog_searches())
+        })
+        .expect("it reads");
+    assert_eq!(searched, 3, "{searched} searches of the catalog for three names");
+    drop(second);
+    // A commit later, a snapshot has another catalog, and what was found in the one before is not what it reads.
+    writer.transact(|db| db.put(b"u", b"one", b"2").map(|_| ())).expect("it is committed");
+    let mut third = hold.read().expect("it begins");
+    let got = third.read(|tree| tree.get(At::Newest, b"u", b"one")).expect("it reads");
+    assert_eq!(got, Some(b"2".to_vec()));
+    // And one tree handle that goes from a commit to the next, the writer's own, reads the next's catalog: what it
+    // found in the one before is not kept past it.
+    assert_eq!(writer.tree().get(At::Newest, b"u", b"one"), Ok(Some(b"2".to_vec())));
+    writer.transact(|db| db.put(b"u", b"one", b"3").map(|_| ())).expect("it is committed");
+    assert_eq!(writer.tree().get(At::Newest, b"u", b"one"), Ok(Some(b"3".to_vec())));
+    writer.transact(|db| db.drop_tree(b"u").map(|_| ())).expect("it is committed");
+    assert_eq!(writer.tree().get(At::Newest, b"u", b"one"), Ok(None));
+}

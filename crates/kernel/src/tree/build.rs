@@ -5,15 +5,29 @@
 use super::*;
 
 impl<F: File> Db<F> {
-    /// Bytes too long for a cell, written to pages of their own.
+    /// Bytes too long for a cell, in pages of their own: kept with the commit's pages, and written with them where
+    /// they were placed, in the call of the run they lie in (W3c).
     pub(super) fn spill(&mut self, bytes: &[u8]) -> Result<Spill, Error> {
         let pages = (bytes.len() as u64).div_ceil(self.store.page_size() as u64);
         let page = self.place(pages)?;
         if self.plan.counting {
             return Ok(Spill { len: bytes.len() as u64, page, hash: [0; 16], head: false });
         }
-        own(&mut self.store)?.write_spilled(page, bytes)?;
+        self.out_bytes(page, bytes)?;
         Ok(Spill { len: bytes.len() as u64, page, hash: Blake3::of(bytes), head: false })
+    }
+
+    /// Keep bytes that lie in pages of their own from `first` on as pages of the commit being made, the last padded
+    /// with zeros, as [`store::Store::write_spilled`] writes them: they carry no sum, and are held by the hash of the cell or
+    /// the head that names them.
+    fn out_bytes(&mut self, first: PageNumber, bytes: &[u8]) -> Result<(), Error> {
+        let size = self.store.page_size();
+        for (nth, piece) in (0..).zip(bytes.chunks(size)) {
+            let mut page = vec![0; size];
+            page[..piece.len()].copy_from_slice(piece);
+            self.out(PageNumber::new(first.get() + nth).ok_or(FULL)?, page);
+        }
+        Ok(())
     }
 
     /// What of a grown value is in memory, written as a run of its own, and its head after it, which lists the runs it
@@ -26,7 +40,7 @@ impl<F: File> Db<F> {
         if self.plan.counting {
             return Ok(spill);
         }
-        own(&mut self.store)?.write_spilled(tail, &grown.tail)?;
+        self.out_bytes(tail, &grown.tail)?;
         let stack: Vec<[u8; 32]> = grown.hashing.before_the_last_chunk().1.collect();
         let mut page = vec![0; size];
         let file = self.store.file();
@@ -408,9 +422,14 @@ impl<F: File> Db<F> {
         Ok(left)
     }
 
-    /// Read some of what was dropped whole, and put each page read in the queue with what it spilled: its
-    /// children are dropped in its place. A page that cannot be read now is left for another time.
-    fn walk_dropped(&mut self) {
+    /// Read some of what was dropped whole, and put each page read in the queue with what it spilled, under `number`,
+    /// the commit that reads it: its children are dropped in its place. A page that cannot be read now is left for
+    /// another time.
+    ///
+    /// No commit from the one that dropped it on reaches the page, so it could wait under that one; it waits under
+    /// the commit that read it instead, for the next commit to free as it begins. Freed by this commit, it could be
+    /// taken by it and written over, and a commit refused after that leaves it dropped, to be read again as damage.
+    fn walk_dropped(&mut self, number: u64) {
         for _ in 0..WALKS {
             let Some((commit, child, level)) = self.dropped.pop() else { break };
             let read = self.parts(&child, level).and_then(|(spills, children)| {
@@ -422,8 +441,8 @@ impl<F: File> Db<F> {
                 self.put_off += 1;
                 break;
             };
-            self.space.queue(commit, (child.page.get(), 1));
-            extents.into_iter().flatten().for_each(|run| self.space.queue(commit, run));
+            self.space.queue(number, (child.page.get(), 1));
+            extents.into_iter().flatten().for_each(|run| self.space.queue(number, run));
             self.dropped.extend(children.into_iter().map(|child| (commit, child, level - 1)));
         }
     }
@@ -1322,9 +1341,10 @@ impl<F: File> Db<F> {
         write.spilled.iter().filter(|page| !live.contains(page)).for_each(|page| self.space.give((*page, 1)));
         unnamed(write, size).into_iter().for_each(|extent| self.space.give(extent));
         self.dropped.extend(dropped.into_iter().map(|(child, level)| (number, child, level)));
-        // What is read of what was dropped waits under the commit that dropped it, which may be one nothing holds.
-        self.walk_dropped();
-        self.reclaim_before(newest);
+        // What is read of what was dropped waits under this commit, as what it stopped using does, and the next commit
+        // frees it as it begins: not this one, since what was dropped is still dropped if this commit is refused, to be
+        // read again by the next, and a page of it this commit took and wrote over would be read as damage.
+        self.walk_dropped(number);
         #[cfg(debug_assertions)]
         let (its, after) = (runs_of(pages.keys()), pages.keys().next_back().map(|page| page + 1));
         let written = self.write_space(write.seq, number, &mut pages).and_then(|(spill, said)| {

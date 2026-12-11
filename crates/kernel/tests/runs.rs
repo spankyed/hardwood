@@ -78,6 +78,24 @@ fn a_commits_pages_are_written_in_a_call_for_each_run_and_the_file_is_as_if_writ
     assert!(writes * 2 < by_page, "{writes} writes by runs, {by_page} by pages");
 }
 
+/// The figure expected before it was read (W3c): a commit's values too long for a cell go out with its leaves and
+/// branches, in the calls of the runs they lie in, so the file is asked exactly a call for each run the commit counts,
+/// at every commit, a spill's before it among them. Before, each such value was a call of its own, and two where its
+/// last page was not whole.
+#[test]
+fn a_commit_with_values_in_pages_of_their_own_asks_the_file_a_call_for_each_run_it_counts() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    let mut draw = Draw(3);
+    let (mut writes, mut runs) = (db.store().file().asked(Call::Write).0 as u64, db.runs_written().1);
+    for commit in 0..80u64 {
+        work(&mut db, &mut draw, commit);
+        let (writes_now, runs_now) = (db.store().file().asked(Call::Write).0 as u64, db.runs_written().1);
+        assert_eq!(writes_now - writes, runs_now - runs, "commit {commit}: a call for each run counted");
+        (writes, runs) = (writes_now, runs_now);
+    }
+    eprintln!("values: {writes} calls over 80 commits, each a run counted");
+}
+
 /// The figures expected before they were read, for a commit shaped as the door's step is: a handful of rows put into
 /// a tree of a hundred thousand, no spill, on space a long run of such commits has broken up. A commit's pages were
 /// taken to come from the smallest free extent that holds them all, and only where none does from the largest first;
@@ -361,10 +379,11 @@ fn a_commit_s_chain_goes_out_with_its_last_run_wherever_the_page_past_it_is_free
 }
 
 /// Crafted: two trees grown together, so that each one's pages lie among the other's, one of them dropped, and then
-/// commits of a few pages, of about ninety and of about a hundred and seventy by turns. One of the last takes more
-/// than is free and goes on at the end of the file, and what the drop let go is reclaimed after its pages are
-/// placed: its chain's page past its last is the end of the file while pages are free elsewhere, and the chain is
-/// laid in those, not past the end, which would grow the file for it (`account.rs`,
+/// commits of a few pages, of about ninety and of about a hundred and seventy by turns, and every fourth puts two
+/// values longer than any extent left free. Each such value is a run of its own at the end of the file, and the few
+/// pages the commit writes besides go in what is free and leave some of it: so its chain's page past its last is the
+/// end of the file while pages are free elsewhere, and the chain is laid in those, not past the end, which would grow
+/// the file for it (`account.rs`,
 /// `a_tree_written_over_and_over_stays_the_size_it_was`, found it so). And a chain of two pages is laid where the page
 /// past the commit's last and the one past that are both free.
 ///
@@ -392,6 +411,11 @@ fn a_chain_is_laid_in_what_is_free_and_not_past_the_end_and_goes_out_with_the_la
         let (chain, end) = (db.chain_written(), db.store().end());
         db.begin().expect("no write is open");
         (0..3_000 * (c % 3)).for_each(|n| _ = db.put(b"big", &row(c * 100_000 + n), &[3; 100]).expect("open"));
+        if c % 4 == 3 {
+            // Two values longer than any extent left free: each a run of its own at the end of the file, and the
+            // few pages the commit writes besides in what is free, which is left free in part.
+            (0..2).for_each(|n| _ = db.put(b"long", &row(c * 10 + n), &[4; 40 * 4096]).expect("open"));
+        }
         db.put(b"u", b"x", &[c as u8]).expect("a write is open");
         db.commit().expect("it is committed");
         let chain_now = db.chain_written();

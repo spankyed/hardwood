@@ -204,8 +204,10 @@ fn the_kernel_answers_as_the_reference_stopped_at_every_call_of_every_operation(
             stopped_at_every_call(4096, &ops, &KINDS, false).unwrap_or_else(|what| panic!("deep, seed {seed}: {what}"));
     }
     // Fewer than when the kernel had twenty-three kinds, where this asked for a thousand: the three of marks are
-    // drawn now and ask the system for nothing, and a rollback takes away what a commit would have written.
-    assert!(stops > 500, "{stops} stops");
+    // drawn now and ask the system for nothing, and a rollback takes away what a commit would have written. Fewer
+    // again since a commit's values go out in the calls of its runs (W3c): 533 stops before, 465 after, each call
+    // still stopped at.
+    assert!(stops > 400, "{stops} stops");
 }
 
 /// After every commit the file is walked without the kernel, from the newest commit and from each commit held:
