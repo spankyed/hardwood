@@ -442,6 +442,10 @@ impl<F: File> Db<F> {
                 break;
             };
             self.space.queue(number, (child.page.get(), 1));
+            #[cfg(debug_assertions)]
+            {
+                self.walked += 1 + extents.iter().map(|runs| runs.len() as u64).sum::<u64>();
+            }
             extents.into_iter().flatten().for_each(|run| self.space.queue(number, run));
             self.dropped.extend(children.into_iter().map(|child| (commit, child, level - 1)));
         }

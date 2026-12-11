@@ -595,7 +595,17 @@ with what kind of check it was, and whether a test of the ordinary kind would ha
   since a commit of a hundred rows writes several pages of the chain's change and the whole of a small space is a
   page or two. And such a commit would look at every extent once more: it looks once in each round of taking the
   chain's pages, two in these runs. The test holds the bound that was read, the per-page figure and every extent
-  once a round, and says what was guessed.
+  once a round, and says what was guessed. The reviewer then showed the claim itself was false: a commit that begins
+  the chain again writes the space whole, so its cost grows with the free extents, and the cost is paid for only over
+  the commits before it. `cost.commit-by-what-it-changed` is withdrawn for `cost.run-by-what-it-changed`, and a
+  thousand commits with tables dropped and ranges deleted hold it. That run proved three more figures wrong, each
+  written before its reading. A commit's looks per page written held over eighteen commits and failed at the
+  ninety-ninth: a commit makes free what the commits before it stopped using, and looks at each such extent.
+  Counted as one look each, that failed after a range deleted made a hundred free: freeing an extent looks at it
+  five times, in the queue, joining it, and telling it free. And rounds of taking a chain's pages, written as
+  `2 + ⌈log₁₂₈ p⌉` with slack said to end them at once, came to three where the first took one page: a round's
+  slack may be anything short of a page, and entries added at the head of the lists change what the pages where
+  one list gives way to the next leave unfilled. The bound now derived is `3 + ⌈log₁₁₇ p⌉`.
 - **2026-12-10, the kernel's writer. A run's length, written before it was read.** W3 writes a commit's pages one
   call a run. Before the reading, the figure written was a run of at least 8 pages over the sim's drive of 80
   commits. It was 7.9: 12,201 pages in 1,545 runs, 3,513 writes against 14,169 a page at a time. How long a run

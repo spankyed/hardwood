@@ -541,6 +541,12 @@ pub struct Costs {
     /// The commits that began the space's chain again, writing all of the space, and looking at every extent it has
     /// once, as many commits after as the chain's whole has pages (design.md, What a commit says of the space).
     pub chains_begun_again: u64,
+    /// Of the extents looked at, those made free that waited, each once: what commits before stopped using, looked at
+    /// by the commit that frees it ([`Space::released`](crate::space::Space::released)).
+    pub extents_released: u64,
+    /// The extents its commits put in the queue as they read what was dropped whole, a page or a value's run each:
+    /// what a drop or a range deleted stopped using, which no page written stands for.
+    pub extents_walked: u64,
 }
 
 /// What a page names: the rests in pages of their own, each key's then each value's in the order of its cells or its
@@ -886,6 +892,9 @@ pub struct Db<F: File> {
     /// How many of its commits began the space's chain again, writing it whole: [`Db::costs`].
     #[cfg(debug_assertions)]
     begun_again: u64,
+    /// How many extents its commits put in the queue as they read what was dropped whole: [`Db::costs`].
+    #[cfg(debug_assertions)]
+    walked: u64,
     /// Whether a write holds a leaf it changes as rows: [`Db::write_by_rows`].
     #[cfg(debug_assertions)]
     by_rows: bool,
@@ -1274,6 +1283,8 @@ impl<F: File> Db<F> {
             #[cfg(debug_assertions)]
             begun_again: 0,
             #[cfg(debug_assertions)]
+            walked: 0,
+            #[cfg(debug_assertions)]
             by_rows: false,
             #[cfg(debug_assertions)]
             moved: (0, 0),
@@ -1348,12 +1359,18 @@ impl<F: File> Db<F> {
     }
 
     /// What it has cost since it was made or opened, of what the file it writes does not say: for a check that each is
-    /// bounded by what a commit changed (`cost.commit-by-what-it-changed`), in a build with checks.
+    /// bounded by what a commit changed (`cost.run-by-what-it-changed`), in a build with checks.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     #[must_use]
     pub fn costs(&self) -> Costs {
-        Costs { rows_hashed: self.lifted, extents_looked_at: self.space.looked(), chains_begun_again: self.begun_again }
+        Costs {
+            rows_hashed: self.lifted,
+            extents_looked_at: self.space.looked(),
+            chains_begun_again: self.begun_again,
+            extents_released: self.space.released(),
+            extents_walked: self.walked,
+        }
     }
 
     /// Whether a write holds a leaf it changes as rows, as it did before it held one as its page's bytes: for a check

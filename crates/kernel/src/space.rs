@@ -48,6 +48,8 @@ pub struct Space {
     undo: Option<Undo>,
     /// How many extents it has looked at, in a build with checks: [`Space::looked`].
     looked: Looked,
+    /// Of those, how many it looked at to make free what waited: [`Space::released`].
+    released: Looked,
 }
 
 /// A count of the extents a space has looked at: each one an operation reads of its free extents, of those held out,
@@ -126,12 +128,21 @@ impl Space {
     }
 
     /// How many extents it has looked at since it was made: each one an operation read of what is free, held out, said
-    /// to be free or waiting. Counted in a build with checks, for `cost.commit-by-what-it-changed`.
+    /// to be free or waiting. Counted in a build with checks, for `cost.run-by-what-it-changed`.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     #[must_use]
     pub fn looked(&self) -> u64 {
         self.looked.0.get()
+    }
+
+    /// Of what [`Space::looked`] counts, the extents it made free that waited, each once, as the oldest commit held
+    /// passes the commit that stopped using it: what a commit looks at for what commits before it stopped using.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn released(&self) -> u64 {
+        self.released.0.get()
     }
 
     /// What `check` answers, what it looks at not counted: a check's reading of the space is not an operation's.
@@ -434,6 +445,8 @@ impl Space {
         while let Some(entry) = self.queued.first_entry().filter(|entry| *entry.key() <= oldest) {
             let (commit, extents) = entry.remove_entry();
             self.look(extents.len() as u64);
+            #[cfg(debug_assertions)]
+            self.released.0.set(self.released.0.get() + extents.len() as u64);
             self.queued_pages.remove(&commit);
             for &extent in &extents {
                 self.wait((commit, extent), false);
