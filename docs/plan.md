@@ -483,12 +483,25 @@ Not claims yet: each needs a decision before it can be one.
 - Whether a believed page is searched in the map, and not copied out to be searched ([track.md](track.md), The
   floor, R13). design.md's Reads has a page whose structure a read walks copied out of the map whole, into bytes
   the door owns. LMDB searches a page where it lies, and that copy is what is left of a point read over LMDB's
-  once a reader keeps its branches (R11) and begins with the tree the reader before it left (R12). It would cost
-  the rule that a page is read from owned bytes, and a second kernel that reads the map under the copy's guard,
-  where a fault in the middle of a search is a failed read as it is in the middle of a copy. It touches
-  `reader.believes-what-it-summed`: a page searched in the map was summed when it was first believed, and changes
-  under a search only by rot or by a writer that breaks `cost.page-written-once`. It is decided after a reading,
-  with the machine quiet, of what the copy costs a get.
+  once a reader keeps its branches (R11) and begins with the tree the reader before it left (R12). Read against
+  the map's guard (`crates/sys/src/mapped.rs`), it need not cost the rule that nothing holds a reference into the
+  map, nor a second kernel under the guard: the only instructions that read the map are the one copy's, and a
+  search can be made of copies, of what it touches and no more. Two forms, the first without a change to the
+  format's readers:
+  - **A leaf that is not kept is copied into one buffer the reader has** and searched there: a page copied still,
+    4 KiB, but no allocation for it, nothing put among what is kept and nothing pushed out. A get asks the allocator
+    for its value alone, and with a closure (E3) for nothing.
+  - **A believed leaf is searched by copying out what the search touches:** its header, prefix and slots in one
+    copy, some 200 bytes, then the cell at each of the seven or so places a binary search looks, then the value
+    found: under a kilobyte where it copied four. It asks a reader of a leaf over parts of it, beside the one over
+    a whole page, held to that one on every bit as R3's search was held to the rows.
+  Either is for a reader whose slot holds its commit and for a write's reads of pages it has not changed, whose
+  pages are not given out while they read (`reclaim.rs`); a `ReadOnly` holds no slot, and copies a page whole and
+  holds the copy to what its parent says, as now. It touches `reader.believes-what-it-summed`: a page searched in
+  parts was summed whole when it was first believed, and its header is read again each time and held to what its
+  parent says, so a page used again is seen; it changes under a search otherwise only by rot or by a writer that
+  breaks `cost.page-written-once`. The first form is R13's first piece; the second is decided by what the first
+  leaves of a get over LMDB's.
 - Whether a page is larger than 4 KiB for a database of apack's shape ([track.md](track.md), E2 and The floor). A
   reply flush touches 120 pages of 4 KiB where LMDB touches 81 of 16 KiB: half again as many pages and a third
   of the bytes. What a page costs whatever its size is paid more often, and what it costs by the byte less. It

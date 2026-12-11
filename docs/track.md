@@ -236,11 +236,13 @@ What is over the design's best, and what closes it:
 What is over LMDB's at the design's best, and the change that would close it (plan.md, Open questions):
 
 - **A leaf copied to be searched.** design.md has a page whose structure a read walks copied out of the map
-  whole. LMDB searches it where it lies. The change: a page that is believed is searched in the map by a kernel
-  that compares under the copy's guard, and only the value found is copied out. It costs the door its rule that
-  a page is read from owned bytes, and a second audited kernel; a fault mid-search is a failed read as it is
-  mid-copy. It rests on `cost.page-written-once` and on a held commit's pages not being given out, which is the
-  rule of design.md's Free space. **R13**, a reading of it first.
+  whole. LMDB searches it where it lies. The reading is done (plan.md, Open questions): the map's guard is one
+  copy, and a search can be made of copies of what it touches, so the rule that nothing holds a reference into
+  the map stands. **R13**, in two pieces: a leaf that is not kept is copied into one buffer the reader has and
+  asks the allocator nothing; then a believed leaf is searched by copying its slots and the cells it looks at,
+  under a kilobyte for four. Count: allocations a get, 1 for its value and none by closure; bytes copied a get.
+  It rests on `cost.page-written-once` and on a held commit's pages not being given out, which is the rule of
+  design.md's Free space.
 
 ### Writes
 
