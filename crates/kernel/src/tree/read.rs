@@ -1045,7 +1045,7 @@ impl<F: File> Db<F> {
     /// [`Db::many_in`] of the page `child` and those under it, each searched in its bytes as a get searches it
     /// ([`Db::get_on_page_with`]). One key is got as a get gets it, its leaf by parts where it may be. Several are
     /// looked for in the page read whole: a branch gives each of its children the keys under it, and a leaf's
-    /// cells are searched for each key.
+    /// cells are searched for each key from where the key before it was found or would have been.
     fn many_on_page<K: AsRef<[u8]>>(
         &mut self,
         child: &Child,
@@ -1064,12 +1064,23 @@ impl<F: File> Db<F> {
         let (bytes, is_leaf) = self.believed(child, level)?;
         if is_leaf {
             let leaf = Leaf::open(&bytes)?;
+            // No cell before `from` is at or past a key left, and `last` is where the key before was found.
+            let (mut from, mut last) = (0, None);
             for (nth, key) in keys.iter().enumerate() {
-                let found = cells::search(leaf.len(), |at| {
-                    self.looked += 1;
-                    cells::order(leaf.prefix(), &leaf.cell(at)?.key, key.as_ref(), |rest| self.spilled(rest))
-                })?;
-                let Ok(at) = found else {
+                let key = key.as_ref();
+                // A key given again is answered as it was, and one after it is looked for from the cell after the
+                // one it was found at, or from the cell it would have been at.
+                if nth == 0 || keys[nth - 1].as_ref() != key {
+                    let found = cells::search_from(leaf.len(), from, |at| {
+                        self.looked += 1;
+                        cells::order(leaf.prefix(), &leaf.cell(at)?.key, key, |rest| self.spilled(rest))
+                    })?;
+                    (from, last) = match found {
+                        Ok(at) => (at + 1, Some(at)),
+                        Err(at) => (at, None),
+                    };
+                }
+                let Some(at) = last else {
                     each(first + nth, None);
                     continue;
                 };
