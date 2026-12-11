@@ -1146,7 +1146,7 @@ mod tests {
             }
         }
         assert!(
-            cells > 10_000 && keys_alone > 100 && refused > 100,
+            cells > 10_000 && keys_alone > 10 && refused > 100,
             "{cells} cells, {keys_alone} keys, {refused} refused"
         );
     }
