@@ -955,6 +955,17 @@ code.
     50.0: the walk is 6.8 of that 19.5, and both make the same two copies into the same kind of list, so some 12
     ns a row is not yet accounted for. It is to be split by samples of the two side by side before anything is
     changed for it.
+- **R13.** A leaf searched by parts. With R11 a get copies one page, its leaf, where the leaf is not among the
+  pages kept, and that copy is what is left over LMDB's: with every leaf kept, on a copy, a get read 1.40 µs
+  where the head read 1.69 and LMDB 1.35 to 1.4 (The floor, the reads timed together). The design's first answer,
+  the leaf's bytes read into a page already allocated, was tried there too and bought nothing: what a get pays is
+  the four thousand bytes brought through memory, not the allocation.
+  - **Written before it was built:** a get of a leaf that is believed and not kept copies the leaf's first 256
+    bytes, 64 bytes at each cell its search looks at and the cell it finds: under 700 bytes of a page of 4,096
+    where a leaf has some thirty rows, in seven or eight copies. A get inside a snapshot **1.50 µs** at the least
+    of rounds, from 1.69, against LMDB's 1.35 to 1.4: the 0.29 the whole copy costs, less what seven guarded
+    copies cost over one. A leaf read by parts and read again before another is costs a whole read the second
+    time, so a get of one key again and again is not slower than it was after its second.
 
 ## The checkpoint
 
