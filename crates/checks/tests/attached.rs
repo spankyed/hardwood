@@ -1,7 +1,7 @@
 //! Processes attached to one session, and what one of them does to the rest: a sync that fails and the recovery
 //! after it, a checkpointer that stalls or dies at any of its calls, and holders of what a writer would reuse.
 
-mod watched;
+use crate::watched;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;

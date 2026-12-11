@@ -1,8 +1,8 @@
 //! Which of the journal's checkpoint records a recovery starts from: one that was never published hides none that was
 //! and is not believed, and one that did not verify is not kept as the one before.
 
-mod between;
-mod chain;
+use crate::between;
+use crate::chain;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

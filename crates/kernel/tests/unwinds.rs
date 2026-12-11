@@ -1,8 +1,6 @@
 //! A write whose closure panics, the panic caught: the writer lock is let go, nothing of the write is kept, and the
 //! process goes on. And a checkpoint that never waits for the writer lock.
 
-mod hooked;
-
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 

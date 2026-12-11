@@ -1,8 +1,6 @@
 //! A process that stalls between listing the journal's segments and opening them, for as long as another takes to
 //! delete every segment it listed.
 
-mod hooked;
-
 use std::cell::Cell;
 
 use hardwood_format::journal::Kind;

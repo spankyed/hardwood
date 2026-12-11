@@ -2,7 +2,7 @@
 //! whether it recovers, which is whether it stores into the lock file's words, since an open that joins stores
 //! nothing there.
 
-mod watched;
+use crate::watched;
 
 use std::collections::BTreeSet;
 use std::rc::Rc;

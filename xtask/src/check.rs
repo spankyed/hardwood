@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use crate::{Outcome, claims, layers, ledger, rows};
+use crate::{Outcome, claims, layers, ledger, listed, rows};
 
 /// The crate whose tests a pull request runs apart, once, and only where they can change (`.github/workflows/ci.yml`).
 pub const MODELS: &str = "hardwood-models";
@@ -40,10 +40,11 @@ pub fn all(root: &Path, except_models: bool) -> Outcome {
     };
 
     type Part<'a> = (&'static str, Box<dyn Fn() -> Outcome + 'a>);
-    let parts: [Part; 7] = [
+    let parts: [Part; 8] = [
         ("layers", Box::new(|| layers::check(root, layers::LAYERS))),
         ("claims", Box::new(|| ledger::check(root, &claims::LEDGER))),
         ("rows", Box::new(|| rows::check(root))),
+        ("listed", Box::new(|| listed::check(root))),
         ("format", Box::new(|| run(&["fmt", "--all", "--check"], &[]))),
         ("lints", Box::new(|| run(&["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"], &[]))),
         (
