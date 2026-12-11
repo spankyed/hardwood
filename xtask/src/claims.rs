@@ -601,6 +601,14 @@ const CLAIMS: &[Claim] = &[
         &[by(5, Sim)],
     ),
     claim(
+        "cost.read-in-its-pages",
+        "A read of rows that lie in their pages turns no page into rows in memory: a get, a scan, a count, a rank, a \
+         select and a summary each search a page where the store has it. A count or a summary of a range reads the \
+         pages its two ends are in and the pages above them, and no page between; a scan asks the allocator for the \
+         keys and the values it answers and for nothing more a row, and a count for nothing.",
+        &[by(5, Sim)],
+    ),
+    claim(
         "cost.snapshot-opens-nothing",
         "A snapshot begun in a process that has begun one before opens no file and maps none.",
         &[by(5, Sim)],

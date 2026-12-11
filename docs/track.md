@@ -955,6 +955,33 @@ code.
   to remove and not a smaller copy's.
 - **R8.** `scan`, `count`, `rank` and the reads a write makes walk `Leaf::cells` and `Branch` entries in a page's
   bytes. W5 does this for a write; R8 is the rest.
+  - **Written before it was built** (the floor table, #371): a scan asks the allocator twice a row where it asked
+    4.03 times, and takes about 1.2 times LMDB's where it took 3.2; a count of 100,000 turns no page into rows
+    where it turned 6, asks the allocator nothing where it asked 1,173 times, and stays under LMDB's 0.09.
+  - **Read, the counts:** no page turned into rows by a scan, a count, a rank, a select, a sum or a least and
+    greatest, in a reader and inside a write, where 6,585 such reads of a tree of 3,000 rows turned 20,456. A
+    scan of 10,000 rows asks the allocator 20,017 times where it asked 40,792: a key and a value a row, and 17
+    for the list as it grows and the buffer each key is put together in. A count asks nothing, of 100 rows or of
+    10,000. A rank asks once, for the key it is asked with as a range's end; a select three times, for what it
+    answers. A count or a sum of a range with one end reads one page at each level, and where the end is where a
+    leaf begins, no leaf.
+  - **The times** beside LMDB are owed: taken with the machine quiet, and written here against 1.2.
+  - **How.** A range's ends are searched for in a leaf's cells and a branch's entries as a key is
+    (`cells::below`). In a branch, the entries between the two ends are whole in the range by the separators'
+    order, so only the first and the last are asked whether they are, and gone into if not. A page a branch in
+    memory leads to is told whether its keys begin in the range and whether they end in it: two facts, where it
+    was handed the two keys they lie between.
+  - **Held by** `crates/kernel/tests/in_place.rs`: every answer against a list of the rows, over 729 ranges of
+    every kind of end, keys that go on elsewhere and values that lie elsewhere, forward, backward and limited;
+    every row selected by its place and every key got; every key, every key between two and every beginning of
+    each as a start and as an end, which is every separator; the pages read at each; and all of it inside a
+    write that has changed some leaves. `crates/measure/tests/walks.rs` holds the allocator's counts. 45 mutants
+    planted by hand, each caught. One was left at first, the answer of none for a row past a leaf's last, which
+    only a leaf of fewer rows than its parent says reaches and no writer writes. It is reached by an operation
+    written by hand (the kernel's writer, reading #372): a tree built aside and planted with one added to its
+    root's count, the row past its last then asked of a leaf, and of a branch that has no entry it is under.
+  - **What is left of a scan's row:** the key and the value copied out, which `scan` answers. R9 and E3 give
+    them to a closure where they lie.
 - **R9.** The door's scan gives each row to a closure, or fills one buffer: plan.md already owes reads by
   closure. This changes the door, so its exemplars change with it.
 - **R11.** A reader keeps its branches apart from its leaves. Counted for the floor table on #365's head,
