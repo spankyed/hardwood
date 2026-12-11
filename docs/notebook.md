@@ -29,6 +29,12 @@ whoever writes this up.
   rule is a sync for an earlier epoch's number to the newest epoch's first commit, and without it the caller is never
   answered (11 steps, then its sync syncs nothing for ever). The kernel's test fails on master. Of three hand
   mutants, a sync to the newest, `<=` for `<`, and the number itself, each fails a test.
+- **2026-12-11, the kernel's writer. A length asked before every write.** hardwood-performance, counting system
+  calls in a commit, found 27 asks of the file's length for 24 writes: `Handle::write` asked before each, to refuse
+  one past the end, though the handle already kept a known length for reads through the map. A write within what
+  the open knows now asks nothing; `len()` keeps what it learns. The simulated system still refuses a write past the
+  end, always knowing the length, so the kernel's own mistake is still found there. Two hand mutants, a write that
+  always asks and a `len()` that does not keep what it learns, each fail the new test.
 - **2026-12-11, the kernel's writer. A swap the model made one step, and a reader it did not have.**
   hardwood-performance, building R12, a reader that begins from the tree the reader before it left where its slot
   holds that very commit, found that a slot holding a number does not keep that commit whole. A writer that finds
