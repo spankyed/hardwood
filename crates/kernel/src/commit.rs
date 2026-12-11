@@ -46,6 +46,7 @@
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::fmt;
 use core::ops::Bound;
 
@@ -455,6 +456,9 @@ pub struct Hold<S: System> {
     /// an attachment, and again by the first after the process attaches again, so that a reader of the attachment
     /// before reads its own and sets nothing in this one.
     reading: Option<(u64, Rc<Store<S::File>>)>,
+    /// The tree the last of this hold's readers to end left, for the next to begin with ([`Left`]). A reader has it
+    /// while it reads, so of two at once the second begins with none.
+    left: Rc<RefCell<Option<Left<S::File>>>>,
     /// The write that is open, if one is: its number, and where its transaction begins in the journal. One begun by
     /// [`Hold::begin`] is open across calls, with the writer lock held.
     open: Option<Open>,
@@ -538,6 +542,7 @@ impl<S: System> Hold<S> {
             attached,
             restored: None,
             reading: None,
+            left: Rc::new(RefCell::new(None)),
             open: None,
             passed: 0,
             refused: None,
@@ -787,6 +792,7 @@ impl<S: System> Hold<S> {
             attached,
             restored,
             reading: None,
+            left: Rc::new(RefCell::new(None)),
             open: None,
             passed: 0,
             refused: None,
@@ -871,6 +877,7 @@ impl<S: System> Hold<S> {
             attached,
             restored: None,
             reading: None,
+            left: Rc::new(RefCell::new(None)),
             open: None,
             passed: 0,
             refused: None,
@@ -1992,15 +1999,32 @@ impl<S: System> Hold<S> {
         };
         let lock = Rc::clone(&self.lock);
         let root = self.lock.root();
-        let mut reader = Reader { slots, at, lock, generation: self.attached, held, seq: held, db: None };
-        let store = match &self.reading {
-            Some((attached, store)) if *attached == self.attached => Ok(Rc::clone(store)),
-            _ => Store::reading(self.system.data()?).map(Rc::new).map_err(tree::Error::Store),
+        let left = Rc::clone(&self.left);
+        let mut reader = Reader { slots, at, lock, generation: self.attached, held, seq: held, db: None, left };
+        // What the reader before left, if it read under this attachment: one of an attachment before read through
+        // that one's store, and what it kept is dropped with it.
+        let before = self.left.borrow_mut().take().filter(|left| left.attached == self.attached);
+        let db = match before {
+            // The tree of the very commit this slot holds, where that is still the committed number now that the
+            // slot holds it: it is this snapshot's, whole, and nothing is read for it. The number is looked at again
+            // because a slot does not keep the commit it holds whole by holding it: a commit published between the
+            // reader's load of the number and its slot's holding it was looked for by no writer, and the next may
+            // use again what that one freed. With the number unchanged once the slot holds it, every commit after
+            // is published after, and its writer's look finds the slot.
+            Some(Left { of: Some(of), db, .. }) if of == held && self.lock.committed() == held => Ok((db, held)),
+            // A tree of another commit: its pages are kept, and this commit's root is read from the file.
+            Some(Left { mut db, .. }) => db.follow_root_to_read(held, root).map(|seq| (db, seq)),
+            None => {
+                let store = match &self.reading {
+                    Some((attached, store)) if *attached == self.attached => Ok(Rc::clone(store)),
+                    _ => Store::reading(self.system.data()?).map(Rc::new).map_err(tree::Error::Store),
+                };
+                if let Ok(store) = &store {
+                    self.reading = Some((self.attached, Rc::clone(store)));
+                }
+                store.map(Db::shared).and_then(|mut db| db.follow_root_to_read(held, root).map(|seq| (db, seq)))
+            }
         };
-        if let Ok(store) = &store {
-            self.reading = Some((self.attached, Rc::clone(store)));
-        }
-        let db = store.map(Db::shared).and_then(|mut db| db.follow_root_to_read(held, root).map(|seq| (db, seq)));
         match db {
             Ok((db, seq)) => {
                 reader.db = Some(db);
@@ -3003,6 +3027,24 @@ pub struct Reader<S: System> {
     /// The commit the root it read is of, which is no older than what the slot holds.
     seq: Seq,
     db: Option<Db<S::File>>,
+    /// Where its tree is left when it ends, for its hold's next reader.
+    left: Rc<RefCell<Option<Left<S::File>>>>,
+}
+
+/// The tree a reader left when it ended, for the next reader of its hold to begin with (R7, R12).
+///
+/// Its pages are the next reader's whatever commit that one is of: a page kept is used only where it is the child
+/// its parent has. The tree itself, its root and what was found in its catalog, is the next reader's only where
+/// that one's slot holds the very commit the tree is of. A commit is one tree, under one attachment a number is one
+/// commit, and a slot that holds a commit keeps every page of it, so nothing is read to begin there. It is said to
+/// be of a commit only where that commit was said committed when its root was read: a root is named before its
+/// commit is said, and a tree read in between is of a commit no slot held.
+struct Left<F: File> {
+    /// The attachment the reader read under.
+    attached: u64,
+    /// The commit the tree is of, if the reader's slot held that very commit.
+    of: Option<Seq>,
+    db: Db<F>,
 }
 
 impl<S: System> fmt::Debug for Reader<S> {
@@ -3053,7 +3095,8 @@ impl<S: System> Reader<S> {
 impl<S: System> Drop for Reader<S> {
     fn drop(&mut self) {
         if let Some(db) = self.db.take() {
-            db.leave();
+            let of = (self.seq == self.held).then_some(self.seq);
+            *self.left.borrow_mut() = Some(Left { attached: self.generation, of, db });
         }
         self.slots.store(2 * self.at, readers::Slot::Empty.word());
     }

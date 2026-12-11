@@ -111,6 +111,12 @@ pub trait File {
 
     /// Write `bytes` at `at`, over what is there.
     ///
+    /// Within the file as this open last knew it, by its own growing and cutting and by the length it last asked
+    /// ([`File::len`]), a system may write without asking the length again: another open cuts the file only under the
+    /// writer lock, and the writer asks it as it takes the lock (`Store::measure`, a journal append's room). So a
+    /// write past the end another open cut to, with the length not asked since, is the writer's mistake, and is
+    /// refused on the simulated system, which always knows the length.
+    ///
     /// # Errors
     ///
     /// [`Fault::PastTheEnd`] if they are not all within the file, and nothing is then written. [`Fault::Io`] if
