@@ -23,6 +23,7 @@ const ROWS: u32 = 2_000;
 #[derive(Debug, Default)]
 struct Counts {
     asked: AtomicU64,
+    copying: AtomicU64,
     copies: AtomicU64,
     copied: AtomicU64,
     of_data: AtomicU64,
@@ -34,10 +35,13 @@ struct Counts {
     punches: AtomicU64,
 }
 
-/// The counts as they stand: asks of the length, copies out of a file, their bytes and how many were of the data file, writes, bytes written, syncs, grows, cuts, holes punched.
+/// The counts as they stand: asks of the length, those of them a copy made, copies out of a file, their bytes and
+/// how many were of the data file, writes, bytes written, syncs, grows, cuts, holes punched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Read {
     asked: u64,
+    /// Of the asks, those a copy out of a file made.
+    copying: u64,
     copies: u64,
     copied: u64,
     of_data: u64,
@@ -53,6 +57,7 @@ impl Counts {
     fn read(&self) -> Read {
         Read {
             asked: self.asked.load(Relaxed),
+            copying: self.copying.load(Relaxed),
             copies: self.copies.load(Relaxed),
             copied: self.copied.load(Relaxed),
             of_data: self.of_data.load(Relaxed),
@@ -70,6 +75,7 @@ impl Read {
     fn since(self, before: Read) -> Read {
         Read {
             asked: self.asked - before.asked,
+            copying: self.copying - before.copying,
             copies: self.copies - before.copies,
             copied: self.copied - before.copied,
             of_data: self.of_data - before.of_data,
@@ -101,6 +107,14 @@ impl Tallied {
         answer
     }
 
+    /// Do `call`, which reads the file, and add the asks it made to those of a copy as well.
+    fn copying<T>(&self, call: impl FnOnce(&Handle) -> T) -> T {
+        let before = self.handle.asked();
+        let answer = self.asking(call);
+        self.counts.copying.fetch_add(self.handle.asked() - before, Relaxed);
+        answer
+    }
+
     fn asking_mut<T>(&mut self, call: impl FnOnce(&mut Handle) -> T) -> T {
         let before = self.handle.asked();
         let answer = call(&mut self.handle);
@@ -116,13 +130,14 @@ impl File for Tallied {
 
     fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
         self.counts.copies.fetch_add(1, Relaxed);
-        self.counts.of_data.fetch_add(u64::from(self.data), Relaxed);
         self.counts.copied.fetch_add(into.len() as u64, Relaxed);
-        self.asking(|handle| handle.copy_out(at, into))
+        self.counts.of_data.fetch_add(u64::from(self.data), Relaxed);
+        self.copying(|handle| handle.copy_out(at, into))
     }
 
     fn compare(&self, at: u64, len: usize, with: &[u8]) -> Result<Ordering, Fault> {
-        self.asking(|handle| handle.compare(at, len, with))
+        self.counts.copies.fetch_add(1, Relaxed);
+        self.copying(|handle| handle.compare(at, len, with))
     }
 
     fn crc32c(&self, before: u32, input: &[u8]) -> u32 {
@@ -253,6 +268,11 @@ fn key(n: u32) -> Vec<u8> {
 /// its open knows. Where it grows the data file it asks twice more, once by the store that finds no room and once
 /// by the file that grows. None here cuts a file or punches a hole.
 ///
+/// A copy out of a file asks where no map covers what it reads. A commit's few reads are covered on Linux and
+/// macOS and ask nothing; on Windows they are not, and each asks once: 5 asks a commit where 2 are read elsewhere
+/// (run 48786777224). So the asks a copy made are counted apart: none where the map covers, and no more than one a
+/// copy anywhere.
+///
 /// Written before the run, for a commit that changes one row of a tree of 2,000: no ask; no grow, cut or punch; one
 /// write to the journal; and the data file's changed pages, the row's leaf, its tree's root, the catalog's leaf and
 /// one page of the space kept, in four writes or fewer of 16 KiB together; no sync, in a directory opened without
@@ -278,7 +298,10 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
     assert_eq!(hold.tree().get(At::Newest, b"t", &key(1_000)), Ok(Some(vec![5; 100])));
     for (round, commit) in each.iter().enumerate() {
         assert_eq!((commit.cuts, commit.punches), (0, 0), "commit {round}: {each:#?}");
-        assert_eq!(commit.asked, 2 + 2 * commit.grows, "commit {round}: {each:#?}");
+        assert_eq!(commit.asked - commit.copying, 2 + 2 * commit.grows, "commit {round}: {each:#?}");
+        assert!(commit.copying <= commit.copies, "commit {round}: {each:#?}");
+        #[cfg(not(windows))]
+        assert_eq!(commit.copying, 0, "commit {round}: {each:#?}");
         assert_eq!(commit.syncs, 0, "commit {round}: {each:#?}");
         assert!((2..=3).contains(&commit.writes), "commit {round}: {each:#?}");
         assert_eq!(commit.bytes, 4 * u64::from(PAGE) + 190, "commit {round}: {each:#?}");
@@ -294,7 +317,10 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
         assert!(commit.bytes >= 50 * u64::from(PAGE), "a wide commit {round} wrote little: {wide:#?}");
         assert!(commit.writes <= 4, "a wide commit {round}: {wide:#?}");
         assert_eq!((commit.cuts, commit.punches), (0, 0), "a wide commit {round}: {wide:#?}");
-        assert_eq!(commit.asked, 2 + 2 * commit.grows, "a wide commit {round}: {wide:#?}");
+        assert_eq!(commit.asked - commit.copying, 2 + 2 * commit.grows, "a wide commit {round}: {wide:#?}");
+        assert!(commit.copying <= commit.copies, "a wide commit {round}: {wide:#?}");
+        #[cfg(not(windows))]
+        assert_eq!(commit.copying, 0, "a wide commit {round}: {wide:#?}");
     }
     let grown: u64 = each.iter().chain(&wide).map(|commit| commit.grows).sum();
     assert!(grown > 0, "no commit grew the file: the asks of a grow were not met");

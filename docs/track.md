@@ -781,6 +781,7 @@ written before the run. No write asks, which is what #380 says. The two are the 
 write opens (`commit.rs`, `ready`), and `Journal::append` asking its segment's length for room. A commit that
 grows the data file asks twice more: `Store::room_for` asks before it grows, and the file that grows asks again.
 A commit that changes every fifth row asks the same two: a commit's asks do not rise with its writes.
+On Windows a commit asks five: its few reads are of what no map covers there, and each copy asks, which is a piece of its own after these.
 
 The rest as read: one row is two or three writes of 16,574 bytes, four pages and a record of 190. Every fifth row
 is three or four writes of 288,032 bytes, where ten or more was written: 70 pages that lie one after another go
