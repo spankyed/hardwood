@@ -406,3 +406,62 @@ fn a_join_to_the_page_before_keeps_where_what_it_joined_met() {
         assert_eq!(db.joins_of_more(), u64::from(as_before), "{as_before}: a join of three");
     }
 }
+
+/// Run `ops`, written one to a line as `begin`, `commit`, `put <key> <bytes>` or `delete <key>`, on a database of
+/// pages of `PAGE` bytes that joins by the old rule or not, and say how many joins the old rule cut back. A value is
+/// as many bytes of one value as its line says: only its length weighs. What an operation answers is not looked at.
+fn run(ops: &str, as_before: bool) -> u64 {
+    let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+    if as_before {
+        db.join_as_before();
+    }
+    for line in ops.lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        let _ = match words[..] {
+            ["begin"] => db.begin().map(|()| ()),
+            ["commit"] => db.commit().map(|_| ()),
+            ["put", key, bytes] => {
+                db.put(b"t0", key.as_bytes(), &vec![7; bytes.parse().expect("a length")]).map(|_| ())
+            }
+            ["delete", key] => db.delete(b"t0", key.as_bytes()).map(|_| ()),
+            ["putx", key, hex] => {
+                let value: Vec<u8> = (0..hex.len()).step_by(2).map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap()).collect();
+                db.put(b"t0", key.as_bytes(), &value).map(|_| ())
+            }
+            _ => panic!("no such operation: {line}"),
+        };
+    }
+    db.joins_cut_back()
+}
+
+/// Two branches are weighed as the join gives them: the second's first entry under the separator its parent has for
+/// it, where that entry holds nothing and the first written keeps its own key. Weighed with the separator on the first
+/// written, as it once was, the pair was joined and cut back where they met. Of the night's long test (2026-12-11),
+/// a deep tree's seed 1 at 65,730 operations, made small: keys of 405 bytes.
+#[test]
+fn two_branches_are_weighed_with_the_separator_where_the_join_puts_it() {
+    let ops = include_str!("joined/seed-1.txt");
+    assert!(run(ops, true) > 0, "the old rule cuts a join back: the case is met");
+    assert_eq!(run(ops, false), 0);
+}
+
+/// A node joins made is weighed against every page what it was made of was read as, and not where the last two met
+/// alone: a leaf of six rows, then of two, then two, was cut at six and eight, the three it was read as, with each
+/// join seen as cutting back nowhere. Of the night's long test (2026-12-11), a deep tree's seed 4 at 31,011
+/// operations, made small: keys of 405 bytes.
+#[test]
+fn a_join_of_three_is_weighed_against_every_page_it_was_read_as() {
+    let ops = include_str!("joined/seed-4.txt");
+    assert!(run(ops, true) > 0, "the old rule cuts a join back: the case is met");
+    assert_eq!(run(ops, false), 0);
+}
+
+#[test]
+fn scratch_hex() {
+    for seed in [1, 4] {
+        let ops = std::fs::read_to_string(format!("{}/seed-{seed}-hex.txt", env!("SHRUNK_OUT"))).unwrap();
+        let old = std::panic::catch_unwind(|| run(&ops, true));
+        let new = std::panic::catch_unwind(|| run(&ops, false));
+        eprintln!("seed {seed}: old {:?} new {}", old.ok(), if new.is_ok() { "ok" } else { "PANIC" });
+    }
+}
