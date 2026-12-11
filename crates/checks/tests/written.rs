@@ -4,7 +4,8 @@
 //!
 //! A write's calls to the data file are taken in steps: each put, in which it may spill, and its commit. In every
 //! step a page is written at most once, and pages that lie one after another are given in one call: no two calls of
-//! a step meet. Every page written with a sum was summed once since it was last written.
+//! a step meet. Every page written with a sum was summed once since it was last written, a read's own sum of a page
+//! it reads, which holds the page to its checksum, apart.
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -31,6 +32,9 @@ struct Log {
     calls: Vec<(u64, u64, u64)>,
     /// What was summed since it was last written, by the bytes summed.
     summed: HashMap<Vec<u8>, u64>,
+    /// Pages read whole and not yet summed, by the bytes past their sum: the sum a read makes to hold a page to its
+    /// checksum is the read's, not one a write makes of a page it writes.
+    read: HashMap<Vec<u8>, u64>,
     /// Pages written with a sum, and of them those not summed exactly once since they were last written.
     sealed: u64,
     not_once: Vec<(u64, u64)>,
@@ -47,7 +51,14 @@ impl File for Logged {
         self.sim.len()
     }
     fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
-        self.sim.copy_out(at, into)
+        self.sim.copy_out(at, into)?;
+        if at.is_multiple_of(PAGE as u64) && into.len().is_multiple_of(PAGE) {
+            let mut log = self.log.borrow_mut();
+            for page in into.chunks(PAGE) {
+                *log.read.entry(page[8..].to_vec()).or_default() += 1;
+            }
+        }
+        Ok(())
     }
     fn compare(&self, at: u64, len: usize, with: &[u8]) -> Result<Ordering, Fault> {
         self.sim.compare(at, len, with)
@@ -55,7 +66,16 @@ impl File for Logged {
     fn crc32c(&self, before: u32, input: &[u8]) -> u32 {
         // A page is summed in parts: its first four bytes, four zeros for its sum, and the rest in one.
         if input.len() == PAGE - 8 {
-            *self.log.borrow_mut().summed.entry(input.to_vec()).or_default() += 1;
+            let mut log = self.log.borrow_mut();
+            match log.read.get_mut(input) {
+                Some(reads) => {
+                    *reads -= 1;
+                    if *reads == 0 {
+                        log.read.remove(input);
+                    }
+                }
+                None => *log.summed.entry(input.to_vec()).or_default() += 1,
+            }
         }
         self.sim.crc32c(before, input)
     }
@@ -136,6 +156,8 @@ fn a_write_writes_each_page_once_a_step_summed_once_in_a_call_for_each_run() {
         let log = Rc::new(RefCell::new(Log::default()));
         let file = Logged { sim: Sim::new(), log: Rc::clone(&log) };
         let mut db = Db::create(file, PAGE as u32, WHICH).expect("an empty file takes a database");
+        // A write spills past 64 pages in memory, not the 4,096 a database has by default: the big writes spill.
+        db.set_bound(64);
         let mut drawn = Drawn::new(seed);
         for commit in 0..COMMITS {
             let at = format!("seed {seed}, commit {commit}");
