@@ -3,7 +3,7 @@
 
 #![cfg(any(unix, windows))]
 
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -1055,6 +1055,97 @@ fn an_open_says_what_it_restored_and_nothing_after_a_clean_close() {
     drop(db);
     let db = Db::open(&dir).expect("it opens");
     assert_eq!(db.restored(), None, "after a clean close, once more");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A value and a row given to a closure are what a get and a scan answer, on a snapshot and inside a write, which
+/// sees what it wrote: forward and in reverse, between the bounds given, until the closure breaks, which is what the
+/// scan then answers. A key that is not there, and a tree that is not, give the closure nothing.
+#[test]
+fn a_closure_is_given_what_a_get_and_a_scan_answer() {
+    let dir = fresh("by-closure");
+    let db = Db::open(&dir).expect("it opens");
+    let key = |n: u32| format!("k{n:03}").into_bytes();
+    // Every seventh value lies in pages of its own.
+    let value = |n: u32, with: u8| vec![with; if n % 7 == 0 { 5_000 } else { 30 }];
+    db.write(|tx| (0..200).try_for_each(|n| tx.put(b"t", &key(n), &value(n, 1)).map(|_| ()))).expect("it commits");
+    let some = (Bound::Excluded(key(20)), Bound::Included(key(60)));
+    let checked = |get_with: &mut dyn FnMut(&[u8]) -> Result<Option<Vec<u8>>, Error>,
+                   scan_with: &mut dyn FnMut(
+        bool,
+        &mut dyn FnMut(&[u8], &[u8]) -> ControlFlow<usize>,
+    ) -> Result<Option<usize>, Error>,
+                   get: &mut dyn FnMut(&[u8]) -> Result<Option<Vec<u8>>, Error>,
+                   scan: &mut dyn FnMut(bool) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error>|
+     -> Result<(), Error> {
+        for n in [0, 7, 20, 21, 199, 200] {
+            assert_eq!(get_with(&key(n))?, get(&key(n))?, "row {n}");
+        }
+        for reverse in [false, true] {
+            let rows = scan(reverse)?;
+            assert_eq!(rows.len(), 40);
+            let mut given = Vec::new();
+            let broke = scan_with(reverse, &mut |key, value| {
+                given.push((key.to_vec(), value.to_vec()));
+                ControlFlow::Continue(())
+            })?;
+            assert!(
+                broke.is_none() && given == rows,
+                "reverse {reverse}: {} rows given of {}",
+                given.len(),
+                rows.len()
+            );
+            // Broken at its tenth row, it answers what it broke with and is given no eleventh.
+            let mut given = 0;
+            let broke = scan_with(reverse, &mut |key, _| {
+                given += 1;
+                if key == rows[9].0.as_slice() { ControlFlow::Break(given) } else { ControlFlow::Continue(()) }
+            })?;
+            assert_eq!((broke, given), (Some(10), 10), "reverse {reverse}");
+        }
+        Ok(())
+    };
+    db.read(|snap| {
+        let snap = std::cell::RefCell::new(snap);
+        checked(
+            &mut |key| snap.borrow_mut().get_with(b"t", key, <[u8]>::to_vec),
+            &mut |reverse, each| snap.borrow_mut().scan_with(b"t", &some, reverse, each),
+            &mut |key| snap.borrow_mut().get(b"t", key),
+            &mut |reverse| snap.borrow_mut().scan(b"t", &some, reverse, usize::MAX),
+        )?;
+        let mut snap = snap.borrow_mut();
+        // A tree that is not there holds nothing, and the kernel's own are not read.
+        assert_eq!(snap.get_with(b"none", &key(1), |_| ())?, None);
+        assert_eq!(snap.scan_with(b"none", &some, false, |_, _| ControlFlow::Break(()))?, None);
+        assert!(matches!(snap.get_with(b"\0cursors", &key(1), |_| ()), Err(Error::Reserved)));
+        assert!(matches!(
+            snap.scan_with(b"\0cursors", &some, false, |_, _| ControlFlow::Break(())),
+            Err(Error::Reserved)
+        ));
+        Ok::<(), Error>(())
+    })
+    .expect("it reads");
+    db.write(|tx| {
+        // What the write put, put over and deleted is what its reads are given.
+        tx.put(b"t", &key(21), &value(21, 2))?;
+        tx.put(b"t", &key(28), &value(28, 2))?;
+        tx.delete(b"t", &key(30))?;
+        tx.put(b"t", b"k030a", b"between")?;
+        let tx = std::cell::RefCell::new(tx);
+        checked(
+            &mut |key| tx.borrow_mut().get_with(b"t", key, <[u8]>::to_vec),
+            &mut |reverse, each| tx.borrow_mut().scan_with(b"t", &some, reverse, each),
+            &mut |key| tx.borrow_mut().get(b"t", key),
+            &mut |reverse| tx.borrow_mut().scan(b"t", &some, reverse, usize::MAX),
+        )?;
+        let mut tx = tx.borrow_mut();
+        assert_eq!(tx.get_with(b"t", &key(21), |value| value.to_vec())?, Some(value(21, 2)));
+        assert_eq!(tx.get_with(b"t", &key(28), |value| (value.len(), value[0]))?, Some((5_000, 2)));
+        assert_eq!(tx.get_with(b"t", &key(30), |_| ())?, None);
+        Ok::<(), Error>(())
+    })
+    .expect("it commits");
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
