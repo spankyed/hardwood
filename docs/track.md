@@ -1195,7 +1195,10 @@ code.
   - **The time was read before the piece was written, not written before it**: a first cut of the table in a
     copy never pushed, beside the map in turns, four rounds under load 37 (2026-12-11). A get inside a snapshot
     976 ns against 1,015 at the least of rounds, 1,098 against 1,188 at the median: 4% to 8%, where a look that
-    cost nothing would give 16%. It is owed again quiet, beside LMDB, over the read pieces merged.
+    cost nothing would give 16%. Read again quieter (load 5 to 7, six rounds in turns, the same two programs):
+    866 to 880 ns against 909 to 924 at the least of rounds, every round under; 975 to 1,036 against 1,044 to
+    1,094 at the median, but for one round of the table's at 1,177. **5% at the least and 6% at the median.** It
+    is owed beside LMDB in the measuring program, over the read pieces merged.
   - **Built** on `kernel/kept-pages-by-table`, over E4: open addressing, a number's slot its bits mixed, half the
     slots free, and what follows a number taken out moved back into its place. 11 mutants planted by hand, each
     caught; one of them, a table that grows only when full, did not end until the half-free rule was held at
