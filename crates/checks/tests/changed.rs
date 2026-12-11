@@ -7,6 +7,7 @@
 //! One run of commits, drawn once, is made on files of a thousand, ten thousand and a hundred thousand rows, each with
 //! what is free in few extents and in many. Each commit puts `k` rows new, puts `k` over and deletes `k`, `k` one,
 //! ten or a hundred; one puts a table of two thousand rows, a later one drops it, and one deletes a range of rows.
+//! A snapshot is held across forty commits, twice, so that what they stop using waits until it is let go.
 //!
 //! The figures were written before the first reading:
 //!
@@ -198,7 +199,15 @@ fn ran(rows: u64, many: bool) -> Cost {
     let mut changed = 0;
     let mut fresh = rows;
     let mut at_commit = before;
+    let mut held = None;
     for (commit, step) in run().into_iter().enumerate() {
+        // A snapshot held across forty commits, twice, so that what they stop using waits, and is made free at once
+        // when it is let go: the pages that wait are among what the cost is not to grow with.
+        match commit {
+            10 | 70 => held = Some(db.hold()),
+            50 | 110 => db.let_go(held.take().expect("one is held")).expect("it is held"),
+            _ => {}
+        }
         db.begin().expect("no write is open");
         match step {
             Step::Rows { k, at } => {
