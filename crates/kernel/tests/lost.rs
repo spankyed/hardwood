@@ -1,8 +1,6 @@
 //! A feed consumer whose commits, or whose own cursor, a recovery lost: what it derived from them is not kept, and
 //! it reads again from the cursor the database has.
 
-mod hooked;
-
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Durability, Error, Hold};
 use hardwood_kernel::journal::LEAST;

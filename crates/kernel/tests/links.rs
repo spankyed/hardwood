@@ -1,7 +1,7 @@
 //! A value filled into a leased extent and linked to a key: read where it lies, the tree's from the commit that links it,
 //! and the lease's until then, through a replay, a mending and a recovery with processes attached.
 
-mod between;
+use crate::between;
 
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};

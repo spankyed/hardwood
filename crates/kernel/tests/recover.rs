@@ -3,7 +3,7 @@
 //! recovery starts from the newest checkpoint whose tree verifies, falls back to the one before, and refuses the
 //! database if neither does; and the next write begins the session's epoch where the history ended.
 
-mod chain;
+use crate::chain;
 use std::collections::BTreeMap;
 
 use hardwood_format::file::Header;

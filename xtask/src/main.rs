@@ -8,6 +8,7 @@ mod check;
 mod claims;
 mod layers;
 mod ledger;
+mod listed;
 mod mutants;
 mod rows;
 
@@ -24,6 +25,7 @@ cargo xtask <task>
   claims           the ledger in xtask/src/claims.rs is sound, and docs/claims.md is what it and the tree give
   claims --write   write docs/claims.md
   rows             no document has a row, a decision or an entry twice, nor a conflict's marks
+  listed           every test file of a crate with autotests off is compiled: named by one of its [[test]] targets
   gate <stage>     what stage <stage>'s gate still needs";
 
 /// What a task found wrong: nothing, or each problem as a line.
@@ -40,6 +42,7 @@ fn main() -> ExitCode {
         ["claims"] => ledger::check(&root, &claims::LEDGER),
         ["claims", "--write"] => ledger::write(&root, &claims::LEDGER),
         ["rows"] => rows::check(&root),
+        ["listed"] => listed::check(&root),
         ["gate", stage] => match stage.parse() {
             Ok(stage) => ledger::gate(&root, &claims::LEDGER, stage),
             Err(_) => Err(vec![format!("`{stage}` is not a stage number")]),

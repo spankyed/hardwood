@@ -2,7 +2,7 @@
 //! the chain and comes to the space the writer has, one that reads the chain whole comes to the same, one that read
 //! it whole and writes on begins the chain again where the writer would, and a chain that is not one is refused.
 
-mod chain;
+use crate::chain;
 
 use std::collections::BTreeSet;
 

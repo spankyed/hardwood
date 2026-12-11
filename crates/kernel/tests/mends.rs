@@ -2,8 +2,8 @@
 //! mends, or its epoch's, and then its own. A reader that starts at any of its calls reads its snapshot whole, and the
 //! checkpoints a recovery may start from are whole.
 
-mod between;
-mod chain;
+use crate::between;
+use crate::chain;
 
 use std::cell::RefCell;
 use std::rc::Rc;
