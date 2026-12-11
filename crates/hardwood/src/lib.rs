@@ -294,10 +294,7 @@ fn get_with<T>(
     with: impl FnOnce(&[u8]) -> T,
 ) -> Result<Option<T>, Error> {
     named(tree)?;
-    match db.get_with(at, tree, key, with) {
-        Err(tree::Error::NoSuchTree) => Ok(None),
-        got => Ok(got?),
-    }
+    Ok(db.get_with(at, tree, key, with)?)
 }
 
 fn scan_with<B>(
@@ -310,17 +307,14 @@ fn scan_with<B>(
 ) -> Result<Option<B>, Error> {
     named(tree)?;
     let mut broke = None;
-    let scanned = db.scan_with(at, tree, range, reverse, &mut |key, value| match each(key, value) {
+    db.scan_with(at, tree, range, reverse, &mut |key, value| match each(key, value) {
         ControlFlow::Continue(()) => true,
         ControlFlow::Break(with) => {
             broke = Some(with);
             false
         }
-    });
-    match scanned {
-        Err(tree::Error::NoSuchTree) => Ok(None),
-        scanned => Ok(scanned.map(|()| broke)?),
-    }
+    })?;
+    Ok(broke)
 }
 
 fn count_in(
