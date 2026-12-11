@@ -25,6 +25,13 @@
 //! - **Not by the file**: the same run's pages written and sums taken on the file of a hundred thousand rows are no
 //!   more than one and a half times those on the file of a thousand, for each step of height between them; and so
 //!   between few free extents and many on files of the same rows.
+//!
+//! Planted (2026-12-11), each in a copy of the kernel and reversed: a commit that begins the space's chain again every
+//! time fails the pages written on many free extents against few; a release that looks at every extent waiting fails
+//! commit 16's looks; rounds that go on past the one that fits fail the rounds at commit 0. A take that cuts its pages
+//! from the middle of an extent and not its head passes, and the claim allows it: each take still changes at most two
+//! extents, so what a commit costs stays within a constant of what it changed. It would bear only on the rounds of a
+//! chain of over 117 pages, which no commit here comes near.
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
