@@ -837,5 +837,7 @@ fn what_a_transaction_that_died_wrote_is_written_over_whoever_goes_on() {
             assert!(rows_of(&mut after, &at) == wanted, "{at}: a recovery after it gives other rows");
         }
     }
-    assert!(gone > 100 && wrote > 40 && made > 10, "{gone} gone, {wrote} having written some, {made} made");
+    // A commit's values go out in the calls of its runs since W3c, and the transaction asks fewer: 118 gone and 48
+    // having written some before, 110 and 40 after.
+    assert!(gone > 100 && wrote > 32 && made > 10, "{gone} gone, {wrote} having written some, {made} made");
 }

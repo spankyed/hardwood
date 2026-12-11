@@ -115,6 +115,12 @@ whoever writes this up.
   behind. What is held now is what lies from the end of the newest commit a record names durable, read again to the
   last reading's end by the chain. A mutant that let that reading come to the end by other records survived until a
   crafted recovering writer's records were sized to end exactly there.
+- **2026-12-10, the kernel's writer. Zeros where a value ends, over bytes that were not the ones meant.** W3c writes
+  a commit's long values with its pages, the last page padded with zeros. The crafted check of the pad laid the value
+  where a deleted value had lain, to read zeros where that one's bytes were; those pages held none of its bytes before
+  the commit, since the small commits after the delete had taken them and written their own pages there. So the check
+  plants bytes in the free pages the value takes, and reads zeros past its end after. The figure written before the reading was exact, a call for each run counted at every commit; it held at
+  every commit, and the 80 commits' calls fell from 3,433 to 2,152.
 
 ## What a check caught
 
