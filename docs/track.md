@@ -966,6 +966,41 @@ code.
     of rounds, from 1.69, against LMDB's 1.35 to 1.4: the 0.29 the whole copy costs, less what seven guarded
     copies cost over one. A leaf read by parts and read again before another is costs a whole read the second
     time, so a get of one key again and again is not slower than it was after its second.
+  - **Built** on `kernel/a-leaf-searched-by-parts`, over R14. The store gives a part of a page through the
+    copy's guard (`Store::part`), says whether what a page begins with is what its parent names
+    (`Store::begins_as`) and counts the bytes it copies out of the file (`Store::bytes_copied`). The format says
+    where a leaf's head ends, where a cell begins and how far its key and the whole of it go from its first five
+    bytes (`Leaf::head`, `begins`, `extent`), and reads a cell's key alone (`Leaf::key`) by the reading
+    `Leaf::cell` begins with. `Db::get_in_parts` is tried at a leaf by a tree told to (`read_leaves_in_parts`,
+    which only `Hold::read`'s reader is), where the leaf is held to its structure, is not kept and was not the
+    leaf last read by parts; anywhere else, and where what the page begins with is not its parent's, the get
+    goes on as it did. design.md's Reads, a Decisions row and `cost.leaf-read-by-parts` say it.
+  - **Read, the count** (`crates/kernel/tests/by_parts.rs`, 48,000 gets of each of two trees by a reader that
+    holds its commit): a first pass in key order copies whole pages and nothing else, a leaf not yet held being
+    never read by parts; a pass from leaf to leaf then copies **396 bytes a get** where a leaf has some thirty
+    rows, and 1,235 where it has three hundred and its slots alone are seven hundred, of a page of 4,096, and
+    under 40 pages whole where it copied one a get. The same leaf got again is read whole and kept, and a third
+    get copies nothing. The hold's own tree copies whole pages. A leaf's page replaced by another leaf's is
+    answered as not the child; a cell that says its key or its value goes past the page is refused, by a length
+    no cell may have and by one a cell may have. In `crates/format`, at every one-byte change of the golden
+    leaf, a cell read from the leaf's head and its extent alone is the cell a whole page gives, a key from its
+    extent the key, and neither with the last of those bytes changed. 27 mutants planted by hand, 26 caught:
+    each gate left out (told to, held to its structure, the leaf last read by parts, kept, the note of the last,
+    what the page begins with), each copy left out or not held to the page's length, each count, the store's
+    part read from the page's start, given by a poisoned store, past its page, or cut off and not answered as
+    damage, and eight of the format's readers. The one left is the fill of the reader's bytes before a read,
+    which a build with checks makes and nothing reads unless a copy is missing.
+  - **The time, against what was written** (R13 over R11, R12, R8, R9 and R14 merged in a copy never pushed,
+    load 9 to 12). A get inside a snapshot, R13 switched off and on in one sitting: **1.07 µs at the least of
+    rounds against 1.36**, 1.22 against 1.56 at the median, 1.29 against 1.59 at the mean. Beside LMDB, 200
+    rounds: **1.5 µs against 1.3**, 1.13 of LMDB's, where 1.9 against 1.3 was read before; a get with a snapshot
+    of its own 1.7 against 2.3, 0.72, where 0.88 was read. 1.50 was written for the mean and 1.29 was read: the
+    whole of the 0.29 the leaf's copy cost came off, where a third of it was expected to stay as the cost of
+    seven copies over one. The copies of parts do not show in the time.
+  - **What is left of a get.** 0.2 µs over LMDB's inside a snapshot, in a run where LMDB's median was 1.3 and
+    the door's 1.5. The door's get goes through the catalog's leaf and three levels where LMDB's goes through
+    three pages, and copies a leaf's parts where LMDB compares in the map. It is to be split by samples before
+    anything is changed for it. A reader that holds no slot still copies a leaf whole.
 
 ## The checkpoint
 

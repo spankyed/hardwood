@@ -589,6 +589,14 @@ const CLAIMS: &[Claim] = &[
         &[by(5, Sim)],
     ),
     claim(
+        "cost.leaf-read-by-parts",
+        "A get by a reader that holds its commit, of a row whose leaf the reader has held whole and no longer keeps, \
+         copies out of the file what the leaf begins with, what its search looks at and the cell it finds, and not \
+         the page. It answers what a read of the whole page answers, and where what the page begins with is no \
+         longer what its parent names it refuses as that read refuses.",
+        &[by(5, Sim)],
+    ),
+    claim(
         "cost.snapshot-opens-nothing",
         "A snapshot begun in a process that has begun one before opens no file and maps none.",
         &[by(5, Sim)],
