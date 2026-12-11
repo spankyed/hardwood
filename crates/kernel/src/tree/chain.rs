@@ -42,7 +42,9 @@ use crate::system::File;
 /// `room − 32·Δ − 5·59` unfilled, `Δ` being what the round before took, and the next round fits there and takes none, or
 /// where `Δ` was over a hundred and six, takes one more page and the round after it none. So a commit whose first round
 /// takes `p` pages is found in at most `3 + ⌈log_b p⌉` rounds (`crates/kernel/tests/left.rs`), three for a chain of up
-/// to 117 pages; the bound here only makes sure no change to how either ends keeps a commit from ending.
+/// to 117 pages. The last round takes no page, and still finds the change: where the chain begins again, it looks at
+/// every extent as each round before did, and its looks are counted in that bound. The bound here only makes sure no
+/// change to how either ends keeps a commit from ending.
 pub(super) const ROUNDS: usize = 64;
 
 /// What a commit said of the file's space, and the chain it said it in. What it said is free and waits is what the
