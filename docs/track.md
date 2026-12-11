@@ -1305,6 +1305,76 @@ a leaf turned into rows; 32 at `cuts.rs:65`. The guess above, that the copied fe
 third right. With the trial a flush asks about 1,170 times for about 360,000 bytes, so both of W14's figures
 written below are missed by what it alone can do: under 900 and under 300,000 want the laid leaf's rows too.
 
+### What a reply flush's plan is, and where the door's time in it goes
+
+2026-12-11, master `66ca722`, the measuring program in a copy that is not pushed, at a tenth of the shape (6,860
+entities, 750 messages), the door and LMDB running each plan in turns. Two runs, one loaded and one with nothing
+else of ours running (load 7 on 10 cores).
+
+| Row | The door, a flush | LMDB, a flush | Of LMDB's | What a flush's plan asks of the text index |
+| --- | --- | --- | --- | --- |
+| A reply appended to | 62.3 ms (53.6 loaded) | 10.4 ms (8.3) | 6.0 (6.4) | 3,431 gets, 3,364 puts, 67 deletes |
+| A reply as the app writes one | 3.54 ms (3.65) | 0.49 ms (0.48) | 7.2 (7.6) | 119 gets and 100 puts at the mean: the fold's, once in 32 |
+
+Beside the text index a flush asks 35 gets and 34 puts of the trigram index and a dozen acts elsewhere. So the
+two reply rows are one thing: some 6,900 acts on one tree in one write, and the commit of the leaves they
+leave. The door pays 9 µs an act with the commit in it, LMDB 1.5.
+
+The door's time in the reply appended to, sampled for 40 seconds (23,684 samples in `door::run`):
+
+| Where | Of the door's time | What it is |
+| --- | --- | --- |
+| The commit | 63% | |
+| of which the tree's build and write | 40% | `Builder::commit`: every changed leaf written out and its branches |
+| of which `File::sync_all` | **17%** | Real syncs, in a row that asks for none: 14.8% under `Hold::checkpoint_if`, in three syncs, and 2.1% making a journal segment |
+| The puts | 24% | `Db::put`, `change_with` |
+| The gets | 11% | Most of it the value copied out for the caller |
+
+And by the function the time is in, whatever called it:
+
+| Function | Of the door's time | Called from |
+| --- | --- | --- |
+| `fcntl` under `File::sync_all` | 17% | By caller, of 3,992 samples: `Store::sync` under `checkpoint_if` 2,091 (8.8%), the data file; `Hold::synced` under `checkpoint_if` 949 (4.0%); `Journal::sync` under `checkpoint_if`'s `under_the_sync_lock` 461 (1.9%); `journal::make` under `Journal::ready` 491 (2.1%), a new segment's sync and its directory's |
+| `Leaf::lies` | **12%** | `Changing::new`, twice a change: once inside `Leaf::laid` and once for where the last cell begins; and `Leaf::room` under `Buffer::weight` |
+| `Buffer::cell` with the `Leaf::open` under it | 6% | `write_out`, and the walks of a laid leaf's cells |
+| `pwrite` | 2% | The pages out |
+
+**Two findings.**
+
+- **W15. A change to a leaf that lies whole walks every cell of it twice.** `Changing::new` holds the page to
+  `Leaf::laid`, which walks each cell and the bytes between the slots and the lowest, and then calls `Leaf::lies`
+  again for where the lowest begins. A write that puts 3,400 keys into leaves of a hundred cells walks 680,000
+  cells to change 3,400. What a `Laid` holds was held when it was made and is changed only through `Changing`,
+  which keeps it laid, so the walk can be made once a leaf and where the lowest cell begins kept beside it.
+  **Written before it is built:** `Leaf::lies` from 12% of the door's time in this row to under 1%; a flush of
+  the reply appended to 62 ms to under 56, at this shape, with nothing else changed.
+- **W16. A row that asks for no sync pays for a checkpoint's three syncs.** 14.8% of the door's time in the
+  unsynced reply is under `Hold::checkpoint_if`: the data file synced (8.8%), and two syncs of the journal, one
+  by `Hold::synced` (4.0%) and one by `Journal::sync` under the sync lock (1.9%). The door syncs at a checkpoint
+  whether or not anyone waits for a commit, where LMDB opened `MDB_NOSYNC` never syncs. That the door does it is
+  the design: one meaning of durable, and a journal cut only behind a synced data file. What is not decided is
+  how often, how much journal a checkpoint waits for (the larger of `BACKPRESSURE` and a quarter of the data
+  file, `Hold::wants_checkpoint`), and whether a checkpoint needs both of its syncs of the journal. A checkpoint
+  at twice the bound would at best halve the 14.8%.
+  **Counted** (the same copy printing each sync and each forced checkpoint, 480 flushes of each reply, loaded,
+  which moves no count): the reply appended to forces 124 checkpoints, one in 3.9 flushes, and makes 97
+  segments of 1 MiB, one in 4.9 flushes, 207 KiB of journal a flush. Its 566 syncs of a file are 124 of the data
+  file at 20 ms each, 248 of the journal at a checkpoint and 194 at a segment made, at 4 ms each; and 97 of the
+  directory. The reply as the app writes one forces 8 in 480. **It is not the journal that forces them:** 0.8
+  MiB of journal lies between two, against a bound of 33 MiB at this shape. It is the pages waiting, the other
+  half of the rule: a flush leaves some 2,300 pages of 4 KiB to be given out again, 9 MiB, and four flushes pass
+  a quarter of a data file of 134 MiB. So the share is this shape's: at the whole shape the file is ten times
+  this and a flush frees the same, one checkpoint in some 35 flushes where this reads one in 3.9, and what a
+  checkpoint costs there is the runner's to say. What W16 decides is then whether pages waiting should force a
+  checkpoint at a quarter of the file where the file is small, and the journal's second sync. On a virtual machine whose disk is its host's to flush the share is not this
+  one, and the runner's rows carry it.
+- **The other 2.1% of syncs is a journal segment made** (`journal::make` under `Journal::ready`): the new
+  segment synced, and its directory. A reply appended to fills segments quickly, its text and its index values
+  being journaled at every flush. It has no piece yet: how large a segment is decides how often.
+
+In the order, both go ahead of W13 and W14 for the reply rows: W16 is 14.8% and a decision of the design before
+it is code; W15 is 12% and code alone, so it is built first.
+
 ### W14. A branch written again gathers its children once
 
 A finding for the kernel's writer. `Builder::write_below` builds `below` with no capacity and extends it a child
