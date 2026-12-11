@@ -1589,6 +1589,15 @@ impl Db {
         self.durable(seq)
     }
 
+    /// How many times this process gave up on the sync lock since it last attached, the lock's holder making no
+    /// progress, and synced without it (design.md, Group sync). A recovery attaches again, and the count begins again.
+    /// For readings, which count it over a run; not part of the door.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn sync_lock_passed(&self) -> u64 {
+        self.inner.hold.borrow().passed()
+    }
+
     /// The newest commit published.
     #[must_use]
     pub fn committed(&self) -> Seq {
