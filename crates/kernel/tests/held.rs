@@ -3,8 +3,14 @@
 //! it, is made when the page is first searched as its parent has it and not again, however many keys are looked for
 //! in it. A page written again is another page, and is held again.
 
+mod between;
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
 use hardwood_kernel::commit::{Error, Hold};
 use hardwood_kernel::journal::LEAST;
+use hardwood_kernel::system::System;
 use hardwood_kernel::tree::At;
 use hardwood_sim::machine::{Machine, Name, Process};
 
@@ -381,4 +387,58 @@ fn a_tree_left_before_a_recovery_is_not_a_snapshot_s_after_it() {
     let (value, after, _) = got(&mut hold, 1);
     assert!(value.is_some());
     assert!(after < before, "{after} pages copied by a store that had copied {before}: it is the one from before");
+}
+
+/// The tree left is not taken once the committed number has moved on from its commit, though the slot comes to
+/// hold that commit: a begin loads the number again once its slot holds, and reads the root from the file if it
+/// has moved. Another process commits before each call a begin makes, one call at a run. Where it commits after
+/// the begin loaded the number and before it loads it again, the slot holds the earlier commit, by the begin's own
+/// swap or given by the writer that found it pending, and the snapshot is of the later one.
+///
+/// What this holds is that the number is loaded again and what is done when it has moved. That a tree taken
+/// without the second load can be one whose pages are used again under it is an order of two processes each
+/// stopped between two words, which no check here makes: `crates/models/src/reclaim.rs` owes it.
+#[test]
+fn a_tree_left_is_not_taken_once_the_committed_number_has_moved() {
+    let (mut took, mut declined, mut loaded_later) = (0, 0, 0);
+    for call in 0.. {
+        let machine = Machine::new();
+        let mut writer = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+        let row = |writer: &mut Hold<Process>, with: u8| {
+            writer.transact(|db| db.put(b"t", &key(1), &[with; 40]).map(|_| ())).expect("it is committed").0
+        };
+        let earlier = row(&mut writer, 1);
+        let process = between::process(&machine);
+        let me = process.me();
+        let mut hold = Hold::join(process, WHICH, LEAST, 1).expect("it joins");
+        // A snapshot of the earlier commit, which leaves its tree.
+        assert_eq!(got(&mut hold, 1).2, earlier);
+        let later: Rc<Cell<Option<hardwood_format::seq::Seq>>> = Rc::default();
+        let (writer, said) = (Rc::new(RefCell::new(writer)), Rc::clone(&later));
+        let mut begun = None;
+        let more = between::between(
+            me,
+            call,
+            move || said.set(Some(row(&mut writer.borrow_mut(), 2))),
+            || begun = Some(hold.read()),
+        );
+        let mut reader = begun.expect("it ran").expect("it begins");
+        let (held, seq) = (reader.held(), reader.seq());
+        let value = reader.read(|tree| tree.get(At::Newest, b"t", &key(1))).expect("it reads");
+        // Whichever commit it is of, it reads that commit.
+        assert_eq!(value, Some(vec![if seq == earlier { 1 } else { 2 }; 40]), "call {call}: {held:?}, {seq:?}");
+        match later.get() {
+            // The other process committed after every call of the begin: the tree left was taken.
+            None => assert_eq!((held, seq), (earlier, earlier), "call {call}"),
+            Some(later) if held == later => loaded_later += 1,
+            Some(later) if seq == later => declined += 1,
+            Some(_) => took += 1,
+        }
+        if !more {
+            break;
+        }
+    }
+    assert!(loaded_later > 0, "no begin loaded the later number");
+    assert!(declined > 0, "no begin whose slot held the earlier commit read the later: {took} took the tree left");
+    assert!(took > 0, "no begin took the tree left with the later commit made after it looked again");
 }
