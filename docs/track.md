@@ -241,7 +241,8 @@ What is over LMDB's at the design's best, and the change that would close it (pl
   copy, and a search can be made of copies of what it touches, so the rule that nothing holds a reference into
   the map stands. **R13**: a believed leaf is searched by copying its slots and the cells the search looks at,
   under a kilobyte for four. Count: bytes copied out of the map a get. It rests on `cost.page-written-once` and
-  on a held commit's pages not being given out, which is the rule of design.md's Free space.
+  on a held commit's pages not being given out, which is the rule of design.md's Free space. Built and read
+  (R13, below): 396 bytes a get, and a get at 1.13 of LMDB's from 1.45.
 
 ### Writes
 
@@ -406,19 +407,40 @@ with it: a row by closure **16.5 ns** where 17 was written, and the scan copied 
 1.39 of LMDB's**, where 7.0 ms was written. What is left: by closure 16.5 ns against the cursor's 9.8; copied
 out 69.5 against 50.0, of which the walk is 6.8 and some 12 ns a row is not yet accounted for.
 
+**R13, the leaf read by parts, built and read.** On `kernel/a-leaf-searched-by-parts`, over R14: a get by a
+reader that holds its commit, of a leaf it has held whole and no longer keeps, copies the leaf's first 256 bytes,
+64 at each cell its search looks at and the cell found. The six read pieces merged in a copy never pushed, load 9
+to 12:
+
+| Row | Before | Predicted | Read | Of LMDB's |
+| --- | --- | --- | --- | --- |
+| Bytes copied out of the file by a get | 4,096 | under 700 | **396** where a leaf has some thirty rows; 1,235 where it has three hundred | LMDB copies none |
+| A get inside one snapshot, R13 off and on in one sitting | 1.36 µs at the least of rounds, 1.59 at the mean | 1.50 at the mean | **1.07 at the least, 1.29 at the mean** | |
+| A get inside one snapshot, beside LMDB | 1.9 µs against 1.3 | | **1.5 µs against 1.3** | 1.13, from 1.45 |
+| A get with a snapshot of its own | 2.0 µs against 2.3 | | **1.7 µs against 2.3** | **0.72: it holds** |
+| A scan of 100,000, each row copied out | 6.95 ms against 5.00 | no change | 6.54 ms against 5.22 | 1.25 |
+| A count of 100,000 | 10.6 µs against 975 µs | no change | 11.7 µs against 977 µs | 0.01 |
+
+The time did better than was written: the whole of the 0.29 µs the leaf's copy cost came off, where a third of it
+was expected to stay as the cost of seven copies over one. The copies of parts do not show in the time. A get is
+still 0.2 µs over LMDB's: it goes through the catalog's leaf and three levels where LMDB's goes through three
+pages, and copies a leaf's parts where LMDB compares in the map. It is to be split by samples before anything is
+changed for it. The scan's ratio moved with LMDB's own time and the load, not with R13, which changes no walk.
+
 ### Which rows are where
 
 - **At the floor, with a count test holding it:** none yet on master. #369 brings a get to its leaf alone, and
   R12 a begin to nothing copied and nothing allocated, each with its counts asserted.
 - **Under LMDB's time already, and over the design's best in counts:** a durable step (0.82), a durable commit
   alone (0.51) and from four processes (0.20), a count (0.09), a reply by append (0.18 of LMDB's flush).
-- **Under LMDB's with the read pieces not yet merged:** a get with a snapshot of its own (0.89, R11 and R12),
-  a count (0.01, R8).
+- **Under LMDB's with the read pieces not yet merged:** a get with a snapshot of its own (0.72 with R11, R12
+  and R13; 0.89 before R13), a count (0.01, R8).
 - **Over LMDB's time, by counts the design can bring down:** a reply flush as the app writes it (10.2), the
-  text put whole (10.3), a step with nothing synced (2.78), a scan (1.39 with R14, from 3.2).
-- **Over LMDB's at the design's best**, each with its change above: a get inside a snapshot (1.47 with R11), by
-  the leaf copied to be searched, which R13's second form closes to LMDB's and no further; a reply flush as the
-  app writes it and with the text put whole, by the acts and the record.
+  text put whole (10.3), a step with nothing synced (2.78), a scan (1.25 to 1.39 with R14, from 3.2), a get
+  inside a snapshot (1.13 with R13, from 1.58): its count is at the design's best with R13, 396 bytes of its
+  leaf copied where the leaf is not kept, and 0.2 µs of its time is not yet split.
+- **Over LMDB's at the design's best**, each with its change above: a reply flush as the app writes it and with
+  the text put whole, by the acts and the record.
 
 ### The order from here
 
@@ -429,9 +451,8 @@ it pushes; the read path's are the measurer's to write.
 2. The text put whole, the same pieces. The app's own way out is the append, which is under LMDB's now.
 3. A step with nothing synced, 1.06 ms over: the same pieces, and the runs a commit's pages lie in.
 4. A scan, 0.39 times over with R8, R9 and R14 built: the 12 ns a row not accounted for, split first.
-5. A get inside a snapshot, 0.47 over with R11 built: R13's second form, a leaf searched by copies of what the
-   search looks at.
-6. A get with a snapshot of its own: under LMDB's with R11 and R12, which are to merge.
+5. A get inside a snapshot, 0.13 over with R13 built, from 0.47: the 0.2 µs left, split by samples first.
+6. A get with a snapshot of its own: under LMDB's with R11, R12 and R13, which are to merge.
 7. A `ReadOnly` read: D2c, D2b.
 8. The durable rows, which are under LMDB's: a sync carries 2.5 commits of four where it could carry four.
 

@@ -503,7 +503,13 @@ Not claims yet: each needs a decision before it can be one.
   breaks `cost.page-written-once`. Read on 2026-12-11 (track.md, The reads timed with R11, R12, R8 and R9
   together): the first form buys no time, 1.76 µs a get against 1.69, since a get waits for memory and not for
   the allocator; with no leaf copied a get is 1.40 µs, at LMDB's. So the second form is the one to build, and
-  what is open is only whether its reader over parts of a leaf can be held to the one over a whole page.
+  what is open is only whether its reader over parts of a leaf can be held to the one over a whole page. It can,
+  and is (R13, `kernel/a-leaf-searched-by-parts`, which carries the decision's row): the reader over parts is
+  `Leaf::cell` itself, over a page of which only the leaf's head and the cell's extent were copied, held in
+  `crates/format` to give the cell a whole page gives at every one-byte change of the golden leaf. Read with it,
+  a get inside a snapshot is 1.5 µs against LMDB's 1.3, from 1.9. What stays open is the 0.2 µs left: whether a
+  search made a kernel on the map, which design.md allows where the copy is what keeps a read slower, is what it
+  is, which a split by samples says first.
 - Whether a page is larger than 4 KiB for a database of apack's shape ([track.md](track.md), E2 and The floor). A
   reply flush touches 120 pages of 4 KiB where LMDB touches 81 of 16 KiB: half again as many pages and a third
   of the bytes. What a page costs whatever its size is paid more often, and what it costs by the byte less. It
