@@ -598,16 +598,18 @@ impl<F: File> Db<F> {
         key.extend_from_slice(leaf.prefix());
         self.key_bytes += prefix as u64;
         for nth in 0..within.len() {
-            let cell = leaf.cell(if backward { within.end - 1 - nth } else { within.start + nth })?;
-            key.truncate(prefix);
-            key.extend_from_slice(cell.key.here);
-            self.key_bytes += cell.key.here.len() as u64;
-            // A row that lies whole in its leaf, as most do, is given as it is. One that goes on elsewhere is
-            // read apart, so that no cell is written to memory to be handed there (R16).
-            let more = if cell.key.rest.is_none() && cell.value.rest.is_none() {
-                each(key, cell.value.here)
-            } else {
-                self.row_elsewhere(cell.key.rest, cell.value, key, each)?
+            let at = if backward { within.end - 1 - nth } else { within.start + nth };
+            // A row that lies whole in its leaf, as most do, is read as its key's part and its value and given.
+            // One that goes on elsewhere is read apart, so that no cell is put together every row to find that
+            // it does not (R17).
+            let more = match leaf.cell_here(at)? {
+                Some((here, value)) => {
+                    key.truncate(prefix);
+                    key.extend_from_slice(here);
+                    self.key_bytes += here.len() as u64;
+                    each(key, value)
+                }
+                None => self.row_elsewhere(leaf, at, prefix, key, each)?,
             };
             if !more {
                 return Ok(false);
@@ -616,23 +618,28 @@ impl<F: File> Db<F> {
         Ok(true)
     }
 
-    /// A row of a walk whose key or value goes on in pages of its own, given to `each` whole: whether it asked
-    /// for more. `key` has what the row's cell has of its key.
+    /// The row of a walk at `at` in a leaf, whose key or value goes on in pages of its own, given to `each`
+    /// whole: whether it asked for more. `key` has the leaf's prefix, `prefix` bytes, and then what it will.
     #[cold]
     #[inline(never)]
     fn row_elsewhere(
         &mut self,
-        key_rest: Option<Spill>,
-        value: Part<'_>,
+        leaf: &Leaf<'_>,
+        at: usize,
+        prefix: usize,
         key: &mut Bytes,
         each: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<bool, Error> {
-        if let Some(rest) = &key_rest {
+        let cell = leaf.cell(at)?;
+        key.truncate(prefix);
+        key.extend_from_slice(cell.key.here);
+        self.key_bytes += cell.key.here.len() as u64;
+        if let Some(rest) = &cell.key.rest {
             key.extend(self.spilled(rest)?);
         }
-        Ok(match value.rest {
+        Ok(match cell.value.rest {
             Some(rest) => each(key, &self.spilled(&rest)?),
-            None => each(key, value.here),
+            None => each(key, cell.value.here),
         })
     }
 

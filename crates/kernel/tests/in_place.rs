@@ -438,6 +438,21 @@ fn a_walk_copies_a_leaf_s_prefix_once_and_of_each_key_what_its_cell_has_after_it
         }
     }
     assert!(together >= 3, "of five pairs of rows, {together} lay in one leaf");
+    // A row whose value lies in pages of its own is read apart from the rows that lie whole (R17), and its key is
+    // counted as theirs are: walked alone, the forty-eight bytes of it.
+    writer.transact(|db| db.put(b"w", &key(2_000), &[9; 3_000]).map(|_| ())).expect("it is committed");
+    reader.catch_up().expect("it follows");
+    let db = reader.tree();
+    let bytes = db.key_bytes_copied();
+    let range: Range = (Bound::Included(key(2_000)), Bound::Included(key(2_000)));
+    let mut given = 0;
+    db.scan_with(At::Newest, b"w", &range, false, &mut |found, value| {
+        assert_eq!((found, value), (key(2_000).as_slice(), [9; 3_000].as_slice()));
+        given += 1;
+        true
+    })
+    .expect("it is walked");
+    assert_eq!((given, db.key_bytes_copied() - bytes), (1, 48), "a row whose value lies elsewhere, walked alone");
 }
 
 /// A tree whose root says it holds a row more than its pages do: planted so by an operation written by hand, the
