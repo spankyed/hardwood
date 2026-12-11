@@ -329,6 +329,48 @@ fn fresh(name: &str) -> PathBuf {
     dir
 }
 
+/// How many segments the journal in `dir` has.
+fn segments(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .expect("it is there")
+        .filter(|entry| entry.as_ref().is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with("journal-")))
+        .count()
+}
+
+/// A commit that seals its segment asks one length more, the old segment's for room where its record does not fit by
+/// what was known of it, and makes the next, which is a grow; the commit after it asks as any other, since what was
+/// made is kept (W10). Counted from the first commit of a database made, over several seals. Written before the
+/// run: in a release build one ask a commit, two more where it seals; in one with checks two, and three more.
+#[test]
+fn a_commit_that_seals_asks_the_old_segment_once_and_the_one_after_it_asks_as_any() {
+    let dir = fresh("counted-seals");
+    let counts = Arc::new(Counts::default());
+    let directory = Directory::open(&dir).expect("it is there").without_sync();
+    let system = Counted { directory, counts: Arc::clone(&counts) };
+    let mut hold = Hold::make(system, PAGE, WHICH, LEAST, 1).expect("it is made");
+    let mut each = Vec::new();
+    for round in 0..40u32 {
+        let (before, had) = (counts.read(), segments(&dir));
+        hold.transact(|db| db.put(b"t", &key(round), &[round as u8; 6_000]).map(|_| ())).expect("it is committed");
+        each.push((segments(&dir) - had, counts.read().since(before)));
+    }
+    let sealed = each.iter().filter(|(sealed, _)| *sealed > 0).count();
+    assert!(sealed >= 3, "{sealed} seals: {each:#?}");
+    for (round, (sealed, commit)) in each.iter().enumerate() {
+        assert!(*sealed <= 1, "commit {round}: {each:#?}");
+        assert_eq!(
+            commit.asked - commit.copying,
+            COMMIT_ASKS + *sealed as u64 + GROW_ASKS * commit.grows,
+            "commit {round}: {each:#?}"
+        );
+    }
+    assert!(
+        each.windows(2).any(|pair| pair[0].0 == 1 && pair[1].0 == 0 && pair[1].1.grows == 0),
+        "no commit after a seal was counted alone: {each:#?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn key(n: u32) -> Vec<u8> {
     format!("key-{n:08}").into_bytes()
 }
