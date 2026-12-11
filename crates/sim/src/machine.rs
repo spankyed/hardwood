@@ -376,6 +376,13 @@ impl Machine {
         self.state().clock
     }
 
+    /// The clock, and a word of the lock file's memory if it has been made, as they are now, taking no turn: for a
+    /// check that watches what a process sees beside its calls without changing when anything runs.
+    pub fn seen(&self, word: usize) -> (u64, Option<u64>) {
+        let state = self.state();
+        (state.clock, state.shared.as_ref().and_then(|words| words.get(word).copied()))
+    }
+
     /// The bound of `process`'s wait on a word, if it is asleep in one that has a bound the clock can reach.
     fn bound(&self, process: u64) -> Option<u64> {
         self.state().bounds.get(&process).copied().filter(|until| *until < u64::MAX)

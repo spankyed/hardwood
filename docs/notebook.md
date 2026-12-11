@@ -97,6 +97,31 @@ whoever writes this up.
   longer than a cell holds, as `Hold::sealed` already asked, and the rest is refused at the commit as too large
   (`long.rs`, at 4,096- and 8,192-byte pages, each side of where a cell ends).
 
+- **2026-12-10, the kernel's writer. A check that read the whole journal to say two numbers.** D2's read-only open
+  checked, after each read, that its checkpoint was still the newest or the one before, by reading the journal again
+  from the oldest segment kept and decoding every operation in it. D2b keeps what the open read and reads on from
+  where it ended. Two things can make that reading wrong where the old one was not. A writer whose machine lost
+  power writes over what it had not synced, which the reader read: so the record that ended the reading is read
+  again first, and its chain hash, over every byte before it, says the journal up to there is as it was. And a trim
+  can delete segments the reading on comes to: only a trim deletes one, and one past where the open read is trimmed
+  only once a checkpoint committed since is held before the newest, so the read expired. A mutant that checked only
+  that a record was where the last began survived the first crafted rewrite, whose new record began elsewhere; the
+  rewrite was made to put a whole record there.
+
+  The reviewer then broke the first: a record's chain hash is read from the record, and says what lay before it when
+  it was appended, not that it still does. A failed write-back loses unsynced sectors one by one, so the open's last
+  record, in the next segment, was kept while the long transaction before it was lost, and a recovering writer took
+  two checkpoints where it had been: the record was whole, its hash as read, and the read was answered two checkpoints
+  behind. What is held now is what lies from the end of the newest commit a record names durable, read again to the
+  last reading's end by the chain. A mutant that let that reading come to the end by other records survived until a
+  crafted recovering writer's records were sized to end exactly there.
+- **2026-12-10, the kernel's writer. Zeros where a value ends, over bytes that were not the ones meant.** W3c writes
+  a commit's long values with its pages, the last page padded with zeros. The crafted check of the pad laid the value
+  where a deleted value had lain, to read zeros where that one's bytes were; those pages held none of its bytes before
+  the commit, since the small commits after the delete had taken them and written their own pages there. So the check
+  plants bytes in the free pages the value takes, and reads zeros past its end after. The figure written before the reading was exact, a call for each run counted at every commit; it held at
+  every commit, and the 80 commits' calls fell from 3,433 to 2,152.
+
 ## What a check caught
 
 For the kernel's writer and the reviewer to fill from their own work: a defect a model found before the code
