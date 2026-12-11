@@ -322,7 +322,8 @@ impl<F: File> Db<F> {
             None => Vec::new(),
         };
         let (stamp, layout, rows) = (load.stamp, load.layout, core::mem::take(&mut load.rows));
-        let leaf = |db: &mut Self| db.write_leaves(&rows, &fence, stamp, layout, true);
+        let leaf =
+            |db: &mut Self| db.write_leaves(&rows, &fence, stamp, layout, true, &alloc::collections::BTreeMap::new());
         let written =
             self.pages_written(&leaf).and_then(|pages| self.room(load, pages)).and_then(|()| self.filled(load, leaf));
         match written {
@@ -624,7 +625,9 @@ mod tests {
         load.give((first, 1));
         let rows: Vec<Row> = alloc::vec![(b"k".to_vec(), Value::Here(alloc::vec![7; 9000]))];
         let (stamp, layout) = (load.stamp, load.layout);
-        let written = db.filled(&mut load, |db| db.write_leaves(&rows, &[], stamp, layout, true));
+        let written = db.filled(&mut load, |db| {
+            db.write_leaves(&rows, &[], stamp, layout, true, &alloc::collections::BTreeMap::new())
+        });
         assert!(matches!(written, Err(Error::NoRoom { .. })), "{written:?}");
         assert_eq!(load.pages(), 0);
     }

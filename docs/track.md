@@ -932,8 +932,9 @@ code.
     keeps that commit's tree whole. It does not, where the commit after was published between the reader's load
     of the number and its slot's holding it. The begin now loads the committed number again once its slot holds
     and takes the tree only if it has not moved (design.md, Where the roots live). No test here can make the
-    order that harms, a reader and a writer each stopped between two words; `reclaim.rs` owes the move with its
-    guard and without, and this is not asked to be read before it has it.
+    order that harms, a reader and a writer each stopped between two words; `reclaim.rs` has the move since
+    #373, with its guard (`Root::AsHeldWhereNewest`, 4.1 million states, nothing reused read) and without
+    (reused pages read in 17 steps).
   - **Built** on `kernel/begin-at-the-same-commit`, with the counts in `crates/kernel/tests/held.rs` (no page
     copied at the same commit; a tree of a commit newer than its slot held is not taken; a tree left before a
     recovery is not taken; a reader's tree knows one commit) and `crates/measure/tests/begins.rs` (the

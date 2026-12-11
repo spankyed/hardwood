@@ -1,6 +1,9 @@
 //! What a snapshot asks of the allocator to begin and to end, counted (docs/track.md, R12). Nothing is timed.
 //!
 //! The allocator counts for the thread that asks, so a test here counts its own calls and no other's.
+//!
+//! The door is this crate's on a unix alone, as LMDB is (`Cargo.toml`), so these are a unix's tests.
+#![cfg(unix)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
