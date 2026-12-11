@@ -1,7 +1,7 @@
 //! Tracked reads against the commits after them: a read run again after a commit that answers otherwise recorded a
 //! range the commit says it changed (`tracked.misses-nothing`), over reads and commits drawn from a seed.
 
-mod between;
+use crate::between;
 
 use std::ops::Bound;
 

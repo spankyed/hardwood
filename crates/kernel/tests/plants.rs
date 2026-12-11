@@ -3,7 +3,7 @@
 //! leases ended by the commit that plants it, and what it filled the tree's; and nothing of it left behind once it is
 //! changed, taken away or let go.
 
-mod chain;
+use crate::chain;
 
 use std::collections::BTreeMap;
 use std::ops::Bound;

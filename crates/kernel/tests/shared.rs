@@ -4,7 +4,7 @@
 //! others. And what the store believes of a page is what it summed there: a page written wrong where a number was
 //! used again is summed, and refused, however the number was believed before.
 
-mod hooked;
+use crate::hooked;
 
 use std::cell::Cell;
 
