@@ -916,6 +916,8 @@ impl<F: File> Db<F> {
         if self.write.is_some() {
             return Err(Error::WriteOpen);
         }
+        // A tree a reader before left is of that reader's commit: this one's takes its place.
+        self.commits.truncate(1);
         let Some((page, height)) = root else {
             self.commits.push(Commit { seq: held, catalog: None, height: 0, space: None });
             return Ok(held);
