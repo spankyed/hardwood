@@ -137,14 +137,14 @@ pub trait File {
     /// on, asks as [`File::grow`] does, which is what this does unless it is given another body.
     ///
     /// A `was` that is not the length is the caller's defect: grown from it, a file another had made longer could be
-    /// set shorter. So a system that takes it holds it equal to an ask in a build with checks, and the simulation
-    /// holds it at every grow.
+    /// set shorter. So it is held equal to an ask in a build with checks: here, through every file that does not
+    /// give this another body, and by each that does, the system's and the simulation's.
     ///
     /// # Errors
     ///
     /// As [`File::grow`].
     fn grow_from(&mut self, was: u64, len: u64) -> Result<(), Fault> {
-        let _ = was;
+        debug_assert_eq!(was, self.len(), "grown from a length the file does not have, to {len}");
         self.grow(len)
     }
 
