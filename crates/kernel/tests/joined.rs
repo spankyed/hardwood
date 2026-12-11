@@ -420,7 +420,7 @@ fn run(ops: &str, as_before: bool) -> u64 {
     for line in ops.lines() {
         let words: Vec<&str> = line.split(' ').collect();
         let _ = match words[..] {
-            ["begin"] => db.begin().map(|()| ()),
+            ["begin"] => db.begin(),
             ["commit"] => db.commit().map(|_| ()),
             ["put", key, bytes] => {
                 db.put(b"t0", key.as_bytes(), &vec![7; bytes.parse().expect("a length")]).map(|_| ())
