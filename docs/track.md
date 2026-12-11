@@ -1296,6 +1296,25 @@ code.
     LMDB's in four runs: it is at LMDB's and has no margin, so `speed.reads-no-slower` holds or does not by
     the run. What a get still pays that LMDB does not, from R15's sample: finding its three kept pages, a
     sixth of it, and the leaf's parts copied where LMDB compares in the map.
+- **R18.** A reader's kept pages are found in a table, not an ordered map. A get looks for three or four kept
+  pages, and `Kept` found each by going down a `BTreeMap` of 256 to 1,280 numbers: by R15's sample 16% of a get
+  inside a snapshot, which is at LMDB's with no margin (0.98 to 1.06 by the run), the one read row that holds or
+  fails `speed.reads-no-slower` by the run.
+  - **No count moves**, as with R15: the same pages are kept, copied and let go. What holds it is the table held
+    to an ordered map over 80,000 puts, gets and takings-out drawn at random, among them numbers put again, and
+    numbers whose slots crowd (`store.rs`, `a_table_of_pages_answers_what_an_ordered_map_answers`): after each,
+    the answer is the map's, the count is the map's and half the slots are free.
+  - **The time was read before the piece was written, not written before it**: a first cut of the table in a
+    copy never pushed, beside the map in turns, four rounds under load 37 (2026-12-11). A get inside a snapshot
+    976 ns against 1,015 at the least of rounds, 1,098 against 1,188 at the median: 4% to 8%, where a look that
+    cost nothing would give 16%. Read again quieter (load 5 to 7, six rounds in turns, the same two programs):
+    866 to 880 ns against 909 to 924 at the least of rounds, every round under; 975 to 1,036 against 1,044 to
+    1,094 at the median, but for one round of the table's at 1,177. **5% at the least and 6% at the median.** It
+    is owed beside LMDB in the measuring program, over the read pieces merged.
+  - **Built** on `kernel/kept-pages-by-table`, over E4: open addressing, a number's slot its bits mixed, half the
+    slots free, and what follows a number taken out moved back into its place. 11 mutants planted by hand, each
+    caught; one of them, a table that grows only when full, did not end until the half-free rule was held at
+    every step and not every 257th.
 
 ## The checkpoint
 
