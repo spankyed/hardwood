@@ -514,6 +514,27 @@ copies the value whole six times (W13, #389).
 - **Over LMDB's at the design's best**, each with its change above: a reply flush as the app writes it and with
   the text put whole, by the acts and the record.
 
+### The read rows on master with the read pieces merged, read on a runner
+
+2026-12-11. `speed.reads-no-slower` holds and its record is taken (#396): the `readings` workflow on a hosted
+runner at master `e33edcf`, which has R7 to R17, load 0.58 on 3 cores (run 48827772442). Two more runs of it
+stand beside: master before R9 to R17 (`4562723`, run 48825788202) and the chain with E4 and R18 (`c3f1efe`,
+run 48825801774). Each is the door against LMDB at the median, in one program in turns.
+
+| Row | Before R9 to R17 | Master, R7 to R17 | With E4 and R18 |
+| --- | --- | --- | --- |
+| A point read inside one snapshot | 2.1 µs against 1.4 (1.5): does not hold | 1.6 µs against 1.8 (0.89) | 1.3 µs against 1.4 (0.93) |
+| A point read with a snapshot of its own | 2.1 µs against 2.5 (0.84) | 1.7 µs against 3.1 (0.56) | 1.4 µs against 2.5 (0.56) |
+| A count over 100,000 keys | 8.2 µs against 1.05 ms (0.01) | 17.5 µs against 1.15 ms (0.02) | 11.6 µs against 1.03 ms (0.01) |
+| A scan of 100,000 rows | 7.50 ms against 4.23 (1.77): does not hold | 4.37 ms against 4.66 (0.94) | 3.92 ms against 4.21 (0.93) |
+
+Each run is on a virtual machine of its own, so a column's ratios are read and its times are not set against
+another column's. R18's margin is not read from these: 0.93 with it against 0.89 without is inside what a runner
+moves. On the desk, loaded (8 to 14 on 10 cores), the program at master `dbb4ac6` and at #392's head in turns,
+four rounds each: a point read inside a snapshot is under LMDB's in three rounds of four with R18 and two of
+four without, at the tenth of a microsecond the program prints, which is too coarse to put a figure on it;
+R18's own timing stays its evidence. Every other row holds in all eight.
+
 ### The order from here
 
 Largest time over LMDB's first. The write path's are findings for the kernel's writer, timed again on each head
@@ -523,13 +544,12 @@ it pushes; the read path's are the measurer's to write.
 2. The text put whole, the same pieces, and its value copied once where it is copied six times (W13). The
    app's own way out is the append, which is under LMDB's now.
 3. A step with nothing synced, 1.06 ms over: the same pieces, and the runs a commit's pages lie in.
-4. A get inside a snapshot, at LMDB's with no margin: what it pays that LMDB does not is finding its three
+4. A get inside a snapshot, under LMDB's by a tenth: what it pays that LMDB does not is finding its three
    kept pages, a sixth of it by R15's sample, and the leaf's parts copied. R18 finds them in a table, 5% of
    a get at the least of rounds (#392).
-5. The read pieces merged. R7, R11, R12 and R8 are; R9 with E3, R14, R13, R15, R16, R17, E4 and R18 are open
-   as a chain, #381 to #387 and #392, each over the one before. No read row is at its floor on master until
-   they are.
-6. A scan and a get with a snapshot of its own: under LMDB's with those pieces. Nothing to build.
+5. The read pieces merged: R7, R11, R12, R8, R9 with E3, R14, R13, R15, R16, R17 and E4 are, and R18 is open
+   (#392). Every read row is at its floor on master.
+6. A scan and a get with a snapshot of its own: under LMDB's. Nothing to build.
 7. A `ReadOnly` read: where a commit follows the load it copies the last record and eight bytes of the journal,
    198 bytes in three copies, each of which asks the segment's length (W12, #389); D2c takes the record away.
 8. The durable rows, which are under LMDB's: a sync carries 2.5 commits of four where it could carry four.
