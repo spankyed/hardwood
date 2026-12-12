@@ -605,6 +605,32 @@ fn a_large_value_put_whole_is_written_to_the_journal_and_to_the_data_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Every leaf of a tree written by one commit, a row in ten put over itself the same size: what a leaf written asks
+/// of the allocator, many times over, so that one ask more a leaf is outside what the figure moves by (W20). The
+/// tree is 27 leaves under a root, and a leaf written goes to its parent under the separator the node read has, no
+/// copy of it: with the copy, counting and writing, the commit asks 54 times more, where commit to commit it moves
+/// by ten. Read: 3,674 to 3,684 in release, eighteen a row put, which is what the pieces that follow bring down.
+#[test]
+fn a_commit_that_writes_every_leaf_asks_the_allocator_for_no_copy_of_a_leaf_s_separator() {
+    let dir = fresh("counted-every-leaf");
+    let counts = Arc::new(Counts::default());
+    let directory = Directory::open(&dir).expect("it is there").without_sync();
+    let system = Counted { directory, counts: Arc::clone(&counts) };
+    let mut hold = Hold::make(system, PAGE, WHICH, LEAST, 1).expect("it is made");
+    hold.transact(|db| (0..ROWS).try_for_each(|n| db.put(b"t", &key(n), &[7; 100]).map(|_| ()))).expect("it loads");
+    let mut each = Vec::new();
+    for round in 0..8u8 {
+        let was = asks();
+        hold.transact(|db| (0..ROWS).step_by(10).try_for_each(|n| db.put(b"t", &key(n), &[round; 100]).map(|_| ())))
+            .expect("it is committed");
+        each.push(asks().0 - was.0);
+    }
+    // A build with checks asks seven times as often, for its checks.
+    let often = if cfg!(debug_assertions) { 25_700..=25_790 } else { 3_655..=3_700 };
+    assert!(each.iter().all(|asks| often.contains(asks)), "{each:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn row_key(kind: &str, number: u64) -> Vec<u8> {
     [b"row/", kind.as_bytes(), b"/", &number.to_be_bytes()[..]].concat()
 }
