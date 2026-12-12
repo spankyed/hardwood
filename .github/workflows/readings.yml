@@ -23,33 +23,18 @@ permissions:
 jobs:
   read:
     # Apple Silicon: the system `os.barrier-fsync-cost.macos` and `page.size` are claims about.
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Build
-        run: cargo build --release -p hardwood-measure
-      - name: Wait for the build's load to pass
-        run: |
-          cores=$(sysctl -n hw.ncpu)
-          for minute in $(seq 1 15); do
-            load=$(sysctl -n vm.loadavg | awk '{print $2}')
-            echo "minute $minute: load $load on $cores cores"
-            if awk -v load="$load" -v cores="$cores" 'BEGIN { exit !(load <= cores * 0.25) }'; then exit 0; fi
-            sleep 60
-          done
-          echo "the runner did not come quiet: the next step refuses to record unless it was started with loaded"
       - name: Read
         env:
           READING: ${{ inputs.reading }}
           LOADED: ${{ inputs.loaded && '--loaded' || '' }}
         run: python3 scratch/sync_probe.py
-      - name: Print the records
-        if: always()
-        run: |
-          git status --short records
-          echo "-----BEGIN RECORDS-----"
-          git ls-files --others --modified --exclude-standard records | tar -czf - -T - | base64 -b 76
-          echo "-----END RECORDS-----"

@@ -2,7 +2,7 @@
 
 A file of FILE bytes is written whole and synced. Then, by turns, N pages of 4 KiB are written and the file synced
 (F_FULLFSYNC, as the kernel's sync is on macOS): scattered, each in a 16 KiB stretch of its own; packed, four to a
-stretch; and as N/4 writes of 16 KiB. The stretches are drawn afresh each round, the same for all three shapes.
+stretch, the stretches scattered; as N/4 writes of 16 KiB; and in one run, a page a write. The stretches are drawn afresh each round, the same for all three shapes.
 """
 import fcntl, os, random, sys, time
 
@@ -27,11 +27,11 @@ def main():
     sync(fd)
     stretches = FILE // STRETCH
     rng = random.Random(7)
-    for pages in (400, 2000, 10000, 40000):
-        took = {"scattered": [], "packed": [], "whole": []}
+    for pages in (12, 400, 2000, 10000, 40000):
+        took = {"scattered": [], "packed": [], "whole": [], "one run": []}
         for _ in range(7):
             drawn = rng.sample(range(stretches), pages)
-            for shape in ("scattered", "packed", "whole"):
+            for shape in ("scattered", "packed", "whole", "one run"):
                 data = os.urandom(PAGE)
                 began = time.perf_counter()
                 if shape == "scattered":
@@ -41,9 +41,14 @@ def main():
                     for stretch in drawn[: pages // 4]:
                         for nth in range(4):
                             os.pwrite(fd, data, stretch * STRETCH + nth * PAGE)
-                else:
+                elif shape == "whole":
                     for stretch in drawn[: pages // 4]:
                         os.pwrite(fd, data * 4, stretch * STRETCH)
+                else:
+                    # One run of the same pages, from an aligned place drawn this round, a page a write.
+                    first = min(drawn[0], stretches - pages // 4 - 1) * STRETCH
+                    for nth in range(pages):
+                        os.pwrite(fd, data, first + nth * PAGE)
                 wrote = time.perf_counter()
                 sync(fd)
                 took[shape].append((wrote - began, time.perf_counter() - wrote))
