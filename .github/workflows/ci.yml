@@ -87,6 +87,16 @@ jobs:
         run: cargo xtask check
       - if: needs.scope.outputs.documents != 'true' && needs.scope.outputs.models != 'whole'
         run: cargo xtask check --except-models
+      # The counts again in a release build, on every system. A build with checks asks the system more than a
+      # release build does, to hold what it is told against what is so (a length at each take of the writer lock,
+      # W11; a read's length, W12), and the tests that count asks expect the checked figures there. So a change that
+      # only adds asks, the cost a claim like cost.write-begins-without-a-measure says is not paid, passes every
+      # checked build, and fails only here. The kernel's tests are not built here: followed.rs reads costs(), which
+      # a build with checks alone has.
+      - if: needs.scope.outputs.documents != 'true'
+        run: |
+          cargo test --release -p hardwood-sys --test counted
+          cargo test --release -p hardwood-checks --test all
       # That hardwood links for a musl target, on one system: a binary is built, since `cargo check` links nothing
       # and a symbol musl's libc does not export (elmdb issue 337, renameat2) fails only at the link. sys's tests
       # are binaries that reach every call of sys's into libc that the others do. The target carries its own C
