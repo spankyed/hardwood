@@ -268,7 +268,11 @@ impl<F: File> Db<F> {
                 let branch = Branch::open(&bytes)?;
                 // Every separator whole, one after another in one buffer (W24): where each ends, and what its
                 // entry says of its child.
-                let mut keys: Vec<u8> = Vec::with_capacity(bytes.len());
+                // No more than the page holds beside what each entry says of its child, and the prefix once an
+                // entry: a key that goes on elsewhere is longer, and the buffer grows for it.
+                let room =
+                    bytes.len().saturating_sub(branch.len() * Child::BYTES) + branch.len() * branch.prefix().len();
+                let mut keys: Vec<u8> = Vec::with_capacity(room);
                 let mut ends: Vec<(u32, Under)> = Vec::with_capacity(branch.len());
                 let (mut spills, mut children) = (Vec::new(), Vec::with_capacity(branch.len()));
                 for entry in branch.entries() {
