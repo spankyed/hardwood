@@ -255,7 +255,11 @@ fn run(n: u64) -> (bool, usize) {
     calls.panic_after(n);
     let mut panicked = false;
     let mut at_call = 0;
+    // Whether a step is inside the tree's calls of a write held open across calls, which no guard of the hold's is
+    // around: a panic there leaves the write open, and only the caller lets it go.
+    let putting = std::cell::Cell::new(false);
     for step in 0..STEPS {
+        putting.set(false);
         let at = format!("call {n}, step {step}");
         let write: Write = match step {
             1 => (0..4u8).map(|part| (vec![step, part], 300 << 10)).collect(),
@@ -270,9 +274,11 @@ fn run(n: u64) -> (bool, usize) {
                 // refuses is given up, as a caller's is.
                 6 => {
                     hold.begin()?;
+                    putting.set(true);
                     let put = write
                         .iter()
                         .try_for_each(|(key, len)| hold.tree().put(b"t", key, &vec![step; *len]).map(|_| ()));
+                    putting.set(false);
                     match put {
                         Ok(()) => hold.commit().map(|_| ()),
                         Err(refused) => {
@@ -307,9 +313,12 @@ fn run(n: u64) -> (bool, usize) {
                 assert!(said.starts_with("at call "), "{at}: a panic this test did not make: {said} ({before})");
                 panicked = true;
                 at_call = step;
-                // A write held open that a panic came inside is let go of, as a caller that catches it does: the
-                // tree's calls are not under a guard of the hold's, as `begin`'s and `commit`'s own are.
-                hold.abandon();
+                // A write held open that a panic came inside the tree's calls of is let go of, as a caller that
+                // catches it does. One that came inside `begin`, `commit` or `give_up` is not: each has a guard of
+                // its own that lets the write go, and the test holds that it did.
+                if putting.get() {
+                    hold.abandon();
+                }
                 Made::Unknown
             }
         };
