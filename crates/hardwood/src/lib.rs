@@ -1090,6 +1090,14 @@ impl Drop for Unit<'_> {
     }
 }
 
+/// Scratch, never merged: whether a checkpoint is taken by the writer, as on master, and how many the writer and
+/// the thread aside have taken.
+pub static SCRATCH_INLINE: AtomicBool = AtomicBool::new(false);
+/// Scratch, never merged.
+pub static SCRATCH_BY_WRITER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Scratch, never merged.
+pub static SCRATCH_BY_THREAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A database, as this thread has it open.
 #[derive(Clone)]
 pub struct Db {
@@ -1486,8 +1494,9 @@ impl Db {
         }
         // Scratch, never merged: past twice the bound the writer takes it itself, as before; at the bound a thread
         // of its own is asked, and the write goes on.
-        if self.inner.is_aside || hold.wants_checkpoint_past(2) {
+        if self.inner.is_aside || SCRATCH_INLINE.load(Ordering::Relaxed) || hold.wants_checkpoint_past(2) {
             *self.inner.checkpoint_failed.borrow_mut() = hold.checkpoint().err().map(Error::from);
+            SCRATCH_BY_WRITER.fetch_add(1, Ordering::Relaxed);
             return;
         }
         drop(hold);
@@ -1502,6 +1511,7 @@ impl Db {
                 let Ok(db) = Db::open_aside(&dir, options) else { return };
                 while told.recv().is_ok() {
                     let _ = db.inner.hold.borrow_mut().checkpoint();
+                    SCRATCH_BY_THREAD.fetch_add(1, Ordering::Relaxed);
                     asked.store(false, Ordering::Release);
                 }
             });

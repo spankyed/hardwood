@@ -604,11 +604,21 @@ mod unix {
             now
         }
         let data = door_dir.join("data");
+        if std::env::var_os("HW_INLINE").is_some() {
+            hardwood::SCRATCH_INLINE.store(true, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("ROW checkpoints are taken by the writer, as on master");
+        }
         macro_rules! after {
             ($name:expr, $at:expr) => {{
                 let at = row($name, $at);
                 let len = fs::metadata(&data).map(|about| about.len()).unwrap_or(0);
-                eprintln!("ROW {}: the data file {} bytes", $name, len);
+                eprintln!(
+                    "ROW {}: the data file {} bytes; checkpoints so far, by the writer {} and by the thread {}",
+                    $name,
+                    len,
+                    hardwood::SCRATCH_BY_WRITER.load(std::sync::atomic::Ordering::Relaxed),
+                    hardwood::SCRATCH_BY_THREAD.load(std::sync::atomic::Ordering::Relaxed)
+                );
                 at
             }};
         }
