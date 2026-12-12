@@ -24,7 +24,7 @@ jobs:
   read:
     # Apple Silicon: the system `os.barrier-fsync-cost.macos` and `page.size` are claims about.
     runs-on: macos-latest
-    timeout-minutes: 120
+    timeout-minutes: 330
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -45,7 +45,12 @@ jobs:
         env:
           READING: ${{ inputs.reading }}
           LOADED: ${{ inputs.loaded && '--loaded' || '' }}
-        run: cargo run --release -p hardwood-measure -- "$READING" --record $LOADED
+        run: |
+          # Scratch: the bound as it is, at one and a half, and as it is again, on one machine.
+          for halves in 2 3 2; do
+            echo "ROW ==== the bound at $halves halves"
+            HW_BOUND=$halves cargo run --release -p hardwood-measure -- "$READING" $LOADED || true
+          done
       - name: Print the records
         if: always()
         run: |

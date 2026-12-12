@@ -569,6 +569,10 @@ mod unix {
         };
 
         let door = both.db.clone();
+        if let Some(halves) = std::env::var("HW_BOUND").ok().and_then(|halves| halves.parse().ok()) {
+            Db::scratch_bound(halves);
+            eprintln!("ROW the page bound is {halves} halves of what it is");
+        }
         // The file as it stands before a step is taken, on both, made durable once.
         let mut trace = Trace::new(shape);
         for commit in trace.load() {

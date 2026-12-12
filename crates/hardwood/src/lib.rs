@@ -1497,6 +1497,11 @@ impl Db {
         self.inner.page_size
     }
 
+    /// Scratch, never merged: the page bound in halves of what it is.
+    pub fn scratch_bound(halves: u32) {
+        hardwood_kernel::commit::SCRATCH_HALVES.store(halves, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Scratch, never merged: a checkpoint taken now.
     ///
     /// # Errors

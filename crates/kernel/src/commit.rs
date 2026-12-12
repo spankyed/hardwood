@@ -508,6 +508,9 @@ struct Open {
 /// 64 MiB, of the segments as long as each is ([`Journal::back`]), 4 of the door's (W22) and 63 of the least.
 pub const FEED_CAP: u64 = 64 << 20;
 
+/// Scratch, never merged: the page bound in halves of what it is.
+pub static SCRATCH_HALVES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(2);
+
 /// The least that forces a checkpoint, in bytes of journal or of pages waiting for one: v1's 16 MiB.
 pub const BACKPRESSURE: u64 = 16 << 20;
 
@@ -1214,7 +1217,9 @@ impl<S: System> Hold<S> {
         let store = self.tree.store();
         let page = store.page_size() as u64;
         let waiting = self.tree.waiting(self.oldest_reader) * page;
-        let bound = BACKPRESSURE.max(store.file().len() / 4) * 3 / 2;
+        let bound = BACKPRESSURE.max(store.file().len() / 4)
+            * u64::from(SCRATCH_HALVES.load(core::sync::atomic::Ordering::Relaxed))
+            / 2;
         journal >= bound || waiting >= bound
     }
 
