@@ -568,6 +568,13 @@ const CLAIMS: &[Claim] = &[
          segments.",
         &[by(5, Model), by(5, Sim)],
     ),
+    claim(
+        "cost.segment-made-once-in-fifteen-mib",
+        "The door makes a journal segment, with its two syncs, once in 15 MiB of journal at the least: its segments \
+         are 16 MiB, and each is filled until a record and a seal no longer fit, so a run that appends J bytes of \
+         journal makes no more than J / 15 MiB and one.",
+        &[by(5, Sim)],
+    ),
     Claim {
         id: "durable.one-sync-at-a-time",
         says: "Across processes, opens of one process among them, at most one sync in flight, of the journal or a \

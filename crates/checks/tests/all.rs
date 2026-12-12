@@ -51,6 +51,8 @@ mod panics;
 mod readers;
 #[path = "rounds.rs"]
 mod rounds;
+#[path = "segments.rs"]
+mod segments;
 #[path = "session.rs"]
 mod session;
 #[path = "slots.rs"]

@@ -498,8 +498,9 @@ struct Open {
     began: (Place, Option<Hash128>),
 }
 
-/// How many segments behind its tail the journal is kept for the feed's consumers unless it is set.
-pub const FEED_CAP: u64 = 64;
+/// How many segments behind its tail the journal is kept for the feed's consumers unless it is set: 64 MiB of the
+/// door's segments ([`crate::journal::SEGMENT`]).
+pub const FEED_CAP: u64 = 4;
 
 /// The least that forces a checkpoint, in bytes of journal or of pages waiting for one: v1's 16 MiB.
 pub const BACKPRESSURE: u64 = 16 << 20;

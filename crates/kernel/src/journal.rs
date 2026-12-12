@@ -113,6 +113,12 @@ pub const LISTINGS: usize = 8;
 /// The fewest bytes a segment is: a header, the largest record, and the seal after it.
 pub const LEAST: u64 = Segment::BYTES as u64 + Record::MOST as u64 + SEAL;
 
+/// The bytes the door makes a segment (W22): sixteen times [`LEAST`] and a little less, so that a segment is made,
+/// with its sync and its directory's, once in some 15 MiB of journal at the least, where at [`LEAST`] it was once in
+/// 1 MiB. A database's segments may be of any length from [`LEAST`] up: each process makes those it makes at the
+/// size it is given, and fills each to the end another made it.
+pub const SEGMENT: u64 = 16 << 20;
+
 /// Why the journal could not do what it was asked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -246,7 +252,14 @@ impl<F: File> fmt::Debug for Journal<F> {
 
 /// Make a segment, or make again one whose making may have been cut short: as long as `size`, its header
 /// written and synced, and its creation synced into the directory. What it holds past its header is dead. Its
-/// length is what it is made: never shorter than it was.
+/// length is what it is made: never shorter than it was, a making cut short by a process whose segments are longer
+/// included.
+///
+/// The length asked is handed to the grow ([`File::grow_from`]), which holds only where nobody can make the segment
+/// longer between the ask and the grow: a segment is made under the writer lock (by [`Journal::ready`], from
+/// [`Journal::append`]), or as the first of a database nobody else has yet ([`Journal::make`]). A making outside the
+/// lock, ahead of need, would have to ask again: a maker of shorter segments, its ask gone stale, would set a segment
+/// another had just made longer back to its own size.
 fn make<S: System>(system: &mut S, database: Database, number: u64, size: u64) -> Result<(S::File, u64), Error> {
     let mut file = system.segment(number, true)?.ok_or(Error::Missing(number))?;
     let was = file.len();

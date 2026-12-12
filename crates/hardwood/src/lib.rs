@@ -40,7 +40,7 @@ use hardwood_format::leaf::{Limits, Spill};
 pub use hardwood_format::seq::Seq;
 pub use hardwood_kernel::commit::Durability;
 use hardwood_kernel::commit::{self, Hold, Lease, Reader, Unlocked};
-use hardwood_kernel::journal::LEAST;
+use hardwood_kernel::journal::SEGMENT;
 use hardwood_kernel::store;
 use hardwood_kernel::system::Fault;
 pub use hardwood_kernel::tracked::Ranges;
@@ -1175,8 +1175,8 @@ pub struct Options {
 }
 
 impl Options {
-    /// The journal kept for a feed's cursors no more than `segments` of its segments behind its tail, where it is
-    /// otherwise kept for 64: a cursor further behind is answered that the journal no longer holds what followed
+    /// The journal kept for a feed's cursors no more than `segments` of its segments behind its tail, 16 MiB each,
+    /// where it is otherwise kept for 4: a cursor further behind is answered that the journal no longer holds what followed
     /// it, and its consumer reads the tree again. For a test whose cursors fall behind, without writing so much. It
     /// is this process's, as what is trimmed is trimmed by the process that takes the checkpoint.
     #[must_use]
@@ -1249,7 +1249,7 @@ impl ReadOnly {
         let mut bytes = [0; Header::BYTES];
         std::io::Read::read_exact(&mut std::fs::File::open(dir.join("data"))?, &mut bytes)?;
         let header = Header::from_bytes(&bytes).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
-        let unlocked = Unlocked::open(Directory::open_reading(dir)?, header.database(), LEAST)?;
+        let unlocked = Unlocked::open(Directory::open_reading(dir)?, header.database(), SEGMENT)?;
         Ok(ReadOnly { unlocked: RefCell::new(unlocked) })
     }
 
@@ -1296,14 +1296,14 @@ fn attached(dir: &Path, options: Options) -> Result<Hold<Directory>, Error> {
         Header::from_bytes(&bytes).ok()
     };
     if let Some(header) = header(dir) {
-        return Ok(Hold::open(system(dir, options)?, header.database(), LEAST)?);
+        return Ok(Hold::open(system(dir, options)?, header.database(), SEGMENT)?);
     }
-    match Hold::make(system(dir, options)?, options.page_size.unwrap_or(Header::PAGE), drawn(), LEAST, 1) {
+    match Hold::make(system(dir, options)?, options.page_size.unwrap_or(Header::PAGE), drawn(), SEGMENT, 1) {
         Ok(hold) => Ok(hold),
         // Another process made it first: open what it made.
         Err(commit::Error::Tree(tree::Error::Store(_))) if header(dir).is_some() => {
             let header = header(dir).expect("it is there");
-            Ok(Hold::open(system(dir, options)?, header.database(), LEAST)?)
+            Ok(Hold::open(system(dir, options)?, header.database(), SEGMENT)?)
         }
         Err(error) => Err(error.into()),
     }
