@@ -32,7 +32,12 @@ whoever writes this up.
   backpressure bound of 34 segments is 4, and the feed caps of two segments are one. No test told a cap of 4 from
   one of 64, so one writes 90 MiB behind a cursor with the cap left as it is. The cap was first made 4 segments,
   and the kernel's own tests, whose segments are the least, then kept 4 MiB for a cursor and failed two: it is 64
-  MiB in bytes now, so many segments of whatever size a process makes. Three hand mutants, each caught:
+  MiB in bytes now. The reviewer then found that the due of a checkpoint and the cap both counted every segment
+  behind the tail at the counting process's own size, so a door process over segments of the least was due a
+  checkpoint every 1 MiB and kept 4 for a cursor. Counting by the tail's length alone would not do: a process makes
+  each segment it seals into at its own size, so a join of another size leaves the segments mixed. Each is counted
+  at the length this process knows it to have, or the tail's where it knows none (`Journal::between`,
+  `Journal::back`), held both ways by `cursors.rs`. Three hand mutants, each caught:
   the cap at 64 (`opens.rs`), a making to its own size over a longer one (`journal.rs`), the door making at the
   least (`door.rs`).
 

@@ -453,6 +453,35 @@ impl<F: File> Journal<F> {
         self.size
     }
 
+    /// How long segment `number` is, to count its bytes by: the length this process knows it to have at least, as it
+    /// made it or asked it for room ([`Journal::append`]); where it knows none, its tail's, or the size it makes them
+    /// where it knows that none either. A database's segments are of the size the process that made each was given,
+    /// so where processes given different sizes wrote they differ, whatever size the process that counts makes.
+    fn counted(&self, number: u64) -> u64 {
+        let known = |number| self.least.get(&number).copied();
+        known(number).or_else(|| known(self.tail.segment)).unwrap_or(self.size)
+    }
+
+    /// The bytes of journal from `from` to `to`, each segment between counted at the length this process knows it
+    /// to have, or its tail's where it knows none (W22): what a checkpoint is due for.
+    #[must_use]
+    pub fn between(&self, from: Place, to: Place) -> u64 {
+        let segments: u64 = (from.segment..to.segment).map(|number| self.counted(number)).sum();
+        (segments + to.at).saturating_sub(from.at)
+    }
+
+    /// The oldest segment of those wholly behind its tail's that `bytes` of them reach back to, each counted as
+    /// [`Journal::between`] counts it (W22): what the feed's cap keeps.
+    #[must_use]
+    pub fn back(&self, bytes: u64) -> u64 {
+        let (mut segment, mut held) = (self.tail.segment, 0);
+        while segment > 0 && held + self.counted(segment - 1) <= bytes {
+            held += self.counted(segment - 1);
+            segment -= 1;
+        }
+        segment
+    }
+
     /// Where the next record goes.
     #[must_use]
     pub fn tail(&self) -> Place {

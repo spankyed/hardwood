@@ -1498,7 +1498,7 @@ And by the function the time is in, whatever called it:
     (`checks/tests/segments.rs`, `cost.segment-made-once-in-fifteen-mib`): 60 commits of 300 KiB make one segment
     at 16 MiB and 19 at the least, as written. design.md had said segments were made ahead of need, off a commit's
     path, which the code never did; it now says they are made at the seal, under the writer lock, which
-    `journal::make` handing the length it asked to the grow depends on. The feed's cap stays 64 MiB, now counted in bytes: 4 of the door's segments, 64 of the least.
+    `journal::make` handing the length it asked to the grow depends on. The feed's cap stays 64 MiB, now counted in bytes: 4 of the door's segments, 63 of the least; it and a checkpoint's due count each segment at its own length, the reviewer's finding.
     The flush's reading is the measurer's.
   - **W23. The tree built twice a commit: 1.0 ms.** `commit_claimed` builds once counting and once writing.
     Read with W18 in, the counting build given a frame of its own in the copy: 401 of the door's 14,605 samples,
