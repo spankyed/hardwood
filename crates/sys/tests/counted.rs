@@ -21,6 +21,10 @@ const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
 const ROWS: u32 = 2_000;
 
+/// What a grow of the data file adds to a commit's asks of a length: the store's ask before it grows, which the grow
+/// is handed (W9). A build with checks asks once more, to hold what it was handed equal to the length.
+const GROW_ASKS: u64 = if cfg!(debug_assertions) { 2 } else { 1 };
+
 /// The allocator, counting what this thread asks of it: each test is a thread of its own.
 struct Asked;
 
@@ -212,6 +216,11 @@ impl File for Tallied {
         self.asking_mut(|handle| handle.grow(len))
     }
 
+    fn grow_from(&mut self, was: u64, len: u64) -> Result<(), Fault> {
+        self.counts.grows.fetch_add(1, Relaxed);
+        self.asking_mut(|handle| handle.grow_from(was, len))
+    }
+
     fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
         self.counts.punches.fetch_add(1, Relaxed);
         self.asking_mut(|handle| handle.punch(at, len))
@@ -322,8 +331,10 @@ fn key(n: u32) -> Vec<u8> {
 
 /// A commit asks two files their length, whatever it writes (#380): the data file once as its write opens
 /// (`Store::measure`), and the journal once as its record is appended. No write of it asks, each being within what
-/// its open knows. Where it grows the data file it asks twice more, once by the store that finds no room and once
-/// by the file that grows. None here cuts a file or punches a hole.
+/// its open knows. Where it grows the data file it asked twice more, once by the store that finds no room and once
+/// by the file that grows; since W9 the grow is handed what the store asked, and it asks once more ([`GROW_ASKS`]).
+/// Written before W9's run: two asks a commit, three where it grows, in a release build; and as before in a build
+/// with checks, whose grow asks again to hold what it was handed. None here cuts a file or punches a hole.
 ///
 /// A copy out of a file asks where no map covers what it reads. A commit's few reads are covered on Linux and
 /// macOS and ask nothing; on Windows they are not, and each asks once: 5 asks a commit where 2 are read elsewhere
@@ -355,7 +366,7 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
     assert_eq!(hold.tree().get(At::Newest, b"t", &key(1_000)), Ok(Some(vec![5; 100])));
     for (round, commit) in each.iter().enumerate() {
         assert_eq!((commit.cuts, commit.punches), (0, 0), "commit {round}: {each:#?}");
-        assert_eq!(commit.asked - commit.copying, 2 + 2 * commit.grows, "commit {round}: {each:#?}");
+        assert_eq!(commit.asked - commit.copying, 2 + GROW_ASKS * commit.grows, "commit {round}: {each:#?}");
         assert!(commit.copying <= commit.copies, "commit {round}: {each:#?}");
         #[cfg(not(windows))]
         assert_eq!(commit.copying, 0, "commit {round}: {each:#?}");
@@ -374,7 +385,7 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
         assert!(commit.bytes >= 50 * u64::from(PAGE), "a wide commit {round} wrote little: {wide:#?}");
         assert!(commit.writes <= 4, "a wide commit {round}: {wide:#?}");
         assert_eq!((commit.cuts, commit.punches), (0, 0), "a wide commit {round}: {wide:#?}");
-        assert_eq!(commit.asked - commit.copying, 2 + 2 * commit.grows, "a wide commit {round}: {wide:#?}");
+        assert_eq!(commit.asked - commit.copying, 2 + GROW_ASKS * commit.grows, "a wide commit {round}: {wide:#?}");
         assert!(commit.copying <= commit.copies, "a wide commit {round}: {wide:#?}");
         #[cfg(not(windows))]
         assert_eq!(commit.copying, 0, "a wide commit {round}: {wide:#?}");
