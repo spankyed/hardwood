@@ -146,6 +146,9 @@ type Run = ([Belief; RUN], u64);
 /// How many pages the file grows by when it has no room.
 pub const GROWS_BY: u64 = 64;
 
+/// Scratch, never merged: grows, pages grown, cuts, pages cut.
+pub static SCRATCH_COUNTS: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// Scratch, never merged: where it is not nought, the file grows by this part of itself at the least.
 pub static SCRATCH_GROWS_BY_A: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -845,6 +848,9 @@ impl<F: File> Store<F> {
             // file, leaves the file as long as the system left it.
             self.length = None;
             self.file.grow_from(was, len)?;
+            SCRATCH_COUNTS[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            SCRATCH_COUNTS[1]
+                .fetch_add(len.saturating_sub(was) / self.page_size() as u64, core::sync::atomic::Ordering::Relaxed);
             self.length = Some(len);
         }
         self.room = room;
@@ -926,6 +932,11 @@ impl<F: File> Store<F> {
         let len = end * self.page_size() as u64;
         // Not known while the file is cut, as while it is grown.
         self.length = None;
+        SCRATCH_COUNTS[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        SCRATCH_COUNTS[3].fetch_add(
+            self.file.len().saturating_sub(len) / self.page_size() as u64,
+            core::sync::atomic::Ordering::Relaxed,
+        );
         self.file.cut(len)?;
         self.room = end;
         self.length = Some(len);

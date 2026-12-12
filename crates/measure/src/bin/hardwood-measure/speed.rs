@@ -617,11 +617,12 @@ mod unix {
                 let at = row($name, $at);
                 let len = fs::metadata(&data).map(|about| about.len()).unwrap_or(0);
                 eprintln!(
-                    "ROW {}: the data file {} bytes; checkpoints so far, by the writer {} and by the thread {}",
+                    "ROW {}: the data file {} bytes; checkpoints so far, by the writer {} and by the thread {}; grows, pages grown, cuts, pages cut so far {:?}",
                     $name,
                     len,
                     hardwood::SCRATCH_BY_WRITER.load(std::sync::atomic::Ordering::Relaxed),
-                    hardwood::SCRATCH_BY_THREAD.load(std::sync::atomic::Ordering::Relaxed)
+                    hardwood::SCRATCH_BY_THREAD.load(std::sync::atomic::Ordering::Relaxed),
+                    hardwood::scratch_counts()
                 );
                 at
             }};
