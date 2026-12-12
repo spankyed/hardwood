@@ -565,12 +565,20 @@ writes the same pages into the system's cache and returns; the system writes the
 stopped, or never before the reading ends. The door cannot give a page out again until the checkpoint that
 frees it is durable, so it pays for the disk inside the row, and it pays on the thread that commits:
 `Db::committed_by_this_thread` takes the checkpoint in the write that passed the bound (design.md,
-Backpressure). A larger bound moves when it is paid and not how much: the sync is by the byte. **So W16 at the
-whole shape is not the bound's size; it is who waits for the checkpoint.** The design already takes a
-checkpoint's syncs under the sync lock with no writer lock so that commits go on meanwhile; nothing takes one
-anywhere but in a writer's own call. A checkpoint asked for at the bound and taken off the writer's path,
-with the writer made to wait only at a second bound, would leave these two rows at about 2.8 and 3.1 of
-LMDB's and no row slower. It is a piece of the design, with a model first, and not the measurer's to begin.
+Backpressure). **So the time is the data file's sync, paid in the writer's call.** Whether a larger bound
+cuts it or only moves it is not read on a runner. If a sync is by the byte it only moves it; but a desk says
+it cuts: the bound ten times larger took the reply appended to from 32.4 to 23.56 ms a flush at a tenth of
+the shape (W16, below), most of the checkpoints' time gone and not moved, which is what is read if the
+system writes pages back by itself between two checkpoints and a sync after a longer wait finds less left.
+**So W16 has two pieces to choose between, the bound and who waits, and a reading says which** (the
+reviewer's finding, on a conclusion that went past the reading). The first is read by the same scratch bound
+on a runner: run 48947368865, `scratch/sync-shares-bound10`, never to merge. Written before it, and not
+known: if the syncs' time in the reply appended to falls with the checkpoints, to under 20 s where it is
+67.6, the bound cuts it; if it stays over 50 s in fewer and longer syncs, it only moves it. The second, a
+checkpoint asked for at the bound and taken off the writer's path with the writer made to wait only at a
+second bound, would take the syncs out of these two rows, which read about 2.8 and 3.1 of LMDB's without
+them; what it does to the rows made durable, whose journal syncs would share the disk with it, nothing has
+read. It is a piece of the design, with a model first, and not the measurer's to begin.
 
 **The step is not syncs:** 1.85 to 1.98 of LMDB's with one sync in the row. Sampled on a desk at a tenth of
 the shape it is a third checkpoints, which the whole shape does not pay; what is left there is `pwrite` 7.5%,
