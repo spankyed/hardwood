@@ -306,18 +306,24 @@ fn a_leaf_laid_under_another_prefix_or_with_bytes_between_is_not_taken_to_be_cha
     stray[200] = 1;
     assert!(!Leaf::open(&stray).expect("a leaf").laid());
     assert!(!looked(&stray, "a stray byte"));
-    // A cell that does not lie against the one before it: the second slot says a byte lower.
-    let mut apart = page.clone();
-    let slot = (0..size - 1)
-        .find(|at| {
-            let mut moved = page.clone();
-            moved[*at] = moved[*at].wrapping_sub(1);
-            Leaf::open(&moved).is_ok_and(|leaf| {
-                leaf.len() == 3 && !leaf.laid() && leaf.cell(0) == Leaf::open(&page).expect("a leaf").cell(0)
-            })
+    // A cell that does not lie against the one before it, and nothing else amiss: keys that share no prefix, and the
+    // last slot moved down into the zeros, where a cell of an empty key and an empty value is read. Only where each
+    // cell lies tells it from a leaf that is laid.
+    let lone: Vec<(Vec<u8>, Value)> =
+        [&b"a"[..], b"b", b"c"].iter().map(|key| (key.to_vec(), Value::Here(1, 3))).collect();
+    let together = laid(&lone, size).expect("they fit");
+    assert!(looked(&together, "three keys that share nothing"));
+    let was = Leaf::open(&together).expect("a leaf");
+    let apart = (0..size)
+        .find_map(|at| {
+            let mut moved = together.clone();
+            moved[at] = moved[at].checked_sub(16)?;
+            let leaf = Leaf::open(&moved).ok()?;
+            let last = leaf.cell(2).ok()?;
+            let same = leaf.len() == 3 && leaf.cell(0) == was.cell(0) && leaf.cell(1) == was.cell(1);
+            (same && last.key == Part::whole(&[]) && last.value == Part::whole(&[])).then_some(moved)
         })
-        .expect("a byte of a slot after the first");
-    apart[slot] = apart[slot].wrapping_sub(1);
+        .expect("the last slot, moved into the zeros");
     assert!(!looked(&apart, "a cell apart from the one before"));
     assert!(looked(&page, "the page"));
     // A leaf of nothing is laid under no prefix.
