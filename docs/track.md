@@ -540,6 +540,38 @@ keeps some 125 syncs of checkpoints and some 36 of 18 segments of 16 MiB, about 
 LMDB's; if the 0.43 counted is right and the segments are 0.41 of it, checkpoints are some 30 syncs and it
 reads about 3.7 with under 80. The reading says which: under 80 syncs or about 160. Both stand as written.
 
+**Read (2026-12-12, run 48940893046, `0e6fb05`: #413's head, now master's code, with the counting). Both
+predictions missed, and the conclusion above is taken back: it is the checkpoint.**
+
+| Row, nothing synced | Of LMDB's | The door's time | Its syncs | Of the data file | In them | Share | Without them |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A step | 2.44 | 0.63 s | 0 | 0 | 0 | none | 2.44 |
+| A reply as the app writes it | **10.29** | 12.6 s | 16, from 59 | 4 | 9.2 s | **73%** | about 2.8 |
+| A reply appended to | **6.52** | 127 s | 268, from 624 | 82 | 67.6 s | **53%** | about 3.1 |
+
+Made durable the three are 0.41, 0.61 and 0.75. W22 took the syncs written: 356 fewer in the reply appended
+to, 43 fewer in the other. **It took no time**: the syncs' time is 67.6 s where it was 62.7, and the row reads
+6.52 where 3.7 or 4.2 was written. **Why both missed:** each prediction priced a sync at the row's mean, 100
+ms, and a sync is not one price. A segment's sync is of a megabyte just written. A checkpoint's sync of the
+data file is of everything the row wrote since the one before: 82 checkpoints in 1,440 flushes, one in 17.5
+and not one in 35, each some 0.8 s; and 4 in the reply as the app writes it, each some 2.3 s. So the time was
+the data file's sync before W22 and after it, the 378 syncs of segments W22 took were cheap ones, and what
+was written above, that the rows pay the segment first and the checkpoint's bound at most a fifth, was the
+count's share and not the time's.
+
+**What that sync is.** It is the row's bytes going to the disk: a quarter of the file, 330 MiB, between two
+checkpoints of the reply appended to, at some 400 MiB a second on this runner. LMDB with nothing synced
+writes the same pages into the system's cache and returns; the system writes them out after the clock has
+stopped, or never before the reading ends. The door cannot give a page out again until the checkpoint that
+frees it is durable, so it pays for the disk inside the row, and it pays on the thread that commits:
+`Db::committed_by_this_thread` takes the checkpoint in the write that passed the bound (design.md,
+Backpressure). A larger bound moves when it is paid and not how much: the sync is by the byte. **So W16 at the
+whole shape is not the bound's size; it is who waits for the checkpoint.** The design already takes a
+checkpoint's syncs under the sync lock with no writer lock so that commits go on meanwhile; nothing takes one
+anywhere but in a writer's own call. A checkpoint asked for at the bound and taken off the writer's path,
+with the writer made to wait only at a second bound, would leave these two rows at about 2.8 and 3.1 of
+LMDB's and no row slower. It is a piece of the design, with a model first, and not the measurer's to begin.
+
 **The step is not syncs:** 1.85 to 1.98 of LMDB's with one sync in the row. Sampled on a desk at a tenth of
 the shape it is a third checkpoints, which the whole shape does not pay; what is left there is `pwrite` 7.5%,
 moves 5%, a page's sum 4%, Blake3 2.5%, and a tail.
