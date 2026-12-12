@@ -144,6 +144,11 @@ impl<F: File> Db<F> {
         match (page::Header::read(&bytes)?.kind, level) {
             (Kind::Leaf, 1) if laid && !self.holds_rows() && Leaf::open(&bytes).is_ok_and(|leaf| leaf.laid()) => {
                 let leaf = Leaf::open(&bytes)?;
+                #[cfg(debug_assertions)]
+                {
+                    // The look that it is laid, and the walk that holds it to what a read would.
+                    self.leaf_walks = (self.leaf_walks.0 + 1, self.leaf_walks.1 + 2);
+                }
                 let size = self.store.page_size() as u64;
                 let mut rests: BTreeMap<[u8; 16], Bytes> = BTreeMap::new();
                 let mut spills = Vec::new();
