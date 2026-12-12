@@ -90,6 +90,7 @@ name = "hardwood-measure"
 version = "0.0.0"
 dependencies = [
  "hardwood",
+ "hardwood-sys",
  "libc",
  "lmdb-master-sys",
  "zstd",

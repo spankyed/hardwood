@@ -50,6 +50,11 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Scratch, never merged: how many syncs of a file this process made, and the nanoseconds in them.
+pub static SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Scratch, never merged.
+pub static SYNC_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hardwood_kernel::system::{self, Fault, How, Lock, Shared, System};
@@ -229,7 +234,11 @@ impl system::File for Handle {
         if !self.syncs {
             return Ok(());
         }
-        self.file.sync_all().map_err(|error| fault(&error))
+        let began = std::time::Instant::now();
+        let done = self.file.sync_all().map_err(|error| fault(&error));
+        SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SYNC_NANOS.fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        done
     }
 
     fn syncs(&self) -> bool {
