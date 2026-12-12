@@ -20,6 +20,22 @@ whoever writes this up.
 
 ## What was found
 
+- **2026-12-11, the kernel's writer. W12 asked nothing it needed to, and its first check could fail with no defect.**
+  The piece as first written read without asking only within what the open knew, and asked past it. A mutant that
+  read without asking everywhere would pass every case: a file longer than the open knew reads whole, and one
+  shorter reads short and is asked then, so the ask past what the open knew answered nothing the read did not.
+  It reads without asking everywhere now. Two reads the read cannot answer: one of nothing, which reads nothing past
+  the end, where asking first says past it; and one ending past `i64::MAX`, which the system refuses as an error,
+  not as a short read. Either is reached by a crafted page number, so both ask first. And the check in a build with
+  checks asked first and held the read to it, which another process cutting or growing the file between the ask and
+  the read would fail; it asks again where the two differ and holds nothing where the length moved. Asking twice
+  at every copy would have broken `counted.rs`'s one ask a copy at most, so it asks the second time only there.
+  Linux's runner then failed it, in a build with checks, where a test reads a file of `/sys` that says it is a page
+  long and holds a line: asked first, the read was within; it read short; the length had not moved; the check called
+  that a defect. It is not one: asking first finds it within and reads too, short, so the two answer alike. The check
+  now holds only the one answer they can differ by, a read whole where asking first said past the end, and the
+  reviewer's false alarm of a cut and a grow back between the asks goes with the other way.
+
 - **2026-12-11, the kernel's writer. A segment's length is a floor, not a fact.** W10, the journal's ask of its
   segment at every append, from the measurer's count (#388). track.md had it as a length known once a segment is
   opened or readied and kept, held equal to an ask. Checking that nothing changes a segment's length but a making
