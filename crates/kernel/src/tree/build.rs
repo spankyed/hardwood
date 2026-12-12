@@ -225,7 +225,7 @@ impl<F: File> Db<F> {
     /// The pages a node in memory still has as pages, and the pages its nodes in memory were read from.
     pub(super) fn pages_of(node: &Node, had: &mut Had) {
         match node {
-            Node::Page(child) => drop(had.kept.insert(child.page.get())),
+            Node::Page(child) => had.kept.push(child.page.get()),
             Node::Leaf(_, from) | Node::Laid(_, from) => had.read.extend(from.pages.iter().map(|page| page.get())),
             Node::Branch(entries, from) => {
                 had.read.extend(from.pages.iter().map(|page| page.get()));
@@ -266,7 +266,7 @@ impl<F: File> Db<F> {
                     self.reached(&Node::Page(Under::new(child, &[])), level - 1, seq, had, live)?;
                 }
             }
-            Node::Page(child) => drop(had.kept.insert(child.page.get())),
+            Node::Page(child) => had.kept.push(child.page.get()),
             // The rests of its long keys left where they lie are carried on as the count of the commit said. Its values
             // that lie elsewhere are read from its cells, and no row is made of it (W6): the rows it would make have
             // those values and others only in their cells, which reach nothing. A build with checks makes the rows,
@@ -357,7 +357,7 @@ impl<F: File> Db<F> {
     /// the page is read for it otherwise. In a build with checks the page is read either way, and the two held equal.
     fn leaves(&mut self, child: &Child, level: u8, had: &Had, noted: &Noted, left: &mut Left) -> Result<(), Error> {
         let page = child.page.get();
-        if had.kept.contains(&page) {
+        if had.keeps(page) {
             return Ok(());
         }
         if !had.read.contains(&page) {
@@ -421,6 +421,7 @@ impl<F: File> Db<F> {
             self.carry(rest, &mut had, &mut left.live)?;
         }
         Self::pages_of(catalog, &mut had);
+        had.kept.sort_unstable();
         // A tree's pages are under one name in the commit before, whatever name the write has them under now.
         for name in write.trees.keys() {
             if let Some(Tree { root: Some(Node::Page(root)), height, .. }) = self.committed(before, name)? {

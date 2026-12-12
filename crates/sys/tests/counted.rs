@@ -714,6 +714,9 @@ fn edge_keys(from: u64, to: u64) -> [Vec<u8>; 2] {
 /// With W21's first part, a run of pages gathered into a buffer asked for once at the run's length, 313,192 to
 /// 351,280 bytes where 342,064 to 396,336 were asked: under 330,000 was written, a run taken for all ten pages of a
 /// flush, and a flush's pages lie in several runs.
+///
+/// With W25, the pages a write still has pushed and sorted once where each was inserted into a set, 268 to 290
+/// asks where 288 to 310 were asked: under 297 was written.
 #[test]
 fn a_reply_flush_as_the_app_writes_it_asks_for_twelve_times_what_it_writes() {
     const MESSAGE: u64 = 10_000;
@@ -794,7 +797,7 @@ fn a_reply_flush_as_the_app_writes_it_asks_for_twelve_times_what_it_writes() {
         // A build with checks asks more than twice as often, for its checks.
         let checked = cfg!(debug_assertions);
         let (often, bytes) = match (folds, checked) {
-            (false, false) => (270..=340, 290_000..=365_000),
+            (false, false) => (250..=296, 290_000..=365_000),
             (false, true) => (1_850..=2_650, 720_000..=860_000),
             (true, false) => (2_150..=2_330, 720_000..=770_000),
             (true, true) => (5_700..=5_950, 1_480_000..=1_560_000),

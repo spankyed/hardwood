@@ -1727,6 +1727,20 @@ And by the function the time is in, whatever called it:
     through, which passed the kernel's whole `all` (544)**: no case held it, as none held a leaf's before W19.
     `tree::load::tests::a_put_under_a_branch_whose_separators_are_out_of_order_is_refused` holds it now, a
     root the load wrote with one separator made zeros and sealed again, planted, and a put under it refused.
+  - **W25. The pages a write still has, inserted into a set one at a time.** Found by the first sample of
+    the rows at the whole shape (run 48945141789, a runner, master with W20, each row alone for 75 seconds):
+    in the reply appended to, of the door's 16,800 samples that are not a sync, `reached`'s insert into
+    `Had.kept`, a `BTreeSet`, is 1,245 and `leaves`, which asks it for each child of a branch it read, 1,339;
+    on a desk at a tenth of the shape the two are 541 of 10,578. A page a branch in memory still has as a page
+    is inserted when it is met, some fifty to a branch. **Built (2026-12-12, by the measurer):** pushed as met,
+    sorted once all are, and asked by a search (`Had::keeps`). Written before the change, from those samples:
+    0.8 ms a flush of the reply appended to on a desk, and an ordinary reply flush under 297 asks in release
+    where it asked 288 to 310. The count test was given 296 first and failed at 304. **Read: 268 to 290
+    asks**; a flush that folds 2,196 to 2,204 from 2,226 to 2,234. **Read for time**, by turns with master,
+    four each (load 5 to 21, the first pair after the mutants' run): master 31.19, 31.73, 31.90 and 30.19 ms a
+    flush, with it 31.30, 30.14, 29.83 and 29.89; 1.0 ms at the mean where 0.8 was written, and the reply as
+    the app writes one 2.10 ms to 2.00. Mutants, three, each failing four of `account` in the kernel's `all`:
+    the pages kept not sorted, no page kept, every page kept.
   Those five written are 8.6 ms of 33.5: 24.9 ms, 3.0 of LMDB's, with the 11.7 not yet gone into.
 - **W16. A row that asks for no sync pays for a checkpoint's three syncs.** 14.8% of the door's time in the
   unsynced reply is under `Hold::checkpoint_if`: the data file synced (8.8%), and two syncs of the journal, one
