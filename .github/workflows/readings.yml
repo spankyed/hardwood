@@ -49,6 +49,8 @@ jobs:
           # Scratch: the checkpoint aside, with the file grown as it is, by a part of itself, and as it is again.
           echo "ROW ==== aside"
           cargo run --release -p hardwood-measure -- "$READING" $LOADED || true
+          echo "ROW ==== aside, the file grown by a thirty-second of itself and the tail cut as before"
+          HW_GROW=32 cargo run --release -p hardwood-measure -- "$READING" $LOADED || true
           echo "ROW ==== aside, no churn"
           HW_NO_CHURN=1 cargo run --release -p hardwood-measure -- "$READING" $LOADED || true
           echo "ROW ==== aside"
