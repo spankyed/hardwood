@@ -111,22 +111,25 @@ impl<F: File> Db<F> {
             }
             return Ok(());
         }
-        let size = self.store.page_size() as u64;
-        let mut run: Option<(u64, Vec<u8>)> = None;
-        for (page, bytes) in pages {
-            match &mut run {
-                Some((first, buffer)) if *first + buffer.len() as u64 / size == page => {
-                    buffer.extend_from_slice(&bytes)
-                }
-                _ => {
-                    if let Some((first, buffer)) = run.replace((page, bytes)) {
-                        own(&mut self.store)?.write_pages(PageNumber::new(first).ok_or(FULL)?, &buffer)?;
-                    }
-                }
+        let mut pages = pages;
+        while let Some((first, bytes)) = pages.pop_first() {
+            // The pages that follow it in the file with none between.
+            let more = pages.keys().zip(first + 1..).take_while(|(page, next)| *page == next).count();
+            let at = PageNumber::new(first).ok_or(FULL)?;
+            if more == 0 {
+                // A page alone is written from where it is.
+                own(&mut self.store)?.write_pages(at, &bytes)?;
+                continue;
             }
-        }
-        if let Some((first, buffer)) = run {
-            own(&mut self.store)?.write_pages(PageNumber::new(first).ok_or(FULL)?, &buffer)?;
+            // A run is gathered into a buffer asked for once at the run's length (W21): one that grew as it was
+            // filled was asked for again and moved at every doubling.
+            let mut buffer = Vec::with_capacity((more + 1) * bytes.len());
+            buffer.extend_from_slice(&bytes);
+            for _ in 0..more {
+                let Some((_, bytes)) = pages.pop_first() else { break };
+                buffer.extend_from_slice(&bytes);
+            }
+            own(&mut self.store)?.write_pages(at, &buffer)?;
         }
         Ok(())
     }
