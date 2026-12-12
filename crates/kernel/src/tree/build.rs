@@ -210,9 +210,15 @@ impl<F: File> Db<F> {
         let mut rest = singles;
         while rest > 0 {
             let Some((first, held)) = self.space.take_largest() else { break };
-            let took = held.min(rest);
-            self.space.give((first + took, held - took));
-            runs.push((first, took));
+            // SCRATCH (W27), never to merge: from the extent's first aligned page, the pages before it given back.
+            let at = match first.next_multiple_of(crate::space::ALIGN) {
+                at if at < first + held => at,
+                _ => first,
+            };
+            self.space.give((first, at - first));
+            let took = (first + held - at).min(rest);
+            self.space.give((at + took, first + held - at - took));
+            runs.push((at, took));
             rest -= took;
         }
         // What the free extents do not hold goes past the end of the file, where each page is given its place as

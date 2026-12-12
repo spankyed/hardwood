@@ -107,6 +107,9 @@ struct Undo {
     out: Vec<Extent>,
 }
 
+/// SCRATCH (W27): pages of 4 KiB four to a stretch of 16 KiB, the system's page on Apple silicon.
+pub const ALIGN: u64 = 4;
+
 /// Whether two extents share a page: one that only touches the other shares none.
 fn overlap((at, held): Extent, (first, pages): Extent) -> bool {
     at < first + pages && first < at + held
@@ -270,13 +273,29 @@ impl Space {
     /// that are as small, and say which is the first: or nothing, if no extent holds them.
     pub fn take(&mut self, pages: u64) -> Option<u64> {
         self.look(1);
-        let &(held, first) = self.sizes.range((pages, 0)..).next()?;
+        // SCRATCH (W27), never to merge: the smallest extent with an aligned start of ALIGN pages that holds the run,
+        // the run from there, and what is before and after it left free; else the smallest that holds it, as before.
+        let aligned = self
+            .sizes
+            .range((pages, 0)..)
+            .find(|&&(held, first)| first.next_multiple_of(ALIGN) + pages <= first + held)
+            .copied();
+        let (held, first, at) = match aligned {
+            Some((held, first)) => (held, first, first.next_multiple_of(ALIGN)),
+            None => {
+                let &(held, first) = self.sizes.range((pages, 0)..).next()?;
+                (held, first, first)
+            }
+        };
         self.remove(first, held);
-        if held > pages {
-            self.insert(first + pages, held - pages);
+        if at > first {
+            self.insert(first, at - first);
         }
-        self.tell_taken((first, pages));
-        Some(first)
+        if first + held > at + pages {
+            self.insert(at + pages, first + held - at - pages);
+        }
+        self.tell_taken((at, pages));
+        Some(at)
     }
 
     /// Take the one page `page` if a free extent begins there, and say whether one did: the page past the last a
