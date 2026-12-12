@@ -41,6 +41,8 @@ mod links;
 mod listing;
 #[path = "lmdb.rs"]
 mod lmdb;
+#[path = "measured.rs"]
+mod measured;
 #[path = "opening.rs"]
 mod opening;
 #[path = "owed.rs"]

@@ -1169,11 +1169,26 @@ Three pieces, in this order, each with the figure #388's test is changed to hold
   lock last, and its model comes before its code. After it: no ask for a commit that does not grow, and none for
   one that grows the file itself.
 
+**Landed, each as written, in a release build.**
+- **W9** (#398): two asks a commit, and three where it grows.
+- **W10** (#401): one and two.
+- **W11** (2026-12-11): no ask a commit and none more where it grows, and one where another process's commit came
+  between. A commit that seals a segment asks two more, the old segment's and the new one's, and the new one's
+  making asks once, now apart from the grows, which ask nothing. It is a word of the lock file that counts the
+  takes of the writer lock (249), a take that finds it as its own last take left it trusting the length its store
+  knows; `models/room.rs` (#405) holds the protocol, and `checks/tests/measured.rs` holds it on the simulated
+  system, after another's commit, a panic and an abandoned write.
+
 ### W12. A copy out of a segment within the length its open knows asks nothing
 
 Writer: the kernel's. The reader's piece of W10: a file read with no map asks its length before every copy
 (`Handle::copy_out`), so a check of the journal asks as many lengths as it makes copies. Read 2026-12-11
 (`crates/sys/tests/counted.rs`): three asks a read through an open that writes nothing, one for each copy.
+
+**Landed (#408, 2026-12-11), as written:** a read through an open that writes nothing asks nothing, from three, in
+a release build; a build with checks asks once a copy, as before, and asks again only where the read came back
+whole and asking first said past the end. A copy past a cut asks once, for the fault. A read of nothing and one
+ending past `i64::MAX` ask first, since no read answers them.
 
 **What a read through an open that writes nothing copies, read with it** (2026-12-11, #389): over a tree loaded
 in one commit and synced, with one to three commits of one row after it, each synced before the next, and the

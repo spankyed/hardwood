@@ -467,6 +467,11 @@ pub struct Hold<S: System> {
     passed: u64,
     /// How many records that vouch it has appended: [`Hold::vouched`].
     vouched: u64,
+    /// The count of takes of the writer lock as this process's last take left it, let go of as a living process lets
+    /// go: none if it has not taken it, or if that take unwound or its write was abandoned (W11).
+    takes_left: Option<u64>,
+    /// The count as this take left it, while it holds the lock: what [`Hold::takes_left`] becomes when it lets go.
+    takes_took: Option<u64>,
     /// How many times it waited behind another's vouch: [`Hold::vouched_waits`].
     vouched_waits: u64,
     /// Of its looks to vouch, those that found a record wanted, and their tries of the writer lock, taken and
@@ -555,6 +560,8 @@ impl<S: System> Hold<S> {
             open: None,
             passed: 0,
             vouched: 0,
+            takes_left: None,
+            takes_took: None,
             vouched_waits: 0,
             vouch_looks: [0; 3],
             refused: None,
@@ -809,6 +816,8 @@ impl<S: System> Hold<S> {
             open: None,
             passed: 0,
             vouched: 0,
+            takes_left: None,
+            takes_took: None,
             vouched_waits: 0,
             vouch_looks: [0; 3],
             refused: None,
@@ -897,6 +906,8 @@ impl<S: System> Hold<S> {
             open: None,
             passed: 0,
             vouched: 0,
+            takes_left: None,
+            takes_took: None,
             vouched_waits: 0,
             vouch_looks: [0; 3],
             refused: None,
@@ -1442,6 +1453,7 @@ impl<S: System> Hold<S> {
                 self.lock.poison();
             }
             self.tree.abandon();
+            self.takes_took = None;
             let _ = self.let_go_of_the_writer_lock();
         }
     }
@@ -1577,6 +1589,15 @@ impl<S: System> Hold<S> {
     /// Mark why this process holds the writer lock, which it has just taken, before it looks at anything, and wake
     /// whoever waits for the lock (`LockFile::mark`): asked of the system only where somebody waits.
     fn mark(&mut self, holder: Holder) {
+        // Counted first, before anything changes the file: one that dies after this has moved it. Where it is not as
+        // this process's last take left it, the store's length is forgotten, and the write measures (W11).
+        let found = self.lock.take();
+        let unmoved = self.takes_left == Some(found);
+        self.takes_left = None;
+        self.takes_took = Some(found.wrapping_add(1));
+        if !unmoved {
+            self.tree.store_mut().forget_length();
+        }
         if self.lock.mark(holder) {
             let _ = self.system.wake(WAKE);
         }
@@ -1660,6 +1681,7 @@ impl<S: System> Hold<S> {
     /// one that tries the lock between sleeps, which finds it free. Woken before the lock is let go, the second would
     /// be refused and sleep its whole bound; and a write that commits nothing wakes it too.
     fn let_go_of_the_writer_lock(&mut self) -> Result<(), Error> {
+        self.takes_left = self.takes_took.take();
         let unlocked = self.system.unlock(Lock::Writer);
         self.lock.bump_wake();
         let _ = self.system.wake(WAKE);
@@ -1681,8 +1703,21 @@ impl<S: System> Hold<S> {
         if let Some(epoch) = self.lock.session_epoch() {
             self.epoch = epoch;
         }
-        // Another process that had the lock may have cut the file short since this one last knew how long it is.
-        self.tree.store_mut().measure();
+        // Another process that had the lock may have cut the file short or grown it since this one last knew how long
+        // it is, and its mark forgot the length then; where nobody has had it since, the length the store knows is the
+        // file's (W11). A build with checks asks there too, and holds the two equal.
+        match self.tree.store().length() {
+            Some(length) => {
+                #[cfg(debug_assertions)]
+                assert_eq!(
+                    length,
+                    self.tree.store().file().len(),
+                    "nobody has taken the writer lock since this process let it go, and the file's length moved"
+                );
+                let _ = length;
+            }
+            None => self.tree.store_mut().measure(),
+        }
         if self.lock.state().in_progress {
             self.mend()?;
         }
@@ -2906,6 +2941,8 @@ impl<S: System> Drop for Locked<'_, S> {
             }
             self.hold.tree.abandon();
             self.hold.open = None;
+            // What it did to the file before it unwound is not known: the next take asks (W11).
+            self.hold.takes_took = None;
             let _ = self.hold.let_go_of_the_writer_lock();
         }
     }
