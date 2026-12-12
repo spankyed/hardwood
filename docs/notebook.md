@@ -36,6 +36,25 @@ whoever writes this up.
   now holds only the one answer they can differ by, a read whole where asking first said past the end, and the
   reviewer's false alarm of a cut and a grow back between the asks goes with the other way.
 
+- **2026-12-11, the kernel's writer. A segment's length is a floor, not a fact.** W10, the journal's ask of its
+  segment at every append, from the measurer's count (#388). track.md had it as a length known once a segment is
+  opened or readied and kept, held equal to an ask. Checking that nothing changes a segment's length but a making
+  found one making that does: a writer whose seal failed leaves the next segment made and not moved into, and the
+  next writer makes it again at its own size, which is an open's parameter and may be longer. So a process keeps
+  what it learned as a floor, which nothing lowers since nothing cuts a segment, and asks again only where a
+  record does not fit by it. A crafted segment made longer by another process reaches that ask; taking the floor
+  for the length fails it, the journal sealed where the segment once ended. Written before the run: one ask a
+  commit and two where it grows, in a release build, and two and four in one with checks. Each came out as
+  written. A second mutant, the length asked and not kept, passed every test until `counted.rs` was given a hold
+  opened again, whose commits after its first now ask as a made one's do. The reviewer's plants found two more the
+  tests did not see, the length a making learned not kept: no counted commit crossed a seal. `counted.rs` now counts
+  forty commits of 100,000 bytes from the first after a make, across the seals the journal's files show: one that
+  seals asks two more, the old segment's and the new one's, and the one after it asks as any, as written before
+  the run. That catches the readying's keep. The making's keep of the first segment still passes: the ask it saves
+  is the epoch record's, appended inside `Hold::make`, which nothing counts, once a database. Let stand with it, as
+  the reviewer agreed: a floor read with `<` for `<=`, and a making that answers its size for its length, each an
+  ask more only where a record ends at a seal's room exactly or a segment was made longer before.
+
 - **2026-12-11, the kernel's writer. A grow asked the length the store had just asked.** W9, from the measurer's
   count (#388): a commit that grows the data file asked its length four times, two of them for the grow, the
   store to know its room and the file to be sure it would not cut. The file grows only under the writer lock, so

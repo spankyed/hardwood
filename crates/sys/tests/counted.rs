@@ -25,6 +25,10 @@ const ROWS: u32 = 2_000;
 /// is handed (W9). A build with checks asks once more, to hold what it was handed equal to the length.
 const GROW_ASKS: u64 = if cfg!(debug_assertions) { 2 } else { 1 };
 
+/// What a commit asks of a length where it grows nothing: the data file's, as a write opens. A build with checks
+/// asks the journal's segment too, to hold to it the length the journal keeps (W10).
+const COMMIT_ASKS: u64 = if cfg!(debug_assertions) { 2 } else { 1 };
+
 /// The allocator, counting what this thread asks of it: each test is a thread of its own.
 struct Asked;
 
@@ -325,16 +329,61 @@ fn fresh(name: &str) -> PathBuf {
     dir
 }
 
+/// How many segments the journal in `dir` has.
+fn segments(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .expect("it is there")
+        .filter(|entry| entry.as_ref().is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with("journal-")))
+        .count()
+}
+
+/// A commit that seals its segment asks one length more, the old segment's for room where its record does not fit by
+/// what was known of it, and makes the next, which is a grow; the commit after it asks as any other, since what was
+/// made is kept (W10). Counted from the first commit of a database made, over several seals. Written before the
+/// run: in a release build one ask a commit, two more where it seals; in one with checks two, and three more.
+#[test]
+fn a_commit_that_seals_asks_the_old_segment_once_and_the_one_after_it_asks_as_any() {
+    let dir = fresh("counted-seals");
+    let counts = Arc::new(Counts::default());
+    let directory = Directory::open(&dir).expect("it is there").without_sync();
+    let system = Counted { directory, counts: Arc::clone(&counts) };
+    let mut hold = Hold::make(system, PAGE, WHICH, LEAST, 1).expect("it is made");
+    let mut each = Vec::new();
+    for round in 0..40u32 {
+        let (before, had) = (counts.read(), segments(&dir));
+        hold.transact(|db| db.put(b"t", &key(round), &[round as u8; 100_000]).map(|_| ())).expect("it is committed");
+        each.push((segments(&dir) - had, counts.read().since(before)));
+    }
+    let sealed = each.iter().filter(|(sealed, _)| *sealed > 0).count();
+    assert!(sealed >= 3, "{sealed} seals: {each:#?}");
+    for (round, (sealed, commit)) in each.iter().enumerate() {
+        assert!(*sealed <= 1, "commit {round}: {each:#?}");
+        assert_eq!(
+            commit.asked - commit.copying,
+            COMMIT_ASKS + *sealed as u64 + GROW_ASKS * commit.grows,
+            "commit {round}: {each:#?}"
+        );
+    }
+    assert!(
+        each.windows(2).any(|pair| pair[0].0 == 1 && pair[1].0 == 0 && pair[1].1.grows == 0),
+        "no commit after a seal was counted alone: {each:#?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn key(n: u32) -> Vec<u8> {
     format!("key-{n:08}").into_bytes()
 }
 
-/// A commit asks two files their length, whatever it writes (#380): the data file once as its write opens
+/// A commit asked two files their length, whatever it writes (#380): the data file once as its write opens
 /// (`Store::measure`), and the journal once as its record is appended. No write of it asks, each being within what
 /// its open knows. Where it grows the data file it asked twice more, once by the store that finds no room and once
 /// by the file that grows; since W9 the grow is handed what the store asked, and it asks once more ([`GROW_ASKS`]).
 /// Written before W9's run: two asks a commit, three where it grows, in a release build; and as before in a build
-/// with checks, whose grow asks again to hold what it was handed. None here cuts a file or punches a hole.
+/// with checks, whose grow asks again to hold what it was handed. Since W10 the journal keeps what it knows of a
+/// segment's length and asks only where a record does not fit by it ([`COMMIT_ASKS`]). Written before W10's run:
+/// one ask a commit and two where it grows, in a release build, and in a build with checks two and four, its
+/// journal asking every time to hold the length it keeps. None here cuts a file or punches a hole.
 ///
 /// A copy out of a file asks where no map covers what it reads. A commit's few reads are covered on Linux and
 /// macOS and ask nothing; on Windows they are not, and each asks once: 5 asks a commit where 2 are read elsewhere
@@ -367,7 +416,7 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
     assert_eq!(hold.tree().get(At::Newest, b"t", &key(1_000)), Ok(Some(vec![5; 100])));
     for (round, commit) in each.iter().enumerate() {
         assert_eq!((commit.cuts, commit.punches), (0, 0), "commit {round}: {each:#?}");
-        assert_eq!(commit.asked - commit.copying, 2 + GROW_ASKS * commit.grows, "commit {round}: {each:#?}");
+        assert_eq!(commit.asked - commit.copying, COMMIT_ASKS + GROW_ASKS * commit.grows, "commit {round}: {each:#?}");
         assert!(commit.copying <= commit.copies, "commit {round}: {each:#?}");
         // Covered by a map, or within what the open knows (W12); a build with checks asks first where none covers.
         #[cfg(any(not(windows), not(debug_assertions)))]
@@ -387,7 +436,11 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
         assert!(commit.bytes >= 50 * u64::from(PAGE), "a wide commit {round} wrote little: {wide:#?}");
         assert!(commit.writes <= 4, "a wide commit {round}: {wide:#?}");
         assert_eq!((commit.cuts, commit.punches), (0, 0), "a wide commit {round}: {wide:#?}");
-        assert_eq!(commit.asked - commit.copying, 2 + GROW_ASKS * commit.grows, "a wide commit {round}: {wide:#?}");
+        assert_eq!(
+            commit.asked - commit.copying,
+            COMMIT_ASKS + GROW_ASKS * commit.grows,
+            "a wide commit {round}: {wide:#?}"
+        );
         assert!(commit.copying <= commit.copies, "a wide commit {round}: {wide:#?}");
         // Covered by a map, or within what the open knows (W12); a build with checks asks first where none covers.
         #[cfg(any(not(windows), not(debug_assertions)))]
@@ -395,6 +448,26 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
     }
     let grown: u64 = each.iter().chain(&wide).map(|commit| commit.grows).sum();
     assert!(grown > 0, "no commit grew the file: the asks of a grow were not met");
+    // Opened again, a process knows nothing of the segment it appends to: its first commit asks its length, and keeps
+    // what it was answered (W10), so every commit after asks as one that made its segment. The first does more than
+    // that, what an open leaves to its first write, and is not counted here.
+    drop(hold);
+    let directory = Directory::open(&dir).expect("it is there").without_sync();
+    let mut hold =
+        Hold::open(Counted { directory, counts: Arc::clone(&counts) }, WHICH, LEAST).expect("it is opened again");
+    let mut opened = Vec::new();
+    for round in 0..3u8 {
+        let before = counts.read();
+        hold.transact(|db| db.put(b"t", &key(1_001), &[round; 100]).map(|_| ())).expect("it is committed");
+        opened.push(counts.read().since(before));
+    }
+    for (round, commit) in opened.iter().enumerate().skip(1) {
+        assert_eq!(
+            commit.asked - commit.copying,
+            COMMIT_ASKS + GROW_ASKS * commit.grows,
+            "commit {round} opened again: {opened:#?}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
