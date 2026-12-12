@@ -108,7 +108,7 @@ fn a_leaf_read_and_then_changed_is_walked_once_to_be_loaded() {
     for n in 0..ROWS {
         db.put(b"t", &row(n), &[7; 40]).expect("a write is open");
     }
-    db.put(b"t", &row(2_000), &[9; 9_000]).expect("a write is open");
+    db.put(b"t", &row(2_001), &[9; 9_000]).expect("a write is open");
     db.commit().expect("it is committed");
     // Read and then put, as an index is: every leaf's structure is held by the read before the put loads it.
     let was = db.leaf_walks();
@@ -131,7 +131,7 @@ fn a_leaf_read_and_then_changed_is_walked_once_to_be_loaded() {
     let (loaded, walks) = (db.leaf_walks().0 - was.0, db.leaf_walks().1 - was.1);
     assert!(loaded >= 40 && walks > loaded && walks <= 2 * loaded, "{walks} walks of {loaded} leaves loaded unread");
     db.begin().expect("no write is open");
-    assert_eq!(db.get(At::Writing, b"t", &row(2_000)).expect("it is read"), Some(vec![9; 9_000]));
+    assert_eq!(db.get(At::Writing, b"t", &row(2_001)).expect("it is read"), Some(vec![9; 9_000]));
     assert_eq!(db.get(At::Writing, b"t", &row(1_990)).expect("it is read"), Some(vec![6; 40]));
     assert_eq!(db.get(At::Writing, b"t", &row(1_980)).expect("it is read"), Some(vec![8; 40]));
 }
