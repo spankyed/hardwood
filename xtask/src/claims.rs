@@ -171,6 +171,12 @@ const CLAIMS: &[Claim] = &[
         &[by(1, Model), by(2, Sim)],
     ),
     claim(
+        "poison.expired-sets-nothing",
+        "A process expired by a recovery sets nothing of the session that expired it as its read is refused: it marks \
+         no slot, adds nothing to the membership and reads no page.",
+        &[by(2, Sim)],
+    ),
+    claim(
         "sync.failed-is-not-believed",
         "Nothing is acknowledged durable on the strength of a sync of bytes an earlier sync failed on: after a \
          failed sync, every page since the last checkpoint and the journal's unsynced stretch are written again \
