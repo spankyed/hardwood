@@ -1448,6 +1448,30 @@ And by the function the time is in, whatever called it:
     in every leaf, each failing the count's test and no other.
   - **W19. A leaf walked three times when first touched: 3.0 ms.** One walk can believe it, say it is laid and
     say where its lowest cell begins. Written: under 1.2 ms.
+    **Built (2026-12-11, by the measurer; #410, merged).** Not one walk for all three: the read's walk stays,
+    being what a read is held to whether or not a put follows. What went is the load's second. `Leaf::laid_with`
+    is `Leaf::laid` giving each cell as it looks, so the look gathers what lies elsewhere; and where the store
+    holds the page's structure at its checksum and stamp, which `believe_leaf` alone sets, the loop that held
+    each value's pages to the file, read each key's rest and held each key after the one before is not run
+    again. A leaf nobody read is walked twice as before. Counted by `Db::leaf_walks`, a count of a build with
+    checks: 52 leaves read and then put were walked 104 times, the test written to 52 first failed there, and
+    they are walked 52 times now. Before it was built the figure written was taken back from under 1.2 ms left
+    to about 2.0, a millisecond gone, since the read's walk stays. Read quiet (load 5 to 11), W18 between two
+    of W19: the reply appended to 37.06 ms a flush with W18 and 34.95 and 35.02 with W19, 4.39 of LMDB's to
+    4.23; 2.1 ms gone where 1 was written. **Why it missed:** the second walk compared each key with the one
+    before and read the cell before again to do it, and that time was in the ledger under keys compared and
+    cells read, not under this piece. With it in, `believe_leaf` is 579 of the door's 14,996 samples, 1.35 ms,
+    and `load_given` 222, 0.5 ms: 1.9 ms of a leaf's first touch walked where 3.0 was.
+    Mutants: five of `laid_with` against the format's `changing` in both builds (a cell apart let through,
+    which survived until a leaf with nothing else amiss was written; the bytes between not looked at; the
+    prefix not looked at; the first key taken for the last's; the last cell not given), and three in the
+    kernel against the whole `all` (what lies elsewhere not noted, and a long key's rest not brought, each
+    failing four of `account`; a leaf nobody read loaded as if one had, failing the count's test).
+    **A gap it showed, closed with it.** No case put into a leaf whose keys are out of order, so the load's
+    order check could be taken out and nothing failed. A case in `tree/load.rs`,
+    `a_put_into_a_leaf_whose_keys_are_out_of_order_is_refused_read_first_or_not`, plants a leaf laid by the
+    writer with its two keys' bytes changed over and sealed again (`Db::plant` reads no page, the writer's
+    pointer), and expects `NotTheTree` of the put, read first or not. It fails that mutant and the one above.
   - **W20. The allocator: 2.9 ms.** W13's copies are in it, and a `Vec` of fences and one of pages a leaf.
     Written: under 1.5 ms.
   - **W21. A page's bytes moved: 2.4 ms against LMDB's 0.7.** `with_placed` copies the page it writes, and a
