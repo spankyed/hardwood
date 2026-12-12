@@ -1376,6 +1376,128 @@ And by the function the time is in, whatever called it:
   `a_leaf_changed_where_it_lies_is_the_writer_s_bytes_for_its_cells`, which takes every other seed's leaf through
   `Changing::held` and holds its room and its count to what the look gives: the first cell's slot for the last's,
   an empty leaf's low as nothing, `room_held` without the slots, `held` taking the end of the page.
+  **Landed (#407, 2026-12-11), and read on the runner** at its head 931b6f9 (run 48877779025, the whole shape,
+  nothing synced; the run is marked failed because the rows do not hold): a step of ten handlers 5.16 ms against
+  LMDB's 2.34, 2.2 of it; a reply as the app writes one 3.29 s against 405 ms, 8.1; a reply appended to 46.3 s
+  against 6.29 s, 7.4. Master read 2.5, 12.1 and 9.9 that day, and W9's head 2.3, 10.5 and 10.5. Each is another
+  machine's reading, so the ratios are what is held beside each other, and no more than their direction.
+- **W17. A laid leaf written makes a row of every cell, which only a check reads.** Found in the sample taken
+  with W15 in (21,738 samples of the door's, loaded): `Buffer::with_placed` made `(key, value)` of every cell of
+  every laid leaf a commit writes, two asks a cell, and `write_laid` read them only inside
+  `if cfg!(debug_assertions)`. `Buffer::key` and `Buffer::value` were 2,493 samples together, 11.5%, with the
+  allocator's share on top. The writer's: `crates/kernel/src/tree/laid.rs` and `build.rs`.
+  **Written before it was built:** the ordinary reply flush of the count test from 1,107 asks to under 850 and
+  from 360,000 bytes to under 340,000, in release; `Buffer::key` and `Buffer::value` from 11.5% of the door's
+  samples to under 2%; a flush of the reply appended to from 59.5 ms to under 54 at a tenth of the shape.
+  **Built (2026-12-11, by the measurer).** `with_placed` returns the page and its sum, and `rows_placed` makes
+  the rows where a check asks. The count test was given the written figure first and failed at 1,107 asks.
+
+  | Release | Before | Written | Read |
+  | --- | --- | --- | --- |
+  | An ordinary reply flush, asks | 1,107 | Under 850 | 806 to 829 |
+  | An ordinary reply flush, bytes asked | 323,000 to 400,000 as the text grows | Under 340,000 | 322,838 to 377,110: **a miss at the long end** |
+  | A flush that folds, asks | About 3,500 | Not written | 2,951 to 2,960 |
+  | A large value put whole, asks | About 390 | Not written | 301 to 314 |
+
+  The bytes miss because the figure written was the first flushes' and the text asked for grows by 234 bytes a
+  flush; the rows were 30,000 bytes a flush of it, which is what went. A build with checks asks as it did.
+  Mutants, two, each failing the reply flush's count and the large value's in both builds: `with_placed` making
+  the rows again, and `write_laid` asking for them outside the check.
+  **Read quiet** beside W15 and master in the one sitting (load 3 to 14), each twice: the reply appended to 41.6
+  and 41.9 ms a flush, 5.1 and 4.8 of LMDB's, where W15 alone read 49.5 and 49.7; the reply as the app writes one
+  2.84 and 2.93 ms, 5.5 and 6.0, where W15 read 3.13 and 3.27. Under 54 ms was written: met, and by 12 ms more
+  than written, the allocator's share having been left out of the figure. `Buffer::key` and `Buffer::value` are
+  293 of the door's 16,615 samples with it in, 1.8%, where under 2% was written.
+- **Where a flush's time is with W15 and W17 in** (the same copy and shape, 30 seconds sampled, quiet; the door
+  16,610 samples for 41.7 ms a flush, LMDB 3,776 for 8.4 ms; time itself, not what calls it):
+
+  | What | The door, ms a flush | LMDB | What it is |
+  | --- | --- | --- | --- |
+  | The forced checkpoint | 8.2 | none | W16: this shape's, one in 3.8 flushes |
+  | The journal's append | 2.3 | none | 1.2 of it a segment made and synced, one in 4.9 flushes |
+  | Cells read one at a time | 4.2 | | `Buffer::cell` and the `Leaf::open` under it: 71% under `write_out`, 25% under `reached` |
+  | A leaf's first touch | 5.2 | | Copied out and zeroed 1.5, summed 0.7, and walked three times, 3.0: `believe_leaf`, `Leaf::laid`, `Leaf::lies` |
+  | The allocator | 2.9 | | |
+  | Bytes moved | 2.4 | 0.7 | |
+  | Blake3 | 1.2 | none | A leaf's hash moved by each change, and the journal's chain |
+  | Keys compared | 1.6 | 2.0 | Level |
+  | The system's writes | 1.2 | 3.5 | The door ahead: runs written whole |
+  | The sum of a page written | 0.7 | none | |
+  | Everything else | 11.7 | 2.2 | No function over 0.5 ms; the largest are closures the sample does not name, 1.9 |
+
+  **The gap is not the file.** The door spends a third of what LMDB does in the system's writes. All of it is
+  work a leaf rewritten costs in the door's own code. Counted in the same copy: a flush of the reply appended to
+  places 1,489 pages at the mean, 1,234 of them laid leaves, 232 branches and 23 of values, from 340 at the first
+  flush to 2,297 at the last as the text grows; 3,400 puts rewrite a leaf to every two or three of them. A commit
+  also builds its tree twice, once counting (`plan.counting`) and once writing, and what of the 11.7 that is has
+  no reading yet.
+  **What LMDB does not do** is 5 ms of the 33.5 that is not the checkpoint: both sums, a leaf believed when read,
+  Blake3, the journal less its segment. So the floor at this page size is not LMDB's time by the pages written;
+  it is that and 0.6 of LMDB's flush. Pieces, each the writer's or the measurer's as named when begun:
+  - **W18. Cells read one at a time at a commit: 4.2 ms.** `waiting`, `has_long_keys`, `rests_lying`, `spills`,
+    `elsewhere` and `reached` each walk every cell of a leaf written, each cell opening the leaf again. A count
+    held with the buffer of its cells that have anything elsewhere answers a leaf that has none with no walk.
+    Written: under 0.5 ms.
+    **Built (2026-12-11, by the measurer).** No state is added: a buffer already holds the values beside it, the
+    long keys with no place and every long key's rest, so `waiting` reads no cell where the first two are
+    empty, `rests_lying` and `kept` none where the third is, and `elsewhere` and `spills` read each cell once
+    from the leaf opened once. Counted by `Db::cells_read`, a count of a build with checks beside
+    `Db::reached_laid`: a commit putting over every twentieth of 4,000 rows read 27,887 cells, and the test,
+    written to at most 4,000 first, failed there; it reads no more than 4,000 now. Read quiet (load 5 to 7),
+    W17 between two of W18: the reply appended to 41.65 ms a flush with W17 and 36.98 and 36.86 with W18, 5.0
+    of LMDB's to 4.5; 4.7 ms gone where 3.7 was written, the allocator's and the copy's share under those walks
+    not having been in the figure. `Buffer::cell` and `Leaf::open` are 121 of the door's 15,403 samples, 0.3 ms where under 0.5 was written,
+    with it in. Mutants, six, against the kernel's whole `all`: `waiting` forgetting the rests with no place,
+    forgetting the values held, no rest lying where it lies, and what lies elsewhere missing the last cell, each
+    failing three or more of `account` and `appends`; and `waiting` walking every leaf and long keys looked for
+    in every leaf, each failing the count's test and no other.
+  - **W19. A leaf walked three times when first touched: 3.0 ms.** One walk can believe it, say it is laid and
+    say where its lowest cell begins. Written: under 1.2 ms.
+    **Built (2026-12-11, by the measurer; #410, merged).** Not one walk for all three: the read's walk stays,
+    being what a read is held to whether or not a put follows. What went is the load's second. `Leaf::laid_with`
+    is `Leaf::laid` giving each cell as it looks, so the look gathers what lies elsewhere; and where the store
+    holds the page's structure at its checksum and stamp, which `believe_leaf` alone sets, the loop that held
+    each value's pages to the file, read each key's rest and held each key after the one before is not run
+    again. A leaf nobody read is walked twice as before. Counted by `Db::leaf_walks`, a count of a build with
+    checks: 52 leaves read and then put were walked 104 times, the test written to 52 first failed there, and
+    they are walked 52 times now. Before it was built the figure written was taken back from under 1.2 ms left
+    to about 2.0, a millisecond gone, since the read's walk stays. Read quiet (load 5 to 11), W18 between two
+    of W19: the reply appended to 37.06 ms a flush with W18 and 34.95 and 35.02 with W19, 4.39 of LMDB's to
+    4.23; 2.1 ms gone where 1 was written. **Why it missed:** the second walk compared each key with the one
+    before and read the cell before again to do it, and that time was in the ledger under keys compared and
+    cells read, not under this piece. With it in, `believe_leaf` is 579 of the door's 14,996 samples, 1.35 ms,
+    and `load_given` 222, 0.5 ms: 1.9 ms of a leaf's first touch walked where 3.0 was.
+    Mutants: five of `laid_with` against the format's `changing` in both builds (a cell apart let through,
+    which survived until a leaf with nothing else amiss was written; the bytes between not looked at; the
+    prefix not looked at; the first key taken for the last's; the last cell not given), and three in the
+    kernel against the whole `all` (what lies elsewhere not noted, and a long key's rest not brought, each
+    failing four of `account`; a leaf nobody read loaded as if one had, failing the count's test).
+    **A gap it showed, closed with it.** No case put into a leaf whose keys are out of order, so the load's
+    order check could be taken out and nothing failed. A case in `tree/load.rs`,
+    `a_put_into_a_leaf_whose_keys_are_out_of_order_is_refused_read_first_or_not`, plants a leaf laid by the
+    writer with its two keys' bytes changed over and sealed again (`Db::plant` reads no page, the writer's
+    pointer), and expects `NotTheTree` of the put, read first or not. It fails that mutant and the one above.
+  - **W20. The allocator: 2.9 ms.** W13's copies are in it, and a `Vec` of fences and one of pages a leaf.
+    Written: under 1.5 ms.
+  - **W21. A page's bytes moved: 2.4 ms against LMDB's 0.7.** `with_placed` copies the page it writes, and a
+    load copies it out of the map. Written: under 1.5 ms.
+    **Where, with W18 in** (15,403 samples of the door's): the allocator with the zeroing it asks for is 1,860,
+    12%, 4.5 ms, and moves 1,055, 2.5 ms. By what they are under: `write_below` and `write_out` 441 of the
+    allocator's and 192 of the moves, a `Vec` and a copied fence a child and the page copied to be stamped;
+    `put_out` 168 and 111, and a `realloc` moving 143 more, the pages of a run gathered into one buffer that
+    grows as it is filled; a page read to be believed 147, a buffer zeroed and then copied into; a put 148, the
+    key and the value copied (W13); `Laid::change` 59 and 121. So a leaf rewritten is copied out of the map,
+    copied where a mark or the store shares it, copied to be stamped and copied into its run: four times its
+    bytes, where LMDB copies a page once. A page's size asked of the allocator and given back takes its slow
+    path, which reads the clock (`mach_absolute_time`, 175 samples).
+  - **W22. A segment of 1 MiB is made and synced every 4.9 flushes: 1.2 ms.** A larger segment.
+  - **W23. The tree built twice a commit: 1.0 ms.** `commit_claimed` builds once counting and once writing.
+    Read with W18 in, the counting build given a frame of its own in the copy: 401 of the door's 14,605 samples,
+    2.7%, 1.0 ms of a 36.9 ms flush, against 1,135 for the build that writes. It is moves and the allocator: a
+    `Vec` of what is below each branch and a copy of each fence, made to be counted and dropped. The rest of
+    `commit_claimed` in that sample: `reached` 1.5 ms, the pages put out 1.7, the space's release 0.8, `leaves`
+    0.6. Not written yet: what the count would cost if a branch untouched below were counted from its page.
+  Those five written are 8.6 ms of 33.5: 24.9 ms, 3.0 of LMDB's, with the 11.7 not yet gone into.
 - **W16. A row that asks for no sync pays for a checkpoint's three syncs.** 14.8% of the door's time in the
   unsynced reply is under `Hold::checkpoint_if`: the data file synced (8.8%), and two syncs of the journal, one
   by `Hold::synced` (4.0%) and one by `Journal::sync` under the sync lock (1.9%). The door syncs at a checkpoint
