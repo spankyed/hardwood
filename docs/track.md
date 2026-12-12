@@ -1376,6 +1376,11 @@ And by the function the time is in, whatever called it:
   `a_leaf_changed_where_it_lies_is_the_writer_s_bytes_for_its_cells`, which takes every other seed's leaf through
   `Changing::held` and holds its room and its count to what the look gives: the first cell's slot for the last's,
   an empty leaf's low as nothing, `room_held` without the slots, `held` taking the end of the page.
+  **Landed (#407, 2026-12-11), and read on the runner** at its head 931b6f9 (run 48877779025, the whole shape,
+  nothing synced; the run is marked failed because the rows do not hold): a step of ten handlers 5.16 ms against
+  LMDB's 2.34, 2.2 of it; a reply as the app writes one 3.29 s against 405 ms, 8.1; a reply appended to 46.3 s
+  against 6.29 s, 7.4. Master read 2.5, 12.1 and 9.9 that day, and W9's head 2.3, 10.5 and 10.5. Each is another
+  machine's reading, so the ratios are what is held beside each other, and no more than their direction.
 - **W17. A laid leaf written makes a row of every cell, which only a check reads.** Found in the sample taken
   with W15 in (21,738 samples of the door's, loaded): `Buffer::with_placed` made `(key, value)` of every cell of
   every laid leaf a commit writes, two asks a cell, and `write_laid` read them only inside
