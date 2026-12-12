@@ -10,7 +10,7 @@ use hardwood_format::page::{self, Kind};
 use hardwood_kernel::store;
 use hardwood_kernel::system::File;
 use hardwood_kernel::tree::{At, Db};
-use hardwood_sim::Sim;
+use hardwood_sim::{Refusing, Sim};
 
 const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: usize = 4096;
@@ -203,6 +203,64 @@ fn a_page_in_the_file_that_is_not_the_one_laid_by_its_sum_or_its_stamp_is_not_sp
     let answer =
         db.store().page(&mut store::Kept::default(), page, Some((sum, page::Header::read(&torn).unwrap().stamp)));
     assert!(matches!(answer, Err(store::Error::Damaged { .. })), "a laid page torn in the file was read: {answer:?}");
+}
+
+/// A store a hold's readers share lays nothing, and notes nothing it is told: every page it reads is held to its
+/// structure.
+#[test]
+fn a_reading_store_notes_nothing() {
+    let db = made();
+    let (number, _) = nodes(&db).into_iter().find(|(_, kind)| *kind == Kind::Leaf).expect("it has a leaf");
+    let reading = store::Store::reading(db.store().file().clone()).expect("it is a database");
+    let bytes = &db.store().file().bytes()[number * PAGE..(number + 1) * PAGE];
+    let page = hardwood_format::PageNumber::new(number as u64).expect("it is no zero");
+    reading.laid(page, bytes[..page::Header::BYTES].try_into().expect("it is a header long"));
+    assert_eq!(reading.laid_unread(), 0, "a reading store noted a page");
+    let read = reading.page(&mut store::Kept::default(), page, None).expect("it is whole");
+    let carried = u32::from_le_bytes([read[4], read[5], read[6], read[7]]);
+    let stamp = page::Header::read(&read).expect("it has a header").stamp;
+    assert!(!reading.structure_held(page, (carried, stamp)), "a reading store believed a page well formed unread");
+    assert_eq!(reading.structures_spared(), 0);
+}
+
+/// A commit whose pages the system refuses part-way leaves nothing noted of them: the store is told what was laid
+/// once every write of the build has been taken, and of a build stopped before that, nothing.
+#[cfg(debug_assertions)]
+#[test]
+fn a_build_stopped_among_its_writes_leaves_no_page_noted() {
+    let (mut stopped, mut among) = (0, 0);
+    for seed in 0..80 {
+        let mut db = made();
+        // Rows put over here and there, twice, so that what the next commit lays lies in several runs.
+        for round in 0..2_u32 {
+            db.begin().expect("no write is open");
+            for n in (round..ROWS).step_by(9) {
+                db.put(b"t", &key(n), &[round as u8; 60]).expect("a write is open");
+            }
+            db.commit().expect("it is committed");
+        }
+        let (noted, held, written) = (db.store().laid_unread(), db.laid_held(), db.runs_written());
+        db.begin().expect("no write is open");
+        for n in (3..ROWS).step_by(5) {
+            db.put(b"t", &key(n), &[7; 60]).expect("a write is open");
+        }
+        // A value in pages of its own beside them: it is placed apart from the leaves, a run of its own.
+        db.put(b"t", &key(1), &[seed as u8; 30_000]).expect("a write is open");
+        db.store_mut().file_mut().refuse(Refusing { seed, write: 2, ..Refusing::default() });
+        let committed = db.commit();
+        db.store_mut().file_mut().refuse_no_more();
+        if committed.is_ok() {
+            continue;
+        }
+        stopped += 1;
+        // Stopped before the build's last write was taken: what a build with checks holds at the write, it holds
+        // after them all.
+        if db.laid_held() == held {
+            among += u32::from(db.runs_written().1 > written.1);
+            assert!(db.store().laid_unread() <= noted, "seed {seed}: a page of a build stopped was noted");
+        }
+    }
+    assert!(stopped >= 10 && among >= 3, "{stopped} commits stopped, {among} among their writes");
 }
 
 /// What is noted is bounded by the file: a note is a bit of the page's own place in what the store believes, gone

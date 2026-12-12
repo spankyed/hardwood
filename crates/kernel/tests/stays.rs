@@ -180,6 +180,14 @@ fn a_value_that_is_not_in_the_file_is_refused_with_its_leaf() {
     // where it is asked for, and the row beside it is read.
     assert!(db.get(At::Newest, b"t", b"b").is_err(), "a value past what the file gave out was read");
     assert_eq!(db.get(At::Newest, b"t", b"a").expect("it is read"), Some(b"small".to_vec()));
+    // A write into that leaf does not go on past the value it cannot find: the commit is refused.
+    db.begin().expect("no write is open");
+    let put = db.put(b"t", b"aa", b"beside it");
+    let committed = put.and_then(|_| db.commit());
+    assert!(committed.is_err(), "a commit carried on a value past what the file gave out: {committed:?}");
+    // Nothing is poisoned by it, as nothing was by the leaf refused whole: a page past what was given out is no
+    // damage, and the store reads on.
+    assert_eq!(db.get(At::Newest, b"u", b"a").expect("it is read"), Some(b"beside".to_vec()));
     // A store that did not lay the leaf, as one that opens the file is, holds it to its structure: refused whole.
     db.store().forget();
     assert!(db.get(At::Newest, b"t", b"a").is_err());
