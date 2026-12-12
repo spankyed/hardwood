@@ -79,6 +79,19 @@ pub struct Handle {
 }
 
 impl Handle {
+    /// Grow a file whose length is `file` to `len`: never shorter, and nothing done where it is that long already.
+    fn grow_known(&mut self, file: u64, len: u64) -> Result<(), Fault> {
+        if len < file {
+            return Err(Fault::Shrinks { len, file });
+        }
+        if len == file {
+            return Ok(());
+        }
+        self.file.set_len(len).map_err(|error| fault(&error))?;
+        self.known.store(len, Ordering::Release);
+        Ok(())
+    }
+
     fn of(file: File, map: bool, syncs: bool) -> Handle {
         let map = if map { mapped::Mapped::of(&file) } else { None };
         let known = AtomicU64::new(file.metadata().map_or(0, |metadata| metadata.len()));
@@ -186,15 +199,14 @@ impl system::File for Handle {
 
     fn grow(&mut self, len: u64) -> Result<(), Fault> {
         let file = self.len();
-        if len < file {
-            return Err(Fault::Shrinks { len, file });
-        }
-        if len == file {
-            return Ok(());
-        }
-        self.file.set_len(len).map_err(|error| fault(&error))?;
-        self.known.store(len, Ordering::Release);
-        Ok(())
+        self.grow_known(file, len)
+    }
+
+    /// Without asking the length again: `was` is what the caller has just asked, held equal to an ask in a build
+    /// with checks ([`system::File::grow_from`]). That ask is the check's, and counted as any other.
+    fn grow_from(&mut self, was: u64, len: u64) -> Result<(), Fault> {
+        debug_assert_eq!(was, self.len(), "grown from a length the file does not have");
+        self.grow_known(was, len)
     }
 
     fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {

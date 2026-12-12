@@ -123,6 +123,11 @@ impl<F: File> File for DyingFile<F> {
         self.inner.grow(len)
     }
 
+    fn grow_from(&mut self, was: u64, len: u64) -> Result<(), Fault> {
+        self.calls.call();
+        self.inner.grow_from(was, len)
+    }
+
     fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
         self.calls.call();
         self.inner.punch(at, len)

@@ -924,6 +924,16 @@ impl File for Descriptor {
         state.file(self.at).file.grow(len)
     }
 
+    /// As [`Descriptor::grow`], one call, with what was asked of the length handed on to be held to it.
+    fn grow_from(&mut self, was: u64, len: u64) -> Result<(), Fault> {
+        if !self.turn() {
+            return Err(Fault::Io(EIO));
+        }
+        let mut state = self.machine.state();
+        state.counted(self.at, crate::Call::Grow);
+        state.file(self.at).file.grow_from(was, len)
+    }
+
     /// A punch is one call to the system: a process that dies in it has punched all of it or none.
     fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
         if !self.turn() {
