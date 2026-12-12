@@ -403,7 +403,8 @@ fn key(n: u32) -> Vec<u8> {
 /// A copy out of a file asks where no map covers what it reads. A commit's few reads are covered on Linux and
 /// macOS and ask nothing; on Windows they are not, and each asks once: 5 asks a commit where 2 are read elsewhere
 /// (run 48786777224). So the asks a copy made are counted apart: none where the map covers, and no more than one a
-/// copy anywhere.
+/// copy anywhere. Since W12 a copy within what its open knows asks nothing, map or none: written before W12's run,
+/// no ask of a copy on Windows either, in a release build; one a copy there in a build with checks, which asks first.
 ///
 /// Written before the run, for a commit that changes one row of a tree of 2,000: no ask; no grow, cut or punch; one
 /// write to the journal; and the data file's changed pages, the row's leaf, its tree's root, the catalog's leaf and
@@ -432,7 +433,8 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
         assert_eq!((commit.cuts, commit.punches), (0, 0), "commit {round}: {each:#?}");
         assert_eq!(commit.asked - commit.copying, COMMIT_ASKS + GROW_ASKS * commit.grows, "commit {round}: {each:#?}");
         assert!(commit.copying <= commit.copies, "commit {round}: {each:#?}");
-        #[cfg(not(windows))]
+        // Covered by a map, or within what the open knows (W12); a build with checks asks first where none covers.
+        #[cfg(any(not(windows), not(debug_assertions)))]
         assert_eq!(commit.copying, 0, "commit {round}: {each:#?}");
         assert_eq!(commit.syncs, 0, "commit {round}: {each:#?}");
         assert!((2..=3).contains(&commit.writes), "commit {round}: {each:#?}");
@@ -455,7 +457,8 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
             "a wide commit {round}: {wide:#?}"
         );
         assert!(commit.copying <= commit.copies, "a wide commit {round}: {wide:#?}");
-        #[cfg(not(windows))]
+        // Covered by a map, or within what the open knows (W12); a build with checks asks first where none covers.
+        #[cfg(any(not(windows), not(debug_assertions)))]
         assert_eq!(commit.copying, 0, "a wide commit {round}: {wide:#?}");
     }
     let grown: u64 = each.iter().chain(&wide).map(|commit| commit.grows).sum();
@@ -531,12 +534,16 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
 /// bytes more say nothing follows: #389's 198 were 4, 190 and 4 the same way. And so with the check each vouch is two
 /// copies and 44 bytes more, not one and 40.
 ///
+/// Each copy asked the segment's length, three a read, until W12: a copy within what the open knows of the length asks
+/// nothing, a segment being made whole before anything is written into it. Written before W12's run: no ask a read,
+/// the copies and bytes as they were; and with the check one a copy, as before.
+///
 /// A build with checks reads more, and that is not what a read costs: there `Unlocked::check` reads the whole
 /// journal again at every read, to hold what it read on to it. Counted at the system, as here, that reading is
 /// among the copies, so the figures are held by build. (It was first read in such a build alone and taken for a
 /// defect, 252 KiB a read; the kernel's writer said what it was.)
 #[test]
-fn a_read_that_writes_nothing_ends_by_reading_the_journal_and_asks_its_length_at_each_copy() {
+fn a_read_that_writes_nothing_ends_by_reading_the_journal_and_asks_nothing_of_its_length() {
     /// Copies and bytes a read, by how many small commits follow the load.
     const READ: [(u64, u64); 4] = [(3, 48), (3, 48), (3, 48), (3, 48)];
     /// The same in a build with checks, the whole journal read again among them.
@@ -568,7 +575,9 @@ fn a_read_that_writes_nothing_ends_by_reading_the_journal_and_asks_its_length_at
         }
         for (round, read) in each.iter().enumerate().skip(1) {
             assert_eq!(read.of_data, 0, "{small} small commits, read {round}: {each:#?}");
-            assert_eq!(read.asked, read.copies, "{small} small commits, read {round}: {each:#?}");
+            // A copy within what the open knows asks nothing (W12); with the check, each asks first, the definition.
+            let asks = if cfg!(debug_assertions) { read.copies } else { 0 };
+            assert_eq!(read.asked, asks, "{small} small commits, read {round}: {each:#?}");
             assert_eq!((read.copies, read.copied), today, "{small} small commits, read {round}: {each:#?}");
             assert_eq!((read.writes, read.syncs, read.grows, read.cuts, read.punches), (0, 0, 0, 0, 0));
         }
@@ -627,7 +636,7 @@ fn a_large_value_put_whole_is_written_to_the_journal_and_to_the_data_file() {
         assert_eq!((as_rows, copied, held), (1, 3, 1), "put {round}: {work:?}");
         // A build with checks asks about twice as often, for its checks.
         let (asks, bytes) =
-            if cfg!(debug_assertions) { (780..=920, 500_000..=620_000) } else { (350..=430, 300_000..=420_000) };
+            if cfg!(debug_assertions) { (780..=920, 500_000..=620_000) } else { (280..=330, 260_000..=350_000) };
         assert!(asks.contains(&allocations), "put {round}: {work:?}");
         assert!(bytes.contains(&allocated), "put {round}: {work:?}");
     }
@@ -746,9 +755,9 @@ fn a_reply_flush_as_the_app_writes_it_asks_for_twelve_times_what_it_writes() {
         // A build with checks asks more than twice as often, for its checks.
         let checked = cfg!(debug_assertions);
         let (often, bytes) = match (folds, checked) {
-            (false, false) => (1_050..=1_300, 330_000..=430_000),
+            (false, false) => (760..=850, 300_000..=400_000),
             (false, true) => (2_600..=3_400, 750_000..=880_000),
-            (true, false) => (3_400..=3_650, 780_000..=860_000),
+            (true, false) => (2_850..=3_050, 740_000..=800_000),
             (true, true) => (6_600..=7_000, 1_480_000..=1_620_000),
         };
         if folds {

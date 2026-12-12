@@ -1,5 +1,5 @@
 //! A panic at each of the kernel's calls of its system, in turn, inside a commit, a commit of many records, a
-//! checkpoint and a sync: at its own code's, and not only in the closure a caller gave it. Whatever the panic was
+//! checkpoint, a sync, and a write held open across calls (`Hold::begin`, the tree's calls, `Hold::commit`): at its own code's, and not only in the closure a caller gave it. Whatever the panic was
 //! under, the process goes on: the writer lock is not left held, what the write had done is undone or committed
 //! whole, the next write of the same process and of another is made, and a recovery after a loss of power finds the
 //! same rows.
@@ -20,6 +20,9 @@ use hardwood_kernel::tree::At;
 use hardwood_sim::machine::{Machine, Process};
 
 const WHICH: [u8; 16] = *b"panics at a call";
+
+/// The steps of a run, each a write or a request: [`run`].
+const STEPS: u8 = 7;
 
 #[derive(Debug)]
 struct Calls {
@@ -252,7 +255,11 @@ fn run(n: u64) -> (bool, usize) {
     calls.panic_after(n);
     let mut panicked = false;
     let mut at_call = 0;
-    for step in 0..6u8 {
+    // Whether a step is inside the tree's calls of a write held open across calls, which no guard of the hold's is
+    // around: a panic there leaves the write open, and only the caller lets it go.
+    let putting = std::cell::Cell::new(false);
+    for step in 0..STEPS {
+        putting.set(false);
         let at = format!("call {n}, step {step}");
         let write: Write = match step {
             1 => (0..4u8).map(|part| (vec![step, part], 300 << 10)).collect(),
@@ -263,6 +270,23 @@ fn run(n: u64) -> (bool, usize) {
             match step {
                 2 | 5 => hold.checkpoint().map(|_| ()),
                 4 => hold.sync().map(|_| ()),
+                // A write held open across calls: begun, its rows put by the tree's calls, and committed. One the tree
+                // refuses is given up, as a caller's is.
+                6 => {
+                    hold.begin()?;
+                    putting.set(true);
+                    let put = write
+                        .iter()
+                        .try_for_each(|(key, len)| hold.tree().put(b"t", key, &vec![step; *len]).map(|_| ()));
+                    putting.set(false);
+                    match put {
+                        Ok(()) => hold.commit().map(|_| ()),
+                        Err(refused) => {
+                            let _ = hold.give_up();
+                            Err(refused.into())
+                        }
+                    }
+                }
                 _ => hold
                     .transact(|db| {
                         for (key, len) in &write {
@@ -277,9 +301,24 @@ fn run(n: u64) -> (bool, usize) {
         let mut made = match &answered {
             Ok(Ok(())) => Made::Yes,
             Ok(Err(_)) => Made::No,
-            Err(_) => {
+            Err(payload) => {
+                // Only the panic this test makes is looked for: any other is the kernel's or the system's, and
+                // fails, as one a step before left behind does.
+                let said = payload.downcast_ref::<String>().map(String::as_str).unwrap_or("a panic without a message");
+                let before = if panicked {
+                    format!("the planted one came in step {at_call}")
+                } else {
+                    "none came before".into()
+                };
+                assert!(said.starts_with("at call "), "{at}: a panic this test did not make: {said} ({before})");
                 panicked = true;
                 at_call = step;
+                // A write held open that a panic came inside the tree's calls of is let go of, as a caller that
+                // catches it does. One that came inside `begin`, `commit` or `give_up` is not: each has a guard of
+                // its own that lets the write go, and the test holds that it did.
+                if putting.get() {
+                    hold.abandon();
+                }
                 Made::Unknown
             }
         };
@@ -364,5 +403,7 @@ fn a_panic_at_each_call_leaves_this_process_and_every_other_to_go_on() {
         }
     }
     assert!(panics > 100, "{panics} panics, by step {steps:?}");
+    // Every step met a panic at one of its calls, the write held open across calls among them.
+    assert!((0..STEPS).all(|step| steps.contains_key(&usize::from(step))), "{panics} panics, by step {steps:?}");
     eprintln!("panics by step: {steps:?}");
 }
