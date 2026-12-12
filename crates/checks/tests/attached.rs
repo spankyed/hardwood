@@ -15,7 +15,7 @@ use hardwood_format::journal::Kind;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Durability, Error, Hold, Reader};
 use hardwood_kernel::journal::{Journal, LEAST};
-use hardwood_kernel::lockfile::WAKE;
+use hardwood_kernel::lockfile::{HOLDER, TAKES, WAKE};
 use hardwood_kernel::store;
 use hardwood_kernel::system::{File as _, Lock, System};
 use hardwood_kernel::tree::{self, At};
@@ -84,10 +84,14 @@ impl Watcher for Times {
         let now = log.now;
         match call {
             Call::Read => self.pages.borrow_mut().push(now),
-            // The wake word is bumped after a lock is let go, and sets no state of the session's: a commit's wake may
-            // come after a recovery has taken the writer lock its commit let go of. Any other add is a store.
-            Call::Store => self.stores.borrow_mut().push(now),
-            Call::Add(word) if word != WAKE => self.stores.borrow_mut().push(now),
+            // A word of the session's that is set. The words of the writer lock are not: the wake word, bumped after
+            // a lock is let go, so that a commit's wake may come after a recovery has taken the writer lock its commit
+            // let go of; and who holds the lock and how many times it was taken, set by every take, so that a recovery
+            // that finds another has finished it, and takes the writer lock to see so, has set nothing (seed 110 of
+            // the case below, reached first in a release build).
+            Call::Store(word) | Call::Add(word) if ![WAKE, HOLDER, TAKES].contains(&word) => {
+                self.stores.borrow_mut().push(now);
+            }
             // What a recovery has its hands on it has from when it took this, not from one another got to first.
             Call::Lock(Lock::Recovery, _) => {
                 self.recovery_lock.set(now);
@@ -97,7 +101,7 @@ impl Watcher for Times {
         }
         if matches!(
             call,
-            Call::Lock(Lock::Writer, _) | Call::Store | Call::Add(_) | Call::Write | Call::Punch | Call::Cut
+            Call::Lock(Lock::Writer, _) | Call::Store(_) | Call::Add(_) | Call::Write | Call::Punch | Call::Cut
         ) && self.hands_on.get() == 0
         {
             self.hands_on.set(now);
@@ -137,7 +141,8 @@ fn works(draws: u64, log: Arc<Mutex<Log>>, numbers: Arc<Mutex<u8>>, writes: bool
             Err(Error::Poisoned) => return,
             Err(failed) => panic!("process {me} does not open: {failed:?}"),
         };
-        // One that opened a poisoned session may have recovered it: nothing else it does as it opens stores a word.
+        // One that opened a poisoned session may have recovered it: nothing else it does as it opens stores a word of
+        // the session's.
         let last = times.stores.borrow().last().copied();
         if let Some(last) = last {
             let recovery = (times.recovery_lock.get(), times.hands_on.get(), last);
@@ -191,8 +196,8 @@ fn works(draws: u64, log: Arc<Mutex<Log>>, numbers: Arc<Mutex<u8>>, writes: bool
                 Err(Error::Poisoned) => {
                     log.lock().expect("held").poisoned += 1;
                     times.begin();
-                    // Whether it was this process that recovered is whether it stored anything, and it did not
-                    // find the flag cleared by another.
+                    // Whether it was this process that recovered is whether it stored a word of the session's, and it
+                    // did not find the flag cleared by another.
                     match hold.recover() {
                         Ok(_) => {
                             let last = times.stores.borrow().last().copied();
