@@ -376,6 +376,26 @@ impl<'p> Leaf<'p> {
         self.lies().is_ok() && prefix_of(self.prefix, ends, Limits::of(self.page.len())) == self.prefix
     }
 
+    /// [`Leaf::laid`], giving `each` every cell as it is looked at, in order, so that what a caller wants of the
+    /// cells of a leaf it will hold laid costs it no walk of its own (W19). Where the answer is no, `each` has been
+    /// given the cells before the one that told it, or all of them: what it gathered is of a leaf not laid.
+    pub fn laid_with(&self, mut each: impl FnMut(usize, &Cell<'p>)) -> bool {
+        let mut above = self.page.len();
+        let mut ends: Option<(&[u8], &[u8])> = None;
+        for nth in 0..self.len() {
+            let begins = usize::from(u16_at(self.page, PREFIX + self.prefix + 2 * nth));
+            let Ok(cell) = self.cell(nth) else { return false };
+            if begins + cell.bytes() - 2 != above {
+                return false;
+            }
+            above = begins;
+            ends = Some((ends.map_or(cell.key.here, |(first, _)| first), cell.key.here));
+            each(nth, &cell);
+        }
+        self.page[self.slots_end()..above].iter().all(|byte| *byte == 0)
+            && prefix_of(self.prefix, ends, Limits::of(self.page.len())) == self.prefix
+    }
+
     /// How many bytes lie between its slots and its lowest cell, of a leaf whose cells lie as [`Leaf::whole`] holds
     /// them to: what a cell and its slot may take. One look at each cell's lengths.
     ///
@@ -384,6 +404,24 @@ impl<'p> Leaf<'p> {
     /// What [`Leaf::whole`] refuses of where its cells lie.
     pub fn room(&self) -> Result<usize, Malformed> {
         Ok(self.lies()? - self.slots_end())
+    }
+
+    /// Where the lowest cell begins, of a leaf whose cells lie as [`Leaf::whole`] holds them to: the last cell's
+    /// slot says it, each cell lying against the one before it, and the end of the page if it has none. No cell
+    /// is looked at. It is the caller's to know that the cells lie so: of any other leaf it is a number and no more.
+    #[must_use]
+    pub fn low(&self) -> usize {
+        match self.len() {
+            0 => self.page.len(),
+            cells => usize::from(u16_at(self.page, PREFIX + self.prefix + 2 * (cells - 1))),
+        }
+    }
+
+    /// [`Leaf::room`] of a leaf the caller holds laid ([`Leaf::laid`]), with no look at a cell (W15).
+    #[must_use]
+    pub fn room_held(&self) -> usize {
+        debug_assert_eq!(self.room(), Ok(self.low() - self.slots_end()), "a leaf held laid lies as the writer lays it");
+        self.low() - self.slots_end()
     }
 
     fn slots_end(&self) -> usize {
@@ -610,6 +648,18 @@ impl<'p> Changing<'p> {
         }
         let (prefix, cells) = (leaf.prefix, leaf.len());
         let low = leaf.lies().ok()?;
+        Some(Changing { page, prefix, cells, low, moved: 0 })
+    }
+
+    /// `page`, to be changed where it lies, which the caller holds to be a leaf laid as the writer lays it: one
+    /// [`Leaf::laid`] answered for, changed since by nothing but a `Changing`, which leaves it laid. No cell is
+    /// looked at (W15), where [`Changing::new`] walks every one of them twice; a build with checks walks them still
+    /// and stops at a page that is not laid. None if it is no leaf.
+    #[must_use]
+    pub fn held(page: &'p mut [u8]) -> Option<Changing<'p>> {
+        let leaf = Leaf::open(page).ok()?;
+        debug_assert!(leaf.laid(), "a leaf held laid is laid as the writer lays it");
+        let (prefix, cells, low) = (leaf.prefix, leaf.len(), leaf.low());
         Some(Changing { page, prefix, cells, low, moved: 0 })
     }
 

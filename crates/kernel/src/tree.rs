@@ -907,6 +907,10 @@ pub struct Db<F: File> {
     /// How many leaves held as bytes a commit's finding of what it stops using reached: [`Db::reached_laid`].
     #[cfg(debug_assertions)]
     reached_laid: u64,
+    /// How many leaves were loaded to be held as bytes, and how many times their cells were walked for it:
+    /// [`Db::leaf_walks`].
+    #[cfg(debug_assertions)]
+    leaf_walks: (u64, u64),
     /// How many of its commits began the space's chain again, writing it whole: [`Db::costs`].
     #[cfg(debug_assertions)]
     begun_again: u64,
@@ -1317,6 +1321,8 @@ impl<F: File> Db<F> {
             #[cfg(debug_assertions)]
             reached_laid: 0,
             #[cfg(debug_assertions)]
+            leaf_walks: (0, 0),
+            #[cfg(debug_assertions)]
             begun_again: 0,
             #[cfg(debug_assertions)]
             walked: 0,
@@ -1392,6 +1398,16 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn reached_laid(&self) -> u64 {
         self.reached_laid
+    }
+
+    /// How many leaves were loaded to be held as bytes, and how many times their cells were walked to load them
+    /// (W19): once each where the leaf's structure is held already, as it is after a read of it, and twice where it
+    /// is not, the second to hold it to what a read would.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn leaf_walks(&self) -> (u64, u64) {
+        self.leaf_walks
     }
 
     /// What it has cost since it was made or opened, of what the file it writes does not say: for a check that each is
