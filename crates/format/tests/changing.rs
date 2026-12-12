@@ -137,6 +137,22 @@ fn tally(counts: &mut [usize; 3], outcome: &Result<(), Refused>) {
     }
 }
 
+/// The look that gives each cell as it goes (W19) answers as [`Leaf::laid`] does, and of a leaf that is laid gives
+/// every cell once, in order, as [`Leaf::cell`] reads it. Of one that is not it gives no more cells than there are.
+fn looked(page: &[u8], what: &str) -> bool {
+    let leaf = Leaf::open(page).expect("a leaf");
+    let mut given = Vec::new();
+    let answer = leaf.laid_with(|nth, cell| given.push((nth, *cell)));
+    assert_eq!(answer, leaf.laid(), "{what}: the look that gives its cells, and the look");
+    if answer {
+        let cells: Vec<_> = (0..leaf.len()).map(|nth| (nth, leaf.cell(nth).expect("a cell"))).collect();
+        assert_eq!(given, cells, "{what}: every cell of a laid leaf, once and in order");
+    } else {
+        assert!(given.len() <= leaf.len(), "{what}");
+    }
+    answer
+}
+
 #[test]
 fn a_leaf_changed_where_it_lies_is_the_writer_s_bytes_for_its_cells() {
     let mut outcomes = Outcomes::default();
@@ -168,6 +184,7 @@ fn a_leaf_changed_where_it_lies_is_the_writer_s_bytes_for_its_cells() {
             let kind = if rows.is_empty() { 0 } else { drawn.below(3) };
             // A leaf held laid is taken with no look at a cell (W15), and is the one the look gives: as many cells,
             // as much room, and where the lowest begins. Every other seed changes it so taken.
+            assert!(looked(&before, &format!("seed {seed}")));
             let (looked, mut held) = (before.clone(), before.clone());
             let leaf = Leaf::open(&looked).expect("it is a leaf");
             let taken = Changing::held(&mut held).expect("it is a leaf");
@@ -281,14 +298,31 @@ fn a_leaf_laid_under_another_prefix_or_with_bytes_between_is_not_taken_to_be_cha
         writer.finish();
         assert!(Leaf::whole(&shorter).is_ok(), "{prefix}");
         assert!(!Leaf::open(&shorter).expect("a leaf").laid(), "{prefix}");
+        assert!(!looked(&shorter, "a shorter prefix"));
         assert!(Changing::new(&mut shorter).is_none(), "{prefix}");
     }
     // A byte that is not zero where nothing is.
     let mut stray = page.clone();
     stray[200] = 1;
     assert!(!Leaf::open(&stray).expect("a leaf").laid());
+    assert!(!looked(&stray, "a stray byte"));
+    // A cell that does not lie against the one before it: the second slot says a byte lower.
+    let mut apart = page.clone();
+    let slot = (0..size - 1)
+        .find(|at| {
+            let mut moved = page.clone();
+            moved[*at] = moved[*at].wrapping_sub(1);
+            Leaf::open(&moved).is_ok_and(|leaf| {
+                leaf.len() == 3 && !leaf.laid() && leaf.cell(0) == Leaf::open(&page).expect("a leaf").cell(0)
+            })
+        })
+        .expect("a byte of a slot after the first");
+    apart[slot] = apart[slot].wrapping_sub(1);
+    assert!(!looked(&apart, "a cell apart from the one before"));
+    assert!(looked(&page, "the page"));
     // A leaf of nothing is laid under no prefix.
     let mut empty = laid(&[], size).expect("nothing fits");
+    assert!(looked(&empty, "a leaf of nothing"));
     assert!(Changing::new(&mut empty).is_some_and(|leaf| leaf.is_empty()));
 }
 
