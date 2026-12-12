@@ -29,6 +29,7 @@
 //! | 246 | why the writer lock is held, marked by whoever takes it before it looks at anything: 1 to vouch, 2 for anything else, zero before anybody has; never cleared, so it says why the last taker took it |
 //! | 247 | the durable sequence number the newest record the copy in use ends at carries, stored after the switch that publishes it: a value older than the record's only has a vouch appended that was not wanted |
 //! | 248 | how many processes wait behind a vouch: added to by one before it reads the wake word and the holder word to wait by them, taken from once it stops; a taker of the writer lock that marks it wakes them only while this is not zero, and one left raised by a waiter that died costs a wake at each mark and nothing else |
+//! | 249 | how many times the writer lock has been taken: added to by one by every taker as it marks, before it looks at anything, and set nowhere else, so a taker that finds it as its own last take left it knows nobody has held the lock since |
 //!
 //! A copy of the writer's words, from its first:
 //!
@@ -93,6 +94,9 @@ const HOLDER: usize = MEMBERS + 1;
 const CARRIED: usize = MEMBERS + 2;
 /// How many wait behind a vouch.
 const WAITING: usize = MEMBERS + 3;
+/// How many times the writer lock has been taken: every taker adds one as it marks, before anything else, so one that
+/// finds it as its own last take left it knows nobody has held the lock since (W11, `models/room.rs`).
+const TAKES: usize = MEMBERS + 4;
 /// How many of a place's word's bits are how far into its segment it is.
 const AT_BITS: u32 = 40;
 
@@ -165,7 +169,7 @@ pub struct LockFile<S: Shared> {
 
 impl<S: Shared> LockFile<S> {
     /// How many words it is.
-    pub const WORDS: usize = WAITING + 1;
+    pub const WORDS: usize = TAKES + 1;
 
     /// The memory a system handed out for [`LockFile::WORDS`] words.
     ///
@@ -543,6 +547,13 @@ impl<S: Shared> LockFile<S> {
         self.shared.store(HOLDER, holder as u64);
         self.bump_wake();
         self.shared.load(WAITING) != 0
+    }
+
+    /// Count a take of the writer lock, as the taker marks it and before anything else (word 249, `TAKES`), and say
+    /// how many there had been. Where that is as many as this process's own last take left, nobody has held the lock
+    /// since.
+    pub fn take(&self) -> u64 {
+        self.shared.add(TAKES, 1)
     }
 
     /// Count this process among those that wait behind a vouch, before it reads the words it waits by

@@ -381,6 +381,35 @@ fn a_write_past_the_end_of_the_file_grows_it_a_chunk_at_a_time() {
     assert_eq!(grows(&store), grown + 3);
 }
 
+/// What a store knows of the file's length without asking (W11): nothing until it asks, then exactly, by its own grows
+/// and cuts; and nothing again where a grow or a cut was refused, which leaves the file as long as the system left
+/// it, until it asks again.
+#[test]
+fn a_store_knows_the_length_by_its_own_grows_and_cuts_and_forgets_it_where_one_is_refused() {
+    let mut store = made();
+    assert_eq!(store.length(), None, "not asked");
+    store.measure();
+    assert_eq!(store.length(), Some(store.file().len()));
+    store.room_for(3 * GROWS_BY).expect("it grows");
+    assert_eq!(store.length(), Some(store.file().len()), "by its own grow");
+    assert_eq!(store.file().len(), 3 * GROWS_BY * PAGE as u64);
+    store.file_mut().refuse_next(Call::Grow);
+    assert_eq!(store.room_for(5 * GROWS_BY), Err(Error::System(Fault::Full)));
+    assert_eq!(store.length(), None, "a grow refused");
+    store.room_for(5 * GROWS_BY).expect("it grows, asked first");
+    assert_eq!(store.length(), Some(5 * GROWS_BY * PAGE as u64), "known again");
+    store.cut(4 * GROWS_BY).expect("it cuts");
+    assert_eq!(store.length(), Some(store.file().len()), "by its own cut");
+    assert_eq!(store.file().len(), 4 * GROWS_BY * PAGE as u64);
+    store.file_mut().refuse_next(Call::Cut);
+    assert!(store.cut(2 * GROWS_BY).is_err());
+    assert_eq!(store.length(), None, "a cut refused");
+    store.measure();
+    assert_eq!(store.length(), Some(4 * GROWS_BY * PAGE as u64));
+    store.forget_length();
+    assert_eq!(store.length(), None, "another has held the lock");
+}
+
 /// Two readers of one store, each with what it has kept: a page a reader keeps is not read from the file again,
 /// and neither reader needs the store to itself.
 #[test]

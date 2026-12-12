@@ -21,13 +21,18 @@ const WHICH: [u8; 16] = *b"a database's own";
 const PAGE: u32 = 4096;
 const ROWS: u32 = 2_000;
 
-/// What a grow of the data file adds to a commit's asks of a length: the store's ask before it grows, which the grow
-/// is handed (W9). A build with checks asks once more, to hold what it was handed equal to the length.
-const GROW_ASKS: u64 = if cfg!(debug_assertions) { 2 } else { 1 };
+/// What a grow of the data file adds to a commit's asks of a length: none, the grow being handed the length the store
+/// knows (W9, W11). A build with checks asks once, to hold what it was handed equal to the length.
+const GROW_ASKS: u64 = if cfg!(debug_assertions) { 1 } else { 0 };
 
-/// What a commit asks of a length where it grows nothing: the data file's, as a write opens. A build with checks
-/// asks the journal's segment too, to hold to it the length the journal keeps (W10).
-const COMMIT_ASKS: u64 = if cfg!(debug_assertions) { 2 } else { 1 };
+/// What a commit asks of a length where it grows nothing, by a process that took the writer lock last: none, the data
+/// file as long as it knows (W11). A build with checks asks the data file as the write opens, to hold to it the length
+/// it knows, and the journal's segment, to hold to it the length the journal keeps (W10).
+const COMMIT_ASKS: u64 = if cfg!(debug_assertions) { 2 } else { 0 };
+
+/// What a commit asks more where another process has taken the writer lock since this one let it go: the data file's
+/// length, measured as its write opens (W11). A build with checks asks it there anyway.
+const MOVED_ASKS: u64 = if cfg!(debug_assertions) { 0 } else { 1 };
 
 /// The allocator, counting what this thread asks of it: each test is a thread of its own.
 struct Asked;
@@ -341,6 +346,12 @@ fn segments(dir: &std::path::Path) -> usize {
 /// what was known of it, and makes the next, which is a grow; the commit after it asks as any other, since what was
 /// made is kept (W10). Counted from the first commit of a database made, over several seals. Written before the
 /// run: in a release build one ask a commit, two more where it seals; in one with checks two, and three more.
+///
+/// Written before W11's run: a seal asks the old segment once more than a commit, as before, the grows asking
+/// nothing more in a release build. Read: one more again, in both builds. The making of the next segment asks its
+/// length to hand its grow (`Journal::make`), since another's failed seal may have made it already; that ask was
+/// among [`GROW_ASKS`] while a grow of the data file asked one too, and stands apart now that it asks none. So a
+/// seal asks two more than a commit.
 #[test]
 fn a_commit_that_seals_asks_the_old_segment_once_and_the_one_after_it_asks_as_any() {
     let dir = fresh("counted-seals");
@@ -360,7 +371,7 @@ fn a_commit_that_seals_asks_the_old_segment_once_and_the_one_after_it_asks_as_an
         assert!(*sealed <= 1, "commit {round}: {each:#?}");
         assert_eq!(
             commit.asked - commit.copying,
-            COMMIT_ASKS + *sealed as u64 + GROW_ASKS * commit.grows,
+            COMMIT_ASKS + 2 * *sealed as u64 + GROW_ASKS * commit.grows,
             "commit {round}: {each:#?}"
         );
     }
@@ -383,7 +394,11 @@ fn key(n: u32) -> Vec<u8> {
 /// with checks, whose grow asks again to hold what it was handed. Since W10 the journal keeps what it knows of a
 /// segment's length and asks only where a record does not fit by it ([`COMMIT_ASKS`]). Written before W10's run:
 /// one ask a commit and two where it grows, in a release build, and in a build with checks two and four, its
-/// journal asking every time to hold the length it keeps. None here cuts a file or punches a hole.
+/// journal asking every time to hold the length it keeps. Since W11 the data file is not measured where the count of
+/// takes of the writer lock is as this process's last take left it, and a grow is handed the length the store knows
+/// ([`MOVED_ASKS`]). Written before W11's run: no ask a commit and none more where it grows, in a release build, and
+/// one where another took the lock between; in a build with checks two and three, as many where another took it.
+/// None here cuts a file or punches a hole.
 ///
 /// A copy out of a file asks where no map covers what it reads. A commit's few reads are covered on Linux and
 /// macOS and ask nothing; on Windows they are not, and each asks once: 5 asks a commit where 2 are read elsewhere
@@ -468,6 +483,35 @@ fn a_commit_asks_the_data_file_and_the_journal_their_length_once_each_whatever_i
             "commit {round} opened again: {opened:#?}"
         );
     }
+    // Another takes the writer lock between two of its commits: the first after asks the data file once more, the
+    // count of takes moved (W11), and the next asks as before. Each of the other's commits is counted with them, and
+    // only this hold's are held here.
+    let directory = Directory::open(&dir).expect("it is there").without_sync();
+    let mut other =
+        Hold::open(Counted { directory, counts: Arc::clone(&counts) }, WHICH, LEAST).expect("another joins");
+    let mut moved = Vec::new();
+    for round in 0..3u8 {
+        other.transact(|db| db.put(b"t", &key(1_002), &[round; 100]).map(|_| ())).expect("the other commits");
+        let before = counts.read();
+        hold.transact(|db| db.put(b"t", &key(1_001), &[round; 100]).map(|_| ())).expect("it is committed");
+        let after = counts.read().since(before);
+        let before = counts.read();
+        hold.transact(|db| db.put(b"t", &key(1_001), &[round; 100]).map(|_| ())).expect("it is committed");
+        moved.push((after, counts.read().since(before)));
+    }
+    for (round, (after, again)) in moved.iter().enumerate() {
+        assert_eq!(
+            after.asked - after.copying,
+            COMMIT_ASKS + MOVED_ASKS + GROW_ASKS * after.grows,
+            "the commit after another's, {round}: {moved:#?}"
+        );
+        assert_eq!(
+            again.asked - again.copying,
+            COMMIT_ASKS + GROW_ASKS * again.grows,
+            "the commit after that, {round}: {moved:#?}"
+        );
+    }
+    drop(other);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
