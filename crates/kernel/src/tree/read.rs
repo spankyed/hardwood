@@ -820,6 +820,20 @@ impl<F: File> Db<F> {
         Ok(())
     }
 
+    /// In a build with checks, hold a page a build laid to its structure as a read would, and refuse as it would
+    /// (W26): the store that laid it is spared that pass when it reads the page back, so the layout is held to the
+    /// reading here, in every test and every simulated run.
+    #[cfg(debug_assertions)]
+    pub(super) fn hold_laid(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        match page::Header::read(bytes)?.kind {
+            Kind::Leaf => self.believe_leaf(&Leaf::open(bytes)?)?,
+            Kind::Branch => self.believe_branch(&Branch::open(bytes)?)?,
+            Kind::Head | Kind::Space => return Ok(()),
+        }
+        self.laid_held += 1;
+        Ok(())
+    }
+
     /// Hold a branch to what turning it into entries holds it to, as [`Db::believe_leaf`] a leaf: each entry to the
     /// page, and the rest of a separator that lies elsewhere read and held to its hash.
     fn believe_branch(&mut self, branch: &Branch<'_>) -> Result<(), Error> {

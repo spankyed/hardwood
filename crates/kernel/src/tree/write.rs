@@ -481,7 +481,7 @@ impl<F: File> Db<F> {
             assert_eq!(plan.placed, counted, "what a spill writes is the pages counted");
             laid_out_once(&plan, nodes);
         }
-        if let Err(refused) = self.put_out(core::mem::take(&mut plan.pages)) {
+        if let Err(refused) = self.put_out(core::mem::take(&mut plan.pages), &plan.laid) {
             plan.taken.into_iter().for_each(|run| self.space.give(run));
             return Err(refused);
         }
