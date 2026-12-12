@@ -56,7 +56,7 @@ pub struct Space {
 /// of those a commit says are free, or of those waiting, whether it then changes it or not. It is not what the space
 /// is, so two spaces alike but for it are alike.
 #[derive(Clone, Default, Debug)]
-struct Looked(core::cell::Cell<u64>);
+struct Looked(#[cfg(debug_assertions)] core::cell::Cell<u64>);
 
 impl PartialEq for Looked {
     fn eq(&self, _: &Looked) -> bool {
