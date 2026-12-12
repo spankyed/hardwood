@@ -32,6 +32,9 @@ use std::fmt;
 use std::ops::{Bound, ControlFlow};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
 use hardwood_format::Malformed;
@@ -1115,6 +1118,12 @@ struct Inner {
     let_go: RefCell<Vec<Lease>>,
     /// The commit its open came back to, if the recovery found a write cut short.
     restored: Option<Seq>,
+    /// Scratch, never merged: a thread of this one's that takes the checkpoints its writes ask for, with a database
+    /// of its own, made at the first ask; and whether one is asked for and not yet taken.
+    aside: RefCell<Option<Sender<()>>>,
+    asked: Arc<AtomicBool>,
+    /// Whether this is the checkpointer's own, which asks no thread.
+    is_aside: bool,
 }
 
 impl Inner {
@@ -1332,13 +1341,21 @@ impl Db {
     /// the other way; [`Error::PageSize`] for a page size no database is made with, before anything is made; what the
     /// system refuses; and what recovering the database refuses.
     pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Db, Error> {
-        let dir = path.as_ref();
+        Db::opened(path.as_ref(), options, false)
+    }
+
+    /// Scratch, never merged: the checkpointer's own, which is no part of this thread's table.
+    fn open_aside(dir: &Path, options: Options) -> Result<Db, Error> {
+        Db::opened(dir, options, true)
+    }
+
+    fn opened(dir: &Path, options: Options, is_aside: bool) -> Result<Db, Error> {
         if let Some(bytes) = options.page_size.filter(|bytes| Header::new(*bytes, [0; 16]).is_err()) {
             return Err(Error::PageSize { bytes });
         }
         std::fs::create_dir_all(dir)?;
         let key = std::fs::canonicalize(dir)?;
-        if let Some(inner) = OPEN.with(|open| open.borrow().get(&key).and_then(Weak::upgrade)) {
+        if let Some(inner) = OPEN.with(|open| open.borrow().get(&key).and_then(Weak::upgrade)).filter(|_| !is_aside) {
             let had = inner.options.get();
             if had.test_no_sync != options.test_no_sync {
                 return Err(Error::TestNoSync { file_syncs: !had.test_no_sync });
@@ -1360,8 +1377,13 @@ impl Db {
             wrote: Cell::new(false),
             checkpoint_failed: RefCell::new(None),
             let_go: RefCell::new(Vec::new()),
+            aside: RefCell::new(None),
+            asked: Arc::new(AtomicBool::new(false)),
+            is_aside,
         });
-        OPEN.with(|open| open.borrow_mut().insert(key, Rc::downgrade(&inner)));
+        if !is_aside {
+            OPEN.with(|open| open.borrow_mut().insert(key, Rc::downgrade(&inner)));
+        }
         Ok(Db { inner })
     }
 
@@ -1459,8 +1481,34 @@ impl Db {
     fn committed_by_this_thread(&self) {
         self.inner.wrote.set(true);
         let mut hold = self.inner.hold.borrow_mut();
-        if hold.wants_checkpoint() {
+        if !hold.wants_checkpoint() {
+            return;
+        }
+        // Scratch, never merged: past twice the bound the writer takes it itself, as before; at the bound a thread
+        // of its own is asked, and the write goes on.
+        if self.inner.is_aside || hold.wants_checkpoint_past(2) {
             *self.inner.checkpoint_failed.borrow_mut() = hold.checkpoint().err().map(Error::from);
+            return;
+        }
+        drop(hold);
+        if self.inner.asked.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut aside = self.inner.aside.borrow_mut();
+        if aside.is_none() {
+            let (tell, told) = channel::<()>();
+            let (dir, options, asked) = (self.inner.dir.clone(), self.inner.options.get(), self.inner.asked.clone());
+            std::thread::spawn(move || {
+                let Ok(db) = Db::open_aside(&dir, options) else { return };
+                while told.recv().is_ok() {
+                    let _ = db.inner.hold.borrow_mut().checkpoint();
+                    asked.store(false, Ordering::Release);
+                }
+            });
+            *aside = Some(tell);
+        }
+        if aside.as_ref().is_some_and(|tell| tell.send(()).is_err()) {
+            self.inner.asked.store(false, Ordering::Release);
         }
     }
 

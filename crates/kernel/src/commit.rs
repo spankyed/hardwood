@@ -1208,13 +1208,19 @@ impl<S: System> Hold<S> {
     /// every write take one for as long as the reader reads.
     #[must_use]
     pub fn wants_checkpoint(&self) -> bool {
+        self.wants_checkpoint_past(1)
+    }
+
+    /// Scratch, never merged: [`Hold::wants_checkpoint`] with the bound `times` as large.
+    #[must_use]
+    pub fn wants_checkpoint_past(&self, times: u64) -> bool {
         let tail = self.lock.words(self.lock.state().in_use).tail;
         let (from, _) = self.lock.checkpoint_places();
         let journal = self.journal.between(from, tail);
         let store = self.tree.store();
         let page = store.page_size() as u64;
         let waiting = self.tree.waiting(self.oldest_reader) * page;
-        let bound = BACKPRESSURE.max(store.file().len() / 4);
+        let bound = BACKPRESSURE.max(store.file().len() / 4) * times;
         journal >= bound || waiting >= bound
     }
 
