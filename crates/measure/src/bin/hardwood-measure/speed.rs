@@ -603,11 +603,20 @@ mod unix {
             );
             now
         }
-        let at = row("the load", (0, 0, Instant::now()));
+        let data = door_dir.join("data");
+        macro_rules! after {
+            ($name:expr, $at:expr) => {{
+                let at = row($name, $at);
+                let len = fs::metadata(&data).map(|about| about.len()).unwrap_or(0);
+                eprintln!("ROW {}: the data file {} bytes", $name, len);
+                at
+            }};
+        }
+        let at = after!("the load", (0, 0, Instant::now()));
         let (step_lmdb, step_door) = steps(false).map_err(failed)?;
-        let at = row("step unsynced", at);
+        let at = after!("step unsynced", at);
         let (step_lmdb_sealed, step_door_sealed) = steps(true).map_err(failed)?;
-        let at = row("step durable", at);
+        let at = after!("step durable", at);
         let stepped = Sizes::of(&lmdb_dir, &door_dir).map_err(failed)?;
 
         let mut replies = |in_segments: bool, sealed: bool| -> io::Result<(Timing, Timing)> {
@@ -630,13 +639,13 @@ mod unix {
             Ok((Timing::of(lmdb), Timing::of(door)))
         };
         let (app_lmdb, app_door) = replies(true, false).map_err(failed)?;
-        let at = row("app reply unsynced", at);
+        let at = after!("app reply unsynced", at);
         let (app_lmdb_sealed, app_door_sealed) = replies(true, true).map_err(failed)?;
-        let at = row("app reply durable", at);
+        let at = after!("app reply durable", at);
         let (plain_lmdb, plain_door) = replies(false, false).map_err(failed)?;
-        let at = row("reply appended unsynced", at);
+        let at = after!("reply appended unsynced", at);
         let (plain_lmdb_sealed, plain_door_sealed) = replies(false, true).map_err(failed)?;
-        let _ = row("reply appended durable", at);
+        let _ = after!("reply appended durable", at);
         for (name, lmdb, door) in [
             ("step unsynced", &step_lmdb, &step_door),
             ("app reply unsynced", &app_lmdb, &app_door),
