@@ -141,9 +141,53 @@ impl<F: File> Db<F> {
     fn load_given(&mut self, child: &Child, level: u8, laid: bool, noted: bool) -> Result<Node, Error> {
         let changing = noted;
         let bytes = self.store.page(&mut self.kept, child.page, Some((child.checksum, child.stamp)))?;
-        match (page::Header::read(&bytes)?.kind, level) {
-            (Kind::Leaf, 1) if laid && !self.holds_rows() && Leaf::open(&bytes).is_ok_and(|leaf| leaf.laid()) => {
+        let kind = page::Header::read(&bytes)?.kind;
+        // The one look that says a leaf is laid gathers its cells that have anything elsewhere (W19): of a leaf laid
+        // and already held to what a read holds it to, they are all that is wanted of its cells.
+        let mut lying: Vec<(Option<Spill>, Option<Spill>)> = Vec::new();
+        let held_laid = kind == Kind::Leaf
+            && level == 1
+            && laid
+            && !self.holds_rows()
+            && Leaf::open(&bytes).is_ok_and(|leaf| {
+                leaf.laid_with(|_, cell| {
+                    if cell.key.rest.is_some() || cell.value.rest.is_some() {
+                        lying.push((cell.key.rest, cell.value.rest));
+                    }
+                })
+            });
+        match (kind, level) {
+            // Its structure is held: a read walked it, each value's pages held to the file, each key's rest read and
+            // held to its hash, and each key after the one before. Nothing of that is asked again.
+            (Kind::Leaf, 1) if held_laid && self.store.structure_held(child.page, (child.checksum, child.stamp)) => {
+                #[cfg(debug_assertions)]
+                {
+                    self.leaf_walks = (self.leaf_walks.0 + 1, self.leaf_walks.1 + 1);
+                }
+                let mut rests: BTreeMap<[u8; 16], Bytes> = BTreeMap::new();
+                let mut spills = Vec::new();
+                for (key, value) in lying {
+                    spills.extend(key.into_iter().chain(value));
+                    if let Some(rest) = key.filter(|rest| !rests.contains_key(&rest.hash)) {
+                        let bytes = self.spilled(&rest)?;
+                        rests.insert(rest.hash, bytes);
+                    }
+                }
+                self.brought += bytes.len() + rests.values().map(Vec::len).sum::<usize>();
+                let laid = Buffer::of(Rc::clone(&bytes), rests);
+                if let Some(write) = self.write.as_mut().filter(|write| write.seq == child.stamp) {
+                    write.loaded.insert(child.page.get(), laid.spills().collect());
+                }
+                self.note(changing, child, (spills, Vec::new()));
+                Ok(Node::Laid(Laid::one(laid, u128::from_le_bytes(child.hash)), Read::of(child)))
+            }
+            (Kind::Leaf, 1) if held_laid => {
                 let leaf = Leaf::open(&bytes)?;
+                #[cfg(debug_assertions)]
+                {
+                    // The look that it is laid, and the walk that holds it to what a read would.
+                    self.leaf_walks = (self.leaf_walks.0 + 1, self.leaf_walks.1 + 2);
+                }
                 let size = self.store.page_size() as u64;
                 let mut rests: BTreeMap<[u8; 16], Bytes> = BTreeMap::new();
                 let mut spills = Vec::new();

@@ -376,6 +376,26 @@ impl<'p> Leaf<'p> {
         self.lies().is_ok() && prefix_of(self.prefix, ends, Limits::of(self.page.len())) == self.prefix
     }
 
+    /// [`Leaf::laid`], giving `each` every cell as it is looked at, in order, so that what a caller wants of the
+    /// cells of a leaf it will hold laid costs it no walk of its own (W19). Where the answer is no, `each` has been
+    /// given the cells before the one that told it, or all of them: what it gathered is of a leaf not laid.
+    pub fn laid_with(&self, mut each: impl FnMut(usize, &Cell<'p>)) -> bool {
+        let mut above = self.page.len();
+        let mut ends: Option<(&[u8], &[u8])> = None;
+        for nth in 0..self.len() {
+            let begins = usize::from(u16_at(self.page, PREFIX + self.prefix + 2 * nth));
+            let Ok(cell) = self.cell(nth) else { return false };
+            if begins + cell.bytes() - 2 != above {
+                return false;
+            }
+            above = begins;
+            ends = Some((ends.map_or(cell.key.here, |(first, _)| first), cell.key.here));
+            each(nth, &cell);
+        }
+        self.page[self.slots_end()..above].iter().all(|byte| *byte == 0)
+            && prefix_of(self.prefix, ends, Limits::of(self.page.len())) == self.prefix
+    }
+
     /// How many bytes lie between its slots and its lowest cell, of a leaf whose cells lie as [`Leaf::whole`] holds
     /// them to: what a cell and its slot may take. One look at each cell's lengths.
     ///

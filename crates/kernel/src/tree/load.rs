@@ -756,6 +756,46 @@ mod tests {
         assert_eq!(db.hold_to(&planted), Ok(()));
     }
 
+    /// A leaf whose keys are out of order is no page a writer writes, and a put into it is refused whether a read
+    /// came first or not (W19): the load that holds it laid walks it as a read would where no read has. The leaf is
+    /// one the writer laid with its two keys' bytes changed over, so it is laid still, and sealed again.
+    #[test]
+    fn a_put_into_a_leaf_whose_keys_are_out_of_order_is_refused_read_first_or_not() {
+        use hardwood_format::leaf::{Changing, Leaf};
+        for read_first in [false, true] {
+            let rows = vec![(b"key:aa".to_vec(), vec![1u8; 8]), (b"key:ab".to_vec(), vec![2u8; 8])];
+            let (mut db, planted) = built(&rows);
+            let mut page = vec![0; SIZE];
+            db.store().file().copy_out(planted.root.page.get() * SIZE as u64, &mut page).expect("it is read");
+            let places: Vec<usize> = {
+                let leaf = Leaf::open(&page).expect("a leaf");
+                assert_eq!((leaf.len(), leaf.laid()), (2, true));
+                (0..2)
+                    .map(|nth| {
+                        let key = leaf.cell(nth).expect("a cell").key.here;
+                        assert_eq!(key.len(), 1, "a key of one byte after the prefix");
+                        key.as_ptr() as usize - page.as_ptr() as usize
+                    })
+                    .collect()
+            };
+            page.swap(places[0], places[1]);
+            assert!(Leaf::open(&page).expect("a leaf").laid(), "laid still, its keys out of order");
+            let checksum = Changing::held(&mut page).expect("a leaf").finish(planted.root.stamp);
+            db.store_mut().write(planted.root.page, &page).expect("it is written");
+            let swapped = Planted { root: Child { checksum, ..planted.root }, ..planted.clone() };
+            db.begin().expect("no write is open");
+            assert_eq!(db.plant(b"t", &swapped), Ok(()));
+            if read_first {
+                assert_eq!(db.get(At::Writing, b"t", b"key:aa"), Err(Error::NotTheTree(Malformed::Reserved)));
+            }
+            assert_eq!(
+                db.put(b"t", b"key:ac", &[3; 8]),
+                Err(Error::NotTheTree(Malformed::Reserved)),
+                "read first: {read_first}"
+            );
+        }
+    }
+
     /// A write plants a tree whose root is stamped before it and lies in what it names, and no other.
     #[test]
     fn a_plant_is_refused_a_root_stamped_at_or_after_its_commit_or_outside_its_extents() {
