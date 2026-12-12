@@ -1095,6 +1095,11 @@ pub fn scratch_counts() -> [u64; 4] {
     core::array::from_fn(|n| hardwood_kernel::store::SCRATCH_COUNTS[n].load(Ordering::Relaxed))
 }
 
+/// Scratch, never merged: scratch/aside-no-churn, switched on.
+pub fn scratch_no_churn() {
+    hardwood_kernel::store::SCRATCH_NO_CHURN.store(true, Ordering::Relaxed);
+}
+
 /// Scratch, never merged: have the data file grow by one part in `part` of itself at the least.
 pub fn scratch_grows_by_a(part: u64) {
     hardwood_kernel::store::SCRATCH_GROWS_BY_A.store(part, Ordering::Relaxed);

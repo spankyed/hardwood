@@ -146,6 +146,10 @@ type Run = ([Belief; RUN], u64);
 /// How many pages the file grows by when it has no room.
 pub const GROWS_BY: u64 = 64;
 
+/// Scratch, never merged: scratch/aside-no-churn ebde3c3, switched on: a checkpoint cuts no free tail and a grow
+/// leaves a sixty-fourth of the file past what it was asked for.
+pub static SCRATCH_NO_CHURN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Scratch, never merged: grows, pages grown, cuts, pages cut.
 pub static SCRATCH_COUNTS: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
 
@@ -839,6 +843,11 @@ impl<F: File> Store<F> {
         let mut room = self.room.max(was / self.page_size() as u64);
         if end > room {
             room = end.div_ceil(GROWS_BY) * GROWS_BY;
+            if SCRATCH_NO_CHURN.load(core::sync::atomic::Ordering::Relaxed) {
+                // As scratch/aside-no-churn ebde3c3 has it.
+                let by = GROWS_BY.max(was / self.page_size() as u64 / 64);
+                room = (end + by).div_ceil(GROWS_BY) * GROWS_BY;
+            }
             let part = SCRATCH_GROWS_BY_A.load(core::sync::atomic::Ordering::Relaxed);
             if part != 0 {
                 room = room.max((self.room + self.room / part).div_ceil(GROWS_BY) * GROWS_BY);

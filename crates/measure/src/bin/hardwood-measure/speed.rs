@@ -608,6 +608,10 @@ mod unix {
             hardwood::scratch_grows_by_a(part);
             eprintln!("ROW the data file grows by one part in {part} of itself");
         }
+        if std::env::var_os("HW_NO_CHURN").is_some() {
+            hardwood::scratch_no_churn();
+            eprintln!("ROW a checkpoint cuts no free tail and a grow leaves a sixty-fourth of the file");
+        }
         if std::env::var_os("HW_INLINE").is_some() {
             hardwood::SCRATCH_INLINE.store(true, std::sync::atomic::Ordering::Relaxed);
             eprintln!("ROW checkpoints are taken by the writer, as on master");

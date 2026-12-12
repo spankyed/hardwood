@@ -47,11 +47,11 @@ jobs:
           LOADED: ${{ inputs.loaded && '--loaded' || '' }}
         run: |
           # Scratch: the checkpoint aside, with the file grown as it is, by a part of itself, and as it is again.
-          echo "ROW ==== aside, the file grown 64 pages at a time"
+          echo "ROW ==== aside"
           cargo run --release -p hardwood-measure -- "$READING" $LOADED || true
-          echo "ROW ==== aside, the file grown by a thirty-second of itself"
-          HW_GROW=32 cargo run --release -p hardwood-measure -- "$READING" $LOADED || true
-          echo "ROW ==== aside, the file grown 64 pages at a time"
+          echo "ROW ==== aside, no churn"
+          HW_NO_CHURN=1 cargo run --release -p hardwood-measure -- "$READING" $LOADED || true
+          echo "ROW ==== aside"
           cargo run --release -p hardwood-measure -- "$READING" $LOADED || true
       - name: Print the records
         if: always()
