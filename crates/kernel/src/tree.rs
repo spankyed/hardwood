@@ -1075,8 +1075,9 @@ struct Plan {
 /// What a write's trees have of the commit before it.
 #[derive(Default, Debug)]
 struct Had {
-    /// The pages they still have as pages.
-    kept: BTreeSet<u64>,
+    /// The pages they still have as pages: pushed as they are met, sorted once all are, and then asked by a search
+    /// ([`Had::keeps`]). A set took an insert a page, some fifty to a branch in memory (W25).
+    kept: Vec<u64>,
     /// The pages their nodes in memory were read from.
     read: BTreeSet<u64>,
     /// The first page of each value that lies in pages of its own and is carried on, unchanged, or its head.
@@ -1086,6 +1087,14 @@ struct Had {
     runs: BTreeMap<u64, u64>,
     /// The pages the write spilled.
     spilled: BTreeSet<u64>,
+}
+
+impl Had {
+    /// Whether the write's trees still have `page` as a page. Asked once [`Had::kept`] is sorted.
+    fn keeps(&self, page: u64) -> bool {
+        debug_assert!(self.kept.is_sorted(), "the pages kept are sorted before one is asked for");
+        self.kept.binary_search(&page).is_ok()
+    }
 }
 
 /// What a commit stops using of the commit before it: pages, and subtrees that went whole, each the root as
