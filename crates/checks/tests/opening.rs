@@ -177,7 +177,7 @@ impl Watcher for Opening {
         let mut seen = self.seen.lock().expect("held");
         let machine = self.machine.clone();
         match call {
-            Call::Store if !at.1 => {
+            Call::Store(_) if !at.1 => {
                 // A recovery begins: nobody has it open, and nobody else recovers. Its first word set is a store or
                 // a swap; an add is a count bumped, as an opener does when it forgets a gone process, and is not one.
                 at.1 = true;
