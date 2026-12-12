@@ -560,10 +560,18 @@ fn a_journal_written_through_the_door_is_checkpointed_and_trimmed() {
         db.write(|tx| tx.put(b"t", &n.to_be_bytes(), &[n as u8; 300 << 10])).expect("it is committed");
         most = most.max(segments(&dir));
     }
-    // The bound is 16 MiB of segments of about 1 MiB, and the journal is kept from the checkpoint before the newest:
-    // twice the bound at most, and a segment more at each end.
+    // The bound is 16 MiB, a segment of the door's (W22), and the journal is kept from the checkpoint before the
+    // newest: twice the bound at most, and a segment more at each end.
     eprintln!("backpressure: at most {most} segments, {} at the end", segments(&dir));
-    assert!(most <= 34, "the journal held {most} segments at most");
+    assert!(most <= 4, "the journal held {most} segments at most");
+    // Each made at the door's size, as long as nothing longer was made before it.
+    for entry in std::fs::read_dir(&dir).expect("it is there") {
+        let entry = entry.expect("it is listed");
+        if entry.file_name().to_string_lossy().starts_with("journal-") {
+            let len = entry.metadata().expect("it is there").len();
+            assert_eq!(len, hardwood_kernel::journal::SEGMENT, "{:?}", entry.file_name());
+        }
+    }
     assert_eq!(db.changes(first.seq).expect("read"), None, "the journal no longer holds every commit after it");
     let (changed, _) =
         db.read(|snap| snap.changed_since(b"t", &(Bound::Unbounded, Bound::Unbounded), first.seq)).expect("read");

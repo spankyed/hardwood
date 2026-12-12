@@ -440,8 +440,9 @@ pub struct Hold<S: System> {
     /// What this process's writer last listed of the others' blocks of reader slots, and the membership word as it
     /// loaded it before the listing: while the word stands, the blocks there are (`readers::list`).
     listed: Option<(u64, Vec<S::Shared>)>,
-    /// How many segments behind its tail the journal is kept for the feed's consumers, at most.
-    feed_cap: u64,
+    /// How many segments behind its tail the journal is kept for the feed's consumers, at most, where one is set:
+    /// otherwise [`FEED_CAP`]'s bytes of them.
+    feed_cap: Option<u64>,
     /// The newest commit a page of which may have been written before this process opened its descriptor of the data
     /// file: what a failed write-back of may not be told to it. It vouches for the pages of later ones.
     opened_after: Seq,
@@ -503,8 +504,9 @@ struct Open {
     began: (Place, Option<Hash128>),
 }
 
-/// How many segments behind its tail the journal is kept for the feed's consumers unless it is set.
-pub const FEED_CAP: u64 = 64;
+/// How many bytes of journal behind its tail's segment are kept for the feed's consumers unless a cap is set:
+/// 64 MiB, of the segments as long as each is ([`Journal::back`]), 4 of the door's (W22) and 63 of the least.
+pub const FEED_CAP: u64 = 64 << 20;
 
 /// The least that forces a checkpoint, in bytes of journal or of pages waiting for one: v1's 16 MiB.
 pub const BACKPRESSURE: u64 = 16 << 20;
@@ -548,7 +550,7 @@ impl<S: System> Hold<S> {
             blocks: 0,
             own: Vec::new(),
             listed: None,
-            feed_cap: FEED_CAP,
+            feed_cap: None,
             oldest_reader: None,
             opened_after,
             attached,
@@ -804,7 +806,7 @@ impl<S: System> Hold<S> {
             blocks: 0,
             own: Vec::new(),
             listed: None,
-            feed_cap: FEED_CAP,
+            feed_cap: None,
             oldest_reader: None,
             opened_after,
             attached,
@@ -894,7 +896,7 @@ impl<S: System> Hold<S> {
             blocks: 0,
             own: Vec::new(),
             listed: None,
-            feed_cap: FEED_CAP,
+            feed_cap: None,
             oldest_reader: None,
             opened_after,
             attached,
@@ -1208,8 +1210,7 @@ impl<S: System> Hold<S> {
     pub fn wants_checkpoint(&self) -> bool {
         let tail = self.lock.words(self.lock.state().in_use).tail;
         let (from, _) = self.lock.checkpoint_places();
-        let journal =
-            (tail.segment.saturating_sub(from.segment) * self.journal.size() + tail.at).saturating_sub(from.at);
+        let journal = self.journal.between(from, tail);
         let store = self.tree.store();
         let page = store.page_size() as u64;
         let waiting = self.tree.waiting(self.oldest_reader) * page;
@@ -2360,12 +2361,14 @@ impl<S: System> Hold<S> {
         }
         // The cap shortens only what is kept for the cursors: never what the checkpoints keep, which a recovery
         // that falls back starts from.
-        Ok(kept.max(self.journal.tail().segment.saturating_sub(self.feed_cap)).min(below))
+        let tail = self.journal.tail().segment;
+        let capped = self.feed_cap.map_or_else(|| self.journal.back(FEED_CAP), |cap| tail.saturating_sub(cap));
+        Ok(kept.max(capped).min(below))
     }
 
     /// Keep the journal for the feed's consumers no more than `segments` behind its tail.
     pub fn set_feed_cap(&mut self, segments: u64) {
-        self.feed_cap = segments;
+        self.feed_cap = Some(segments);
     }
 
     /// Make every commit made so far durable, as far as this process vouches for it, and say the durable number

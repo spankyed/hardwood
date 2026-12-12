@@ -1545,6 +1545,15 @@ And by the function the time is in, whatever called it:
     stamped, the page copied out of the map, and the run's buffer itself, which a write of several slices
     would not need (the system's `File::write` takes one).
   - **W22. A segment of 1 MiB is made and synced every 4.9 flushes: 1.2 ms.** A larger segment.
+    The kernel's writer's. **Written before any code:** the door makes segments at 16 MiB (`journal::SEGMENT`)
+    where it made them at `journal::LEAST`, 1,048,680 bytes; so 97 × 1,048,680 / 16,777,216 = 6.06, 6 or 7 made in
+    480 flushes of the reply appended to and 5 or 6 in the load before them, where 97 and 86 were; the making's
+    time a flush from 1.2 ms to under 0.1, and a flush about 1.1 ms less. Counted on the simulated system
+    (`checks/tests/segments.rs`, `cost.segment-made-once-in-fifteen-mib`): 60 commits of 300 KiB make one segment
+    at 16 MiB and 19 at the least, as written. design.md had said segments were made ahead of need, off a commit's
+    path, which the code never did; it now says they are made at the seal, under the writer lock, which
+    `journal::make` handing the length it asked to the grow depends on. The feed's cap stays 64 MiB, now counted in bytes: 4 of the door's segments, 63 of the least; it and a checkpoint's due count each segment at its own length, the reviewer's finding.
+    The flush's reading is the measurer's.
     **Read (2026-12-11, #413 at f0c509f, the writer's; the reading the measurer's).** Written before any code:
     6 or 7 makings in the 480 flushes of the reply appended to where there were 97, and a flush about 1.1 ms
     less. The count: 5 makings, and 13 syncs of the directory in the whole run where master has 198; the 1 MiB

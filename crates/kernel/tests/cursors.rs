@@ -5,7 +5,7 @@ use std::cell::Cell;
 use hardwood_format::journal::Kind;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Error, Hold};
-use hardwood_kernel::journal::{Journal, LEAST};
+use hardwood_kernel::journal::{Journal, LEAST, SEGMENT};
 use hardwood_kernel::system::{Lock, System};
 use hardwood_kernel::tree::{self, At};
 use hardwood_sim::machine::{Machine, Process};
@@ -110,6 +110,41 @@ fn a_cursor_past_the_cap_is_kept_for_to_the_cap_and_no_further() {
         assert!(previous.segment > tail - cap, "the checkpoints keep less than the cap does");
         assert_eq!(first_kept(&machine), tail - cap, "cap {cap}");
     }
+}
+
+/// A process counts a database's journal by its segments' own lengths, whatever size it makes its own (W22). One
+/// given the door's 16 MiB, over 8 segments of the least behind a cursor, is due no checkpoint for them and keeps
+/// them for the cursor, where counted at its own size they were 128 MiB, past the bound and the feed's cap. One given
+/// the least, writing on from 16 MiB of a segment of the door's into segments of its own, is due one, where counted
+/// at its own size they were 2 MiB.
+#[test]
+fn a_process_counts_the_journal_by_its_segments_own_lengths() {
+    let (machine, mut hold) = made();
+    let seq = large(&mut hold, 0);
+    hold.transact(|db| db.advance(b"projection", None, seq)).expect("it is committed");
+    for n in 1..9u8 {
+        large(&mut hold, n);
+    }
+    let mut door = Hold::join(machine.process(), WHICH, SEGMENT, 1).expect("it joins");
+    door.transact(|db| db.put(b"u", b"k", b"v").map(|_| ())).expect("it is committed");
+    let tail = door.lock_file().words(door.lock_file().state().in_use).tail.segment;
+    assert!(tail >= 8, "a segment of the least a commit: {tail}");
+    assert!(!door.wants_checkpoint(), "some 5 MiB of journal is not past the bound");
+    trims(&mut door);
+    assert_eq!(first_kept(&machine), segment_of(&machine, seq), "kept for the cursor, well within 64 MiB");
+    // The door's segments, and a process given the least writing on past the first.
+    let machine = Machine::new();
+    let mut door = Hold::make(machine.process(), 4096, WHICH, SEGMENT, 1).expect("it is made");
+    for n in 0..26u8 {
+        large(&mut door, n);
+    }
+    let mut least = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+    for n in 26..30u8 {
+        large(&mut least, n);
+    }
+    let tail = least.lock_file().words(least.lock_file().state().in_use).tail.segment;
+    assert!(tail >= 2, "past the door's segment, into the least's: {tail}");
+    assert!(least.wants_checkpoint(), "some 18 MiB of journal is past the bound");
 }
 
 /// A cursor another process registers as a checkpoint is under way, up to when it takes the lock to trim, is kept
