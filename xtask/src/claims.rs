@@ -520,9 +520,34 @@ const CLAIMS: &[Claim] = &[
         "A small durable commit, alone and from four processes, is faster than LMDB's baseline.",
         &[by(5, Record)],
     ),
+    Claim {
+        id: "speed.step-and-reply",
+        says: "The step and the streamed reply, as their exemplars, are faster than LMDB's baselines for them.",
+        needs: &[],
+        standing: Standing::Withdrawn(
+            "It held six figures to LMDB's, three made durable and three with nothing synced, and the three with \
+             nothing synced cannot hold in this design. A commit here writes the pages it changed to the data file \
+             and its record to the journal before it is acknowledged, and sums each page it writes; LMDB with \
+             nothing synced writes its pages once and nothing else. So a flush with nothing synced has a floor of \
+             about 2.4 times LMDB's at pages of 4 KiB, however little else it does (docs/track.md, the write path). \
+             To get under LMDB's the pages would be written after the acknowledgement, and then the data file is no \
+             longer what a reader in another process reads in place: the owner withdrew the claim on 2026-12-11 \
+             and kept the design. Made durable the three hold, 0.65 to 0.86 of LMDB's on a hosted runner, and that \
+             is claimed by `speed.step-and-reply-durable`; with nothing synced a bound is claimed in place of \
+             faster, by `speed.step-and-reply-unsynced`.",
+        ),
+        only: None,
+    },
     claim(
-        "speed.step-and-reply",
-        "The step and the streamed reply, as their exemplars, are faster than LMDB's baselines for them.",
+        "speed.step-and-reply-durable",
+        "The step and the streamed reply, as their exemplars and made durable, are faster than LMDB's baselines for \
+         them.",
+        &[by(5, Record)],
+    ),
+    claim(
+        "speed.step-and-reply-unsynced",
+        "The step and the streamed reply, as their exemplars and with nothing synced, take no more than three times \
+         LMDB's baselines for them.",
         &[by(5, Record)],
     ),
     // What each operation may cost: counted, at the system and by the kernel's own counts, and never timed. A reading

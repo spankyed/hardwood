@@ -145,17 +145,19 @@ under load, as processor time on the thread, at `kernel/space-log` with `kernel/
 2026-12-09.
 
 **Gates.** Stages 0 and 1 are passed. Stages 2, 3 and 4 hold every claim and are not passed: `working_on` is 2
-until a whole nightly run started by hand is named. Stage 5 still needs two claims of speed and
-`tree.matches-lmdb` on Windows, and from this change four more, of cost
+until a whole nightly run started by hand is named. Stage 5 still needs two claims of speed, the two that restate
+`speed.step-and-reply`, and `tree.matches-lmdb` on Windows, and from this change four more, of cost
 ([The bounds](#the-bounds)). `cargo xtask gate 5` lists them.
 
-**The three claims of speed.**
+**The claims of speed.**
 
 | Claim | Stands | What is between it and held |
 | --- | --- | --- |
 | `speed.durable-commit-faster` | Held by its record: 0.45 of LMDB's time alone, 0.38 from four processes | Nothing |
 | `speed.reads-no-slower` | **Held by its record** (2026-12-11, `records/speed.reads-no-slower.md`): on the runner at master `e33edcf`, R7 to R17 merged (run 48827772442, load 0.58 on 3 cores), at the median a point read in a snapshot 0.89 of LMDB's, a snapshot around each read 0.56, a count 0.02, a scan of 100,000 rows 0.94. On the runner after #256 they were 6.31, 22.8 and 3.35 times LMDB's, and at `4562723`, before R9 to R17, a point read was 1.5 times and a scan 1.77 (run 48825788202) | [The read path](#the-read-path), R1 to R18 |
-| `speed.step-and-reply` | Not held. A step with nothing synced is 11 to 13 times LMDB's, and a commit of one row 47 to 63 times | [The write path](#the-write-path), W1 to W6. It is the tightest of the three: [The step's budget](#the-steps-budget) |
+| `speed.step-and-reply` | **Withdrawn** (2026-12-11, by the owner): it held six figures to faster than LMDB's, and the three with nothing synced have a floor near 2.4 times LMDB's in this design | Restated as the two below |
+| `speed.step-and-reply-durable` | Not recorded. Its three figures held on a runner at W15's head: a step 0.65 of LMDB's, a reply as the app writes it 0.86, a reply appended to 0.77 (run 48877779025) | A run at master with `--record`, `speed-step-and-reply-durable` |
+| `speed.step-and-reply-unsynced` | Not held: no more than three times LMDB's is claimed. On that run a step was 2.20, a reply as the app writes it 8.1, appended to 7.4. On a desk a reply appended to has gone from 5.9 to 4.2 since, with W17 to W19 on master | [The write path](#the-write-path): W20, W22 and W24 open, then W21, W23, W13 and E2. The bound is the measurer's, the floor with room, and is tightened as the floor is |
 
 What is open and what is running are not kept here: `gh pr list` and the runs are the record of those. This file
 changes when a piece lands.
@@ -509,8 +511,9 @@ copies the value whole six times (W13, #389).
   and 1.06 in four runs, from 1.58. Its count is at the design's best with R13, 396 bytes of its leaf copied
   where the leaf is not kept. `speed.reads-no-slower` holds or does not by the run on this row alone.
 - **Over LMDB's time, by counts the design can bring down:** the text put whole (10.8 on master with W5 and W6,
-  on a runner), a reply flush as the app writes it (8.2), a step with nothing synced (2.40). The three keep
-  `speed.step-and-reply` from holding.
+  on a runner), a reply flush as the app writes it (8.2), a step with nothing synced (2.40). The three kept
+  `speed.step-and-reply` from holding, and it is withdrawn: `speed.step-and-reply-unsynced` holds them to three
+  times LMDB's, which the step is under and the two replies are not.
 - **Over LMDB's at the design's best**, each with its change above: a reply flush as the app writes it and with
   the text put whole, by the acts and the record.
 
@@ -2479,7 +2482,10 @@ reviewer's.
 
 ## The step's budget
 
-`speed.step-and-reply` holds only if a step with nothing synced is faster than LMDB's at the median, and LMDB's is
+This budget was written for `speed.step-and-reply`, withdrawn on 2026-12-11: a step with nothing synced is held
+to three times LMDB's now (`speed.step-and-reply-unsynced`), not to faster. What it counts still stands.
+
+`speed.step-and-reply` held only if a step with nothing synced was faster than LMDB's at the median, and LMDB's is
 0.25 to 0.34 ms. With every piece above landed the step was put at 0.32 to 0.38 ms, about level; with a commit's
 pages a call each, as the steady state has them, it is 0.37 to 0.43, behind. So every part is at its
 floor or the claim does not hold, and what is still loose after W1 to W6 is this:

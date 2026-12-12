@@ -21,9 +21,10 @@
 //!   likewise.
 //! - `page-size` (Unix): what a page of 4, 8 and 16 KiB does to the trace's file, counted, and what writing and
 //!   syncing a commit's pages at each size costs, timed with the pages scattered and with them in one run.
-//! - `speed-reads`, `speed-durable-commit`, `speed-step-and-reply` (Unix): the door read beside LMDB for what
-//!   `point-read` and `range-count`, `durable-commit`, and `step` and `streamed-reply` read of LMDB alone, for the
-//!   speed claims of stage 5's gate. A record of one is written only if the claim holds.
+//! - `speed-reads`, `speed-durable-commit`, `speed-step-and-reply-durable`, `speed-step-and-reply-unsynced` (Unix):
+//!   the door read beside LMDB for what `point-read` and `range-count`, `durable-commit`, and `step` and
+//!   `streamed-reply` read of LMDB alone, for the speed claims of stage 5's gate. The last two are one run, each
+//!   holding its own three of the six figures. A record of one is written only if the claim holds.
 //! - `all`: every one of those that is a reading of this system, one after another, under one set of conditions.
 
 mod durable_commit;
@@ -53,7 +54,8 @@ const USAGE: &str = "hardwood-measure <reading> [--record] [--loaded]
   page-size        Unix: the trace's file at 4, 8 and 16 KiB pages, and what a commit's pages cost at each
   speed-reads           Unix: a point read, a count and a scan on the door beside LMDB
   speed-durable-commit  Unix: a small durable commit on the door beside LMDB, alone and from four processes
-  speed-step-and-reply  Unix: the step and the streamed reply on the door beside LMDB
+  speed-step-and-reply-durable   Unix: the step and the streamed reply made durable, the door beside LMDB
+  speed-step-and-reply-unsynced  Unix: the same run, held by what nothing synced may take
   all              every reading above that is of this system, one after another";
 
 /// How a reading that is not of this system begins what it says, so that `all` passes over it.
@@ -70,7 +72,7 @@ enum Kind {
 }
 
 /// Every reading by name, in the order `all` takes them.
-const READINGS: [(&str, Kind, Reading); 12] = [
+const READINGS: [(&str, Kind, Reading); 13] = [
     ("sync-cost", Kind::Timed, sync_cost::read),
     ("durable-commit", Kind::Timed, durable_commit::read),
     ("point-read", Kind::Timed, reads::point_read),
@@ -82,7 +84,8 @@ const READINGS: [(&str, Kind, Reading); 12] = [
     ("page-size", Kind::Timed, page_size::read),
     ("speed-reads", Kind::Timed, speed::reads),
     ("speed-durable-commit", Kind::Timed, speed::durable_commit),
-    ("speed-step-and-reply", Kind::Timed, speed::step_and_reply),
+    ("speed-step-and-reply-durable", Kind::Timed, speed::step_and_reply_durable),
+    ("speed-step-and-reply-unsynced", Kind::Timed, speed::step_and_reply_unsynced),
 ];
 
 fn main() -> ExitCode {
