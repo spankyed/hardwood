@@ -17,8 +17,10 @@ pub enum Call {
     Sync,
     SyncDirectory,
     Load,
-    /// A store or a swap of a shared word, by its place.
+    /// A store of a shared word, by its place.
     Store(usize),
+    /// A swap of a shared word, by its place: set only if it is still what it was read as.
+    Swap(usize),
     /// An add to a shared word, by its place: a count bumped (the wake word, the membership word).
     Add(usize),
     Lock(Lock, How),
@@ -112,7 +114,7 @@ impl<W: Shared> Shared for WatchedShared<W> {
     }
 
     fn swap(&self, word: usize, current: u64, new: u64) -> Result<u64, u64> {
-        told(&self.by, Call::Store(word), || self.inner.swap(word, current, new))
+        told(&self.by, Call::Swap(word), || self.inner.swap(word, current, new))
     }
 
     fn add(&self, word: usize, more: u64) -> u64 {

@@ -66,7 +66,9 @@ use crate::system::Shared;
 pub const LAYOUT: u64 = u64::from_le_bytes(*b"hwlock\x05\x00");
 
 const DATABASE: usize = 1;
-const GENERATION: usize = 3;
+/// The generation and the poison flag, by its place: stored as a recovery ends, and as the file is laid out; swapped as
+/// the session is poisoned. A watcher that tells a recovery by its end reads it, as [`WAKE`] is read.
+pub const GENERATION: usize = 3;
 const STATE: usize = 4;
 const COPIES: [usize; 2] = [5, 23];
 const ROOT: usize = 41;
@@ -88,17 +90,15 @@ const ENTRIES: usize = 53;
 pub const LEASES: usize = 64;
 /// The membership word.
 const MEMBERS: usize = ENTRIES + 3 * LEASES;
-/// Why the writer lock is held: [`Holder`]. By its place, as [`WAKE`] is, for a watcher that tells what is stored of
-/// the session from what is stored of who holds its lock.
-pub const HOLDER: usize = MEMBERS + 1;
+/// Why the writer lock is held: [`Holder`].
+const HOLDER: usize = MEMBERS + 1;
 /// What the newest record published carries of the durable number.
 const CARRIED: usize = MEMBERS + 2;
 /// How many wait behind a vouch.
 const WAITING: usize = MEMBERS + 3;
 /// How many times the writer lock has been taken: every taker adds one as it marks, before anything else, so one that
-/// finds it as its own last take left it knows nobody has held the lock since (W11, `models/room.rs`). By its place,
-/// as [`HOLDER`] is.
-pub const TAKES: usize = MEMBERS + 4;
+/// finds it as its own last take left it knows nobody has held the lock since (W11, `models/room.rs`).
+const TAKES: usize = MEMBERS + 4;
 /// How many of a place's word's bits are how far into its segment it is.
 const AT_BITS: u32 = 40;
 
