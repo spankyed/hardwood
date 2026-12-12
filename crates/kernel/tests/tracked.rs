@@ -695,6 +695,33 @@ fn a_change_at_the_end_or_the_start_of_a_range_is_seen() {
     assert!(said_no > 100, "only {said_no} ranges far from the change were said unchanged");
 }
 
+/// A yes is owed: a value changed in one leaf moves no key, so a range in another leaf under the same branch has
+/// not changed, and it is said so every time. The tree is three levels, so the leaf's branch is written under an
+/// entry of the root: that entry's interval is kept as it was read, the branch still covering the keys it covered
+/// (`Db::kept`), where one that moved with its page would answer yes for every range under the branch.
+#[test]
+fn a_change_in_one_leaf_is_not_said_of_another_leaf_under_its_branch() {
+    let mut db = Db::create(Sim::new(), 4096, WHICH).expect("an empty file takes a database");
+    let key = |n: u32| format!("k{n:06}").into_bytes();
+    const ROWS: u32 = 20_000;
+    db.begin().expect("no write is open");
+    for n in 0..ROWS {
+        db.put(b"t", &key(n), &[7; 40]).expect("it is put");
+    }
+    db.commit().expect("it is committed");
+    for n in (100..ROWS - 400).step_by(487) {
+        let since = db.seq(At::Newest).expect("it is there");
+        db.begin().expect("no write is open");
+        db.put(b"t", &key(n), &[8; 40]).expect("it is put");
+        db.commit().expect("it is committed");
+        let there = (Bound::Included(key(n)), Bound::Included(key(n)));
+        assert_eq!(db.changed_since(At::Newest, b"t", &there, since), Ok(true), "the key changed, {n}");
+        // More rows on than a leaf holds, and far fewer than a branch covers.
+        let beside = (Bound::Included(key(n + 200)), Bound::Excluded(key(n + 205)));
+        assert_eq!(db.changed_since(At::Newest, b"t", &beside, since), Ok(false), "a leaf beside {n}'s");
+    }
+}
+
 /// A range that ends before the first key of a leaf is not changed by a change of that key, the leaf being one the
 /// range does not reach.
 #[test]

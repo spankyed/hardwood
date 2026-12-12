@@ -838,6 +838,9 @@ fn what_a_transaction_that_died_wrote_is_written_over_whoever_goes_on() {
         }
     }
     // A commit's values go out in the calls of its runs since W3c, and the transaction asks fewer: 118 gone and 48
-    // having written some before, 110 and 40 after.
-    assert!(gone > 100 && wrote > 32 && made > 10, "{gone} gone, {wrote} having written some, {made} made");
+    // having written some before, 110 and 40 after. A release build asks fewer again, with no length asked at each
+    // take of the writer lock (W11) or before a read (W12), so fewer of the calls a process dies at are after it
+    // wrote: 122 gone, 44 having written some and 70 made in a build with checks, and 106, 32 and 70 in release.
+    let wrote_least = if cfg!(debug_assertions) { 32 } else { 24 };
+    assert!(gone > 100 && wrote > wrote_least && made > 10, "{gone} gone, {wrote} having written some, {made} made");
 }

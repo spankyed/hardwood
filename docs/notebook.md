@@ -20,6 +20,27 @@ whoever writes this up.
 
 ## What was found
 
+- **2026-12-11, the kernel's writer. design.md said segments were made ahead of need, and they never were.** W22,
+  from hardwood-performance's count (97 segments made in 480 flushes of a reply appended to): design.md had said
+  since 60ad280 that segments are made ahead, so that their syncs are never on a commit's path, and no claim held
+  it. `Journal::ready` has one caller, `Journal::append`, at the seal of a record that does not fit. Making ahead
+  would move the two syncs and not remove them, and outside the writer lock it would break what W10's read of
+  `journal::make` found: the length asked is handed to the grow, which holds only where nobody grows the segment
+  between. So W22 makes them larger instead, 16 MiB, and design.md says what the code does. Written before the run:
+  60 commits of 300 KiB make one segment at 16 MiB and 19 at the least; both came out so, the record 307,282 bytes,
+  54 to a segment of 16 MiB and 3 to one of the least. The door's tests had 1 MiB in their figures: the
+  backpressure bound of 34 segments is 4, and the feed caps of two segments are one. No test told a cap of 4 from
+  one of 64, so one writes 90 MiB behind a cursor with the cap left as it is. The cap was first made 4 segments,
+  and the kernel's own tests, whose segments are the least, then kept 4 MiB for a cursor and failed two: it is 64
+  MiB in bytes now. The reviewer then found that the due of a checkpoint and the cap both counted every segment
+  behind the tail at the counting process's own size, so a door process over segments of the least was due a
+  checkpoint every 1 MiB and kept 4 for a cursor. Counting by the tail's length alone would not do: a process makes
+  each segment it seals into at its own size, so a join of another size leaves the segments mixed. Each is counted
+  at the length this process knows it to have, or the tail's where it knows none (`Journal::between`,
+  `Journal::back`), held both ways by `cursors.rs`. Three hand mutants, each caught:
+  the cap at 64 (`opens.rs`), a making to its own size over a longer one (`journal.rs`), the door making at the
+  least (`door.rs`).
+
 - **2026-12-11, the kernel's writer. A write opens without measuring the data file.** W11, the last of #388's
   asks, its model first (`models/room.rs`, #405). The lock file counts the takes of the writer lock, every taker
   adding one as it marks; one that finds the count as its own last take left it trusts the length its store

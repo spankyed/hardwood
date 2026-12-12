@@ -81,8 +81,8 @@ impl<F: File> Db<F> {
         };
         for (at, (separator, entry)) in entries.iter().enumerate().skip(first) {
             let past = match &range.1 {
-                Bound::Included(end) => at > first && separator > end,
-                Bound::Excluded(end) => at > first && separator >= end,
+                Bound::Included(end) => at > first && separator.as_slice() > end.as_slice(),
+                Bound::Excluded(end) => at > first && separator.as_slice() >= end.as_slice(),
                 Bound::Unbounded => false,
             };
             if past {

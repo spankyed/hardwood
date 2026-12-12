@@ -111,22 +111,25 @@ impl<F: File> Db<F> {
             }
             return Ok(());
         }
-        let size = self.store.page_size() as u64;
-        let mut run: Option<(u64, Vec<u8>)> = None;
-        for (page, bytes) in pages {
-            match &mut run {
-                Some((first, buffer)) if *first + buffer.len() as u64 / size == page => {
-                    buffer.extend_from_slice(&bytes)
-                }
-                _ => {
-                    if let Some((first, buffer)) = run.replace((page, bytes)) {
-                        own(&mut self.store)?.write_pages(PageNumber::new(first).ok_or(FULL)?, &buffer)?;
-                    }
-                }
+        let mut pages = pages;
+        while let Some((first, bytes)) = pages.pop_first() {
+            // The pages that follow it in the file with none between.
+            let more = pages.keys().zip(first + 1..).take_while(|(page, next)| *page == next).count();
+            let at = PageNumber::new(first).ok_or(FULL)?;
+            if more == 0 {
+                // A page alone is written from where it is.
+                own(&mut self.store)?.write_pages(at, &bytes)?;
+                continue;
             }
-        }
-        if let Some((first, buffer)) = run {
-            own(&mut self.store)?.write_pages(PageNumber::new(first).ok_or(FULL)?, &buffer)?;
+            // A run is gathered into a buffer asked for once at the run's length (W21): one that grew as it was
+            // filled was asked for again and moved at every doubling.
+            let mut buffer = Vec::with_capacity((more + 1) * bytes.len());
+            buffer.extend_from_slice(&bytes);
+            for _ in 0..more {
+                let Some((_, bytes)) = pages.pop_first() else { break };
+                buffer.extend_from_slice(&bytes);
+            }
+            own(&mut self.store)?.write_pages(at, &buffer)?;
         }
         Ok(())
     }
@@ -231,10 +234,6 @@ impl<F: File> Db<F> {
         }
     }
 
-    /// What a write's trees reach, as [`Db::pages_of`] says it, and through the pages the write spilled, which are
-    /// stamped with its own number: each is read, its pages and what it spilled are `live`, and what it has as
-    /// children is asked the same. So a page of the commit before that a spilled page has as a child is kept, and a
-    /// value that a leaf in memory or a spilled one carries on is live, if the write spilled it, and is not freed.
     /// Count `cells` read of a leaf held as bytes ([`Db::cells_read`]), in a build with checks.
     fn count_cells(&mut self, cells: u64) {
         #[cfg(debug_assertions)]
@@ -244,6 +243,10 @@ impl<F: File> Db<F> {
         let _ = cells;
     }
 
+    /// What a write's trees reach, as [`Db::pages_of`] says it, and through the pages the write spilled, which are
+    /// stamped with its own number: each is read, its pages and what it spilled are `live`, and what it has as
+    /// children is asked the same. So a page of the commit before that a spilled page has as a child is kept, and a
+    /// value that a leaf in memory or a spilled one carries on is live, if the write spilled it, and is not freed.
     fn reached(
         &mut self,
         node: &Node,
@@ -594,14 +597,17 @@ impl<F: File> Db<F> {
     /// sum; and what its parent says of it. In a build with checks it is held to the path of rows: its rows are cut
     /// as one page under its prefix and laid by the writer, with the values where they were placed, as these bytes,
     /// and every value it held was named by one cell and none written carries a stand-in.
-    fn write_laid(
+    ///
+    /// What it wrote is pushed onto `into`, under the fence it was given and not a copy of it (W20).
+    fn write_laid<'n>(
         &mut self,
         laid: &Laid,
-        fence: &[u8],
+        fence: &'n [u8],
         seq: Seq,
         layout: Layout,
         last: bool,
-    ) -> Result<Vec<(Bytes, Under)>, Error> {
+        into: &mut Vec<(Fence<'n>, Under)>,
+    ) -> Result<(), Error> {
         // A run of buffers is cut over all its rows, as a leaf of rows is; and so is a buffer whose rows the commit cuts
         // into more than one page. Where keys go on elsewhere, a shorter prefix does not lengthen their cells, so rows
         // that fit a page under the prefix of all of them may be cut where the first of them share a longer one. Where
@@ -614,12 +620,16 @@ impl<F: File> Db<F> {
                 let rows = laid.rows();
                 match laid.single() {
                     Some(buffer) if leaf_cuts(rows.len(), |at| &rows[at], size, last).len() == 1 => buffer,
-                    _ => return self.write_leaves(&rows, fence, seq, layout, last, &laid.kept()),
+                    _ => {
+                        let written = self.write_leaves(&rows, fence, seq, layout, last, &laid.kept())?;
+                        into.extend(written.into_iter().map(|(begins, under)| (Fence::Owned(begins), under)));
+                        return Ok(());
+                    }
                 }
             }
         };
         if buffer.len() == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let was = buffer.reads();
         for rest in buffer.rests_lying() {
@@ -648,7 +658,8 @@ impl<F: File> Db<F> {
             {
                 self.plan.nodes += 1;
             }
-            return Ok(vec![(fence.to_vec(), Self::counted(self.place(1)?, seq))]);
+            into.push((Fence::Borrowed(fence), Self::counted(self.place(1)?, seq)));
+            return Ok(());
         }
         let (page, checksum) = if self.plan.counting {
             buffer.with_placed(&keys, &placed, seq, hardwood_format::hash::crc32c)
@@ -708,7 +719,8 @@ impl<F: File> Db<F> {
         self.out(number, page);
         let count = buffer.len() as u64;
         let child = Child { page: number, checksum, stamp: seq, interval: seq, count, hash: hash.to_le_bytes() };
-        Ok(vec![(fence.to_vec(), Under { child, summary: summary.bytes(layout) })])
+        into.push((Fence::Borrowed(fence), Under { child, summary: summary.bytes(layout) }));
+        Ok(())
     }
 
     /// What a page counted is to its parent: where it was placed, and that it holds something, as a page written does;
@@ -720,21 +732,21 @@ impl<F: File> Db<F> {
     }
 
     /// Write entries as branches, as many as they need, and say what each is to its parent.
-    pub(super) fn write_branches(
+    pub(super) fn write_branches<K: AsRef<[u8]> + Clone>(
         &mut self,
-        entries: &[(Bytes, Under)],
+        entries: &[(K, Under)],
         seq: Seq,
         layout: Layout,
         last: bool,
-    ) -> Result<Vec<(Bytes, Under)>, Error> {
+    ) -> Result<Vec<(K, Under)>, Error> {
         let wide = layout.summary();
         let size = self.store.page_size();
         let limits = Limits::of(size);
         let mut written = Vec::new();
-        for (from, to, prefix) in branch_cuts(entries.len(), |at| &entries[at].0, wide, size, last) {
+        for (from, to, prefix) in branch_cuts(entries.len(), |at| entries[at].0.as_ref(), wide, size, last) {
             if self.plan.counting && !self.plan.whole {
                 for (separator, _) in &entries[from..to] {
-                    self.key_part(separator, prefix, limits)?;
+                    self.key_part(separator.as_ref(), prefix, limits)?;
                 }
                 written.push((entries[from].0.clone(), Self::counted(self.place(1)?, seq)));
                 #[cfg(debug_assertions)]
@@ -748,12 +760,12 @@ impl<F: File> Db<F> {
             let checksum = {
                 let mut parts = Vec::with_capacity(to - from);
                 for (separator, child) in &entries[from..to] {
-                    parts.push(self.key_part(separator, prefix, limits)?);
+                    parts.push(self.key_part(separator.as_ref(), prefix, limits)?);
                     count += child.count;
                     hash = hash.wrapping_add(u128::from_le_bytes(child.hash));
                     summary = summary.with(Summary::read(layout, &child.summary));
                 }
-                let mut writer = branch::Writer::new(&mut page, seq, &entries[from].0[..prefix], wide as u8)
+                let mut writer = branch::Writer::new(&mut page, seq, &entries[from].0.as_ref()[..prefix], wide as u8)
                     .map_err(|_| Malformed::OverLimit)?;
                 for (key, (_, child)) in parts.iter().zip(&entries[from..to]) {
                     let entry = branch::Entry { key: *key, child: child.child, summary: &child.summary[..wide] };
@@ -784,16 +796,16 @@ impl<F: File> Db<F> {
     }
 
     /// What a branch in memory comes to a level down: what each of its children is to it, once written.
-    fn write_below(
+    fn write_below<'n>(
         &mut self,
-        entries: &[(Bytes, Node)],
-        fence: &[u8],
+        entries: &'n [(Sep, Node)],
+        fence: &'n [u8],
         seq: Seq,
         layout: Layout,
         last: bool,
-    ) -> Result<Vec<(Bytes, Under)>, Error> {
+    ) -> Result<Vec<(Fence<'n>, Under)>, Error> {
         // Room for every child at once (W14): a child that is a page comes to one entry, and all but a few are.
-        let mut below: Vec<(Bytes, Under)> = Vec::with_capacity(entries.len());
+        let mut below: Vec<(Fence<'n>, Under)> = Vec::with_capacity(entries.len());
         // Whether a child that held nothing came first: the keys it covered fall to the next written.
         let mut emptied_first = false;
         for (at, (separator, child)) in entries.iter().enumerate() {
@@ -803,11 +815,12 @@ impl<F: File> Db<F> {
             let last = last && at + 1 == entries.len();
             let from = below.len();
             if let Node::Page(child) = child {
-                // A page not changed is what it was, put where it goes and into no vector of its own (W14).
-                below.push((fence.to_vec(), *child));
+                // A page not changed is what it was, put where it goes and into no vector of its own (W14), under
+                // the separator its entry has and no copy of it (W20).
+                below.push((Fence::Borrowed(fence), *child));
             } else {
-                let written = self.write_out(child, fence, seq, layout, last)?;
-                if written.is_empty() {
+                self.write_out(child, fence, seq, layout, last, &mut below)?;
+                if below.len() == from {
                     // It holds nothing and goes: the keys it covered are the entry's before it now, or the next's
                     // if it was first, and that entry's interval moves, though its page may not be written.
                     match below.last_mut() {
@@ -816,7 +829,6 @@ impl<F: File> Db<F> {
                     }
                     continue;
                 }
-                below.extend(written);
             }
             if emptied_first {
                 below[from].1.child.interval = seq;
@@ -834,24 +846,40 @@ impl<F: File> Db<F> {
     /// that its last two pages are as full as each other, except at the end of the tree, where each page is
     /// filled and what is left over starts the next: rows put in order then fill their leaves, and rows put
     /// anywhere leave no page nearly empty beside a full one.
-    fn write_out(
+    fn write_out<'n>(
         &mut self,
-        node: &Node,
-        fence: &[u8],
+        node: &'n Node,
+        fence: &'n [u8],
         seq: Seq,
         layout: Layout,
         last: bool,
-    ) -> Result<Vec<(Bytes, Under)>, Error> {
-        let (written, read) = match node {
-            Node::Page(child) => return Ok(vec![(fence.to_vec(), *child)]),
-            Node::Leaf(rows, read) => (self.write_leaves(rows, fence, seq, layout, last, &BTreeMap::new())?, read),
-            Node::Laid(laid, read) => (self.write_laid(laid, fence, seq, layout, last)?, read),
+        into: &mut Vec<(Fence<'n>, Under)>,
+    ) -> Result<(), Error> {
+        let from = into.len();
+        let read = match node {
+            Node::Page(child) => {
+                into.push((Fence::Borrowed(fence), *child));
+                return Ok(());
+            }
+            Node::Leaf(rows, read) => {
+                let written = self.write_leaves(rows, fence, seq, layout, last, &BTreeMap::new())?;
+                into.extend(written.into_iter().map(|(begins, under)| (Fence::Owned(begins), under)));
+                read
+            }
+            Node::Laid(laid, read) => {
+                self.write_laid(laid, fence, seq, layout, last, into)?;
+                read
+            }
             Node::Branch(entries, read) => {
                 let below = self.write_below(entries, fence, seq, layout, last)?;
-                (if below.is_empty() { below } else { self.write_branches(&below, seq, layout, last)? }, read)
+                if !below.is_empty() {
+                    into.extend(self.write_branches(&below, seq, layout, last)?);
+                }
+                read
             }
         };
-        Ok(Self::kept(written, read))
+        Self::kept(&mut into[from..], read);
+        Ok(())
     }
 
     /// A node written as one page over the keys it covered when it was read keeps the interval its parent's entry had
@@ -860,20 +888,19 @@ impl<F: File> Db<F> {
     /// keys it covers, the commit's if any of them has none (`stamps.rs`, `a_join_takes_the_newer`): a join moves no
     /// key from one child to another, so what each part's interval said of its keys is said of them still, and over
     /// exactly one part's keys that is the part's own (`a_join_cut_where_it_met_keeps`).
-    pub(super) fn kept(mut written: Vec<(Bytes, Under)>, read: &Read) -> Vec<(Bytes, Under)> {
+    pub(super) fn kept<K: AsRef<[u8]>>(written: &mut [(K, Under)], read: &Read) {
         if let ([(_, under)], Some(interval)) = (&mut written[..], read.interval) {
             under.child.interval = interval;
-            return written;
+            return;
         }
         let newest: Vec<Option<Seq>> = (0..written.len())
             .map(|at| {
                 // Each covers from its separator to where the next begins. The first page's and the first part's is
                 // where the node begins, or no key, and every other begins after it.
-                let page = (&written[at].0, written.get(at + 1).map(|(begins, _)| begins));
-                let mut parts =
-                    read.parts.iter().enumerate().filter(|&(nth, (from, _))| {
-                        meets(page, (from, read.parts.get(nth + 1).map(|(begins, _)| begins)))
-                    });
+                let page = (written[at].0.as_ref(), written.get(at + 1).map(|(begins, _)| begins.as_ref()));
+                let mut parts = read.parts.iter().enumerate().filter(|&(nth, (from, _))| {
+                    meets(page, (from.as_slice(), read.parts.get(nth + 1).map(|(begins, _)| begins.as_slice())))
+                });
                 parts
                     .try_fold(None, |newest: Option<Seq>, (_, (_, interval))| interval.map(|it| newest.max(Some(it))))
                     .flatten()
@@ -884,7 +911,6 @@ impl<F: File> Db<F> {
                 under.child.interval = newest;
             }
         }
-        written
     }
 
     /// Join what a write has left small to what is beside it, in every tree it has touched.
@@ -995,8 +1021,8 @@ impl<F: File> Db<F> {
         // with its join left alone, is kept with it.
         let mut joined_at: Vec<(Bytes, Vec<Option<Bytes>>, bool)> = Vec::new();
         // The newest is the one asked for nearly always, so it is looked at first.
-        let find = |joined_at: &[(Bytes, Vec<Option<Bytes>>, bool)], key: &Bytes| {
-            joined_at.iter().rposition(|(begins, ..)| begins == key)
+        let find = |joined_at: &[(Bytes, Vec<Option<Bytes>>, bool)], key: &[u8]| {
+            joined_at.iter().rposition(|(begins, ..)| begins.as_slice() == key)
         };
         // The small nodes whose join was left alone, in a build with checks.
         let mut left_alone: Vec<Bytes> = Vec::new();
@@ -1021,7 +1047,7 @@ impl<F: File> Db<F> {
                 };
             }
             let joined_last = last && from + 1 == entries.len();
-            let fences = (&entries[into].0, &entries[from].0);
+            let fences = (entries[into].0.as_slice(), entries[from].0.as_slice());
             // Where what the first was made of met, if joins made it, and where the two meet: the pages read are given
             // back only by a cut at all of them. What joins made of the second is not weighed: the second is small, so
             // what follows where the two meet is one page of the cut, and a cut at where its parts met never comes.
@@ -1039,7 +1065,7 @@ impl<F: File> Db<F> {
             );
             if !self.join_as_before && self.cuts_back(&both, fences, wide, joined_last, &met) {
                 if cfg!(debug_assertions) {
-                    left_alone.push(entries[at].0.clone());
+                    left_alone.push(entries[at].0.to_vec());
                 }
                 at += 1;
                 continue;
@@ -1047,7 +1073,8 @@ impl<F: File> Db<F> {
             // What is shared with a mark is copied here, as it is where it is changed.
             let entries = Rc::make_mut(entries);
             let unweighed = cfg!(debug_assertions)
-                && (weight(&entries[into].1, size, wide) == 0 || left_alone.contains(&entries[into].0));
+                && (weight(&entries[into].1, size, wide) == 0
+                    || left_alone.iter().any(|left| left.as_slice() == entries[into].0.as_slice()));
             let [one, other] = both;
             (entries[into].1, entries[from].1) = (one, other);
             let (separator, joined) = entries.remove(from);
@@ -1078,7 +1105,7 @@ impl<F: File> Db<F> {
                 met_now = met.clone();
                 boundaries.push(met);
                 boundaries.extend(later.into_iter().flat_map(|(_, met, _)| met));
-                joined_at.push((begins.clone(), boundaries, unweighed));
+                joined_at.push((begins.to_vec(), boundaries, unweighed));
             }
             // The two together cover keys neither covered alone, and with them whatever the other's interval said of
             // keys its children came to cover unwritten: a page written over keys of both takes the newer of the two
@@ -1086,11 +1113,11 @@ impl<F: File> Db<F> {
             // `a_join_takes_the_newer`). Cut again where they met, each page keeps its own (`kept`).
             let parts = |read: &mut Read, also: &mut Read| {
                 if read.parts.is_empty() {
-                    read.parts.push((begins.clone(), read.interval));
+                    read.parts.push((begins.to_vec(), read.interval));
                 }
                 // One joined to before was then `into`, never the first entry, and began where it begins now.
                 if also.parts.is_empty() {
-                    also.parts.push((separator.clone(), also.interval));
+                    also.parts.push((separator.to_vec(), also.interval));
                 }
                 read.parts.append(&mut also.parts);
                 read.interval = None;
@@ -1118,7 +1145,9 @@ impl<F: File> Db<F> {
                     // written entry's, which the separator is where that entry was the first. A branch's first entry
                     // keeps the key it was written with, which may be below the separator its parent holds for it.
                     debug_assert!(
-                        met_now.as_ref().is_none_or(|key| written(under).any(|(entry, _)| entry == key)),
+                        met_now
+                            .as_ref()
+                            .is_none_or(|key| written(under).any(|(entry, _)| entry.as_slice() == key.as_slice())),
                         "where the two met is recorded by a key the joined branch has"
                     );
                     read.pages.append(&mut also.pages);
@@ -1137,7 +1166,7 @@ impl<F: File> Db<F> {
         // writes again the pages that were read. Looked at as each node finally stands, so what the skip above
         // foresaw is held to what is written.
         for (begins, met, _) in &joined_at {
-            let Some(at) = entries.iter().position(|(key, _)| key == begins) else { continue };
+            let Some(at) = entries.iter().position(|(key, _)| key.as_slice() == begins.as_slice()) else { continue };
             let ends = last && at + 1 == entries.len();
             let places = places(&entries[at].1, met);
             self.met_settled_away += (met.len() - places.len()) as u64;
@@ -1182,7 +1211,7 @@ impl<F: File> Db<F> {
     ///
     /// Of two leaves that is so exactly: the rows each would hold are the rows each holds. Of two branches it is
     /// weighed by the entries in memory that are written, as `weight` weighs them.
-    fn cuts_back(&self, both: &[Node; 2], fences: (&Bytes, &Bytes), wide: usize, last: bool, met: &[usize]) -> bool {
+    fn cuts_back(&self, both: &[Node; 2], fences: (&[u8], &[u8]), wide: usize, last: bool, met: &[usize]) -> bool {
         // Of what was one page, or nothing, a join reads and writes no page more than the one: and one that held nothing,
         // joined, takes what is small on to the one before it.
         let at =
@@ -1197,7 +1226,7 @@ impl<F: File> Db<F> {
                 // The other's first entry takes the separator, as the join gives it: where that entry holds nothing,
                 // the first of the other's that is written keeps its own key, and is not fenced as it is alone.
                 let theirs = other.iter().enumerate().filter(|(_, (_, child))| !holds_nothing(child));
-                let theirs = theirs.map(|(at, (key, _))| if at == 0 { fences.1.as_slice() } else { key.as_slice() });
+                let theirs = theirs.map(|(at, (key, _))| if at == 0 { fences.1 } else { key.as_slice() });
                 let keys: Vec<&[u8]> = fenced(one, fences.0).into_iter().chain(theirs).collect();
                 at(branch_cuts(keys.len(), |at| keys[at], wide, size, last))
             }
@@ -1220,7 +1249,11 @@ impl<F: File> Db<F> {
         // to the child, and that one to its own, down to a root with more than one or to a leaf.
         let (mut top, mut level) = match root {
             Node::Branch(entries, _) => (self.write_below(entries, &[], seq, layout, true)?, height - 1),
-            root => (self.write_out(root, &[], seq, layout, true)?, height),
+            root => {
+                let mut top = Vec::new();
+                self.write_out(root, &[], seq, layout, true, &mut top)?;
+                (top, height)
+            }
         };
         // One child of a branch is all that is left of it: the root gave way to it.
         let mut gave_way = matches!(root, Node::Branch(..)) && top.len() == 1;
@@ -1248,7 +1281,7 @@ impl<F: File> Db<F> {
             } else {
                 self.plan.passed.push(gone)
             }
-            (top, level, gave_way) = (vec![(Vec::new(), child)], level - 1, true);
+            (top, level, gave_way) = (vec![(Fence::Borrowed(&[]), child)], level - 1, true);
         }
         while top.len() > 1 {
             top = self.write_branches(&top, seq, layout, true)?;
@@ -1543,13 +1576,13 @@ fn held(node: &Node) -> usize {
 /// join gives it: a branch's first entry takes `separator`, the one its parent had for it. None if it holds nothing.
 /// The entry's own key is not that: a branch's first entry keeps the key it was written with, which may be well
 /// below the separator its parent now holds for it.
-fn first_key(node: &Node, separator: &Bytes) -> Option<Bytes> {
+fn first_key(node: &Node, separator: &[u8]) -> Option<Bytes> {
     match node {
         Node::Leaf(rows, _) => rows.first().map(|(key, _)| key.clone()),
         Node::Laid(laid, _) => laid.keys().into_iter().next(),
         Node::Branch(entries, _) => match entries.first() {
-            Some((_, child)) if !holds_nothing(child) => Some(separator.clone()),
-            _ => written(entries).next().map(|(key, _)| key.clone()),
+            Some((_, child)) if !holds_nothing(child) => Some(separator.to_vec()),
+            _ => written(entries).next().map(|(key, _)| key.to_vec()),
         },
         Node::Page(_) => None,
     }

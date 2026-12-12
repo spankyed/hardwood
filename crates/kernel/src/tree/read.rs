@@ -266,20 +266,44 @@ impl<F: File> Db<F> {
             }
             (Kind::Branch, 2..) => {
                 let branch = Branch::open(&bytes)?;
-                let mut entries: Vec<(Bytes, Node)> = Vec::with_capacity(branch.len());
+                // Every separator whole, one after another in one buffer (W24): where each ends, and what its
+                // entry says of its child.
+                // No more than the page holds beside what each entry says of its child, and the prefix once an
+                // entry: a key that goes on elsewhere is longer, and the buffer grows for it.
+                let room =
+                    bytes.len().saturating_sub(branch.len() * Child::BYTES) + branch.len() * branch.prefix().len();
+                let mut keys: Vec<u8> = Vec::with_capacity(room);
+                let mut ends: Vec<(u32, Under)> = Vec::with_capacity(branch.len());
                 let (mut spills, mut children) = (Vec::new(), Vec::with_capacity(branch.len()));
                 for entry in branch.entries() {
                     let entry = entry?;
                     spills.extend(entry.key.rest);
                     children.push(entry.child);
-                    let under = Under::new(entry.child, entry.summary);
-                    let separator = self.whole(branch.prefix(), &entry.key)?;
-                    // The first is the fence, which a search does not look at; the rest are in order.
-                    if entries.len() > 1 && entries[entries.len() - 1].0 >= separator {
-                        return Err(Error::NotTheTree(Malformed::Reserved));
+                    let from = keys.len();
+                    keys.extend_from_slice(branch.prefix());
+                    keys.extend_from_slice(entry.key.here);
+                    if let Some(rest) = &entry.key.rest {
+                        keys.extend(self.spilled(rest)?);
                     }
-                    entries.push((separator, Node::Page(under)));
+                    // The first is the fence, which a search does not look at; the rest are in order.
+                    if let [.., (_, _), (before, _)] = ends[..] {
+                        let last = ends.len() - 1;
+                        if keys[ends[last - 1].0 as usize..before as usize] >= keys[from..] {
+                            return Err(Error::NotTheTree(Malformed::Reserved));
+                        }
+                    }
+                    ends.push((keys.len() as u32, Under::new(entry.child, entry.summary)));
                 }
+                let keys = Rc::new(keys);
+                let mut from = 0;
+                let entries: Vec<(Sep, Node)> = ends
+                    .into_iter()
+                    .map(|(to, under)| {
+                        let separator = Sep::Read(Rc::clone(&keys), from, to);
+                        from = to;
+                        (separator, Node::Page(under))
+                    })
+                    .collect();
                 self.brought += bytes.len();
                 self.as_rows += 1;
                 self.note(changing, child, (spills, children));
@@ -291,7 +315,7 @@ impl<F: File> Db<F> {
     }
 
     /// Which entry of a branch a key is under: the last whose separator is not past it, and the first if none.
-    pub(super) fn under(entries: &[(Bytes, Node)], key: &[u8]) -> usize {
+    pub(super) fn under(entries: &[(Sep, Node)], key: &[u8]) -> usize {
         entries.iter().skip(1).take_while(|(separator, _)| separator.as_slice() <= key).count()
     }
 

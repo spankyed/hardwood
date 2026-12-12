@@ -278,6 +278,33 @@ fn a_segment_another_made_longer_is_written_to_its_end_and_not_sealed_where_it_w
     assert_eq!(commits(&read), (1..=7).collect::<Vec<_>>());
 }
 
+/// A segment whose making a process with longer segments cut short is made again no shorter by one whose segments
+/// are shorter (W22): the door makes them at 16 MiB, and a process given less, as a check's is, may be the next to
+/// seal into it. It is made again as long as it was, and filled to its end.
+#[test]
+fn a_segment_whose_making_a_longer_maker_cut_short_is_made_again_no_shorter() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    journal.append(&mut process, commit(1), 1, Seq::NONE, &put(b"one")).expect("it is appended");
+    // The next segment made twice as long by another, and nothing more: its header never written.
+    let mut other = machine.process();
+    let mut made = other.segment(1, true).expect("the system answers").expect("it is made");
+    made.grow(2 * LEAST).expect("it grows");
+    let value = vec![4; FIFTH];
+    for n in 2..=12 {
+        journal.append(&mut process, commit(n), 1, Seq::NONE, &put(&value)).expect("it is appended");
+    }
+    let tail = journal.tail();
+    assert_eq!(tail.segment, 1, "sealed into the segment the other began");
+    assert!(tail.at > LEAST, "{tail:?} is not past where a segment of its own would end");
+    let mut process = machine.process();
+    let file = process.segment(1, false).expect("the system answers").expect("it is there");
+    assert_eq!(file.len(), 2 * LEAST, "made again as long as it was");
+    let mut again = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    assert_eq!(commits(&read_all(&mut again, &mut process)), (1..=12).collect::<Vec<_>>());
+}
+
 #[test]
 fn a_segment_whose_making_was_cut_short_is_not_read_and_is_made_again() {
     let machine = Machine::new();
