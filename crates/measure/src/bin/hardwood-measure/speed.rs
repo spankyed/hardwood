@@ -565,7 +565,16 @@ mod unix {
             env: &env,
             elmdb: ElmdbV2::open(&env, shape.text_indexed).map_err(failed)?,
             seal: Seal::open(&lmdb_dir).map_err(failed)?,
-            db: Db::open(&door_dir).map_err(door_failed)?,
+            // Scratch, never merged: the door's pages at the size `HW_PAGE` says, for the RFC on a page's size.
+            db: match std::env::var("HW_PAGE").ok().and_then(|bytes| bytes.parse().ok()) {
+                Some(bytes) => {
+                    let db =
+                        Db::open_with(&door_dir, hardwood::Options::default().page_size(bytes)).map_err(door_failed)?;
+                    eprintln!("ROW the door's pages are {} bytes", db.page_size());
+                    db
+                }
+                None => Db::open(&door_dir).map_err(door_failed)?,
+            },
         };
 
         // The file as it stands before a step is taken, on both, made durable once.

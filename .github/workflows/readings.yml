@@ -44,6 +44,7 @@ jobs:
       - name: Read
         env:
           READING: ${{ inputs.reading }}
+          HW_PAGE: "16384"
           LOADED: ${{ inputs.loaded && '--loaded' || '' }}
         run: cargo run --release -p hardwood-measure -- "$READING" --record $LOADED
       - name: Print the records
