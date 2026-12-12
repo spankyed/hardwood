@@ -96,6 +96,10 @@ pub use load::{LOAD_EXTENT, Load};
 /// Bytes: a key, a value or a tree's name.
 pub type Bytes = Vec<u8>;
 
+/// The key a page written begins at, as its parent will say it: borrowed from the node it was built from where
+/// that has it, so that a child not changed asks the allocator for nothing (W20).
+type Fence<'n> = alloc::borrow::Cow<'n, [u8]>;
+
 /// A key of a page as [`Db::held`] holds it: what its cell holds, and all of it after the page's prefix where it lies
 /// in part elsewhere, read once.
 struct Held<'a> {
@@ -450,8 +454,8 @@ struct Read {
 
 /// Whether two runs of keys, each from its separator to where the next begins, none for the last, have a key in
 /// common: each begins before the other ends.
-fn meets((low, high): (&Bytes, Option<&Bytes>), (from, to): (&Bytes, Option<&Bytes>)) -> bool {
-    let before = |begins: &Bytes, ends: Option<&Bytes>| ends.is_none_or(|ends| begins < ends);
+fn meets((low, high): (&[u8], Option<&[u8]>), (from, to): (&[u8], Option<&[u8]>)) -> bool {
+    let before = |begins: &[u8], ends: Option<&[u8]>| ends.is_none_or(|ends| begins < ends);
     before(low, to) && before(from, high)
 }
 
@@ -2201,7 +2205,9 @@ mod tests {
             .map(|(page, begins)| (Bytes::from(*begins), Under { child: child(page), summary: [0; catalog::SUMMARY] }));
         let parts = parts.iter().map(|(begins, interval)| (Bytes::from(*begins), interval.map(|at| Seq::new(1, at))));
         let read = Read { pages: Vec::new(), interval: None, parts: parts.collect() };
-        Db::<Memory>::kept(written.collect(), &read).iter().map(|(_, under)| under.child.interval.place()).collect()
+        let mut written: Vec<(Bytes, Under)> = written.collect();
+        Db::<Memory>::kept(&mut written, &read);
+        written.iter().map(|(_, under)| under.child.interval.place()).collect()
     }
 
     /// A node others were joined to, written as pages: each takes the newest interval of the parts whose keys it
