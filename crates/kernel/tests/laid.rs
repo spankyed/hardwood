@@ -224,43 +224,47 @@ fn a_reading_store_notes_nothing() {
 }
 
 /// A commit whose pages the system refuses part-way leaves nothing noted of them: the store is told what was laid
-/// once every write of the build has been taken, and of a build stopped before that, nothing.
+/// once every write of the build has been taken, and of a build stopped before that, nothing. The leaves it lays lie
+/// in several runs, a write each, so that a build is stopped with some of them written.
 #[cfg(debug_assertions)]
 #[test]
 fn a_build_stopped_among_its_writes_leaves_no_page_noted() {
-    let (mut stopped, mut among) = (0, 0);
-    for seed in 0..80 {
-        let mut db = made();
-        // Rows put over here and there, twice, so that what the next commit lays lies in several runs.
-        for round in 0..2_u32 {
+    const WIDE: u32 = 3_000;
+    let mut stopped = 0;
+    for seed in 0..40 {
+        let mut db = Db::create(Sim::new(), PAGE as u32, WHICH).expect("an empty file takes a database");
+        db.begin().expect("no write is open");
+        for n in 0..WIDE {
+            db.put(b"t", &key(n), &[1; 60]).expect("a write is open");
+        }
+        db.commit().expect("it is committed");
+        // A row put over in every tenth leaf or so, commit after commit: what each frees is here and there in the
+        // file, and the commit after it lays its leaves there, a run a leaf.
+        let scattered = |db: &mut Db<Sim>, round: u32| {
             db.begin().expect("no write is open");
-            for n in (round..ROWS).step_by(9) {
+            for n in ((round * 37) % 500..WIDE).step_by(500) {
                 db.put(b"t", &key(n), &[round as u8; 60]).expect("a write is open");
             }
+        };
+        for round in 0..4 {
+            scattered(&mut db, round);
             db.commit().expect("it is committed");
         }
         let (noted, held, written) = (db.store().laid_unread(), db.laid_held(), db.runs_written());
-        db.begin().expect("no write is open");
-        for n in (3..ROWS).step_by(5) {
-            db.put(b"t", &key(n), &[7; 60]).expect("a write is open");
-        }
-        // A value in pages of its own beside them: it is placed apart from the leaves, a run of its own.
-        db.put(b"t", &key(1), &[seed as u8; 30_000]).expect("a write is open");
-        db.store_mut().file_mut().refuse(Refusing { seed, write: 2, ..Refusing::default() });
+        scattered(&mut db, 4);
+        db.store_mut().file_mut().refuse(Refusing { seed, write: 4, ..Refusing::default() });
         let committed = db.commit();
         db.store_mut().file_mut().refuse_no_more();
-        if committed.is_ok() {
-            continue;
-        }
-        stopped += 1;
+        let runs = db.runs_written().1 - written.1;
+        assert!(runs >= 5, "seed {seed}: the commit laid its pages in {runs} runs");
         // Stopped before the build's last write was taken: what a build with checks holds at the write, it holds
         // after them all.
-        if db.laid_held() == held {
-            among += u32::from(db.runs_written().1 > written.1);
+        if committed.is_err() && db.laid_held() == held {
+            stopped += 1;
             assert!(db.store().laid_unread() <= noted, "seed {seed}: a page of a build stopped was noted");
         }
     }
-    assert!(stopped >= 10 && among >= 3, "{stopped} commits stopped, {among} among their writes");
+    assert!(stopped >= 10, "{stopped} commits stopped among their writes");
 }
 
 /// What is noted is bounded by the file: a note is a bit of the page's own place in what the store believes, gone
