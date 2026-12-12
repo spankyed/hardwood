@@ -1535,12 +1535,13 @@ And by the function the time is in, whatever called it:
     **Read (2026-12-11, #413 at f0c509f, the writer's; the reading the measurer's).** Written before any code:
     6 or 7 makings in the 480 flushes of the reply appended to where there were 97, and a flush about 1.1 ms
     less. The count: 5 makings, and 13 syncs of the directory in the whole run where master has 198; the 1 MiB
-    segments were each sealed with room unused, so 97 of them held less than 97 MiB. The timing has no figure:
-    read twice, master and W22 by turns, on a machine another session was running tests on (load 9 to 174).
-    By the ratio to LMDB in the same run W22 is ahead all four times of each sitting (4.00 and 4.20 for master,
-    3.77 and 3.25 for W22 in the second), and by the runs not spoiled 4 to 6 ms a flush under master, more than
-    was written. A guess at why, not a reading: a making was also a file made, a directory synced, and the
-    checkpoint it fell beside. Owed: a quiet reading, or the runner's.
+    segments were each sealed with room unused, so 97 of them held less than 97 MiB. Two sittings on a machine
+    another session was running tests on (load 9 to 174) gave the direction and no figure. **Read quiet** at
+    89e9bfc (load 5 to 6), master and W22 by turns: the reply appended to 34.22 and 34.82 ms a flush on master,
+    30.94 and 30.83 with W22, 4.1 of LMDB's to 3.75; the reply as the app writes one 2.54 and 2.50 ms to 2.18
+    and 2.04. 3.6 ms gone where 1.1 was written. **Why it missed**, a guess and not a reading: the 1.2 ms was
+    the making's own samples, the file made and synced; a making is also the directory synced, and each sealed
+    segment brought the journal nearer a checkpoint's due.
   - **W23. The tree built twice a commit: 1.0 ms.** `commit_claimed` builds once counting and once writing.
     Read with W18 in, the counting build given a frame of its own in the copy: 401 of the door's 14,605 samples,
     2.7%, 1.0 ms of a 36.9 ms flush, against 1,135 for the build that writes. It is moves and the allocator: a
