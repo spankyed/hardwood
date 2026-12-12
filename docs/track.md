@@ -581,8 +581,11 @@ them; what it does to the rows made durable, whose journal syncs would share the
 read. It is a piece of the design, with a model first, and not the measurer's to begin.
 
 **Read (2026-12-12, run 48947368865, `scratch/sync-shares-bound10`: the same code with the bound ten times
-larger). The bound cuts it, by what was written: the syncs' time in the reply appended to is 1.1 s where it
-was 67.6, under the 20 s written.**
+larger). The syncs' time in the reply appended to is 1.1 s where it was 67.6, under the 20 s written, and it
+does not say the bound cuts it: the reviewer's finding, which stands. The scratch's bound is ten quarters of
+the file, and the pages that wait are pages of the file, so they never reach it: any bound over the file's
+length is one the pages cannot meet. What was read is the rows with the page bound switched off, and the test
+written could not tell a cost cut from a checkpoint that never falls in the row.**
 
 | Row | Of LMDB's, the bound as it is (48940893046) | The bound ten times larger | The door's syncs in the row | Of the data file |
 | --- | --- | --- | --- | --- |
@@ -601,16 +604,20 @@ the data file left. So the checkpoint's sync of the data file was in all six row
 in 73 s to load the file, and 294 in 2.7 s.
 
 **What this reading does not say, and has to be read before a bound is chosen.** One checkpoint fell in the
-whole run, where ten times fewer than before would be some 17: so the run ended before the larger bound came
-due, and the pages that waited were not given out again. What that costs is the file: its length after the
+whole run, where ten times fewer than before would be some 8 in the reply appended to: what fired was not the
+page bound, and the pages that waited were not given out again. What that costs is the file: its length after the
 replies was not printed (after the load and the steps it is 1.03 GB, and 1.34 GB with the bound as it is,
 shorter and not longer, for a reason not looked for). A bound that is never reached in a row is a checkpoint
 never paid in it, as LMDB with nothing synced never pays one; it is paid after, or in the file's length. So
 this says the time is the checkpoints' and that fewer of them cut it. It does not say what bound is right,
 nor that the door is at 3.4 to 3.7 of LMDB's in a run long enough to meet its bound: the profile's run of 75
-seconds a row, with the bound as it is, read the step at 8.9. The reading owed: each row run until several
-checkpoints have fallen at the bound tried, with the file's length at the end and the time in the syncs,
-which is the cost a bound trades. W16 is the kernel's writer's, with both pieces still before it.
+seconds a row, with the bound as it is, read the step at 8.9. **The reading owed, started 2026-12-12** (runs
+48953495360 and 48953504164, `scratch/bound-2` and `scratch/bound-3`): the bound at half and at three quarters
+of the file, which the pages can meet, the data file's length read after each row, and the checkpoint the row
+put off taken and timed after it. Written before either is read, for the reply appended to with nothing
+synced: at half the file 35 to 45 syncs of the data file and 40 to 65 s in the syncs with the checkpoint after,
+the cost being by what is dirty and so mostly moved; under 34 s says a sync's cost is its own and the bound
+cuts it by the count. At three quarters 24 to 30 syncs and 35 to 65 s. W16 is the kernel's writer's, with both pieces still before it.
 
 **The step is not syncs:** 1.85 to 1.98 of LMDB's with one sync in the row. Sampled on a desk at a tenth of
 the shape it is a third checkpoints, which the whole shape does not pay; what is left there is `pwrite` 7.5%,
