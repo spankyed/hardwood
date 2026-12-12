@@ -2026,10 +2026,12 @@ impl<S: System> Hold<S> {
     ///
     /// If `least` is zero.
     pub fn give_back(&mut self, least: u64) -> Result<u64, Error> {
-        Ok(self.give_back_if(true, least)?.unwrap_or(0))
+        Ok(self.give_back_if(true, least, true)?.unwrap_or(0))
     }
 
-    fn give_back_if(&mut self, wait: bool, least: u64) -> Result<Option<u64>, Error> {
+    // SCRATCH (W16 churn), never to merge: `cut_tail` false leaves the free tail the file has, for the writer to take
+    // without growing the file while a checkpoint's sync is in flight.
+    fn give_back_if(&mut self, wait: bool, least: u64, cut_tail: bool) -> Result<Option<u64>, Error> {
         assert!(least > 0, "an extent has a page");
         let leased = self.locked_if(wait, |hold| {
             hold.ready()?;
@@ -2044,6 +2046,7 @@ impl<S: System> Hold<S> {
             // by ahead of being asked, and goes with them. They are above all that is leased, which is held out of what
             // is free and given out past, so the file is cut no lower than what is leased.
             if let Some(&(to, _)) = free.last().filter(|(first, pages)| first + pages == end)
+                && cut_tail
                 && end - to >= least
                 && to < file
                 && hold.tree.store_mut().cut(to).is_ok()
@@ -2317,7 +2320,7 @@ impl<S: System> Hold<S> {
         }
         // The checkpoint is published whatever this does, and what it could not give back is free still: what the system
         // refuses is no error, and a session found ended is.
-        match self.give_back_if(wait, GIVES_BACK) {
+        match self.give_back_if(wait, GIVES_BACK, false) {
             Err(ended @ (Error::Poisoned | Error::Expired)) => Err(ended),
             _ => Ok(Some(seq)),
         }

@@ -832,7 +832,10 @@ impl<F: File> Store<F> {
         self.length = Some(was);
         let mut room = self.room.max(was / self.page_size() as u64);
         if end > room {
-            room = end.div_ceil(GROWS_BY) * GROWS_BY;
+            // SCRATCH (W16 churn), never to merge: grown by a sixty-fourth of the file at least, so its growth takes a
+            // handful of grows and not hundreds.
+            let by = GROWS_BY.max(was / self.page_size() as u64 / 64);
+            room = (end + by).div_ceil(GROWS_BY) * GROWS_BY;
             let len = room * self.page_size() as u64;
             // Not known while the file is grown: a grow refused, or one that panics once the system has grown the
             // file, leaves the file as long as the system left it.
