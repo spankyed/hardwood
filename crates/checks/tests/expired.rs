@@ -36,6 +36,7 @@ impl Watcher for Sets {
 
 /// An attached process, expired by another's recovery, is refused a read and a kept read, and neither sets a word of
 /// the session nor reads a page, its first block of slots full so that a read begun would add it to the membership.
+// holds: poison.expired-sets-nothing
 #[test]
 fn a_process_expired_by_a_recovery_sets_nothing_of_the_session_as_its_read_is_refused() {
     let machine = Machine::new();
