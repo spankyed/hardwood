@@ -428,7 +428,20 @@ fn a_leaf_read_and_then_changed_is_walked_once_to_be_loaded() {
     let (loaded, walks) = (db.leaf_walks().0 - was.0, db.leaf_walks().1 - was.1);
     assert!(loaded >= 40, "{loaded} leaves loaded");
     assert_eq!(walks, loaded, "{walks} walks of {loaded} leaves read and then loaded");
-    // Put with no read before: the load holds the leaf to what a read would, a second walk.
+    // Put with no read before, into leaves this store laid: the structure of what it laid is held as it is read back
+    // (W26), so the load walks each once all the same.
+    let was = db.leaf_walks();
+    db.begin().expect("no write is open");
+    for n in (5..ROWS).step_by(20) {
+        db.put(b"t", &row(n), &[5; 40]).expect("a write is open");
+    }
+    db.commit().expect("it is committed");
+    let (loaded, walks) = (db.leaf_walks().0 - was.0, db.leaf_walks().1 - was.1);
+    assert!(loaded >= 40, "{loaded} leaves loaded");
+    assert_eq!(walks, loaded, "{walks} walks of {loaded} leaves the store laid, loaded unread");
+    // Put with no read before, by a store that laid none of them, as one that opens the file: the load holds the
+    // leaf to what a read would, a second walk.
+    db.store().forget();
     let was = db.leaf_walks();
     db.begin().expect("no write is open");
     for n in (10..ROWS).step_by(20) {

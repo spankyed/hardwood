@@ -67,6 +67,41 @@ fn a_page_is_held_to_its_structure_once_however_many_keys_are_looked_for_in_it()
     assert_eq!(fourth, third);
 }
 
+/// A page a store laid and wrote is not held to its structure again by that store (W26): the file is read and
+/// summed, and where the sum and the stamp are those of the bytes it laid, the pass over every cell is spared.
+#[test]
+fn a_store_holds_no_page_it_laid_to_its_structure_again() {
+    let machine = Machine::new();
+    let mut writer = Hold::make(machine.process(), PAGE, WHICH, LEAST, 1).expect("it is made");
+    writer
+        .transact(|db| {
+            for n in 0..ROWS {
+                db.put(b"t", &key(n), &[1; 40])?;
+            }
+            Ok(())
+        })
+        .expect("it is committed");
+    let (held, read, spared) = {
+        let store = writer.tree().store();
+        (store.structures_held(), store.pages_read(), store.structures_spared())
+    };
+    for n in 0..ROWS {
+        assert_eq!(writer.tree().get(At::Newest, b"t", &key(n)), Ok(Some(vec![1; 40])), "row {n}");
+    }
+    let store = writer.tree().store();
+    // Every page of the tree is copied out of the file and summed, as a page nothing is believed of is.
+    let pages = store.pages_read() - read;
+    assert!((20..=60).contains(&pages), "{pages} pages read for {ROWS} keys");
+    assert_eq!(store.structures_held(), held, "a page the store laid was held to its structure again");
+    assert_eq!(store.structures_spared() - spared, pages, "each page read was spared the pass once");
+    // Another process reads the same pages and holds each to its structure: nothing is noted of what it did not lay.
+    let mut reader = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
+    let before = reader.tree().store().structures_held();
+    let (after, _) = looked(&mut reader, 1);
+    assert!((20..=60).contains(&(after - before)), "{} pages held by a store that laid none", after - before);
+    assert_eq!(reader.tree().store().structures_spared(), 0, "a store that laid nothing was spared a pass");
+}
+
 /// A snapshot's begin reads the catalog's root where it lies (R5): the page is held to its structure by the begin,
 /// once for as long as the store believes it, and not turned into rows at each. And a snapshot searches the catalog
 /// once for each name it reads under, not once a read (R6): a name that is not there is found not to be once, too.

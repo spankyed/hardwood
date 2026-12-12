@@ -1741,6 +1741,34 @@ And by the function the time is in, whatever called it:
     flush, with it 31.30, 30.14, 29.83 and 29.89; 1.0 ms at the mean where 0.8 was written, and the reply as
     the app writes one 2.10 ms to 2.00. Mutants, three, each failing four of `account` in the kernel's `all`:
     the pages kept not sorted, no page kept, every page kept.
+  - **W26. A store holds what it laid to its structure again.** Found by a sample of master with W25 (a desk, a
+    tenth of the shape, the reply appended to): of the door's 8,838 samples that are not a sync, 1,335 are under
+    `Tx::get > believed` on leaves the commit before wrote: the copy out of the file 367, its sum 338, and
+    `believe_leaf` 630, the pass over every cell that holds a page to its structure. The writer had summed those
+    bytes and laid them itself. **Built (2026-12-12, by the measurer; ruled in by the kernel's writer, the pass
+    alone, with its conditions):** as a build's pages are written the store notes, of each leaf and branch laid,
+    the checksum and the stamp it carries, in a bit beside what it believes of the page; nothing is believed by
+    it, the file is read and summed as before, and where the page carries both the pass is spared. A build with
+    checks makes the pass at the write. What is given up, and the case that says so, are in design.md (Header)
+    and `crates/checks/tests/laid.rs`: 600 leaves and branches forged beneath the store to their checksum and
+    stamp, read every way without a panic.
+    Written before the change: a get after a commit holds no structure again, where it held each page read, and
+    0.9 ms a flush less of the reply appended to on a desk, `believe_leaf`'s 390 of 12,609 samples. The count
+    test (`held.rs`) failed first at 26 pages held. **Read: none held, 26 spared.** In `counted.rs` a put holds 0
+    pages where it held 1, a reply flush 0 where 2, a flush that folds 0 where 4; asks in release as they were.
+    **Read for time**, by turns with master, three each, load 7 to 14: master 29.34, 32.07 and 30.38 ms a flush,
+    with it 28.57, 28.30 and 27.71: **2.4 ms less at the mean where 0.9 was written.** Missed by 2.7 times, and
+    why: the figure was the pass under a get alone. A leaf loaded to be changed and not read first is walked
+    twice, the second to hold it (W19), and is walked once now (`left.rs`), and a branch's pass is spared as a
+    leaf's is; neither was in the 390. The load was not quiet, so 2.4 is no closer than a millisecond. The
+    reply as the app writes one: 2.02 to 1.98 ms, nothing.
+    Mutants, ten, nine failing a case: a note matched without the stamp; without the sum; a note set from a
+    read; a build with checks that skips the pass at the write; a laid page believed before the file is summed;
+    a reading store noting what it is told (it survived until a case was written for it); a page written again
+    keeping its note; a value's page noted as a leaf is; the store told before the writes and not after. **One
+    survives: the store told before the writes as well as after.** A write forgets what is believed of its
+    pages, so a note set early is gone when the page is written, and one set on a page never written matches
+    nothing in the file. Left: the sum and the copy, 705 samples, the owner's to decide (plan.md, Owed).
   Those five written are 8.6 ms of 33.5: 24.9 ms, 3.0 of LMDB's, with the 11.7 not yet gone into.
 - **W16. A row that asks for no sync pays for a checkpoint's three syncs.** 14.8% of the door's time in the
   unsynced reply is under `Hold::checkpoint_if`: the data file synced (8.8%), and two syncs of the journal, one

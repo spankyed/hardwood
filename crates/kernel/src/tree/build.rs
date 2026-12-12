@@ -94,10 +94,18 @@ impl<F: File> Db<F> {
         }
     }
 
+    /// Keep a leaf or a branch the build laid, as [`Db::out`] keeps a page, and that it is one.
+    fn out_node(&mut self, page: PageNumber, bytes: Vec<u8>) {
+        if !self.plan.counting {
+            self.plan.laid.push(page.get());
+        }
+        self.out(page, bytes);
+    }
+
     /// Write the pages a build laid out: each run of them, one after another in the file, in one call, so that the
     /// system is asked once a run and not once a page. A build that checks itself may be asked to write a page at a
     /// time instead ([`Db::write_by_page`]), for a check that the file comes to the same bytes.
-    pub(super) fn put_out(&mut self, pages: BTreeMap<u64, Vec<u8>>) -> Result<(), Error> {
+    pub(super) fn put_out(&mut self, pages: BTreeMap<u64, Vec<u8>>, laid: &[u64]) -> Result<(), Error> {
         #[cfg(debug_assertions)]
         {
             let breaks = pages.keys().zip(pages.keys().skip(1)).filter(|(at, next)| *at + 1 != **next).count();
@@ -111,6 +119,17 @@ impl<F: File> Db<F> {
             }
             return Ok(());
         }
+        // What the store is told of each leaf and branch laid, once all are written: the checksum and the stamp it
+        // carries (W26). A write refused leaves nothing told.
+        let told: Vec<(u64, [u8; page::Header::BYTES])> = laid
+            .iter()
+            .filter_map(|number| {
+                let bytes = pages.get(number)?;
+                Some((*number, bytes.get(..page::Header::BYTES)?.try_into().ok()?))
+            })
+            .collect();
+        #[cfg(debug_assertions)]
+        let checked: Vec<Vec<u8>> = laid.iter().filter_map(|number| pages.get(number).cloned()).collect();
         let mut pages = pages;
         while let Some((first, bytes)) = pages.pop_first() {
             // The pages that follow it in the file with none between.
@@ -130,6 +149,17 @@ impl<F: File> Db<F> {
                 buffer.extend_from_slice(&bytes);
             }
             own(&mut self.store)?.write_pages(at, &buffer)?;
+        }
+        // A build with checks holds each to its structure here, as a read would and refusing as it would: the store
+        // is spared that pass when it reads the page back, so the layout is held to the reading at the write.
+        #[cfg(debug_assertions)]
+        for bytes in &checked {
+            self.hold_laid(bytes)?;
+        }
+        for (number, header) in told {
+            if let Some(page) = PageNumber::new(number) {
+                self.store.laid(page, &header);
+            }
         }
         Ok(())
     }
@@ -585,7 +615,7 @@ impl<F: File> Db<F> {
                 self.plan.nodes += 1;
                 self.plan.laid_out += 1;
             }
-            self.out(number, page);
+            self.out_node(number, page);
             let child = Child { page: number, checksum, stamp: seq, interval: seq, count, hash: hash.to_le_bytes() };
             let child = Under { child, summary: summary.bytes(layout) };
             written.push((separator, child));
@@ -717,7 +747,7 @@ impl<F: File> Db<F> {
             self.plan.nodes += 1;
             self.plan.laid_out += 1;
         }
-        self.out(number, page);
+        self.out_node(number, page);
         let count = buffer.len() as u64;
         let child = Child { page: number, checksum, stamp: seq, interval: seq, count, hash: hash.to_le_bytes() };
         into.push((Fence::Borrowed(fence), Under { child, summary: summary.bytes(layout) }));
@@ -789,7 +819,7 @@ impl<F: File> Db<F> {
                 self.plan.nodes += 1;
                 self.plan.laid_out += 1;
             }
-            self.out(number, page);
+            self.out_node(number, page);
             let child = Child { page: number, checksum, stamp: seq, interval: seq, count, hash: hash.to_le_bytes() };
             written.push((entries[from].0.clone(), Under { child, summary: summary.bytes(layout) }));
         }
@@ -1266,7 +1296,8 @@ impl<F: File> Db<F> {
             // rarely, so the run is cut in two only then.
             if self.plan.pages.contains_key(&over.page.get()) {
                 let pages = core::mem::take(&mut self.plan.pages);
-                self.put_out(pages)?;
+                let laid = core::mem::take(&mut self.plan.laid);
+                self.put_out(pages, &laid)?;
             }
             let Node::Branch(entries, _) = self.load(&over, level)? else { break };
             if entries.len() != 1 {
@@ -1469,7 +1500,7 @@ impl<F: File> Db<F> {
                 // A page of the chain may join two of the commit's runs, and take a call away.
                 self.chain_written.3 += runs_of(pages.keys()).saturating_sub(its);
             }
-            self.put_out(pages)?;
+            self.put_out(pages, &plan.laid)?;
             self.space_written(said);
             Ok(spill)
         });

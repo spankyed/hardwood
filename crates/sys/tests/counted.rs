@@ -633,7 +633,8 @@ fn a_large_value_put_whole_is_written_to_the_journal_and_to_the_data_file() {
     }
     // The work of a put, held as it is today: what the pieces that follow bring down.
     for (round, (as_rows, copied, held, allocations, allocated)) in work.iter().copied().enumerate() {
-        assert_eq!((as_rows, copied, held), (1, 3, 1), "put {round}: {work:?}");
+        // No page is held to its structure: what the put reads, the store laid (W26). One was.
+        assert_eq!((as_rows, copied, held), (1, 3, 0), "put {round}: {work:?}");
         // A build with checks asks about twice as often, for its checks.
         let (asks, bytes) =
             if cfg!(debug_assertions) { (590..=690, 460_000..=520_000) } else { (125..=175, 240_000..=290_000) };
@@ -670,8 +671,8 @@ fn a_commit_that_writes_every_leaf_asks_the_allocator_for_no_copy_of_a_leaf_s_se
             .expect("it is committed");
         each.push(asks().0 - was.0);
     }
-    // A build with checks asks seven times as often, for its checks.
-    let often = if cfg!(debug_assertions) { 25_660..=25_740 } else { 3_605..=3_650 };
+    // A build with checks asks seven times as often, for its checks, the pass over each page laid among them (W26).
+    let often = if cfg!(debug_assertions) { 25_730..=25_800 } else { 3_605..=3_650 };
     assert!(each.iter().all(|asks| often.contains(asks)), "{each:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -798,18 +799,19 @@ fn a_reply_flush_as_the_app_writes_it_asks_for_twelve_times_what_it_writes() {
         let checked = cfg!(debug_assertions);
         let (often, bytes) = match (folds, checked) {
             (false, false) => (250..=296, 290_000..=365_000),
-            (false, true) => (1_850..=2_650, 720_000..=860_000),
+            (false, true) => (1_850..=2_650, 760_000..=890_000),
             (true, false) => (2_150..=2_330, 720_000..=770_000),
-            (true, true) => (5_700..=5_950, 1_480_000..=1_560_000),
+            (true, true) => (5_700..=5_950, 1_540_000..=1_610_000),
         };
         if folds {
             assert!((15..=16).contains(&pages), "flush {flush}: {each:#?}");
             assert_eq!(journal, text + 5_003, "flush {flush}: {each:#?}");
-            assert_eq!((as_rows, copied, held), (7, 12, 4), "flush {flush}: {each:#?}");
+            assert_eq!((as_rows, copied, held), (7, 12, 0), "flush {flush}: {each:#?}");
         } else {
             assert_eq!(pages, 10, "flush {flush}: {each:#?}");
             assert_eq!(journal, 300, "flush {flush}: {each:#?}");
-            assert_eq!((as_rows, copied, held), (5, 9, 2), "flush {flush}: {each:#?}");
+            // None held to its structure, the store having laid what the flush reads (W26): two were.
+            assert_eq!((as_rows, copied, held), (5, 9, 0), "flush {flush}: {each:#?}");
         }
         assert!(often.contains(&asks), "flush {flush}: {asks} asks: {each:#?}");
         assert!(bytes.contains(&asked), "flush {flush}: {asked} bytes asked: {each:#?}");

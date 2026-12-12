@@ -16,6 +16,13 @@
 //! time. What a parent says of a child, its checksum and its stamp, is held against the child's header on every read
 //! that gives them: that is what tells a page left at its earlier content, whose own checksum is right.
 //!
+//! **What a store laid it does not hold to its structure again.** The pass over a page's every cell, made once for
+//! as long as the page is believed, is spared for a leaf or a branch this store's own build laid and wrote
+//! ([`Store::laid`], W26). The store notes the checksum and the stamp of the bytes laid, believes nothing of the page
+//! by it, and reads and sums the file as for any page: where the page carries both, the bytes are, up to the sum,
+//! the ones laid, which were well formed. What is given up is a page forged beneath the store to that checksum and
+//! that stamp: it is believed well formed by the store that laid the page it replaced. A reading store notes nothing.
+//!
 //! **A page kept is not the file.** The bytes a reader kept for a number may be an earlier page's. One that is not
 //! the child its parent has is therefore no damage: it is read from the file again. Only a page fresh from the file
 //! that is not whole, or is not the child, is damage.
@@ -140,8 +147,11 @@ const NOTHING: Belief = (0, Seq::NONE);
 /// How many pages' beliefs are made at once, the first time one of them is summed.
 const RUN: usize = 64;
 
-/// A run of pages: what is believed of each, and a bit for each whose structure was held as it is believed.
-type Run = ([Belief; RUN], u64);
+/// A run of pages: what is believed of each, a bit for each whose structure was held as it is believed, and a bit
+/// for each that this store laid and has not summed from the file since (W26). Of such a page the first is not
+/// yet a belief: it is the checksum and the stamp of the bytes the store laid, which were well formed, and nothing
+/// is believed of the page until the file is summed.
+type Run = ([Belief; RUN], u64, u64);
 
 /// How many pages the file grows by when it has no room.
 pub const GROWS_BY: u64 = 64;
@@ -380,6 +390,8 @@ pub struct Store<F: File> {
     bytes: AtomicU64,
     /// How many pages have been held to their structure: a read that found it held already is not one.
     held: AtomicU64,
+    /// How many pages it laid were spared that pass when they were read back.
+    spared: AtomicU64,
     /// Whether the store is kept quiet: [`Store::quiet`].
     #[cfg(debug_assertions)]
     quiet: Arc<AtomicBool>,
@@ -515,6 +527,7 @@ impl<F: File> Store<F> {
             read: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             held: AtomicU64::new(0),
+            spared: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             quiet: Arc::new(AtomicBool::new(false)),
         }
@@ -606,7 +619,11 @@ impl<F: File> Store<F> {
     fn belief(&self, number: u64) -> Belief {
         let believed = self.believed.borrow();
         let run = believed.get(number as usize / RUN).and_then(Option::as_ref);
-        run.map_or(NOTHING, |run| run.0[number as usize % RUN])
+        // Of a page laid and not yet summed from the file, nothing is believed.
+        run.map_or(NOTHING, |run| {
+            let nth = number as usize % RUN;
+            if run.2 & (1 << nth) == 0 { run.0[nth] } else { NOTHING }
+        })
     }
 
     fn believe(&self, number: u64, belief: Belief) {
@@ -620,11 +637,50 @@ impl<F: File> Store<F> {
         }
         // What was held of its structure was held of the bytes believed before, and goes with them. A page summed
         // again that carries what it carried is believed as it was: a commit's root is, at every snapshot's begin.
-        let run = believed[at].get_or_insert_with(|| Box::new(([NOTHING; RUN], 0)));
-        if run.0[number as usize % RUN] != belief {
-            run.0[number as usize % RUN] = belief;
-            run.1 &= !(1 << (number as usize % RUN));
+        let run = believed[at].get_or_insert_with(|| Box::new(([NOTHING; RUN], 0, 0)));
+        let (nth, bit) = (number as usize % RUN, 1 << (number as usize % RUN));
+        if run.2 & bit != 0 {
+            // What this store laid here, summed from the file now. Where the file carries the checksum and the stamp
+            // of the bytes laid, they are, up to the sum, those bytes, which were well formed: the page is believed
+            // with its structure held, and the pass is spared. Anything else is believed as any page summed is.
+            run.2 &= !bit;
+            if belief != NOTHING && run.0[nth] == belief {
+                run.1 |= bit;
+                self.spared.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            run.0[nth] = NOTHING;
         }
+        if run.0[nth] != belief {
+            run.0[nth] = belief;
+            run.1 &= !bit;
+        }
+    }
+
+    /// Note of a page this store has just written that its bytes, which it laid, are well formed: a leaf or a
+    /// branch, by the checksum and the stamp it carries. Nothing is believed of the page by it, and a reading store
+    /// notes nothing.
+    fn lay(&self, number: u64, laid: Belief) {
+        if self.reading || laid == NOTHING {
+            return;
+        }
+        let mut believed = self.believed.borrow_mut();
+        let at = number as usize / RUN;
+        if believed.len() <= at {
+            believed.resize_with(at + 1, || None);
+        }
+        let run = believed[at].get_or_insert_with(|| Box::new(([NOTHING; RUN], 0, 0)));
+        let (nth, bit) = (number as usize % RUN, 1 << (number as usize % RUN));
+        run.0[nth] = laid;
+        run.1 &= !bit;
+        run.2 |= bit;
+    }
+
+    /// How many pages this store laid and has not read back since: no more than the file has pages, a note being a
+    /// bit of the page's own place in what is believed, and gone when the page is read, written again, or forgotten.
+    #[must_use]
+    pub fn laid_unread(&self) -> u64 {
+        self.believed.borrow().iter().flatten().map(|run| u64::from(run.2.count_ones())).sum()
     }
 
     /// Whether the page is believed as `expected`: summed whole, by this store, when it carried that checksum and
@@ -644,7 +700,7 @@ impl<F: File> Store<F> {
         let run = believed.get(number as usize / RUN).and_then(Option::as_ref);
         run.is_some_and(|run| {
             let nth = number as usize % RUN;
-            run.0[nth] == expected && run.1 & (1 << nth) != 0
+            run.0[nth] == expected && run.1 & (1 << nth) != 0 && run.2 & (1 << nth) == 0
         })
     }
 
@@ -655,7 +711,7 @@ impl<F: File> Store<F> {
         let mut believed = self.believed.borrow_mut();
         if let Some(run) = believed.get_mut(number as usize / RUN).and_then(Option::as_mut) {
             let nth = number as usize % RUN;
-            if run.0[nth] == expected {
+            if run.0[nth] == expected && run.2 & (1 << nth) == 0 {
                 run.1 |= 1 << nth;
                 self.held.fetch_add(1, Ordering::Relaxed);
             }
@@ -792,6 +848,12 @@ impl<F: File> Store<F> {
     #[must_use]
     pub fn structures_held(&self) -> u64 {
         self.held.load(Ordering::Relaxed)
+    }
+
+    /// How many pages this store laid were spared the pass over their structure when they were read back (W26).
+    #[must_use]
+    pub fn structures_spared(&self) -> u64 {
+        self.spared.load(Ordering::Relaxed)
     }
 
     /// Give out `pages` pages one after another, and say which is the first. Nothing is written.
@@ -968,6 +1030,18 @@ impl<F: File> Store<F> {
         (first.get()..first.get() + pages).for_each(|page| self.believe(page, NOTHING));
         self.file.write(at, bytes)?;
         Ok(())
+    }
+
+    /// Note of a leaf or a branch this store's own build laid, and has just written, that its bytes are well formed
+    /// (W26): `header` is the header of the page as it was written. The page is read from the file and summed when it is read back,
+    /// as any page written is: where it then carries the checksum and the stamp noted, the pass that holds a page to
+    /// its structure is spared, the bytes being, up to the sum, the ones laid. It is for a build's own leaves and
+    /// branches and nothing else: a page written any other way is held to its structure when it is read. A reading
+    /// store notes nothing.
+    pub fn laid(&self, page: PageNumber, header: &[u8; page::Header::BYTES]) {
+        let Ok(read) = page::Header::read(header) else { return };
+        let carried = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        self.lay(page.get(), (carried, read.stamp));
     }
 
     /// Write bytes that lie in pages of their own, from `first` on: a big value, or the rest of a long key. What

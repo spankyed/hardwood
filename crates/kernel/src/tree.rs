@@ -964,6 +964,9 @@ pub struct Db<F: File> {
     /// taken out to be built from: found from as the write's own note is (W6). It is kept until the next write begins,
     /// since a commit refused and made again keeps in memory the catalog it loaded, and loads it no more.
     noted_building: Noted,
+    /// How many pages its builds laid were held to their structure as they were written: [`Db::laid_held`].
+    #[cfg(debug_assertions)]
+    laid_held: u64,
     /// How many pages its builds have written, and in how many runs: [`Db::runs_written`].
     #[cfg(debug_assertions)]
     runs_written: (u64, u64),
@@ -1061,6 +1064,9 @@ struct Plan {
     /// The pages laid out, by where each was placed, to be written once the build is done: a run of them one after
     /// another in one call ([`Db::put_out`]).
     pages: BTreeMap<u64, Vec<u8>>,
+    /// Which of them are leaves and branches the build laid: what the store is told is well formed as it is written
+    /// (W26). The rest are bytes of values and of keys, and heads.
+    laid: Vec<u64>,
     /// The rests of long keys it keeps where they lie, by their first page: what the commit carries on of a leaf
     /// it read, as it carries on a value left where it lies.
     rests: BTreeMap<u64, Spill>,
@@ -1399,6 +1405,8 @@ impl<F: File> Db<F> {
             #[cfg(debug_assertions)]
             runs_written: (0, 0),
             #[cfg(debug_assertions)]
+            laid_held: 0,
+            #[cfg(debug_assertions)]
             chain_rounds: (0, 0),
             #[cfg(debug_assertions)]
             left_read: (0, 0),
@@ -1465,6 +1473,16 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn runs_written(&self) -> (u64, u64) {
         self.runs_written
+    }
+
+    /// How many leaves and branches its builds laid were held to their structure as they were written, since it was
+    /// made or opened: every one a build with checks writes, the store that laid them being spared the pass when it
+    /// reads them back (W26).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn laid_held(&self) -> u64 {
+        self.laid_held
     }
 
     /// How many pages finding what its commits stop using has read again, since it was made or opened: of those the
