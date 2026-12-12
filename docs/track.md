@@ -1348,6 +1348,34 @@ And by the function the time is in, whatever called it:
   which keeps it laid, so the walk can be made once a leaf and where the lowest cell begins kept beside it.
   **Written before it is built:** `Leaf::lies` from 12% of the door's time in this row to under 1%; a flush of
   the reply appended to 62 ms to under 56, at this shape, with nothing else changed.
+  **Built (2026-12-11, by the measurer, the owner having given it the write path's pieces that day).**
+  `Leaf::low` reads where the lowest cell begins from the last cell's slot, `Leaf::room_held` and
+  `Changing::held` use it and look at no cell, and `laid.rs` calls them where it called `Leaf::room` and
+  `Changing::new`. A leaf is held laid by the one look made when it is read (`read.rs`), and a build with checks
+  makes the look still at every change, as an assertion. Read, the same copy and shape, loaded (load 22 to 41
+  on 10 cores, where the reading before was at 7):
+
+  | | Before | Written | Read |
+  | --- | --- | --- | --- |
+  | `Leaf::lies`, samples of the door's | 2,850 (12%) | Under 1% | 251 (1.1%): the look at read, which stays |
+  | A flush of the reply appended to | 62.3 ms, 6.0 of LMDB's | Under 56 ms | 59.5 ms, 5.7 of LMDB's, loaded |
+
+  **Read again quiet** (load 3 to 14 on 10 cores), master and this piece in the one sitting, each twice, 480
+  flushes a reading, the copy printing a line a commit in both:
+
+  | A flush, quiet | Master | With W15 |
+  | --- | --- | --- |
+  | The reply appended to | 55.2 and 54.1 ms, 6.3 and 6.6 of LMDB's | 49.5 and 49.7 ms, 6.0 and 5.8 |
+  | The reply as the app writes one | 3.64 and 3.47 ms, 7.1 and 7.1 | 3.13 and 3.27 ms, 6.5 and 6.5 |
+
+  So the piece takes 5 ms of a flush, 9%, where 12% was written, and the figure written is met: under 56 ms.
+  The 62.3 ms it was written against was that sitting's; master reads 55 in this one, which is why the piece is
+  held to master beside it and not to that. The part of the 12% not found is `Leaf::lies` under the look at read,
+  which stays, 1.1%, and what is left is inside what two readings differ by.
+  Mutants, four, each caught in both builds by
+  `a_leaf_changed_where_it_lies_is_the_writer_s_bytes_for_its_cells`, which takes every other seed's leaf through
+  `Changing::held` and holds its room and its count to what the look gives: the first cell's slot for the last's,
+  an empty leaf's low as nothing, `room_held` without the slots, `held` taking the end of the page.
 - **W16. A row that asks for no sync pays for a checkpoint's three syncs.** 14.8% of the door's time in the
   unsynced reply is under `Hold::checkpoint_if`: the data file synced (8.8%), and two syncs of the journal, one
   by `Hold::synced` (4.0%) and one by `Journal::sync` under the sync lock (1.9%). The door syncs at a checkpoint
