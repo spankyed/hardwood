@@ -16,6 +16,13 @@
 //! time. What a parent says of a child, its checksum and its stamp, is held against the child's header on every read
 //! that gives them: that is what tells a page left at its earlier content, whose own checksum is right.
 //!
+//! **What a store laid it does not hold to its structure again.** The pass over a page's every cell, made once for
+//! as long as the page is believed, is spared for a leaf or a branch this store's own build laid and wrote
+//! ([`Store::laid`], W26). The store notes the checksum and the stamp of the bytes laid, believes nothing of the page
+//! by it, and reads and sums the file as for any page: where the page carries both, the bytes are, up to the sum,
+//! the ones laid, which were well formed. What is given up is a page forged beneath the store to that checksum and
+//! that stamp: it is believed well formed by the store that laid the page it replaced. A reading store notes nothing.
+//!
 //! **A page kept is not the file.** The bytes a reader kept for a number may be an earlier page's. One that is not
 //! the child its parent has is therefore no damage: it is read from the file again. Only a page fresh from the file
 //! that is not whole, or is not the child, is damage.

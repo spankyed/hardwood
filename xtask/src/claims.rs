@@ -403,6 +403,16 @@ const CLAIMS: &[Claim] = &[
          while it is believed.",
         &[by(5, Model), by(5, Sim)],
     ),
+    // W26 (track.md): what a store that writes a tree is spared, and what that gives up, said by its failing input.
+    claim(
+        "store.spares-the-structure-of-what-it-laid",
+        "A store is spared the pass that holds a page to its structure only for a leaf or a branch its own build laid, \
+         and only where the file, read and summed, carries the checksum and the stamp of the bytes laid: a page of \
+         another stamp or another checksum, one not whole, one written any other way, and any page in a store that \
+         did not lay it, is held as any page read is. A laid page rewritten beneath the store by bytes forged to that \
+         checksum and that stamp is believed well formed, and no read of it panics.",
+        &[by(5, Sim)],
+    ),
     claim(
         "reader.damage-refuses-what-reaches-it",
         "A page that fails its sum refuses the reads that reach it and no others: a live reader is answered the \

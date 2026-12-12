@@ -55,8 +55,6 @@ mod in_place;
 mod joined;
 #[path = "journal.rs"]
 mod journal;
-#[path = "laid.rs"]
-mod laid;
 #[path = "large.rs"]
 mod large;
 #[path = "leases.rs"]

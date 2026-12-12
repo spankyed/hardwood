@@ -33,6 +33,8 @@ mod hashes;
 mod journal;
 #[path = "kernel.rs"]
 mod kernel;
+#[path = "laid.rs"]
+mod laid;
 #[path = "leases.rs"]
 mod leases;
 #[path = "links.rs"]

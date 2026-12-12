@@ -1097,6 +1097,19 @@ What a stage left for a later one on purpose, each with the stage whose gate it 
       commit's epoch is durable, if that epoch is later. Removed, the model finds the number never answered; with the
       durable condition removed, a kept number is answered lost. `a_number_of_a_history_lost_whole_is_lost_once_the_next_epoch_s_commit_is_durable`
       holds it in the kernel.
+- **A page a store wrote is read from the file and summed before that store believes it (W26's second part).**
+  W26 spared the laying store the pass over a page's structure and nothing else. Left, measured on a desk in the
+  reply appended to: the copy out of the file and the sum of each leaf the commit before wrote, 705 samples of
+  8,838 that are not a sync, 8%. Sparing them means the store believes a page as written, its bytes kept for the
+  read, and no longer that *it is the file that is believed, not what was meant* (`Store::write`): a write that
+  the system took and did not store as given would then be read as given until the file is opened again. The
+  owner's to decide; nothing is built toward it.
+- **A build with checks asserts on content a file can be forged to.** Found by W26's forged page (2026-12-12): a
+  write into a leaf whose bytes were changed in the file and brought back to its checksum, well formed or not,
+  stops at `a leaf's hash is moved by its changes to what its rows hash to` (`tree/build.rs`), in a store that
+  laid the page and in one that did not, so it is older than W26. A build without checks answers. Open: whether
+  that assertion becomes a refusal. `crates/checks/tests/laid.rs` writes into the forged page only in a build
+  without checks, and says why.
 - **A feed reads the whole journal after its cursor each time.** `changes` takes no limit and gives each commit's
   ranges, not its rows, and reads the journal from its head every time it is asked: a consumer taking 500 at a
   time reads all that follows its cursor for each batch. Stage 5, where what a watch and a feed cost is read.

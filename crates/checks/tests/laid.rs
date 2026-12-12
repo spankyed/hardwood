@@ -107,6 +107,7 @@ fn read_every_way(db: &mut Db<Sim>) -> u32 {
 /// four more chosen to bring the sum back. The store believes it well formed. Every read of it, and a write into it,
 /// answers something and does not panic; and a store that did not lay the page, given the same file, holds it to its
 /// structure as before.
+// holds: store.spares-the-structure-of-what-it-laid
 #[test]
 fn a_laid_page_forged_to_its_checksum_and_stamp_is_read_without_a_panic() {
     let pages = nodes(&made());
@@ -165,6 +166,7 @@ fn a_laid_page_forged_to_its_checksum_and_stamp_is_read_without_a_panic() {
 /// another stamp with that checksum, or another checksum with that stamp, is not the page laid, and is held to its
 /// structure as any page read is. And nothing is believed of a laid page until the file is summed: one that is not
 /// whole in the file is damage to the store that laid it too.
+// holds: store.spares-the-structure-of-what-it-laid
 #[test]
 fn a_page_in_the_file_that_is_not_the_one_laid_by_its_sum_or_its_stamp_is_not_spared() {
     let leaf = |db: &Db<Sim>| nodes(db).into_iter().find(|(_, kind)| *kind == Kind::Leaf).expect("it has a leaf").0;
