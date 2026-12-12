@@ -592,7 +592,7 @@ fn a_large_value_put_whole_is_written_to_the_journal_and_to_the_data_file() {
         assert_eq!((as_rows, copied, held), (1, 3, 1), "put {round}: {work:?}");
         // A build with checks asks about twice as often, for its checks.
         let (asks, bytes) =
-            if cfg!(debug_assertions) { (780..=920, 500_000..=620_000) } else { (350..=430, 300_000..=420_000) };
+            if cfg!(debug_assertions) { (780..=920, 500_000..=620_000) } else { (280..=330, 260_000..=350_000) };
         assert!(asks.contains(&allocations), "put {round}: {work:?}");
         assert!(bytes.contains(&allocated), "put {round}: {work:?}");
     }
@@ -711,9 +711,9 @@ fn a_reply_flush_as_the_app_writes_it_asks_for_twelve_times_what_it_writes() {
         // A build with checks asks more than twice as often, for its checks.
         let checked = cfg!(debug_assertions);
         let (often, bytes) = match (folds, checked) {
-            (false, false) => (1_050..=1_300, 330_000..=430_000),
+            (false, false) => (760..=850, 300_000..=400_000),
             (false, true) => (2_600..=3_400, 750_000..=880_000),
-            (true, false) => (3_400..=3_650, 780_000..=860_000),
+            (true, false) => (2_850..=3_050, 740_000..=800_000),
             (true, true) => (6_600..=7_000, 1_480_000..=1_620_000),
         };
         if folds {

@@ -39,6 +39,26 @@ pub(super) struct Buffer {
     rests: Rc<BTreeMap<[u8; 16], Bytes>>,
     /// The long keys whose rests have no place yet: each cell of one has a stand-in, as a value held has.
     placing: Rc<BTreeSet<Bytes>>,
+    /// How many of its cells were read, in a build with checks: what [`Db::cells_read`] counts from.
+    reads: Reads,
+}
+
+/// A count a build with checks keeps and no other does.
+#[derive(Clone, Debug, Default)]
+struct Reads(#[cfg(debug_assertions)] core::cell::Cell<u64>);
+
+impl Reads {
+    fn one(&self) {
+        #[cfg(debug_assertions)]
+        self.0.set(self.0.get() + 1);
+    }
+
+    fn so_far(&self) -> u64 {
+        #[cfg(debug_assertions)]
+        return self.0.get();
+        #[cfg(not(debug_assertions))]
+        0
+    }
 }
 
 /// The spill a cell is laid with for the rest of a key that has no place yet: of the rest's length and hash, as its
@@ -115,7 +135,7 @@ impl Buffer {
             Leaf::open(&page).is_ok_and(|leaf| leaf.laid()),
             "a leaf held laid is laid as the writer lays it"
         );
-        Buffer { page, held: Rc::default(), rests: Rc::new(rests), placing: Rc::default() }
+        Buffer { page, held: Rc::default(), rests: Rc::new(rests), placing: Rc::default(), reads: Reads::default() }
     }
 
     /// The page the writer lays for `rows` in a page of `size`, if they fit one: every value in its cell or where it
@@ -159,24 +179,36 @@ impl Buffer {
             }
         }
         writer.finish();
-        Some(Buffer { page: page.into(), held: Rc::new(held), rests: Rc::new(rests), placing: Rc::new(placing) })
+        Some(Buffer {
+            page: page.into(),
+            held: Rc::new(held),
+            rests: Rc::new(rests),
+            placing: Rc::new(placing),
+            reads: Reads::default(),
+        })
     }
 
     /// Its long keys whose rests lie where they lie, by key: where the rest begins in the key, and its spill.
     pub(super) fn kept(&self) -> BTreeMap<Bytes, (usize, Spill)> {
         let ends = self.leaf().prefix().len() + Limits::of(self.page.len()).key;
-        let long = (0..self.len()).filter_map(|nth| self.cell(nth).key.rest.map(|spill| (nth, spill)));
+        let long = (0..self.long_keyed()).filter_map(|nth| self.cell(nth).key.rest.map(|spill| (nth, spill)));
         long.filter(|(nth, _)| !self.rest_waits(*nth)).map(|(nth, spill)| (self.key(nth), (ends, spill))).collect()
     }
 
     /// The rests of its long keys that lie where they lie.
     pub(super) fn rests_lying(&self) -> impl Iterator<Item = Spill> + '_ {
-        (0..self.len()).filter(|nth| !self.rest_waits(*nth)).filter_map(|nth| self.cell(nth).key.rest)
+        (0..self.long_keyed()).filter(|nth| !self.rest_waits(*nth)).filter_map(|nth| self.cell(nth).key.rest)
     }
 
     /// Whether a key of it goes on elsewhere.
     pub(super) fn has_long_keys(&self) -> bool {
         !self.rests.is_empty()
+    }
+
+    /// How many of its cells to look through for a key that goes on elsewhere: none where it holds no rest, every
+    /// long key's rest being held ([`Buffer::names_what_it_holds`]), and so no cell is read (W18).
+    fn long_keyed(&self) -> usize {
+        if self.has_long_keys() { self.len() } else { 0 }
     }
 
     /// Whether the `nth` cell's key goes on elsewhere with a stand-in for where.
@@ -232,8 +264,12 @@ impl Buffer {
 
     /// The cells whose spills stand in, for a key's rest or a value held beside it, in order: each with the rest, if
     /// its key's stands in, and the value, if its value's does.
+    ///
+    /// A cell stands in only for a value held beside the leaf or a rest with no place yet, so where it holds neither
+    /// no cell is read (W18).
     pub(super) fn waiting(&self) -> impl Iterator<Item = (usize, Option<&[u8]>, Option<&Value>)> + '_ {
-        (0..self.len()).filter_map(|nth| {
+        let cells = if self.held.is_empty() && self.placing.is_empty() { 0 } else { self.len() };
+        (0..cells).filter_map(|nth| {
             let rest =
                 self.cell(nth).key.rest.filter(|_| self.rest_waits(nth)).map(|spill| &self.rests[&spill.hash][..]);
             let value = self.held(nth);
@@ -242,27 +278,34 @@ impl Buffer {
     }
 
     /// Its page as the commit writes it with its keys' rests placed at `keys` and its values at `values`, by cell,
-    /// each spill written over its stand-in, under the commit's stamp and summed by `sum`: the page, its checksum, and
-    /// the rows it then holds.
+    /// each spill written over its stand-in, under the commit's stamp and summed by `sum`: the page and its checksum.
+    /// No row is made of it (W17): the rows it then holds are [`Buffer::rows_placed`], which a check may ask for.
     pub(super) fn with_placed(
         &self,
         keys: &[(usize, Spill)],
         values: &[(usize, Spill)],
         stamp: Seq,
         sum: impl Fn(u32, &[u8]) -> u32,
-    ) -> (Vec<u8>, u32, Vec<Row>) {
+    ) -> (Vec<u8>, u32) {
         let mut page = self.page.to_vec();
-        let mut rows: Vec<Row> = (0..self.len()).map(|nth| (self.key(nth), self.value(nth))).collect();
         let mut changing = Changing::held(&mut page).expect("it is laid");
         for &(nth, spill) in keys {
             changing.place_key(nth, spill).expect("a stand-in is a key's rest elsewhere");
         }
         for &(nth, spill) in values {
             changing.place_value(nth, spill).expect("a stand-in is a cell's value elsewhere");
-            rows[nth].1 = Value::There(spill);
         }
         let checksum = changing.finish_by(stamp, sum);
-        (page, checksum, rows)
+        (page, checksum)
+    }
+
+    /// The rows the page of [`Buffer::with_placed`] holds: its own, with each value placed where `values` says.
+    pub(super) fn rows_placed(&self, values: &[(usize, Spill)]) -> Vec<Row> {
+        let mut rows: Vec<Row> = (0..self.len()).map(|nth| (self.key(nth), self.value(nth))).collect();
+        for &(nth, spill) in values {
+            rows[nth].1 = Value::There(spill);
+        }
+        rows
     }
 
     pub(super) fn leaf(&self) -> Leaf<'_> {
@@ -274,7 +317,13 @@ impl Buffer {
     }
 
     fn cell(&self, nth: usize) -> Cell<'_> {
+        self.reads.one();
         self.leaf().cell(nth).expect("its cells are cells")
+    }
+
+    /// How many of its cells have been read, in a build with checks; nothing in any other.
+    pub(super) fn reads(&self) -> u64 {
+        self.reads.so_far()
     }
 
     /// The key of the `nth` cell, whole.
@@ -298,13 +347,25 @@ impl Buffer {
 
     /// Its values that are not in its cells, as a row holds each, in order: where one lies, or one held beside the
     /// stand-in its cell has. The rows it holds have these values and no others but in their cells.
+    ///
+    /// Each cell is read once, from the leaf opened once, and again only where its value does lie elsewhere (W18).
     pub(super) fn elsewhere(&self) -> impl Iterator<Item = Value> + '_ {
-        (0..self.len()).filter(|nth| self.cell(*nth).value.rest.is_some()).map(|nth| self.value(nth))
+        self.lying().map(|(nth, _)| self.value(nth))
     }
 
     /// What of its values lies in pages of its own: no stand-in.
     pub(super) fn spills(&self) -> impl Iterator<Item = Spill> + '_ {
-        (0..self.len()).filter(|nth| self.held(*nth).is_none()).filter_map(|nth| self.cell(nth).value.rest)
+        self.lying().filter(|(nth, _)| self.held(*nth).is_none()).map(|(_, spill)| spill)
+    }
+
+    /// Its cells whose values are not in them, each with the spill it has: every cell read once, the leaf opened
+    /// once for all of them.
+    fn lying(&self) -> impl Iterator<Item = (usize, Spill)> + '_ {
+        let leaf = self.leaf();
+        (0..leaf.len()).filter_map(move |nth| {
+            self.reads.one();
+            leaf.cell(nth).expect("its cells are cells").value.rest.map(|spill| (nth, spill))
+        })
     }
 
     /// How many bytes of a page it takes, as [`weight`] has a leaf of rows take: all of it but the room between its
@@ -475,6 +536,11 @@ impl Laid {
     /// Its values that are not in its cells, as [`Buffer::elsewhere`] says them, buffer after buffer.
     pub(super) fn elsewhere(&self) -> impl Iterator<Item = Value> + '_ {
         self.run.iter().flat_map(Buffer::elsewhere)
+    }
+
+    /// How many cells of its buffers have been read, in a build with checks; nothing in any other.
+    pub(super) fn reads(&self) -> u64 {
+        self.run.iter().map(Buffer::reads).sum()
     }
 
     /// Its rows, as the path of rows holds them.

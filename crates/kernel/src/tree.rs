@@ -907,6 +907,10 @@ pub struct Db<F: File> {
     /// How many leaves held as bytes a commit's finding of what it stops using reached: [`Db::reached_laid`].
     #[cfg(debug_assertions)]
     reached_laid: u64,
+    /// How many cells of leaves held as bytes a commit read to find what waits for a place and what lies elsewhere:
+    /// [`Db::cells_read`].
+    #[cfg(debug_assertions)]
+    cells_read: u64,
     /// How many leaves were loaded to be held as bytes, and how many times their cells were walked for it:
     /// [`Db::leaf_walks`].
     #[cfg(debug_assertions)]
@@ -1321,6 +1325,8 @@ impl<F: File> Db<F> {
             #[cfg(debug_assertions)]
             reached_laid: 0,
             #[cfg(debug_assertions)]
+            cells_read: 0,
+            #[cfg(debug_assertions)]
             leaf_walks: (0, 0),
             #[cfg(debug_assertions)]
             begun_again: 0,
@@ -1398,6 +1404,16 @@ impl<F: File> Db<F> {
     #[must_use]
     pub fn reached_laid(&self) -> u64 {
         self.reached_laid
+    }
+
+    /// How many cells of leaves held as bytes its commits read to find what of each waits for a place, what rests
+    /// of long keys lie where they lie, and what values lie elsewhere (W18): none of a leaf that holds no value
+    /// beside it and no long key, for the first two, and each cell once for the third.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn cells_read(&self) -> u64 {
+        self.cells_read
     }
 
     /// How many leaves were loaded to be held as bytes, and how many times their cells were walked to load them

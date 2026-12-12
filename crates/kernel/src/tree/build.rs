@@ -235,6 +235,15 @@ impl<F: File> Db<F> {
     /// stamped with its own number: each is read, its pages and what it spilled are `live`, and what it has as
     /// children is asked the same. So a page of the commit before that a spilled page has as a child is kept, and a
     /// value that a leaf in memory or a spilled one carries on is live, if the write spilled it, and is not freed.
+    /// Count `cells` read of a leaf held as bytes ([`Db::cells_read`]), in a build with checks.
+    fn count_cells(&mut self, cells: u64) {
+        #[cfg(debug_assertions)]
+        {
+            self.cells_read += cells;
+        }
+        let _ = cells;
+    }
+
     fn reached(
         &mut self,
         node: &Node,
@@ -261,7 +270,9 @@ impl<F: File> Db<F> {
             // and holds the values found to theirs.
             Node::Laid(laid, from) => {
                 had.read.extend(from.pages.iter().map(|page| page.get()));
+                let was = laid.reads();
                 let elsewhere: Vec<Value> = laid.elsewhere().collect();
+                self.count_cells(laid.reads() - was);
                 #[cfg(debug_assertions)]
                 {
                     self.reached_laid += 1;
@@ -610,12 +621,15 @@ impl<F: File> Db<F> {
         if buffer.len() == 0 {
             return Ok(Vec::new());
         }
+        let was = buffer.reads();
         for rest in buffer.rests_lying() {
             self.plan.rests.insert(rest.page.get(), rest);
         }
+        self.count_cells(buffer.reads() - was);
         debug_assert!(buffer.names_what_it_holds(), "what is held beside a leaf is named by its cells");
         // Placed cell by cell, a key's rest before its value, as the path of rows places them.
         let (mut keys, mut placed) = (Vec::new(), Vec::new());
+        let was_waiting = buffer.reads();
         for (nth, rest, value) in buffer.waiting() {
             if let Some(rest) = rest {
                 keys.push((nth, self.spill(rest)?));
@@ -628,6 +642,7 @@ impl<F: File> Db<F> {
             };
             placed.push((nth, spill));
         }
+        self.count_cells(buffer.reads() - was_waiting);
         if self.plan.counting && !self.plan.whole {
             #[cfg(debug_assertions)]
             {
@@ -635,14 +650,14 @@ impl<F: File> Db<F> {
             }
             return Ok(vec![(fence.to_vec(), Self::counted(self.place(1)?, seq))]);
         }
-        let (page, checksum, placed_rows) = if self.plan.counting {
+        let (page, checksum) = if self.plan.counting {
             buffer.with_placed(&keys, &placed, seq, hardwood_format::hash::crc32c)
         } else {
             let file = self.store.file();
             buffer.with_placed(&keys, &placed, seq, |before, input| file.crc32c(before, input))
         };
         if cfg!(debug_assertions) {
-            let rows = placed_rows;
+            let rows = buffer.rows_placed(&placed);
             let cuts = leaf_cuts(rows.len(), |at| &rows[at], size, last);
             assert_eq!(cuts, [(0, rows.len(), buffer.leaf().prefix().len())], "a leaf held as bytes is a page of rows");
             // Each long key's rest is where it was placed or where it lay, of its length and hash: none stands in.
