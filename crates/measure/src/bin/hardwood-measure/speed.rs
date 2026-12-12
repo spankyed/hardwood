@@ -590,8 +590,23 @@ mod unix {
             }
             Ok((Timing::of(lmdb), Timing::of(door)))
         };
+        // Scratch, never merged: the door's syncs of a file in each row, whole with its settling rounds.
+        fn row(name: &str, began: (u64, u64, Instant)) -> (u64, u64, Instant) {
+            use std::sync::atomic::Ordering::Relaxed;
+            let now = (hardwood_sys::SYNCS.load(Relaxed), hardwood_sys::SYNC_NANOS.load(Relaxed), Instant::now());
+            eprintln!(
+                "ROW {name}: wall {:.1} ms, the door's syncs {} in {:.1} ms",
+                now.2.duration_since(began.2).as_secs_f64() * 1e3,
+                now.0 - began.0,
+                (now.1 - began.1) as f64 / 1e6
+            );
+            now
+        }
+        let at = row("the load", (0, 0, Instant::now()));
         let (step_lmdb, step_door) = steps(false).map_err(failed)?;
+        let at = row("step unsynced", at);
         let (step_lmdb_sealed, step_door_sealed) = steps(true).map_err(failed)?;
+        let at = row("step durable", at);
         let stepped = Sizes::of(&lmdb_dir, &door_dir).map_err(failed)?;
 
         let mut replies = |in_segments: bool, sealed: bool| -> io::Result<(Timing, Timing)> {
@@ -614,9 +629,20 @@ mod unix {
             Ok((Timing::of(lmdb), Timing::of(door)))
         };
         let (app_lmdb, app_door) = replies(true, false).map_err(failed)?;
+        let at = row("app reply unsynced", at);
         let (app_lmdb_sealed, app_door_sealed) = replies(true, true).map_err(failed)?;
+        let at = row("app reply durable", at);
         let (plain_lmdb, plain_door) = replies(false, false).map_err(failed)?;
+        let at = row("reply appended unsynced", at);
         let (plain_lmdb_sealed, plain_door_sealed) = replies(false, true).map_err(failed)?;
+        let _ = row("reply appended durable", at);
+        for (name, lmdb, door) in [
+            ("step unsynced", &step_lmdb, &step_door),
+            ("app reply unsynced", &app_lmdb, &app_door),
+            ("reply appended unsynced", &plain_lmdb, &plain_door),
+        ] {
+            eprintln!("ROW {name}: median door {:?}, lmdb {:?}", door.median(), lmdb.median());
+        }
 
         // The reply as the exemplar writes one on the door: each flush a commit that appends what arrived to the
         // message's text, and nothing else. It is the door's alone, since LMDB has no append.
