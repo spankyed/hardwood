@@ -9,7 +9,7 @@ impl<F: File> Db<F> {
     fn nothing(&self, level: u8) -> Node {
         match level {
             0 | 1 => self.empty_leaf(),
-            _ => Node::Branch(Rc::new(vec![(Vec::new(), self.nothing(level - 1))]), Read::default()),
+            _ => Node::Branch(Rc::new(vec![(Sep::Own(Vec::new()), self.nothing(level - 1))]), Read::default()),
         }
     }
 
@@ -86,7 +86,7 @@ impl<F: File> Db<F> {
                 let entries = Rc::make_mut(entries);
                 if entries.is_empty() {
                     // Everything under it was cut out. What is put goes into a way down made for it.
-                    entries.push((Vec::new(), self.nothing(level - 1)));
+                    entries.push((Sep::Own(Vec::new()), self.nothing(level - 1)));
                 }
                 let at = Self::under(entries, key);
                 self.change_with(&mut entries[at].1, level - 1, key, with)
@@ -210,9 +210,9 @@ impl<F: File> Db<F> {
                 let entries = Rc::make_mut(entries);
                 let (mut gone, mut at) = (0, 0);
                 while at < entries.len() {
-                    let below = if at == 0 { low.to_vec() } else { entries[at].0.clone() };
+                    let below = if at == 0 { low.to_vec() } else { entries[at].0.to_vec() };
                     let above =
-                        entries.get(at + 1).map(|(separator, _)| separator.clone()).or(high.map(<[u8]>::to_vec));
+                        entries.get(at + 1).map(|(separator, _)| separator.to_vec()).or(high.map(<[u8]>::to_vec));
                     // What the first entry's keys lie above is what was handed down, which for the leftmost of a
                     // tree is no key at all: so nothing more is asked of the leftmost than of the rest.
                     let all = covers(range, &below, above.as_deref());

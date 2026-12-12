@@ -606,7 +606,7 @@ mod tests {
             for (pair, said) in leaves.windows(2).zip(said.skip(1)) {
                 let ((_, before), (first, _)) = (&pair[0], &pair[1]);
                 if !said.is_empty() {
-                    assert_eq!(said, first[..common(before, first) + 1].to_vec(), "{count} rows");
+                    assert_eq!(said.to_vec(), first[..common(before, first) + 1].to_vec(), "{count} rows");
                     shortest += 1;
                 }
             }

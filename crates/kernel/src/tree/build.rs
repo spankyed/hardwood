@@ -795,7 +795,7 @@ impl<F: File> Db<F> {
     /// What a branch in memory comes to a level down: what each of its children is to it, once written.
     fn write_below<'n>(
         &mut self,
-        entries: &'n [(Bytes, Node)],
+        entries: &'n [(Sep, Node)],
         fence: &'n [u8],
         seq: Seq,
         layout: Layout,
@@ -1018,8 +1018,8 @@ impl<F: File> Db<F> {
         // with its join left alone, is kept with it.
         let mut joined_at: Vec<(Bytes, Vec<Option<Bytes>>, bool)> = Vec::new();
         // The newest is the one asked for nearly always, so it is looked at first.
-        let find = |joined_at: &[(Bytes, Vec<Option<Bytes>>, bool)], key: &Bytes| {
-            joined_at.iter().rposition(|(begins, ..)| begins == key)
+        let find = |joined_at: &[(Bytes, Vec<Option<Bytes>>, bool)], key: &[u8]| {
+            joined_at.iter().rposition(|(begins, ..)| begins.as_slice() == key)
         };
         // The small nodes whose join was left alone, in a build with checks.
         let mut left_alone: Vec<Bytes> = Vec::new();
@@ -1044,7 +1044,7 @@ impl<F: File> Db<F> {
                 };
             }
             let joined_last = last && from + 1 == entries.len();
-            let fences = (&entries[into].0, &entries[from].0);
+            let fences = (entries[into].0.as_slice(), entries[from].0.as_slice());
             // Where what the first was made of met, if joins made it, and where the two meet: the pages read are given
             // back only by a cut at all of them. What joins made of the second is not weighed: the second is small, so
             // what follows where the two meet is one page of the cut, and a cut at where its parts met never comes.
@@ -1062,7 +1062,7 @@ impl<F: File> Db<F> {
             );
             if !self.join_as_before && self.cuts_back(&both, fences, wide, joined_last, &met) {
                 if cfg!(debug_assertions) {
-                    left_alone.push(entries[at].0.clone());
+                    left_alone.push(entries[at].0.to_vec());
                 }
                 at += 1;
                 continue;
@@ -1070,7 +1070,8 @@ impl<F: File> Db<F> {
             // What is shared with a mark is copied here, as it is where it is changed.
             let entries = Rc::make_mut(entries);
             let unweighed = cfg!(debug_assertions)
-                && (weight(&entries[into].1, size, wide) == 0 || left_alone.contains(&entries[into].0));
+                && (weight(&entries[into].1, size, wide) == 0
+                    || left_alone.iter().any(|left| left.as_slice() == entries[into].0.as_slice()));
             let [one, other] = both;
             (entries[into].1, entries[from].1) = (one, other);
             let (separator, joined) = entries.remove(from);
@@ -1101,7 +1102,7 @@ impl<F: File> Db<F> {
                 met_now = met.clone();
                 boundaries.push(met);
                 boundaries.extend(later.into_iter().flat_map(|(_, met, _)| met));
-                joined_at.push((begins.clone(), boundaries, unweighed));
+                joined_at.push((begins.to_vec(), boundaries, unweighed));
             }
             // The two together cover keys neither covered alone, and with them whatever the other's interval said of
             // keys its children came to cover unwritten: a page written over keys of both takes the newer of the two
@@ -1109,11 +1110,11 @@ impl<F: File> Db<F> {
             // `a_join_takes_the_newer`). Cut again where they met, each page keeps its own (`kept`).
             let parts = |read: &mut Read, also: &mut Read| {
                 if read.parts.is_empty() {
-                    read.parts.push((begins.clone(), read.interval));
+                    read.parts.push((begins.to_vec(), read.interval));
                 }
                 // One joined to before was then `into`, never the first entry, and began where it begins now.
                 if also.parts.is_empty() {
-                    also.parts.push((separator.clone(), also.interval));
+                    also.parts.push((separator.to_vec(), also.interval));
                 }
                 read.parts.append(&mut also.parts);
                 read.interval = None;
@@ -1141,7 +1142,9 @@ impl<F: File> Db<F> {
                     // written entry's, which the separator is where that entry was the first. A branch's first entry
                     // keeps the key it was written with, which may be below the separator its parent holds for it.
                     debug_assert!(
-                        met_now.as_ref().is_none_or(|key| written(under).any(|(entry, _)| entry == key)),
+                        met_now
+                            .as_ref()
+                            .is_none_or(|key| written(under).any(|(entry, _)| entry.as_slice() == key.as_slice())),
                         "where the two met is recorded by a key the joined branch has"
                     );
                     read.pages.append(&mut also.pages);
@@ -1160,7 +1163,7 @@ impl<F: File> Db<F> {
         // writes again the pages that were read. Looked at as each node finally stands, so what the skip above
         // foresaw is held to what is written.
         for (begins, met, _) in &joined_at {
-            let Some(at) = entries.iter().position(|(key, _)| key == begins) else { continue };
+            let Some(at) = entries.iter().position(|(key, _)| key.as_slice() == begins.as_slice()) else { continue };
             let ends = last && at + 1 == entries.len();
             let places = places(&entries[at].1, met);
             self.met_settled_away += (met.len() - places.len()) as u64;
@@ -1205,7 +1208,7 @@ impl<F: File> Db<F> {
     ///
     /// Of two leaves that is so exactly: the rows each would hold are the rows each holds. Of two branches it is
     /// weighed by the entries in memory that are written, as `weight` weighs them.
-    fn cuts_back(&self, both: &[Node; 2], fences: (&Bytes, &Bytes), wide: usize, last: bool, met: &[usize]) -> bool {
+    fn cuts_back(&self, both: &[Node; 2], fences: (&[u8], &[u8]), wide: usize, last: bool, met: &[usize]) -> bool {
         // Of what was one page, or nothing, a join reads and writes no page more than the one: and one that held nothing,
         // joined, takes what is small on to the one before it.
         let at =
@@ -1220,7 +1223,7 @@ impl<F: File> Db<F> {
                 // The other's first entry takes the separator, as the join gives it: where that entry holds nothing,
                 // the first of the other's that is written keeps its own key, and is not fenced as it is alone.
                 let theirs = other.iter().enumerate().filter(|(_, (_, child))| !holds_nothing(child));
-                let theirs = theirs.map(|(at, (key, _))| if at == 0 { fences.1.as_slice() } else { key.as_slice() });
+                let theirs = theirs.map(|(at, (key, _))| if at == 0 { fences.1 } else { key.as_slice() });
                 let keys: Vec<&[u8]> = fenced(one, fences.0).into_iter().chain(theirs).collect();
                 at(branch_cuts(keys.len(), |at| keys[at], wide, size, last))
             }
@@ -1570,13 +1573,13 @@ fn held(node: &Node) -> usize {
 /// join gives it: a branch's first entry takes `separator`, the one its parent had for it. None if it holds nothing.
 /// The entry's own key is not that: a branch's first entry keeps the key it was written with, which may be well
 /// below the separator its parent now holds for it.
-fn first_key(node: &Node, separator: &Bytes) -> Option<Bytes> {
+fn first_key(node: &Node, separator: &[u8]) -> Option<Bytes> {
     match node {
         Node::Leaf(rows, _) => rows.first().map(|(key, _)| key.clone()),
         Node::Laid(laid, _) => laid.keys().into_iter().next(),
         Node::Branch(entries, _) => match entries.first() {
-            Some((_, child)) if !holds_nothing(child) => Some(separator.clone()),
-            _ => written(entries).next().map(|(key, _)| key.clone()),
+            Some((_, child)) if !holds_nothing(child) => Some(separator.to_vec()),
+            _ => written(entries).next().map(|(key, _)| key.to_vec()),
         },
         Node::Page(_) => None,
     }
