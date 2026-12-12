@@ -1214,7 +1214,7 @@ impl<S: System> Hold<S> {
         let store = self.tree.store();
         let page = store.page_size() as u64;
         let waiting = self.tree.waiting(self.oldest_reader) * page;
-        let bound = BACKPRESSURE.max(store.file().len() / 4) * 2;
+        let bound = BACKPRESSURE.max(store.file().len() / 4) * 3;
         journal >= bound || waiting >= bound
     }
 
