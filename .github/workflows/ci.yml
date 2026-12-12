@@ -17,6 +17,9 @@ on:
   push:
     branches: [master]
   pull_request:
+  # The whole check of a branch, started by hand, as a push to master runs it: a hand mutant on a branch of its own
+  # is run against every test on three systems, checked and in release, and never opened as a pull request.
+  workflow_dispatch:
 
 permissions:
   contents: read
