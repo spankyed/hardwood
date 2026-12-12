@@ -1491,6 +1491,15 @@ And by the function the time is in, whatever called it:
     bytes, where LMDB copies a page once. A page's size asked of the allocator and given back takes its slow
     path, which reads the clock (`mach_absolute_time`, 175 samples).
   - **W22. A segment of 1 MiB is made and synced every 4.9 flushes: 1.2 ms.** A larger segment.
+    The kernel's writer's. **Written before any code:** the door makes segments at 16 MiB (`journal::SEGMENT`)
+    where it made them at `journal::LEAST`, 1,048,680 bytes; so 97 × 1,048,680 / 16,777,216 = 6.06, 6 or 7 made in
+    480 flushes of the reply appended to and 5 or 6 in the load before them, where 97 and 86 were; the making's
+    time a flush from 1.2 ms to under 0.1, and a flush about 1.1 ms less. Counted on the simulated system
+    (`checks/tests/segments.rs`, `cost.segment-made-once-in-fifteen-mib`): 60 commits of 300 KiB make one segment
+    at 16 MiB and 19 at the least, as written. design.md had said segments were made ahead of need, off a commit's
+    path, which the code never did; it now says they are made at the seal, under the writer lock, which
+    `journal::make` handing the length it asked to the grow depends on. The feed's cap stays 64 MiB, 4 segments.
+    The flush's reading is the measurer's.
   - **W23. The tree built twice a commit: 1.0 ms.** `commit_claimed` builds once counting and once writing.
     Read with W18 in, the counting build given a frame of its own in the copy: 401 of the door's 14,605 samples,
     2.7%, 1.0 ms of a 36.9 ms flush, against 1,135 for the build that writes. It is moves and the allocator: a
