@@ -24,7 +24,7 @@ jobs:
   read:
     # Apple Silicon: the system `os.barrier-fsync-cost.macos` and `page.size` are claims about.
     runs-on: macos-latest
-    timeout-minutes: 120
+    timeout-minutes: 330
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -44,9 +44,13 @@ jobs:
       - name: Read
         env:
           READING: ${{ inputs.reading }}
-          HW_PAGE: "16384"
           LOADED: ${{ inputs.loaded && '--loaded' || '' }}
-        run: cargo run --release -p hardwood-measure -- "$READING" --record $LOADED
+        run: |
+          # Scratch: both sizes on one machine, 16 KiB between two of 4 KiB.
+          for page in 4096 16384 4096; do
+            echo "ROW ==== pages of $page"
+            HW_PAGE=$page cargo run --release -p hardwood-measure -- "$READING" $LOADED || true
+          done
       - name: Print the records
         if: always()
         run: |
