@@ -146,6 +146,9 @@ type Run = ([Belief; RUN], u64);
 /// How many pages the file grows by when it has no room.
 pub const GROWS_BY: u64 = 64;
 
+/// Scratch, never merged: where it is not nought, the file grows by this part of itself at the least.
+pub static SCRATCH_GROWS_BY_A: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Pages by their number, each found in a look or two: slots twice as many as the pages or more, a number's own
 /// slot its bits mixed, and the next free one after it where its own is taken. A get looks for three or four pages
 /// and an ordered map goes down a tree for each (R18).
@@ -833,6 +836,10 @@ impl<F: File> Store<F> {
         let mut room = self.room.max(was / self.page_size() as u64);
         if end > room {
             room = end.div_ceil(GROWS_BY) * GROWS_BY;
+            let part = SCRATCH_GROWS_BY_A.load(core::sync::atomic::Ordering::Relaxed);
+            if part != 0 {
+                room = room.max((self.room + self.room / part).div_ceil(GROWS_BY) * GROWS_BY);
+            }
             let len = room * self.page_size() as u64;
             // Not known while the file is grown: a grow refused, or one that panics once the system has grown the
             // file, leaves the file as long as the system left it.

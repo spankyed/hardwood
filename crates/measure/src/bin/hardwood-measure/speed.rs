@@ -604,6 +604,10 @@ mod unix {
             now
         }
         let data = door_dir.join("data");
+        if let Some(part) = std::env::var("HW_GROW").ok().and_then(|part| part.parse().ok()) {
+            hardwood::scratch_grows_by_a(part);
+            eprintln!("ROW the data file grows by one part in {part} of itself");
+        }
         if std::env::var_os("HW_INLINE").is_some() {
             hardwood::SCRATCH_INLINE.store(true, std::sync::atomic::Ordering::Relaxed);
             eprintln!("ROW checkpoints are taken by the writer, as on master");

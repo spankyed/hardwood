@@ -1090,6 +1090,11 @@ impl Drop for Unit<'_> {
     }
 }
 
+/// Scratch, never merged: have the data file grow by one part in `part` of itself at the least.
+pub fn scratch_grows_by_a(part: u64) {
+    hardwood_kernel::store::SCRATCH_GROWS_BY_A.store(part, Ordering::Relaxed);
+}
+
 /// Scratch, never merged: whether a checkpoint is taken by the writer, as on master, and how many the writer and
 /// the thread aside have taken.
 pub static SCRATCH_INLINE: AtomicBool = AtomicBool::new(false);

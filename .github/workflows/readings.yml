@@ -46,13 +46,13 @@ jobs:
           READING: ${{ inputs.reading }}
           LOADED: ${{ inputs.loaded && '--loaded' || '' }}
         run: |
-          # Scratch: the checkpoint by the writer, then aside, then by the writer again, on one machine.
-          echo "ROW ==== by the writer"
-          HW_INLINE=1 cargo run --release -p hardwood-measure -- "$READING" $LOADED || true
-          echo "ROW ==== aside"
+          # Scratch: the checkpoint aside, with the file grown as it is, by a part of itself, and as it is again.
+          echo "ROW ==== aside, the file grown 64 pages at a time"
           cargo run --release -p hardwood-measure -- "$READING" $LOADED || true
-          echo "ROW ==== by the writer"
-          HW_INLINE=1 cargo run --release -p hardwood-measure -- "$READING" $LOADED || true
+          echo "ROW ==== aside, the file grown by a thirty-second of itself"
+          HW_GROW=32 cargo run --release -p hardwood-measure -- "$READING" $LOADED || true
+          echo "ROW ==== aside, the file grown 64 pages at a time"
+          cargo run --release -p hardwood-measure -- "$READING" $LOADED || true
       - name: Print the records
         if: always()
         run: |
