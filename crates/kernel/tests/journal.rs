@@ -251,6 +251,33 @@ fn a_transaction_gone_over_across_a_seal_leaves_nothing_read_in_the_segment_afte
     assert_eq!(commits(&read_all(&mut third, &mut process)), (1..=7).collect::<Vec<_>>());
 }
 
+/// A process keeps the length it made a segment, and asks again only where a record would not fit by it (W10):
+/// another process, whose segments are longer, may have made the segment again longer since, after a seal that this
+/// process's write of it failed. So what the first process does not know of reaches it by asking, and it fills the
+/// longer segment where a process that asked at every append would, not sealing it where it once ended.
+#[test]
+fn a_segment_another_made_longer_is_written_to_its_end_and_not_sealed_where_it_was_known_to_end() {
+    let machine = Machine::new();
+    let mut process = machine.process();
+    let mut journal = Journal::make(&mut process, WHICH, LEAST).expect("it is made");
+    // Made again longer, as a maker of segments twice as long makes it.
+    let mut other = machine.process();
+    let mut made = other.segment(0, false).expect("the system answers").expect("it is there");
+    made.grow(2 * LEAST).expect("it grows");
+    let value = vec![5; FIFTH];
+    for n in 1..=7 {
+        journal.append(&mut process, commit(n), 1, Seq::NONE, &put(&value)).expect("it is appended");
+    }
+    let tail = journal.tail();
+    assert_eq!(tail.segment, 0, "sealed where the segment was known to end");
+    assert!(tail.at > LEAST, "{tail:?} is not past where the segment was known to end");
+    let mut process = machine.process();
+    let mut again = Journal::open(&mut process, WHICH, LEAST).expect("it is there");
+    let read = read_all(&mut again, &mut process);
+    assert!(read.iter().all(|(place, kind, _)| place.segment == 0 && !matches!(kind, Kind::Seal { .. })), "{read:?}");
+    assert_eq!(commits(&read), (1..=7).collect::<Vec<_>>());
+}
+
 #[test]
 fn a_segment_whose_making_was_cut_short_is_not_read_and_is_made_again() {
     let machine = Machine::new();
