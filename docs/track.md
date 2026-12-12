@@ -521,14 +521,24 @@ the second run printed, each row whole with its settling rounds:
 
 The door's time is its median by the row's rounds, six replies and 220 steps with the settling ones, so the
 shares are to a tenth. A sync
-on the runner is 100 to 150 ms, where a desk's is 4 to 20. The reply appended to syncs 0.43 times a flush: a
-checkpoint at this shape is due once in some 35 flushes and makes three, 0.08 a flush, and a segment of 1 MiB
-is made every 4.9 flushes and synced twice, 0.41. **So at the whole shape it is the segment made (W22) that
-the rows pay, not the checkpoint's bound (W16)**, which is the other way about from a tenth of the shape on a
-desk, where a checkpoint is due every 3.9 flushes. W22 (#413) makes 5 segments where 97 were made. Written
-before its reading: with W22 the reply appended to with nothing synced about 3.7 of LMDB's on a runner and
-the reply as the app writes one about 3.2, the syncs counted under 80 and under 15. The reading is running
-(run 48940721556, `scratch/sync-shares-w22`, #413's head with the counting).
+on the runner is 100 to 150 ms, where a desk's is 4 to 20. The reply appended to syncs 0.43 times a flush,
+624 in 1,440. **What each sync was for was not printed**, so the split is a desk's rates at a tenth of the
+shape carried over, and they do not add to what was counted: a segment of 1 MiB made every 4.9 flushes and
+synced twice is 0.41 a flush, some 590 of the 624, and a checkpoint once in some 35 flushes, itself an
+estimate, with three syncs is 0.08, some 125. Together 0.49 against 0.43 counted, so one of the two rates is
+lower at the whole shape, and which is not known. What stands either way: most of the syncs are a segment's
+by the desk's count of segments, which the shape does not change, since a flush journals the same bytes at
+any shape; so **at the whole shape it is the segment made (W22) that the rows pay first, and the
+checkpoint's bound (W16) is at most a fifth of the syncs**, the other way about from a tenth of the shape on
+a desk, where a checkpoint is due every 3.9 flushes. W22 (#413) makes 5 segments where 97 were made.
+**Written before its reading** (run 48940721556, `scratch/sync-shares-w22`, #413's head with the counting):
+the reply appended to with nothing synced about 3.7 of LMDB's on a runner and the reply as the app writes
+one about 3.2, the syncs counted under 80 and under 15. **Written again before the reading was in, on the
+reviewer's finding** that checkpoints alone at one in 35 flushes are some 125 syncs: the first figure took
+every sync but a few for a segment's. If the checkpoint's rate is the desk's estimate the reply appended to
+keeps some 125 syncs of checkpoints and some 36 of 18 segments of 16 MiB, about 160, and reads about 4.2 of
+LMDB's; if the 0.43 counted is right and the segments are 0.41 of it, checkpoints are some 30 syncs and it
+reads about 3.7 with under 80. The reading says which: under 80 syncs or about 160. Both stand as written.
 
 **The step is not syncs:** 1.85 to 1.98 of LMDB's with one sync in the row. Sampled on a desk at a tenth of
 the shape it is a third checkpoints, which the whole shape does not pay; what is left there is `pwrite` 7.5%,
