@@ -25,7 +25,7 @@ struct Recorded {
 
 impl Recorded {
     fn new() -> Recorded {
-        Recorded { words: RefCell::new(vec![0; 249]), stores: RefCell::new(Vec::new()), between: RefCell::new(None) }
+        Recorded { words: RefCell::new(vec![0; 250]), stores: RefCell::new(Vec::new()), between: RefCell::new(None) }
     }
 }
 
@@ -116,7 +116,7 @@ fn memory_is_laid_out_zero_but_for_the_database_and_the_layout_which_is_stored_l
     let lock = LockFile::new(Recorded::new());
     assert!(!lock.is_laid_out_for(WHICH));
     // Whatever it held before a restart.
-    for word in 0..249 {
+    for word in 0..250 {
         lock.shared().store(word, 0x5A5A_5A5A_5A5A_5A5A ^ word as u64);
     }
     lock.shared().stores.borrow_mut().clear();
@@ -132,8 +132,8 @@ fn memory_is_laid_out_zero_but_for_the_database_and_the_layout_which_is_stored_l
     // The layout word is cleared first and stored last, so memory laid out part-way is not taken as laid out.
     let stores = lock.shared().stores.borrow();
     assert_eq!((stores.first(), stores.last()), (Some(&0), Some(&0)));
-    // Word 0 cleared, the 248 others zeroed, the database's two, and the layout.
-    assert_eq!(stores.len(), 1 + 248 + 2 + 1);
+    // Word 0 cleared, the 249 others zeroed, the database's two, and the layout.
+    assert_eq!(stores.len(), 1 + 249 + 2 + 1);
 }
 
 #[test]
@@ -399,7 +399,11 @@ fn a_lease_is_three_words_and_then_its_bit() {
     assert_eq!(changed(&lock, |lock| assert_eq!(lock.lease(4, (1, 1)), None)), [0; 0]);
     assert_eq!(lock.leases().count(), 64);
     assert_eq!(lock.leases().last(), Some((63, 5, (163, 1))));
-    assert_eq!(all(&lock).len(), 53 + 3 * 64 + 1 + 3, "the entries, the membership word, and D2c's three after them");
+    assert_eq!(
+        all(&lock).len(),
+        53 + 3 * 64 + 1 + 3 + 1,
+        "the entries, the membership word, D2c's three after them, and the takes"
+    );
 }
 
 #[test]
@@ -413,6 +417,21 @@ fn the_membership_word_is_the_last_and_only_grows_by_one() {
     lock.shared().store(245, u64::MAX);
     lock.join_members();
     assert_eq!(lock.members(), 0);
+}
+
+/// How many times the writer lock has been taken is word 249, laid out at zero: a take adds one to it and to no other
+/// word, and says how many there had been, so a process that took it last and finds it as it left it is the only one
+/// to have taken it since.
+#[test]
+fn the_takes_are_word_249_and_a_take_says_how_many_there_had_been() {
+    let lock = laid_out();
+    let mut found = Vec::new();
+    assert_eq!(changed(&lock, |lock| found.push(lock.take())), [249]);
+    assert_eq!(changed(&lock, |lock| found.push(lock.take())), [249]);
+    assert_eq!((found, all(&lock)[249]), (vec![0, 1], 2));
+    // It wraps, in 64 bits, only after as many takes: compared for equality, it is never seen to come back.
+    lock.shared().store(249, u64::MAX);
+    assert_eq!((lock.take(), all(&lock)[249]), (u64::MAX, 0));
 }
 
 /// Why the writer lock is held is word 246, and a mark of it bumps the wake word too; what the newest record carries is

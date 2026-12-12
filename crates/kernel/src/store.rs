@@ -360,6 +360,10 @@ pub struct Store<F: File> {
     /// How many pages the file has room for, as this process last knew: the file may be longer, and under the writer lock,
     /// once it is measured, it is no shorter.
     room: u64,
+    /// How long the file is, in bytes, where this process knows it exactly: since it last asked ([`Store::measure`]),
+    /// by its own grows and cuts. None where a grow or cut was refused, which leaves the file as long as the system
+    /// left it, and before it first asks (W11).
+    length: Option<u64>,
     /// The first page that has never been given out. A reading store's follows the file.
     next: Cell<u64>,
     /// What was summed whole of each page, by runs of [`RUN`] pages, a run made when one of its pages is first
@@ -503,6 +507,7 @@ impl<F: File> Store<F> {
             file,
             header,
             room,
+            length: None,
             next: Cell::new(next),
             believed: RefCell::new(Vec::new()),
             reading: false,
@@ -818,12 +823,22 @@ impl<F: File> Store<F> {
         if end <= self.room {
             return Ok(());
         }
-        // Asked once: the grow is handed what was asked (W9), the lock held between.
-        let was = self.file.len();
+        // What it knows, or asked once: the grow is handed it (W9), the lock held between, and once known it is known
+        // until the lock is let go and as long after as nobody takes it (W11).
+        let was = match self.length {
+            Some(length) => length,
+            None => self.file.len(),
+        };
+        self.length = Some(was);
         let mut room = self.room.max(was / self.page_size() as u64);
         if end > room {
             room = end.div_ceil(GROWS_BY) * GROWS_BY;
-            self.file.grow_from(was, room * self.page_size() as u64)?;
+            let len = room * self.page_size() as u64;
+            // Not known while the file is grown: a grow refused, or one that panics once the system has grown the
+            // file, leaves the file as long as the system left it.
+            self.length = None;
+            self.file.grow_from(was, len)?;
+            self.length = Some(len);
         }
         self.room = room;
         Ok(())
@@ -857,7 +872,22 @@ impl<F: File> Store<F> {
     /// may have cut the file short since this one last knew.
     pub fn measure(&mut self) {
         self.acts();
-        self.room = self.file.len() / self.page_size() as u64;
+        let length = self.file.len();
+        self.room = length / self.page_size() as u64;
+        self.length = Some(length);
+    }
+
+    /// Forget how long the file is: another process has held the writer lock since this one knew (W11).
+    pub fn forget_length(&mut self) {
+        self.length = None;
+    }
+
+    /// How long the file is, where this process knows it exactly without asking: since it last asked, by its own grows
+    /// and cuts, none of them refused (W11). A taker of the writer lock that finds nobody has held it since this
+    /// process did takes this and does not [`Store::measure`].
+    #[must_use]
+    pub fn length(&self) -> Option<u64> {
+        self.length
     }
 
     /// Give the system back the room of `pages` pages from `first`, which read as zeros after: a hole punched, in pages
@@ -886,8 +916,12 @@ impl<F: File> Store<F> {
     pub fn cut(&mut self, end: u64) -> Result<(), Error> {
         self.acts();
         self.live()?;
-        self.file.cut(end * self.page_size() as u64)?;
+        let len = end * self.page_size() as u64;
+        // Not known while the file is cut, as while it is grown.
+        self.length = None;
+        self.file.cut(len)?;
         self.room = end;
+        self.length = Some(len);
         Ok(())
     }
 

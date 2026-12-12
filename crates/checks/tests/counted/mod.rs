@@ -66,6 +66,7 @@ pub struct Counting {
 
 impl File for Counting {
     fn len(&self) -> u64 {
+        ask_of(&self.of, format!("len {}", self.name));
         self.file.len()
     }
     fn copy_out(&self, at: u64, into: &mut [u8]) -> Result<(), Fault> {
