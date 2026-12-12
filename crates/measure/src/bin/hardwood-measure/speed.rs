@@ -579,6 +579,37 @@ mod unix {
         both.db.wait_durable(both.db.committed()).map_err(door_failed)?;
         let loaded = Sizes::of(&lmdb_dir, &door_dir).map_err(failed)?;
 
+        // Scratch, never merged: each row with nothing synced alone for a while, for a sampler to look at.
+        if std::env::var_os("HW_PROFILE").is_some() {
+            let long = Duration::from_secs(75);
+            for phase in ["step", "app", "plain"] {
+                eprintln!("PROFILE phase {phase} begins");
+                let (began, mut on_lmdb, mut on_door, mut rounds) = (Instant::now(), Duration::ZERO, Duration::ZERO, 0);
+                while began.elapsed() < long {
+                    if phase == "step" {
+                        let (lmdb, door) = both.timed(&trace.step(), false, rounds).map_err(failed)?;
+                        on_lmdb += lmdb;
+                        on_door += door;
+                    } else {
+                        let commits = if phase == "app" {
+                            trace.streamed_reply_as_the_app_writes_it()
+                        } else {
+                            trace.streamed_reply()
+                        };
+                        both.both(&commits[0]).map_err(failed)?;
+                        for (at, commit) in commits[1..].iter().enumerate() {
+                            let (lmdb, door) = both.timed(commit, false, at).map_err(failed)?;
+                            on_lmdb += lmdb;
+                            on_door += door;
+                        }
+                    }
+                    rounds += 1;
+                }
+                eprintln!("PROFILE phase {phase} ends: {rounds} rounds, the door {on_door:?}, lmdb {on_lmdb:?}");
+            }
+            return Err("profiled".to_string());
+        }
+
         let mut steps = |sealed: bool| -> io::Result<(Timing, Timing)> {
             let (mut lmdb, mut door) = (Vec::new(), Vec::new());
             for round in 0..STEP_SETTLING + STEP_ROUNDS {
