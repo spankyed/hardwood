@@ -515,18 +515,19 @@ the second run printed, each row whole with its settling rounds:
 
 | Row, nothing synced | The door's time | Its syncs of a file | In them | Share | Without them, of LMDB's |
 | --- | --- | --- | --- | --- | --- |
-| A step | about 1.0 s | 1 | 6.8 ms | none | 1.85 |
-| A reply as the app writes it | about 14 s | 59 | 8.8 s | **62%** | about 3.1 |
-| A reply appended to | about 134 s | 624 | 62.7 s | **47%** | about 3.5 |
+| A step | 0.65 s | 1 | 6.8 ms | none | 1.85 |
+| A reply as the app writes it | 13.2 s | 59 | 8.8 s | **66%** | about 2.8 |
+| A reply appended to | 132 s | 624 | 62.7 s | **47%** | about 3.4 |
 
-The door's time is the median by the rounds, the row's wall less LMDB's, so the shares are to a tenth. A sync
+The door's time is its median by the row's rounds, six replies and 220 steps with the settling ones, so the
+shares are to a tenth. A sync
 on the runner is 100 to 150 ms, where a desk's is 4 to 20. The reply appended to syncs 0.43 times a flush: a
 checkpoint at this shape is due once in some 35 flushes and makes three, 0.08 a flush, and a segment of 1 MiB
 is made every 4.9 flushes and synced twice, 0.41. **So at the whole shape it is the segment made (W22) that
 the rows pay, not the checkpoint's bound (W16)**, which is the other way about from a tenth of the shape on a
 desk, where a checkpoint is due every 3.9 flushes. W22 (#413) makes 5 segments where 97 were made. Written
 before its reading: with W22 the reply appended to with nothing synced about 3.7 of LMDB's on a runner and
-the reply as the app writes one about 3.3, the syncs counted under 80 and under 15. The reading is running
+the reply as the app writes one about 3.2, the syncs counted under 80 and under 15. The reading is running
 (run 48940721556, `scratch/sync-shares-w22`, #413's head with the counting).
 
 **The step is not syncs:** 1.85 to 1.98 of LMDB's with one sync in the row. Sampled on a desk at a tenth of
@@ -537,7 +538,7 @@ moves 5%, a page's sum 4%, Blake3 2.5%, and a tail.
 runner read 2.40 then, so what it adds up is about half of what a step costs, and its "about level" is held
 by nothing. The 2.4 written for the reply appended to is one figure's, at a tenth of the shape, with a
 checkpoint's syncs in what it was measured beside. Neither is a floor for a row at the whole shape. What can
-be said: with the syncs out, the two replies stand at 3.1 and 3.5 of LMDB's on a runner and the step at 1.9,
+be said: with the syncs out, the two replies stand at 2.8 and 3.4 of LMDB's on a runner and the step at 1.9,
 and each needs its own sample at the whole shape before a floor is written for it.
 
 ### Which rows are where
