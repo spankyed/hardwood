@@ -45,7 +45,7 @@ jobs:
         env:
           READING: ${{ inputs.reading }}
           LOADED: ${{ inputs.loaded && '--loaded' || '' }}
-        run: cargo run --release -p hardwood-measure -- "$READING" --record $LOADED
+        run: python3 scratch/sync_probe.py
       - name: Print the records
         if: always()
         run: |
