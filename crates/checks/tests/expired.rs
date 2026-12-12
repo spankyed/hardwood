@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use hardwood_kernel::commit::{Error, Hold};
 use hardwood_kernel::journal::LEAST;
+use hardwood_kernel::readers::SLOTS;
 use hardwood_sim::machine::Machine;
 
 use watched::{Call, Watched, Watcher};
@@ -34,7 +35,7 @@ impl Watcher for Sets {
 }
 
 /// An attached process, expired by another's recovery, is refused a read and a kept read, and neither sets a word of
-/// the session nor reads a page; attached again, it reads.
+/// the session nor reads a page, its first block of slots full so that a read begun would add it to the membership.
 #[test]
 fn a_process_expired_by_a_recovery_sets_nothing_of_the_session_as_its_read_is_refused() {
     let machine = Machine::new();
@@ -44,9 +45,11 @@ fn a_process_expired_by_a_recovery_sets_nothing_of_the_session_as_its_read_is_re
     for n in 0u32..40 {
         expired.transact(|db| db.put(b"t", &n.to_be_bytes(), &[7; 100]).map(|_| ())).expect("it is committed");
     }
-    // It has read under its attachment, so its reading store is there to be used again.
+    // It has read under its attachment, so its reading store is there to be used again; and it holds a read in every
+    // slot of its first block, so a read begun now would map a second and add the process to the membership.
     let reader = expired.read().expect("it reads");
     drop(reader);
+    let held: Vec<_> = (0..SLOTS).map(|_| expired.read_kept().expect("it reads")).collect();
     let mut recovering = Hold::join(machine.process(), WHICH, LEAST, 1).expect("it joins");
     recovering.lock_file().poison();
     recovering.recover().expect("it recovers, the other process attached");
@@ -55,6 +58,7 @@ fn a_process_expired_by_a_recovery_sets_nothing_of_the_session_as_its_read_is_re
     assert_eq!(expired.read_kept().map(drop), Err(Error::Expired), "a kept read too");
     sets.watching.set(false);
     assert_eq!(*sets.calls.borrow(), [], "what a refused read of an expired process set or read");
+    drop(held);
     // The session it was refused is the recovering process's, which reads and writes on.
     recovering.transact(|db| db.put(b"t", b"after", b"it").map(|_| ())).expect("it commits");
     assert!(recovering.read().is_ok());
