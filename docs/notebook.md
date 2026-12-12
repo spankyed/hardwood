@@ -20,6 +20,20 @@ whoever writes this up.
 
 ## What was found
 
+- **2026-12-11, the kernel's writer. design.md said segments were made ahead of need, and they never were.** W22,
+  from hardwood-performance's count (97 segments made in 480 flushes of a reply appended to): design.md had said
+  since 60ad280 that segments are made ahead, so that their syncs are never on a commit's path, and no claim held
+  it. `Journal::ready` has one caller, `Journal::append`, at the seal of a record that does not fit. Making ahead
+  would move the two syncs and not remove them, and outside the writer lock it would break what W10's read of
+  `journal::make` found: the length asked is handed to the grow, which holds only where nobody grows the segment
+  between. So W22 makes them larger instead, 16 MiB, and design.md says what the code does. Written before the run:
+  60 commits of 300 KiB make one segment at 16 MiB and 19 at the least; both came out so, the record 307,282 bytes,
+  54 to a segment of 16 MiB and 3 to one of the least. The door's tests had 1 MiB in their figures: the
+  backpressure bound of 34 segments is 4, and the feed caps of two segments are one. No test told a cap of 4 from
+  one of 64, so one writes 90 MiB behind a cursor with the cap left as it is. Three hand mutants, each caught:
+  the cap at 64 (`opens.rs`), a making to its own size over a longer one (`journal.rs`), the door making at the
+  least (`door.rs`).
+
 - **2026-12-11, the kernel's writer. W12 asked nothing it needed to, and its first check could fail with no defect.**
   The piece as first written read without asking only within what the open knew, and asked past it. A mutant that
   read without asking everywhere would pass every case: a file longer than the open knew reads whole, and one
