@@ -531,7 +531,7 @@ by the desk's count of segments, which the shape does not change, since a flush 
 any shape; so **at the whole shape it is the segment made (W22) that the rows pay first, and the
 checkpoint's bound (W16) is at most a fifth of the syncs**, the other way about from a tenth of the shape on
 a desk, where a checkpoint is due every 3.9 flushes. W22 (#413) makes 5 segments where 97 were made.
-**Written before its reading** (run 48940721556, `scratch/sync-shares-w22`, #413's head with the counting):
+**Written before its reading** (run 48940893046, `scratch/sync-shares-w22`, #413's head with the counting, the data file's syncs counted apart: each is a checkpoint):
 the reply appended to with nothing synced about 3.7 of LMDB's on a runner and the reply as the app writes
 one about 3.2, the syncs counted under 80 and under 15. **Written again before the reading was in, on the
 reviewer's finding** that checkpoints alone at one in 35 flushes are some 125 syncs: the first figure took
