@@ -33,6 +33,8 @@ mod commit;
 mod cursors;
 #[path = "epochs.rs"]
 mod epochs;
+// What a follow looked at is a count a build with checks keeps (`Db::costs`), which every case of it reads.
+#[cfg(debug_assertions)]
 #[path = "followed.rs"]
 mod followed;
 #[path = "gate2.rs"]

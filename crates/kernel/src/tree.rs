@@ -3344,6 +3344,7 @@ mod tests {
     /// over drawn commits of puts, puts over, deletes, a value longer than a cell and a range taken out, every key read
     /// back as the reference has it and the file verifying. Only the leaves laid otherwise are loaded as rows, and
     /// none written since is.
+    #[cfg(debug_assertions)] // `by_rows` is a build with checks'.
     #[test]
     fn a_leaf_laid_otherwise_is_changed_as_rows() {
         let mut db = Db::create(Memory::default(), 4096, *b"a database's own").expect("it is made");
