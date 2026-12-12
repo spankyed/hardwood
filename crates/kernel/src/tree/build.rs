@@ -231,10 +231,6 @@ impl<F: File> Db<F> {
         }
     }
 
-    /// What a write's trees reach, as [`Db::pages_of`] says it, and through the pages the write spilled, which are
-    /// stamped with its own number: each is read, its pages and what it spilled are `live`, and what it has as
-    /// children is asked the same. So a page of the commit before that a spilled page has as a child is kept, and a
-    /// value that a leaf in memory or a spilled one carries on is live, if the write spilled it, and is not freed.
     /// Count `cells` read of a leaf held as bytes ([`Db::cells_read`]), in a build with checks.
     fn count_cells(&mut self, cells: u64) {
         #[cfg(debug_assertions)]
@@ -244,6 +240,10 @@ impl<F: File> Db<F> {
         let _ = cells;
     }
 
+    /// What a write's trees reach, as [`Db::pages_of`] says it, and through the pages the write spilled, which are
+    /// stamped with its own number: each is read, its pages and what it spilled are `live`, and what it has as
+    /// children is asked the same. So a page of the commit before that a spilled page has as a child is kept, and a
+    /// value that a leaf in memory or a spilled one carries on is live, if the write spilled it, and is not freed.
     fn reached(
         &mut self,
         node: &Node,
