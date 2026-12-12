@@ -15,7 +15,7 @@ use hardwood_format::journal::Kind;
 use hardwood_format::seq::Seq;
 use hardwood_kernel::commit::{Durability, Error, Hold, Reader};
 use hardwood_kernel::journal::{Journal, LEAST};
-use hardwood_kernel::lockfile::{HOLDER, TAKES, WAKE};
+use hardwood_kernel::lockfile::{GENERATION, WAKE};
 use hardwood_kernel::store;
 use hardwood_kernel::system::{File as _, Lock, System};
 use hardwood_kernel::tree::{self, At};
@@ -46,7 +46,8 @@ fn rows_of<S: System>(hold: &mut Hold<S>) -> Rows {
 struct Log {
     now: u64,
     /// Each recovery that ended: when its process had the recovery lock, when it had the writer lock or wrote
-    /// anything, and when it stored its last word. The flag is set from before the first, and the last clears it.
+    /// anything, and when it stored the generation, which ends it. The flag is set from before the first, and the
+    /// last clears it.
     recoveries: Vec<(u64, u64, u64)>,
     /// Each read given: whose, and from when it was attached; the snapshot's number and the value it had; and when
     /// each of its pages was read.
@@ -65,6 +66,8 @@ struct Times {
     pages: RefCell<Vec<u64>>,
     stores: RefCell<Vec<u64>>,
     recovery_lock: Cell<u64>,
+    /// When it last stored the generation, as a recovery ends: none if it did not.
+    recovered: Cell<u64>,
     hands_on: Cell<u64>,
 }
 
@@ -73,6 +76,7 @@ impl Times {
         self.pages.borrow_mut().clear();
         self.stores.borrow_mut().clear();
         self.recovery_lock.set(0);
+        self.recovered.set(0);
         self.hands_on.set(0);
     }
 }
@@ -84,24 +88,38 @@ impl Watcher for Times {
         let now = log.now;
         match call {
             Call::Read => self.pages.borrow_mut().push(now),
-            // A word of the session's that is set. The words of the writer lock are not: the wake word, bumped after
-            // a lock is let go, so that a commit's wake may come after a recovery has taken the writer lock its commit
-            // let go of; and who holds the lock and how many times it was taken, set by every take, so that a recovery
-            // that finds another has finished it, and takes the writer lock to see so, has set nothing (seed 110 of
-            // the case below, reached first in a release build).
-            Call::Store(word) | Call::Add(word) if ![WAKE, HOLDER, TAKES].contains(&word) => {
+            // A recovery ends by storing the generation one more and the flag clear, and nothing else stores it but
+            // a recovery that lays the file out first: a poisoning swaps it. So a recovery is told by that store, and
+            // not by whether it stored anything: one that finds another has finished it takes the writer lock to see
+            // so, and its take stores who holds the lock (seed 110 of the case below, reached first in a release
+            // build), as an open that forgets a gone process adds to the membership word.
+            Call::Store(word) => {
+                if word == GENERATION {
+                    self.recovered.set(now);
+                }
                 self.stores.borrow_mut().push(now);
             }
+            Call::Swap(_) => self.stores.borrow_mut().push(now),
+            // The wake word is bumped after a lock is let go, and sets no state of the session's: a commit's wake may
+            // come after a recovery has taken the writer lock its commit let go of. Any other add is a store.
+            Call::Add(word) if word != WAKE => self.stores.borrow_mut().push(now),
             // What a recovery has its hands on it has from when it took this, not from one another got to first.
             Call::Lock(Lock::Recovery, _) => {
                 self.recovery_lock.set(now);
                 self.hands_on.set(0);
+                self.recovered.set(0);
             }
             _ => {}
         }
         if matches!(
             call,
-            Call::Lock(Lock::Writer, _) | Call::Store(_) | Call::Add(_) | Call::Write | Call::Punch | Call::Cut
+            Call::Lock(Lock::Writer, _)
+                | Call::Store(_)
+                | Call::Swap(_)
+                | Call::Add(_)
+                | Call::Write
+                | Call::Punch
+                | Call::Cut
         ) && self.hands_on.get() == 0
         {
             self.hands_on.set(now);
@@ -126,6 +144,7 @@ fn works(draws: u64, log: Arc<Mutex<Log>>, numbers: Arc<Mutex<u8>>, writes: bool
             pages: RefCell::default(),
             stores: RefCell::default(),
             recovery_lock: Cell::new(0),
+            recovered: Cell::new(0),
             hands_on: Cell::new(0),
         });
         let watched = Watched { inner: process, by: Rc::clone(&times) as Rc<dyn Watcher> };
@@ -141,11 +160,10 @@ fn works(draws: u64, log: Arc<Mutex<Log>>, numbers: Arc<Mutex<u8>>, writes: bool
             Err(Error::Poisoned) => return,
             Err(failed) => panic!("process {me} does not open: {failed:?}"),
         };
-        // One that opened a poisoned session may have recovered it: nothing else it does as it opens stores a word of
-        // the session's.
-        let last = times.stores.borrow().last().copied();
-        if let Some(last) = last {
-            let recovery = (times.recovery_lock.get(), times.hands_on.get(), last);
+        // One that opened a poisoned session may have recovered it, and its recovery ended where it stored the
+        // generation.
+        if times.recovered.get() != 0 {
+            let recovery = (times.recovery_lock.get(), times.hands_on.get(), times.recovered.get());
             log.lock().expect("held").recoveries.push(recovery);
         }
         let attached = log.lock().expect("held").now;
@@ -196,13 +214,12 @@ fn works(draws: u64, log: Arc<Mutex<Log>>, numbers: Arc<Mutex<u8>>, writes: bool
                 Err(Error::Poisoned) => {
                     log.lock().expect("held").poisoned += 1;
                     times.begin();
-                    // Whether it was this process that recovered is whether it stored a word of the session's, and it
-                    // did not find the flag cleared by another.
+                    // Whether it was this process that recovered is whether it stored the generation, and did not find
+                    // the flag cleared by another.
                     match hold.recover() {
                         Ok(_) => {
-                            let last = times.stores.borrow().last().copied();
-                            if let Some(last) = last {
-                                let recovery = (times.recovery_lock.get(), times.hands_on.get(), last);
+                            if times.recovered.get() != 0 {
+                                let recovery = (times.recovery_lock.get(), times.hands_on.get(), times.recovered.get());
                                 log.lock().expect("held").recoveries.push(recovery);
                             }
                             // It goes on, attached under the new generation: what it did before is of the old.
