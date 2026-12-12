@@ -7,6 +7,7 @@
 use std::ops::Bound;
 
 use hardwood_format::page::{self, Kind};
+use hardwood_kernel::store;
 use hardwood_kernel::system::File;
 use hardwood_kernel::tree::{At, Db};
 use hardwood_sim::Sim;
@@ -158,6 +159,50 @@ fn a_laid_page_forged_to_its_checksum_and_stamp_is_read_without_a_panic() {
     assert!(spared >= 1_000, "{spared} passes spared over the trials");
     assert!(refused >= 50, "{refused} trials in which a read refused the forged page");
     assert!(held >= 1_000, "{held} pages held to their structure by a store that laid none");
+}
+
+/// What is noted of a page is the checksum and the stamp of the bytes laid, both: a page in the file that carries
+/// another stamp with that checksum, or another checksum with that stamp, is not the page laid, and is held to its
+/// structure as any page read is. And nothing is believed of a laid page until the file is summed: one that is not
+/// whole in the file is damage to the store that laid it too.
+#[test]
+fn a_page_in_the_file_that_is_not_the_one_laid_by_its_sum_or_its_stamp_is_not_spared() {
+    let leaf = |db: &Db<Sim>| nodes(db).into_iter().find(|(_, kind)| *kind == Kind::Leaf).expect("it has a leaf").0;
+    let read = |db: &Db<Sim>, number: usize| {
+        let page = hardwood_format::PageNumber::new(number as u64).expect("it is no zero");
+        let bytes = db.store().page(&mut store::Kept::default(), page, None).expect("it is whole");
+        let header = page::Header::read(&bytes).expect("it has a header");
+        let carried = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        (db.store().structure_held(page, (carried, header.stamp)), db.store().structures_spared())
+    };
+    // The page as it was laid: read back, its structure is held and a pass was spared.
+    let db = made();
+    let number = leaf(&db);
+    assert_eq!(read(&db, number), (true, 1), "the page laid is believed well formed as it is read back");
+    // Another stamp, forged to the checksum laid.
+    let mut db = made();
+    let mut forged = db.store().file().bytes()[number * PAGE..(number + 1) * PAGE].to_vec();
+    let sum = u32::from_le_bytes([forged[4], forged[5], forged[6], forged[7]]);
+    forged[8] ^= 1;
+    forge(&mut forged, PAGE - 8, sum);
+    db.store_mut().file_mut().write((number * PAGE) as u64, &forged).expect("the file takes it");
+    assert_eq!(read(&db, number), (false, 0), "a page of another stamp was taken for the one laid by its checksum");
+    // Another checksum, under the stamp laid.
+    let mut db = made();
+    let mut other = db.store().file().bytes()[number * PAGE..(number + 1) * PAGE].to_vec();
+    other[PAGE - 1] ^= 1;
+    page::seal(&mut other).expect("it has a header");
+    db.store_mut().file_mut().write((number * PAGE) as u64, &other).expect("the file takes it");
+    assert_eq!(read(&db, number), (false, 0), "a page of another checksum was taken for the one laid by its stamp");
+    // Not whole in the file: nothing was believed of it for having been laid.
+    let mut db = made();
+    let mut torn = db.store().file().bytes()[number * PAGE..(number + 1) * PAGE].to_vec();
+    torn[PAGE - 1] ^= 1;
+    db.store_mut().file_mut().write((number * PAGE) as u64, &torn).expect("the file takes it");
+    let page = hardwood_format::PageNumber::new(number as u64).expect("it is no zero");
+    let answer =
+        db.store().page(&mut store::Kept::default(), page, Some((sum, page::Header::read(&torn).unwrap().stamp)));
+    assert!(matches!(answer, Err(store::Error::Damaged { .. })), "a laid page torn in the file was read: {answer:?}");
 }
 
 /// What is noted is bounded by the file: a note is a bit of the page's own place in what the store believes, gone
