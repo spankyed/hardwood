@@ -595,10 +595,11 @@ mod unix {
             use std::sync::atomic::Ordering::Relaxed;
             let now = (hardwood_sys::SYNCS.load(Relaxed), hardwood_sys::SYNC_NANOS.load(Relaxed), Instant::now());
             eprintln!(
-                "ROW {name}: wall {:.1} ms, the door's syncs {} in {:.1} ms",
+                "ROW {name}: wall {:.1} ms, the door's syncs {} in {:.1} ms; of the data file so far {}",
                 now.2.duration_since(began.2).as_secs_f64() * 1e3,
                 now.0 - began.0,
-                (now.1 - began.1) as f64 / 1e6
+                (now.1 - began.1) as f64 / 1e6,
+                hardwood_sys::BIG_SYNCS.load(Relaxed)
             );
             now
         }

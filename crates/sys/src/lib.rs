@@ -53,6 +53,8 @@ use std::sync::Arc;
 
 /// Scratch, never merged: how many syncs of a file this process made, and the nanoseconds in them.
 pub static SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Scratch, never merged: those of them of a file over 64 MiB, the data file.
+pub static BIG_SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Scratch, never merged.
 pub static SYNC_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -237,6 +239,10 @@ impl system::File for Handle {
         let began = std::time::Instant::now();
         let done = self.file.sync_all().map_err(|error| fault(&error));
         SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // A data file here is over a gibibyte and a segment at most 16 MiB: a sync of the first is a checkpoint's.
+        if self.file.metadata().is_ok_and(|about| about.len() > 64 << 20) {
+            BIG_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         SYNC_NANOS.fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         done
     }
