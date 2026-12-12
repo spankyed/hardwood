@@ -498,9 +498,16 @@ struct Open {
     began: (Place, Option<Hash128>),
 }
 
-/// How many segments behind its tail the journal is kept for the feed's consumers unless it is set: 64 MiB of the
-/// door's segments ([`crate::journal::SEGMENT`]).
-pub const FEED_CAP: u64 = 4;
+/// How many bytes of journal behind its tail are kept for the feed's consumers unless a cap is set: 64 MiB, which
+/// is so many of the segments a process makes ([`feed_cap`]), 4 of the door's (W22) and 64 of the least.
+pub const FEED_CAP: u64 = 64 << 20;
+
+/// The segments behind its tail [`FEED_CAP`] keeps, of segments of `segment` bytes: one at the least.
+#[must_use]
+pub const fn feed_cap(segment: u64) -> u64 {
+    let segments = FEED_CAP / segment;
+    if segments == 0 { 1 } else { segments }
+}
 
 /// The least that forces a checkpoint, in bytes of journal or of pages waiting for one: v1's 16 MiB.
 pub const BACKPRESSURE: u64 = 16 << 20;
@@ -544,7 +551,7 @@ impl<S: System> Hold<S> {
             blocks: 0,
             own: Vec::new(),
             listed: None,
-            feed_cap: FEED_CAP,
+            feed_cap: feed_cap(segment),
             oldest_reader: None,
             opened_after,
             attached,
@@ -798,7 +805,7 @@ impl<S: System> Hold<S> {
             blocks: 0,
             own: Vec::new(),
             listed: None,
-            feed_cap: FEED_CAP,
+            feed_cap: feed_cap(segment),
             oldest_reader: None,
             opened_after,
             attached,
@@ -886,7 +893,7 @@ impl<S: System> Hold<S> {
             blocks: 0,
             own: Vec::new(),
             listed: None,
-            feed_cap: FEED_CAP,
+            feed_cap: feed_cap(segment),
             oldest_reader: None,
             opened_after,
             attached,

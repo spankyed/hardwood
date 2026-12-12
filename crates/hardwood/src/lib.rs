@@ -1176,9 +1176,9 @@ pub struct Options {
 
 impl Options {
     /// The journal kept for a feed's cursors no more than `segments` of its segments behind its tail, 16 MiB each,
-    /// where it is otherwise kept for 4: a cursor further behind is answered that the journal no longer holds what followed
-    /// it, and its consumer reads the tree again. For a test whose cursors fall behind, without writing so much. It
-    /// is this process's, as what is trimmed is trimmed by the process that takes the checkpoint.
+    /// where it is otherwise kept for 4, 64 MiB: a cursor further behind is answered that the journal no longer holds
+    /// what followed it, and its consumer reads the tree again. For a test whose cursors fall behind, without writing
+    /// so much. It is this process's, as what is trimmed is trimmed by the process that takes the checkpoint.
     #[must_use]
     pub fn feed_cap_segments(self, segments: u64) -> Options {
         Options { feed_cap_segments: Some(segments), ..self }

@@ -30,7 +30,9 @@ whoever writes this up.
   60 commits of 300 KiB make one segment at 16 MiB and 19 at the least; both came out so, the record 307,282 bytes,
   54 to a segment of 16 MiB and 3 to one of the least. The door's tests had 1 MiB in their figures: the
   backpressure bound of 34 segments is 4, and the feed caps of two segments are one. No test told a cap of 4 from
-  one of 64, so one writes 90 MiB behind a cursor with the cap left as it is. Three hand mutants, each caught:
+  one of 64, so one writes 90 MiB behind a cursor with the cap left as it is. The cap was first made 4 segments,
+  and the kernel's own tests, whose segments are the least, then kept 4 MiB for a cursor and failed two: it is 64
+  MiB in bytes now, so many segments of whatever size a process makes. Three hand mutants, each caught:
   the cap at 64 (`opens.rs`), a making to its own size over a longer one (`journal.rs`), the door making at the
   least (`door.rs`).
 
