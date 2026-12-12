@@ -1508,7 +1508,7 @@ And by the function the time is in, whatever called it:
     before, 32.24 and 31.58 with it, 4.2 of LMDB's to 3.9; 2.2 to 3.2 ms gone where 1.2 was written. **Why the
     time missed:** each ask not made is also a free and a copy not made, and the `Vec` of one a node written was
     not in the figure.
-    Mutants, seven. A child not changed with its fence copied fails two of `counted`. A laid leaf's fence copied,
+    Mutants, six. A child not changed with its fence copied fails two of `counted`. A laid leaf's fence copied,
     written or counted, failed nothing: two asks a leaf, under what the flush's count moves by. A case that
     writes every leaf of a tree in one commit (27 leaves, 54 asks more with the copy, where commit to commit it
     moves by ten) fails both; it reads 3,674 to 3,684 asks in release, eighteen a row put over itself. A child
