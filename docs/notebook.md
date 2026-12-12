@@ -20,6 +20,18 @@ whoever writes this up.
 
 ## What was found
 
+- **2026-12-11, the kernel's writer. A grow asked the length the store had just asked.** W9, from the measurer's
+  count (#388): a commit that grows the data file asked its length four times, two of them for the grow, the
+  store to know its room and the file to be sure it would not cut. The file grows only under the writer lock, so
+  the first ask holds until the second; `File::grow_from` hands it on, the real file takes it, and every other file,
+  each one that only passes a call on among them, asks as before. Written before the run: two asks a commit and
+  three where it grows, in a release build, and four still in one with checks, which asks again to hold what it
+  was handed. Each came out as written. Two hand mutants: a real grow that asks again fails `counted.rs`, and a
+  store that hands a length one off fails six of `store.rs`'s tests, by the simulation's hold of it. The reviewer
+  found that it passed `written.rs`, whose file passes `grow` on and not `grow_from`, as fourteen of the tests'
+  files do: so the trait's own `grow_from` holds what it is handed in a build with checks, and the mutant fails
+  `written.rs` too.
+
 - **2026-12-11, the kernel's writer. The sync lock had the writer lock's defect, older than it.** The reviewer
   made `panics.rs` fail on any panic it did not plant, which it had caught as its own: on master it failed at
   step 5, the sim refusing a process that asked for the sync lock it already held, after a panic planted in step

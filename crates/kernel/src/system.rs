@@ -131,6 +131,23 @@ pub trait File {
     /// has is no fault. [`Fault::Full`] if the system has no room, and the file is then as long as it was.
     fn grow(&mut self, len: u64) -> Result<(), Fault>;
 
+    /// [`File::grow`], where `was` is the file's length as the caller has just asked it, with nothing able to change
+    /// it since: the data file grows only under the writer lock, and the store asks before it grows (W9). A system
+    /// may take `was` for the length and not ask again; one that does not, and every file that only passes a call
+    /// on, asks as [`File::grow`] does, which is what this does unless it is given another body.
+    ///
+    /// A `was` that is not the length is the caller's defect: grown from it, a file another had made longer could be
+    /// set shorter. So it is held equal to an ask in a build with checks: here, through every file that does not
+    /// give this another body, and by each that does, the system's and the simulation's.
+    ///
+    /// # Errors
+    ///
+    /// As [`File::grow`].
+    fn grow_from(&mut self, was: u64, len: u64) -> Result<(), Fault> {
+        debug_assert_eq!(was, self.len(), "grown from a length the file does not have, to {len}");
+        self.grow(len)
+    }
+
     /// Give the system back the room of the `len` bytes at `at`, which nothing is to read but as zeros: a hole
     /// punched. The file is as long as it was, and every byte of them reads as zero after, whether or not the system
     /// gave anything back. Here they are written with zeros, which gives nothing back and is a hole as far as a reader
@@ -211,6 +228,10 @@ impl<F: File + ?Sized> File for &mut F {
 
     fn grow(&mut self, len: u64) -> Result<(), Fault> {
         (**self).grow(len)
+    }
+
+    fn grow_from(&mut self, was: u64, len: u64) -> Result<(), Fault> {
+        (**self).grow_from(was, len)
     }
 
     fn punch(&mut self, at: u64, len: u64) -> Result<(), Fault> {
