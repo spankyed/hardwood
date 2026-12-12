@@ -1497,6 +1497,15 @@ impl Db {
         self.inner.page_size
     }
 
+    /// Scratch, never merged: a checkpoint taken now.
+    ///
+    /// # Errors
+    ///
+    /// As a checkpoint's.
+    pub fn scratch_checkpoint(&self) -> Result<(), Error> {
+        self.inner.hold.borrow_mut().checkpoint().map(|_| ()).map_err(Error::from)
+    }
+
     /// What the last checkpoint one of this thread's writes took was refused with, if it was: the commit was made
     /// all the same, and the journal is kept until one is taken. Nothing once one is taken.
     #[must_use]
