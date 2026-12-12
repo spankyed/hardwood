@@ -574,6 +574,8 @@ const CLAIMS: &[Claim] = &[
          writer lock since this one let it go, or this one's last take unwound, was abandoned, or had a grow or a cut \
          of the file refused: and the length a grow is handed is the file's, through any process's death.",
         &[by(5, Model), by(5, Sim)],
+    ),
+    claim(
         "cost.segment-made-once-in-fifteen-mib",
         "The door makes a journal segment, with its two syncs, once in 15 MiB of journal at the least: its segments \
          are 16 MiB, and each is filled until a record and a seal no longer fit, so a run that appends J bytes of \
