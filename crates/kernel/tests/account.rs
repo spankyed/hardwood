@@ -1082,6 +1082,7 @@ fn rests(db: &Db<Sim>) -> BTreeSet<u64> {
 /// stands: it lies where it lay (W5). Counted as how many rests each commit writes again, by where the newest commit's
 /// leaves say they lie. Expected before it was read: none by bytes, and one each commit by rows, which writes the rest
 /// of 4,489 bytes again; and every page is accounted for either way.
+#[cfg(debug_assertions)] // `write_by_rows` is a build with checks'.
 #[test]
 fn a_put_into_a_leaf_holding_a_long_key_writes_none_of_its_rest_again() {
     let long = [vec![b'L'; 5000], b"k".to_vec()].concat();
