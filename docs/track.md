@@ -494,6 +494,142 @@ the step and the reply as written a little, and the text put whole not at all. W
 under the write path: a put of the 18,800-byte text asks the allocator some 500 times for some 350,000 bytes and
 copies the value whole six times (W13, #389).
 
+### The write rows on master with W20, read on a runner, and the syncs in them
+
+Read 2026-12-12 on hosted runners, macOS on 3 cores, started loaded: master `9cf8589`, W9 to W20 merged (run
+48932678232), and the same commit with the door's syncs of a file counted and timed for each row (run
+48934294031, branch `scratch/sync-shares`, never to merge). Two machines, so two sets of ratios:
+
+| Row | Of LMDB's, the first | The second | At W15's head (run 48877779025) |
+| --- | --- | --- | --- |
+| A step, nothing synced | **1.98** | **1.85** | 2.20 |
+| A step, durable | 0.37 | 0.62 | 0.65 |
+| A reply as the app writes it, nothing synced | **10.86** | **8.30** | 8.1 |
+| The same, durable at every flush | 0.55 | 0.65 | 0.86 |
+| A reply appended to, nothing synced | **7.39** | **6.55** | 7.4 |
+| The same, durable | 0.63 | 0.58 | 0.77 |
+
+The three made durable hold on both. The three with nothing synced do not, and the two replies did not move
+with W17 to W20, which took a quarter of a flush's time on a desk. **Why: on the runner they are syncs.** What
+the second run printed, each row whole with its settling rounds:
+
+| Row, nothing synced | The door's time | Its syncs of a file | In them | Share | Without them, of LMDB's |
+| --- | --- | --- | --- | --- | --- |
+| A step | 0.65 s | 1 | 6.8 ms | none | 1.85 |
+| A reply as the app writes it | 13.2 s | 59 | 8.8 s | **66%** | about 2.8 |
+| A reply appended to | 132 s | 624 | 62.7 s | **47%** | about 3.4 |
+
+The door's time is its median by the row's rounds, six replies and 220 steps with the settling ones, so the
+shares are to a tenth. A sync
+on the runner is 100 to 150 ms, where a desk's is 4 to 20. The reply appended to syncs 0.43 times a flush,
+624 in 1,440. **What each sync was for was not printed**, so the split is a desk's rates at a tenth of the
+shape carried over, and they do not add to what was counted: a segment of 1 MiB made every 4.9 flushes and
+synced twice is 0.41 a flush, some 590 of the 624, and a checkpoint once in some 35 flushes, itself an
+estimate, with three syncs is 0.08, some 125. Together 0.49 against 0.43 counted, so one of the two rates is
+lower at the whole shape, and which is not known. What stands either way: most of the syncs are a segment's
+by the desk's count of segments, which the shape does not change, since a flush journals the same bytes at
+any shape; so **at the whole shape it is the segment made (W22) that the rows pay first, and the
+checkpoint's bound (W16) is at most a fifth of the syncs**, the other way about from a tenth of the shape on
+a desk, where a checkpoint is due every 3.9 flushes. W22 (#413) makes 5 segments where 97 were made.
+**Written before its reading** (run 48940893046, `scratch/sync-shares-w22`, #413's head with the counting, the data file's syncs counted apart: each is a checkpoint):
+the reply appended to with nothing synced about 3.7 of LMDB's on a runner and the reply as the app writes
+one about 3.2, the syncs counted under 80 and under 15. **Written again before the reading was in, on the
+reviewer's finding** that checkpoints alone at one in 35 flushes are some 125 syncs: the first figure took
+every sync but a few for a segment's. If the checkpoint's rate is the desk's estimate the reply appended to
+keeps some 125 syncs of checkpoints and some 36 of 18 segments of 16 MiB, about 160, and reads about 4.2 of
+LMDB's; if the 0.43 counted is right and the segments are 0.41 of it, checkpoints are some 30 syncs and it
+reads about 3.7 with under 80. The reading says which: under 80 syncs or about 160. Both stand as written.
+
+**Read (2026-12-12, run 48940893046, `0e6fb05`: #413's head, now master's code, with the counting). Both
+predictions missed, and the conclusion above is taken back: it is the checkpoint.**
+
+| Row, nothing synced | Of LMDB's | The door's time | Its syncs | Of the data file | In them | Share | Without them |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A step | 2.44 | 0.63 s | 0 | 0 | 0 | none | 2.44 |
+| A reply as the app writes it | **10.29** | 12.6 s | 16, from 59 | 4 | 9.2 s | **73%** | about 2.8 |
+| A reply appended to | **6.52** | 127 s | 268, from 624 | 82 | 67.6 s | **53%** | about 3.1 |
+
+Made durable the three are 0.41, 0.61 and 0.75. W22 took the syncs written: 356 fewer in the reply appended
+to, 43 fewer in the other. **It took no time**: the syncs' time is 67.6 s where it was 62.7, and the row reads
+6.52 where 3.7 or 4.2 was written. **Why both missed:** each prediction priced a sync at the row's mean, 100
+ms, and a sync is not one price. A segment's sync is of a megabyte just written. A checkpoint's sync of the
+data file is of everything the row wrote since the one before: 82 checkpoints in 1,440 flushes, one in 17.5
+and not one in 35, each some 0.8 s; and 4 in the reply as the app writes it, each some 2.3 s. So the time was
+the data file's sync before W22 and after it, the 378 syncs of segments W22 took were cheap ones, and what
+was written above, that the rows pay the segment first and the checkpoint's bound at most a fifth, was the
+count's share and not the time's.
+
+**What that sync is.** It is the row's bytes going to the disk: a quarter of the file, 330 MiB, between two
+checkpoints of the reply appended to, at some 400 MiB a second on this runner. LMDB with nothing synced
+writes the same pages into the system's cache and returns; the system writes them out after the clock has
+stopped, or never before the reading ends. The door cannot give a page out again until the checkpoint that
+frees it is durable, so it pays for the disk inside the row, and it pays on the thread that commits:
+`Db::committed_by_this_thread` takes the checkpoint in the write that passed the bound (design.md,
+Backpressure). **So the time is the data file's sync, paid in the writer's call.** Whether a larger bound
+cuts it or only moves it is not read on a runner. If a sync is by the byte it only moves it; but a desk says
+it cuts: the bound ten times larger took the reply appended to from 32.4 to 23.56 ms a flush at a tenth of
+the shape (W16, below), most of the checkpoints' time gone and not moved, which is what is read if the
+system writes pages back by itself between two checkpoints and a sync after a longer wait finds less left.
+**So W16 has two pieces to choose between, the bound and who waits, and a reading says which** (the
+reviewer's finding, on a conclusion that went past the reading). The first is read by the same scratch bound
+on a runner: run 48947368865, `scratch/sync-shares-bound10`, never to merge. Written before it, and not
+known: if the syncs' time in the reply appended to falls with the checkpoints, to under 20 s where it is
+67.6, the bound cuts it; if it stays over 50 s in fewer and longer syncs, it only moves it. The second, a
+checkpoint asked for at the bound and taken off the writer's path with the writer made to wait only at a
+second bound, would take the syncs out of these two rows, which read about 2.8 and 3.1 of LMDB's without
+them; what it does to the rows made durable, whose journal syncs would share the disk with it, nothing has
+read. It is a piece of the design, with a model first, and not the measurer's to begin.
+
+**Read (2026-12-12, run 48947368865, `scratch/sync-shares-bound10`: the same code with the bound ten times
+larger). The syncs' time in the reply appended to is 1.1 s where it was 67.6, under the 20 s written, and it
+does not say the bound cuts it: the reviewer's finding, which stands. The scratch's bound is ten quarters of
+the file, and the pages that wait are pages of the file, so they never reach it: any bound over the file's
+length is one the pages cannot meet. What was read is the rows with the page bound switched off, and the test
+written could not tell a cost cut from a checkpoint that never falls in the row.**
+
+| Row | Of LMDB's, the bound as it is (48940893046) | The bound ten times larger | The door's syncs in the row | Of the data file |
+| --- | --- | --- | --- | --- |
+| A step, nothing synced | 2.44 | **1.03** | 0 | 0 |
+| A step, durable | 0.41 | 0.37 | 220 in 0.24 s | 0 |
+| A reply as the app writes it, nothing synced | 10.29 | **3.42** | 2 in 0.07 s, from 16 in 9.2 s | 0, from 4 |
+| The same, durable at every flush | 0.61 | **0.20** | 1,444 in 1.2 s, from 1,452 in 11.0 s | 0, from 5 |
+| A reply appended to, nothing synced | 6.52 | **3.66** | 19 in 1.1 s, from 268 in 67.6 s | 1, from 82 |
+| The same, durable | 0.75 | **0.30** | 1,474 in 6.6 s, from 1,632 in 188.8 s | 0, from 82 |
+
+Two machines, so a ratio is read beside a ratio. The three with nothing synced still do not hold; the step is
+level. **What was not written and was read: the rows made durable are faster by as much.** A flush made durable
+syncs the journal 1,450 times either way, and those syncs took 11.0 s and 188.8 s with the checkpoints among
+them and 1.2 s and 6.6 s without: a journal's sync after a data file's sync, on this runner, waits for what
+the data file left. So the checkpoint's sync of the data file was in all six rows, and in the load: 453 syncs
+in 73 s to load the file, and 294 in 2.7 s.
+
+**What this reading does not say, and has to be read before a bound is chosen.** One checkpoint fell in the
+whole run, where ten times fewer than before would be some 8 in the reply appended to: what fired was not the
+page bound, and the pages that waited were not given out again. What that costs is the file: its length after the
+replies was not printed (after the load and the steps it is 1.03 GB, and 1.34 GB with the bound as it is,
+shorter and not longer, for a reason not looked for). A bound that is never reached in a row is a checkpoint
+never paid in it, as LMDB with nothing synced never pays one; it is paid after, or in the file's length. So
+this says the time is the checkpoints' and that fewer of them cut it. It does not say what bound is right,
+nor that the door is at 3.4 to 3.7 of LMDB's in a run long enough to meet its bound: the profile's run of 75
+seconds a row, with the bound as it is, read the step at 8.9. **The reading owed, started 2026-12-12** (runs
+48953495360 and 48953504164, `scratch/bound-2` and `scratch/bound-3`): the bound at half and at three quarters
+of the file, which the pages can meet, the data file's length read after each row, and the checkpoint the row
+put off taken and timed after it. Written before either is read, for the reply appended to with nothing
+synced: at half the file 35 to 45 syncs of the data file and 40 to 65 s in the syncs with the checkpoint after,
+the cost being by what is dirty and so mostly moved; under 34 s says a sync's cost is its own and the bound
+cuts it by the count. At three quarters 24 to 30 syncs and 35 to 65 s. W16 is the kernel's writer's, with both pieces still before it.
+
+**The step is not syncs:** 1.85 to 1.98 of LMDB's with one sync in the row. Sampled on a desk at a tenth of
+the shape it is a third checkpoints, which the whole shape does not pay; what is left there is `pwrite` 7.5%,
+moves 5%, a page's sum 4%, Blake3 2.5%, and a tail.
+
+**The step's budget below is not a floor.** It put the step after W1 to W6 at 1.1 to 1.5 of LMDB's and the
+runner read 2.40 then, so what it adds up is about half of what a step costs, and its "about level" is held
+by nothing. The 2.4 written for the reply appended to is one figure's, at a tenth of the shape, with a
+checkpoint's syncs in what it was measured beside. Neither is a floor for a row at the whole shape. What can
+be said: with the syncs out, the two replies stand at 2.8 and 3.4 of LMDB's on a runner and the step at 1.9,
+and each needs its own sample at the whole shape before a floor is written for it.
+
 ### Which rows are where
 
 - **At the floor, with a count test holding it:** none yet on master. #369 brings a get to its leaf alone, and
