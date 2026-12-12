@@ -606,7 +606,7 @@ mod tests {
             for (pair, said) in leaves.windows(2).zip(said.skip(1)) {
                 let ((_, before), (first, _)) = (&pair[0], &pair[1]);
                 if !said.is_empty() {
-                    assert_eq!(said, first[..common(before, first) + 1].to_vec(), "{count} rows");
+                    assert_eq!(said.to_vec(), first[..common(before, first) + 1].to_vec(), "{count} rows");
                     shortest += 1;
                 }
             }
@@ -754,6 +754,36 @@ mod tests {
         assert_eq!(extents.len(), 1);
         assert_eq!(extents[0].0, first + half);
         assert_eq!(db.hold_to(&planted), Ok(()));
+    }
+
+    /// A branch whose separators are out of order is no page a writer writes, and a put under it is refused (W24):
+    /// the load that reads its separators into one buffer holds each after the one before, all but the fence. The
+    /// branch is the root the load wrote, with one separator's bytes made zeros and sealed again.
+    #[test]
+    fn a_put_under_a_branch_whose_separators_are_out_of_order_is_refused() {
+        use hardwood_format::branch::Branch;
+        let rows: Vec<(Vec<u8>, Vec<u8>)> =
+            (0..1_200u32).map(|n| (alloc::format!("key:{n:06}").into_bytes(), vec![n as u8; 100])).collect();
+        let (mut db, planted) = built(&rows);
+        assert!(planted.height >= 2, "a root that is a branch");
+        let mut page = vec![0; SIZE];
+        db.store().file().copy_out(planted.root.page.get() * SIZE as u64, &mut page).expect("it is read");
+        let places: Vec<(usize, usize)> = {
+            let branch = Branch::open(&page).expect("a branch");
+            let keys: Vec<&[u8]> = branch.entries().map(|entry| entry.expect("an entry").key.here).collect();
+            keys.iter().map(|key| (key.as_ptr() as usize - page.as_ptr() as usize, key.len())).collect()
+        };
+        // One after the first that follows the fence, made of zeros: it sorts before the one before it.
+        let at = (2..places.len()).find(|at| places[*at].1 > 0).expect("a third entry with a key of its own");
+        let (from, len) = places[at];
+        page[from..from + len].fill(0);
+        let checksum = hardwood_format::page::seal(&mut page).expect("it is sealed");
+        assert!(Branch::open(&page).is_ok_and(|branch| branch.entries().all(|entry| entry.is_ok())), "a branch still");
+        db.store_mut().write(planted.root.page, &page).expect("it is written");
+        let swapped = Planted { root: Child { checksum, ..planted.root }, ..planted.clone() };
+        db.begin().expect("no write is open");
+        assert_eq!(db.plant(b"t", &swapped), Ok(()));
+        assert_eq!(db.put(b"t", b"key:000001x", &[3; 8]), Err(Error::NotTheTree(Malformed::Reserved)));
     }
 
     /// A leaf whose keys are out of order is no page a writer writes, and a put into it is refused whether a read

@@ -636,7 +636,7 @@ fn a_large_value_put_whole_is_written_to_the_journal_and_to_the_data_file() {
         assert_eq!((as_rows, copied, held), (1, 3, 1), "put {round}: {work:?}");
         // A build with checks asks about twice as often, for its checks.
         let (asks, bytes) =
-            if cfg!(debug_assertions) { (640..=740, 480_000..=600_000) } else { (170..=230, 260_000..=350_000) };
+            if cfg!(debug_assertions) { (590..=690, 460_000..=520_000) } else { (125..=175, 240_000..=290_000) };
         assert!(asks.contains(&allocations), "put {round}: {work:?}");
         assert!(bytes.contains(&allocated), "put {round}: {work:?}");
     }
@@ -653,7 +653,8 @@ fn a_large_value_put_whole_is_written_to_the_journal_and_to_the_data_file() {
 /// of the allocator, many times over, so that one ask more a leaf is outside what the figure moves by (W20). The
 /// tree is 27 leaves under a root, and a leaf written goes to its parent under the separator the node read has, no
 /// copy of it: with the copy, counting and writing, the commit asks 54 times more, where commit to commit it moves
-/// by ten. Read: 3,674 to 3,684 in release, eighteen a row put, which is what the pieces that follow bring down.
+/// by ten. Read: 3,674 to 3,684 in release, eighteen a row put, which is what the pieces that follow bring down;
+/// and 3,624 to 3,633 with W24, the root's separators read into one buffer.
 #[test]
 fn a_commit_that_writes_every_leaf_asks_the_allocator_for_no_copy_of_a_leaf_s_separator() {
     let dir = fresh("counted-every-leaf");
@@ -670,7 +671,7 @@ fn a_commit_that_writes_every_leaf_asks_the_allocator_for_no_copy_of_a_leaf_s_se
         each.push(asks().0 - was.0);
     }
     // A build with checks asks seven times as often, for its checks.
-    let often = if cfg!(debug_assertions) { 25_700..=25_790 } else { 3_655..=3_700 };
+    let often = if cfg!(debug_assertions) { 25_660..=25_740 } else { 3_605..=3_650 };
     assert!(each.iter().all(|asks| often.contains(asks)), "{each:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -705,6 +706,14 @@ fn edge_keys(from: u64, to: u64) -> [Vec<u8>; 2] {
 /// With W17, a laid leaf written making no rows, about 815; and with W20, a fence borrowed from the node it came from
 /// and pushed into its parent's vector, 450 to 473 where under 400 was written. What is left of that size is the
 /// load's: a branch read into a node copies every separator out of its page, about 216 a flush here.
+///
+/// With W24, a branch's separators read into one buffer its entries share, 290 to 313 where under 290 was written:
+/// 160 fewer, not 216, some of that size being other than separators. The bytes asked for rise by about 30,000 a
+/// flush, the buffer being sized to what the keys can be and not to what they are.
+///
+/// With W21's first part, a run of pages gathered into a buffer asked for once at the run's length, 313,192 to
+/// 351,280 bytes where 342,064 to 396,336 were asked: under 330,000 was written, a run taken for all ten pages of a
+/// flush, and a flush's pages lie in several runs.
 #[test]
 fn a_reply_flush_as_the_app_writes_it_asks_for_twelve_times_what_it_writes() {
     const MESSAGE: u64 = 10_000;
@@ -785,10 +794,10 @@ fn a_reply_flush_as_the_app_writes_it_asks_for_twelve_times_what_it_writes() {
         // A build with checks asks more than twice as often, for its checks.
         let checked = cfg!(debug_assertions);
         let (often, bytes) = match (folds, checked) {
-            (false, false) => (420..=500, 300_000..=400_000),
-            (false, true) => (2_000..=2_800, 720_000..=880_000),
-            (true, false) => (2_350..=2_550, 740_000..=800_000),
-            (true, true) => (5_900..=6_200, 1_480_000..=1_620_000),
+            (false, false) => (270..=340, 290_000..=365_000),
+            (false, true) => (1_850..=2_650, 720_000..=860_000),
+            (true, false) => (2_150..=2_330, 720_000..=770_000),
+            (true, true) => (5_700..=5_950, 1_480_000..=1_560_000),
         };
         if folds {
             assert!((15..=16).contains(&pages), "flush {flush}: {each:#?}");

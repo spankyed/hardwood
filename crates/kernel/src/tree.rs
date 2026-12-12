@@ -100,6 +100,73 @@ pub type Bytes = Vec<u8>;
 /// that has it, so that a child not changed asks the allocator for nothing (W20).
 type Fence<'n> = alloc::borrow::Cow<'n, [u8]>;
 
+/// The separator of an entry of a branch held in memory: the key its child begins at, whole. One read from a page
+/// lies in a buffer it shares with every other separator of that page, so that a branch read asks the allocator
+/// for one buffer and not for a key a child (W24); one a write makes is its own bytes.
+#[derive(Clone)]
+pub(crate) enum Sep {
+    /// The bytes `from..to` of the buffer a branch's separators were read into.
+    Read(Rc<Vec<u8>>, u32, u32),
+    /// Its own bytes.
+    Own(Bytes),
+}
+
+impl core::ops::Deref for Sep {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Sep::Read(buffer, from, to) => &buffer[*from as usize..*to as usize],
+            Sep::Own(bytes) => bytes,
+        }
+    }
+}
+
+impl Sep {
+    /// Its bytes.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self
+    }
+}
+
+impl From<Bytes> for Sep {
+    fn from(bytes: Bytes) -> Sep {
+        Sep::Own(bytes)
+    }
+}
+
+impl From<&[u8]> for Sep {
+    fn from(bytes: &[u8]) -> Sep {
+        Sep::Own(bytes.to_vec())
+    }
+}
+
+impl PartialEq for Sep {
+    fn eq(&self, other: &Sep) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for Sep {}
+
+impl PartialOrd for Sep {
+    fn partial_cmp(&self, other: &Sep) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Sep {
+    fn cmp(&self, other: &Sep) -> Ordering {
+        (**self).cmp(&**other)
+    }
+}
+
+impl core::fmt::Debug for Sep {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 /// A key of a page as [`Db::held`] holds it: what its cell holds, and all of it after the page's prefix where it lies
 /// in part elsewhere, read once.
 struct Held<'a> {
@@ -424,7 +491,7 @@ enum Node {
     Laid(Laid, Read),
     /// Separators in order and the node each leads to, and what they were read from. The first is the branch's
     /// fence.
-    Branch(Rc<Vec<(Bytes, Node)>>, Read),
+    Branch(Rc<Vec<(Sep, Node)>>, Read),
 }
 
 impl Node {
@@ -1116,20 +1183,20 @@ fn holds_nothing(node: &Node) -> bool {
 }
 
 /// The entries of a branch in memory that are written: an entry whose node holds nothing is not.
-fn written(entries: &[(Bytes, Node)]) -> impl DoubleEndedIterator<Item = &(Bytes, Node)> {
+fn written(entries: &[(Sep, Node)]) -> impl DoubleEndedIterator<Item = &(Sep, Node)> {
     entries.iter().filter(|(_, child)| !holds_nothing(child))
 }
 
 /// The separators a branch in memory is written with: those of its written entries, the first under `fence`, the
 /// separator its parent has for it.
-fn fenced<'a>(entries: &'a [(Bytes, Node)], fence: &'a Bytes) -> Vec<&'a [u8]> {
-    written(entries).enumerate().map(|(at, (key, _))| if at == 0 { fence.as_slice() } else { key.as_slice() }).collect()
+fn fenced<'a>(entries: &'a [(Sep, Node)], fence: &'a [u8]) -> Vec<&'a [u8]> {
+    written(entries).enumerate().map(|(at, (key, _))| if at == 0 { fence } else { key.as_slice() }).collect()
 }
 
 /// How many bytes of a page a node in memory would take if it were one page, by what it holds itself.
 fn weight(node: &Node, size: usize, wide: usize) -> usize {
     let limits = Limits::of(size);
-    let shared = |first: &Bytes, last: &Bytes| common(first, last).min(limits.prefix);
+    let shared = |first: &[u8], last: &[u8]| common(first, last).min(limits.prefix);
     match node {
         Node::Page(_) => 0,
         Node::Leaf(rows, _) => {
@@ -1144,8 +1211,8 @@ fn weight(node: &Node, size: usize, wide: usize) -> usize {
             // A branch of entries none of which is written is nothing: it is not small, and nothing beside it
             // is read to be joined to it.
             let (Some(first), Some(last)) = (written(entries).next(), written(entries).next_back()) else { return 0 };
-            let prefix = shared(&first.0, &last.0);
-            let entry = |(key, _): &(Bytes, Node)| 5 + Child::BYTES + wide + sizes(key, None, prefix, limits);
+            let prefix = shared(first.0.as_slice(), last.0.as_slice());
+            let entry = |(key, _): &(Sep, Node)| 5 + Child::BYTES + wide + sizes(key, None, prefix, limits);
             20 + prefix + written(entries).map(entry).sum::<usize>()
         }
     }
@@ -2084,13 +2151,13 @@ mod tests {
     }
 
     /// The entries of a root that is a branch, read from the file, and the level under it.
-    fn entries_of<F: File>(db: &mut Db<F>, root: &Child, height: u8) -> (Vec<(Bytes, Node)>, u8) {
+    fn entries_of<F: File>(db: &mut Db<F>, root: &Child, height: u8) -> (Vec<(Sep, Node)>, u8) {
         let Node::Branch(entries, _) = db.load(root, height).expect("it is read") else { panic!("it is a branch") };
         (entries.to_vec(), height - 1)
     }
 
     /// The entries of the root of the newest commit's tree `t`, and the level under it.
-    fn root_entries(db: &mut Db<Memory>) -> (Vec<(Bytes, Node)>, u8) {
+    fn root_entries(db: &mut Db<Memory>) -> (Vec<(Sep, Node)>, u8) {
         let newest = db.commits[db.commits.len() - 1];
         let tree = db.committed(newest, b"t").expect("it is read").expect("it is there");
         let Some(Node::Page(root)) = tree.root else { panic!("a tree committed is a page") };
@@ -2098,14 +2165,14 @@ mod tests {
     }
 
     /// The entries of the root of the newest commit's catalog, and the level under it.
-    fn catalog_entries(db: &mut Db<Memory>) -> (Vec<(Bytes, Node)>, u8) {
+    fn catalog_entries(db: &mut Db<Memory>) -> (Vec<(Sep, Node)>, u8) {
         let newest = db.commits[db.commits.len() - 1];
         let root = newest.catalog.expect("there is a catalog");
         entries_of(db, &root.child, newest.height)
     }
 
     /// Whether the first child of a root's entries, a branch, has for its first separator the one its parent holds.
-    fn fenced(db: &mut Db<Memory>, (entries, level): (Vec<(Bytes, Node)>, u8)) -> bool {
+    fn fenced(db: &mut Db<Memory>, (entries, level): (Vec<(Sep, Node)>, u8)) -> bool {
         let Node::Page(first) = &entries[0].1 else { panic!("a branch read has pages under it") };
         let (under, _) = entries_of(db, &first.child, level);
         under[0].0 == entries[0].0
@@ -2125,7 +2192,7 @@ mod tests {
         db.commit().expect("it is committed");
         let (entries, level) = root_entries(&mut db);
         assert!(level >= 2 && entries.len() > 2, "a tree of three levels or more");
-        (db, entries[1].0.clone())
+        (db, entries[1].0.to_vec())
     }
 
     /// Delete, a key at a time, every key of `t` before `second`: all that is under its root's first entry.
@@ -2144,7 +2211,7 @@ mod tests {
         let (mut db, second) = three_levels();
         let (entries, _) = root_entries(&mut db);
         assert!(entries.len() > 3, "a root of four entries or more");
-        let third = entries[2].0.clone();
+        let third = entries[2].0.to_vec();
         let since = db.commits[db.commits.len() - 1].seq;
         db.begin().expect("it begins");
         db.put(b"t", &0_u32.to_be_bytes(), &[9; 1000]).expect("it is put");
@@ -2550,7 +2617,7 @@ mod tests {
             let mut db = tall();
             let since = db.commits[db.commits.len() - 1].seq;
             let (entries, level) = root_entries(&mut db);
-            let second = entries[1].0.clone();
+            let second = entries[1].0.to_vec();
             db.begin().expect("it begins");
             let gone = (0..40_000).map(long).filter(|key| key[..] >= second[..]);
             gone.for_each(|key| assert_eq!(db.delete(b"t", &key), Ok(true)));
@@ -2579,7 +2646,7 @@ mod tests {
         let since = db.commits[db.commits.len() - 1].seq;
         let (entries, level) = catalog_entries(&mut db);
         assert!(level == 1 && entries.len() > 2, "a catalog of two levels");
-        let second = entries[1].0.clone();
+        let second = entries[1].0.to_vec();
         db.begin().expect("it begins");
         for name in (0..200_u32).map(u32::to_be_bytes).filter(|name| name[..] >= second[..]) {
             assert_eq!(db.drop_tree(&name), Ok(true));
@@ -2609,7 +2676,7 @@ mod tests {
             let since = db.commits[db.commits.len() - 1].seq;
             let (entries, level) = catalog_entries(&mut db);
             assert!(level >= 2 && entries.len() > 1, "a catalog of three levels or more");
-            let second = entries[1].0.clone();
+            let second = entries[1].0.to_vec();
             db.begin().expect("it begins");
             for name in (0..800_u32).map(named).filter(|name| name[..] >= second[..]) {
                 assert_eq!(db.drop_tree(&name), Ok(true));
@@ -2647,7 +2714,7 @@ mod tests {
     }
 
     /// The branch `depth` first entries down from the root, read from the file, and the level under it.
-    fn first_down(db: &mut Db<Memory>, depth: usize) -> (Vec<(Bytes, Node)>, u8) {
+    fn first_down(db: &mut Db<Memory>, depth: usize) -> (Vec<(Sep, Node)>, u8) {
         let (mut entries, mut level) = root_entries(db);
         for _ in 0..depth {
             let Node::Page(first) = &entries[0].1 else { panic!("a branch read has pages under it") };
@@ -3001,7 +3068,10 @@ mod tests {
                         let key = |n: u8| [vec![b's'; shared], vec![n + 1; long]].concat();
                         let entries: Vec<_> = (0..3_u8)
                             .map(|n| {
-                                (key(n), if emptied == Some(n) { empty() } else { Node::Page(Under::new(child, &[])) })
+                                (
+                                    Sep::Own(key(n)),
+                                    if emptied == Some(n) { empty() } else { Node::Page(Under::new(child, &[])) },
+                                )
                             })
                             .collect();
                         let left: Vec<_> = (0..3_u8).filter(|n| emptied != Some(*n)).map(key).collect();
@@ -3027,7 +3097,8 @@ mod tests {
                 }
             }
         }
-        let all_empty = Node::Branch(Rc::new(vec![(Vec::new(), empty()), (vec![1], empty())]), Read::default());
+        let all_empty =
+            Node::Branch(Rc::new(vec![(Sep::Own(Vec::new()), empty()), (Sep::Own(vec![1]), empty())]), Read::default());
         assert_eq!(weight(&all_empty, SIZE, 0), 0);
         assert_eq!(weight(&Node::Page(Under::new(child, &[])), SIZE, 0), 0);
     }
@@ -3058,11 +3129,16 @@ mod tests {
         let grown = Node::Leaf(Rc::new(vec![(vec![0; 96], grown)]), Read::default());
         assert_eq!(in_memory(&grown), 96 + Spill::BYTES + 5000);
         let branch = Node::Branch(
-            Rc::new(vec![(Vec::new(), leaf(100)), (vec![1], page.clone()), (vec![2], leaf(5000))]),
+            Rc::new(vec![
+                (Sep::Own(Vec::new()), leaf(100)),
+                (Sep::Own(vec![1]), page.clone()),
+                (Sep::Own(vec![2]), leaf(5000)),
+            ]),
             Read::default(),
         );
         assert_eq!(in_memory(&branch), 4096 + 5100);
-        let above = Node::Branch(Rc::new(vec![(Vec::new(), branch), (vec![3], page)]), Read::default());
+        let above =
+            Node::Branch(Rc::new(vec![(Sep::Own(Vec::new()), branch), (Sep::Own(vec![3]), page)]), Read::default());
         assert_eq!(in_memory(&above), 2 * 4096 + 5100);
     }
 

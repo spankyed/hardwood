@@ -1531,6 +1531,19 @@ And by the function the time is in, whatever called it:
     copied where a mark or the store shares it, copied to be stamped and copied into its run: four times its
     bytes, where LMDB copies a page once. A page's size asked of the allocator and given back takes its slow
     path, which reads the clock (`mach_absolute_time`, 175 samples).
+    **Its first part built (2026-12-12, by the measurer): a run's buffer asked for once.** `put_out` gathered a
+    run of pages into the first page's `Vec`, which grew by doubling and was moved each time. It asks once at
+    the run's length now, and a page alone is written from where it is. Written before the change: an ordinary
+    reply flush's bytes asked under 330,000 in release where they were 342,064 to 396,336, and 0.4 ms a flush.
+    The count test was given 330,000 first and failed. **Read: 313,192 to 351,280**, a miss at the long end: a
+    run was taken for all ten pages of a flush, and a flush's pages lie in several runs. A large value put
+    whole asks 257,456 to 264,616 bytes from 282,328 to 343,472. **Read quiet for time**, by turns: with W24
+    alone 32.97 and 33.46 ms a flush, with this 32.04 and 32.73: 0.8 ms where 0.4 was written, and two runs
+    apart by 0.7 cannot say more than that it is not slower. Mutants, four: the buffer growing as it is filled,
+    failing two counts in both builds; and against the kernel's whole `all`, a run taking a page that does not
+    follow, a run written a page on, and a page alone not written. What is left of W21: the page copied to be
+    stamped, the page copied out of the map, and the run's buffer itself, which a write of several slices
+    would not need (the system's `File::write` takes one).
   - **W22. A segment of 1 MiB is made and synced every 4.9 flushes: 1.2 ms.** A larger segment.
     **Read (2026-12-11, #413 at f0c509f, the writer's; the reading the measurer's).** Written before any code:
     6 or 7 makings in the 480 flushes of the reply appended to where there were 97, and a flush about 1.1 ms
@@ -1550,8 +1563,25 @@ And by the function the time is in, whatever called it:
     0.6. Not written yet: what the count would cost if a branch untouched below were counted from its page.
   - **W24. A branch read into a node copies every separator out of its page.** Found by W20's count: about 216
     asks of a key's size in an ordinary reply flush, two branches of the links and one of the rows, each child's
-    separator a `Vec` of its own (`Node::Branch(Rc<Vec<(Bytes, Node)>>, _)`). Not built. Either the separators
+    separator a `Vec` of its own (`Node::Branch(Rc<Vec<(Bytes, Node)>>, _)`). Either the separators
     of a branch in one buffer, or a short one held in its entry.
+    **Built (2026-12-12, by the measurer).** The first: a branch's separators are read whole, one after another,
+    into one buffer, and an entry's is a range of it (`Sep`, that or its own bytes). Written before the change:
+    an ordinary reply flush under 290 asks in release where it asked 450 to 473, and 0.8 ms a flush less. The
+    count test was given 290 first and failed at 466. **Read: 290 to 313 asks**, 160 fewer where 216 were
+    written, some asks of that size not being separators; a flush that folds 2,229 to 2,238 from 2,455 to 2,464;
+    a large value put whole 140 to 154 from 191 to 205. The bytes asked rose by some 30,000 a flush, the buffer
+    being sized to what the keys can be. **Read quiet for time** (load 3 to 6), by turns with master: master
+    32.40 and 33.56 ms a flush of the reply appended to, with it 32.97 and 33.46. **No time, where 0.8 ms was
+    written. Why it missed:** the figure was written from the count and not from a sample: 160 asks of a key's
+    size are some tens of microseconds, and the profile that named the allocator's 2.9 ms did not say these
+    were of it. So an ask's count is not its time, and a piece's time is written from samples under the frame
+    it changes from here on. Mutants, five: a separator copied out for its entry again, failing two counts in
+    both builds; every separator beginning where the first does, one read without its prefix, and a long one
+    read without its rest, each failing four of `account`; and **a branch's separators out of order let
+    through, which passed the kernel's whole `all` (544)**: no case held it, as none held a leaf's before W19.
+    `tree::load::tests::a_put_under_a_branch_whose_separators_are_out_of_order_is_refused` holds it now, a
+    root the load wrote with one separator made zeros and sealed again, planted, and a put under it refused.
   Those five written are 8.6 ms of 33.5: 24.9 ms, 3.0 of LMDB's, with the 11.7 not yet gone into.
 - **W16. A row that asks for no sync pays for a checkpoint's three syncs.** 14.8% of the door's time in the
   unsynced reply is under `Hold::checkpoint_if`: the data file synced (8.8%), and two syncs of the journal, one
@@ -1570,7 +1600,18 @@ And by the function the time is in, whatever called it:
   half of the rule: a flush leaves some 2,300 pages of 4 KiB to be given out again, 9 MiB, and four flushes pass
   a quarter of a data file of 134 MiB. So the share is this shape's: at the whole shape the file is ten times
   this and a flush frees the same, one checkpoint in some 35 flushes where this reads one in 3.9, and what a
-  checkpoint costs there is the runner's to say. What W16 decides is then whether pages waiting should force a
+  checkpoint costs there is the runner's to say. **Sampled again (2026-12-12, master with W20, W24 and W21's
+  first part, 30 seconds, quiet):** of the door's 16,897 samples in the reply appended to, 6,319 are `fcntl`
+  under a sync, 37%: 5,414 under `checkpoint_if` and 905 under a segment made (W22, not yet merged). Nothing
+  else is over 6%: moves 5.8%, keys compared 4.2%, a page's sum 3.8%, Blake3 3.2%, `pwrite` 3.0%,
+  `believe_leaf` 2.9%. **And with the bound ten times larger**, in a scratch copy and reversed after: the
+  reply appended to 23.56 ms a flush where master read 32.40 and 33.56 in the sitting before, 2.9 of LMDB's
+  from 4.1, and the reply as the app writes one 1.65 ms from 2.38, 3.5 from 5.1; the data file ended at 155 MB
+  where it ends at 134. So at this shape a checkpoint's syncs are the largest thing between the door and LMDB
+  in both replies, larger than every piece W17 to W24 together took, and the 4.1 read on a desk is a third
+  this shape's. Whether the whole shape pays it is not known: a reading on a runner that prints the door's
+  syncs and the time in them for each row is running (run 48934294031, branch `scratch/sync-shares`, never to
+  merge). What W16 decides is then whether pages waiting should force a
   checkpoint at a quarter of the file where the file is small, and the journal's second sync. On a virtual machine whose disk is its host's to flush the share is not this
   one, and the runner's rows carry it.
 - **The other 2.1% of syncs is a journal segment made** (`journal::make` under `Journal::ready`): the new
