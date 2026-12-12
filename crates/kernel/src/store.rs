@@ -794,6 +794,12 @@ impl<F: File> Store<F> {
         self.held.load(Ordering::Relaxed)
     }
 
+    /// How many pages this store laid were spared the pass over their structure when they were read back (W26).
+    #[must_use]
+    pub fn structures_spared(&self) -> u64 {
+        0
+    }
+
     /// Give out `pages` pages one after another, and say which is the first. Nothing is written.
     ///
     /// # Errors
