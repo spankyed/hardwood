@@ -549,8 +549,9 @@ impl<S: Shared> LockFile<S> {
         self.shared.load(WAITING) != 0
     }
 
-    /// Count a take of the writer lock, as the taker marks it and before anything else ([`TAKES`]), and say how many
-    /// there had been. Where that is as many as this process's own last take left, nobody has held the lock since.
+    /// Count a take of the writer lock, as the taker marks it and before anything else (word 249, `TAKES`), and say
+    /// how many there had been. Where that is as many as this process's own last take left, nobody has held the lock
+    /// since.
     pub fn take(&self) -> u64 {
         self.shared.add(TAKES, 1)
     }
